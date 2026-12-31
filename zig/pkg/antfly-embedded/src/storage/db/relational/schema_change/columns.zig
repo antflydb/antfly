@@ -18,6 +18,7 @@
 //! one read snapshot. Bounded range compaction publishes replacements
 //! atomically and compare-clears only the dirty images covered by its snapshot.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
 const store_mod = @import("../../../docstore.zig");
 const backend_erased = @import("../../../backend_erased.zig");
 const ReadScratch = @import("../../../../segment_source.zig").Scratch;
@@ -433,7 +434,7 @@ fn ColumnBuilder(comptime DBType: type) type {
             const ordinals = try scratch.alloc(u32, self.columns.count());
             var ordinal_it = self.columns.keyIterator();
             for (ordinals) |*ordinal| ordinal.* = (ordinal_it.next()).?.*;
-            std.mem.sort(u32, ordinals, {}, std.sort.asc(u32));
+            stable_sort.sort(u32, ordinals, {}, std.sort.asc(u32));
             var pages: u32 = 0;
             for (ordinals, 0..) |ordinal, i| if (i == 0 or ordinal / 64 != ordinals[i - 1] / 64) {
                 pages += 1;
@@ -463,13 +464,13 @@ fn ColumnBuilder(comptime DBType: type) type {
                 // values never pay their I/O/decompression cost.
                 const entries = entry.value_ptr.writer.entries.items;
                 const Entry = @typeInfo(@TypeOf(entries)).pointer.child;
-                std.mem.sort(Entry, entries, {}, struct {
+                stable_sort.sort(Entry, entries, {}, struct {
                     fn less(_: void, a: Entry, b: Entry) bool {
                         return a.doc_id < b.doc_id;
                     }
                 }.less);
                 const fragments = entry.value_ptr.fragments.items;
-                std.mem.sort(Fragment, fragments, {}, struct {
+                stable_sort.sort(Fragment, fragments, {}, struct {
                     fn less(_: void, a: Fragment, b: Fragment) bool {
                         return a.first < b.first;
                     }
@@ -2491,7 +2492,7 @@ const Block = struct {
     fn fetchMetadata(self: *@This(), ordinals: []u32) !void {
         if (ordinals.len == 0) return;
         try self.checkWork();
-        std.mem.sort(u32, ordinals, {}, std.sort.asc(u32));
+        stable_sort.sort(u32, ordinals, {}, std.sort.asc(u32));
         var names: [32][]const u8 = undefined;
         var encoded: [32]?[]const u8 = undefined;
         for (ordinals, 0..) |ordinal, i| names[i] = try columnMetaKey(self.alloc, self.generation, self.index, ordinal);
@@ -2604,7 +2605,7 @@ const Block = struct {
     fn fetchPages(self: *@This(), pending: []PageRead) !void {
         if (pending.len == 0) return;
         try self.checkWork();
-        std.mem.sort(PageRead, pending, {}, struct {
+        stable_sort.sort(PageRead, pending, {}, struct {
             fn less(_: void, a: PageRead, b: PageRead) bool {
                 return std.mem.order(u8, &a.ref.digest, &b.ref.digest) == .lt;
             }
@@ -2894,7 +2895,7 @@ const Block = struct {
         const ranked = try self.alloc.alloc(Ranked, items.len);
         defer self.alloc.free(ranked);
         for (items, ranked, 0..) |item, *rank, i| rank.* = .{ .index = i, .cost = try self.predicateCost(item, candidates) };
-        std.mem.sort(Ranked, ranked, {}, Ranked.less);
+        stable_sort.sort(Ranked, ranked, {}, Ranked.less);
         const order = try self.alloc.alloc(usize, items.len);
         for (ranked, order) |rank, *i| i.* = rank.index;
         try self.orders.put(self.alloc, key, order);

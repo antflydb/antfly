@@ -17,6 +17,7 @@
 //! publication. Jobs are keyed by exact archive/recipe/WAL cut; stale completion
 //! can only populate its own cut and cannot advance another cut's coverage.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const stores = @import("../serverless/artifacts/store.zig");
 const Store = @import("lake_index_store.zig").Store;
@@ -221,7 +222,7 @@ fn prepareRecipes(a: A, table: local.common_topology_records.TableRecord, public
     if (table_status) _ = try publishStatus(a, table, publication, overlay, store, context, .ready, cut_expires_ms, aggregate);
     const result: Prepared = .{ .declarations = roots.items, .runs = runs.items, .expires_ms = aggregate.until_ms };
     const encoded = try std.json.Stringify.valueAlloc(work, result, .{});
-    return std.json.parseFromSliceLeaky(Prepared, a, encoded, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(Prepared, a, encoded, .{ .allocate = .alloc_always });
 }
 fn prepareCohort(a: A, table: local.common_topology_records.TableRecord, publication: local.metadata_lake_index_catalog.Publication, overlay: *const overlay_api.Overlay, declarations: []const Declared, store: *Store, context: Context, options: local.inference_managed_embedder.InitOptions, build: bool, cut_expires_ms: u64, memo: ?*Cache) !Prepared {
     var aggregate: Aggregate = .{};
@@ -345,7 +346,7 @@ fn prepareWhole(a: A, table: local.common_topology_records.TableRecord, publicat
         else => return err,
     };
     defer if (saved) |*value| value.deinit(client.allocator);
-    var job: Job = if (saved) |value| try std.json.parseFromSliceLeaky(Job, scratch, value.body, .{ .allocate = .alloc_always }) else .{ .table_id = table.table_id, .object_generation = table.object_storage_generation, .wal_lsn = overlay.pending.lsn, .archive_generation = publication.generation, .desired = try local.metadata_lake_index_catalog.desiredFingerprint(a, table), .cut = cut };
+    var job: Job = if (saved) |value| try record_reader.parseFromSliceLeaky(Job, scratch, value.body, .{ .allocate = .alloc_always }) else .{ .table_id = table.table_id, .object_generation = table.object_storage_generation, .wal_lsn = overlay.pending.lsn, .archive_generation = publication.generation, .desired = try local.metadata_lake_index_catalog.desiredFingerprint(a, table), .cut = cut };
     if (job.version != 1 or !std.mem.eql(u8, &job.cut, &cut) or job.table_id != table.table_id or job.object_generation != table.object_storage_generation or job.wal_lsn != overlay.pending.lsn or job.archive_generation != publication.generation or !std.mem.eql(u8, &job.desired, &(try local.metadata_lake_index_catalog.desiredFingerprint(a, table)))) return error.CatalogGenerationChanged;
     if (job.state == .failed) {
         aggregate.last_error = if (job.last_error) |value| try a.dupe(u8, value) else "EnrichmentFailed";
@@ -356,7 +357,7 @@ fn prepareWhole(a: A, table: local.common_topology_records.TableRecord, publicat
         const encoded = try std.json.Stringify.valueAlloc(scratch, Prepared{ .declarations = job.declarations, .cloud_generations = job.cloud_generations, .expires_ms = job.expires_ms }, .{});
         aggregate.ready += 1;
         aggregate.until_ms = @min(aggregate.until_ms, job.expires_ms);
-        return std.json.parseFromSliceLeaky(Prepared, a, encoded, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(Prepared, a, encoded, .{ .allocate = .alloc_always });
     }
     if (mode == .observe) return error.IndexRebuilding;
     if (job.state == .failed and job.next_retry_ms > now) return error.IndexRebuilding;
@@ -493,7 +494,7 @@ fn prepareWhole(a: A, table: local.common_topology_records.TableRecord, publicat
     aggregate.next_retry_ms = 0;
     if (memo) |cache| cache.put(cache_key, .{ .declarations = job.declarations, .cloud_generations = job.cloud_generations, .expires_ms = job.expires_ms }, job.expires_ms);
     const encoded = try std.json.Stringify.valueAlloc(scratch, Prepared{ .declarations = job.declarations, .cloud_generations = job.cloud_generations, .expires_ms = job.expires_ms }, .{});
-    return std.json.parseFromSliceLeaky(Prepared, a, encoded, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(Prepared, a, encoded, .{ .allocate = .alloc_always });
 }
 fn statusKey(a: A, store: *Store, table: local.common_topology_records.TableRecord, namespace: ?[32]u8) ![]u8 {
     const authority = @import("lake_wal_image.zig").digest(.{ .format = "recent-vector-status-authority-v1", .namespace = namespace, .store = store.identity, .incarnation = table.object_storage_generation, .desired = try local.metadata_lake_index_catalog.desiredFingerprint(a, table) });
@@ -526,7 +527,7 @@ fn publishStatus(a: A, table: local.common_topology_records.TableRecord, publica
             else => return err,
         };
         defer if (prior_status) |*value| value.deinit(client.allocator);
-        const prior_job: ?Status = if (prior_status) |value| try std.json.parseFromSliceLeaky(Status, scratch, value.body, .{ .allocate = .alloc_always }) else null;
+        const prior_job: ?Status = if (prior_status) |value| try record_reader.parseFromSliceLeaky(Status, scratch, value.body, .{ .allocate = .alloc_always }) else null;
         if (prior_job) |prior| if (!statusAdvances(prior, job)) {
             return prior.archive_generation > job.archive_generation or
                 (prior.archive_generation == job.archive_generation and prior.wal_lsn > job.wal_lsn) or
@@ -665,7 +666,7 @@ fn releaseClaim(a: A, store: *Store, key: []const u8, revision: ?@import("object
     defer if (observed) |*value| value.deinit(client.allocator);
     const expected = revision orelse recovered: {
         observed = try client.getObject(store.opened.bucket, key, .{ .skip_metadata_probe = true, .max_response_bytes = 2 * 1024 * 1024, .cancellation = token });
-        var parsed = try std.json.parseFromSlice(Job, a, observed.?.body, .{});
+        var parsed = try record_reader.parseFromSlice(Job, a, observed.?.body, .{});
         defer parsed.deinit();
         const owned = parsed.value;
         if (owned.state != .building or !std.mem.eql(u8, &owned.owner_token, &previous.owner_token) or !std.mem.eql(u8, &owned.cut, &previous.cut) or owned.attempts != previous.attempts) return error.PreconditionFailed;
@@ -684,11 +685,7 @@ fn buildSegments(a: A, out: A, table: local.common_topology_records.TableRecord,
     const ids = try out.alloc([]const u8, overlay.rows.count());
     var iterator = overlay.rows.keyIterator();
     for (ids) |*id| id.* = iterator.next().?.*;
-    std.mem.sort([]const u8, ids, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(ids);
     var result: std.ArrayList(Declared) = .empty;
     for (declarations) |declaration| {
         if (declaration.artifact.kind != .vector_segment and declaration.artifact.kind != .sparse_segment) continue;
@@ -848,7 +845,7 @@ pub fn status(a: A, store: *Store, table: local.common_topology_records.TableRec
         else => return err,
     };
     defer saved.deinit(client.allocator);
-    var parsed = try std.json.parseFromSlice(Status, a, saved.body, .{});
+    var parsed = try record_reader.parseFromSlice(Status, a, saved.body, .{});
     defer parsed.deinit();
     var job = parsed.value;
     if (job.version != 2) return error.CatalogGenerationChanged;

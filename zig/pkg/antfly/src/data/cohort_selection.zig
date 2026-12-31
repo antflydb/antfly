@@ -15,6 +15,7 @@
 
 //! The durable replica selection record and its independently bound identity.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const raft = @import("raft_engine").core;
 const checkpoint_wire = @import("storage/managed_apply_snapshot.zig");
 const local = @import("antfly_local_sources");
@@ -41,7 +42,7 @@ pub const Binding = struct {
         var key: [224]u8 = undefined;
         var clear = try record.open(a, provider, try self.identity(&key), encoded);
         defer clear.deinit(a);
-        const parsed = try std.json.parseFromSlice(CohortSelectionRecord, a, clear.bytes, .{});
+        const parsed = try record_reader.parseFromSlice(CohortSelectionRecord, a, clear.bytes, .{});
         defer parsed.deinit();
         const value = parsed.value;
         const selection = value.selection();

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 /// Bounded, owned SQL lookup path. Copying it pins every namespace for a
 /// prepared statement, portal, transaction savepoint, or retained cursor.
@@ -55,7 +56,7 @@ pub const Path = struct {
     }
 
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Path {
-        const names = try std.json.innerParse([]const []const u8, a, source, options);
+        const names = try record_reader.innerParse([]const []const u8, a, source, options);
         var result: Path = .{};
         for (names) |name| result.append(Namespace.init(name) catch return error.UnexpectedToken) catch return error.UnexpectedToken;
         result.validate() catch return error.UnexpectedToken;

@@ -17,6 +17,7 @@
 //! drainage happen at the owner boundary, never from a caller-supplied boolean.
 //! Reducer writes and the real ordered apply marker share one native transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const scope = @import("source_scope.zig");
 const completion = @import("transaction_completion.zig");
 const A = std.mem.Allocator;
@@ -282,7 +283,7 @@ pub fn apply(a: A, txn: anytype, gate: anytype, command: Command, applied: scope
 }
 pub fn decodeCommand(a: A, bytes: []const u8) !Command {
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromSlice(Command, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromSlice(Command, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -296,7 +297,7 @@ pub fn encodeCommand(a: A, command: Command) ![]u8 {
 }
 pub fn decodeObservation(a: A, bytes: []const u8, query: Query) !Observation {
     if (bytes.len == 0 or bytes.len > max_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Observation, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Observation, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(query);
     return parsed.value;

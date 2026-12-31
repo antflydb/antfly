@@ -17,6 +17,7 @@
 //! the shared routine catalog. These compact edges make function retirement an
 //! indexed check and are maintained by every authoritative table publication.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const triggers = local.sql_catalog.triggers;
 const routines = local.sql_catalog.routines.records;
@@ -248,11 +249,7 @@ test "trigger catalog stages routine edges atomically and previews without write
             var iterator = self.values.keyIterator();
             var i: usize = 0;
             while (iterator.next()) |key| : (i += 1) keys[i] = key.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.order(u8, x, y) == .lt;
-                }
-            }.less);
+            @import("sort_strings.zig").sort(keys);
             return .{ .owner = self, .keys = keys };
         }
     };
@@ -313,7 +310,7 @@ pub fn captureRoutine(a: A, txn: anytype, group: u64, id: u64) !local.sql_catalo
     defer database.deinit();
     const result: local.sql_catalog.trigger_manifest.Routine = .{
         .reference = .{ .id = id, .namespace_id = namespace.value.id, .database = try a.dupe(u8, database.value.name), .namespace = try a.dupe(u8, namespace.value.name), .name = try a.dupe(u8, resource.value.name) },
-        .record = try std.json.parseFromSliceLeaky(routines.Record, a, resource.value.source_json, .{ .allocate = .alloc_always }),
+        .record = try record_reader.parseFromSliceLeaky(routines.Record, a, resource.value.source_json, .{ .allocate = .alloc_always }),
     };
     try result.validate();
     return result;

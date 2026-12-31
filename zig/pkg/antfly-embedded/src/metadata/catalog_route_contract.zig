@@ -15,6 +15,7 @@
 
 //! Immutable catalog route identity and borrowed local admission context.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const MetadataClusterIncarnation = @import("catalog_mutation_stamp.zig").MetadataClusterIncarnation;
 
@@ -65,11 +66,11 @@ pub const RouteExecution = union(enum) {
     }
 
     pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RouteExecution {
-        return fromWire(try std.json.innerParse(Wire, alloc, source, options));
+        return fromWire(try record_reader.innerParse(Wire, alloc, source, options));
     }
 
     pub fn jsonParseFromValue(alloc: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !RouteExecution {
-        return fromWire(try std.json.innerParseFromValue(Wire, alloc, value, options));
+        return fromWire(try record_reader.innerParseFromValue(Wire, alloc, value, options));
     }
 };
 
@@ -164,7 +165,7 @@ pub const CatalogRouteFence = struct {
         pub fn readResponse(a: std.mem.Allocator, bytes: []const u8) ?@This() {
             if (bytes.len == 0 or bytes.len > 1024) return null;
             const Reply = struct { decision_receipt: DecisionReceipt };
-            const decoded = std.json.parseFromSlice(Reply, a, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+            const decoded = record_reader.parseFromSlice(Reply, a, bytes, .{ .ignore_unknown_fields = true }) catch return null;
             defer decoded.deinit();
             return decoded.value.decision_receipt;
         }
@@ -268,7 +269,7 @@ pub const CatalogRouteFence = struct {
     }
 
     pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        const value = try std.json.innerParse(Wire, alloc, source, options);
+        const value = try record_reader.innerParse(Wire, alloc, source, options);
         return .{
             .protocol = value.protocol,
             .metadata_group_id = value.metadata_group_id,
@@ -314,7 +315,7 @@ pub const CatalogRouteFence = struct {
     }
 
     pub fn jsonParseFromValue(alloc: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !@This() {
-        const parsed = try std.json.innerParseFromValue(Wire, alloc, value, options);
+        const parsed = try record_reader.innerParseFromValue(Wire, alloc, value, options);
         return .{
             .protocol = parsed.protocol,
             .metadata_group_id = parsed.metadata_group_id,

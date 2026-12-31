@@ -18,6 +18,7 @@
 //! retain ordered transitions, reusing state for growing and repeated frames.
 //! All input, sort, frame and output state uses the statement memory budget.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const ast = @import("ast.zig");
 const binding = @import("window_binding.zig");
 const scalar = @import("scalar.zig");
@@ -946,7 +947,7 @@ pub fn evaluateCells(context: anytype, statement: ast.Select, cells: [][]Datum) 
         const indices = try sorted.allocator().alloc(usize, cells.len);
         for (indices, 0..) |*index, i| index.* = i;
         var sorter = Sorter(@TypeOf(context)){ .context = context, .cells = cells, .spec = strong };
-        std.mem.sort(usize, indices, &sorter, @TypeOf(sorter).less);
+        stable_sort.sort(usize, indices, &sorter, @TypeOf(sorter).less);
         if (sorter.failure) |err| return err;
         const peer_starts = try sorted.allocator().alloc(usize, cells.len);
         const peer_ends = try sorted.allocator().alloc(usize, cells.len);

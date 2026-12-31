@@ -17,6 +17,7 @@
 //! uses current source/credential/reader authority. Bundles only seed the same
 //! content-verified byte cache as ordinary demand reads, including after restart.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.metadata_lake_index_catalog;
 const stores = @import("../serverless/artifacts/store.zig");
@@ -544,7 +545,7 @@ pub const Pending = struct {
         owned_store.* = try store.reopenReadOnly(a);
         self.store = owned_store;
         const encoded = try std.json.Stringify.valueAlloc(a, publication, .{});
-        const held = try std.json.parseFromSliceLeaky(catalog.Publication, a, encoded, .{ .allocate = .alloc_always });
+        const held = try record_reader.parseFromSliceLeaky(catalog.Publication, a, encoded, .{ .allocate = .alloc_always });
         const scope = (try stores.uploadScopeFromArtifactId(held.inventory.artifact_id)) orelse return error.InvalidLakeIndexCatalog;
         self.io = cached.context.io;
         for (held.opening_bundles, 0..) |bundle, i| {

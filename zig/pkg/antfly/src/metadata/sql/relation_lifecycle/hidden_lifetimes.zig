@@ -17,6 +17,7 @@
 //! of schemas or another catalog. Their only purpose is bounded restart work
 //! before a hidden target has a public table-lifetime directory entry.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const initial = @import("initial_child.zig");
 const fk = @import("../../fk_generation_publication.zig");
 const staging = @import("../../restore_staging.zig");
@@ -167,7 +168,7 @@ pub fn initialIndexRecords(backing: A, reader: anytype, metadata_group: u64, tab
     var key: [256]u8 = undefined;
     const raw = (try optional(reader, try fk.initialKey(&key, metadata_group, table))) orelse return error.InvalidSqlRelationPersistence;
     if (raw.len > fk.max_bytes) return error.InvalidSqlRelationPersistence;
-    const job = try std.json.parseFromSliceLeaky(fk.InitialPublication, a, raw, .{ .allocate = .alloc_always });
+    const job = try record_reader.parseFromSliceLeaky(fk.InitialPublication, a, raw, .{ .allocate = .alloc_always });
     if (job.native_initialized == null) return 0;
     const ref = try initialReference(job);
     try requirePair(reader, metadata_group, ref);
@@ -192,7 +193,7 @@ fn resolve(backing: A, reader: anytype, metadata_group: u64, ref: Reference) !En
     }
     const raw = (try optional(reader, try staging.jobKey(&key, metadata_group, ref.plan.plan_id))) orelse return error.InvalidSqlRelationPersistence;
     if (raw.len > staging.max_encoded_bytes) return error.InvalidSqlRelationPersistence;
-    const job = try std.json.parseFromSliceLeaky(staging.Job, a, raw, .{ .allocate = .alloc_always });
+    const job = try record_reader.parseFromSliceLeaky(staging.Job, a, raw, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, &job.plan_digest, &ref.plan.plan_digest) or !std.mem.eql(u8, &job.plan.id, &ref.plan.plan_id)) return error.InvalidSqlRelationPersistence;
     const target = for (job.plan.targets) |candidate| {
         if (candidate.table.table_id == ref.table) break candidate;
@@ -200,7 +201,7 @@ fn resolve(backing: A, reader: anytype, metadata_group: u64, ref: Reference) !En
     const expected = (try reference(job.plan, job.plan_digest, target)) orelse return error.InvalidSqlRelationPersistence;
     if (!std.meta.eql(expected, ref)) return error.InvalidSqlRelationPersistence;
     const progress_raw = (try optional(reader, try staging.progressKey(&key, metadata_group, job.plan.id))) orelse return error.InvalidSqlRelationPersistence;
-    const progress = try std.json.parseFromSliceLeaky(staging.Progress, a, progress_raw, .{});
+    const progress = try record_reader.parseFromSliceLeaky(staging.Progress, a, progress_raw, .{});
     if (progress.state == .published or progress.state == .canceled) return error.InvalidSqlRelationPersistence;
     const initialized = try @import("target_images.zig").effectiveInitialized(a, reader, metadata_group, ref.plan, ref.table);
     if (initialized) |value| {
@@ -250,7 +251,7 @@ pub fn requireProjected(a: A, reader: anytype, metadata_group: u64, ref: Referen
     if (ref.initial_child) return error.InvalidSqlRelationPersistence;
     try requirePair(reader, metadata_group, ref);
     if (try optional(reader, try staging.nativeBindingKey(&key, metadata_group, ref.plan.plan_id, ref.table))) |raw| {
-        var parsed = try std.json.parseFromSlice(attestation.SignedBinding, a, raw, .{});
+        var parsed = try record_reader.parseFromSlice(attestation.SignedBinding, a, raw, .{});
         defer parsed.deinit();
         const proof = parsed.value;
         try proof.verify();

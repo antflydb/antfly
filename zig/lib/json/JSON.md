@@ -101,16 +101,15 @@ Rules:
 - `parseFromTokenSource*` stays a straight pass-through to `std.json`
 - small inputs and documents larger than the 32-bit index range use the scalar path
 - unsupported targets always fall back to `stdlib`
-- explicit `.simd` and large-slice `.auto` use the partial SIMD backend
+- explicit `.simd` and eligible large-slice `.auto` use the partial SIMD backend
 - typed objects containing dynamic `Value` fields reuse the outer structural
   index and quote cursor. The dynamic parser consumes exactly one field
-- automatic parsing with `ignore_unknown_fields` uses the scanner for escaped
-  inputs and explicit value-length limits. Plain inputs can use SIMD
+- automatic parsing with `ignore_unknown_fields` validates skipped escapes
+  and decoded names on SIMD. Explicit value-length limits retain the scanner
 - the SIMD path validates non-ASCII input as UTF-8 and uses the standard
   scanner at 128 levels of nesting to bound recursive parser stack use
-- auto typed selection stays on `stdlib` for types that contain custom
-  `jsonParse` subtrees, because the benchmarked partial SIMD path is slower
-  there
+- a `jsonParseFromSliceLeaky` hook can consume one indexed subtree. Opaque
+  scanner-only hooks retain the standard path where detected
 - when the custom backend cannot yet cover a case, it falls back internally to
   `std.json` rather than changing the external API
 
@@ -174,8 +173,7 @@ The first `zig build json-bench && ./zig-out/bin/json_bench` run on local
 - escaped-string-heavy payloads improved from near parity to a modest win on
   the auto backend, but string decoding is still an obvious remaining
   bottleneck
-- typed payloads that contain custom `jsonParse` subtrees should stay on
-  stdlib in auto mode; explicit `.simd` remains available but is slower there
+- the original custom hook benchmark used scanner-only `jsonParse` subtrees
 - ignored-unknown typed payloads regress on explicit `.simd` for both plain
   and escape-heavy inputs, pointing more at composite traversal/skip overhead
   than at escape decoding alone
@@ -186,3 +184,67 @@ The first `zig build json-bench && ./zig-out/bin/json_bench` run on local
 
 That is enough signal to justify the current architecture; further parser work
 should be driven by benchmark deltas rather than only by API coverage.
+
+The unconfigured slice functions select their parser at compile time
+when possible. In Debug, typed records and x86_64 dynamic trees use the
+standard scanner. AArch64 dynamic trees retain automatic dispatch. This
+keeps the second implementation out of Debug units that only need the
+scanner. `defaultSliceConfig(T)` reports this policy. Configured calls
+honor the supplied backend in all modes, so differential tests can force
+SIMD. Automatic dispatch starts at 512 bytes on x86_64 and 256 bytes on
+AArch64 unless `simd_min_input_len` overrides it.
+
+## Measuring JSON changes without the server
+
+From `zig/`, choose a Git commit with compatible generated OpenAPI types
+and JSON sources. Run a single comparison or the complete matrix with
+
+```sh
+python3 tools/measure_json_wire.py origin/main --quick --mode debug --operation corpus
+python3 tools/measure_json_wire.py origin/main --rounds 7
+```
+
+The standalone build uses Git, Zig and Python. Use the pinned Nix Zig on
+Linux. The **Zig JSON wire measurements** workflow runs on relevant parser,
+benchmark and generator changes. It also accepts a baseline SHA manually.
+Use `--summary report.md` to append comparison tables to a local report.
+
+Each JSON line compares two stripped native executables. The five
+operations separate migration overhead from changes to existing callers.
+
+| Operation | Reference and workload |
+|---|---|
+| `read` | Direct `std.json` versus the current default parser for admin requests, a response and a dynamic batch |
+| `existing` | The reference revision's `antfly-json` versus the same current reader, reused when running the matrix |
+| `write` | Four admin serializers through `std.json.Stringify` |
+| `corpus` | All OpenAI object types with field metadata and custom serializers, currently 337. Compile-time fixtures populate scalar optionals and use empty collections. Time is per record |
+| `components` | SIMD index construction with heap and fixed storage, then separate decoding on a prebuilt index for ordered and reversed fields, borrowed and copied strings, and escaped text |
+
+Reader fixtures check decoded fields before timing. Writer timings include
+allocation, hashing the bytes and freeing them. A checksum mismatch fails
+the run. Lower median nanoseconds per operation means higher throughput.
+
+Use `--quick` to reuse local outputs and skip the forced rebuild. Cached
+steps are labeled and excluded from compiler comparisons. By default,
+the first build uses an empty local cache with the global toolchain cache
+retained. The second forces recompilation by editing an options module
+with warm dependencies. This measures a one-shot rebuild, distinct from
+incremental watch mode. Each entry reports wrapper wall time, compiler
+duration and compiler peak RSS. The probes share `zig-out/bin/json-wire`,
+so run comparisons serially. The driver removes isolated caches on exit.
+
+These sizes include the benchmark driver and any standard library paths
+linked into that executable. They measure the marginal cost of using a
+backend in a small program. Avoid extrapolating them to server size or
+end-to-end HTTP latency.
+
+### Generated object writers
+
+The OpenAPI generator specializes simple objects with at least three
+fields and a strict optional property. It reuses the existing ordered
+field metadata to derive static offsets, prequoted ASCII keys and writer
+functions shared by field type. Nested values use the standard writer,
+including its escaping, number formatting and array handling. Required
+nullable properties retain explicit null. Strict optional nulls are
+omitted even if the writer would normally print them. Presence unions,
+composed schemas and names needing escaping keep their dedicated writers.

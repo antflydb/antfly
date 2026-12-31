@@ -17,6 +17,7 @@
 //! caller's native transaction and must commit with its ordinary apply marker.
 //! No age expiry: only explicit source-owner fencing authorizes reclamation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const completion = @import("transaction_completion.zig");
 const A = std.mem.Allocator;
 pub const Digest = [32]u8;
@@ -277,7 +278,7 @@ fn writeRecord(a: A, txn: anytype, root: Root, record: Record) !void {
 fn loadRecord(a: A, txn: anytype, root: Root, spec: Spec) !?std.json.Parsed(Envelope) {
     const raw = (try optionalGet(txn, &recordKey(root, spec.id()))) orelse return null;
     if (raw.len > max_record_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Envelope, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Envelope, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     errdefer parsed.deinit();
     try parsed.value.record.validate(root);
     const quota = try readQuota(txn, root);

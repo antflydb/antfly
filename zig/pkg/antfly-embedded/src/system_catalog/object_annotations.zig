@@ -17,6 +17,8 @@
 //! Directory evolution and annotation retirement belong to the containing
 //! native table transaction. Reads never initialize either persistent family.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const max_objects = 8192;
 pub const max_description_bytes = 1024 * 1024;
@@ -166,7 +168,7 @@ pub const State = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(State) {
         if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidCatalogRecord;
-        var parsed = try std.json.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.validate(a);
         return parsed;
@@ -265,7 +267,7 @@ pub fn prepareWithRenames(backing: A, table: u64, previous: ?State, definition_d
         object.* = .{ .id = id, .key = .{ .kind = declaration.key.kind, .name = try a.dupe(u8, declaration.key.name) }, .signature = declaration.signature, .declared_description_digest = digest };
     }
     for (old.objects) |object| if (!renamed_ids.contains(object.id) and !names.contains(try object.key.mapKey(a))) try retired.append(a, object.id);
-    std.mem.sort(Object, objects, {}, struct {
+    stable_sort.sort(Object, objects, {}, struct {
         fn less(_: void, left: Object, right: Object) bool {
             return left.id < right.id;
         }
@@ -300,7 +302,7 @@ pub const Annotation = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(Annotation) {
         if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidCatalogRecord;
-        var parsed = try std.json.parseFromSlice(Annotation, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Annotation, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.validate();
         return parsed;

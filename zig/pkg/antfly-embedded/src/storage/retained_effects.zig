@@ -984,11 +984,7 @@ pub const Capture = struct {
         defer alloc.free(keys);
         var iter = self.keys.keyIterator();
         for (keys) |*key| key.* = iter.next().?.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sort(keys);
         const values = try alloc.alloc(?[]const u8, keys.len);
         defer alloc.free(values);
         const timestamps = try alloc.alloc(u64, keys.len);

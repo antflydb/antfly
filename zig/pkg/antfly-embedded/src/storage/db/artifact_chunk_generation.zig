@@ -17,6 +17,7 @@
 //! artifact_chunk_staging and the ordered publication writer; these storage
 //! primitives alone do not grant publication authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const keys = @import("../internal_keys.zig");
 const publication = @import("artifact_publication.zig");
 const chunks = @import("artifact_chunk_manifest.zig");
@@ -556,7 +557,7 @@ pub fn captureInput(alloc: std.mem.Allocator, txn: anytype, supplied: []const u8
         var found = false;
         var windows: usize = 0;
         if (encoded) |bytes| {
-            var results = try std.json.parseFromSlice([]@import("inference_chunker").outputs.Result, alloc, bytes, .{});
+            var results = try record_reader.parseFromSlice([]@import("inference_chunker").outputs.Result, alloc, bytes, .{});
             defer results.deinit();
             for (results.value) |result| if (result.kind == .embedding and std.mem.eql(u8, result.name, "embedding")) {
                 windows += 1;

@@ -31,6 +31,8 @@
 //! (`artifact_id`, `status`, `dims`, ...) and internal routing fields
 //! (`_parent_doc_key`, `_artifact_range_id`, `_chunk`, ...) fail visibly.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 
 pub const artifacts_field = "_artifacts";
@@ -801,7 +803,7 @@ fn mappedFieldPresent(mapping: Mapping, document: std.json.Value) bool {
 }
 
 pub fn parseMapping(a: Allocator, canonical: []const u8) !Mapping {
-    return std.json.parseFromSliceLeaky(Mapping, a, canonical, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    return record_reader.parseFromSliceLeaky(Mapping, a, canonical, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidArtifactSeed,
     };
@@ -911,7 +913,7 @@ pub fn decodeSparseVectorAlloc(alloc: Allocator, value: std.json.Value) !SparseV
             try pairs.append(alloc, .{ .index = index, .weight = try jsonF32(entry.value_ptr.*) });
         }
     }
-    std.mem.sort(@TypeOf(pairs.items[0]), pairs.items, {}, struct {
+    stable_sort.sort(@TypeOf(pairs.items[0]), pairs.items, {}, struct {
         fn less(_: void, a: @TypeOf(pairs.items[0]), b: @TypeOf(pairs.items[0])) bool {
             return a.index < b.index;
         }
@@ -986,7 +988,7 @@ fn vectorUnit(entry: anytype) []const u8 {
 }
 
 fn sortUniqueChunkVectors(comptime T: type, entries: []T) !void {
-    std.mem.sort(T, entries, {}, struct {
+    stable_sort.sort(T, entries, {}, struct {
         fn less(_: void, lhs: T, rhs: T) bool {
             return switch (std.mem.order(u8, vectorUnit(lhs), vectorUnit(rhs))) {
                 .lt => true,
@@ -1223,7 +1225,7 @@ pub fn decodeChunkVectorsAlloc(alloc: Allocator, value: std.json.Value, expected
         }
         try out.append(alloc, .{ .chunk_id = chunk_id orelse return error.InvalidArtifactSeed, .window_index = window_index, .vector = vector });
     }
-    std.mem.sort(ChunkVector, out.items, {}, struct {
+    stable_sort.sort(ChunkVector, out.items, {}, struct {
         fn less(_: void, a: ChunkVector, b: ChunkVector) bool {
             if (a.chunk_id != b.chunk_id) return a.chunk_id < b.chunk_id;
             return (a.window_index orelse 0) < (b.window_index orelse 0);

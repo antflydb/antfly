@@ -17,6 +17,8 @@
 //! effects are stored once, separately from compact progress. Reservation and
 //! its cancellation grant no physical owner publication or deletion authority.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const manifests = @import("manifest.zig");
 pub const physical = @import("physical.zig");
@@ -227,7 +229,7 @@ pub const Prepared = struct {
 /// epoch. Read just its explicit mode; immutable manifest validation owns the
 /// full schema contract. Legacy reserved-job cancellation needs no new marker.
 pub fn documentSource(a: A, root: local.common_topology_records.TableRecord) !bool {
-    var mode = try std.json.parseFromSlice(struct { storage_mode: enum { document, relational } = .document }, a, if (root.schema_json.len == 0) "{}" else root.schema_json, .{ .ignore_unknown_fields = true });
+    var mode = try record_reader.parseFromSlice(struct { storage_mode: enum { document, relational } = .document }, a, if (root.schema_json.len == 0) "{}" else root.schema_json, .{ .ignore_unknown_fields = true });
     defer mode.deinit();
     return mode.value.storage_mode == .document;
 }
@@ -283,7 +285,7 @@ pub const Input = struct {
         if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
         var owned: manifests.Owned = .{ .arena = std.heap.ArenaAllocator.init(backing), .value = undefined };
         errdefer owned.arena.deinit();
-        const command = try std.json.parseFromSliceLeaky(Command, owned.arena.allocator(), bytes, .{ .allocate = .alloc_always });
+        const command = try record_reader.parseFromSliceLeaky(Command, owned.arena.allocator(), bytes, .{ .allocate = .alloc_always });
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(bytes, &digest, .{});
         switch (command) {
@@ -329,7 +331,7 @@ pub fn participantTables(a: A, value: manifests.Manifest) ![]u64 {
     for (value.external_parents) |parent| try result.append(a, parent.table.table_id);
     for (value.view_backings) |item| try result.append(a, item.table.table_id);
     if (result.items.len > max_tables) return error.InvalidCatalogRecord;
-    std.mem.sort(u64, result.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, result.items, {}, std.sort.asc(u64));
     for (result.items, 0..) |table, i| if (table == 0 or (i != 0 and result.items[i - 1] == table)) return error.InvalidCatalogRecord;
     return result.toOwnedSlice(a);
 }
@@ -787,7 +789,7 @@ pub fn verifyPhysical(backing: A, reader: anytype, value: Head, manifest: manife
     defer region.deinit();
     const a = region.allocator();
     var buffer: [256]u8 = undefined;
-    const plan = try std.json.parseFromSliceLeaky(@import("../../fk_generation_publication.zig").Plan, a, try reader.get(try physical.key(&buffer, value.lookup, .plan, 0, .source_fenced)), .{ .allocate = .alloc_always });
+    const plan = try record_reader.parseFromSliceLeaky(@import("../../fk_generation_publication.zig").Plan, a, try reader.get(try physical.key(&buffer, value.lookup, .plan, 0, .source_fenced)), .{ .allocate = .alloc_always });
     const prepared = try physical.prepare(a, backing, plan);
     try physical.requireManifest(backing, value.lookup, prepared, manifest);
     if (!std.meta.eql(prepared.summary, state.summary)) return error.InvalidCatalogRecord;

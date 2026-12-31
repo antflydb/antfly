@@ -20,6 +20,8 @@ const api = @import("db.zig");
 const catalog = @import("tables.zig");
 const protected = @import("protected_tables.zig");
 const std = h.std;
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Slice = h.capi.Slice;
 const Buffer = h.capi.Buffer;
 const Code = h.capi.ErrorCode;
@@ -200,7 +202,7 @@ pub fn antfly_db_protected_select_decrypted_json(ptr: ?*anyopaque, name: Slice, 
 fn select(root: *h.Handle, name: []const u8, proof: []const u8, sql: []const u8, params: []const u8, decrypt: bool, out: *Buffer) !void {
     const t = try catalog.getProtected(root, name);
     if (t != .relational) return error.UnsupportedProtectedSql;
-    var args = try std.json.parseFromSlice([]const std.json.Value, root.alloc, if (params.len == 0) "[]" else params, .{});
+    var args = try record_reader.parseFromSlice([]const std.json.Value, root.alloc, if (params.len == 0) "[]" else params, .{});
     defer args.deinit();
     var result = if (decrypt)
         try t.relational.queryProtected(root.alloc, proof, sql, args.value)
@@ -340,7 +342,7 @@ pub fn antfly_db_protected_rewrap_key(ptr: ?*anyopaque, name: Slice, operator_se
 fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
     if (request.len > 4096) return error.InvalidArgument;
     const Request = struct { scope: catalog.RotationScope, key_id: []const u8, cancel: bool = false };
-    const parsed = try std.json.parseFromSlice(Request, root.alloc, request, .{});
+    const parsed = try record_reader.parseFromSlice(Request, root.alloc, request, .{});
     defer parsed.deinit();
     const changed = try catalog.rewrapProtected(root, name, secret, parsed.value.scope, parsed.value.key_id, parsed.value.cancel);
     out.* = try api.stringifyJson(changed);
@@ -396,7 +398,7 @@ fn pendingMigrations(root: *h.Handle, secret: []const u8, out: *Buffer) !void {
             .stage_id = try std.fmt.allocPrint(a, "{x}", .{&job.stage}),
         });
     }
-    std.mem.sort(Item, items.items, {}, Item.less);
+    stable_sort.sort(Item, items.items, {}, Item.less);
     out.* = try api.stringifyJson(items.items);
 }
 
@@ -448,7 +450,7 @@ pub fn antfly_db_protected_rekey_field(ptr: ?*anyopaque, name: Slice, operator_s
 fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
     const operation = @import("field_rekey.zig");
     if (request.len > 4096) return error.InvalidArgument;
-    const parsed = try std.json.parseFromSlice(operation.Request, root.alloc, request, .{ .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(operation.Request, root.alloc, request, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     out.* = try api.stringifyJson(try operation.advance(root, name, secret, parsed.value));
 }

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const metadata_table_manager = @import("../metadata/catalog.zig");
 pub const schema_mod = @import("../schema/mod.zig");
 pub const full_text_indexes = @import("full_text_indexes.zig");
@@ -212,7 +213,7 @@ pub fn schemaDerivedAlgebraicIndexValueAlloc(
         try derived.object.put(alloc, "aggregates", .{ .array = canonical });
         try derived.object.put(alloc, "materializations", .{ .array = canonical });
         const config_contract = @import("../storage/db/algebraic/index_config.zig");
-        var effective = try std.json.parseFromValue(config_contract.Config, alloc, derived, .{ .ignore_unknown_fields = true });
+        var effective = try record_reader.parseFromValue(config_contract.Config, alloc, derived, .{ .ignore_unknown_fields = true });
         defer effective.deinit();
         config_contract.validateConfig(effective.value) catch return error.InvalidCreateTableRequest;
     }

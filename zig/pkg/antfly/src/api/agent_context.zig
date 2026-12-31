@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const api = @import("antfly_metadata_openapi");
 const g = @import("antfly_generating");
 const time = @import("antfly_platform").time;
@@ -66,8 +67,9 @@ pub fn prepareWithSources(a: std.mem.Allocator, runner: anytype, config: api.Age
         .summary_model = result.event.summary_model,
         .latency_ms = (time.monotonicNs() -| started) / std.time.ns_per_ms,
     }, .{ .emit_null_optional_fields = false });
-    const event = try std.json.parseFromSlice(api.AgentContextEvent, a, encoded, .{});
-    return .{ .messages = result.messages, .next = result.next, .event = event.value };
+    // The encoded event and prepared messages share the caller's request arena.
+    const event = try ant_json.openApi.parseFromSliceLeaky(api.AgentContextEvent, a, encoded, .{ .allocate = .alloc_if_needed });
+    return .{ .messages = result.messages, .next = result.next, .event = event };
 }
 
 /// Completed retrieval/research evidence remains data, with a separate live
@@ -154,7 +156,7 @@ fn toolSources(a: std.mem.Allocator, messages: []const g.ChatMessage) ![]const c
     var bindings: std.ArrayListUnmanaged(context.SourceBinding) = .empty;
     for (messages) |message| {
         if (message.role != .tool or message.tool_call_id == null or message.content == null or message.content.? != .text) continue;
-        const payload = std.json.parseFromSliceLeaky(std.json.Value, a, message.content.?.text, .{}) catch continue;
+        const payload = ant_json.parseFromSliceLeaky(std.json.Value, a, message.content.?.text, .{}) catch continue;
         if (payload != .object) continue;
         var ids = SourceIds{};
         if (payload.object.get("hits")) |hits| if (hits == .array) for (hits.array.items) |hit| {

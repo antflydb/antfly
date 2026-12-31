@@ -18,6 +18,7 @@
 //! Forward membership proves each required key; reverse counts reject extras.
 //! This checks admission/cancellation custody, not physical deletion authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ledger = @import("ledger.zig");
 const wire = @import("wire.zig");
 
@@ -310,7 +311,7 @@ pub fn verifyDirectory(backing: std.mem.Allocator, reader: anytype, group: u64, 
                 const a = region.allocator();
                 const local = @import("antfly_local_sources");
                 const storage = @import("../../../system_catalog/storage.zig");
-                const resource = try std.json.parseFromSliceLeaky(local.system_catalog_domain.Resource, a, row.value, .{});
+                const resource = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.Resource, a, row.value, .{});
                 if ((resource.kind != .routine and resource.kind != .cast) or !std.mem.eql(u8, row.key, try storage.recordKeyAlloc(a, group, resource.kind, resource.id))) return error.InvalidScopeRetirement;
                 var dependencies = try local.sql_catalog.callable_dependencies.Set.init(a, resource);
                 defer dependencies.deinit(a);
@@ -385,7 +386,7 @@ const RetiredColumnCache = struct {
             const local = @import("antfly_local_sources");
             const Image = struct { dependencies: []const struct { kind: local.system_catalog_domain.Kind, id: u64, action: enum { retire, rewrite, hold }, schema_after: ?[]const u8 = null } = &.{} };
             var buffer: [320]u8 = undefined;
-            const image = try std.json.parseFromSliceLeaky(Image, a, try reader.get(try ledger.key(&buffer, lookup, .manifest)), .{ .ignore_unknown_fields = true });
+            const image = try record_reader.parseFromSliceLeaky(Image, a, try reader.get(try ledger.key(&buffer, lookup, .manifest)), .{ .ignore_unknown_fields = true });
             for (image.dependencies) |dependency| if (dependency.action == .rewrite) {
                 if (dependency.kind != .table or dependency.schema_after == null) return error.InvalidScopeRetirement;
                 var scratch = std.heap.ArenaAllocator.init(self.arena.child_allocator);

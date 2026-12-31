@@ -16,6 +16,7 @@
 //! Same canonical definition binding used by SQL preparation and the native
 //! metadata writer. Runtime readiness belongs to retained physical owners.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const policy = @import("sql_view_requirements.zig");
 const required = @import("../common/sql_view_index_requirement.zig");
 const configs = @import("../api/table_index_config.zig");
@@ -26,7 +27,7 @@ pub const Requirement = required.Requirement;
 /// property's coincidentally equal name is data, never an admission marker.
 pub fn usesSchemaDeclaration(a: std.mem.Allocator, schema_json: []const u8) !bool {
     const Header = struct { document_sql_columns: ?[]const std.json.Value = null, sql_view_requirements: ?[]const std.json.Value = null };
-    var header = try std.json.parseFromSlice(Header, a, schema_json, .{ .ignore_unknown_fields = true });
+    var header = try record_reader.parseFromSlice(Header, a, schema_json, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     return (header.value.document_sql_columns != null and header.value.document_sql_columns.?.len != 0) or
         (header.value.sql_view_requirements != null and header.value.sql_view_requirements.?.len != 0);
@@ -35,7 +36,7 @@ pub fn usesSchemaDeclaration(a: std.mem.Allocator, schema_json: []const u8) !boo
 pub fn capture(a: std.mem.Allocator, schema_json: []const u8, indexes_json: []const u8, source_database: []const u8, source_namespace: []const u8, view_database: []const u8, view_namespace: []const u8, view_name: []const u8) ![]const Requirement {
     if (!std.mem.eql(u8, source_database, view_database) or !std.mem.eql(u8, source_namespace, view_namespace)) return &.{};
     const Header = struct { storage_mode: ?[]const u8 = null, sql_view_requirements: ?std.json.Value = null };
-    var header = try std.json.parseFromSlice(Header, a, schema_json, .{ .ignore_unknown_fields = true });
+    var header = try record_reader.parseFromSlice(Header, a, schema_json, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     const authored = header.value.sql_view_requirements orelse return &.{};
     var declarations = try policy.parseValue(a, authored);

@@ -16,6 +16,7 @@
 //! Transactional handoff from current voter approvals to the retained
 //! post-quantum checkpoint floor. Each approval is one bounded command.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const policy = @import("managed_checkpoint_policy.zig");
 const activation = @import("../raft/transport/managed_checkpoint_activation.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
@@ -108,7 +109,7 @@ fn intentKey(buf: []u8, metadata_group: u64, group: u64) ![]const u8 {
 pub fn readIntent(a: A, txn: anytype, metadata_group: u64, data_group: u64) !?activation.Cut {
     var buf: [112]u8 = undefined;
     const raw = (try optional(txn, try intentKey(&buf, metadata_group, data_group))) orelse return null;
-    var parsed = try std.json.parseFromSlice(activation.Cut, a, raw, .{});
+    var parsed = try record_reader.parseFromSlice(activation.Cut, a, raw, .{});
     defer parsed.deinit();
     const cut = parsed.value;
     _ = try cut.encode();
@@ -220,7 +221,7 @@ pub fn decodeSnapshotRow(a: A, metadata_group: u64, row_key: []const u8, value: 
         return .{ .group = group, .intent_cluster = null };
     }
 
-    var parsed = try std.json.parseFromSlice(activation.Cut, a, value, .{});
+    var parsed = try record_reader.parseFromSlice(activation.Cut, a, value, .{});
     defer parsed.deinit();
     const cut = parsed.value;
     _ = try cut.encode();

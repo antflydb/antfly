@@ -16,13 +16,14 @@
 //! Private attachment metadata on the existing durable schema boundary. These
 //! functions neither grant execution authority nor import routine bodies.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const triggers = @import("../system_catalog/triggers.zig");
 const A = std.mem.Allocator;
 pub const field = "sql_triggers";
 pub fn parseValue(a: A, value: std.json.Value) !std.json.Parsed(triggers.State) {
     const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(bytes);
-    var parsed = std.json.parseFromSlice(triggers.State, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerDefinition;
+    var parsed = record_reader.parseFromSlice(triggers.State, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerDefinition;
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

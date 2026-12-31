@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
 const schema_mod = @import("antfly_local_sources").schema_mod;
 
@@ -364,7 +365,7 @@ pub fn scanSqlControlPromotionsAlloc(alloc: std.mem.Allocator, io: std.Io, root_
         else => return err,
     };
     defer alloc.free(bytes);
-    var parsed = try std.json.parseFromSlice([]const sql_package.Promotion, alloc, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice([]const sql_package.Promotion, alloc, bytes, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value.len > sql_package.max_versions) return error.SqlProgramLimitExceeded;
     const requests = try alloc.alloc(sql_package.Promotion, parsed.value.len);
@@ -1315,7 +1316,7 @@ pub fn planManifestOnlyInstallAlloc(
 }
 
 pub fn parsePackageManifestAlloc(alloc: std.mem.Allocator, json: []const u8) !std.json.Parsed(PackageManifest) {
-    var parsed = try std.json.parseFromSlice(PackageManifest, alloc, json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(PackageManifest, alloc, json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

@@ -164,11 +164,7 @@ pub const Overlay = struct {
             const ids = try a.alloc([]const u8, self.rows.count());
             var it = self.rows.keyIterator();
             for (ids) |*id| id.* = it.next().?.*;
-            std.mem.sort([]const u8, ids, {}, struct {
-                fn less(_: void, l: []const u8, r: []const u8) bool {
-                    return std.mem.lessThan(u8, l, r);
-                }
-            }.less);
+            @import("sort_strings.zig").sort(ids);
             var start: usize = 0;
             while (start < ids.len) {
                 var end = start + 1;
@@ -243,11 +239,7 @@ pub const Overlay = struct {
         const ids = try scratch.alloc([]const u8, self.rows.count());
         var iterator = self.rows.keyIterator();
         for (ids) |*id| id.* = iterator.next().?.*;
-        std.mem.sort([]const u8, ids, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.less);
+        @import("sort_strings.zig").sort(ids);
         for (ids) |id| {
             try context.ensureActive();
             try builder.appendSourceDoc(.{ .key = id, .root = self.rows.get(id).?, .stored_data = "", .typed_source = null });

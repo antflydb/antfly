@@ -22,6 +22,7 @@ const materialized_sources = @import("materialized_sources.zig");
 const document_child_range_outbox = @import("document_child_range_outbox.zig");
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 const replication_contract = @import("replication_contract.zig");
 
@@ -224,6 +225,9 @@ pub const AsyncContext = struct {
     // holding apply exclusive; every catalog-sensitive lease revalidates it
     // after admission.
     portable_runtime_activation_pending: std.atomic.Value(bool) = .init(false),
+    /// A restore drain owns projection of producer appends for this root,
+    /// including callbacks that reach it through a detached runtime.
+    restore_drain_owns_projection: std.atomic.Value(bool) = .init(false),
     /// Stable notification shared by TTL callbacks and the resident hot-standby owner.
     primary_replication_outbox_pending: std.atomic.Value(bool) = .init(false),
     primary_replication_append_pending: std.atomic.Value(bool) = .init(false),
@@ -1775,7 +1779,7 @@ pub const DocumentExtractionPreviousState = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const saved = std.json.parseFromSliceLeaky(Inventory, a, state, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        const saved = record_reader.parseFromSliceLeaky(Inventory, a, state, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidDocumentExtractionState,
         };

@@ -17,6 +17,7 @@
 //! Keep only bounded provenance. Accepted artifact bytes and dependency
 //! receipts retain their existing ownership and publication semantics.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const pubn = @import("artifact_publication.zig");
 const types = @import("types.zig");
 const prefix = "\x00\x00__metadata__:dag-output-inspection/v1:";
@@ -62,7 +63,7 @@ const Record = struct {
         if (raw.len > 2048) return error.ArtifactCatalogCorrupt;
         var buffer: [8192]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-        return std.json.parseFromSliceLeaky(Record, fixed.allocator(), raw, .{}) catch return error.ArtifactCatalogCorrupt;
+        return record_reader.parseFromSliceLeaky(Record, fixed.allocator(), raw, .{}) catch return error.ArtifactCatalogCorrupt;
     }
 };
 

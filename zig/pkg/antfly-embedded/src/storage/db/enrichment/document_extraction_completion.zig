@@ -16,6 +16,7 @@
 //! Publication convergence is independent of successful OCR coverage. A PDF
 //! may publish usable embedded text while some pages still need inference.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 /// A successful chunker can emit no keys. Remember the child definition
 /// alongside the extraction even in that case. The name borrows the plan,
@@ -62,7 +63,7 @@ pub const ChunkReceipt = struct {
     }
 
     pub fn read(a: std.mem.Allocator, state: []const u8) !std.json.Parsed(Header) {
-        return std.json.parseFromSlice(Header, a, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        return record_reader.parseFromSlice(Header, a, state, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidDocumentExtractionState,
         };
@@ -200,7 +201,7 @@ pub const ManifestHeader = struct {
 };
 
 pub fn parseHeader(alloc: std.mem.Allocator, manifest: []const u8) !std.json.Parsed(ManifestHeader) {
-    return std.json.parseFromSlice(ManifestHeader, alloc, manifest, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    return record_reader.parseFromSlice(ManifestHeader, alloc, manifest, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionManifest,
     };
@@ -210,7 +211,7 @@ pub fn parseHeader(alloc: std.mem.Allocator, manifest: []const u8) !std.json.Par
 /// ordinary replacement restart the generation at one.
 pub fn previousGeneration(a: std.mem.Allocator, manifest: ?[]const u8) !u64 {
     const raw = manifest orelse return 0;
-    const parsed = std.json.parseFromSlice(struct { generation: u64 = 0 }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(struct { generation: u64 = 0 }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.SyntaxError, error.UnexpectedEndOfInput => return 0,
         else => return error.InvalidDocumentExtractionManifest,
@@ -270,7 +271,7 @@ pub fn reusableHeader(alloc: std.mem.Allocator, h: *const ManifestHeader, manife
     if (!std.mem.eql(u8, h.source_fingerprint, fingerprint)) return false;
     // Decode execution evidence only on this uncommon path.
     const Binding = struct { execution: ?std.json.Value = null };
-    var binding = try std.json.parseFromSlice(Binding, alloc, manifest, .{ .ignore_unknown_fields = true });
+    var binding = try record_reader.parseFromSlice(Binding, alloc, manifest, .{ .ignore_unknown_fields = true });
     defer binding.deinit();
     const stored = binding.value.execution orelse return terminal_execution.?.len == 0;
     if (terminal_execution.?.len == 0) return false;
@@ -512,7 +513,7 @@ pub fn repairStateMatches(a: std.mem.Allocator, state: ?[]const u8, fingerprint:
         unit_keys: ArrayLength = .{},
         unit_descriptors: []const struct { fingerprint: []const u8 = "" } = &.{},
     };
-    const header = try std.json.parseFromSlice(Header, a, state orelse return false, .{ .ignore_unknown_fields = true });
+    const header = try record_reader.parseFromSlice(Header, a, state orelse return false, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     const h = header.value;
     if (h.children_pending or pages == 0 or h.unit_keys.len != pages or h.unit_descriptors.len != pages or
@@ -560,7 +561,7 @@ pub fn retainedOcrRoute(a: std.mem.Allocator, state: ?[]const u8, manifest: ?[]c
         unit_keys: ArrayLength = .{},
         unit_descriptors: ArrayLength = .{},
     };
-    const stored = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const stored = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };

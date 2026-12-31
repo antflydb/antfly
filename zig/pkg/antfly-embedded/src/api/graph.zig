@@ -15,6 +15,8 @@
 
 const relationship_filter = @import("../graph/relationship_filter.zig");
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const CancellationToken = @import("antfly_cancellation").CancellationToken;
 pub const db_mod = struct {
     pub const types = @import("../storage/db/types.zig");
@@ -39,6 +41,18 @@ pub const GraphIndexIdentity = struct {
         return self.incarnation != 0 and self.config_hash != 0;
     }
 
+    /// Direct reads and the implicit _hierarchy index can be unbound.
+    /// A catalog binding must carry both parts of the producer identity.
+    pub fn validateOptional(self: @This()) !void {
+        if (!self.eql(.{}) and !self.valid()) return error.InvalidQueryRequest;
+    }
+
+    pub fn fence(self: @This(), index_name: []const u8) !?db_mod.types.IndexAliasFence {
+        try self.validateOptional();
+        if (!self.valid()) return null;
+        return .{ .name = index_name, .incarnation = self.incarnation, .config_hash = self.config_hash };
+    }
+
     pub fn eql(self: @This(), other: @This()) bool {
         return self.incarnation == other.incarnation and self.config_hash == other.config_hash;
     }
@@ -53,6 +67,7 @@ pub fn executionDeadlineFromTimeoutMs(timeout_ms: ?u32) ?u64 {
 pub const GraphExpandRequest = struct {
     name: []u8,
     index_name: []u8,
+    index_identity: GraphIndexIdentity = .{},
     frontier: []GraphFrontierItem,
     exclude_nodes: []GraphNodeIdentity,
     exclude_edges: [][]u8,
@@ -306,6 +321,7 @@ pub const GraphEdgesRequest = struct {
     artifact_scope: ?ArtifactScope = null,
     artifact_scope_owned: bool = false,
     index_name: []u8,
+    index_identity: GraphIndexIdentity = .{},
     key: []u8,
     keys: [][]const u8 = &.{},
     resume_cursor: ?graph_mod.EdgeScanCursor = null,
@@ -386,6 +402,7 @@ pub const GraphExpansion = struct {
 pub const GraphExpandRequestJson = struct {
     name: []const u8,
     index_name: []const u8,
+    index_identity: GraphIndexIdentity = .{},
     frontier: []const GraphFrontierItemJson,
     exclude_nodes: []const GraphNodeIdentityJson = &.{},
     exclude_edges: []const []const u8 = &.{},
@@ -499,6 +516,7 @@ pub const GraphHydrateResponseJson = struct {
 pub const GraphEdgesRequestJson = struct {
     _artifact_scope: ?GraphEdgesRequest.ArtifactScope = null,
     index_name: []const u8,
+    index_identity: GraphIndexIdentity = .{},
     key: []const u8,
     keys: ?[]const []const u8 = null,
     resume_cursor: ?graph_mod.EdgeScanCursor = null,
@@ -544,7 +562,7 @@ pub fn jsonStringifyAlloc(alloc: std.mem.Allocator, value: anytype) ![]u8 {
 }
 
 pub fn parseGraphHydrateRequest(alloc: std.mem.Allocator, body: []const u8) !GraphHydrateRequest {
-    var parsed = try std.json.parseFromSlice(GraphHydrateRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphHydrateRequestJson, alloc, body, .{});
     defer parsed.deinit();
     const probing = parsed.value.incoming_index_name.len != 0;
     if (probing and (parsed.value.incoming_ttl_now_ns == null or parsed.value.incoming_max_scanned_rows == null))
@@ -640,12 +658,13 @@ pub fn identityGenerationFromResolvedFilterEnvelope(
 }
 
 pub fn parseGraphEdgesRequest(alloc: std.mem.Allocator, body: []const u8) !GraphEdgesRequest {
-    var parsed = try std.json.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
     defer parsed.deinit();
     return graphEdgesRequestFromJson(alloc, parsed.value);
 }
 
 pub fn graphEdgesRequestFromJson(alloc: std.mem.Allocator, input: GraphEdgesRequestJson) !GraphEdgesRequest {
+    try input.index_identity.validateOptional();
     const requested_keys = input.keys orelse &.{};
     if (requested_keys.len > 64 or (requested_keys.len != 0 and !std.mem.eql(u8, input.key, requested_keys[0]))) return error.InvalidQueryRequest;
     var key_bytes: usize = 0;
@@ -683,6 +702,7 @@ pub fn graphEdgesRequestFromJson(alloc: std.mem.Allocator, input: GraphEdgesRequ
         .artifact_scope = scope,
         .artifact_scope_owned = scope != null,
         .index_name = index_name,
+        .index_identity = input.index_identity,
         .key = key,
         .keys = keys,
         .resume_cursor = continuation,
@@ -709,6 +729,18 @@ pub fn graphEdgesRequestFromJson(alloc: std.mem.Allocator, input: GraphEdgesRequ
 // Capacity exhaustion returns a complete prefix and charges the unsuccessful
 // key's scans too; the coordinator can continue with a single-key read.
 pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIndex, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
+    if (req.physical_scan_observation) |observed| observed.* = 0;
+    var context = if (req.allow_partial_keys and req.keys.len != 0)
+        try index.beginEdgeReadContextWithProof(req.direction)
+    else
+        try index.beginEdgeReadContext(req.direction);
+    defer context.deinit();
+    return readGraphEdgesInContext(alloc, &context, req, now_ns);
+}
+
+/// Scalar, batch and continuation calls consume one already acquired cut.
+pub fn readGraphEdgesInContext(alloc: std.mem.Allocator, read_context: *graph_mod.GraphIndex.EdgeReadContext, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
+    if (read_context.direction != req.direction) return error.InvalidQueryRequest;
     var scanned: usize = 0;
     defer if (req.physical_scan_observation) |observed| {
         observed.* = scanned;
@@ -716,7 +748,7 @@ pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIn
     try validateGraphEdgesReadLimits(req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
     if (req.resume_cursor != null and (req.keys.len != 1 or !req.allow_partial_keys)) return error.InvalidQueryRequest;
     if (req.keys.len == 0) {
-        const result = try index.getEdgesByTypesBoundedWithStatsAtCounted(alloc, req.key, req.edge_types, req.direction, req.max_edges, req.max_owned_bytes, req.max_scanned_rows, now_ns, &scanned);
+        const result = try read_context.getBounded(alloc, req.key, req.edge_types, req.max_edges, req.max_owned_bytes, req.max_scanned_rows, now_ns, &scanned);
         return .{ .edges = result.edges, .scanned_rows = @intCast(result.scanned_rows) };
     }
     if (req.keys.len > 64 or !std.mem.eql(u8, req.key, req.keys[0])) return error.InvalidQueryRequest;
@@ -736,8 +768,6 @@ pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIn
     try scans.ensureTotalCapacity(alloc, req.keys.len);
     offsets.appendAssumeCapacity(0);
     var owned_bytes: usize = 0;
-    var read_context = if (req.allow_partial_keys) try index.beginEdgeReadContextWithProof(req.direction) else try index.beginEdgeReadContext(req.direction);
-    defer read_context.deinit();
     if (req.resume_cursor) |cursor| try read_context.validateContinuation(cursor);
     const partial_supported = req.allow_partial_keys and read_context.read_generation != null;
     var partial_key: ?u32 = null;
@@ -1099,11 +1129,17 @@ pub fn frontierItemToSearchRequest(
         },
     };
 
+    // The query owns index_name. The fence borrows it through execution.
+    const fences: []const db_mod.types.IndexAliasFence = if (try req.index_identity.fence(index_name)) |binding|
+        try alloc.dupe(db_mod.types.IndexAliasFence, &.{binding})
+    else
+        &.{};
     var limits = req.work_limits orelse @import("../graph/work_budget.zig").Limits{};
     limits.max_explored_edges = @min(limits.max_explored_edges, req.max_scanned_rows);
     return .{
         .query = .{ .match_all = {} },
         .graph_queries = graph_queries,
+        .index_alias_fences = fences,
         .graph_ttl_now_ns = req.ttl_now_ns,
         .graph_execution_limits = limits,
         .graph_physical_scan_observation = req.physical_scan_observation,
@@ -1149,6 +1185,7 @@ pub fn parseGraphTensorAccessPathAlloc(
 }
 
 pub fn freeExpandSearchRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) void {
+    if (req.index_alias_fences.len != 0) alloc.free(req.index_alias_fences);
     for (req.graph_queries) |graph_query| {
         alloc.free(@constCast(graph_query.name));
         alloc.free(@constCast(graph_query.query.index_name));
@@ -1262,8 +1299,9 @@ pub fn freeGraphMetricReads(
 }
 
 pub fn parseGraphExpandRequest(alloc: std.mem.Allocator, body: []const u8) !GraphExpandRequest {
-    var parsed = try std.json.parseFromSlice(GraphExpandRequestJson, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(GraphExpandRequestJson, alloc, body, .{});
     defer parsed.deinit();
+    try parsed.value.index_identity.validateOptional();
     if (parsed.value.work_limits) |limits| try limits.validate();
     const max_scanned_rows = parsed.value.max_scanned_rows;
     if (max_scanned_rows == 0 or max_scanned_rows > graph_pattern_mod.default_max_explored_edges)
@@ -1350,6 +1388,7 @@ pub fn parseGraphExpandRequest(alloc: std.mem.Allocator, body: []const u8) !Grap
     const out = GraphExpandRequest{
         .name = name,
         .index_name = index_name,
+        .index_identity = parsed.value.index_identity,
         .frontier = frontier,
         .exclude_nodes = exclude_nodes,
         .exclude_edges = exclude_edges,
@@ -1659,7 +1698,7 @@ pub fn dupKeys(alloc: std.mem.Allocator, keys: []const []const u8) ![][]u8 {
 pub fn dupSortedUniqueKeys(alloc: std.mem.Allocator, keys: []const []const u8) ![][]u8 {
     if (keys.len == 0) return &.{};
     var out = try dupKeys(alloc, keys);
-    std.mem.sort([]u8, out, {}, stringSliceLessThan);
+    stable_sort.sort([]u8, out, {}, stringSliceLessThan);
 
     var write: usize = 0;
     for (out, 0..) |key, read| {

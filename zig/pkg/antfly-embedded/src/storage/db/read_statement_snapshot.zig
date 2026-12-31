@@ -16,8 +16,14 @@
 //! Owner-local retained visibility cut. It never crosses the native boundary.
 const Source = @import("read_session_source_types").types;
 pub const Graph = struct {
+    owner: *Source.GraphReadOwner,
     read: Source.graph_types.GraphIndex.RetainedEdgeRead,
     proof: @import("read_session_types").types.graph_snapshot.Proof,
+
+    pub fn deinit(self: *@This()) void {
+        self.read.deinit();
+        self.owner.release();
+    }
 };
 pub const Implementation = struct {
     read_at_ns: u64 = 0,
@@ -38,7 +44,7 @@ pub const Implementation = struct {
     pub fn deinit(self: *@This()) void {
         if (self.indexes) |*indexes| indexes.deinit();
         self.read.abort();
-        for (self.graphs) |*graph| graph.read.deinit();
+        for (self.graphs) |*graph| graph.deinit();
         if (self.graph_allocator) |alloc| alloc.free(self.graphs);
         if (self.row_policy_lease) |*lease| lease.release();
         self.* = undefined;

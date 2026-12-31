@@ -15,6 +15,7 @@
 
 //! Route an explicitly identified managed CREATE through durable metadata.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const domain = local.system_catalog_domain;
@@ -91,7 +92,7 @@ pub fn execute(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authenti
             else => return err,
         };
         defer a.free(progress_bytes);
-        const progress = std.json.parseFromSlice(birth.AdvanceProgress, a, progress_bytes, .{}) catch return error.SqlMutationOutcomeUnknown;
+        const progress = record_reader.parseFromSlice(birth.AdvanceProgress, a, progress_bytes, .{}) catch return error.SqlMutationOutcomeUnknown;
         defer progress.deinit();
         const status = progress.value.enrollment;
         if (!std.mem.eql(u8, &status.policy_id, &policy.id) or status.table_id != policy.table_id or

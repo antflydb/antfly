@@ -18,6 +18,7 @@
 //! hash, timestamp and source schema identity belong to the complete primary
 //! row. Physical addressing uses an immutable index-local layout.
 const std = @import("std");
+const stable_sort = @import("../../../../common/stable_sort.zig");
 const schema = @import("../../../schema.zig");
 const named_types = @import("../../../../system_catalog/named_types.zig");
 const native = @import("../../../relational_index.zig");
@@ -137,7 +138,7 @@ pub const Plan = struct {
             const parent = schema.namedType(source_table, id) orelse return error.InvalidSchema;
             try type_records.append(alloc, parent.*);
         }
-        std.mem.sort(named_types.Record, type_records.items, {}, struct {
+        stable_sort.sort(named_types.Record, type_records.items, {}, struct {
             fn less(_: void, left: named_types.Record, right: named_types.Record) bool {
                 return left.identity.id < right.identity.id;
             }

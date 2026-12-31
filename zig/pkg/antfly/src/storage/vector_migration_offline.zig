@@ -17,6 +17,8 @@
 //! regular file under an exclusive generation lease, recording a durable byte
 //! cursor; then use the same source conversion/verifier as online migration.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const db = @import("antfly_local_sources").storage_db_db;
 const contract = @import("antfly_local_sources").common_vector_migration;
 const files = @import("../common/migration_files.zig");
@@ -62,7 +64,7 @@ fn boundary(point: Boundary) !void {
 fn readJson(comptime T: type, alloc: Allocator, io: std.Io, path: []const u8) !std.json.Parsed(T) {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024 * 1024));
     defer alloc.free(bytes);
-    return try std.json.parseFromSlice(T, alloc, bytes, .{ .allocate = .alloc_always });
+    return try record_reader.parseFromSlice(T, alloc, bytes, .{ .allocate = .alloc_always });
 }
 fn save(alloc: Allocator, io: std.Io, path: []const u8, value: anytype) !void {
     const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
@@ -94,7 +96,7 @@ fn inventory(alloc: Allocator, io: std.Io, root: []const u8) ![]Entry {
         const stat = try dir.statFile(io, entry.path, .{});
         try result.append(alloc, .{ .path = try alloc.dupe(u8, entry.path), .size = stat.size });
     }
-    std.mem.sort(Entry, result.items, {}, struct {
+    stable_sort.sort(Entry, result.items, {}, struct {
         fn less(_: void, a: Entry, b: Entry) bool {
             return std.mem.lessThan(u8, a.path, b.path);
         }
@@ -175,7 +177,7 @@ pub fn run(alloc: Allocator, io: std.Io, root: []const u8, request: contract.Req
         defer source.close();
         if (try source.vectorMigrationStatus(alloc)) |raw| {
             defer alloc.free(raw);
-            var job = try std.json.parseFromSlice(contract.Job, alloc, raw, .{});
+            var job = try record_reader.parseFromSlice(contract.Job, alloc, raw, .{});
             defer job.deinit();
             if (std.mem.eql(u8, job.value.job_id, request.job_id) and job.value.mode == .offline and job.value.phase == .complete) {
                 if (!std.meta.eql(job.value.budget, request.budget)) return error.VectorMigrationIdempotencyConflict;
@@ -301,7 +303,7 @@ pub fn run(alloc: Allocator, io: std.Io, root: []const u8, request: contract.Req
             const raw = (try target.vectorMigrationStatus(alloc)).?;
             defer alloc.free(raw);
             if (options.progress_fn) |callback| try callback(options.progress_ctx, raw);
-            var job = try std.json.parseFromSlice(contract.Job, alloc, raw, .{});
+            var job = try record_reader.parseFromSlice(contract.Job, alloc, raw, .{});
             defer job.deinit();
             if (job.value.phase == .complete) break;
             if (options.max_steps != 0 and steps >= options.max_steps) return .pending;
@@ -341,7 +343,7 @@ pub fn cancel(alloc: Allocator, io: std.Io, root: []const u8, request: contract.
         if (source.local_execution.table_storage.dense_embeddings != .primary_lsm) return error.VectorMigrationAlreadyPublished;
         if (try source.vectorMigrationStatus(alloc)) |raw| {
             defer alloc.free(raw);
-            var job = try std.json.parseFromSlice(contract.Job, alloc, raw, .{});
+            var job = try record_reader.parseFromSlice(contract.Job, alloc, raw, .{});
             defer job.deinit();
             if (job.value.active() or job.value.published()) return error.VectorMigrationAlreadyExists;
         }

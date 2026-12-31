@@ -18,6 +18,7 @@
 //! checkpoints rather than replaying DDL or releasing claims without a fence.
 const h = @import("handles.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const d = h.antfly.capi_dependencies;
 const sql = @import("sql.zig");
 const catalog = d.storage_db_relational_integrity_catalog;
@@ -39,7 +40,7 @@ const DrainBudget = struct {
 
 fn status(adapter: anytype, alloc: std.mem.Allocator) !Status {
     const response = (try adapter.db.lookup(alloc, "", .{ .relational_integrity_jobs_json = "{\"kind\":\"retirement\"}" })) orelse return error.IntegrityCatalogUnavailable;
-    return std.json.parseFromSliceLeaky(Status, alloc, response.json, .{});
+    return record_reader.parseFromSliceLeaky(Status, alloc, response.json, .{});
 }
 
 fn store(db: *h.db_mod.DB, alloc: std.mem.Allocator, job: ?Job) !void {
@@ -158,7 +159,7 @@ fn finishJob(adapter: anytype, job: Job) !void {
         }
         const page_request = try std.fmt.allocPrint(p, "{{\"kind\":\"retirement\",\"mode\":\"page\",\"max_rows\":{d}}}", .{budget.rows});
         const response = (try adapter.db.lookup(p, "", .{ .relational_integrity_jobs_json = page_request })) orelse return error.ConstraintRetirementChanged;
-        const page = try std.json.parseFromSliceLeaky(struct { rows: []const d.api_relational_integrity_commit.BackfillRow, command: retirement.Command, phase: retirement.Phase }, p, response.json, .{});
+        const page = try record_reader.parseFromSliceLeaky(struct { rows: []const d.api_relational_integrity_commit.BackfillRow, command: retirement.Command, phase: retirement.Phase }, p, response.json, .{});
         if (page.phase != progress.phase or !std.mem.eql(u8, page.command.expected orelse return error.ConstraintRetirementChanged, state.progress.?) or page.command.routing_key.len != 0) return error.ConstraintRetirementChanged;
         var prepared = d.api_relational_integrity_commit.prepareRetirementPage(p, adapter.localSource(), metadata.table, adapter.table_name, page.rows, progress, .{}) catch |err| {
             if (err == error.TransactionTooLarge and budget.shrink(page.rows.len)) continue;
@@ -492,7 +493,7 @@ fn recoverPublication(handle: *h.Handle, db: *h.db_mod.DB, name: []const u8, dri
     if (try db.core.getStoreValue(handle.alloc, key)) |bytes| {
         defer handle.alloc.free(bytes);
         if (!drive) return if (canRecoverWrite(handle)) error.SqlDdlPending else error.SqlStatementReadUnavailable;
-        const job = try std.json.parseFromSlice(Job, handle.alloc, bytes, .{});
+        const job = try record_reader.parseFromSlice(Job, handle.alloc, bytes, .{});
         defer job.deinit();
         var adapter = sql.Adapter(h.antfly){ .handle = handle, .db = db, .table_name = name };
         try finishJob(&adapter, job.value);
@@ -506,7 +507,7 @@ fn recoverActivation(handle: *h.Handle, db: *h.db_mod.DB, name: []const u8, driv
     if (!try d.api_relational_integrity_commit.requiresActivation(handle.alloc, schema)) return true;
     if (try db.lookup(handle.alloc, "", .{ .relational_activation_json = "{}" })) |response| {
         defer handle.alloc.free(response.json);
-        var state = try std.json.parseFromSlice(struct { state: activation.State }, handle.alloc, response.json, .{ .ignore_unknown_fields = true });
+        var state = try record_reader.parseFromSlice(struct { state: activation.State }, handle.alloc, response.json, .{ .ignore_unknown_fields = true });
         defer state.deinit();
         if (state.value.state != .validating) return true;
     }
@@ -521,7 +522,7 @@ fn recoverActivation(handle: *h.Handle, db: *h.db_mod.DB, name: []const u8, driv
     // repair. Only durable terminal state makes this generation clean.
     if (try db.lookup(handle.alloc, "", .{ .relational_activation_json = "{}" })) |response| {
         defer handle.alloc.free(response.json);
-        var state = try std.json.parseFromSlice(struct { state: activation.State }, handle.alloc, response.json, .{ .ignore_unknown_fields = true });
+        var state = try record_reader.parseFromSlice(struct { state: activation.State }, handle.alloc, response.json, .{ .ignore_unknown_fields = true });
         defer state.deinit();
         return state.value.state != .validating;
     }

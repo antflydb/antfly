@@ -17,6 +17,7 @@
 //! Implementations stay in table_reads.zig.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const read_gate = @import("../storage/read_consistency.zig");
 const db_types = @import("../storage/db/types.zig");
 const runtime_preflight = @import("../storage/db/runtime_preflight.zig");
@@ -319,6 +320,36 @@ pub const RelationalSnapshotTarget = struct {
 };
 
 pub const PrivateLookup = @import("private_lookup_controls.zig");
+
+/// Callers retain this value until the synchronous graph operation finishes.
+/// The controlled request and route may both borrow the joined cancellation.
+pub const GraphAdmission = struct {
+    pair: routing.AdmissionCancellation,
+
+    pub fn bind(self: *@This(), group_id: u64, route: *?metadata_api.CatalogRouteFence, input: anytype) !@TypeOf(input) {
+        var req = input;
+        if (distributed_graph.executionDeadlineFromTimeoutMs(input.timeout_ms)) |limit|
+            req.execution_deadline_ns = @min(req.execution_deadline_ns orelse limit, limit);
+        self.pair = .{
+            .request = req.cancellation orelse .none,
+            .admission = if (route.*) |fence| fence.admission_cancellation else .none,
+        };
+        if (self.pair.admission.ptr != null) req.cancellation = self.pair.token();
+        if (route.*) |*fence| {
+            if (group_id != fence.route.group_id or (req.topology_epoch != 0 and req.topology_epoch != fence.topology_epoch))
+                return error.TopologyChanged;
+            const clock: routing.RoutingBudget = .{};
+            if (clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io })) |limit|
+                req.execution_deadline_ns = @min(req.execution_deadline_ns orelse limit, limit);
+            fence.admission_deadline_ns = req.execution_deadline_ns;
+            fence.admission_deadline_io = null;
+            fence.admission_cancellation = req.cancellation orelse .none;
+        }
+        const budget = routing.RouteBudget.fromRequest(req);
+        try budget.checkpoint();
+        return req;
+    }
+};
 
 pub const TableReadSource = struct {
     pub fn observeOpeningGroups(self: TableReadSource, table: []const u8, table_id: u64, statuses: *?runtime_status.LocalTableRuntimeStatuses) void {
@@ -945,7 +976,7 @@ pub const TableReadSource = struct {
         cancellation: CancellationToken,
     ) !void {
         if (encoded.len == 0) return;
-        var parsed = std.json.parseFromSlice(metadata_api.CatalogRouteFence, alloc, encoded, .{ .ignore_unknown_fields = false }) catch
+        var parsed = record_reader.parseFromSlice(metadata_api.CatalogRouteFence, alloc, encoded, .{ .ignore_unknown_fields = false }) catch
             return error.InvalidCatalogRouteFence;
         defer parsed.deinit();
         try parsed.value.validate();
@@ -1329,7 +1360,7 @@ pub const TableReadSource = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const owned = arena.allocator();
-        const parsed = try std.json.parseFromSliceLeaky(Wire, owned, try owned.dupe(u8, response.json), .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSliceLeaky(Wire, owned, try owned.dupe(u8, response.json), .{ .ignore_unknown_fields = true });
         if (parsed.responses.len != 1) return error.UnexpectedToken;
         if (parsed.responses[0].hits.hits.len > req.filter_doc_ids.len) return error.UnexpectedToken;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -1574,7 +1605,7 @@ pub const TableReadSource = struct {
             if (value.object.get("_native_cut")) |cut| {
                 const bytes = try std.json.Stringify.valueAlloc(alloc, cut, .{});
                 defer alloc.free(bytes);
-                const owned = try std.json.parseFromSlice(@import("../storage/db/native_query_cut_contract.zig").Request, alloc, bytes, .{});
+                const owned = try record_reader.parseFromSlice(@import("../storage/db/native_query_cut_contract.zig").Request, alloc, bytes, .{});
                 defer owned.deinit();
                 request.native_query_cut = owned.value;
                 var summary = (try self.preflightQueryGroupLocal(alloc, group_id, table_name, request, .read_index, 1)) orelse return error.IndexRebuilding;
@@ -1770,6 +1801,36 @@ pub const TableReadSource = struct {
         return try BoundaryAbi.call("join_job_state_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, body });
     }
 
+    /// Graph calls cross the same synchronous ABI whether the physical
+    /// owner is linked, resident or remote. Preserve the earlier cutoff and
+    /// both cancellation sources until the response has been handed back.
+    fn dispatchGraph(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        input: anytype,
+        consistency: read_gate.ReadConsistency,
+        comptime method: []const u8,
+        comptime Response: type,
+    ) !?Response {
+        var admission: GraphAdmission = undefined;
+        var route = self.route_fence;
+        const req = try admission.bind(group_id, &route, input);
+        const budget = routing.RouteBudget.fromRequest(req);
+        var response: ?Response = if (route) |fence| blk: {
+            const name = method ++ "_routed";
+            const routed = @field(self.vtable, name) orelse return error.CatalogRouteFenceUnsupported;
+            break :blk try BoundaryAbi.call(name, self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency });
+        } else blk: {
+            const callback = @field(self.vtable, method) orelse return null;
+            break :blk try BoundaryAbi.call(method, self.boundary_dispatch, callback, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+        };
+        errdefer if (response) |*owned| owned.deinit(alloc);
+        try budget.checkpoint();
+        return response;
+    }
+
     pub fn graphExpandGroupLocal(
         self: TableReadSource,
         alloc: std.mem.Allocator,
@@ -1778,12 +1839,7 @@ pub const TableReadSource = struct {
         req: distributed_graph.GraphExpandRequest,
         consistency: read_gate.ReadConsistency,
     ) !?distributed_graph.GraphExpandResponse {
-        if (self.route_fence) |fence| {
-            const routed = self.vtable.graph_expand_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
-            return try BoundaryAbi.call("graph_expand_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency });
-        }
-        const fn_ptr = self.vtable.graph_expand_group_local orelse return null;
-        return try BoundaryAbi.call("graph_expand_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+        return self.dispatchGraph(alloc, group_id, table_name, req, consistency, "graph_expand_group_local", distributed_graph.GraphExpandResponse);
     }
 
     pub fn graphHydrateGroupLocal(
@@ -1794,12 +1850,7 @@ pub const TableReadSource = struct {
         req: distributed_graph.GraphHydrateRequest,
         consistency: read_gate.ReadConsistency,
     ) !?distributed_graph.GraphHydrateResponse {
-        if (self.route_fence) |fence| {
-            const routed = self.vtable.graph_hydrate_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
-            return try BoundaryAbi.call("graph_hydrate_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency });
-        }
-        const fn_ptr = self.vtable.graph_hydrate_group_local orelse return null;
-        return try BoundaryAbi.call("graph_hydrate_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+        return self.dispatchGraph(alloc, group_id, table_name, req, consistency, "graph_hydrate_group_local", distributed_graph.GraphHydrateResponse);
     }
 
     pub fn graphEdgesGroupLocal(
@@ -1810,12 +1861,7 @@ pub const TableReadSource = struct {
         req: distributed_graph.GraphEdgesRequest,
         consistency: read_gate.ReadConsistency,
     ) !?distributed_graph.GraphEdgesResponse {
-        if (self.route_fence) |fence| {
-            const routed = self.vtable.graph_edges_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
-            return try BoundaryAbi.call("graph_edges_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, req, consistency });
-        }
-        const fn_ptr = self.vtable.graph_edges_group_local orelse return null;
-        return try BoundaryAbi.call("graph_edges_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+        return self.dispatchGraph(alloc, group_id, table_name, req, consistency, "graph_edges_group_local", distributed_graph.GraphEdgesResponse);
     }
 
     pub fn publishedRuntimeStatuses(

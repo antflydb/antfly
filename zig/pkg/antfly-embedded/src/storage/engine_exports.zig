@@ -2185,10 +2185,6 @@ fn preflightSearchRequest(self: *DB, alloc: std.mem.Allocator, req: types.Search
     return .{ .value = self.preflightSearchRequest(alloc, received, max_work) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn queryValidateGraphHydrateResolvedDocFilterForDb(req: @import("../api/graph.zig").GraphHydrateRequest, database: *@import("db/mod.zig").DB) engine.Outcome(void) {
-    return .{ .value = @import("query.zig").validateGraphHydrateResolvedDocFilterForDb(req, database) catch |err| return .{ .failure = .init(@errorName(err)) } };
-}
-
 fn queryExecuteStorageKernelGraphExpand(alloc: std.mem.Allocator, database: *@import("db/mod.zig").DB, table_name: []const u8, req: @import("../api/graph.zig").GraphExpandRequest) engine.Outcome(@import("../api/graph.zig").GraphExpandResponse) {
     return .{ .value = @import("query.zig").executeStorageKernelGraphExpand(alloc, database, table_name, req) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -2199,10 +2195,6 @@ fn queryExecuteStorageKernelGraphHydrate(alloc: std.mem.Allocator, database: *@i
 
 fn queryExecuteStorageKernelGraphEdges(alloc: std.mem.Allocator, database: *@import("db/mod.zig").DB, req: @import("../api/graph.zig").GraphEdgesRequest) engine.Outcome(@import("../api/graph.zig").GraphEdgesResponse) {
     return .{ .value = @import("query.zig").executeStorageKernelGraphEdges(alloc, database, req) catch |err| return .{ .failure = .init(@errorName(err)) } };
-}
-
-fn queryValidateGraphHydrateIncomingIndexIdentity(req: @import("../api/graph.zig").GraphHydrateRequest, database: *@import("db/mod.zig").DB) engine.Outcome(void) {
-    return .{ .value = @import("query.zig").validateGraphHydrateIncomingIndexIdentity(req, database) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn queryCurrentIdentityReadGenerationForDb(requested: ?u64, database: *@import("db/mod.zig").DB) engine.Outcome(u64) {

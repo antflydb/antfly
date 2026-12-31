@@ -15,6 +15,7 @@
 
 //! Node-local personal OAuth registrations, intentionally outside database metadata.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const paths = @import("antfly_runtime_fs").fs_paths;
 const protocol = @import("protocol.zig");
@@ -118,7 +119,7 @@ const Attempt = struct {
         }
         const discovery = try getJson(a, &http, try self.manager.authUrl(a, "/.well-known/openid-configuration"));
         const Discovery = struct { issuer: []const u8, jwks_uri: []const u8 };
-        const endpoints = try std.json.parseFromSliceLeaky(Discovery, a, discovery, .{ .ignore_unknown_fields = true });
+        const endpoints = try record_reader.parseFromSliceLeaky(Discovery, a, discovery, .{ .ignore_unknown_fields = true });
         if (!std.mem.eql(u8, endpoints.issuer, protocol.issuer) or !self.manager.trustedAuth(endpoints.jwks_uri)) return error.InvalidIdentity;
         const jwks = try getJson(a, &http, endpoints.jwks_uri);
         var identity = try protocol.verify(a, token.value.id_token orelse return error.InvalidIdentity, jwks, client_id, self.nonce, now(self.manager.io));
@@ -273,7 +274,7 @@ pub const Manager = struct {
             std.crypto.secureZero(u8, bytes);
             a.free(bytes);
         }
-        var result = try std.json.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always });
+        var result = try record_reader.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always });
         errdefer {
             scrub(result.value);
             result.deinit();
@@ -587,7 +588,7 @@ pub const Manager = struct {
         var http = self.client(a);
         defer http.deinit();
         const discovery = getJson(a, &http, try self.authUrl(a, "/.well-known/openid-configuration")) catch return false;
-        const endpoint = std.json.parseFromSliceLeaky(struct { revocation_endpoint: []const u8 }, a, discovery, .{ .ignore_unknown_fields = true }) catch return false;
+        const endpoint = record_reader.parseFromSliceLeaky(struct { revocation_endpoint: []const u8 }, a, discovery, .{ .ignore_unknown_fields = true }) catch return false;
         if (!self.trustedAuth(endpoint.revocation_endpoint)) return false;
         const body = try protocol.form(a, &.{ .{ "token", refresh }, .{ "token_type_hint", "refresh_token" }, .{ "client_id", client_id } });
         defer std.crypto.secureZero(u8, body);
@@ -644,12 +645,12 @@ fn tokenRequestWithContext(a: std.mem.Allocator, http: *httpx.Client, url: []con
     defer response.deinit();
     defer if (response.body) |bytes| std.crypto.secureZero(u8, @constCast(bytes));
     if (!response.ok()) {
-        var err = std.json.parseFromSlice(struct { @"error": []const u8 = "" }, a, response.body orelse "{}", .{ .ignore_unknown_fields = true }) catch return error.ChatGPTAuthorizationUnavailable;
+        var err = record_reader.parseFromSlice(struct { @"error": []const u8 = "" }, a, response.body orelse "{}", .{ .ignore_unknown_fields = true }) catch return error.ChatGPTAuthorizationUnavailable;
         defer err.deinit();
         for ([_][]const u8{ "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused" }) |code| if (std.mem.eql(u8, err.value.@"error", code)) return error.ChatGPTReconnectRequired;
         return error.ChatGPTAuthorizationUnavailable;
     }
-    var result = try std.json.parseFromSlice(Token, a, response.body orelse return error.InvalidResponse, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    var result = try record_reader.parseFromSlice(Token, a, response.body orelse return error.InvalidResponse, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     errdefer result.deinit();
     if (result.value.expires_in <= 0 or result.value.expires_in > 86400 or result.value.access_token.len == 0 or !std.ascii.eqlIgnoreCase(result.value.token_type, "Bearer")) return error.InvalidToken;
     return result;

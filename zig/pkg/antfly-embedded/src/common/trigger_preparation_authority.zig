@@ -16,6 +16,7 @@
 //! User-authorized, body-bound trigger preparation. Node transport credentials
 //! and a self-supplied processed-row checksum never grant executable authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const maximum_token_bytes: usize = 4096;
 pub const ttl_seconds: i64 = 30;
 pub const header = "X-Antfly-SQL-Trigger-Preparation";
@@ -121,7 +122,7 @@ pub fn verify(a: std.mem.Allocator, secret: []const u8, issuer: []const u8, expe
     const bytes = try a.alloc(u8, size);
     defer a.free(bytes);
     std.base64.url_safe_no_pad.Decoder.decode(bytes, encoded) catch return error.Forbidden;
-    var parsed = std.json.parseFromSlice(Payload, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.Forbidden;
+    var parsed = record_reader.parseFromSlice(Payload, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.Forbidden;
     defer parsed.deinit();
     const value = parsed.value;
     if (value.version != 1 or value.issued_at < 0 or value.issued_at > now or value.expires <= now or value.expires <= value.issued_at or value.expires - value.issued_at != ttl_seconds or !std.meta.eql(value.scope, expected)) return error.Forbidden;

@@ -17,6 +17,7 @@
 //! Every effect is a normal replicated owner command or one bounded immutable
 //! page preparation. Metadata publication is exclusively the lease-fenced CAS.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const online = @import("online_merge.zig");
 const table = @import("table_manager.zig");
 const state_mod = @import("transition_state.zig");
@@ -573,7 +574,7 @@ const Adapter = struct {
             return err;
         };
         defer response.deinit(alloc);
-        return std.json.parseFromSliceLeaky(T, alloc, response.body, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(T, alloc, response.body, .{ .allocate = .alloc_always });
     }
     const ReplicaTransport = struct {
         self: *Self,
@@ -681,10 +682,10 @@ const Adapter = struct {
             const io = try self.catalog.vtable.io(self.catalog.ptr);
             var responses = try concurrentStatuses(io, self.alloc, StatusWorker{ .adapter = self, .owned = owned, .state = state });
             defer responses.deinit(self.alloc);
-            const receiver = try std.json.parseFromSliceLeaky(io_contract.ReceiverStatus, alloc, responses.receiver.body, .{ .allocate = .alloc_always });
+            const receiver = try record_reader.parseFromSliceLeaky(io_contract.ReceiverStatus, alloc, responses.receiver.body, .{ .allocate = .alloc_always });
             if (!std.meta.eql(receiver.scope, state.scope)) return error.OnlineMergeReceiptMismatch;
             owned.receiver_status = receiver;
-            break :blk try std.json.parseFromSliceLeaky(io_contract.SourceStatus, alloc, responses.donor.body, .{ .allocate = .alloc_always });
+            break :blk try record_reader.parseFromSliceLeaky(io_contract.SourceStatus, alloc, responses.donor.body, .{ .allocate = .alloc_always });
         } else try self.fetch(io_contract.SourceStatus, owned, state, .{ .status = .donor });
         if (state.phase == .admit and donor.ordinary_conflict) {
             if (!std.meta.eql(donor.scope, state.scope)) return error.OnlineMergeReceiptMismatch;

@@ -18,6 +18,7 @@
 //! transactions, cursors, and individual records remain inside the kernel.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const abi = @import("kernel_owner_abi");
 const error_identity = @import("kernel_error_identity");
 const contract = @import("../metadata/storage/raft_apply_contract.zig");
@@ -273,7 +274,7 @@ pub const RaftApplyStore = struct {
         var response: abi.OwnedBytes = .{};
         try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &request, &response));
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return std.json.parseFromSliceLeaky(T, self.alloc, response.slice(), .{
+        return record_reader.parseFromSliceLeaky(T, self.alloc, response.slice(), .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
@@ -287,7 +288,7 @@ pub const RaftApplyStore = struct {
         try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &request, &response));
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         if (std.mem.eql(u8, response.slice(), "null")) return null;
-        return try std.json.parseFromSlice(T, alloc, response.slice(), .{ .allocate = .alloc_always });
+        return try record_reader.parseFromSlice(T, alloc, response.slice(), .{ .allocate = .alloc_always });
     }
 
     pub fn bindHotStandby(self: *RaftApplyStore, gate: ?@import("antfly_local_sources").storage_db_replication_contract.WriteGate, mirror: ?@import("antfly_local_sources").storage_db_replication_contract.AsyncEffectMirror) !void {
@@ -443,7 +444,7 @@ pub const RaftApplyStore = struct {
         var response: abi.OwnedBytes = .{};
         try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &request, &response));
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        return std.json.parseFromSliceLeaky(T, alloc, response.slice(), .{
+        return record_reader.parseFromSliceLeaky(T, alloc, response.slice(), .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch |err| switch (err) {
@@ -1128,26 +1129,28 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn resolveSystemCatalogIdentitiesWithContext(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext) !system_catalog.ResolvedMany {
-        const selected = try resolveManyProjection(request, context);
-        const deadline = (@import("antfly_local_sources").api_routing_budget.RoutingBudget{}).deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-        const Callback = struct {
-            fn cancelled(ptr: ?*anyopaque) callconv(.c) u8 {
-                const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
-                return @intFromBool(token.isCancelled());
-            }
-        };
+        return self.resolveSystemCatalogIdentitiesWithCapture(alloc, group_id, request, context, .{});
+    }
+
+    pub fn resolveSystemCatalogIdentitiesWithCapture(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        request: system_catalog.ResolveMany,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        captured: @import("antfly_local_sources").api_operation.CatalogCapture,
+    ) !system_catalog.ResolvedMany {
+        const selected = try resolveManyProjection(request, captured.beforePin(context));
+        const budget: ProjectionBudget = .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io, .cancellation = context.cancellation };
         const bytes = try std.json.Stringify.valueAlloc(alloc, selected, .{});
         defer alloc.free(bytes);
         const result = try self.projectionWithAllocator(system_catalog.ResolvedMany, alloc, .{
             .kind = .system_catalog,
             .group_id = group_id,
             .key = .fromSlice(bytes),
-            .control = .{
-                .execution_deadline_ns = deadline orelse 0,
-                .has_execution_deadline = @intFromBool(deadline != null),
-                .cancellation_ctx = @ptrCast(@constCast(&context.cancellation)),
-                .cancellation_fn = Callback.cancelled,
-            },
+            .control = projectionControl(&budget),
+            .captured_ctx = captured.ctx,
+            .captured_fn = captured.notify,
         });
         errdefer result.deinit(alloc);
         try context.ensureActive();
@@ -1390,7 +1393,7 @@ pub const RaftApplyStore = struct {
         const Projection = @import("../metadata/schema_validation/read.zig").PublicationProjection;
         const bytes = try self.rawCatalogProjection(alloc, group, .{ .schema_validation_publication_projection = lookup }, Projection.max_wire_bytes);
         defer alloc.free(bytes);
-        return std.json.parseFromSlice(Projection, alloc, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSlice(Projection, alloc, bytes, .{ .allocate = .alloc_always });
     }
 
     pub fn schemaValidationWork(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/schema_validation/work.zig").Query) ![]u8 {
@@ -1515,7 +1518,7 @@ pub const RaftApplyStore = struct {
         try request.validate();
         const bytes = try self.rawCatalogProjection(a, group, .{ .table_retirement_receipt = request }, 32768);
         defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(@import("../metadata/retirement/table/receipt.zig").Observation, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(@import("../metadata/retirement/table/receipt.zig").Observation, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.requireFor(request);
         return parsed;
@@ -1601,7 +1604,7 @@ pub const RaftApplyStore = struct {
         try query.validate();
         const bytes = try self.rawCatalogProjection(a, group, .{ .scope_retirement_observation = query }, 16384);
         errdefer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(@import("../metadata/retirement/scope/wire.zig").Observation, a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(@import("../metadata/retirement/scope/wire.zig").Observation, a, bytes, .{});
         defer parsed.deinit();
         try parsed.value.requireFor(query);
         return bytes;
@@ -2110,25 +2113,33 @@ pub const RaftApplyStore = struct {
         return self.captureCatalogWithBudget(alloc, group_id, .catalog_projection, "", budget);
     }
 
-    fn captureCatalogWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, kind: abi.MetadataProjectionKind, name: []const u8, budget: ProjectionBudget) !CatalogProjectionSnapshot {
-        try budget.checkpoint();
+    fn projectionControl(budget: *const ProjectionBudget) abi.ControlledJsonOperationRequest {
+        const deadline = (ProjectionBudget{}).deadlineFrom(budget.*);
         const Callback = struct {
             fn canceled(ptr: ?*anyopaque) callconv(.c) u8 {
                 const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
                 return @intFromBool(token.isCancelled());
             }
         };
+        return .{
+            .execution_deadline_ns = deadline orelse 0,
+            .has_execution_deadline = @intFromBool(deadline != null),
+            .cancellation_ctx = @ptrCast(@constCast(&budget.cancellation)),
+            .cancellation_fn = if (budget.cancellation.is_cancelled_fn != null) Callback.canceled else null,
+        };
+    }
+
+    fn captureCatalogWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, kind: abi.MetadataProjectionKind, name: []const u8, budget: ProjectionBudget) !CatalogProjectionSnapshot {
+        try budget.checkpoint();
+        const control = projectionControl(&budget);
         // Older providers still take the native deadline in arg0. The
         // synchronous request borrows only a nonblocking probe.
         const snapshot = self.projectionWithAllocator(CatalogProjectionSnapshot, alloc, .{
             .kind = kind,
             .group_id = group_id,
             .key = .fromSlice(name),
-            .arg0 = (ProjectionBudget{}).deadlineFrom(budget) orelse 0,
-            .control = if (budget.cancellation.is_cancelled_fn != null) .{
-                .cancellation_ctx = @ptrCast(@constCast(&budget.cancellation)),
-                .cancellation_fn = Callback.canceled,
-            } else .{},
+            .arg0 = control.execution_deadline_ns,
+            .control = control,
         }) catch |err| return switch (err) {
             error.InvalidArgument => if (kind == .catalog_projection) err else error.InvalidDerivedCatalogIndex,
             error.Timeout => error.CatalogRoutingSnapshotTimeout,
@@ -2171,10 +2182,28 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn resolverCatalogRead(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, input: @import("../metadata/resolver_catalog_read.zig").Request) ![]u8 {
+        return self.resolverCatalogReadWithBudget(alloc, group_id, input, .{}, .{});
+    }
+
+    pub fn resolverCatalogReadWithBudget(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        input: @import("../metadata/resolver_catalog_read.zig").Request,
+        budget: ProjectionBudget,
+        captured: @import("antfly_local_sources").api_operation.CatalogCapture,
+    ) ![]u8 {
         const bytes = try std.json.Stringify.valueAlloc(alloc, input, .{});
         defer alloc.free(bytes);
         var response: abi.OwnedBytes = .{};
-        try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{ .kind = .resolver_catalog_read, .group_id = group_id, .key = .fromSlice(bytes) }, &response));
+        statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{
+            .kind = .resolver_catalog_read,
+            .group_id = group_id,
+            .key = .fromSlice(bytes),
+            .control = projectionControl(&budget),
+            .captured_ctx = captured.ctx,
+            .captured_fn = captured.notify,
+        }, &response)) catch |err| return if (err == error.Timeout) error.CatalogRoutingSnapshotTimeout else err;
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         return alloc.dupe(u8, response.slice());
     }

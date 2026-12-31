@@ -17,6 +17,7 @@
 //! immutable entries alive across concurrent scoring; busy entries are never
 //! evicted. Unknown model revisions bypass retention.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const labels = @import("vector_labels.zig");
 const resources = @import("../../resource_manager.zig");
 const Allocator = std.mem.Allocator;
@@ -64,7 +65,7 @@ pub const Cache = struct {
         fn initialize(self: *Entry, raw: []const u8) !void {
             const a = self.arena.allocator();
             const owned = try a.dupe(u8, raw);
-            self.config = try std.json.parseFromSliceLeaky(labels.Config, a, owned, .{});
+            self.config = try record_reader.parseFromSliceLeaky(labels.Config, a, owned, .{});
             try self.config.validate();
         }
         pub fn admissionError(self: *Entry, err: anyerror) anyerror {

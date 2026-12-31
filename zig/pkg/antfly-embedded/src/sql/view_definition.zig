@@ -17,6 +17,7 @@
 //! an execution credential. Namespace/dependency admission and fresh owner/RLS
 //! delegation must be implemented before exposing stored views to execution.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const ast = @import("ast.zig");
 const compiler = @import("compiler.zig");
 const catalog = @import("catalog.zig");
@@ -357,14 +358,14 @@ fn prepareValue(scratch_backing: A, output: A, resolver: Resolver, query: []cons
             dependency.* = entry.value_ptr.*;
             dependency.name = try output.dupe(u8, entry.key_ptr.*);
         }
-        std.mem.sort(ColumnDependency, dependencies, {}, struct {
+        stable_sort.sort(ColumnDependency, dependencies, {}, struct {
             fn less(_: void, left: ColumnDependency, right: ColumnDependency) bool {
                 return std.mem.lessThan(u8, left.name, right.name);
             }
         }.less);
         out.columns = dependencies;
     }
-    std.mem.sort(Source, sources, {}, lessSource);
+    stable_sort.sort(Source, sources, {}, lessSource);
     try resolver.checkpoint(resolver.ptr);
     var temporal_domains = false;
     for (columns) |column| if (column.temporal_kind != null) {

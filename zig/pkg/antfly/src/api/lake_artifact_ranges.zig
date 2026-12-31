@@ -16,6 +16,7 @@
 //! Bounded authenticated range waves shared by navigation pages and column stripes.
 //! Immutable cache units stay independent of physical request coalescing.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const stores = @import("../serverless/artifacts/store.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
@@ -268,7 +269,7 @@ fn loadInto(a: A, store: stores.ArtifactStore, refs: []const Unit, values: Outpu
             return order == .lt or (order == .eq and self.units[l].offset < self.units[r].offset);
         }
     };
-    std.mem.sort(usize, missing[0..count], Order{ .units = refs }, Order.less);
+    stable_sort.sort(usize, missing[0..count], Order{ .units = refs }, Order.less);
     const Run = struct { first: usize, end: usize, offset: u64, length: usize };
     const runs = try sa.alloc(Run, count);
     const ordered = try sa.alloc(Unit, count);

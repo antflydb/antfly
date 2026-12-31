@@ -3563,7 +3563,7 @@ pub const DocStore = struct {
         defer inputs.keys.deinit(scratch);
         const image = try self.previewDagPublication(scratch, command, transaction, budget, &inputs);
         const digests = try scratch.dupe([32]u8, inputs.keys.keys());
-        std.mem.sort([32]u8, digests, {}, PublicationInputReads.lessThan);
+        @import("sort_strings.zig").sortDigests(digests);
         return .{ .image = image, .inputs = digests };
     }
 
@@ -3588,10 +3588,6 @@ pub const DocStore = struct {
             try self.budget.consume(.requests, 1);
             try self.budget.consume(.bytes, key.len + @sizeOf([32]u8));
             try self.keys.put(self.alloc, digest, {});
-        }
-
-        fn lessThan(_: void, a: [32]u8, b: [32]u8) bool {
-            return std.mem.order(u8, &a, &b) == .lt;
         }
     };
 
@@ -4556,12 +4552,8 @@ pub const DocStore = struct {
     /// historical unclamped behavior for a store with no such consumers.
     pub fn serviceRetirement(self: *DocStore, alloc: Allocator, is_owner: bool, budget: replay_chunks.RetirementBudget) !replay_chunks.RetirementStats {
         if (!is_owner) return error.RetirementRequiresOwner;
-        const requested = self.retirement_queue.requested();
-        var safe_ceiling = try apply_state.minAppliedSequenceAcrossAllConsumers(alloc, self);
-        if (self.extra_consumer_progress_fn) |fn_| {
-            safe_ceiling = @min(safe_ceiling, try fn_(self.extra_consumer_progress_ctx.?, alloc));
-        }
-        return try self.retireReplaySlice(alloc, replay_chunks.clampRetireTarget(requested, safe_ceiling), budget);
+        const target = try self.retirement_queue.captureTarget(alloc, self, .inclusive) orelse return .{ .done = false };
+        return try self.retireReplaySlice(alloc, target, budget);
     }
 
     const ReplayRetirementPlan = struct {
@@ -7751,6 +7743,49 @@ test "docstore indexes replay rows by hint and truncates them" {
     try std.testing.expectEqual(@as(usize, 0), after.len);
 }
 
+test "WS5 DocStore serviceRetirement keeps the first unapplied entry for every consumer" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = tmpPath(&path_buf);
+    defer cleanupTmp(path);
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+
+    inline for (.{ 1, 2, 3 }) |sequence| {
+        const payload = try change_journal_mod.encodeRecord(alloc, .{
+            .sequence = sequence,
+            .changed_doc_keys = &.{"doc"},
+            .target_hints = &.{.graph},
+        });
+        defer alloc.free(payload);
+        try store.putBatchWithReplay(null, &.{.{ .key = "doc", .value = "value" }}, &.{}, .{ .sequence = sequence, .payload = payload });
+    }
+    const Pin = struct {
+        fn firstRequired(raw: *anyopaque, _: Allocator) anyerror!u64 {
+            const ptr: *const u64 = @ptrCast(@alignCast(raw));
+            return ptr.*;
+        }
+    };
+    var first_required: u64 = 1;
+    store.setExtraConsumerProgressProvider(&first_required, Pin.firstRequired);
+    try apply_state.contributeProgress(alloc, &store, &.{.{ .consumer = "graph", .sequence = 1 }}, &.{});
+    store.requestRetirement(3);
+    try std.testing.expect((try store.serviceRetirement(alloc, true, .{})).no_op);
+    first_required = 3;
+    try std.testing.expectEqual(1, (try store.serviceRetirement(alloc, true, .{})).retired_through);
+    try apply_state.contributeProgress(alloc, &store, &.{.{ .consumer = "graph", .sequence = 3 }}, &.{});
+    try std.testing.expectEqual(2, (try store.serviceRetirement(alloc, true, .{})).retired_through);
+    const remaining = try store.iterateReplayFrom(alloc, 1);
+    defer {
+        for (remaining) |*entry| entry.deinit(alloc);
+        alloc.free(remaining);
+    }
+    try std.testing.expectEqual(1, remaining.len);
+    try std.testing.expectEqual(3, remaining[0].sequence);
+    store.setExtraConsumerProgressProvider(null, null);
+    try std.testing.expectEqual(3, (try store.serviceRetirement(alloc, true, .{})).retired_through);
+}
+
 test "WS5 DocStore serviceRetirement retires every lane in one commit and refuses non-owners" {
     const alloc = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
@@ -9501,11 +9536,7 @@ test "docstore scoped owned batches pin one generation and release external payl
     const before = backend.snapshotReadStats();
     for (0..128) |_| {
         var keys = [_][]const u8{ "a", "absent", key };
-        std.mem.sort([]const u8, &keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("sort_strings.zig").sort(&keys);
         var values: [3]?[]u8 = undefined;
         try txn.getManySortedOwnedScoped(alloc, &keys, &values);
         defer for (values) |value| if (value) |bytes| alloc.free(bytes);

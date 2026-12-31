@@ -18,6 +18,7 @@
 //! Context must independently authorize both registration and every effect;
 //! this ledger neither trusts a SQL name nor grants connection authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const locks = @import("contract.zig");
 const A = std.mem.Allocator;
 pub const receipt_window = 64;
@@ -231,7 +232,7 @@ fn decode(comptime T: type, a: A, bytes: []const u8) !T {
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(bytes[0 .. bytes.len - 32], &digest, .{});
     if (!std.mem.eql(u8, &digest, bytes[bytes.len - 32 ..])) return error.InvalidLockRecord;
-    const value = std.json.parseFromSliceLeaky(T, a, bytes[0 .. bytes.len - 32], .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidLockRecord;
+    const value = record_reader.parseFromSliceLeaky(T, a, bytes[0 .. bytes.len - 32], .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidLockRecord;
     const canonical = try std.json.Stringify.valueAlloc(a, value, .{});
     if (!std.mem.eql(u8, canonical, bytes[0 .. bytes.len - 32])) return error.InvalidLockRecord;
     return value;

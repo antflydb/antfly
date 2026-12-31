@@ -52,26 +52,7 @@ pub const AdminApiKey = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("redacted_value");
-        try jw.write(self.redacted_value);
-        if (self.value) |value| {
-            try jw.objectField("value");
-            try jw.write(value);
-        }
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("last_used_at");
-        try jw.write(self.last_used_at);
-        try jw.objectField("owner");
-        try jw.write(self.owner);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -81,6 +62,13 @@ pub const Annotation = union(enum) {
     url_citation_body: UrlCitationBody,
     container_file_citation_body: ContainerFileCitationBody,
     file_path: FilePath,
+
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "FileCitationBody", .file_citation_body },
+        .{ "UrlCitationBody", .url_citation_body },
+        .{ "ContainerFileCitationBody", .container_file_citation_body },
+        .{ "FilePath", .file_path },
+    });
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -100,21 +88,15 @@ pub const Annotation = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "FileCitationBody")) {
-            return .{ .file_citation_body = try std.json.parseFromSliceLeaky(FileCitationBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "UrlCitationBody")) {
-            return .{ .url_citation_body = try std.json.parseFromSliceLeaky(UrlCitationBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ContainerFileCitationBody")) {
-            return .{ .container_file_citation_body = try std.json.parseFromSliceLeaky(ContainerFileCitationBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FilePath")) {
-            return .{ .file_path = try std.json.parseFromSliceLeaky(FilePath, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .file_citation_body => .{ .file_citation_body = try std.json.parseFromSliceLeaky(FileCitationBody, allocator, input, options) },
+            .url_citation_body => .{ .url_citation_body = try std.json.parseFromSliceLeaky(UrlCitationBody, allocator, input, options) },
+            .container_file_citation_body => .{ .container_file_citation_body = try std.json.parseFromSliceLeaky(ContainerFileCitationBody, allocator, input, options) },
+            .file_path => .{ .file_path = try std.json.parseFromSliceLeaky(FilePath, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -129,19 +111,12 @@ pub const Annotation = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "FileCitationBody")) {
-            return .{ .file_citation_body = try std.json.parseFromValueLeaky(FileCitationBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "UrlCitationBody")) {
-            return .{ .url_citation_body = try std.json.parseFromValueLeaky(UrlCitationBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ContainerFileCitationBody")) {
-            return .{ .container_file_citation_body = try std.json.parseFromValueLeaky(ContainerFileCitationBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FilePath")) {
-            return .{ .file_path = try std.json.parseFromValueLeaky(FilePath, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .file_citation_body => .{ .file_citation_body = try openApiReadValue(FileCitationBody, allocator, source, options) },
+            .url_citation_body => .{ .url_citation_body = try openApiReadValue(UrlCitationBody, allocator, source, options) },
+            .container_file_citation_body => .{ .container_file_citation_body = try openApiReadValue(ContainerFileCitationBody, allocator, source, options) },
+            .file_path => .{ .file_path = try openApiReadValue(FilePath, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -161,6 +136,13 @@ pub const AnswerResource = union(enum) {
     answer_resource_score: AnswerResourceScore,
     answer_resource_refusal: AnswerResourceRefusal,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "predicate", .answer_resource_predicate },
+        .{ "choice", .answer_resource_choice },
+        .{ "score", .answer_resource_score },
+        .{ "refusal", .answer_resource_refusal },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -179,21 +161,15 @@ pub const AnswerResource = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "predicate")) {
-            return .{ .answer_resource_predicate = try std.json.parseFromSliceLeaky(AnswerResourcePredicate, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "choice")) {
-            return .{ .answer_resource_choice = try std.json.parseFromSliceLeaky(AnswerResourceChoice, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "score")) {
-            return .{ .answer_resource_score = try std.json.parseFromSliceLeaky(AnswerResourceScore, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "refusal")) {
-            return .{ .answer_resource_refusal = try std.json.parseFromSliceLeaky(AnswerResourceRefusal, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .answer_resource_predicate => .{ .answer_resource_predicate = try std.json.parseFromSliceLeaky(AnswerResourcePredicate, allocator, input, options) },
+            .answer_resource_choice => .{ .answer_resource_choice = try std.json.parseFromSliceLeaky(AnswerResourceChoice, allocator, input, options) },
+            .answer_resource_score => .{ .answer_resource_score = try std.json.parseFromSliceLeaky(AnswerResourceScore, allocator, input, options) },
+            .answer_resource_refusal => .{ .answer_resource_refusal = try std.json.parseFromSliceLeaky(AnswerResourceRefusal, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -208,19 +184,12 @@ pub const AnswerResource = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "predicate")) {
-            return .{ .answer_resource_predicate = try std.json.parseFromValueLeaky(AnswerResourcePredicate, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "choice")) {
-            return .{ .answer_resource_choice = try std.json.parseFromValueLeaky(AnswerResourceChoice, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "score")) {
-            return .{ .answer_resource_score = try std.json.parseFromValueLeaky(AnswerResourceScore, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "refusal")) {
-            return .{ .answer_resource_refusal = try std.json.parseFromValueLeaky(AnswerResourceRefusal, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .answer_resource_predicate => .{ .answer_resource_predicate = try openApiReadValue(AnswerResourcePredicate, allocator, source, options) },
+            .answer_resource_choice => .{ .answer_resource_choice = try openApiReadValue(AnswerResourceChoice, allocator, source, options) },
+            .answer_resource_score => .{ .answer_resource_score = try openApiReadValue(AnswerResourceScore, allocator, source, options) },
+            .answer_resource_refusal => .{ .answer_resource_refusal = try openApiReadValue(AnswerResourceRefusal, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -403,28 +372,7 @@ pub const ApiKeyList = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        if (self.data) |value| {
-            try jw.objectField("data");
-            try jw.write(value);
-        }
-        if (self.has_more) |value| {
-            try jw.objectField("has_more");
-            try jw.write(value);
-        }
-        if (self.first_id) |value| {
-            try jw.objectField("first_id");
-            try jw.write(value);
-        }
-        if (self.last_id) |value| {
-            try jw.objectField("last_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -445,6 +393,10 @@ pub const ApplyPatchCallOutputStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "completed", .completed },
             .{ "failed", .failed },
@@ -471,6 +423,10 @@ pub const ApplyPatchCallOutputStatusParam = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "completed", .completed },
             .{ "failed", .failed },
@@ -496,6 +452,10 @@ pub const ApplyPatchCallStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -522,6 +482,10 @@ pub const ApplyPatchCallStatusParam = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -572,6 +536,12 @@ pub const ApplyPatchOperationParam = union(enum) {
     apply_patch_delete_file_operation_param: ApplyPatchDeleteFileOperationParam,
     apply_patch_update_file_operation_param: ApplyPatchUpdateFileOperationParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "ApplyPatchCreateFileOperationParam", .apply_patch_create_file_operation_param },
+        .{ "ApplyPatchDeleteFileOperationParam", .apply_patch_delete_file_operation_param },
+        .{ "ApplyPatchUpdateFileOperationParam", .apply_patch_update_file_operation_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -590,18 +560,14 @@ pub const ApplyPatchOperationParam = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "ApplyPatchCreateFileOperationParam")) {
-            return .{ .apply_patch_create_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchCreateFileOperationParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchDeleteFileOperationParam")) {
-            return .{ .apply_patch_delete_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchDeleteFileOperationParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchUpdateFileOperationParam")) {
-            return .{ .apply_patch_update_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchUpdateFileOperationParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .apply_patch_create_file_operation_param => .{ .apply_patch_create_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchCreateFileOperationParam, allocator, input, options) },
+            .apply_patch_delete_file_operation_param => .{ .apply_patch_delete_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchDeleteFileOperationParam, allocator, input, options) },
+            .apply_patch_update_file_operation_param => .{ .apply_patch_update_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchUpdateFileOperationParam, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -616,16 +582,11 @@ pub const ApplyPatchOperationParam = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "ApplyPatchCreateFileOperationParam")) {
-            return .{ .apply_patch_create_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchCreateFileOperationParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchDeleteFileOperationParam")) {
-            return .{ .apply_patch_delete_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchDeleteFileOperationParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchUpdateFileOperationParam")) {
-            return .{ .apply_patch_update_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchUpdateFileOperationParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .apply_patch_create_file_operation_param => .{ .apply_patch_create_file_operation_param = try openApiReadValue(ApplyPatchCreateFileOperationParam, allocator, source, options) },
+            .apply_patch_delete_file_operation_param => .{ .apply_patch_delete_file_operation_param = try openApiReadValue(ApplyPatchDeleteFileOperationParam, allocator, source, options) },
+            .apply_patch_update_file_operation_param => .{ .apply_patch_update_file_operation_param = try openApiReadValue(ApplyPatchUpdateFileOperationParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -671,22 +632,7 @@ pub const ApplyPatchToolCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("operation");
-        try jw.write(self.operation);
-        if (self.created_by) |value| {
-            try jw.objectField("created_by");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -720,20 +666,7 @@ pub const ApplyPatchToolCallItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("operation");
-        try jw.write(self.operation);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -770,24 +703,7 @@ pub const ApplyPatchToolCallOutput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.output) |value| {
-            try jw.objectField("output");
-            try jw.write(value);
-        }
-        if (self.created_by) |value| {
-            try jw.objectField("created_by");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -820,22 +736,7 @@ pub const ApplyPatchToolCallOutputItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.output) |value| {
-            try jw.objectField("output");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -891,26 +792,7 @@ pub const ApproximateLocation = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.country) |value| {
-            try jw.objectField("country");
-            try jw.write(value);
-        }
-        if (self.region) |value| {
-            try jw.objectField("region");
-            try jw.write(value);
-        }
-        if (self.city) |value| {
-            try jw.objectField("city");
-            try jw.write(value);
-        }
-        if (self.timezone) |value| {
-            try jw.objectField("timezone");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1003,42 +885,7 @@ pub const AssistantObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("description");
-        try jw.write(self.description);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        try jw.objectField("instructions");
-        try jw.write(self.instructions);
-        try jw.objectField("tools");
-        try jw.write(self.tools);
-        if (self.tool_resources) |value| {
-            try jw.objectField("tool_resources");
-            try jw.write(value);
-        }
-        try jw.objectField("metadata");
-        try jw.write(self.metadata);
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.top_p) |value| {
-            try jw.objectField("top_p");
-            try jw.write(value);
-        }
-        if (self.response_format) |value| {
-            try jw.objectField("response_format");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1142,6 +989,10 @@ pub const AssistantSupportedModels = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "gpt-5", .gpt_5 },
             .{ "gpt-5-mini", .gpt_5_mini },
@@ -1306,6 +1157,10 @@ pub const AttachmentType = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "image", .image },
             .{ "file", .file },
@@ -1340,6 +1195,10 @@ pub const AudioResponseFormat = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "json", .json },
             .{ "text", .text },
@@ -1376,20 +1235,7 @@ pub const AudioTranscription = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.language) |value| {
-            try jw.objectField("language");
-            try jw.write(value);
-        }
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1791,20 +1637,7 @@ pub const AuditLogActor = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        if (self.session) |value| {
-            try jw.objectField("session");
-            try jw.write(value);
-        }
-        if (self.api_key) |value| {
-            try jw.objectField("api_key");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1834,24 +1667,7 @@ pub const AuditLogActorApiKey = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        if (self.user) |value| {
-            try jw.objectField("user");
-            try jw.write(value);
-        }
-        if (self.service_account) |value| {
-            try jw.objectField("service_account");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2068,6 +1884,10 @@ pub const AuditLogEventType = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "api_key.created", .api_key_created },
             .{ "api_key.updated", .api_key_updated },
@@ -2158,22 +1978,7 @@ pub const AutoCodeInterpreterToolParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.file_ids) |value| {
-            try jw.objectField("file_ids");
-            try jw.write(value);
-        }
-        if (self.memory_limit) |value| {
-            try jw.objectField("memory_limit");
-            try jw.write(value);
-        }
-        if (self.network_policy) |value| {
-            try jw.objectField("network_policy");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2283,82 +2088,7 @@ pub const Batch = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("endpoint");
-        try jw.write(self.endpoint);
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.errors) |value| {
-            try jw.objectField("errors");
-            try jw.write(value);
-        }
-        try jw.objectField("input_file_id");
-        try jw.write(self.input_file_id);
-        try jw.objectField("completion_window");
-        try jw.write(self.completion_window);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.output_file_id) |value| {
-            try jw.objectField("output_file_id");
-            try jw.write(value);
-        }
-        if (self.error_file_id) |value| {
-            try jw.objectField("error_file_id");
-            try jw.write(value);
-        }
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        if (self.in_progress_at) |value| {
-            try jw.objectField("in_progress_at");
-            try jw.write(value);
-        }
-        if (self.expires_at) |value| {
-            try jw.objectField("expires_at");
-            try jw.write(value);
-        }
-        if (self.finalizing_at) |value| {
-            try jw.objectField("finalizing_at");
-            try jw.write(value);
-        }
-        if (self.completed_at) |value| {
-            try jw.objectField("completed_at");
-            try jw.write(value);
-        }
-        if (self.failed_at) |value| {
-            try jw.objectField("failed_at");
-            try jw.write(value);
-        }
-        if (self.expired_at) |value| {
-            try jw.objectField("expired_at");
-            try jw.write(value);
-        }
-        if (self.cancelling_at) |value| {
-            try jw.objectField("cancelling_at");
-            try jw.write(value);
-        }
-        if (self.cancelled_at) |value| {
-            try jw.objectField("cancelled_at");
-            try jw.write(value);
-        }
-        if (self.request_counts) |value| {
-            try jw.objectField("request_counts");
-            try jw.write(value);
-        }
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2403,22 +2133,7 @@ pub const Certificate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("certificate_details");
-        try jw.write(self.certificate_details);
-        if (self.active) |value| {
-            try jw.objectField("active");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2475,18 +2190,7 @@ pub const ChatCompletionFunctions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.parameters) |value| {
-            try jw.objectField("parameters");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2563,22 +2267,7 @@ pub const ChatCompletionMessageToolCallChunk = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        if (self.function) |value| {
-            try jw.objectField("function");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2633,40 +2322,18 @@ pub const ChatCompletionRequestAssistantMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.content) |value| {
-            try jw.objectField("content");
-            try jw.write(value);
-        }
-        if (self.refusal) |value| {
-            try jw.objectField("refusal");
-            try jw.write(value);
-        }
-        try jw.objectField("role");
-        try jw.write(self.role);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        if (self.audio) |value| {
-            try jw.objectField("audio");
-            try jw.write(value);
-        }
-        if (self.tool_calls) |value| {
-            try jw.objectField("tool_calls");
-            try jw.write(value);
-        }
-        if (self.function_call) |value| {
-            try jw.objectField("function_call");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
 pub const ChatCompletionRequestAssistantMessageContentPart = union(enum) {
     chat_completion_request_message_content_part_text: ChatCompletionRequestMessageContentPartText,
     chat_completion_request_message_content_part_refusal: ChatCompletionRequestMessageContentPartRefusal,
+
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "ChatCompletionRequestMessageContentPartText", .chat_completion_request_message_content_part_text },
+        .{ "ChatCompletionRequestMessageContentPartRefusal", .chat_completion_request_message_content_part_refusal },
+    });
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -2686,15 +2353,13 @@ pub const ChatCompletionRequestAssistantMessageContentPart = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestMessageContentPartText")) {
-            return .{ .chat_completion_request_message_content_part_text = try std.json.parseFromSliceLeaky(ChatCompletionRequestMessageContentPartText, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestMessageContentPartRefusal")) {
-            return .{ .chat_completion_request_message_content_part_refusal = try std.json.parseFromSliceLeaky(ChatCompletionRequestMessageContentPartRefusal, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .chat_completion_request_message_content_part_text => .{ .chat_completion_request_message_content_part_text = try std.json.parseFromSliceLeaky(ChatCompletionRequestMessageContentPartText, allocator, input, options) },
+            .chat_completion_request_message_content_part_refusal => .{ .chat_completion_request_message_content_part_refusal = try std.json.parseFromSliceLeaky(ChatCompletionRequestMessageContentPartRefusal, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -2709,13 +2374,10 @@ pub const ChatCompletionRequestAssistantMessageContentPart = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestMessageContentPartText")) {
-            return .{ .chat_completion_request_message_content_part_text = try std.json.parseFromValueLeaky(ChatCompletionRequestMessageContentPartText, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestMessageContentPartRefusal")) {
-            return .{ .chat_completion_request_message_content_part_refusal = try std.json.parseFromValueLeaky(ChatCompletionRequestMessageContentPartRefusal, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .chat_completion_request_message_content_part_text => .{ .chat_completion_request_message_content_part_text = try openApiReadValue(ChatCompletionRequestMessageContentPartText, allocator, source, options) },
+            .chat_completion_request_message_content_part_refusal => .{ .chat_completion_request_message_content_part_refusal = try openApiReadValue(ChatCompletionRequestMessageContentPartRefusal, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -2751,16 +2413,7 @@ pub const ChatCompletionRequestDeveloperMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("content");
-        try jw.write(self.content);
-        try jw.objectField("role");
-        try jw.write(self.role);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2780,6 +2433,15 @@ pub const ChatCompletionRequestMessage = union(enum) {
     chat_completion_request_tool_message: ChatCompletionRequestToolMessage,
     chat_completion_request_function_message: ChatCompletionRequestFunctionMessage,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "ChatCompletionRequestDeveloperMessage", .chat_completion_request_developer_message },
+        .{ "ChatCompletionRequestSystemMessage", .chat_completion_request_system_message },
+        .{ "ChatCompletionRequestUserMessage", .chat_completion_request_user_message },
+        .{ "ChatCompletionRequestAssistantMessage", .chat_completion_request_assistant_message },
+        .{ "ChatCompletionRequestToolMessage", .chat_completion_request_tool_message },
+        .{ "ChatCompletionRequestFunctionMessage", .chat_completion_request_function_message },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -2798,27 +2460,17 @@ pub const ChatCompletionRequestMessage = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestDeveloperMessage")) {
-            return .{ .chat_completion_request_developer_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestDeveloperMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestSystemMessage")) {
-            return .{ .chat_completion_request_system_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestSystemMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestUserMessage")) {
-            return .{ .chat_completion_request_user_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestUserMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestAssistantMessage")) {
-            return .{ .chat_completion_request_assistant_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestAssistantMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestToolMessage")) {
-            return .{ .chat_completion_request_tool_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestToolMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestFunctionMessage")) {
-            return .{ .chat_completion_request_function_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestFunctionMessage, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .chat_completion_request_developer_message => .{ .chat_completion_request_developer_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestDeveloperMessage, allocator, input, options) },
+            .chat_completion_request_system_message => .{ .chat_completion_request_system_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestSystemMessage, allocator, input, options) },
+            .chat_completion_request_user_message => .{ .chat_completion_request_user_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestUserMessage, allocator, input, options) },
+            .chat_completion_request_assistant_message => .{ .chat_completion_request_assistant_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestAssistantMessage, allocator, input, options) },
+            .chat_completion_request_tool_message => .{ .chat_completion_request_tool_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestToolMessage, allocator, input, options) },
+            .chat_completion_request_function_message => .{ .chat_completion_request_function_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestFunctionMessage, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -2833,25 +2485,14 @@ pub const ChatCompletionRequestMessage = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestDeveloperMessage")) {
-            return .{ .chat_completion_request_developer_message = try std.json.parseFromValueLeaky(ChatCompletionRequestDeveloperMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestSystemMessage")) {
-            return .{ .chat_completion_request_system_message = try std.json.parseFromValueLeaky(ChatCompletionRequestSystemMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestUserMessage")) {
-            return .{ .chat_completion_request_user_message = try std.json.parseFromValueLeaky(ChatCompletionRequestUserMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestAssistantMessage")) {
-            return .{ .chat_completion_request_assistant_message = try std.json.parseFromValueLeaky(ChatCompletionRequestAssistantMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestToolMessage")) {
-            return .{ .chat_completion_request_tool_message = try std.json.parseFromValueLeaky(ChatCompletionRequestToolMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestFunctionMessage")) {
-            return .{ .chat_completion_request_function_message = try std.json.parseFromValueLeaky(ChatCompletionRequestFunctionMessage, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .chat_completion_request_developer_message => .{ .chat_completion_request_developer_message = try openApiReadValue(ChatCompletionRequestDeveloperMessage, allocator, source, options) },
+            .chat_completion_request_system_message => .{ .chat_completion_request_system_message = try openApiReadValue(ChatCompletionRequestSystemMessage, allocator, source, options) },
+            .chat_completion_request_user_message => .{ .chat_completion_request_user_message = try openApiReadValue(ChatCompletionRequestUserMessage, allocator, source, options) },
+            .chat_completion_request_assistant_message => .{ .chat_completion_request_assistant_message = try openApiReadValue(ChatCompletionRequestAssistantMessage, allocator, source, options) },
+            .chat_completion_request_tool_message => .{ .chat_completion_request_tool_message = try openApiReadValue(ChatCompletionRequestToolMessage, allocator, source, options) },
+            .chat_completion_request_function_message => .{ .chat_completion_request_function_message = try openApiReadValue(ChatCompletionRequestFunctionMessage, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -2927,16 +2568,7 @@ pub const ChatCompletionRequestSystemMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("content");
-        try jw.write(self.content);
-        try jw.objectField("role");
-        try jw.write(self.role);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -2944,7 +2576,7 @@ pub const ChatCompletionRequestSystemMessageContentPart = union(enum) {
     chat_completion_request_message_content_part_text: *ChatCompletionRequestMessageContentPartText,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -2953,8 +2585,8 @@ pub const ChatCompletionRequestSystemMessageContentPart = union(enum) {
         return value;
     }
 
-    fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {
-        inline for (keys) |key| {
+    noinline fn objectHasAnyKey(object: std.json.ObjectMap, keys: []const []const u8) bool {
+        for (keys) |key| {
             if (object.contains(key)) return true;
         }
         return false;
@@ -2990,6 +2622,7 @@ pub const ChatCompletionRequestSystemMessageContentPart = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -3031,7 +2664,7 @@ pub const ChatCompletionRequestToolMessageContentPart = union(enum) {
     chat_completion_request_message_content_part_text: *ChatCompletionRequestMessageContentPartText,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -3040,8 +2673,8 @@ pub const ChatCompletionRequestToolMessageContentPart = union(enum) {
         return value;
     }
 
-    fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {
-        inline for (keys) |key| {
+    noinline fn objectHasAnyKey(object: std.json.ObjectMap, keys: []const []const u8) bool {
+        for (keys) |key| {
             if (object.contains(key)) return true;
         }
         return false;
@@ -3077,6 +2710,7 @@ pub const ChatCompletionRequestToolMessageContentPart = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -3130,16 +2764,7 @@ pub const ChatCompletionRequestUserMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("content");
-        try jw.write(self.content);
-        try jw.objectField("role");
-        try jw.write(self.role);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -3150,7 +2775,7 @@ pub const ChatCompletionRequestUserMessageContentPart = union(enum) {
     chat_completion_request_message_content_part_text: *ChatCompletionRequestMessageContentPartText,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -3159,8 +2784,8 @@ pub const ChatCompletionRequestUserMessageContentPart = union(enum) {
         return value;
     }
 
-    fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {
-        inline for (keys) |key| {
+    noinline fn objectHasAnyKey(object: std.json.ObjectMap, keys: []const []const u8) bool {
+        for (keys) |key| {
             if (object.contains(key)) return true;
         }
         return false;
@@ -3199,6 +2824,7 @@ pub const ChatCompletionRequestUserMessageContentPart = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -3275,30 +2901,7 @@ pub const ChatCompletionResponseMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("content");
-        try jw.write(self.content);
-        try jw.objectField("refusal");
-        try jw.write(self.refusal);
-        if (self.tool_calls) |value| {
-            try jw.objectField("tool_calls");
-            try jw.write(value);
-        }
-        if (self.annotations) |value| {
-            try jw.objectField("annotations");
-            try jw.write(value);
-        }
-        try jw.objectField("role");
-        try jw.write(self.role);
-        if (self.function_call) |value| {
-            try jw.objectField("function_call");
-            try jw.write(value);
-        }
-        if (self.audio) |value| {
-            try jw.objectField("audio");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -3328,6 +2931,10 @@ pub const ChatCompletionRole = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "developer", .developer },
             .{ "system", .system },
@@ -3370,28 +2977,7 @@ pub const ChatCompletionStreamResponseDelta = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.content) |value| {
-            try jw.objectField("content");
-            try jw.write(value);
-        }
-        if (self.function_call) |value| {
-            try jw.objectField("function_call");
-            try jw.write(value);
-        }
-        if (self.tool_calls) |value| {
-            try jw.objectField("tool_calls");
-            try jw.write(value);
-        }
-        if (self.role) |value| {
-            try jw.objectField("role");
-            try jw.write(value);
-        }
-        if (self.refusal) |value| {
-            try jw.objectField("refusal");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -3495,6 +3081,10 @@ pub const ChatSessionStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "active", .active },
             .{ "expired", .expired },
@@ -3529,20 +3119,7 @@ pub const ChatkitConfigurationParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.automatic_thread_titling) |value| {
-            try jw.objectField("automatic_thread_titling");
-            try jw.write(value);
-        }
-        if (self.file_upload) |value| {
-            try jw.objectField("file_upload");
-            try jw.write(value);
-        }
-        if (self.history) |value| {
-            try jw.objectField("history");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -3608,6 +3185,11 @@ pub const ChunkingStrategyRequestParam = union(enum) {
     auto_chunking_strategy_request_param: AutoChunkingStrategyRequestParam,
     static_chunking_strategy_request_param: StaticChunkingStrategyRequestParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "AutoChunkingStrategyRequestParam", .auto_chunking_strategy_request_param },
+        .{ "StaticChunkingStrategyRequestParam", .static_chunking_strategy_request_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -3626,15 +3208,13 @@ pub const ChunkingStrategyRequestParam = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "AutoChunkingStrategyRequestParam")) {
-            return .{ .auto_chunking_strategy_request_param = try std.json.parseFromSliceLeaky(AutoChunkingStrategyRequestParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "StaticChunkingStrategyRequestParam")) {
-            return .{ .static_chunking_strategy_request_param = try std.json.parseFromSliceLeaky(StaticChunkingStrategyRequestParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .auto_chunking_strategy_request_param => .{ .auto_chunking_strategy_request_param = try std.json.parseFromSliceLeaky(AutoChunkingStrategyRequestParam, allocator, input, options) },
+            .static_chunking_strategy_request_param => .{ .static_chunking_strategy_request_param = try std.json.parseFromSliceLeaky(StaticChunkingStrategyRequestParam, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -3649,13 +3229,10 @@ pub const ChunkingStrategyRequestParam = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "AutoChunkingStrategyRequestParam")) {
-            return .{ .auto_chunking_strategy_request_param = try std.json.parseFromValueLeaky(AutoChunkingStrategyRequestParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "StaticChunkingStrategyRequestParam")) {
-            return .{ .static_chunking_strategy_request_param = try std.json.parseFromValueLeaky(StaticChunkingStrategyRequestParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .auto_chunking_strategy_request_param => .{ .auto_chunking_strategy_request_param = try openApiReadValue(AutoChunkingStrategyRequestParam, allocator, source, options) },
+            .static_chunking_strategy_request_param => .{ .static_chunking_strategy_request_param = try openApiReadValue(StaticChunkingStrategyRequestParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -3689,6 +3266,10 @@ pub const ClickButtonType = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "left", .left },
             .{ "right", .right },
@@ -3730,20 +3311,7 @@ pub const ClickParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("button");
-        try jw.write(self.button);
-        try jw.objectField("x");
-        try jw.write(self.x);
-        try jw.objectField("y");
-        try jw.write(self.y);
-        if (self.keys) |value| {
-            try jw.objectField("keys");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -3787,6 +3355,10 @@ pub const ClientToolCallStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -3893,26 +3465,7 @@ pub const CompactResponseMethodPublicBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.input) |value| {
-            try jw.objectField("input");
-            try jw.write(value);
-        }
-        if (self.previous_response_id) |value| {
-            try jw.objectField("previous_response_id");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.prompt_cache_key) |value| {
-            try jw.objectField("prompt_cache_key");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -3944,18 +3497,7 @@ pub const CompactionBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("encrypted_content");
-        try jw.write(self.encrypted_content);
-        if (self.created_by) |value| {
-            try jw.objectField("created_by");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -3983,16 +3525,7 @@ pub const CompactionSummaryItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("encrypted_content");
-        try jw.write(self.encrypted_content);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4069,22 +3602,7 @@ pub const CompletionUsage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("completion_tokens");
-        try jw.write(self.completion_tokens);
-        try jw.objectField("prompt_tokens");
-        try jw.write(self.prompt_tokens);
-        try jw.objectField("total_tokens");
-        try jw.write(self.total_tokens);
-        if (self.completion_tokens_details) |value| {
-            try jw.objectField("completion_tokens_details");
-            try jw.write(value);
-        }
-        if (self.prompt_tokens_details) |value| {
-            try jw.objectField("prompt_tokens_details");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4107,6 +3625,18 @@ pub const ComputerAction = union(enum) {
     type_param: TypeParam,
     wait_param: WaitParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "ClickParam", .click_param },
+        .{ "DoubleClickAction", .double_click_action },
+        .{ "DragParam", .drag_param },
+        .{ "KeyPressAction", .key_press_action },
+        .{ "MoveParam", .move_param },
+        .{ "ScreenshotParam", .screenshot_param },
+        .{ "ScrollParam", .scroll_param },
+        .{ "TypeParam", .type_param },
+        .{ "WaitParam", .wait_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -4125,36 +3655,20 @@ pub const ComputerAction = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "ClickParam")) {
-            return .{ .click_param = try std.json.parseFromSliceLeaky(ClickParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "DoubleClickAction")) {
-            return .{ .double_click_action = try std.json.parseFromSliceLeaky(DoubleClickAction, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "DragParam")) {
-            return .{ .drag_param = try std.json.parseFromSliceLeaky(DragParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "KeyPressAction")) {
-            return .{ .key_press_action = try std.json.parseFromSliceLeaky(KeyPressAction, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MoveParam")) {
-            return .{ .move_param = try std.json.parseFromSliceLeaky(MoveParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ScreenshotParam")) {
-            return .{ .screenshot_param = try std.json.parseFromSliceLeaky(ScreenshotParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ScrollParam")) {
-            return .{ .scroll_param = try std.json.parseFromSliceLeaky(ScrollParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TypeParam")) {
-            return .{ .type_param = try std.json.parseFromSliceLeaky(TypeParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WaitParam")) {
-            return .{ .wait_param = try std.json.parseFromSliceLeaky(WaitParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .click_param => .{ .click_param = try std.json.parseFromSliceLeaky(ClickParam, allocator, input, options) },
+            .double_click_action => .{ .double_click_action = try std.json.parseFromSliceLeaky(DoubleClickAction, allocator, input, options) },
+            .drag_param => .{ .drag_param = try std.json.parseFromSliceLeaky(DragParam, allocator, input, options) },
+            .key_press_action => .{ .key_press_action = try std.json.parseFromSliceLeaky(KeyPressAction, allocator, input, options) },
+            .move_param => .{ .move_param = try std.json.parseFromSliceLeaky(MoveParam, allocator, input, options) },
+            .screenshot_param => .{ .screenshot_param = try std.json.parseFromSliceLeaky(ScreenshotParam, allocator, input, options) },
+            .scroll_param => .{ .scroll_param = try std.json.parseFromSliceLeaky(ScrollParam, allocator, input, options) },
+            .type_param => .{ .type_param = try std.json.parseFromSliceLeaky(TypeParam, allocator, input, options) },
+            .wait_param => .{ .wait_param = try std.json.parseFromSliceLeaky(WaitParam, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -4169,34 +3683,17 @@ pub const ComputerAction = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "ClickParam")) {
-            return .{ .click_param = try std.json.parseFromValueLeaky(ClickParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "DoubleClickAction")) {
-            return .{ .double_click_action = try std.json.parseFromValueLeaky(DoubleClickAction, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "DragParam")) {
-            return .{ .drag_param = try std.json.parseFromValueLeaky(DragParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "KeyPressAction")) {
-            return .{ .key_press_action = try std.json.parseFromValueLeaky(KeyPressAction, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MoveParam")) {
-            return .{ .move_param = try std.json.parseFromValueLeaky(MoveParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ScreenshotParam")) {
-            return .{ .screenshot_param = try std.json.parseFromValueLeaky(ScreenshotParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ScrollParam")) {
-            return .{ .scroll_param = try std.json.parseFromValueLeaky(ScrollParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TypeParam")) {
-            return .{ .type_param = try std.json.parseFromValueLeaky(TypeParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WaitParam")) {
-            return .{ .wait_param = try std.json.parseFromValueLeaky(WaitParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .click_param => .{ .click_param = try openApiReadValue(ClickParam, allocator, source, options) },
+            .double_click_action => .{ .double_click_action = try openApiReadValue(DoubleClickAction, allocator, source, options) },
+            .drag_param => .{ .drag_param = try openApiReadValue(DragParam, allocator, source, options) },
+            .key_press_action => .{ .key_press_action = try openApiReadValue(KeyPressAction, allocator, source, options) },
+            .move_param => .{ .move_param = try openApiReadValue(MoveParam, allocator, source, options) },
+            .screenshot_param => .{ .screenshot_param = try openApiReadValue(ScreenshotParam, allocator, source, options) },
+            .scroll_param => .{ .scroll_param = try openApiReadValue(ScrollParam, allocator, source, options) },
+            .type_param => .{ .type_param = try openApiReadValue(TypeParam, allocator, source, options) },
+            .wait_param => .{ .wait_param = try openApiReadValue(WaitParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -4247,26 +3744,7 @@ pub const ComputerCallOutputItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("output");
-        try jw.write(self.output);
-        if (self.acknowledged_safety_checks) |value| {
-            try jw.objectField("acknowledged_safety_checks");
-            try jw.write(value);
-        }
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4289,6 +3767,10 @@ pub const ComputerCallOutputStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "completed", .completed },
             .{ "incomplete", .incomplete },
@@ -4321,18 +3803,7 @@ pub const ComputerCallSafetyCheckParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        if (self.code) |value| {
-            try jw.objectField("code");
-            try jw.write(value);
-        }
-        if (self.message) |value| {
-            try jw.objectField("message");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4359,6 +3830,10 @@ pub const ComputerEnvironment = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "windows", .windows },
             .{ "mac", .mac },
@@ -4405,18 +3880,7 @@ pub const ComputerScreenshotImage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.image_url) |value| {
-            try jw.objectField("image_url");
-            try jw.write(value);
-        }
-        if (self.file_id) |value| {
-            try jw.objectField("file_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4461,26 +3925,7 @@ pub const ComputerToolCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        if (self.action) |value| {
-            try jw.objectField("action");
-            try jw.write(value);
-        }
-        if (self.actions) |value| {
-            try jw.objectField("actions");
-            try jw.write(value);
-        }
-        try jw.objectField("pending_safety_checks");
-        try jw.write(self.pending_safety_checks);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4517,26 +3962,7 @@ pub const ComputerToolCallOutput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        if (self.acknowledged_safety_checks) |value| {
-            try jw.objectField("acknowledged_safety_checks");
-            try jw.write(value);
-        }
-        try jw.objectField("output");
-        try jw.write(self.output);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4639,26 +4065,7 @@ pub const ContainerAutoParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.file_ids) |value| {
-            try jw.objectField("file_ids");
-            try jw.write(value);
-        }
-        if (self.memory_limit) |value| {
-            try jw.objectField("memory_limit");
-            try jw.write(value);
-        }
-        if (self.network_policy) |value| {
-            try jw.objectField("network_policy");
-            try jw.write(value);
-        }
-        if (self.skills) |value| {
-            try jw.objectField("skills");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4742,6 +4149,10 @@ pub const ContainerMemoryLimit = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "1g", .@"1g" },
             .{ "4g", .@"4g" },
@@ -4776,16 +4187,7 @@ pub const ContainerNetworkPolicyAllowlistParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("allowed_domains");
-        try jw.write(self.allowed_domains);
-        if (self.domain_secrets) |value| {
-            try jw.objectField("domain_secrets");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4859,34 +4261,7 @@ pub const ContainerResource = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.last_active_at) |value| {
-            try jw.objectField("last_active_at");
-            try jw.write(value);
-        }
-        if (self.expires_after) |value| {
-            try jw.objectField("expires_after");
-            try jw.write(value);
-        }
-        if (self.memory_limit) |value| {
-            try jw.objectField("memory_limit");
-            try jw.write(value);
-        }
-        if (self.network_policy) |value| {
-            try jw.objectField("network_policy");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -4900,7 +4275,7 @@ pub const Content = union(enum) {
     refusal_content: *RefusalContent,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -4909,8 +4284,8 @@ pub const Content = union(enum) {
         return value;
     }
 
-    fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {
-        inline for (keys) |key| {
+    noinline fn objectHasAnyKey(object: std.json.ObjectMap, keys: []const []const u8) bool {
+        for (keys) |key| {
             if (object.contains(key)) return true;
         }
         return false;
@@ -4951,6 +4326,7 @@ pub const Content = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -5069,6 +4445,34 @@ pub const ConversationItem = union(enum) {
     custom_tool_call: CustomToolCall,
     custom_tool_call_output: CustomToolCallOutput,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "Message", .message },
+        .{ "FunctionToolCallResource", .function_tool_call_resource },
+        .{ "FunctionToolCallOutputResource", .function_tool_call_output_resource },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerToolCallOutputResource", .computer_tool_call_output_resource },
+        .{ "ToolSearchCall", .tool_search_call },
+        .{ "ToolSearchOutput", .tool_search_output },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "CompactionBody", .compaction_body },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCall", .function_shell_call },
+        .{ "FunctionShellCallOutput", .function_shell_call_output },
+        .{ "ApplyPatchToolCall", .apply_patch_tool_call },
+        .{ "ApplyPatchToolCallOutput", .apply_patch_tool_call_output },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponseResource", .mcp_approval_response_resource },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "CustomToolCall", .custom_tool_call },
+        .{ "CustomToolCallOutput", .custom_tool_call_output },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -5087,84 +4491,36 @@ pub const ConversationItem = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "Message")) {
-            return .{ .message = try std.json.parseFromSliceLeaky(Message, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallResource")) {
-            return .{ .function_tool_call_resource = try std.json.parseFromSliceLeaky(FunctionToolCallResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .message => .{ .message = try std.json.parseFromSliceLeaky(Message, allocator, input, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try std.json.parseFromSliceLeaky(FunctionToolCallResource, allocator, input, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -5179,82 +4535,33 @@ pub const ConversationItem = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "Message")) {
-            return .{ .message = try std.json.parseFromValueLeaky(Message, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallResource")) {
-            return .{ .function_tool_call_resource = try std.json.parseFromValueLeaky(FunctionToolCallResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .message => .{ .message = try openApiReadValue(Message, allocator, source, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try openApiReadValue(FunctionToolCallResource, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try openApiReadValue(FunctionToolCallOutputResource, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try openApiReadValue(ComputerToolCallOutputResource, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try openApiReadValue(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try openApiReadValue(ToolSearchOutput, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try openApiReadValue(CompactionBody, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try openApiReadValue(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try openApiReadValue(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try openApiReadValue(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try openApiReadValue(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try openApiReadValue(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try openApiReadValue(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try openApiReadValue(CustomToolCallOutput, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -5384,22 +4691,7 @@ pub const CostsResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        if (self.amount) |value| {
-            try jw.objectField("amount");
-            try jw.write(value);
-        }
-        if (self.line_item) |value| {
-            try jw.objectField("line_item");
-            try jw.write(value);
-        }
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -5442,50 +4734,7 @@ pub const CreateAssistantRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.reasoning_effort) |value| {
-            try jw.objectField("reasoning_effort");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_resources) |value| {
-            try jw.objectField("tool_resources");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.top_p) |value| {
-            try jw.objectField("top_p");
-            try jw.write(value);
-        }
-        if (self.response_format) |value| {
-            try jw.objectField("response_format");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -5866,30 +5115,7 @@ pub const CreateChatCompletionResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("choices");
-        try jw.write(self.choices);
-        try jw.objectField("created");
-        try jw.write(self.created);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.service_tier) |value| {
-            try jw.objectField("service_tier");
-            try jw.write(value);
-        }
-        if (self.system_fingerprint) |value| {
-            try jw.objectField("system_fingerprint");
-            try jw.write(value);
-        }
-        try jw.objectField("object");
-        try jw.write(self.object);
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -5932,30 +5158,7 @@ pub const CreateChatCompletionStreamResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("choices");
-        try jw.write(self.choices);
-        try jw.objectField("created");
-        try jw.write(self.created);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.service_tier) |value| {
-            try jw.objectField("service_tier");
-            try jw.write(value);
-        }
-        if (self.system_fingerprint) |value| {
-            try jw.objectField("system_fingerprint");
-            try jw.write(value);
-        }
-        try jw.objectField("object");
-        try jw.write(self.object);
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -5990,24 +5193,7 @@ pub const CreateChatSessionBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("workflow");
-        try jw.write(self.workflow);
-        try jw.objectField("user");
-        try jw.write(self.user);
-        if (self.expires_after) |value| {
-            try jw.objectField("expires_after");
-            try jw.write(value);
-        }
-        if (self.rate_limits) |value| {
-            try jw.objectField("rate_limits");
-            try jw.write(value);
-        }
-        if (self.chatkit_configuration) |value| {
-            try jw.objectField("chatkit_configuration");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6285,26 +5471,7 @@ pub const CreateCompletionResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("choices");
-        try jw.write(self.choices);
-        try jw.objectField("created");
-        try jw.write(self.created);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.system_fingerprint) |value| {
-            try jw.objectField("system_fingerprint");
-            try jw.write(value);
-        }
-        try jw.objectField("object");
-        try jw.write(self.object);
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6341,30 +5508,7 @@ pub const CreateContainerBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.file_ids) |value| {
-            try jw.objectField("file_ids");
-            try jw.write(value);
-        }
-        if (self.expires_after) |value| {
-            try jw.objectField("expires_after");
-            try jw.write(value);
-        }
-        if (self.skills) |value| {
-            try jw.objectField("skills");
-            try jw.write(value);
-        }
-        if (self.memory_limit) |value| {
-            try jw.objectField("memory_limit");
-            try jw.write(value);
-        }
-        if (self.network_policy) |value| {
-            try jw.objectField("network_policy");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6464,24 +5608,7 @@ pub const CreateEmbeddingRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("input");
-        try jw.write(self.input);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.encoding_format) |value| {
-            try jw.objectField("encoding_format");
-            try jw.write(value);
-        }
-        if (self.dimensions) |value| {
-            try jw.objectField("dimensions");
-            try jw.write(value);
-        }
-        if (self.user) |value| {
-            try jw.objectField("user");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6526,24 +5653,7 @@ pub const CreateEvalCompletionsRunDataSource = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.input_messages) |value| {
-            try jw.objectField("input_messages");
-            try jw.write(value);
-        }
-        if (self.sampling_params) |value| {
-            try jw.objectField("sampling_params");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.objectField("source");
-        try jw.write(self.source);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6572,16 +5682,7 @@ pub const CreateEvalCustomDataSourceConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_schema");
-        try jw.write(self.item_schema);
-        if (self.include_sample_schema) |value| {
-            try jw.objectField("include_sample_schema");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6671,20 +5772,7 @@ pub const CreateEvalRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.objectField("data_source_config");
-        try jw.write(self.data_source_config);
-        try jw.objectField("testing_criteria");
-        try jw.write(self.testing_criteria);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6718,24 +5806,7 @@ pub const CreateEvalResponsesRunDataSource = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.input_messages) |value| {
-            try jw.objectField("input_messages");
-            try jw.write(value);
-        }
-        if (self.sampling_params) |value| {
-            try jw.objectField("sampling_params");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.objectField("source");
-        try jw.write(self.source);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6762,18 +5833,7 @@ pub const CreateEvalRunRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.objectField("data_source");
-        try jw.write(self.data_source);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -6833,16 +5893,7 @@ pub const CreateFileRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("file");
-        try jw.write(self.file);
-        try jw.objectField("purpose");
-        try jw.write(self.purpose);
-        if (self.expires_after) |value| {
-            try jw.objectField("expires_after");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -7454,20 +6505,7 @@ pub const CreateMessageRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("content");
-        try jw.write(self.content);
-        if (self.attachments) |value| {
-            try jw.objectField("attachments");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8062,30 +7100,7 @@ pub const CreateSpeechRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("model");
-        try jw.write(self.model);
-        try jw.objectField("input");
-        try jw.write(self.input);
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        try jw.objectField("voice");
-        try jw.write(self.voice);
-        if (self.response_format) |value| {
-            try jw.objectField("response_format");
-            try jw.write(value);
-        }
-        if (self.speed) |value| {
-            try jw.objectField("speed");
-            try jw.write(value);
-        }
-        if (self.stream_format) |value| {
-            try jw.objectField("stream_format");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8301,20 +7316,7 @@ pub const CreateThreadRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.messages) |value| {
-            try jw.objectField("messages");
-            try jw.write(value);
-        }
-        if (self.tool_resources) |value| {
-            try jw.objectField("tool_resources");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8366,52 +7368,7 @@ pub const CreateTranscriptionRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("file");
-        try jw.write(self.file);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.language) |value| {
-            try jw.objectField("language");
-            try jw.write(value);
-        }
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        if (self.response_format) |value| {
-            try jw.objectField("response_format");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.include) |value| {
-            try jw.objectField("include");
-            try jw.write(value);
-        }
-        if (self.timestamp_granularities) |value| {
-            try jw.objectField("timestamp_granularities");
-            try jw.write(value);
-        }
-        if (self.stream) |value| {
-            try jw.objectField("stream");
-            try jw.write(value);
-        }
-        if (self.chunking_strategy) |value| {
-            try jw.objectField("chunking_strategy");
-            try jw.write(value);
-        }
-        if (self.known_speaker_names) |value| {
-            try jw.objectField("known_speaker_names");
-            try jw.write(value);
-        }
-        if (self.known_speaker_references) |value| {
-            try jw.objectField("known_speaker_references");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8446,20 +7403,7 @@ pub const CreateTranscriptionResponseDiarizedJson = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("task");
-        try jw.write(self.task);
-        try jw.objectField("duration");
-        try jw.write(self.duration);
-        try jw.objectField("text");
-        try jw.write(self.text);
-        try jw.objectField("segments");
-        try jw.write(self.segments);
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8488,18 +7432,7 @@ pub const CreateTranscriptionResponseJson = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("text");
-        try jw.write(self.text);
-        if (self.logprobs) |value| {
-            try jw.objectField("logprobs");
-            try jw.write(value);
-        }
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8538,26 +7471,7 @@ pub const CreateTranscriptionResponseVerboseJson = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("language");
-        try jw.write(self.language);
-        try jw.objectField("duration");
-        try jw.write(self.duration);
-        try jw.objectField("text");
-        try jw.write(self.text);
-        if (self.words) |value| {
-            try jw.objectField("words");
-            try jw.write(value);
-        }
-        if (self.segments) |value| {
-            try jw.objectField("segments");
-            try jw.write(value);
-        }
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8591,24 +7505,7 @@ pub const CreateTranslationRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("file");
-        try jw.write(self.file);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        if (self.response_format) |value| {
-            try jw.objectField("response_format");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8643,18 +7540,7 @@ pub const CreateTranslationResponseVerboseJson = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("language");
-        try jw.write(self.language);
-        try jw.objectField("duration");
-        try jw.write(self.duration);
-        try jw.objectField("text");
-        try jw.write(self.text);
-        if (self.segments) |value| {
-            try jw.objectField("segments");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8687,20 +7573,7 @@ pub const CreateUploadRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("filename");
-        try jw.write(self.filename);
-        try jw.objectField("purpose");
-        try jw.write(self.purpose);
-        try jw.objectField("bytes");
-        try jw.write(self.bytes);
-        try jw.objectField("mime_type");
-        try jw.write(self.mime_type);
-        if (self.expires_after) |value| {
-            try jw.objectField("expires_after");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8772,18 +7645,7 @@ pub const CreateVectorStoreFileRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("file_id");
-        try jw.write(self.file_id);
-        if (self.chunking_strategy) |value| {
-            try jw.objectField("chunking_strategy");
-            try jw.write(value);
-        }
-        if (self.attributes) |value| {
-            try jw.objectField("attributes");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8818,32 +7680,7 @@ pub const CreateVectorStoreRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.file_ids) |value| {
-            try jw.objectField("file_ids");
-            try jw.write(value);
-        }
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.expires_after) |value| {
-            try jw.objectField("expires_after");
-            try jw.write(value);
-        }
-        if (self.chunking_strategy) |value| {
-            try jw.objectField("chunking_strategy");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8920,26 +7757,7 @@ pub const CreateVideoJsonBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.objectField("prompt");
-        try jw.write(self.prompt);
-        if (self.input_reference) |value| {
-            try jw.objectField("input_reference");
-            try jw.write(value);
-        }
-        if (self.seconds) |value| {
-            try jw.objectField("seconds");
-            try jw.write(value);
-        }
-        if (self.size) |value| {
-            try jw.objectField("size");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -8973,26 +7791,7 @@ pub const CreateVideoMultipartBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.objectField("prompt");
-        try jw.write(self.prompt);
-        if (self.input_reference) |value| {
-            try jw.objectField("input_reference");
-            try jw.write(value);
-        }
-        if (self.seconds) |value| {
-            try jw.objectField("seconds");
-            try jw.write(value);
-        }
-        if (self.size) |value| {
-            try jw.objectField("size");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -9070,24 +7869,7 @@ pub const CustomToolCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        if (self.namespace) |value| {
-            try jw.objectField("namespace");
-            try jw.write(value);
-        }
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("input");
-        try jw.write(self.input);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -9119,18 +7901,7 @@ pub const CustomToolCallOutput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("output");
-        try jw.write(self.output);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -9289,24 +8060,7 @@ pub const CustomToolParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.format) |value| {
-            try jw.objectField("format");
-            try jw.write(value);
-        }
-        if (self.defer_loading) |value| {
-            try jw.objectField("defer_loading");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -9342,16 +8096,7 @@ pub const DecisionInputImage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("image_url");
-        try jw.write(self.image_url);
-        if (self.detail) |value| {
-            try jw.objectField("detail");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -9377,16 +8122,7 @@ pub const DecisionInputMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("content");
-        try jw.write(self.content);
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -9564,6 +8300,10 @@ pub const DetailEnum = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "low", .low },
             .{ "high", .high },
@@ -9615,16 +8355,7 @@ pub const DragParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("path");
-        try jw.write(self.path);
-        if (self.keys) |value| {
-            try jw.objectField("keys");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -9663,20 +8394,7 @@ pub const EasyInputMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("content");
-        try jw.write(self.content);
-        if (self.phase) |value| {
-            try jw.objectField("phase");
-            try jw.write(value);
-        }
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -9739,64 +8457,7 @@ pub const EditImageBodyJsonParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.objectField("images");
-        try jw.write(self.images);
-        if (self.mask) |value| {
-            try jw.objectField("mask");
-            try jw.write(value);
-        }
-        try jw.objectField("prompt");
-        try jw.write(self.prompt);
-        if (self.n) |value| {
-            try jw.objectField("n");
-            try jw.write(value);
-        }
-        if (self.quality) |value| {
-            try jw.objectField("quality");
-            try jw.write(value);
-        }
-        if (self.input_fidelity) |value| {
-            try jw.objectField("input_fidelity");
-            try jw.write(value);
-        }
-        if (self.size) |value| {
-            try jw.objectField("size");
-            try jw.write(value);
-        }
-        if (self.user) |value| {
-            try jw.objectField("user");
-            try jw.write(value);
-        }
-        if (self.output_format) |value| {
-            try jw.objectField("output_format");
-            try jw.write(value);
-        }
-        if (self.output_compression) |value| {
-            try jw.objectField("output_compression");
-            try jw.write(value);
-        }
-        if (self.moderation) |value| {
-            try jw.objectField("moderation");
-            try jw.write(value);
-        }
-        if (self.background) |value| {
-            try jw.objectField("background");
-            try jw.write(value);
-        }
-        if (self.stream) |value| {
-            try jw.objectField("stream");
-            try jw.write(value);
-        }
-        if (self.partial_images) |value| {
-            try jw.objectField("partial_images");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10046,16 +8707,7 @@ pub const EvalItem = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("content");
-        try jw.write(self.content);
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10104,16 +8756,7 @@ pub const EvalItemInputImage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("image_url");
-        try jw.write(self.image_url);
-        if (self.detail) |value| {
-            try jw.objectField("detail");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10169,16 +8812,7 @@ pub const EvalLogsDataSourceConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.objectField("schema");
-        try jw.write(self.schema);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10221,50 +8855,7 @@ pub const EvalResponsesSource = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.instructions_search) |value| {
-            try jw.objectField("instructions_search");
-            try jw.write(value);
-        }
-        if (self.created_after) |value| {
-            try jw.objectField("created_after");
-            try jw.write(value);
-        }
-        if (self.created_before) |value| {
-            try jw.objectField("created_before");
-            try jw.write(value);
-        }
-        if (self.reasoning_effort) |value| {
-            try jw.objectField("reasoning_effort");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.top_p) |value| {
-            try jw.objectField("top_p");
-            try jw.write(value);
-        }
-        if (self.users) |value| {
-            try jw.objectField("users");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10381,22 +8972,7 @@ pub const EvalRunOutputItemResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        try jw.objectField("score");
-        try jw.write(self.score);
-        try jw.objectField("passed");
-        try jw.write(self.passed);
-        if (self.sample) |value| {
-            try jw.objectField("sample");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10424,16 +9000,7 @@ pub const EvalStoredCompletionsDataSourceConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.objectField("schema");
-        try jw.write(self.schema);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10466,30 +9033,7 @@ pub const EvalStoredCompletionsSource = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.created_after) |value| {
-            try jw.objectField("created_after");
-            try jw.write(value);
-        }
-        if (self.created_before) |value| {
-            try jw.objectField("created_before");
-            try jw.write(value);
-        }
-        if (self.limit) |value| {
-            try jw.objectField("limit");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10565,6 +9109,10 @@ pub const FileSearchRanker = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "auto", .auto },
             .{ "default_2024_08_21", .default_2024_08_21 },
@@ -10635,24 +9183,7 @@ pub const FileSearchTool = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("vector_store_ids");
-        try jw.write(self.vector_store_ids);
-        if (self.max_num_results) |value| {
-            try jw.objectField("max_num_results");
-            try jw.write(value);
-        }
-        if (self.ranking_options) |value| {
-            try jw.objectField("ranking_options");
-            try jw.write(value);
-        }
-        if (self.filters) |value| {
-            try jw.objectField("filters");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10686,20 +9217,7 @@ pub const FileSearchToolCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("queries");
-        try jw.write(self.queries);
-        if (self.results) |value| {
-            try jw.objectField("results");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10728,20 +9246,7 @@ pub const FileUploadParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.enabled) |value| {
-            try jw.objectField("enabled");
-            try jw.write(value);
-        }
-        if (self.max_file_size) |value| {
-            try jw.objectField("max_file_size");
-            try jw.write(value);
-        }
-        if (self.max_files) |value| {
-            try jw.objectField("max_files");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10844,24 +9349,7 @@ pub const FineTuneDPOHyperparameters = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.beta) |value| {
-            try jw.objectField("beta");
-            try jw.write(value);
-        }
-        if (self.batch_size) |value| {
-            try jw.objectField("batch_size");
-            try jw.write(value);
-        }
-        if (self.learning_rate_multiplier) |value| {
-            try jw.objectField("learning_rate_multiplier");
-            try jw.write(value);
-        }
-        if (self.n_epochs) |value| {
-            try jw.objectField("n_epochs");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10917,22 +9405,7 @@ pub const FineTuneMethod = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.supervised) |value| {
-            try jw.objectField("supervised");
-            try jw.write(value);
-        }
-        if (self.dpo) |value| {
-            try jw.objectField("dpo");
-            try jw.write(value);
-        }
-        if (self.reinforcement) |value| {
-            try jw.objectField("reinforcement");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -10973,36 +9446,7 @@ pub const FineTuneReinforcementHyperparameters = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.batch_size) |value| {
-            try jw.objectField("batch_size");
-            try jw.write(value);
-        }
-        if (self.learning_rate_multiplier) |value| {
-            try jw.objectField("learning_rate_multiplier");
-            try jw.write(value);
-        }
-        if (self.n_epochs) |value| {
-            try jw.objectField("n_epochs");
-            try jw.write(value);
-        }
-        if (self.reasoning_effort) |value| {
-            try jw.objectField("reasoning_effort");
-            try jw.write(value);
-        }
-        if (self.compute_multiplier) |value| {
-            try jw.objectField("compute_multiplier");
-            try jw.write(value);
-        }
-        if (self.eval_interval) |value| {
-            try jw.objectField("eval_interval");
-            try jw.write(value);
-        }
-        if (self.eval_samples) |value| {
-            try jw.objectField("eval_samples");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11063,20 +9507,7 @@ pub const FineTuneSupervisedHyperparameters = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.batch_size) |value| {
-            try jw.objectField("batch_size");
-            try jw.write(value);
-        }
-        if (self.learning_rate_multiplier) |value| {
-            try jw.objectField("learning_rate_multiplier");
-            try jw.write(value);
-        }
-        if (self.n_epochs) |value| {
-            try jw.objectField("n_epochs");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11190,54 +9621,7 @@ pub const FineTuningJob = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("error");
-        try jw.write(self.@"error");
-        try jw.objectField("fine_tuned_model");
-        try jw.write(self.fine_tuned_model);
-        try jw.objectField("finished_at");
-        try jw.write(self.finished_at);
-        try jw.objectField("hyperparameters");
-        try jw.write(self.hyperparameters);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("organization_id");
-        try jw.write(self.organization_id);
-        try jw.objectField("result_files");
-        try jw.write(self.result_files);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("trained_tokens");
-        try jw.write(self.trained_tokens);
-        try jw.objectField("training_file");
-        try jw.write(self.training_file);
-        try jw.objectField("validation_file");
-        try jw.write(self.validation_file);
-        if (self.integrations) |value| {
-            try jw.objectField("integrations");
-            try jw.write(value);
-        }
-        try jw.objectField("seed");
-        try jw.write(self.seed);
-        if (self.estimated_finish) |value| {
-            try jw.objectField("estimated_finish");
-            try jw.write(value);
-        }
-        if (self.method) |value| {
-            try jw.objectField("method");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11296,26 +9680,7 @@ pub const FineTuningJobEvent = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("level");
-        try jw.write(self.level);
-        try jw.objectField("message");
-        try jw.write(self.message);
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        if (self.data) |value| {
-            try jw.objectField("data");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11323,6 +9688,12 @@ pub const FunctionAndCustomToolCallOutput = union(enum) {
     input_text_content: InputTextContent,
     input_image_content: InputImageContent,
     input_file_content: InputFileContent,
+
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "InputTextContent", .input_text_content },
+        .{ "InputImageContent", .input_image_content },
+        .{ "InputFileContent", .input_file_content },
+    });
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -11342,18 +9713,14 @@ pub const FunctionAndCustomToolCallOutput = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "InputTextContent")) {
-            return .{ .input_text_content = try std.json.parseFromSliceLeaky(InputTextContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputImageContent")) {
-            return .{ .input_image_content = try std.json.parseFromSliceLeaky(InputImageContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputFileContent")) {
-            return .{ .input_file_content = try std.json.parseFromSliceLeaky(InputFileContent, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_text_content => .{ .input_text_content = try std.json.parseFromSliceLeaky(InputTextContent, allocator, input, options) },
+            .input_image_content => .{ .input_image_content = try std.json.parseFromSliceLeaky(InputImageContent, allocator, input, options) },
+            .input_file_content => .{ .input_file_content = try std.json.parseFromSliceLeaky(InputFileContent, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -11368,16 +9735,11 @@ pub const FunctionAndCustomToolCallOutput = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "InputTextContent")) {
-            return .{ .input_text_content = try std.json.parseFromValueLeaky(InputTextContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputImageContent")) {
-            return .{ .input_image_content = try std.json.parseFromValueLeaky(InputImageContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputFileContent")) {
-            return .{ .input_file_content = try std.json.parseFromValueLeaky(InputFileContent, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_text_content => .{ .input_text_content = try openApiReadValue(InputTextContent, allocator, source, options) },
+            .input_image_content => .{ .input_image_content = try openApiReadValue(InputImageContent, allocator, source, options) },
+            .input_file_content => .{ .input_file_content = try openApiReadValue(InputFileContent, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -11408,6 +9770,10 @@ pub const FunctionCallItemStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -11446,22 +9812,7 @@ pub const FunctionCallOutputItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("output");
-        try jw.write(self.output);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11484,6 +9835,10 @@ pub const FunctionCallOutputStatusEnum = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -11512,6 +9867,10 @@ pub const FunctionCallStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -11546,22 +9905,7 @@ pub const FunctionObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.parameters) |value| {
-            try jw.objectField("parameters");
-            try jw.write(value);
-        }
-        if (self.strict) |value| {
-            try jw.objectField("strict");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11598,18 +9942,7 @@ pub const FunctionShellActionParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("commands");
-        try jw.write(self.commands);
-        if (self.timeout_ms) |value| {
-            try jw.objectField("timeout_ms");
-            try jw.write(value);
-        }
-        if (self.max_output_length) |value| {
-            try jw.objectField("max_output_length");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11649,24 +9982,7 @@ pub const FunctionShellCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("action");
-        try jw.write(self.action);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("environment");
-        try jw.write(self.environment);
-        if (self.created_by) |value| {
-            try jw.objectField("created_by");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11701,26 +10017,7 @@ pub const FunctionShellCallItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("action");
-        try jw.write(self.action);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        if (self.environment) |value| {
-            try jw.objectField("environment");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11744,6 +10041,10 @@ pub const FunctionShellCallItemStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -11789,24 +10090,7 @@ pub const FunctionShellCallOutput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("output");
-        try jw.write(self.output);
-        try jw.objectField("max_output_length");
-        try jw.write(self.max_output_length);
-        if (self.created_by) |value| {
-            try jw.objectField("created_by");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11838,18 +10122,7 @@ pub const FunctionShellCallOutputContent = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("stdout");
-        try jw.write(self.stdout);
-        try jw.objectField("stderr");
-        try jw.write(self.stderr);
-        try jw.objectField("outcome");
-        try jw.write(self.outcome);
-        if (self.created_by) |value| {
-            try jw.objectField("created_by");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11910,26 +10183,7 @@ pub const FunctionShellCallOutputItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("output");
-        try jw.write(self.output);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        if (self.max_output_length) |value| {
-            try jw.objectField("max_output_length");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -11937,6 +10191,11 @@ pub const FunctionShellCallOutputItemParam = struct {
 pub const FunctionShellCallOutputOutcomeParam = union(enum) {
     function_shell_call_output_timeout_outcome_param: FunctionShellCallOutputTimeoutOutcomeParam,
     function_shell_call_output_exit_outcome_param: FunctionShellCallOutputExitOutcomeParam,
+
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "FunctionShellCallOutputTimeoutOutcomeParam", .function_shell_call_output_timeout_outcome_param },
+        .{ "FunctionShellCallOutputExitOutcomeParam", .function_shell_call_output_exit_outcome_param },
+    });
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -11956,15 +10215,13 @@ pub const FunctionShellCallOutputOutcomeParam = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputTimeoutOutcomeParam")) {
-            return .{ .function_shell_call_output_timeout_outcome_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputTimeoutOutcomeParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputExitOutcomeParam")) {
-            return .{ .function_shell_call_output_exit_outcome_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputExitOutcomeParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .function_shell_call_output_timeout_outcome_param => .{ .function_shell_call_output_timeout_outcome_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputTimeoutOutcomeParam, allocator, input, options) },
+            .function_shell_call_output_exit_outcome_param => .{ .function_shell_call_output_exit_outcome_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputExitOutcomeParam, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -11979,13 +10236,10 @@ pub const FunctionShellCallOutputOutcomeParam = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputTimeoutOutcomeParam")) {
-            return .{ .function_shell_call_output_timeout_outcome_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputTimeoutOutcomeParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputExitOutcomeParam")) {
-            return .{ .function_shell_call_output_exit_outcome_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputExitOutcomeParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .function_shell_call_output_timeout_outcome_param => .{ .function_shell_call_output_timeout_outcome_param = try openApiReadValue(FunctionShellCallOutputTimeoutOutcomeParam, allocator, source, options) },
+            .function_shell_call_output_exit_outcome_param => .{ .function_shell_call_output_exit_outcome_param = try openApiReadValue(FunctionShellCallOutputExitOutcomeParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -12071,24 +10325,7 @@ pub const FunctionTool = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        try jw.objectField("parameters");
-        try jw.write(self.parameters);
-        try jw.objectField("strict");
-        try jw.write(self.strict);
-        if (self.defer_loading) |value| {
-            try jw.objectField("defer_loading");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -12129,28 +10366,7 @@ pub const FunctionToolCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        if (self.namespace) |value| {
-            try jw.objectField("namespace");
-            try jw.write(value);
-        }
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("arguments");
-        try jw.write(self.arguments);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -12185,22 +10401,7 @@ pub const FunctionToolCallOutput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("output");
-        try jw.write(self.output);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -12348,28 +10549,7 @@ pub const FunctionToolParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.parameters) |value| {
-            try jw.objectField("parameters");
-            try jw.write(value);
-        }
-        if (self.strict) |value| {
-            try jw.objectField("strict");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.defer_loading) |value| {
-            try jw.objectField("defer_loading");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -12427,18 +10607,7 @@ pub const GraderPython = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("source");
-        try jw.write(self.source);
-        if (self.image_tag) |value| {
-            try jw.objectField("image_tag");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -12476,24 +10645,7 @@ pub const GraderScoreModel = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        if (self.sampling_params) |value| {
-            try jw.objectField("sampling_params");
-            try jw.write(value);
-        }
-        try jw.objectField("input");
-        try jw.write(self.input);
-        if (self.range) |value| {
-            try jw.objectField("range");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -12542,6 +10694,10 @@ pub const GrammarSyntax1 = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "lark", .lark },
             .{ "regex", .regex },
@@ -12703,20 +10859,7 @@ pub const Image = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.b64_json) |value| {
-            try jw.objectField("b64_json");
-            try jw.write(value);
-        }
-        if (self.url) |value| {
-            try jw.objectField("url");
-            try jw.write(value);
-        }
-        if (self.revised_prompt) |value| {
-            try jw.objectField("revised_prompt");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -12741,6 +10884,10 @@ pub const ImageDetail = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "low", .low },
             .{ "high", .high },
@@ -12772,6 +10919,10 @@ pub const ImageDetailParam = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "low", .low },
             .{ "high", .high },
@@ -12842,6 +10993,10 @@ pub const ImageGenActionEnum = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "generate", .generate },
             .{ "edit", .edit },
@@ -12958,54 +11113,7 @@ pub const ImageGenTool = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.quality) |value| {
-            try jw.objectField("quality");
-            try jw.write(value);
-        }
-        if (self.size) |value| {
-            try jw.objectField("size");
-            try jw.write(value);
-        }
-        if (self.output_format) |value| {
-            try jw.objectField("output_format");
-            try jw.write(value);
-        }
-        if (self.output_compression) |value| {
-            try jw.objectField("output_compression");
-            try jw.write(value);
-        }
-        if (self.moderation) |value| {
-            try jw.objectField("moderation");
-            try jw.write(value);
-        }
-        if (self.background) |value| {
-            try jw.objectField("background");
-            try jw.write(value);
-        }
-        if (self.input_fidelity) |value| {
-            try jw.objectField("input_fidelity");
-            try jw.write(value);
-        }
-        if (self.input_image_mask) |value| {
-            try jw.objectField("input_image_mask");
-            try jw.write(value);
-        }
-        if (self.partial_images) |value| {
-            try jw.objectField("partial_images");
-            try jw.write(value);
-        }
-        if (self.action) |value| {
-            try jw.objectField("action");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13049,20 +11157,7 @@ pub const ImageGenUsage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("input_tokens");
-        try jw.write(self.input_tokens);
-        try jw.objectField("total_tokens");
-        try jw.write(self.total_tokens);
-        try jw.objectField("output_tokens");
-        try jw.write(self.output_tokens);
-        if (self.output_tokens_details) |value| {
-            try jw.objectField("output_tokens_details");
-            try jw.write(value);
-        }
-        try jw.objectField("input_tokens_details");
-        try jw.write(self.input_tokens_details);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13170,34 +11265,7 @@ pub const ImagesResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created");
-        try jw.write(self.created);
-        if (self.data) |value| {
-            try jw.objectField("data");
-            try jw.write(value);
-        }
-        if (self.background) |value| {
-            try jw.objectField("background");
-            try jw.write(value);
-        }
-        if (self.output_format) |value| {
-            try jw.objectField("output_format");
-            try jw.write(value);
-        }
-        if (self.size) |value| {
-            try jw.objectField("size");
-            try jw.write(value);
-        }
-        if (self.quality) |value| {
-            try jw.objectField("quality");
-            try jw.write(value);
-        }
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13243,6 +11311,10 @@ pub const IncludeEnum = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "file_search_call.results", .file_search_call_results },
             .{ "web_search_call.results", .web_search_call_results },
@@ -13296,6 +11368,12 @@ pub const InputContent = union(enum) {
     input_image_content: InputImageContent,
     input_file_content: InputFileContent,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "InputTextContent", .input_text_content },
+        .{ "InputImageContent", .input_image_content },
+        .{ "InputFileContent", .input_file_content },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -13314,18 +11392,14 @@ pub const InputContent = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "InputTextContent")) {
-            return .{ .input_text_content = try std.json.parseFromSliceLeaky(InputTextContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputImageContent")) {
-            return .{ .input_image_content = try std.json.parseFromSliceLeaky(InputImageContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputFileContent")) {
-            return .{ .input_file_content = try std.json.parseFromSliceLeaky(InputFileContent, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_text_content => .{ .input_text_content = try std.json.parseFromSliceLeaky(InputTextContent, allocator, input, options) },
+            .input_image_content => .{ .input_image_content = try std.json.parseFromSliceLeaky(InputImageContent, allocator, input, options) },
+            .input_file_content => .{ .input_file_content = try std.json.parseFromSliceLeaky(InputFileContent, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -13340,16 +11414,11 @@ pub const InputContent = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "InputTextContent")) {
-            return .{ .input_text_content = try std.json.parseFromValueLeaky(InputTextContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputImageContent")) {
-            return .{ .input_image_content = try std.json.parseFromValueLeaky(InputImageContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputFileContent")) {
-            return .{ .input_file_content = try std.json.parseFromValueLeaky(InputFileContent, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_text_content => .{ .input_text_content = try openApiReadValue(InputTextContent, allocator, source, options) },
+            .input_image_content => .{ .input_image_content = try openApiReadValue(InputImageContent, allocator, source, options) },
+            .input_file_content => .{ .input_file_content = try openApiReadValue(InputFileContent, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -13379,6 +11448,10 @@ pub const InputFidelity = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "high", .high },
             .{ "low", .low },
@@ -13417,26 +11490,7 @@ pub const InputFileContent = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.file_id) |value| {
-            try jw.objectField("file_id");
-            try jw.write(value);
-        }
-        if (self.filename) |value| {
-            try jw.objectField("filename");
-            try jw.write(value);
-        }
-        if (self.file_data) |value| {
-            try jw.objectField("file_data");
-            try jw.write(value);
-        }
-        if (self.file_url) |value| {
-            try jw.objectField("file_url");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13467,26 +11521,7 @@ pub const InputFileContentParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.file_id) |value| {
-            try jw.objectField("file_id");
-            try jw.write(value);
-        }
-        if (self.filename) |value| {
-            try jw.objectField("filename");
-            try jw.write(value);
-        }
-        if (self.file_data) |value| {
-            try jw.objectField("file_data");
-            try jw.write(value);
-        }
-        if (self.file_url) |value| {
-            try jw.objectField("file_url");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13516,20 +11551,7 @@ pub const InputImageContent = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.image_url) |value| {
-            try jw.objectField("image_url");
-            try jw.write(value);
-        }
-        if (self.file_id) |value| {
-            try jw.objectField("file_id");
-            try jw.write(value);
-        }
-        try jw.objectField("detail");
-        try jw.write(self.detail);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13558,22 +11580,7 @@ pub const InputImageContentParamAutoParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.image_url) |value| {
-            try jw.objectField("image_url");
-            try jw.write(value);
-        }
-        if (self.file_id) |value| {
-            try jw.objectField("file_id");
-            try jw.write(value);
-        }
-        if (self.detail) |value| {
-            try jw.objectField("detail");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13581,6 +11588,12 @@ pub const InputItem = union(enum) {
     easy_input_message: EasyInputMessage,
     item: Item,
     item_reference_param: ItemReferenceParam,
+
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "EasyInputMessage", .easy_input_message },
+        .{ "Item", .item },
+        .{ "ItemReferenceParam", .item_reference_param },
+    });
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -13600,18 +11613,14 @@ pub const InputItem = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "EasyInputMessage")) {
-            return .{ .easy_input_message = try std.json.parseFromSliceLeaky(EasyInputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "Item")) {
-            return .{ .item = try std.json.parseFromSliceLeaky(Item, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ItemReferenceParam")) {
-            return .{ .item_reference_param = try std.json.parseFromSliceLeaky(ItemReferenceParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .easy_input_message => .{ .easy_input_message = try std.json.parseFromSliceLeaky(EasyInputMessage, allocator, input, options) },
+            .item => .{ .item = try std.json.parseFromSliceLeaky(Item, allocator, input, options) },
+            .item_reference_param => .{ .item_reference_param = try std.json.parseFromSliceLeaky(ItemReferenceParam, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -13626,16 +11635,11 @@ pub const InputItem = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "EasyInputMessage")) {
-            return .{ .easy_input_message = try std.json.parseFromValueLeaky(EasyInputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "Item")) {
-            return .{ .item = try std.json.parseFromValueLeaky(Item, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ItemReferenceParam")) {
-            return .{ .item_reference_param = try std.json.parseFromValueLeaky(ItemReferenceParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .easy_input_message => .{ .easy_input_message = try openApiReadValue(EasyInputMessage, allocator, source, options) },
+            .item => .{ .item = try openApiReadValue(Item, allocator, source, options) },
+            .item_reference_param => .{ .item_reference_param = try openApiReadValue(ItemReferenceParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -13674,20 +11678,7 @@ pub const InputMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        try jw.objectField("role");
-        try jw.write(self.role);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.objectField("content");
-        try jw.write(self.content);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13807,30 +11798,7 @@ pub const Invite = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("email");
-        try jw.write(self.email);
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("invited_at");
-        try jw.write(self.invited_at);
-        try jw.objectField("expires_at");
-        try jw.write(self.expires_at);
-        if (self.accepted_at) |value| {
-            try jw.objectField("accepted_at");
-            try jw.write(value);
-        }
-        if (self.projects) |value| {
-            try jw.objectField("projects");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13870,24 +11838,7 @@ pub const InviteListResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.first_id) |value| {
-            try jw.objectField("first_id");
-            try jw.write(value);
-        }
-        if (self.last_id) |value| {
-            try jw.objectField("last_id");
-            try jw.write(value);
-        }
-        if (self.has_more) |value| {
-            try jw.objectField("has_more");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13923,16 +11874,7 @@ pub const InviteRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("email");
-        try jw.write(self.email);
-        try jw.objectField("role");
-        try jw.write(self.role);
-        if (self.projects) |value| {
-            try jw.objectField("projects");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -13965,6 +11907,35 @@ pub const Item = union(enum) {
     custom_tool_call_output: CustomToolCallOutput,
     custom_tool_call: CustomToolCall,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "InputMessage", .input_message },
+        .{ "OutputMessage", .output_message },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerCallOutputItemParam", .computer_call_output_item_param },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "FunctionToolCall", .function_tool_call },
+        .{ "FunctionCallOutputItemParam", .function_call_output_item_param },
+        .{ "ToolSearchCallItemParam", .tool_search_call_item_param },
+        .{ "ToolSearchOutputItemParam", .tool_search_output_item_param },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "CompactionSummaryItemParam", .compaction_summary_item_param },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCallItemParam", .function_shell_call_item_param },
+        .{ "FunctionShellCallOutputItemParam", .function_shell_call_output_item_param },
+        .{ "ApplyPatchToolCallItemParam", .apply_patch_tool_call_item_param },
+        .{ "ApplyPatchToolCallOutputItemParam", .apply_patch_tool_call_output_item_param },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponse", .mcp_approval_response },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "CustomToolCallOutput", .custom_tool_call_output },
+        .{ "CustomToolCall", .custom_tool_call },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -13983,87 +11954,37 @@ pub const Item = union(enum) {
                 return .{ .input_message = try std.json.parseFromSliceLeaky(InputMessage, allocator, input, options) };
             },
         };
-        if (std.mem.eql(u8, disc_str, "InputMessage")) {
-            return .{ .input_message = try std.json.parseFromSliceLeaky(InputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerCallOutputItemParam")) {
-            return .{ .computer_call_output_item_param = try std.json.parseFromSliceLeaky(ComputerCallOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionCallOutputItemParam")) {
-            return .{ .function_call_output_item_param = try std.json.parseFromSliceLeaky(FunctionCallOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCallItemParam")) {
-            return .{ .tool_search_call_item_param = try std.json.parseFromSliceLeaky(ToolSearchCallItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutputItemParam")) {
-            return .{ .tool_search_output_item_param = try std.json.parseFromSliceLeaky(ToolSearchOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionSummaryItemParam")) {
-            return .{ .compaction_summary_item_param = try std.json.parseFromSliceLeaky(CompactionSummaryItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallItemParam")) {
-            return .{ .function_shell_call_item_param = try std.json.parseFromSliceLeaky(FunctionShellCallItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputItemParam")) {
-            return .{ .function_shell_call_output_item_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallItemParam")) {
-            return .{ .apply_patch_tool_call_item_param = try std.json.parseFromSliceLeaky(ApplyPatchToolCallItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutputItemParam")) {
-            return .{ .apply_patch_tool_call_output_item_param = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponse")) {
-            return .{ .mcp_approval_response = try std.json.parseFromSliceLeaky(MCPApprovalResponse, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_message => .{ .input_message = try std.json.parseFromSliceLeaky(InputMessage, allocator, input, options) },
+            .output_message => .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_call_output_item_param => .{ .computer_call_output_item_param = try std.json.parseFromSliceLeaky(ComputerCallOutputItemParam, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) },
+            .function_call_output_item_param => .{ .function_call_output_item_param = try std.json.parseFromSliceLeaky(FunctionCallOutputItemParam, allocator, input, options) },
+            .tool_search_call_item_param => .{ .tool_search_call_item_param = try std.json.parseFromSliceLeaky(ToolSearchCallItemParam, allocator, input, options) },
+            .tool_search_output_item_param => .{ .tool_search_output_item_param = try std.json.parseFromSliceLeaky(ToolSearchOutputItemParam, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .compaction_summary_item_param => .{ .compaction_summary_item_param = try std.json.parseFromSliceLeaky(CompactionSummaryItemParam, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call_item_param => .{ .function_shell_call_item_param = try std.json.parseFromSliceLeaky(FunctionShellCallItemParam, allocator, input, options) },
+            .function_shell_call_output_item_param => .{ .function_shell_call_output_item_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputItemParam, allocator, input, options) },
+            .apply_patch_tool_call_item_param => .{ .apply_patch_tool_call_item_param = try std.json.parseFromSliceLeaky(ApplyPatchToolCallItemParam, allocator, input, options) },
+            .apply_patch_tool_call_output_item_param => .{ .apply_patch_tool_call_output_item_param = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutputItemParam, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response => .{ .mcp_approval_response = try std.json.parseFromSliceLeaky(MCPApprovalResponse, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -14072,91 +11993,40 @@ pub const Item = union(enum) {
     pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
         if (source != .object) return error.UnexpectedToken;
         const disc_val = source.object.get("type") orelse {
-            return .{ .input_message = try std.json.parseFromValueLeaky(InputMessage, allocator, source, options) };
+            return .{ .input_message = try openApiReadValue(InputMessage, allocator, source, options) };
         };
         const disc_str = switch (disc_val) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "InputMessage")) {
-            return .{ .input_message = try std.json.parseFromValueLeaky(InputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerCallOutputItemParam")) {
-            return .{ .computer_call_output_item_param = try std.json.parseFromValueLeaky(ComputerCallOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionCallOutputItemParam")) {
-            return .{ .function_call_output_item_param = try std.json.parseFromValueLeaky(FunctionCallOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCallItemParam")) {
-            return .{ .tool_search_call_item_param = try std.json.parseFromValueLeaky(ToolSearchCallItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutputItemParam")) {
-            return .{ .tool_search_output_item_param = try std.json.parseFromValueLeaky(ToolSearchOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionSummaryItemParam")) {
-            return .{ .compaction_summary_item_param = try std.json.parseFromValueLeaky(CompactionSummaryItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallItemParam")) {
-            return .{ .function_shell_call_item_param = try std.json.parseFromValueLeaky(FunctionShellCallItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputItemParam")) {
-            return .{ .function_shell_call_output_item_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallItemParam")) {
-            return .{ .apply_patch_tool_call_item_param = try std.json.parseFromValueLeaky(ApplyPatchToolCallItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutputItemParam")) {
-            return .{ .apply_patch_tool_call_output_item_param = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponse")) {
-            return .{ .mcp_approval_response = try std.json.parseFromValueLeaky(MCPApprovalResponse, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_message => .{ .input_message = try openApiReadValue(InputMessage, allocator, source, options) },
+            .output_message => .{ .output_message = try openApiReadValue(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_call_output_item_param => .{ .computer_call_output_item_param = try openApiReadValue(ComputerCallOutputItemParam, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try openApiReadValue(FunctionToolCall, allocator, source, options) },
+            .function_call_output_item_param => .{ .function_call_output_item_param = try openApiReadValue(FunctionCallOutputItemParam, allocator, source, options) },
+            .tool_search_call_item_param => .{ .tool_search_call_item_param = try openApiReadValue(ToolSearchCallItemParam, allocator, source, options) },
+            .tool_search_output_item_param => .{ .tool_search_output_item_param = try openApiReadValue(ToolSearchOutputItemParam, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .compaction_summary_item_param => .{ .compaction_summary_item_param = try openApiReadValue(CompactionSummaryItemParam, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call_item_param => .{ .function_shell_call_item_param = try openApiReadValue(FunctionShellCallItemParam, allocator, source, options) },
+            .function_shell_call_output_item_param => .{ .function_shell_call_output_item_param = try openApiReadValue(FunctionShellCallOutputItemParam, allocator, source, options) },
+            .apply_patch_tool_call_item_param => .{ .apply_patch_tool_call_item_param = try openApiReadValue(ApplyPatchToolCallItemParam, allocator, source, options) },
+            .apply_patch_tool_call_output_item_param => .{ .apply_patch_tool_call_output_item_param = try openApiReadValue(ApplyPatchToolCallOutputItemParam, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response => .{ .mcp_approval_response = try openApiReadValue(MCPApprovalResponse, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try openApiReadValue(CustomToolCallOutput, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try openApiReadValue(CustomToolCall, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -14219,6 +12089,34 @@ pub const ItemField = union(enum) {
     custom_tool_call: CustomToolCall,
     custom_tool_call_output: CustomToolCallOutput,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "Message", .message },
+        .{ "FunctionToolCall", .function_tool_call },
+        .{ "ToolSearchCall", .tool_search_call },
+        .{ "ToolSearchOutput", .tool_search_output },
+        .{ "FunctionToolCallOutput", .function_tool_call_output },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerToolCallOutputResource", .computer_tool_call_output_resource },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "CompactionBody", .compaction_body },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCall", .function_shell_call },
+        .{ "FunctionShellCallOutput", .function_shell_call_output },
+        .{ "ApplyPatchToolCall", .apply_patch_tool_call },
+        .{ "ApplyPatchToolCallOutput", .apply_patch_tool_call_output },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponseResource", .mcp_approval_response_resource },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "CustomToolCall", .custom_tool_call },
+        .{ "CustomToolCallOutput", .custom_tool_call_output },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -14237,84 +12135,36 @@ pub const ItemField = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "Message")) {
-            return .{ .message = try std.json.parseFromSliceLeaky(Message, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutput")) {
-            return .{ .function_tool_call_output = try std.json.parseFromSliceLeaky(FunctionToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .message => .{ .message = try std.json.parseFromSliceLeaky(Message, allocator, input, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) },
+            .function_tool_call_output => .{ .function_tool_call_output = try std.json.parseFromSliceLeaky(FunctionToolCallOutput, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -14329,82 +12179,33 @@ pub const ItemField = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "Message")) {
-            return .{ .message = try std.json.parseFromValueLeaky(Message, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutput")) {
-            return .{ .function_tool_call_output = try std.json.parseFromValueLeaky(FunctionToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .message => .{ .message = try openApiReadValue(Message, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try openApiReadValue(FunctionToolCall, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try openApiReadValue(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try openApiReadValue(ToolSearchOutput, allocator, source, options) },
+            .function_tool_call_output => .{ .function_tool_call_output = try openApiReadValue(FunctionToolCallOutput, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try openApiReadValue(ComputerToolCallOutputResource, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try openApiReadValue(CompactionBody, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try openApiReadValue(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try openApiReadValue(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try openApiReadValue(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try openApiReadValue(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try openApiReadValue(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try openApiReadValue(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try openApiReadValue(CustomToolCallOutput, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -14499,6 +12300,35 @@ pub const ItemResource = union(enum) {
     custom_tool_call_resource: CustomToolCallResource,
     custom_tool_call_output_resource: CustomToolCallOutputResource,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "InputMessageResource", .input_message_resource },
+        .{ "OutputMessage", .output_message },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerToolCallOutputResource", .computer_tool_call_output_resource },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "FunctionToolCallResource", .function_tool_call_resource },
+        .{ "FunctionToolCallOutputResource", .function_tool_call_output_resource },
+        .{ "ToolSearchCall", .tool_search_call },
+        .{ "ToolSearchOutput", .tool_search_output },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "CompactionBody", .compaction_body },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCall", .function_shell_call },
+        .{ "FunctionShellCallOutput", .function_shell_call_output },
+        .{ "ApplyPatchToolCall", .apply_patch_tool_call },
+        .{ "ApplyPatchToolCallOutput", .apply_patch_tool_call_output },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponseResource", .mcp_approval_response_resource },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "CustomToolCallResource", .custom_tool_call_resource },
+        .{ "CustomToolCallOutputResource", .custom_tool_call_output_resource },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -14517,87 +12347,37 @@ pub const ItemResource = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "InputMessageResource")) {
-            return .{ .input_message_resource = try std.json.parseFromSliceLeaky(InputMessageResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallResource")) {
-            return .{ .function_tool_call_resource = try std.json.parseFromSliceLeaky(FunctionToolCallResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallResource")) {
-            return .{ .custom_tool_call_resource = try std.json.parseFromSliceLeaky(CustomToolCallResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutputResource")) {
-            return .{ .custom_tool_call_output_resource = try std.json.parseFromSliceLeaky(CustomToolCallOutputResource, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_message_resource => .{ .input_message_resource = try std.json.parseFromSliceLeaky(InputMessageResource, allocator, input, options) },
+            .output_message => .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try std.json.parseFromSliceLeaky(FunctionToolCallResource, allocator, input, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .custom_tool_call_resource => .{ .custom_tool_call_resource = try std.json.parseFromSliceLeaky(CustomToolCallResource, allocator, input, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try std.json.parseFromSliceLeaky(CustomToolCallOutputResource, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -14612,85 +12392,34 @@ pub const ItemResource = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "InputMessageResource")) {
-            return .{ .input_message_resource = try std.json.parseFromValueLeaky(InputMessageResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallResource")) {
-            return .{ .function_tool_call_resource = try std.json.parseFromValueLeaky(FunctionToolCallResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallResource")) {
-            return .{ .custom_tool_call_resource = try std.json.parseFromValueLeaky(CustomToolCallResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutputResource")) {
-            return .{ .custom_tool_call_output_resource = try std.json.parseFromValueLeaky(CustomToolCallOutputResource, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_message_resource => .{ .input_message_resource = try openApiReadValue(InputMessageResource, allocator, source, options) },
+            .output_message => .{ .output_message = try openApiReadValue(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try openApiReadValue(ComputerToolCallOutputResource, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try openApiReadValue(FunctionToolCallResource, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try openApiReadValue(FunctionToolCallOutputResource, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try openApiReadValue(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try openApiReadValue(ToolSearchOutput, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try openApiReadValue(CompactionBody, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try openApiReadValue(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try openApiReadValue(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try openApiReadValue(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try openApiReadValue(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try openApiReadValue(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .custom_tool_call_resource => .{ .custom_tool_call_resource = try openApiReadValue(CustomToolCallResource, allocator, source, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try openApiReadValue(CustomToolCallOutputResource, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -14774,22 +12503,7 @@ pub const ListBatchesResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.first_id) |value| {
-            try jw.objectField("first_id");
-            try jw.write(value);
-        }
-        if (self.last_id) |value| {
-            try jw.objectField("last_id");
-            try jw.write(value);
-        }
-        try jw.objectField("has_more");
-        try jw.write(self.has_more);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -14818,22 +12532,7 @@ pub const ListCertificatesResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.first_id) |value| {
-            try jw.objectField("first_id");
-            try jw.write(value);
-        }
-        if (self.last_id) |value| {
-            try jw.objectField("last_id");
-            try jw.write(value);
-        }
-        try jw.objectField("has_more");
-        try jw.write(self.has_more);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -14870,22 +12569,7 @@ pub const ListFineTuningCheckpointPermissionResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("data");
-        try jw.write(self.data);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        if (self.first_id) |value| {
-            try jw.objectField("first_id");
-            try jw.write(value);
-        }
-        if (self.last_id) |value| {
-            try jw.objectField("last_id");
-            try jw.write(value);
-        }
-        try jw.objectField("has_more");
-        try jw.write(self.has_more);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -14914,22 +12598,7 @@ pub const ListFineTuningJobCheckpointsResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("data");
-        try jw.write(self.data);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        if (self.first_id) |value| {
-            try jw.objectField("first_id");
-            try jw.write(value);
-        }
-        if (self.last_id) |value| {
-            try jw.objectField("last_id");
-            try jw.write(value);
-        }
-        try jw.objectField("has_more");
-        try jw.write(self.has_more);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15047,6 +12716,10 @@ pub const LocalShellCallOutputStatusEnum = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -15075,6 +12748,10 @@ pub const LocalShellCallStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -15115,26 +12792,7 @@ pub const LocalShellExecAction = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("command");
-        try jw.write(self.command);
-        if (self.timeout_ms) |value| {
-            try jw.objectField("timeout_ms");
-            try jw.write(value);
-        }
-        if (self.working_directory) |value| {
-            try jw.objectField("working_directory");
-            try jw.write(value);
-        }
-        try jw.objectField("env");
-        try jw.write(self.env);
-        if (self.user) |value| {
-            try jw.objectField("user");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15178,18 +12836,7 @@ pub const LocalShellToolCallOutput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("output");
-        try jw.write(self.output);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15276,22 +12923,7 @@ pub const MCPApprovalResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("approval_request_id");
-        try jw.write(self.approval_request_id);
-        try jw.objectField("approve");
-        try jw.write(self.approve);
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15325,20 +12957,7 @@ pub const MCPApprovalResponseResource = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("approval_request_id");
-        try jw.write(self.approval_request_id);
-        try jw.objectField("approve");
-        try jw.write(self.approve);
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15372,20 +12991,7 @@ pub const MCPListTools = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("server_label");
-        try jw.write(self.server_label);
-        try jw.objectField("tools");
-        try jw.write(self.tools);
-        if (self.@"error") |value| {
-            try jw.objectField("error");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15415,20 +13021,7 @@ pub const MCPListToolsTool = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        try jw.objectField("input_schema");
-        try jw.write(self.input_schema);
-        if (self.annotations) |value| {
-            try jw.objectField("annotations");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15475,44 +13068,7 @@ pub const MCPTool = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("server_label");
-        try jw.write(self.server_label);
-        if (self.server_url) |value| {
-            try jw.objectField("server_url");
-            try jw.write(value);
-        }
-        if (self.connector_id) |value| {
-            try jw.objectField("connector_id");
-            try jw.write(value);
-        }
-        if (self.authorization) |value| {
-            try jw.objectField("authorization");
-            try jw.write(value);
-        }
-        if (self.server_description) |value| {
-            try jw.objectField("server_description");
-            try jw.write(value);
-        }
-        if (self.headers) |value| {
-            try jw.objectField("headers");
-            try jw.write(value);
-        }
-        if (self.allowed_tools) |value| {
-            try jw.objectField("allowed_tools");
-            try jw.write(value);
-        }
-        if (self.require_approval) |value| {
-            try jw.objectField("require_approval");
-            try jw.write(value);
-        }
-        if (self.defer_loading) |value| {
-            try jw.objectField("defer_loading");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15556,34 +13112,7 @@ pub const MCPToolCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("server_label");
-        try jw.write(self.server_label);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("arguments");
-        try jw.write(self.arguments);
-        if (self.output) |value| {
-            try jw.objectField("output");
-            try jw.write(value);
-        }
-        if (self.@"error") |value| {
-            try jw.objectField("error");
-            try jw.write(value);
-        }
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        if (self.approval_request_id) |value| {
-            try jw.objectField("approval_request_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15610,6 +13139,10 @@ pub const MCPToolCallStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -15744,16 +13277,7 @@ pub const MessageDeltaContentImageFileObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.image_file) |value| {
-            try jw.objectField("image_file");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15781,16 +13305,7 @@ pub const MessageDeltaContentImageUrlObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.image_url) |value| {
-            try jw.objectField("image_url");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15818,16 +13333,7 @@ pub const MessageDeltaContentRefusalObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.refusal) |value| {
-            try jw.objectField("refusal");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15862,28 +13368,7 @@ pub const MessageDeltaContentTextAnnotationsFileCitationObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.text) |value| {
-            try jw.objectField("text");
-            try jw.write(value);
-        }
-        if (self.file_citation) |value| {
-            try jw.objectField("file_citation");
-            try jw.write(value);
-        }
-        if (self.start_index) |value| {
-            try jw.objectField("start_index");
-            try jw.write(value);
-        }
-        if (self.end_index) |value| {
-            try jw.objectField("end_index");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15918,28 +13403,7 @@ pub const MessageDeltaContentTextAnnotationsFilePathObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.text) |value| {
-            try jw.objectField("text");
-            try jw.write(value);
-        }
-        if (self.file_path) |value| {
-            try jw.objectField("file_path");
-            try jw.write(value);
-        }
-        if (self.start_index) |value| {
-            try jw.objectField("start_index");
-            try jw.write(value);
-        }
-        if (self.end_index) |value| {
-            try jw.objectField("end_index");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -15967,16 +13431,7 @@ pub const MessageDeltaContentTextObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.text) |value| {
-            try jw.objectField("text");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -16033,6 +13488,10 @@ pub const MessagePhase = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "commentary", .commentary },
             .{ "final_answer", .final_answer },
@@ -16078,6 +13537,10 @@ pub const MessageRole = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "unknown", .unknown },
             .{ "user", .user },
@@ -16111,6 +13574,10 @@ pub const MessageStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "in_progress", .in_progress },
             .{ "completed", .completed },
@@ -16181,44 +13648,7 @@ pub const ModelResponseProperties = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.top_logprobs) |value| {
-            try jw.objectField("top_logprobs");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.top_p) |value| {
-            try jw.objectField("top_p");
-            try jw.write(value);
-        }
-        if (self.user) |value| {
-            try jw.objectField("user");
-            try jw.write(value);
-        }
-        if (self.safety_identifier) |value| {
-            try jw.objectField("safety_identifier");
-            try jw.write(value);
-        }
-        if (self.prompt_cache_key) |value| {
-            try jw.objectField("prompt_cache_key");
-            try jw.write(value);
-        }
-        if (self.service_tier) |value| {
-            try jw.objectField("service_tier");
-            try jw.write(value);
-        }
-        if (self.prompt_cache_retention) |value| {
-            try jw.objectField("prompt_cache_retention");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -16261,52 +13691,7 @@ pub const ModifyAssistantRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.reasoning_effort) |value| {
-            try jw.objectField("reasoning_effort");
-            try jw.write(value);
-        }
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_resources) |value| {
-            try jw.objectField("tool_resources");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.top_p) |value| {
-            try jw.objectField("top_p");
-            try jw.write(value);
-        }
-        if (self.response_format) |value| {
-            try jw.objectField("response_format");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -16426,18 +13811,7 @@ pub const MoveParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("x");
-        try jw.write(self.x);
-        try jw.objectField("y");
-        try jw.write(self.y);
-        if (self.keys) |value| {
-            try jw.objectField("keys");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -16471,6 +13845,10 @@ pub const NoiseReductionType = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "near_field", .near_field },
             .{ "far_field", .far_field },
@@ -16522,30 +13900,7 @@ pub const OpenAIFile = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("bytes");
-        try jw.write(self.bytes);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        if (self.expires_at) |value| {
-            try jw.objectField("expires_at");
-            try jw.write(value);
-        }
-        try jw.objectField("filename");
-        try jw.write(self.filename);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("purpose");
-        try jw.write(self.purpose);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.status_details) |value| {
-            try jw.objectField("status_details");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -16566,6 +13921,10 @@ pub const OrderEnum = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "asc", .asc },
             .{ "desc", .desc },
@@ -16595,6 +13954,12 @@ pub const OutputContent = union(enum) {
     refusal_content: RefusalContent,
     reasoning_text_content: ReasoningTextContent,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "OutputTextContent", .output_text_content },
+        .{ "RefusalContent", .refusal_content },
+        .{ "ReasoningTextContent", .reasoning_text_content },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -16613,18 +13978,14 @@ pub const OutputContent = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "OutputTextContent")) {
-            return .{ .output_text_content = try std.json.parseFromSliceLeaky(OutputTextContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "RefusalContent")) {
-            return .{ .refusal_content = try std.json.parseFromSliceLeaky(RefusalContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningTextContent")) {
-            return .{ .reasoning_text_content = try std.json.parseFromSliceLeaky(ReasoningTextContent, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_text_content => .{ .output_text_content = try std.json.parseFromSliceLeaky(OutputTextContent, allocator, input, options) },
+            .refusal_content => .{ .refusal_content = try std.json.parseFromSliceLeaky(RefusalContent, allocator, input, options) },
+            .reasoning_text_content => .{ .reasoning_text_content = try std.json.parseFromSliceLeaky(ReasoningTextContent, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -16639,16 +14000,11 @@ pub const OutputContent = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "OutputTextContent")) {
-            return .{ .output_text_content = try std.json.parseFromValueLeaky(OutputTextContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "RefusalContent")) {
-            return .{ .refusal_content = try std.json.parseFromValueLeaky(RefusalContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningTextContent")) {
-            return .{ .reasoning_text_content = try std.json.parseFromValueLeaky(ReasoningTextContent, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_text_content => .{ .output_text_content = try openApiReadValue(OutputTextContent, allocator, source, options) },
+            .refusal_content => .{ .refusal_content = try openApiReadValue(RefusalContent, allocator, source, options) },
+            .reasoning_text_content => .{ .reasoning_text_content = try openApiReadValue(ReasoningTextContent, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -16687,6 +14043,34 @@ pub const OutputItem = union(enum) {
     custom_tool_call: CustomToolCall,
     custom_tool_call_output_resource: CustomToolCallOutputResource,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "OutputMessage", .output_message },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "FunctionToolCall", .function_tool_call },
+        .{ "FunctionToolCallOutputResource", .function_tool_call_output_resource },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerToolCallOutputResource", .computer_tool_call_output_resource },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "ToolSearchCall", .tool_search_call },
+        .{ "ToolSearchOutput", .tool_search_output },
+        .{ "CompactionBody", .compaction_body },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCall", .function_shell_call },
+        .{ "FunctionShellCallOutput", .function_shell_call_output },
+        .{ "ApplyPatchToolCall", .apply_patch_tool_call },
+        .{ "ApplyPatchToolCallOutput", .apply_patch_tool_call_output },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponseResource", .mcp_approval_response_resource },
+        .{ "CustomToolCall", .custom_tool_call },
+        .{ "CustomToolCallOutputResource", .custom_tool_call_output_resource },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -16705,84 +14089,36 @@ pub const OutputItem = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutputResource")) {
-            return .{ .custom_tool_call_output_resource = try std.json.parseFromSliceLeaky(CustomToolCallOutputResource, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_message => .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try std.json.parseFromSliceLeaky(CustomToolCallOutputResource, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -16797,82 +14133,33 @@ pub const OutputItem = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutputResource")) {
-            return .{ .custom_tool_call_output_resource = try std.json.parseFromValueLeaky(CustomToolCallOutputResource, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_message => .{ .output_message = try openApiReadValue(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try openApiReadValue(FunctionToolCall, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try openApiReadValue(FunctionToolCallOutputResource, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try openApiReadValue(ComputerToolCallOutputResource, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try openApiReadValue(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try openApiReadValue(ToolSearchOutput, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try openApiReadValue(CompactionBody, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try openApiReadValue(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try openApiReadValue(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try openApiReadValue(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try openApiReadValue(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try openApiReadValue(MCPApprovalResponseResource, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try openApiReadValue(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try openApiReadValue(CustomToolCallOutputResource, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -16939,28 +14226,18 @@ pub const OutputMessage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("content");
-        try jw.write(self.content);
-        if (self.phase) |value| {
-            try jw.objectField("phase");
-            try jw.write(value);
-        }
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
 pub const OutputMessageContent = union(enum) {
     output_text_content: OutputTextContent,
     refusal_content: RefusalContent,
+
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "OutputTextContent", .output_text_content },
+        .{ "RefusalContent", .refusal_content },
+    });
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -16980,15 +14257,13 @@ pub const OutputMessageContent = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "OutputTextContent")) {
-            return .{ .output_text_content = try std.json.parseFromSliceLeaky(OutputTextContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "RefusalContent")) {
-            return .{ .refusal_content = try std.json.parseFromSliceLeaky(RefusalContent, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_text_content => .{ .output_text_content = try std.json.parseFromSliceLeaky(OutputTextContent, allocator, input, options) },
+            .refusal_content => .{ .refusal_content = try std.json.parseFromSliceLeaky(RefusalContent, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -17003,13 +14278,10 @@ pub const OutputMessageContent = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "OutputTextContent")) {
-            return .{ .output_text_content = try std.json.parseFromValueLeaky(OutputTextContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "RefusalContent")) {
-            return .{ .refusal_content = try std.json.parseFromValueLeaky(RefusalContent, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_text_content => .{ .output_text_content = try openApiReadValue(OutputTextContent, allocator, source, options) },
+            .refusal_content => .{ .refusal_content = try openApiReadValue(RefusalContent, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -17081,22 +14353,7 @@ pub const Project = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        if (self.archived_at) |value| {
-            try jw.objectField("archived_at");
-            try jw.write(value);
-        }
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17248,34 +14505,7 @@ pub const ProjectRateLimit = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("model");
-        try jw.write(self.model);
-        try jw.objectField("max_requests_per_1_minute");
-        try jw.write(self.max_requests_per_1_minute);
-        try jw.objectField("max_tokens_per_1_minute");
-        try jw.write(self.max_tokens_per_1_minute);
-        if (self.max_images_per_1_minute) |value| {
-            try jw.objectField("max_images_per_1_minute");
-            try jw.write(value);
-        }
-        if (self.max_audio_megabytes_per_1_minute) |value| {
-            try jw.objectField("max_audio_megabytes_per_1_minute");
-            try jw.write(value);
-        }
-        if (self.max_requests_per_1_day) |value| {
-            try jw.objectField("max_requests_per_1_day");
-            try jw.write(value);
-        }
-        if (self.batch_1_day_max_input_tokens) |value| {
-            try jw.objectField("batch_1_day_max_input_tokens");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17320,32 +14550,7 @@ pub const ProjectRateLimitUpdateRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.max_requests_per_1_minute) |value| {
-            try jw.objectField("max_requests_per_1_minute");
-            try jw.write(value);
-        }
-        if (self.max_tokens_per_1_minute) |value| {
-            try jw.objectField("max_tokens_per_1_minute");
-            try jw.write(value);
-        }
-        if (self.max_images_per_1_minute) |value| {
-            try jw.objectField("max_images_per_1_minute");
-            try jw.write(value);
-        }
-        if (self.max_audio_megabytes_per_1_minute) |value| {
-            try jw.objectField("max_audio_megabytes_per_1_minute");
-            try jw.write(value);
-        }
-        if (self.max_requests_per_1_day) |value| {
-            try jw.objectField("max_requests_per_1_day");
-            try jw.write(value);
-        }
-        if (self.batch_1_day_max_input_tokens) |value| {
-            try jw.objectField("batch_1_day_max_input_tokens");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17481,16 +14686,7 @@ pub const PublicCreateOrganizationRoleBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("role_name");
-        try jw.write(self.role_name);
-        try jw.objectField("permissions");
-        try jw.write(self.permissions);
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17531,20 +14727,7 @@ pub const PublicUpdateOrganizationRoleBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.permissions) |value| {
-            try jw.objectField("permissions");
-            try jw.write(value);
-        }
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.role_name) |value| {
-            try jw.objectField("role_name");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17553,6 +14736,12 @@ pub const QuestionParam = union(enum) {
     question_param_predicate: QuestionParamPredicate,
     question_param_choice: QuestionParamChoice,
     question_param_score: QuestionParamScore,
+
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "predicate", .question_param_predicate },
+        .{ "choice", .question_param_choice },
+        .{ "score", .question_param_score },
+    });
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -17572,18 +14761,14 @@ pub const QuestionParam = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "predicate")) {
-            return .{ .question_param_predicate = try std.json.parseFromSliceLeaky(QuestionParamPredicate, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "choice")) {
-            return .{ .question_param_choice = try std.json.parseFromSliceLeaky(QuestionParamChoice, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "score")) {
-            return .{ .question_param_score = try std.json.parseFromSliceLeaky(QuestionParamScore, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .question_param_predicate => .{ .question_param_predicate = try std.json.parseFromSliceLeaky(QuestionParamPredicate, allocator, input, options) },
+            .question_param_choice => .{ .question_param_choice = try std.json.parseFromSliceLeaky(QuestionParamChoice, allocator, input, options) },
+            .question_param_score => .{ .question_param_score = try std.json.parseFromSliceLeaky(QuestionParamScore, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -17598,16 +14783,11 @@ pub const QuestionParam = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "predicate")) {
-            return .{ .question_param_predicate = try std.json.parseFromValueLeaky(QuestionParamPredicate, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "choice")) {
-            return .{ .question_param_choice = try std.json.parseFromValueLeaky(QuestionParamChoice, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "score")) {
-            return .{ .question_param_score = try std.json.parseFromValueLeaky(QuestionParamScore, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .question_param_predicate => .{ .question_param_predicate = try openApiReadValue(QuestionParamPredicate, allocator, source, options) },
+            .question_param_choice => .{ .question_param_choice = try openApiReadValue(QuestionParamChoice, allocator, source, options) },
+            .question_param_score => .{ .question_param_score = try openApiReadValue(QuestionParamScore, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -17644,18 +14824,7 @@ pub const QuestionParamChoice = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        try jw.objectField("instructions");
-        try jw.write(self.instructions);
-        try jw.objectField("choices");
-        try jw.write(self.choices);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17682,16 +14851,7 @@ pub const QuestionParamPredicate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        try jw.objectField("instructions");
-        try jw.write(self.instructions);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17720,18 +14880,7 @@ pub const QuestionParamScore = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        try jw.objectField("instructions");
-        try jw.write(self.instructions);
-        try jw.objectField("levels");
-        try jw.write(self.levels);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17752,6 +14901,10 @@ pub const RankerVersionType = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "auto", .auto },
             .{ "default-2024-11-15", .default_2024_11_15 },
@@ -17784,20 +14937,7 @@ pub const RankingOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.ranker) |value| {
-            try jw.objectField("ranker");
-            try jw.write(value);
-        }
-        if (self.score_threshold) |value| {
-            try jw.objectField("score_threshold");
-            try jw.write(value);
-        }
-        if (self.hybrid_search) |value| {
-            try jw.objectField("hybrid_search");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17858,20 +14998,7 @@ pub const RealtimeBetaClientEventConversationItemCreate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.previous_item_id) |value| {
-            try jw.objectField("previous_item_id");
-            try jw.write(value);
-        }
-        try jw.objectField("item");
-        try jw.write(self.item);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17900,16 +15027,7 @@ pub const RealtimeBetaClientEventConversationItemDelete = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17938,16 +15056,7 @@ pub const RealtimeBetaClientEventConversationItemRetrieve = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -17982,20 +15091,7 @@ pub const RealtimeBetaClientEventConversationItemTruncate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.objectField("content_index");
-        try jw.write(self.content_index);
-        try jw.objectField("audio_end_ms");
-        try jw.write(self.audio_end_ms);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18024,16 +15120,7 @@ pub const RealtimeBetaClientEventInputAudioBufferAppend = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("audio");
-        try jw.write(self.audio);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18161,18 +15248,7 @@ pub const RealtimeBetaClientEventResponseCancel = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.response_id) |value| {
-            try jw.objectField("response_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18200,18 +15276,7 @@ pub const RealtimeBetaClientEventResponseCreate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.response) |value| {
-            try jw.objectField("response");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18239,16 +15304,7 @@ pub const RealtimeBetaClientEventSessionUpdate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("session");
-        try jw.write(self.session);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18276,16 +15332,7 @@ pub const RealtimeBetaClientEventTranscriptionSessionUpdate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("session");
-        try jw.write(self.session);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18343,60 +15390,7 @@ pub const RealtimeBetaResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        if (self.status_details) |value| {
-            try jw.objectField("status_details");
-            try jw.write(value);
-        }
-        if (self.output) |value| {
-            try jw.objectField("output");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        if (self.conversation_id) |value| {
-            try jw.objectField("conversation_id");
-            try jw.write(value);
-        }
-        if (self.voice) |value| {
-            try jw.objectField("voice");
-            try jw.write(value);
-        }
-        if (self.modalities) |value| {
-            try jw.objectField("modalities");
-            try jw.write(value);
-        }
-        if (self.output_audio_format) |value| {
-            try jw.objectField("output_audio_format");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.max_output_tokens) |value| {
-            try jw.objectField("max_output_tokens");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18450,56 +15444,7 @@ pub const RealtimeBetaResponseCreateParams = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.modalities) |value| {
-            try jw.objectField("modalities");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.voice) |value| {
-            try jw.objectField("voice");
-            try jw.write(value);
-        }
-        if (self.output_audio_format) |value| {
-            try jw.objectField("output_audio_format");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_choice) |value| {
-            try jw.objectField("tool_choice");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.max_output_tokens) |value| {
-            try jw.objectField("max_output_tokens");
-            try jw.write(value);
-        }
-        if (self.conversation) |value| {
-            try jw.objectField("conversation");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        if (self.input) |value| {
-            try jw.objectField("input");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18529,18 +15474,7 @@ pub const RealtimeBetaServerEventConversationItemCreated = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.previous_item_id) |value| {
-            try jw.objectField("previous_item_id");
-            try jw.write(value);
-        }
-        try jw.objectField("item");
-        try jw.write(self.item);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18590,24 +15524,7 @@ pub const RealtimeBetaServerEventConversationItemInputAudioTranscriptionComplete
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.objectField("content_index");
-        try jw.write(self.content_index);
-        try jw.objectField("transcript");
-        try jw.write(self.transcript);
-        if (self.logprobs) |value| {
-            try jw.objectField("logprobs");
-            try jw.write(value);
-        }
-        try jw.objectField("usage");
-        try jw.write(self.usage);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18644,26 +15561,7 @@ pub const RealtimeBetaServerEventConversationItemInputAudioTranscriptionDelta = 
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        if (self.content_index) |value| {
-            try jw.objectField("content_index");
-            try jw.write(value);
-        }
-        if (self.delta) |value| {
-            try jw.objectField("delta");
-            try jw.write(value);
-        }
-        if (self.logprobs) |value| {
-            try jw.objectField("logprobs");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -18771,18 +15669,7 @@ pub const RealtimeBetaServerEventInputAudioBufferCommitted = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.previous_item_id) |value| {
-            try jw.objectField("previous_item_id");
-            try jw.write(value);
-        }
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19048,24 +15935,7 @@ pub const RealtimeBetaServerEventResponseMCPCallArgumentsDelta = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("response_id");
-        try jw.write(self.response_id);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.objectField("output_index");
-        try jw.write(self.output_index);
-        try jw.objectField("delta");
-        try jw.write(self.delta);
-        if (self.obfuscation) |value| {
-            try jw.objectField("obfuscation");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19316,20 +16186,7 @@ pub const RealtimeClientEventConversationItemCreate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.previous_item_id) |value| {
-            try jw.objectField("previous_item_id");
-            try jw.write(value);
-        }
-        try jw.objectField("item");
-        try jw.write(self.item);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19358,16 +16215,7 @@ pub const RealtimeClientEventConversationItemDelete = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19396,16 +16244,7 @@ pub const RealtimeClientEventConversationItemRetrieve = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19440,20 +16279,7 @@ pub const RealtimeClientEventConversationItemTruncate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.objectField("content_index");
-        try jw.write(self.content_index);
-        try jw.objectField("audio_end_ms");
-        try jw.write(self.audio_end_ms);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19482,16 +16308,7 @@ pub const RealtimeClientEventInputAudioBufferAppend = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("audio");
-        try jw.write(self.audio);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19619,18 +16436,7 @@ pub const RealtimeClientEventResponseCancel = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.response_id) |value| {
-            try jw.objectField("response_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19658,18 +16464,7 @@ pub const RealtimeClientEventResponseCreate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.response) |value| {
-            try jw.objectField("response");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19698,16 +16493,7 @@ pub const RealtimeClientEventSessionUpdate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("session");
-        try jw.write(self.session);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19735,16 +16521,7 @@ pub const RealtimeClientEventTranscriptionSessionUpdate = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.event_id) |value| {
-            try jw.objectField("event_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("session");
-        try jw.write(self.session);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19788,30 +16565,7 @@ pub const RealtimeConversationItemFunctionCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        if (self.call_id) |value| {
-            try jw.objectField("call_id");
-            try jw.write(value);
-        }
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("arguments");
-        try jw.write(self.arguments);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19849,26 +16603,7 @@ pub const RealtimeConversationItemFunctionCallOutput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("output");
-        try jw.write(self.output);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19906,26 +16641,7 @@ pub const RealtimeConversationItemMessageAssistant = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("content");
-        try jw.write(self.content);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -19963,26 +16679,7 @@ pub const RealtimeConversationItemMessageSystem = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("content");
-        try jw.write(self.content);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20020,26 +16717,7 @@ pub const RealtimeConversationItemMessageUser = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.objectField("role");
-        try jw.write(self.role);
-        try jw.objectField("content");
-        try jw.write(self.content);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20089,48 +16767,7 @@ pub const RealtimeConversationItemWithReference = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        if (self.role) |value| {
-            try jw.objectField("role");
-            try jw.write(value);
-        }
-        if (self.content) |value| {
-            try jw.objectField("content");
-            try jw.write(value);
-        }
-        if (self.call_id) |value| {
-            try jw.objectField("call_id");
-            try jw.write(value);
-        }
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        if (self.arguments) |value| {
-            try jw.objectField("arguments");
-            try jw.write(value);
-        }
-        if (self.output) |value| {
-            try jw.objectField("output");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20206,24 +16843,7 @@ pub const RealtimeFunctionTool = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.parameters) |value| {
-            try jw.objectField("parameters");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20271,20 +16891,7 @@ pub const RealtimeMCPApprovalResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("approval_request_id");
-        try jw.write(self.approval_request_id);
-        try jw.objectField("approve");
-        try jw.write(self.approve);
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20322,18 +16929,7 @@ pub const RealtimeMCPListTools = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("server_label");
-        try jw.write(self.server_label);
-        try jw.objectField("tools");
-        try jw.write(self.tools);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20380,30 +16976,7 @@ pub const RealtimeMCPToolCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("server_label");
-        try jw.write(self.server_label);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("arguments");
-        try jw.write(self.arguments);
-        if (self.approval_request_id) |value| {
-            try jw.objectField("approval_request_id");
-            try jw.write(value);
-        }
-        if (self.output) |value| {
-            try jw.objectField("output");
-            try jw.write(value);
-        }
-        if (self.@"error") |value| {
-            try jw.objectField("error");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20460,52 +17033,7 @@ pub const RealtimeResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        if (self.status_details) |value| {
-            try jw.objectField("status_details");
-            try jw.write(value);
-        }
-        if (self.output) |value| {
-            try jw.objectField("output");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.audio) |value| {
-            try jw.objectField("audio");
-            try jw.write(value);
-        }
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        if (self.conversation_id) |value| {
-            try jw.objectField("conversation_id");
-            try jw.write(value);
-        }
-        if (self.output_modalities) |value| {
-            try jw.objectField("output_modalities");
-            try jw.write(value);
-        }
-        if (self.max_output_tokens) |value| {
-            try jw.objectField("max_output_tokens");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20553,48 +17081,7 @@ pub const RealtimeResponseCreateParams = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.output_modalities) |value| {
-            try jw.objectField("output_modalities");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.audio) |value| {
-            try jw.objectField("audio");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_choice) |value| {
-            try jw.objectField("tool_choice");
-            try jw.write(value);
-        }
-        if (self.max_output_tokens) |value| {
-            try jw.objectField("max_output_tokens");
-            try jw.write(value);
-        }
-        if (self.conversation) |value| {
-            try jw.objectField("conversation");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        if (self.input) |value| {
-            try jw.objectField("input");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20637,18 +17124,7 @@ pub const RealtimeServerEventConversationItemAdded = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.previous_item_id) |value| {
-            try jw.objectField("previous_item_id");
-            try jw.write(value);
-        }
-        try jw.objectField("item");
-        try jw.write(self.item);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20678,18 +17154,7 @@ pub const RealtimeServerEventConversationItemCreated = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.previous_item_id) |value| {
-            try jw.objectField("previous_item_id");
-            try jw.write(value);
-        }
-        try jw.objectField("item");
-        try jw.write(self.item);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20729,18 +17194,7 @@ pub const RealtimeServerEventConversationItemDone = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.previous_item_id) |value| {
-            try jw.objectField("previous_item_id");
-            try jw.write(value);
-        }
-        try jw.objectField("item");
-        try jw.write(self.item);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20780,24 +17234,7 @@ pub const RealtimeServerEventConversationItemInputAudioTranscriptionCompleted = 
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.objectField("content_index");
-        try jw.write(self.content_index);
-        try jw.objectField("transcript");
-        try jw.write(self.transcript);
-        if (self.logprobs) |value| {
-            try jw.objectField("logprobs");
-            try jw.write(value);
-        }
-        try jw.objectField("usage");
-        try jw.write(self.usage);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20834,26 +17271,7 @@ pub const RealtimeServerEventConversationItemInputAudioTranscriptionDelta = stru
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        if (self.content_index) |value| {
-            try jw.objectField("content_index");
-            try jw.write(value);
-        }
-        if (self.delta) |value| {
-            try jw.objectField("delta");
-            try jw.write(value);
-        }
-        if (self.logprobs) |value| {
-            try jw.objectField("logprobs");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -20961,18 +17379,7 @@ pub const RealtimeServerEventInputAudioBufferCommitted = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.previous_item_id) |value| {
-            try jw.objectField("previous_item_id");
-            try jw.write(value);
-        }
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -21292,24 +17699,7 @@ pub const RealtimeServerEventResponseMCPCallArgumentsDelta = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("event_id");
-        try jw.write(self.event_id);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("response_id");
-        try jw.write(self.response_id);
-        try jw.objectField("item_id");
-        try jw.write(self.item_id);
-        try jw.objectField("output_index");
-        try jw.write(self.output_index);
-        try jw.objectField("delta");
-        try jw.write(self.delta);
-        if (self.obfuscation) |value| {
-            try jw.objectField("obfuscation");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -21527,88 +17917,7 @@ pub const RealtimeSession = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        if (self.modalities) |value| {
-            try jw.objectField("modalities");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.voice) |value| {
-            try jw.objectField("voice");
-            try jw.write(value);
-        }
-        if (self.input_audio_format) |value| {
-            try jw.objectField("input_audio_format");
-            try jw.write(value);
-        }
-        if (self.output_audio_format) |value| {
-            try jw.objectField("output_audio_format");
-            try jw.write(value);
-        }
-        if (self.input_audio_transcription) |value| {
-            try jw.objectField("input_audio_transcription");
-            try jw.write(value);
-        }
-        if (self.turn_detection) |value| {
-            try jw.objectField("turn_detection");
-            try jw.write(value);
-        }
-        if (self.input_audio_noise_reduction) |value| {
-            try jw.objectField("input_audio_noise_reduction");
-            try jw.write(value);
-        }
-        if (self.speed) |value| {
-            try jw.objectField("speed");
-            try jw.write(value);
-        }
-        if (self.tracing) |value| {
-            try jw.objectField("tracing");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_choice) |value| {
-            try jw.objectField("tool_choice");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.max_response_output_tokens) |value| {
-            try jw.objectField("max_response_output_tokens");
-            try jw.write(value);
-        }
-        if (self.expires_at) |value| {
-            try jw.objectField("expires_at");
-            try jw.write(value);
-        }
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        if (self.include) |value| {
-            try jw.objectField("include");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -21674,70 +17983,7 @@ pub const RealtimeSessionCreateRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("client_secret");
-        try jw.write(self.client_secret);
-        if (self.modalities) |value| {
-            try jw.objectField("modalities");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.voice) |value| {
-            try jw.objectField("voice");
-            try jw.write(value);
-        }
-        if (self.input_audio_format) |value| {
-            try jw.objectField("input_audio_format");
-            try jw.write(value);
-        }
-        if (self.output_audio_format) |value| {
-            try jw.objectField("output_audio_format");
-            try jw.write(value);
-        }
-        if (self.input_audio_transcription) |value| {
-            try jw.objectField("input_audio_transcription");
-            try jw.write(value);
-        }
-        if (self.speed) |value| {
-            try jw.objectField("speed");
-            try jw.write(value);
-        }
-        if (self.tracing) |value| {
-            try jw.objectField("tracing");
-            try jw.write(value);
-        }
-        if (self.turn_detection) |value| {
-            try jw.objectField("turn_detection");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_choice) |value| {
-            try jw.objectField("tool_choice");
-            try jw.write(value);
-        }
-        if (self.temperature) |value| {
-            try jw.objectField("temperature");
-            try jw.write(value);
-        }
-        if (self.max_response_output_tokens) |value| {
-            try jw.objectField("max_response_output_tokens");
-            try jw.write(value);
-        }
-        if (self.truncation) |value| {
-            try jw.objectField("truncation");
-            try jw.write(value);
-        }
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -21904,60 +18150,7 @@ pub const RealtimeSessionCreateResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        if (self.expires_at) |value| {
-            try jw.objectField("expires_at");
-            try jw.write(value);
-        }
-        if (self.include) |value| {
-            try jw.objectField("include");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.output_modalities) |value| {
-            try jw.objectField("output_modalities");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.audio) |value| {
-            try jw.objectField("audio");
-            try jw.write(value);
-        }
-        if (self.tracing) |value| {
-            try jw.objectField("tracing");
-            try jw.write(value);
-        }
-        if (self.turn_detection) |value| {
-            try jw.objectField("turn_detection");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_choice) |value| {
-            try jw.objectField("tool_choice");
-            try jw.write(value);
-        }
-        if (self.max_output_tokens) |value| {
-            try jw.objectField("max_output_tokens");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -22013,56 +18206,7 @@ pub const RealtimeSessionCreateResponseGA = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("client_secret");
-        try jw.write(self.client_secret);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.output_modalities) |value| {
-            try jw.objectField("output_modalities");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.audio) |value| {
-            try jw.objectField("audio");
-            try jw.write(value);
-        }
-        if (self.include) |value| {
-            try jw.objectField("include");
-            try jw.write(value);
-        }
-        if (self.tracing) |value| {
-            try jw.objectField("tracing");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_choice) |value| {
-            try jw.objectField("tool_choice");
-            try jw.write(value);
-        }
-        if (self.max_output_tokens) |value| {
-            try jw.objectField("max_output_tokens");
-            try jw.write(value);
-        }
-        if (self.truncation) |value| {
-            try jw.objectField("truncation");
-            try jw.write(value);
-        }
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -22097,28 +18241,7 @@ pub const RealtimeTranscriptionSessionCreateRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.turn_detection) |value| {
-            try jw.objectField("turn_detection");
-            try jw.write(value);
-        }
-        if (self.input_audio_noise_reduction) |value| {
-            try jw.objectField("input_audio_noise_reduction");
-            try jw.write(value);
-        }
-        if (self.input_audio_format) |value| {
-            try jw.objectField("input_audio_format");
-            try jw.write(value);
-        }
-        if (self.input_audio_transcription) |value| {
-            try jw.objectField("input_audio_transcription");
-            try jw.write(value);
-        }
-        if (self.include) |value| {
-            try jw.objectField("include");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -22147,18 +18270,7 @@ pub const RealtimeTranscriptionSessionCreateRequestGA = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.audio) |value| {
-            try jw.objectField("audio");
-            try jw.write(value);
-        }
-        if (self.include) |value| {
-            try jw.objectField("include");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -22193,26 +18305,7 @@ pub const RealtimeTranscriptionSessionCreateResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("client_secret");
-        try jw.write(self.client_secret);
-        if (self.modalities) |value| {
-            try jw.objectField("modalities");
-            try jw.write(value);
-        }
-        if (self.input_audio_format) |value| {
-            try jw.objectField("input_audio_format");
-            try jw.write(value);
-        }
-        if (self.input_audio_transcription) |value| {
-            try jw.objectField("input_audio_transcription");
-            try jw.write(value);
-        }
-        if (self.turn_detection) |value| {
-            try jw.objectField("turn_detection");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -22250,26 +18343,7 @@ pub const RealtimeTranscriptionSessionCreateResponseGA = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        if (self.expires_at) |value| {
-            try jw.objectField("expires_at");
-            try jw.write(value);
-        }
-        if (self.include) |value| {
-            try jw.objectField("include");
-            try jw.write(value);
-        }
-        if (self.audio) |value| {
-            try jw.objectField("audio");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -22300,20 +18374,7 @@ pub const Reasoning = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.effort) |value| {
-            try jw.objectField("effort");
-            try jw.write(value);
-        }
-        if (self.summary) |value| {
-            try jw.objectField("summary");
-            try jw.write(value);
-        }
-        if (self.generate_summary) |value| {
-            try jw.objectField("generate_summary");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -22352,26 +18413,7 @@ pub const ReasoningItem = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        if (self.encrypted_content) |value| {
-            try jw.objectField("encrypted_content");
-            try jw.write(value);
-        }
-        try jw.objectField("summary");
-        try jw.write(self.summary);
-        if (self.content) |value| {
-            try jw.objectField("content");
-            try jw.write(value);
-        }
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -22823,6 +18865,10 @@ pub const ResponseErrorCode = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "server_error", .server_error },
             .{ "rate_limit_exceeded", .rate_limit_exceeded },
@@ -23082,16 +19128,7 @@ pub const ResponseLogProb = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("token");
-        try jw.write(self.token);
-        try jw.objectField("logprob");
-        try jw.write(self.logprob);
-        if (self.top_logprobs) |value| {
-            try jw.objectField("top_logprobs");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -23289,52 +19326,7 @@ pub const ResponseProperties = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.previous_response_id) |value| {
-            try jw.objectField("previous_response_id");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.reasoning) |value| {
-            try jw.objectField("reasoning");
-            try jw.write(value);
-        }
-        if (self.background) |value| {
-            try jw.objectField("background");
-            try jw.write(value);
-        }
-        if (self.max_output_tokens) |value| {
-            try jw.objectField("max_output_tokens");
-            try jw.write(value);
-        }
-        if (self.max_tool_calls) |value| {
-            try jw.objectField("max_tool_calls");
-            try jw.write(value);
-        }
-        if (self.text) |value| {
-            try jw.objectField("text");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.tool_choice) |value| {
-            try jw.objectField("tool_choice");
-            try jw.write(value);
-        }
-        if (self.prompt) |value| {
-            try jw.objectField("prompt");
-            try jw.write(value);
-        }
-        if (self.truncation) |value| {
-            try jw.objectField("truncation");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -23883,16 +19875,7 @@ pub const RunGraderRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("grader");
-        try jw.write(self.grader);
-        if (self.item) |value| {
-            try jw.objectField("item");
-            try jw.write(value);
-        }
-        try jw.objectField("model_sample");
-        try jw.write(self.model_sample);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24143,20 +20126,7 @@ pub const RunStepDeltaStepDetailsToolCallsCodeObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.code_interpreter) |value| {
-            try jw.objectField("code_interpreter");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24183,16 +20153,7 @@ pub const RunStepDeltaStepDetailsToolCallsCodeOutputImageObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.image) |value| {
-            try jw.objectField("image");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24221,16 +20182,7 @@ pub const RunStepDeltaStepDetailsToolCallsCodeOutputLogsObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.logs) |value| {
-            try jw.objectField("logs");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24261,18 +20213,7 @@ pub const RunStepDeltaStepDetailsToolCallsFileSearchObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("file_search");
-        try jw.write(self.file_search);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24303,20 +20244,7 @@ pub const RunStepDeltaStepDetailsToolCallsFunctionObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.function) |value| {
-            try jw.objectField("function");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24428,18 +20356,7 @@ pub const RunStepDetailsToolCallsFileSearchResultObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("file_id");
-        try jw.write(self.file_id);
-        try jw.objectField("file_name");
-        try jw.write(self.file_name);
-        try jw.objectField("score");
-        try jw.write(self.score);
-        if (self.content) |value| {
-            try jw.objectField("content");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24578,22 +20495,7 @@ pub const ScrollParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("x");
-        try jw.write(self.x);
-        try jw.objectField("y");
-        try jw.write(self.y);
-        try jw.objectField("scroll_x");
-        try jw.write(self.scroll_x);
-        try jw.objectField("scroll_y");
-        try jw.write(self.scroll_y);
-        if (self.keys) |value| {
-            try jw.objectField("keys");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24614,6 +20516,10 @@ pub const SearchContentType = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "text", .text },
             .{ "image", .image },
@@ -24641,6 +20547,10 @@ pub const SearchContextSize = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "low", .low },
             .{ "medium", .medium },
@@ -24693,16 +20603,7 @@ pub const SkillReferenceParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("skill_id");
-        try jw.write(self.skill_id);
-        if (self.version) |value| {
-            try jw.objectField("version");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -24902,6 +20803,10 @@ pub const TaskType = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "custom", .custom },
             .{ "thought", .thought },
@@ -24923,7 +20828,7 @@ pub const TextResponseFormatConfiguration = union(enum) {
     response_format_text: *ResponseFormatText,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -24932,8 +20837,8 @@ pub const TextResponseFormatConfiguration = union(enum) {
         return value;
     }
 
-    fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {
-        inline for (keys) |key| {
+    noinline fn objectHasAnyKey(object: std.json.ObjectMap, keys: []const []const u8) bool {
+        for (keys) |key| {
             if (object.contains(key)) return true;
         }
         return false;
@@ -24971,6 +20876,7 @@ pub const TextResponseFormatConfiguration = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -25038,22 +20944,7 @@ pub const TextResponseFormatJsonSchema = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("schema");
-        try jw.write(self.schema);
-        if (self.strict) |value| {
-            try jw.objectField("strict");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25064,6 +20955,15 @@ pub const ThreadItem = union(enum) {
     client_tool_call_item: ClientToolCallItem,
     task_item: TaskItem,
     task_group_item: TaskGroupItem,
+
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "UserMessageItem", .user_message_item },
+        .{ "AssistantMessageItem", .assistant_message_item },
+        .{ "WidgetMessageItem", .widget_message_item },
+        .{ "ClientToolCallItem", .client_tool_call_item },
+        .{ "TaskItem", .task_item },
+        .{ "TaskGroupItem", .task_group_item },
+    });
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -25083,27 +20983,17 @@ pub const ThreadItem = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "UserMessageItem")) {
-            return .{ .user_message_item = try std.json.parseFromSliceLeaky(UserMessageItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "AssistantMessageItem")) {
-            return .{ .assistant_message_item = try std.json.parseFromSliceLeaky(AssistantMessageItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WidgetMessageItem")) {
-            return .{ .widget_message_item = try std.json.parseFromSliceLeaky(WidgetMessageItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ClientToolCallItem")) {
-            return .{ .client_tool_call_item = try std.json.parseFromSliceLeaky(ClientToolCallItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TaskItem")) {
-            return .{ .task_item = try std.json.parseFromSliceLeaky(TaskItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TaskGroupItem")) {
-            return .{ .task_group_item = try std.json.parseFromSliceLeaky(TaskGroupItem, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .user_message_item => .{ .user_message_item = try std.json.parseFromSliceLeaky(UserMessageItem, allocator, input, options) },
+            .assistant_message_item => .{ .assistant_message_item = try std.json.parseFromSliceLeaky(AssistantMessageItem, allocator, input, options) },
+            .widget_message_item => .{ .widget_message_item = try std.json.parseFromSliceLeaky(WidgetMessageItem, allocator, input, options) },
+            .client_tool_call_item => .{ .client_tool_call_item = try std.json.parseFromSliceLeaky(ClientToolCallItem, allocator, input, options) },
+            .task_item => .{ .task_item = try std.json.parseFromSliceLeaky(TaskItem, allocator, input, options) },
+            .task_group_item => .{ .task_group_item = try std.json.parseFromSliceLeaky(TaskGroupItem, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -25118,25 +21008,14 @@ pub const ThreadItem = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "UserMessageItem")) {
-            return .{ .user_message_item = try std.json.parseFromValueLeaky(UserMessageItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "AssistantMessageItem")) {
-            return .{ .assistant_message_item = try std.json.parseFromValueLeaky(AssistantMessageItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WidgetMessageItem")) {
-            return .{ .widget_message_item = try std.json.parseFromValueLeaky(WidgetMessageItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ClientToolCallItem")) {
-            return .{ .client_tool_call_item = try std.json.parseFromValueLeaky(ClientToolCallItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TaskItem")) {
-            return .{ .task_item = try std.json.parseFromValueLeaky(TaskItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TaskGroupItem")) {
-            return .{ .task_group_item = try std.json.parseFromValueLeaky(TaskGroupItem, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .user_message_item => .{ .user_message_item = try openApiReadValue(UserMessageItem, allocator, source, options) },
+            .assistant_message_item => .{ .assistant_message_item = try openApiReadValue(AssistantMessageItem, allocator, source, options) },
+            .widget_message_item => .{ .widget_message_item = try openApiReadValue(WidgetMessageItem, allocator, source, options) },
+            .client_tool_call_item => .{ .client_tool_call_item = try openApiReadValue(ClientToolCallItem, allocator, source, options) },
+            .task_item => .{ .task_item = try openApiReadValue(TaskItem, allocator, source, options) },
+            .task_group_item => .{ .task_group_item = try openApiReadValue(TaskGroupItem, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -25246,52 +21125,7 @@ pub const TokenCountsBody = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.input) |value| {
-            try jw.objectField("input");
-            try jw.write(value);
-        }
-        if (self.previous_response_id) |value| {
-            try jw.objectField("previous_response_id");
-            try jw.write(value);
-        }
-        if (self.tools) |value| {
-            try jw.objectField("tools");
-            try jw.write(value);
-        }
-        if (self.text) |value| {
-            try jw.objectField("text");
-            try jw.write(value);
-        }
-        if (self.reasoning) |value| {
-            try jw.objectField("reasoning");
-            try jw.write(value);
-        }
-        if (self.truncation) |value| {
-            try jw.objectField("truncation");
-            try jw.write(value);
-        }
-        if (self.instructions) |value| {
-            try jw.objectField("instructions");
-            try jw.write(value);
-        }
-        if (self.conversation) |value| {
-            try jw.objectField("conversation");
-            try jw.write(value);
-        }
-        if (self.tool_choice) |value| {
-            try jw.objectField("tool_choice");
-            try jw.write(value);
-        }
-        if (self.parallel_tool_calls) |value| {
-            try jw.objectField("parallel_tool_calls");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25318,6 +21152,24 @@ pub const Tool = union(enum) {
     web_search_preview_tool: WebSearchPreviewTool,
     apply_patch_tool_param: ApplyPatchToolParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "FunctionTool", .function_tool },
+        .{ "FileSearchTool", .file_search_tool },
+        .{ "ComputerTool", .computer_tool },
+        .{ "ComputerUsePreviewTool", .computer_use_preview_tool },
+        .{ "WebSearchTool", .web_search_tool },
+        .{ "MCPTool", .mcp_tool },
+        .{ "CodeInterpreterTool", .code_interpreter_tool },
+        .{ "ImageGenTool", .image_gen_tool },
+        .{ "LocalShellToolParam", .local_shell_tool_param },
+        .{ "FunctionShellToolParam", .function_shell_tool_param },
+        .{ "CustomToolParam", .custom_tool_param },
+        .{ "NamespaceToolParam", .namespace_tool_param },
+        .{ "ToolSearchToolParam", .tool_search_tool_param },
+        .{ "WebSearchPreviewTool", .web_search_preview_tool },
+        .{ "ApplyPatchToolParam", .apply_patch_tool_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -25336,54 +21188,26 @@ pub const Tool = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "FunctionTool")) {
-            return .{ .function_tool = try std.json.parseFromSliceLeaky(FunctionTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchTool")) {
-            return .{ .file_search_tool = try std.json.parseFromSliceLeaky(FileSearchTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerTool")) {
-            return .{ .computer_tool = try std.json.parseFromSliceLeaky(ComputerTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerUsePreviewTool")) {
-            return .{ .computer_use_preview_tool = try std.json.parseFromSliceLeaky(ComputerUsePreviewTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchTool")) {
-            return .{ .web_search_tool = try std.json.parseFromSliceLeaky(WebSearchTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPTool")) {
-            return .{ .mcp_tool = try std.json.parseFromSliceLeaky(MCPTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterTool")) {
-            return .{ .code_interpreter_tool = try std.json.parseFromSliceLeaky(CodeInterpreterTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenTool")) {
-            return .{ .image_gen_tool = try std.json.parseFromSliceLeaky(ImageGenTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolParam")) {
-            return .{ .local_shell_tool_param = try std.json.parseFromSliceLeaky(LocalShellToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellToolParam")) {
-            return .{ .function_shell_tool_param = try std.json.parseFromSliceLeaky(FunctionShellToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolParam")) {
-            return .{ .custom_tool_param = try std.json.parseFromSliceLeaky(CustomToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "NamespaceToolParam")) {
-            return .{ .namespace_tool_param = try std.json.parseFromSliceLeaky(NamespaceToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchToolParam")) {
-            return .{ .tool_search_tool_param = try std.json.parseFromSliceLeaky(ToolSearchToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchPreviewTool")) {
-            return .{ .web_search_preview_tool = try std.json.parseFromSliceLeaky(WebSearchPreviewTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolParam")) {
-            return .{ .apply_patch_tool_param = try std.json.parseFromSliceLeaky(ApplyPatchToolParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .function_tool => .{ .function_tool = try std.json.parseFromSliceLeaky(FunctionTool, allocator, input, options) },
+            .file_search_tool => .{ .file_search_tool = try std.json.parseFromSliceLeaky(FileSearchTool, allocator, input, options) },
+            .computer_tool => .{ .computer_tool = try std.json.parseFromSliceLeaky(ComputerTool, allocator, input, options) },
+            .computer_use_preview_tool => .{ .computer_use_preview_tool = try std.json.parseFromSliceLeaky(ComputerUsePreviewTool, allocator, input, options) },
+            .web_search_tool => .{ .web_search_tool = try std.json.parseFromSliceLeaky(WebSearchTool, allocator, input, options) },
+            .mcp_tool => .{ .mcp_tool = try std.json.parseFromSliceLeaky(MCPTool, allocator, input, options) },
+            .code_interpreter_tool => .{ .code_interpreter_tool = try std.json.parseFromSliceLeaky(CodeInterpreterTool, allocator, input, options) },
+            .image_gen_tool => .{ .image_gen_tool = try std.json.parseFromSliceLeaky(ImageGenTool, allocator, input, options) },
+            .local_shell_tool_param => .{ .local_shell_tool_param = try std.json.parseFromSliceLeaky(LocalShellToolParam, allocator, input, options) },
+            .function_shell_tool_param => .{ .function_shell_tool_param = try std.json.parseFromSliceLeaky(FunctionShellToolParam, allocator, input, options) },
+            .custom_tool_param => .{ .custom_tool_param = try std.json.parseFromSliceLeaky(CustomToolParam, allocator, input, options) },
+            .namespace_tool_param => .{ .namespace_tool_param = try std.json.parseFromSliceLeaky(NamespaceToolParam, allocator, input, options) },
+            .tool_search_tool_param => .{ .tool_search_tool_param = try std.json.parseFromSliceLeaky(ToolSearchToolParam, allocator, input, options) },
+            .web_search_preview_tool => .{ .web_search_preview_tool = try std.json.parseFromSliceLeaky(WebSearchPreviewTool, allocator, input, options) },
+            .apply_patch_tool_param => .{ .apply_patch_tool_param = try std.json.parseFromSliceLeaky(ApplyPatchToolParam, allocator, input, options) },
+        };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -25398,52 +21222,23 @@ pub const Tool = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "FunctionTool")) {
-            return .{ .function_tool = try std.json.parseFromValueLeaky(FunctionTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchTool")) {
-            return .{ .file_search_tool = try std.json.parseFromValueLeaky(FileSearchTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerTool")) {
-            return .{ .computer_tool = try std.json.parseFromValueLeaky(ComputerTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerUsePreviewTool")) {
-            return .{ .computer_use_preview_tool = try std.json.parseFromValueLeaky(ComputerUsePreviewTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchTool")) {
-            return .{ .web_search_tool = try std.json.parseFromValueLeaky(WebSearchTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPTool")) {
-            return .{ .mcp_tool = try std.json.parseFromValueLeaky(MCPTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterTool")) {
-            return .{ .code_interpreter_tool = try std.json.parseFromValueLeaky(CodeInterpreterTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenTool")) {
-            return .{ .image_gen_tool = try std.json.parseFromValueLeaky(ImageGenTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolParam")) {
-            return .{ .local_shell_tool_param = try std.json.parseFromValueLeaky(LocalShellToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellToolParam")) {
-            return .{ .function_shell_tool_param = try std.json.parseFromValueLeaky(FunctionShellToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolParam")) {
-            return .{ .custom_tool_param = try std.json.parseFromValueLeaky(CustomToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "NamespaceToolParam")) {
-            return .{ .namespace_tool_param = try std.json.parseFromValueLeaky(NamespaceToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchToolParam")) {
-            return .{ .tool_search_tool_param = try std.json.parseFromValueLeaky(ToolSearchToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchPreviewTool")) {
-            return .{ .web_search_preview_tool = try std.json.parseFromValueLeaky(WebSearchPreviewTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolParam")) {
-            return .{ .apply_patch_tool_param = try std.json.parseFromValueLeaky(ApplyPatchToolParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .function_tool => .{ .function_tool = try openApiReadValue(FunctionTool, allocator, source, options) },
+            .file_search_tool => .{ .file_search_tool = try openApiReadValue(FileSearchTool, allocator, source, options) },
+            .computer_tool => .{ .computer_tool = try openApiReadValue(ComputerTool, allocator, source, options) },
+            .computer_use_preview_tool => .{ .computer_use_preview_tool = try openApiReadValue(ComputerUsePreviewTool, allocator, source, options) },
+            .web_search_tool => .{ .web_search_tool = try openApiReadValue(WebSearchTool, allocator, source, options) },
+            .mcp_tool => .{ .mcp_tool = try openApiReadValue(MCPTool, allocator, source, options) },
+            .code_interpreter_tool => .{ .code_interpreter_tool = try openApiReadValue(CodeInterpreterTool, allocator, source, options) },
+            .image_gen_tool => .{ .image_gen_tool = try openApiReadValue(ImageGenTool, allocator, source, options) },
+            .local_shell_tool_param => .{ .local_shell_tool_param = try openApiReadValue(LocalShellToolParam, allocator, source, options) },
+            .function_shell_tool_param => .{ .function_shell_tool_param = try openApiReadValue(FunctionShellToolParam, allocator, source, options) },
+            .custom_tool_param => .{ .custom_tool_param = try openApiReadValue(CustomToolParam, allocator, source, options) },
+            .namespace_tool_param => .{ .namespace_tool_param = try openApiReadValue(NamespaceToolParam, allocator, source, options) },
+            .tool_search_tool_param => .{ .tool_search_tool_param = try openApiReadValue(ToolSearchToolParam, allocator, source, options) },
+            .web_search_preview_tool => .{ .web_search_preview_tool = try openApiReadValue(WebSearchPreviewTool, allocator, source, options) },
+            .apply_patch_tool_param => .{ .apply_patch_tool_param = try openApiReadValue(ApplyPatchToolParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -25523,16 +21318,7 @@ pub const ToolChoiceMCP = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("server_label");
-        try jw.write(self.server_label);
-        if (self.name) |value| {
-            try jw.objectField("name");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25556,6 +21342,10 @@ pub const ToolChoiceOptions = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "none", .none },
             .{ "auto", .auto },
@@ -25609,24 +21399,7 @@ pub const ToolSearchCall = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("execution");
-        try jw.write(self.execution);
-        try jw.objectField("arguments");
-        try jw.write(self.arguments);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.created_by) |value| {
-            try jw.objectField("created_by");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25660,28 +21433,7 @@ pub const ToolSearchCallItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.call_id) |value| {
-            try jw.objectField("call_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.execution) |value| {
-            try jw.objectField("execution");
-            try jw.write(value);
-        }
-        try jw.objectField("arguments");
-        try jw.write(self.arguments);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25702,6 +21454,10 @@ pub const ToolSearchExecutionType = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "server", .server },
             .{ "client", .client },
@@ -25745,24 +21501,7 @@ pub const ToolSearchOutput = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("call_id");
-        try jw.write(self.call_id);
-        try jw.objectField("execution");
-        try jw.write(self.execution);
-        try jw.objectField("tools");
-        try jw.write(self.tools);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.created_by) |value| {
-            try jw.objectField("created_by");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25796,28 +21535,7 @@ pub const ToolSearchOutputItemParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.id) |value| {
-            try jw.objectField("id");
-            try jw.write(value);
-        }
-        if (self.call_id) |value| {
-            try jw.objectField("call_id");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.execution) |value| {
-            try jw.objectField("execution");
-            try jw.write(value);
-        }
-        try jw.objectField("tools");
-        try jw.write(self.tools);
-        if (self.status) |value| {
-            try jw.objectField("status");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25847,22 +21565,7 @@ pub const ToolSearchToolParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.execution) |value| {
-            try jw.objectField("execution");
-            try jw.write(value);
-        }
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.parameters) |value| {
-            try jw.objectField("parameters");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25904,20 +21607,7 @@ pub const TranscriptTextDeltaEvent = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("delta");
-        try jw.write(self.delta);
-        if (self.logprobs) |value| {
-            try jw.objectField("logprobs");
-            try jw.write(value);
-        }
-        if (self.segment_id) |value| {
-            try jw.objectField("segment_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -25948,20 +21638,7 @@ pub const TranscriptTextDoneEvent = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("text");
-        try jw.write(self.text);
-        if (self.logprobs) |value| {
-            try jw.objectField("logprobs");
-            try jw.write(value);
-        }
-        if (self.usage) |value| {
-            try jw.objectField("usage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26020,20 +21697,7 @@ pub const TranscriptTextUsageTokens = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("input_tokens");
-        try jw.write(self.input_tokens);
-        if (self.input_token_details) |value| {
-            try jw.objectField("input_token_details");
-            try jw.write(value);
-        }
-        try jw.objectField("output_tokens");
-        try jw.write(self.output_tokens);
-        try jw.objectField("total_tokens");
-        try jw.write(self.total_tokens);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26071,6 +21735,10 @@ pub const TranscriptionInclude = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "logprobs", .logprobs },
         });
@@ -26127,6 +21795,10 @@ pub const TruncationEnum = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "auto", .auto },
             .{ "disabled", .disabled },
@@ -26283,30 +21955,7 @@ pub const Upload = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("filename");
-        try jw.write(self.filename);
-        try jw.objectField("bytes");
-        try jw.write(self.bytes);
-        try jw.objectField("purpose");
-        try jw.write(self.purpose);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("expires_at");
-        try jw.write(self.expires_at);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        if (self.file) |value| {
-            try jw.objectField("file");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26416,30 +22065,7 @@ pub const UsageAudioSpeechesResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("characters");
-        try jw.write(self.characters);
-        try jw.objectField("num_model_requests");
-        try jw.write(self.num_model_requests);
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        if (self.user_id) |value| {
-            try jw.objectField("user_id");
-            try jw.write(value);
-        }
-        if (self.api_key_id) |value| {
-            try jw.objectField("api_key_id");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26475,30 +22101,7 @@ pub const UsageAudioTranscriptionsResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("seconds");
-        try jw.write(self.seconds);
-        try jw.objectField("num_model_requests");
-        try jw.write(self.num_model_requests);
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        if (self.user_id) |value| {
-            try jw.objectField("user_id");
-            try jw.write(value);
-        }
-        if (self.api_key_id) |value| {
-            try jw.objectField("api_key_id");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26525,18 +22128,7 @@ pub const UsageCodeInterpreterSessionsResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        if (self.num_sessions) |value| {
-            try jw.objectField("num_sessions");
-            try jw.write(value);
-        }
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26588,52 +22180,7 @@ pub const UsageCompletionsResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("input_tokens");
-        try jw.write(self.input_tokens);
-        if (self.input_cached_tokens) |value| {
-            try jw.objectField("input_cached_tokens");
-            try jw.write(value);
-        }
-        try jw.objectField("output_tokens");
-        try jw.write(self.output_tokens);
-        if (self.input_audio_tokens) |value| {
-            try jw.objectField("input_audio_tokens");
-            try jw.write(value);
-        }
-        if (self.output_audio_tokens) |value| {
-            try jw.objectField("output_audio_tokens");
-            try jw.write(value);
-        }
-        try jw.objectField("num_model_requests");
-        try jw.write(self.num_model_requests);
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        if (self.user_id) |value| {
-            try jw.objectField("user_id");
-            try jw.write(value);
-        }
-        if (self.api_key_id) |value| {
-            try jw.objectField("api_key_id");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        if (self.batch) |value| {
-            try jw.objectField("batch");
-            try jw.write(value);
-        }
-        if (self.service_tier) |value| {
-            try jw.objectField("service_tier");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26669,30 +22216,7 @@ pub const UsageEmbeddingsResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("input_tokens");
-        try jw.write(self.input_tokens);
-        try jw.objectField("num_model_requests");
-        try jw.write(self.num_model_requests);
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        if (self.user_id) |value| {
-            try jw.objectField("user_id");
-            try jw.write(value);
-        }
-        if (self.api_key_id) |value| {
-            try jw.objectField("api_key_id");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26732,38 +22256,7 @@ pub const UsageImagesResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("images");
-        try jw.write(self.images);
-        try jw.objectField("num_model_requests");
-        try jw.write(self.num_model_requests);
-        if (self.source) |value| {
-            try jw.objectField("source");
-            try jw.write(value);
-        }
-        if (self.size) |value| {
-            try jw.objectField("size");
-            try jw.write(value);
-        }
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        if (self.user_id) |value| {
-            try jw.objectField("user_id");
-            try jw.write(value);
-        }
-        if (self.api_key_id) |value| {
-            try jw.objectField("api_key_id");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26799,30 +22292,7 @@ pub const UsageModerationsResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("input_tokens");
-        try jw.write(self.input_tokens);
-        try jw.objectField("num_model_requests");
-        try jw.write(self.num_model_requests);
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        if (self.user_id) |value| {
-            try jw.objectField("user_id");
-            try jw.write(value);
-        }
-        if (self.api_key_id) |value| {
-            try jw.objectField("api_key_id");
-            try jw.write(value);
-        }
-        if (self.model) |value| {
-            try jw.objectField("model");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26863,16 +22333,7 @@ pub const UsageVectorStoresResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("usage_bytes");
-        try jw.write(self.usage_bytes);
-        if (self.project_id) |value| {
-            try jw.objectField("project_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -26992,22 +22453,7 @@ pub const VadConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.prefix_padding_ms) |value| {
-            try jw.objectField("prefix_padding_ms");
-            try jw.write(value);
-        }
-        if (self.silence_duration_ms) |value| {
-            try jw.objectField("silence_duration_ms");
-            try jw.write(value);
-        }
-        if (self.threshold) |value| {
-            try jw.objectField("threshold");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27120,30 +22566,7 @@ pub const VectorStoreFileObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("usage_bytes");
-        try jw.write(self.usage_bytes);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("vector_store_id");
-        try jw.write(self.vector_store_id);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("last_error");
-        try jw.write(self.last_error);
-        if (self.chunking_strategy) |value| {
-            try jw.objectField("chunking_strategy");
-            try jw.write(value);
-        }
-        if (self.attributes) |value| {
-            try jw.objectField("attributes");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27191,34 +22614,7 @@ pub const VectorStoreObject = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("name");
-        try jw.write(self.name);
-        try jw.objectField("usage_bytes");
-        try jw.write(self.usage_bytes);
-        try jw.objectField("file_counts");
-        try jw.write(self.file_counts);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.expires_after) |value| {
-            try jw.objectField("expires_after");
-            try jw.write(value);
-        }
-        if (self.expires_at) |value| {
-            try jw.objectField("expires_at");
-            try jw.write(value);
-        }
-        try jw.objectField("last_active_at");
-        try jw.write(self.last_active_at);
-        try jw.objectField("metadata");
-        try jw.write(self.metadata);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27252,26 +22648,7 @@ pub const VectorStoreSearchRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("query");
-        try jw.write(self.query);
-        if (self.rewrite_query) |value| {
-            try jw.objectField("rewrite_query");
-            try jw.write(value);
-        }
-        if (self.max_num_results) |value| {
-            try jw.objectField("max_num_results");
-            try jw.write(value);
-        }
-        if (self.filters) |value| {
-            try jw.objectField("filters");
-            try jw.write(value);
-        }
-        if (self.ranking_options) |value| {
-            try jw.objectField("ranking_options");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27333,6 +22710,10 @@ pub const VideoContentVariant = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "video", .video },
             .{ "thumbnail", .thumbnail },
@@ -27405,6 +22786,10 @@ pub const VideoSeconds = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "4", .@"4" },
             .{ "8", .@"8" },
@@ -27435,6 +22820,10 @@ pub const VideoSize = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "720x1280", .@"720x1280" },
             .{ "1280x720", .@"1280x720" },
@@ -27466,6 +22855,10 @@ pub const VideoStatus = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "queued", .queued },
             .{ "in_progress", .in_progress },
@@ -27508,22 +22901,7 @@ pub const VoiceConsentListResource = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("object");
-        try jw.write(self.object);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.first_id) |value| {
-            try jw.objectField("first_id");
-            try jw.write(value);
-        }
-        if (self.last_id) |value| {
-            try jw.objectField("last_id");
-            try jw.write(value);
-        }
-        try jw.objectField("has_more");
-        try jw.write(self.has_more);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27635,20 +23013,7 @@ pub const WebSearchActionSearch = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("query");
-        try jw.write(self.query);
-        if (self.queries) |value| {
-            try jw.objectField("queries");
-            try jw.write(value);
-        }
-        if (self.sources) |value| {
-            try jw.objectField("sources");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27674,6 +23039,10 @@ pub const WebSearchContextSize = enum {
             .string => |v| v,
             else => return error.UnexpectedToken,
         };
+        return openApiEnumFromString(s);
+    }
+
+    pub fn openApiEnumFromString(s: []const u8) error{UnexpectedToken}!@This() {
         const map = std.StaticStringMap(@This()).initComptime(.{
             .{ "low", .low },
             .{ "medium", .medium },
@@ -27711,24 +23080,7 @@ pub const WebSearchLocation = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.country) |value| {
-            try jw.objectField("country");
-            try jw.write(value);
-        }
-        if (self.region) |value| {
-            try jw.objectField("region");
-            try jw.write(value);
-        }
-        if (self.city) |value| {
-            try jw.objectField("city");
-            try jw.write(value);
-        }
-        if (self.timezone) |value| {
-            try jw.objectField("timezone");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27758,22 +23110,7 @@ pub const WebSearchPreviewTool = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.user_location) |value| {
-            try jw.objectField("user_location");
-            try jw.write(value);
-        }
-        if (self.search_context_size) |value| {
-            try jw.objectField("search_context_size");
-            try jw.write(value);
-        }
-        if (self.search_content_types) |value| {
-            try jw.objectField("search_content_types");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27803,22 +23140,7 @@ pub const WebSearchTool = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.filters) |value| {
-            try jw.objectField("filters");
-            try jw.write(value);
-        }
-        if (self.user_location) |value| {
-            try jw.objectField("user_location");
-            try jw.write(value);
-        }
-        if (self.search_context_size) |value| {
-            try jw.objectField("search_context_size");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27865,20 +23187,7 @@ pub const WebhookBatchCancelled = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27913,20 +23222,7 @@ pub const WebhookBatchCompleted = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -27961,20 +23257,7 @@ pub const WebhookBatchExpired = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28009,20 +23292,7 @@ pub const WebhookBatchFailed = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28057,20 +23327,7 @@ pub const WebhookEvalRunCanceled = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28105,20 +23362,7 @@ pub const WebhookEvalRunFailed = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28153,20 +23397,7 @@ pub const WebhookEvalRunSucceeded = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28201,20 +23432,7 @@ pub const WebhookFineTuningJobCancelled = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28249,20 +23467,7 @@ pub const WebhookFineTuningJobFailed = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28297,20 +23502,7 @@ pub const WebhookFineTuningJobSucceeded = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28345,20 +23537,7 @@ pub const WebhookRealtimeCallIncoming = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28393,20 +23572,7 @@ pub const WebhookResponseCancelled = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28441,20 +23607,7 @@ pub const WebhookResponseCompleted = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28489,20 +23642,7 @@ pub const WebhookResponseFailed = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28537,20 +23677,7 @@ pub const WebhookResponseIncomplete = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("created_at");
-        try jw.write(self.created_at);
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("data");
-        try jw.write(self.data);
-        if (self.object) |value| {
-            try jw.objectField("object");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28598,22 +23725,7 @@ pub const WorkflowParam = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        if (self.version) |value| {
-            try jw.objectField("version");
-            try jw.write(value);
-        }
-        if (self.state_variables) |value| {
-            try jw.objectField("state_variables");
-            try jw.write(value);
-        }
-        if (self.tracing) |value| {
-            try jw.objectField("tracing");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -28677,7 +23789,7 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
 
         pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
             if (source == .null) return .null_value;
-            return .{ .value = try std.json.parseFromValueLeaky(T, allocator, source, options) };
+            return .{ .value = try openApiReadValue(T, allocator, source, options) };
         }
 
         pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -28690,90 +23802,240 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
     };
 }
 
-/// Parse an OpenAPI object without materializing a second JSON tree while
-/// rejecting explicit null for optional properties whose schemas are non-nullable.
-fn openApiParseObject(
-    comptime T: type,
-    comptime openapi_fields: anytype,
-    allocator: std.mem.Allocator,
-    source: anytype,
-    options: std.json.ParseOptions,
-) !T {
-    @setEvalBranchQuota(100_000);
-    const struct_info = @typeInfo(T).@"struct";
-    if (struct_info.is_tuple) @compileError("OpenAPI object parser does not accept tuples");
-    if (openapi_fields.len != struct_info.field_names.len) @compileError("OpenAPI object field descriptors must match the generated struct");
-    if (.object_begin != try source.next()) return error.UnexpectedToken;
+// Share the loop across records and the field writer across identical field types.
+// The source record remains borrowed for the duration of this synchronous call.
+const OpenApiWriteField = struct {
+    name: []const u8,
+    offset: usize,
+    emit: *const fn (*std.json.Stringify, []const u8, [*]const u8) std.json.Stringify.Error!void,
 
-    var result: T = undefined;
-    var fields_seen = @as([struct_info.field_names.len]bool, @splat(false));
-    while (true) {
-        var name_token: ?std.json.Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
-        const field_name = switch (name_token.?) {
-            inline .string, .allocated_string => |slice| slice,
-            .object_end => break,
-            else => return error.UnexpectedToken,
+    fn forType(comptime T: type, comptime metadata: anytype) OpenApiWriteField {
+        const Field = @FieldType(T, metadata[1]);
+        return .{
+            .name = "\"" ++ metadata[0] ++ "\"",
+            .offset = @offsetOf(T, metadata[1]),
+            .emit = emitter(Field, metadata[2]),
         };
+    }
 
-        inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {
-            if (field_attrs.@"comptime") @compileError("comptime fields are not supported: " ++ @typeName(T) ++ "." ++ field_name_zig);
-            if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError("OpenAPI object field descriptor order does not match the generated struct");
-            if (std.mem.eql(u8, openapi_field[0], field_name)) {
-                openApiFreeAllocatedToken(allocator, name_token.?);
-                name_token = null;
-                if (openapi_field[2] and try source.peekNextTokenType() == .null) return error.UnexpectedToken;
-                if (fields_seen[i]) {
-                    switch (options.duplicate_field_behavior) {
-                        .use_first => {
-                            _ = try std.json.innerParse(Field, allocator, source, options);
-                            break;
-                        },
-                        .@"error" => return error.DuplicateField,
-                        .use_last => {},
-                    }
-                }
-                @field(result, field_name_zig) = try std.json.innerParse(Field, allocator, source, options);
-                fields_seen[i] = true;
-                break;
+    fn emitter(comptime Field: type, comptime omit_null: bool) @FieldType(OpenApiWriteField, "emit") {
+        return struct {
+            fn emit(jw: *std.json.Stringify, name: []const u8, address: [*]const u8) std.json.Stringify.Error!void {
+                const field: *const Field = @ptrCast(@alignCast(address));
+                if (omit_null and field.* == null) return;
+                try jw.objectFieldRaw(name);
+                try jw.write(if (omit_null) field.*.? else field.*);
             }
-        } else {
-            openApiFreeAllocatedToken(allocator, name_token.?);
-            if (options.ignore_unknown_fields) try source.skipValue() else return error.UnknownField;
+        }.emit;
+    }
+};
+
+noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fields: []const OpenApiWriteField) std.json.Stringify.Error!void {
+    try jw.beginObject();
+    for (fields) |field| try field.emit(jw, field.name, record + field.offset);
+    try jw.endObject();
+}
+
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
+    const T = @TypeOf(record.*);
+    const metadata = T.openApiFieldMetadata;
+    if (@TypeOf(jw) == *std.json.Stringify) {
+        const fields = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            var descriptors: [metadata.len]OpenApiWriteField = undefined;
+            for (metadata, 0..) |field, i| descriptors[i] = OpenApiWriteField.forType(T, field);
+            break :blk descriptors;
+        };
+        return openApiWriteFields(jw, @ptrCast(record), &fields);
+    }
+    // Custom writers retain their own error set and formatting.
+    try jw.beginObject();
+    inline for (metadata) |field| {
+        const value = @field(record.*, field[1]);
+        if (!field[2] or value != null) {
+            try jw.objectField(field[0]);
+            try jw.write(if (field[2]) value.? else value);
         }
     }
-    try openApiFillDefaultStructValues(T, openapi_fields, &result, &fields_seen);
+    try jw.endObject();
+}
+
+// Keep one token loop per source type for both complete and streaming input.
+fn OpenApiScanner(comptime Source: type) type {
+    return struct {
+        const ScanError = std.json.ParseError(Source);
+        const Field = struct {
+            name: []const u8,
+            offset: usize,
+            reject_null: bool,
+            read: *const fn (?[*]u8, std.mem.Allocator, *Source, std.json.ParseOptions) ScanError!void,
+        };
+
+        fn reader(comptime F: type) @FieldType(Field, "read") {
+            return struct {
+                fn read(dest: ?[*]u8, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
+                    const value = try std.json.innerParse(F, allocator, source, options);
+                    if (@sizeOf(F) != 0) {
+                        if (dest) |address| {
+                            const field: *F = @ptrCast(@alignCast(address));
+                            field.* = value;
+                        }
+                    }
+                }
+            }.read;
+        }
+
+        noinline fn parse(fields: []const Field, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: *Source, options: std.json.ParseOptions) ScanError!void {
+            if (.object_begin != try source.next()) return error.UnexpectedToken;
+            while (true) {
+                const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+                const name = switch (token) {
+                    inline .string, .allocated_string => |slice| slice,
+                    .object_end => break,
+                    else => {
+                        openApiFreeAllocatedToken(allocator, token);
+                        return error.UnexpectedToken;
+                    },
+                };
+                const index: ?usize = for (fields, 0..) |field, i| {
+                    if (std.mem.eql(u8, name, field.name)) break i;
+                } else null;
+                openApiFreeAllocatedToken(allocator, token);
+                const i = index orelse {
+                    if (!options.ignore_unknown_fields) return error.UnknownField;
+                    try source.skipValue();
+                    continue;
+                };
+                const field = fields[i];
+                if (field.reject_null and try source.peekNextTokenType() == .null) return error.UnexpectedToken;
+                const address = dest + field.offset;
+                // Ignored duplicates must still be parsed and validated.
+                const target: ?[*]u8 = if (!seen[i]) address else switch (options.duplicate_field_behavior) {
+                    .use_first => null,
+                    .@"error" => return error.DuplicateField,
+                    .use_last => address,
+                };
+                try field.read(target, allocator, source, options);
+                seen[i] = true;
+            }
+        }
+    };
+}
+
+fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!T {
+    const Scanner = OpenApiScanner(@TypeOf(source.*));
+    const fields = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(T).@"struct";
+        if (info.is_tuple) @compileError("OpenAPI object parser does not accept tuples");
+        var descriptors: [info.field_names.len]Scanner.Field = undefined;
+        for (info.field_names, info.field_types, info.field_attrs, openapi_fields, 0..) |name, F, attrs, meta, i| {
+            if (attrs.@"comptime" or !std.mem.eql(u8, name, meta[1])) @compileError("invalid OpenAPI field descriptor");
+            descriptors[i] = .{ .name = meta[0], .offset = @offsetOf(T, name), .reject_null = meta[2], .read = Scanner.reader(F) };
+        }
+        break :blk descriptors;
+    };
+    var result: T = undefined;
+    var seen: [fields.len]bool = @splat(false);
+    try Scanner.parse(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
     return result;
 }
 
-fn openApiParseObjectFromValue(
-    comptime T: type,
-    comptime openapi_fields: anytype,
-    allocator: std.mem.Allocator,
-    source: std.json.Value,
-    options: std.json.ParseOptions,
-) !T {
-    @setEvalBranchQuota(100_000);
-    const struct_info = @typeInfo(T).@"struct";
-    if (struct_info.is_tuple) @compileError("OpenAPI object parser does not accept tuples");
-    if (openapi_fields.len != struct_info.field_names.len) @compileError("OpenAPI object field descriptors must match the generated struct");
+// All generated value readers share the same dispatch, including union
+// alternatives. Preserve std.json's optional and tuple semantics.
+inline fn openApiReadValue(comptime T: type, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!T {
+    const optional = @typeInfo(T) == .optional;
+    if (optional and value == .null) return null;
+    const Child = if (optional) @typeInfo(T).optional.child else T;
+    const custom = switch (@typeInfo(Child)) {
+        .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
+        .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
+        else => false,
+    };
+    if (custom) return try Child.jsonParseFromValue(allocator, value, options);
+    if (comptime @typeInfo(Child) == .@"struct") {
+        const info = @typeInfo(Child).@"struct";
+        if (comptime !info.is_tuple and info.layout == .auto and !custom and @sizeOf(Child) != 0) {
+            const fields = comptime blk: {
+                var result: [info.field_names.len]struct { []const u8, []const u8, bool } = undefined;
+                for (info.field_names, 0..) |name, i| result[i] = .{ name, name, false };
+                break :blk result;
+            };
+            return try openApiParseObjectFromValue(Child, fields, allocator, value, options);
+        }
+    }
+    if (comptime @typeInfo(Child) == .pointer) {
+        const ptr = @typeInfo(Child).pointer;
+        const E = ptr.child;
+        if (comptime ptr.size == .slice and ptr.sentinel() == null and E != u8 and @sizeOf(E) != 0) {
+            if (value != .array) return error.UnexpectedToken;
+            const items = value.array.items;
+            const data = try openApiValueArray(.of(E), @sizeOf(E), OpenApiValueField.reader(E), allocator, items, options);
+            return @as([*]E, @ptrCast(data.ptr))[0..items.len];
+        }
+    }
+    return try std.json.innerParseFromValue(Child, allocator, value, options);
+}
+
+// Allocate once and share the element loop across slices with equal alignment.
+noinline fn openApiValueArray(comptime alignment: std.mem.Alignment, stride: usize, read: @FieldType(OpenApiValueField, "read"), allocator: std.mem.Allocator, items: []const std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError![]align(alignment.toByteUnits()) u8 {
+    const len = std.math.mul(usize, stride, items.len) catch return error.OutOfMemory;
+    const bytes = try allocator.alignedAlloc(u8, alignment, len);
+    errdefer allocator.free(bytes);
+    for (items, 0..) |item, i| try read(bytes.ptr + i * stride, allocator, item, options);
+    return bytes;
+}
+
+const OpenApiValueField = struct {
+    name: []const u8,
+    offset: usize,
+    reject_null: bool,
+    read: *const fn ([*]u8, std.mem.Allocator, std.json.Value, std.json.ParseOptions) std.json.ParseFromValueError!void,
+
+    fn reader(comptime Field: type) @FieldType(OpenApiValueField, "read") {
+        return struct {
+            fn read(dest: [*]u8, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
+                const parsed = try openApiReadValue(Field, allocator, value, options);
+                if (@sizeOf(Field) != 0) {
+                    const field: *Field = @ptrCast(@alignCast(dest));
+                    field.* = parsed;
+                }
+            }
+        }.read;
+    }
+};
+
+noinline fn openApiReadValueFields(fields: []const OpenApiValueField, dest: [*]u8, seen: []bool, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
     if (source != .object) return error.UnexpectedToken;
-    var result: T = undefined;
-    var fields_seen = @as([struct_info.field_names.len]bool, @splat(false));
     var it = source.object.iterator();
     while (it.next()) |entry| {
-        const field_name = entry.key_ptr.*;
-        inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {
-            if (field_attrs.@"comptime") @compileError("comptime fields are not supported: " ++ @typeName(T) ++ "." ++ field_name_zig);
-            if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError("OpenAPI object field descriptor order does not match the generated struct");
-            if (std.mem.eql(u8, openapi_field[0], field_name)) {
-                if (openapi_field[2] and entry.value_ptr.* == .null) return error.UnexpectedToken;
-                @field(result, field_name_zig) = try std.json.innerParseFromValue(Field, allocator, entry.value_ptr.*, options);
-                fields_seen[i] = true;
-                break;
-            }
+        for (fields, 0..) |field, i| {
+            if (!std.mem.eql(u8, field.name, entry.key_ptr.*)) continue;
+            if (field.reject_null and entry.value_ptr.* == .null) return error.UnexpectedToken;
+            try field.read(dest + field.offset, allocator, entry.value_ptr.*, options);
+            seen[i] = true;
+            break;
         } else if (!options.ignore_unknown_fields) return error.UnknownField;
     }
-    try openApiFillDefaultStructValues(T, openapi_fields, &result, &fields_seen);
+}
+
+fn openApiParseObjectFromValue(comptime T: type, comptime openapi_fields: anytype, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!T {
+    const fields = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(T).@"struct";
+        if (info.is_tuple) @compileError("OpenAPI object parser does not accept tuples");
+        var descriptors: [info.field_names.len]OpenApiValueField = undefined;
+        for (info.field_names, info.field_types, info.field_attrs, openapi_fields, 0..) |name, Field, attrs, meta, i| {
+            if (attrs.@"comptime" or !std.mem.eql(u8, name, meta[1])) @compileError("invalid OpenAPI field descriptor");
+            descriptors[i] = .{ .name = meta[0], .offset = @offsetOf(T, name), .reject_null = meta[2], .read = OpenApiValueField.reader(Field) };
+        }
+        break :blk descriptors;
+    };
+    var result: T = undefined;
+    var seen: [fields.len]bool = @splat(false);
+    try openApiReadValueFields(&fields, @ptrCast(&result), &seen, allocator, source, options);
+    try openApiFillDefaultStructValues(T, openapi_fields, &result, &seen);
     return result;
 }
 

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const PlacementIntent = @import("../raft/reconciler.zig").PlacementIntent;
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const manager = @import("table_manager.zig");
@@ -184,7 +185,7 @@ pub const Genesis = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Genesis) {
         if (bytes.len > max_bytes) return error.InvalidInitialPlacement;
-        var parsed = try std.json.parseFromSlice(Genesis, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Genesis, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try parsed.value.validate();
         return parsed;
@@ -340,7 +341,7 @@ pub fn eligible(table: manager.TableRecord, range: manager.RangeRecord) bool {
 
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
     if (bytes.len > max_bytes) return error.InvalidInitialPlacement;
-    var parsed = try std.json.parseFromSlice(Command, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(Command, a, bytes, .{});
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

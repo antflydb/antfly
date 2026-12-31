@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const builtin = @import("builtin");
 const contract = @import("secret_contract.zig");
@@ -140,7 +142,7 @@ fn rejectSourceAlias(alloc: std.mem.Allocator, io: std.Io, native_path: []const 
 }
 
 pub fn parseConfig(alloc: std.mem.Allocator, value: std.json.Value) !std.json.Parsed(Config) {
-    var parsed = std.json.parseFromValue(Config, alloc, value, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromValue(Config, alloc, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidConfig,
     };
@@ -536,7 +538,7 @@ pub const FileStore = struct {
             if (encrypted) {
                 const bytes = try std.json.Stringify.valueAlloc(alloc, native, .{});
                 defer alloc.free(bytes);
-                store.native_config = try std.json.parseFromSlice(Config.Native, alloc, bytes, .{ .allocate = .alloc_always });
+                store.native_config = try record_reader.parseFromSlice(Config.Native, alloc, bytes, .{ .allocate = .alloc_always });
             }
         } else if (cfg.sources.len > 0) {
             store.source_name = try alloc.dupe(u8, cfg.sources[0].name);
@@ -703,7 +705,7 @@ pub const FileStore = struct {
             });
         }
 
-        std.sort.block(ListedSecret, out.items, {}, lessThanListedSecret);
+        stable_sort.sort(ListedSecret, out.items, {}, lessThanListedSecret);
         return try out.toOwnedSlice(alloc);
     }
 
@@ -1079,7 +1081,7 @@ pub const FileStore = struct {
             };
             index += 1;
         }
-        std.sort.block(PersistedSecret, persisted, {}, lessThanPersistedSecret);
+        stable_sort.sort(PersistedSecret, persisted, {}, lessThanPersistedSecret);
 
         const encoded = try std.fmt.allocPrint(alloc, "{f}", .{
             std.json.fmt(PersistedSecretsFile{ .secrets = persisted }, .{}),
@@ -1191,7 +1193,7 @@ fn loadEntriesFromFileWithIo(alloc: std.mem.Allocator, io: std.Io, path: []const
     var content_hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &content_hash, .{});
 
-    var parsed = try std.json.parseFromSlice(PersistedSecretsFile, alloc, raw, .{
+    var parsed = try record_reader.parseFromSlice(PersistedSecretsFile, alloc, raw, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -1295,7 +1297,7 @@ pub fn listEnvironmentSecrets(alloc: std.mem.Allocator) ![]ListedSecret {
         });
     }
 
-    std.sort.block(ListedSecret, out.items, {}, lessThanListedSecret);
+    stable_sort.sort(ListedSecret, out.items, {}, lessThanListedSecret);
     return try out.toOwnedSlice(alloc);
 }
 

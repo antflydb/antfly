@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const protected = @import("protected_file.zig");
@@ -1267,7 +1268,7 @@ pub const FsStore = struct {
             }
             try candidates.push(self.alloc, name);
         }
-        std.mem.sort(Candidate, candidates.items, {}, Order.less);
+        stable_sort.sort(Candidate, candidates.items, {}, Order.less);
         for (candidates.items[0..@min(maximum, candidates.items.len)]) |name| {
             var scope: artifact_store.UploadScope = .{ .domain = domain, .attempt = undefined };
             _ = try std.fmt.hexToBytes(&scope.attempt, &name);
@@ -1457,7 +1458,7 @@ pub const FsStore = struct {
             }
         }
         if (visitor.max_entries) |maximum| {
-            std.mem.sort(Candidate, candidates.items, {}, Order.less);
+            stable_sort.sort(Candidate, candidates.items, {}, Order.less);
             for (candidates.items[0..@min(maximum, candidates.items.len)]) |suffix| try artifact_store.visitScopedSuffix(domain, &suffix, visitor);
             if (candidates.items.len > maximum) return error.ArtifactEnumerationPaused;
         }

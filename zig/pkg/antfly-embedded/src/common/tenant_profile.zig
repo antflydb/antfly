@@ -16,6 +16,7 @@
 //! Operator-approved publication identities. Names are reusable, table IDs
 //! and immutable serving generations are the authorization boundary.
 const std = @import("std");
+const stable_sort = @import("stable_sort.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Profile = struct {
@@ -144,8 +145,8 @@ pub const Profile = struct {
                     next += 1;
                 }
             }
-            std.mem.sort(u16, indices[0..tables.len], tables, lessID);
-            std.mem.sort(u16, indices[tables.len..], tables, lessPartition);
+            stable_sort.sort(u16, indices[0..tables.len], tables, lessID);
+            stable_sort.sort(u16, indices[tables.len..], tables, lessPartition);
             return .{ .tables = tables, .ordinals = indices };
         }
 

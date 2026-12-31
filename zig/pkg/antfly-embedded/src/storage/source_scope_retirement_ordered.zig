@@ -18,6 +18,7 @@
 //! after the failed writer aborts. Both include the actual ordered marker.
 //! Expiry conveys no transaction outcome.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scope = @import("source_scope.zig");
 const retirement = @import("source_scope_retirement.zig");
 const A = std.mem.Allocator;
@@ -67,7 +68,7 @@ pub const Query = struct {
 pub const max_query_bytes = retirement.max_command_bytes + 1024;
 pub fn decodeQuery(a: A, bytes: []const u8) !std.json.Parsed(Query) {
     if (bytes.len == 0 or bytes.len > max_query_bytes) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromSlice(Query, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromSlice(Query, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;
@@ -97,7 +98,7 @@ pub fn encodeOutcome(a: A, command: retirement.Command, entry: scope.Cut, outcom
 }
 pub fn decodeOutcome(a: A, bytes: []const u8, command: retirement.Command, entry: scope.Cut) !Recovery {
     if (bytes.len == 0 or bytes.len > max_record_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Response, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Response, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     if (parsed.value.version != 1 or !std.meta.eql(parsed.value.command, try fingerprint(a, command)) or !std.meta.eql(parsed.value.entry, entry)) return error.SourceAdmissionCorrupt;
     try validateOutcome(command, entry, parsed.value.outcome);
@@ -169,7 +170,7 @@ pub fn replay(a: A, txn: anytype, command: retirement.Command, cut: scope.Cut) !
     if (cut.term == 0 or cut.index == 0) return error.InvalidSourceAdmission;
     const bytes = txn.get(receipt_key) catch |err| return if (err == error.NotFound) .superseded else err;
     if (bytes.len == 0 or bytes.len > max_record_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Envelope, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Envelope, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     const record = parsed.value.record;
     try validateRecord(record);

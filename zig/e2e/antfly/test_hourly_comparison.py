@@ -37,6 +37,7 @@ from conftest import comparison_progress, data_control_tick_ms, finish_create_ta
 from test_hourly_statement import (
     recovery_evidence,
     ADMISSION_MISS_FIELDS,
+    CATALOG_CLOCKS,
     COMMIT_FIELDS,
     ROUTE_FIELDS,
     acquisition_profile,
@@ -80,10 +81,12 @@ class HostActivity:
     """Reject overlapping compilers and active Antfly workloads, excluding the fixture."""
 
     def __init__(self, server):
-        self.fixture = {server.data_proc.pid, server.metadata_proc.pid}
+        self.server = server
+        self.ticks = os.sysconf("SC_CLK_TCK") if platform.system() == "Linux" else None
         self.previous = None
         self.compilers = {}
         self.competitors = {}
+        self.failures = Counter()
         self.samples = 0
         self.longest_gap = 0.0
 
@@ -108,26 +111,74 @@ class HostActivity:
                 probe.result()
                 self.sample(current_batch())
 
+    def _competitor_clock(self, pid, clock):
+        if self.ticks is None:
+            return pid, cpu_seconds(clock)
+        # Linux ps truncates CPU time to whole seconds. Read only other
+        # Antfly clocks, keyed by start ticks so PID reuse cannot hide work.
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+        if not raw.startswith(f"{pid} (antfly) ".encode()):
+            raise ValueError("process changed during probe")
+        stat = raw.split()
+        # Fields 14, 15 and 22 are utime, stime and starttime.
+        return (pid, int(stat[21])), int(stat[13]) + int(stat[14])
+
     def sample(self, batch):
         # Never collect command arguments or persist process identifiers.
-        rows = subprocess.check_output(
-            ["ps", "-A", "-o", "pid=,time=,comm="], text=True, timeout=10
-        )
+        fixture = {
+            proc.pid: proc
+            for proc in (self.server.data_proc, self.server.metadata_proc)
+            if proc is not None
+        }
+        try:
+            rows = subprocess.check_output(
+                ["ps", "-A", "-o", "pid=,time=,comm="], text=True, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            self.failures["process_list"] += 1
+            return
         now = time.monotonic_ns()
         compilers = 0
         others = {}
+        seen = set()
+        issue = None if rows.strip() else "empty_listing"
         for line in rows.splitlines():
             fields = line.split(None, 2)
-            if len(fields) != 3:
+            if len(fields) != 3 or not fields[0].isdecimal():
+                if line.strip():
+                    issue = "malformed_listing"
                 continue
             pid, clock, path = fields
+            pid = int(pid)
             name = Path(path.strip()).name
             if name == "zig":
                 compilers += 1
-            elif name == "antfly" and int(pid) not in self.fixture:
-                others[pid] = cpu_seconds(clock)
+            elif pid in fixture:
+                # Popen identifies the fixture even with a renamed binary.
+                seen.add(pid)
+            elif name == "antfly":
+                try:
+                    key, value = self._competitor_clock(pid, clock)
+                    if not 0 <= value < float("inf"):
+                        raise ValueError("invalid process clock")
+                    others[key] = value
+                except (AssertionError, IndexError, OSError, ValueError):
+                    issue = "competitor_clock"
         if compilers:
             self.compilers[batch] = compilers
+
+        # Both children should appear while the fixture is running. Check
+        # liveness only on a miss, since startup and teardown can race ps.
+        if (
+            not issue
+            and len(fixture) == 2
+            and seen != fixture.keys()
+            and all(proc.poll() is None for proc in fixture.values())
+        ):
+            issue = "missing_fixture"
+        if issue:
+            self.failures[issue] += 1
+            return
 
         self.samples += 1
         if self.previous is not None:
@@ -141,14 +192,23 @@ class HostActivity:
             cpu = sum(
                 max(value - before.get(pid, 0), 0) for pid, value in others.items()
             )
+            if self.ticks is not None:
+                cpu /= self.ticks
             if cpu >= max(0.05, seconds / 4):
                 self.competitors[batch] = dict(cpu_seconds=cpu, wall_seconds=seconds)
         self.previous = now, others
 
 
-def test_comparison_detects_competing_workloads(monkeypatch):
+def host_fixture():
     from types import SimpleNamespace
 
+    return SimpleNamespace(
+        data_proc=SimpleNamespace(pid=4, poll=lambda: None),
+        metadata_proc=SimpleNamespace(pid=5, poll=lambda: None),
+    )
+
+
+def test_comparison_detects_competing_workloads(monkeypatch):
     def processes(args, *, text, timeout):
         assert args == ["ps", "-A", "-o", "pid=,time=,comm="] and text and timeout
         return (
@@ -159,36 +219,107 @@ def test_comparison_detects_competing_workloads(monkeypatch):
             f"7 00:0{batch // 2} /other/antfly\n"
         )
 
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
     monkeypatch.setattr(subprocess, "check_output", processes)
     monkeypatch.setattr(time, "monotonic_ns", lambda: batch * 2_000_000_000)
-    activity = HostActivity(
-        SimpleNamespace(
-            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
-        )
-    )
+    activity = HostActivity(host_fixture())
     for batch in range(3):
         activity.sample(batch)
     assert activity.compilers == {0: 2, 1: 2, 2: 2}
     assert activity.competitors == {2: dict(cpu_seconds=1, wall_seconds=2)}
 
 
+def test_host_monitor_linux_counts_ticks_across_pid_reuse(monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(os, "sysconf", lambda name: 100)
+    activity = HostActivity(host_fixture())
+
+    def processes(*args, **kwargs):
+        return f"4 01:40 antfly\n5 00:10 antfly\n6 0:0{int(batch == 1)} antfly"
+
+    def stat(path):
+        assert path == Path("/proc/6/stat")
+        values = ["S"] + ["0"] * 19
+        # Crossing one displayed second costs only a single tick. A new
+        # process at the same PID then consumes 0.7s before its first tick
+        # on the whole-second ps clock.
+        user, system, start = [(99, 0, 5), (99, 1, 5), (20, 50, 6)][batch]
+        values[11], values[12], values[19] = map(str, (user, system, start))
+        return ("6 (antfly) " + " ".join(values)).encode()
+
+    monkeypatch.setattr(subprocess, "check_output", processes)
+    monkeypatch.setattr(Path, "read_bytes", stat)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: batch * 1_000_000_000)
+    for batch in range(3):
+        activity.sample(batch)
+    assert not activity.failures and activity.samples == 3
+    assert activity.competitors == {2: dict(cpu_seconds=0.7, wall_seconds=1)}
+
+
+def test_host_monitor_records_disappearing_linux_process(monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    activity = HostActivity(host_fixture())
+    rows = "4 01:40 antfly\n5 00:10 antfly\n6 00:00 antfly\n7 00:00 zig"
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: rows)
+
+    def exited(path):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(Path, "read_bytes", exited)
+    activity.sample(1)
+    assert activity.failures == {"competitor_clock": 1}
+    assert activity.samples == 0 and activity.compilers == {1: 1}
+
+
+def test_host_monitor_preserves_evidence_across_failed_probes(monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    activity = HostActivity(host_fixture())
+    both = "4 00:00 antfly\n5 00:00 antfly"
+    listings = [both, both + "\n8 00:01 antfly", "", "4 00:00 antfly", None, both]
+
+    def processes(*args, **kwargs):
+        if listings[batch] is None:
+            raise subprocess.TimeoutExpired("ps", 10)
+        return listings[batch]
+
+    monkeypatch.setattr(subprocess, "check_output", processes)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: batch * 1_000_000_000)
+    for batch in range(len(listings)):
+        activity.sample(batch)
+    assert activity.samples == 3 and activity.longest_gap == 4
+    assert activity.competitors == {1: dict(cpu_seconds=1, wall_seconds=1)}
+    assert activity.failures == {
+        "empty_listing": 1,
+        "missing_fixture": 1,
+        "process_list": 1,
+    }
+
+
+def test_host_monitor_skips_fixture_check_during_start_and_stop(monkeypatch):
+    server = host_fixture()
+    metadata = server.metadata_proc
+    server.metadata_proc = None
+    activity = HostActivity(server)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "4 00:00 antfly")
+    activity.sample(0)
+    metadata.poll = lambda: 0
+    server.metadata_proc = metadata
+    activity.sample(1)
+    assert not activity.failures and activity.samples == 2
+
+
 def test_host_monitor_catches_new_process_without_writer_or_sampler_progress(
     monkeypatch,
 ):
-    from types import SimpleNamespace
-
     observed = Event()
-    activity = HostActivity(
-        SimpleNamespace(
-            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
-        )
-    )
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    activity = HostActivity(host_fixture())
 
     def processes(*args, **kwargs):
         if activity.previous is None:
-            return "4 01:40 antfly"
+            return "4 01:40 antfly\n5 00:10 antfly"
         observed.set()
-        return "4 02:40 antfly\n6 0:02.00 /new/bin/antfly"
+        return "4 02:40 antfly\n5 00:10 antfly\n6 0:02.00 /new/bin/antfly"
 
     monkeypatch.setattr(subprocess, "check_output", processes)
     monkeypatch.setattr(
@@ -201,13 +332,7 @@ def test_host_monitor_catches_new_process_without_writer_or_sampler_progress(
 
 
 def test_host_monitor_propagates_failed_probe(monkeypatch):
-    from types import SimpleNamespace
-
-    activity = HostActivity(
-        SimpleNamespace(
-            data_proc=SimpleNamespace(pid=4), metadata_proc=SimpleNamespace(pid=5)
-        )
-    )
+    activity = HostActivity(host_fixture())
     failed = Event()
 
     def sample(batch):
@@ -1955,6 +2080,9 @@ def test_comparison_preserves_only_known_categories(body, expected):
 DEBT_GAUGES = frozenset(
     """
 antfly_lsm_immutable_bytes antfly_lsm_immutable_memtables
+antfly_lsm_retired_immutable_bytes antfly_lsm_retired_immutable_memtables
+antfly_lsm_obsolete_paths_pinned_by_readers antfly_lsm_obsolete_paths_pinned_by_versions
+antfly_lsm_obsolete_paths_waiting_for_retry antfly_lsm_obsolete_paths_reclaimable
 antfly_data_runtime_status_groups antfly_lsm_observed_groups
 antfly_lsm_oldest_sample_ns antfly_lsm_newest_sample_ns antfly_lsm_summary_collected_ns
 antfly_lsm_backend_lock_wait_ns_total antfly_lsm_wal_sync_records_total
@@ -2231,6 +2359,9 @@ DRAIN_GAUGES = (
     "antfly_async_index_workers_with_replay_debt",
     "antfly_lsm_immutable_memtables",
     "antfly_lsm_immutable_bytes",
+    # A completed flush can leave an immutable pinned by an earlier reader.
+    "antfly_lsm_retired_immutable_bytes",
+    "antfly_lsm_retired_immutable_memtables",
     "antfly_lsm_active_immutable_logical_bytes",
     "antfly_lsm_write_stall_l0_run_debt",
     "antfly_lsm_write_stall_l0_byte_debt",
@@ -2383,6 +2514,28 @@ def test_drain_deadline_includes_slow_reader_shutdown(monkeypatch):
     monkeypatch.setattr(time, "monotonic_ns", lambda: next(clock))
     result = observe_drain(None, sample(1), 100, 1e-7, followup=1)
     assert result["state"] == "timeout" and result["confirmed_ns"] == 110
+
+
+@pytest.mark.parametrize(
+    "gauge",
+    ["antfly_lsm_retired_immutable_bytes", "antfly_lsm_retired_immutable_memtables"],
+)
+def test_drain_requires_independent_reclamation_after_flush(monkeypatch, gauge):
+    assert gauge in DEBT_GAUGES
+    queue = iter(
+        [
+            drain_sample(2),
+            {**drain_sample(3), gauge: 1},
+            drain_sample(4),
+            drain_sample(5),
+        ]
+    )
+    monkeypatch.setitem(observe_drain.__globals__, "debt_sample", lambda _: next(queue))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 100)
+    result = observe_drain(None, drain_sample(1), 100)
+    assert result["state"] == "drained"
+    assert [row["gauges"][gauge] for row in result["observations"]] == [0, 1, 0, 0]
 
 
 def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
@@ -3532,6 +3685,13 @@ PAIRED_ADMISSION_PHASES = (
     "visibility",
     "retry_sleep",
     "alignment_backoff",
+    # The offered duration is not a measured share of admission.
+    # Watch stages, pacing and positive overruns are nested diagnostics.
+    "alignment_overrun",
+    "alignment_paced",
+    "alignment_register",
+    "alignment_park",
+    "alignment_release",
     "capture_backoff",
     *(kind + "_backoff" for kind in CAPTURE_WAITS),
     "unattributed_backoff",
@@ -3601,10 +3761,28 @@ def record_client_partition(missed, row, client_ns, delivery_ns):
         ("public_binding", binding),
         ("authorization", auth),
         ("catalog_resolve", resolve),
+        *(
+            ("catalog_" + key, row.get("catalog_" + key + "_ns"))
+            for key in CATALOG_CLOCKS
+        ),
     ):
         if value is not None:
             missed[key + "_measured"] += 1
             missed[key + "_at_least_half_client"] += int(2 * value >= client_ns)
+
+
+# Preserve only numeric, validated clocks. Keep the same row order as
+# read_samples_ns so a wide admission spread can be attributed to a single
+# reader, including early progress notifications and timer overshoot.
+ALIGNMENT_CLOCKS = (
+    "backoff",
+    "requested",
+    "overrun",
+    "paced",
+    "register",
+    "park",
+    "release",
+)
 
 
 class NativePhases:
@@ -3616,6 +3794,7 @@ class NativePhases:
         self.samples = 0
         self.complete = 0
         self.admission_counts = Counter()
+        self.catalog_counts = Counter()
         self.coverage = Counter()
         self.slowest_admission = None
         self.admission_paths = defaultdict(Counter)
@@ -3623,7 +3802,16 @@ class NativePhases:
         self.slow_admission = Counter()
         self.client_misses = defaultdict(Counter)
 
-    def observe(self, result, elapsed_ns, shards, *, forced=None, delivery_ns=None):
+    def observe(
+        self,
+        result,
+        elapsed_ns,
+        shards,
+        *,
+        forced=None,
+        delivery_ns=None,
+        wait_clocks=None,
+    ):
         self.samples += 1
         row = execution_timings(result)
         coverage = temporal_coverage(result, shards)
@@ -3683,6 +3871,9 @@ class NativePhases:
                 )
         if not complete:
             return
+        if wait_clocks is not None:
+            for name in ALIGNMENT_CLOCKS:
+                wait_clocks[name] = row.get(f"admission_alignment_{name}_ns")
         # Count each request once. A retry may include alignment, so
         # separate the joint population before comparing tail latencies.
         attempts = row.get("admission_attempts")
@@ -3746,6 +3937,10 @@ class NativePhases:
                 self.admission_counts[field] += value
         if row.get("admission_alignment_repins"):
             self.admission_counts["reads_with_alignment"] += 1
+        if "catalog_attempts" in row:
+            self.catalog_counts["bindings"] += 1
+            for key in ("attempts", "observed", "wait_samples"):
+                self.catalog_counts[key] += row["catalog_" + key]
         # A partial CPU sum has no comparable denominator. Inline is a
         # subset of total and a worker can execute on the caller thread.
         if row.get("measured_calls") != row["worker_calls"]:
@@ -3768,6 +3963,12 @@ class NativePhases:
             "admission_replay_ns",
             "admission_retry_sleep_ns",
             "admission_alignment_backoff_ns",
+            "admission_alignment_requested_ns",
+            "admission_alignment_overrun_ns",
+            "admission_alignment_paced_ns",
+            "admission_alignment_register_ns",
+            "admission_alignment_park_ns",
+            "admission_alignment_release_ns",
             "admission_slowest_wave_queue_ns",
             "admission_slowest_wave_cpu_ns",
             "admission_slowest_wave_lock_ns",
@@ -3783,6 +3984,7 @@ class NativePhases:
             "preparation_before_dispatch_ns",
             "preparation_public_binding_ns",
             "preparation_catalog_resolve_ns",
+            *("catalog_" + phase + "_ns" for phase in CATALOG_CLOCKS),
             "preparation_authorization_ns",
             "preparation_ingress_policy_ns",
             "preparation_routing_session_ns",
@@ -3866,6 +4068,7 @@ class NativePhases:
     def merge(self, other):
         self.keep_admission(other.slowest_admission)
         self.admission_counts.update(other.admission_counts)
+        self.catalog_counts.update(other.catalog_counts)
         self.coverage.update(other.coverage)
         self.slow_admission.update(other.slow_admission)
         for client, counts in other.client_misses.items():
@@ -3900,6 +4103,7 @@ class NativePhases:
             "slowest": self.slowest,
             "slowest_admission": self.slowest_admission,
             "admission_counts": dict(self.admission_counts),
+            "catalog_counts": dict(self.catalog_counts),
             "temporal_coverage": dict(self.coverage),
             "temporal_profiles": {
                 "samples": self.coverage["responses"],
@@ -3940,6 +4144,82 @@ def test_route_observation_rejects_inconsistent_clocks(route, lookup, descriptor
     summary = phases.report()
     assert summary["samples"] == 1 and summary["complete"] == 0
     assert not summary["milliseconds"] and not summary["slow_admission"]
+
+
+def test_resolver_costs_are_nested_in_one_authenticated_lookup():
+    ms = 1_000_000
+    clocks = dict(
+        attempts=1,
+        observed=1,
+        wait_samples=1,
+        rpc_ns=90 * ms,
+        access_ns=2 * ms,
+        decode_ns=ms,
+        owner_ns=85 * ms,
+        identity_ns=3 * ms,
+        barrier_ns=68 * ms,
+        projection_ns=10 * ms,
+        apply_wait_ns=9 * ms,
+        encode_ns=ms,
+        literal="private",
+    )
+    stats = dict(
+        shards=2,
+        worker_calls=2,
+        before_execution_ns=105 * ms,
+        preparation=dict(
+            before_dispatch_ns=100 * ms,
+            public_binding_ns=100 * ms,
+            catalog_resolve_ns=93 * ms,
+            catalog=clocks,
+        ),
+        admission=dict(elapsed_ns=5 * ms),
+        execution_ns=4 * ms,
+    )
+    result = dict(profile=dict(execution_stats=stats))
+    phases = NativePhases()
+    phases.observe(result, 110 * ms, 2, forced=False, delivery_ns=109 * ms)
+    report = phases.report()
+    times = report["milliseconds"]
+    assert times["catalog_owner_other"]["p99_ms"] == 3
+    assert times["catalog_projection_outside_wait"]["p99_ms"] == 1
+    assert times["catalog_rpc_outside_owner"]["p99_ms"] == 5
+    assert report["catalog_counts"] == dict(
+        bindings=1, attempts=1, observed=1, wait_samples=1
+    )
+    assert (
+        report["client_misses"]["normal"]["catalog_barrier_at_least_half_client"] == 1
+    )
+    assert "private" not in json.dumps(report)
+    clocks.update(attempts=2)
+    assert "catalog_rpc_outside_owner_ns" not in execution_timings(result)
+    for bad in (
+        dict(owner_ns=91 * ms),
+        dict(observed=3),
+        dict(wait_samples=2),
+        dict(wait_samples=0),
+        dict(attempts=2**32),
+        dict(attempts=0, observed=0),
+        dict(encode_ns=True),
+        dict(access_ns=3 * ms),
+        dict(apply_wait_ns=11 * ms),
+        dict(barrier_ns=100 * ms),
+    ):
+        stats["preparation"]["catalog"] = dict(clocks, **bad)
+        assert not any(k.startswith("catalog_") for k in execution_timings(result))
+    stats["preparation"]["catalog"] = dict(clocks, wait_samples=0, apply_wait_ns=0)
+    row = execution_timings(result)
+    assert row["catalog_projection_ns"] == 10 * ms
+    assert "catalog_apply_wait_ns" not in row
+    assert "catalog_projection_outside_wait_ns" not in row
+    clocks.update(wait_samples=0, apply_wait_ns=0)
+    stats["preparation"]["catalog"] = dict(clocks, observed=0)
+    row = execution_timings(result)
+    assert row["catalog_rpc_ns"] == 90 * ms and "catalog_owner_ns" not in row
+    stats["preparation"]["catalog"] = dict(clocks, attempts=0, observed=0, rpc_ns=0)
+    row = execution_timings(result)
+    assert row["catalog_access_ns"] == 2 * ms and row["catalog_decode_ns"] == ms
+    assert "catalog_rpc_ns" not in row and "catalog_owner_ns" not in row
 
 
 def test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation():
@@ -4274,6 +4554,38 @@ def test_capture_wait_partition_excludes_parallel_work_and_legacy_gaps():
     assert report["slow_admission"]["registry_backoff_at_least_half"] == 1
 
 
+def test_progress_wait_clocks_are_nested_and_optional():
+    phases = NativePhases()
+    admission = dict(elapsed_ns=30_000_000, alignment_backoff_ns=25_000_000)
+    stats = dict(shards=2, worker_calls=2, execution_ns=1, admission=admission)
+    result = {"profile": {"execution_stats": stats}}
+    waits = {}
+    assert phases.observe(result, 31_000_000, 2, wait_clocks=waits) == 30_000_000
+    assert waits["backoff"] == 25_000_000 and waits["paced"] is None
+    admission.update(
+        alignment_requested_ns=32_000_000,
+        alignment_overrun_ns=2_000_000,
+        alignment_register_ns=0,
+        alignment_park_ns=16_000_000,
+        alignment_release_ns=1_000_000,
+        alignment_paced_ns=8_000_000,
+    )
+    assert phases.observe(result, 31_000_000, 2, wait_clocks=waits) == 30_000_000
+    assert waits == {key: admission[f"alignment_{key}_ns"] for key in ALIGNMENT_CLOCKS}
+    assert waits["register"] == 0
+    absent = {}
+    assert phases.observe({}, 31_000_000, 2, wait_clocks=absent) is None
+    assert absent == {}
+    report = phases.report()
+    clocks = report["milliseconds"]
+    assert clocks["admission_alignment_backoff"]["samples"] == 2
+    for phase in ("requested", "overrun", "register", "park", "release", "paced"):
+        assert clocks[f"admission_alignment_{phase}"]["samples"] == 1
+    assert clocks["admission_alignment_requested"]["p99_ms"] == 32
+    assert report["slow_admission"]["alignment_park_at_least_half"] == 1
+    assert "alignment_requested_at_least_half" not in report["slow_admission"]
+
+
 def test_descriptor_policy_is_nested_in_each_admission_even_on_reuse():
     phases = NativePhases()
     admission = dict(
@@ -4389,15 +4701,11 @@ def admission_by_intent(samples, streams):
             else None,
         )
 
-    # Weight exact nanosecond observations, never already-reduced percentiles.
-    # With N normal and F forced samples the two masses are 3NF and NF.
     fixed = None
     if all(result[kind]["p99_ms"] is not None for kind in ("normal", "forced")):
-        normal, forced = samples["normal"], samples["forced"]
-        n, f = normal.total(), forced.total()
-        weighted = Counter({ns: count * 3 * f for ns, count in normal.items()})
-        weighted.update({ns: count * n for ns, count in forced.items()})
-        fixed = percentile_99_ms(weighted) / 1e6
+        fixed = comparison_runner()["fixed_admission_p99_ms"](
+            samples["normal"], samples["forced"]
+        )
     result["fixed_3_to_1_p99_ms"] = fixed
     return result
 
@@ -4712,6 +5020,7 @@ def comparison_coverage_fixture():
             convergence_only=False,
             admission=dict(counts={}),
             host_samples=3,
+            host_probe_failures={},
             host_longest_gap_seconds=1.5,
             competing_zig_by_batch={},
             competing_antfly_by_batch={},
@@ -4815,11 +5124,16 @@ def test_delivery_coverage_requires_verified_matching_routes_on_every_repeat():
     assert "forced/scan" in controls["delivery_comparable_to_fresh"]
     # The original p99 remains valid. Its delivery-only sibling cannot use
     # stale summaries or substitute the ordinary client's fallback samples.
-    runs[1]["metrics"]["read_samples_ns"][route]["delivery"] = [1, 2]
+    paired = runs[1]["metrics"]["read_samples_ns"][route]
+    paired["delivery"] = [21_000_001, 21_000_002]
     controls = coverage(runs, order)["upstream"]
     assert controls["comparable_to_fresh"] == original
     assert route not in controls["delivery_comparable_to_fresh"]
     assert "forced/scan" in controls["delivery_comparable_to_fresh"]
+    # A response preceding its own admission invalidates acquisition too.
+    paired["delivery"] = [1, 2]
+    controls = coverage(runs, order)["upstream"]
+    assert set(controls["comparable_to_fresh"]) == set(original) - {"acquisition"}
     runs[-1]["metrics"]["competing_zig_by_batch"] = {1: 1}
     assert coverage(runs, order)["upstream"]["delivery_comparable_to_fresh"] == []
 
@@ -5138,6 +5452,8 @@ def test_comparison_keeps_paced_demand_separate_from_issued_samples():
     [
         dict(host_samples=0),
         dict(host_samples=1),
+        dict(host_probe_failures=None),
+        dict(host_probe_failures={"missing_fixture": 1}),
         dict(host_longest_gap_seconds=None),
         dict(host_longest_gap_seconds=2.01),
         dict(competing_zig_by_batch={3: 1}),
@@ -5156,16 +5472,23 @@ def test_timing_rejects_unverified_or_unobserved_workloads(change):
     assert paired["upstream"]["comparable_to_fresh"] == []
 
 
-def test_host_classification_preserves_the_workload_verdict(tmp_path):
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (dict(competing_zig_by_batch={4: 1}), "zig_overlap"),
+        (dict(host_probe_failures={"process_list": 1}), "host_probe_failed"),
+    ],
+)
+def test_host_classification_preserves_the_workload_verdict(tmp_path, change, reason):
     runner, runs, _ = comparison_coverage_fixture()
     report = runs[1]["metrics"]
     output = tmp_path / "workload.json"
-    report["competing_zig_by_batch"] = {4: 1}
-    with pytest.raises(AssertionError, match="zig_overlap"):
+    report.update(change)
+    with pytest.raises(AssertionError, match=reason):
         with record_workload(report, output):
             pass
     data = json.loads(output.read_text())
-    assert data["workload_verified"] and data["host_exclusions"] == ["zig_overlap"]
+    assert data["workload_verified"] and data["host_exclusions"] == [reason]
     assert not runner["covered_metrics"](dict(runs[1], metrics=data))
     # Competition must never hide an incorrect result.
     with pytest.raises(AssertionError, match="mixed revision"):
@@ -6431,6 +6754,7 @@ def test_hourly_comparison(stateful_api):
         times, outcomes, routes = defaultdict(Counter), Counter(), Counter()
         completions = []
         admissions = []
+        alignment = []
         phases = defaultdict(NativePhases)
         with requests.Session() as client:
             client.auth = api.s.auth
@@ -6487,6 +6811,7 @@ def test_hourly_comparison(stateful_api):
                     (started, finished, slot, key if status == "ok" else None)
                 )
                 admission_ns = None
+                waits = {}
                 if status == "ok":
                     admission_ns = phases[key].observe(
                         sample[0],
@@ -6494,12 +6819,14 @@ def test_hourly_comparison(stateful_api):
                         shards,
                         forced=exact,
                         delivery_ns=delivered - started,
+                        wait_clocks=waits,
                     )
                 admissions.append(admission_ns)
+                alignment.append(waits)
                 times[key][duration_bin_us(elapsed_ns)] += 1
                 outcomes[status] += 1
         reader_window.record_reader(completions)
-        return times, outcomes, routes, completions, phases, admissions
+        return times, outcomes, routes, completions, phases, admissions, alignment
 
     host_activity = HostActivity(api._server)
     sampler_ns = []
@@ -6651,10 +6978,16 @@ def test_hourly_comparison(stateful_api):
     admission_samples = dict(normal=Counter(), forced=Counter())
     # Preserve anonymous raw clocks after the timed work. A failed POST and
     # a missing server profile retain their positions beside client latency.
-    read_samples_ns = defaultdict(lambda: dict(client=[], admission=[], delivery=[]))
+    read_samples_ns = defaultdict(
+        lambda: dict(
+            reader=[], start=[], client=[], admission=[], delivery=[], advanced=[]
+        )
+    )
     logged_queries = LoggedQueries()
     for i, future in enumerate(futures):
-        times, counts, routes, completions, phases, admissions = future.result()
+        times, counts, routes, completions, phases, admissions, alignment = (
+            future.result()
+        )
         kind = "forced" if i == 3 and reader_mode == "mixed" else "normal"
         admission_samples[kind].update(ns for ns in admissions if ns is not None)
         stream = reader_stream(
@@ -6682,13 +7015,31 @@ def test_hourly_comparison(stateful_api):
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
-        for (started, finished, _, key), observed, delivered, statement in zip(
-            completions, admissions, deliveries[i], statement_ids[i], strict=True
+        for event, observed, delivered, statement, changed, waits in zip(
+            completions,
+            admissions,
+            deliveries[i],
+            statement_ids[i],
+            advanced_rows[i],
+            alignment,
+            strict=True,
         ):
+            started, finished, slot, key = event
             bucket = kind + "/" + (key or "failed")
             samples = read_samples_ns[bucket]
+            # A normal reader may switch routes between slots. Preserve its
+            # fixture index and the result of checking every populated shard.
+            samples["reader"].append(i)
+            samples["advanced"].append(bool(changed) if active and key else None)
+            samples["start"].append(started - clock[0])
             samples["client"].append(finished - started)
+            if period:
+                samples.setdefault("dispatch_delay", []).append(
+                    started - (clock[0] + (slot - 1) * period)
+                )
             samples["admission"].append(observed)
+            for name in ALIGNMENT_CLOCKS:
+                samples.setdefault(f"alignment_{name}", []).append(waits.get(name))
             samples["delivery"].append(
                 None if delivered is None else delivered - started
             )
@@ -6796,6 +7147,7 @@ def test_hourly_comparison(stateful_api):
         workload=workload,
         size=os.environ["ANTFLY_COMPARISON_SIZE"],
         confirmed_batches_s=batches.total() * 1e9 / max(1, clock[1] - writer_start),
+        writer_start_ns=writer_start - clock[0],
         writer_seconds=(clock[1] - writer_start) / 1e9,
         reader_drain_seconds=None if isolated else (end - clock[1]) / 1e9,
         writer_window=(
@@ -6902,6 +7254,7 @@ def test_hourly_comparison(stateful_api):
         scan_p99_ms=clients["attempts"]["forced"]["p99_ms"],
         load1=loads,
         host_samples=host_activity.samples,
+        host_probe_failures=host_activity.failures,
         host_longest_gap_seconds=host_activity.longest_gap,
         competing_zig_by_batch=host_activity.compilers,
         competing_antfly_by_batch=host_activity.competitors,
@@ -6942,6 +7295,18 @@ def test_hourly_comparison(stateful_api):
     ]
     report["control_commits"] = slow_commit_breakdown(controls)
     report["control_delivery"] = delivery_breakdown(controls)
+    # Keep the sanitized commit timings of controls too. A slow-only sample
+    # cannot explain drift at the median. The pairing check strips request
+    # identities and ignores uncorrelated log entries before this point.
+    if diagnostic:
+        report["control_write_windows"] = [
+            dict(batch=window["batch"], overlap={"transaction_commit": commit})
+            for window in controls
+            if (commit := window["overlap"].get("transaction_commit", {})).get(
+                "matched_write"
+            )
+            is True
+        ]
     if trace and diagnostic:
         # Preserve control observations too. Join to the public receipt by
         # fixture batch number and discard private trace identifiers.

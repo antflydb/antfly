@@ -18,6 +18,7 @@
 //! ASVI inputs remain binary; repeated cohort inputs can be omitted only when
 //! the caller explicitly names their digest and already owns those bytes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const contract = local.storage_db_relational_schema_owner_contract;
 const attestation = @import("../../metadata/schema_validation/attestation.zig");
@@ -133,7 +134,7 @@ pub fn decode(bytes: []const u8) !Response {
     if (header_len == 0 or header_len > max_header or input_len > contract.max_input_bytes or header_len + input_len != bytes.len - 48) return error.InvalidSchemaValidationJob;
     var scratch: [128 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const header = std.json.parseFromSliceLeaky(Header, fixed.allocator(), bytes[16..][0..header_len], .{ .ignore_unknown_fields = false }) catch return error.InvalidSchemaValidationJob;
+    const header = record_reader.parseFromSliceLeaky(Header, fixed.allocator(), bytes[16..][0..header_len], .{ .ignore_unknown_fields = false }) catch return error.InvalidSchemaValidationJob;
     var canonical: [max_header]u8 = undefined;
     var writer = std.Io.Writer.fixed(&canonical);
     try std.json.Stringify.value(header, .{}, &writer);

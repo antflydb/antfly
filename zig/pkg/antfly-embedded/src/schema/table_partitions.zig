@@ -16,6 +16,7 @@
 //! Trusted partition membership uses the ordinary versioned public-schema
 //! persistence boundary. Generic schema requests cannot mint or discard it.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const partitions = @import("../system_catalog/table_partitions.zig");
 const A = std.mem.Allocator;
 pub const field = "sql_partition";
@@ -23,7 +24,7 @@ pub const semantic_version = @import("../common/schema_readers.zig").sql_partiti
 pub fn parseValue(a: A, value: std.json.Value) !std.json.Parsed(partitions.State) {
     const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(bytes);
-    var parsed = std.json.parseFromSlice(partitions.State, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidPartitionDescriptor;
+    var parsed = record_reader.parseFromSlice(partitions.State, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidPartitionDescriptor;
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

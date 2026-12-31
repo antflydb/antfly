@@ -16,6 +16,7 @@
 //! Compact replay storage for one analyzed field. Terms are interned once;
 //! spans/positions append as fixed native records to the admitted private run.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const analysis = @import("../search/analysis.zig");
 const segment = @import("../segment.zig");
 const Run = @import("../postings_run.zig").Run;
@@ -244,7 +245,7 @@ pub const Spool = struct {
                 if (term.count == 0) return error.InvalidData;
                 group.* = .{ .term = term.text, .id = @intCast(id), .first = 0, .count = term.count };
             }
-            std.mem.sort(Group, groups, {}, struct {
+            stable_sort.sort(Group, groups, {}, struct {
                 fn less(_: void, l: Group, r: Group) bool {
                     return std.mem.lessThan(u8, l.term, r.term);
                 }

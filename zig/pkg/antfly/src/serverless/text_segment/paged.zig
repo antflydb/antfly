@@ -17,6 +17,7 @@
 //! A manifest binds two roots: document text and (escaped term, document ID)
 //! postings. Publication touches changed rows; it never loads the full corpus.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const tree = @import("../graph_segment/page_tree.zig");
 const PageStore = @import("../graph_segment/page_store.zig").PageStore;
@@ -41,7 +42,7 @@ pub fn loadRoot(a: A, pages: *PageStore, ref: manifest.ArtifactRef) !std.json.Pa
     if (ref.metadata_version != metadata_version or ref.kind != .text_segment or ref.byte_len > 1024 * 1024) return error.InvalidPagedTextRoot;
     const bytes = try pages.artifacts.getVerifiedAllocWithCancellationUsingAllocator(a, ref.artifact_id, ref.byte_len, ref.checksum, pages.cancellation);
     defer a.free(bytes);
-    const parsed = try std.json.parseFromSlice(Root, a, bytes, .{ .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSlice(Root, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     if (parsed.value.format != 1 or !std.mem.eql(u8, &parsed.value.domain, &pages.domain)) return error.InvalidPagedTextRoot;
     if (parsed.value.docs == null and parsed.value.postings != null) return error.InvalidPagedTextRoot;
@@ -149,11 +150,7 @@ fn applyMap(a: A, scratch: A, store: tree.Store, prior: ?tree.Ref, map: std.Stri
     var iterator = map.iterator();
     var i: usize = 0;
     while (iterator.next()) |entry| : (i += 1) changes[i] = .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
-    std.mem.sort(tree.Mutation, changes, {}, struct {
-        fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-            return std.mem.lessThan(u8, l.key, r.key);
-        }
-    }.less);
+    tree.Mutation.sortByKey(changes);
     if (store.pack_many != null) return tree.applyPacked(a, store, prior, changes);
     return tree.apply(a, store, prior, changes);
 }
@@ -173,11 +170,7 @@ pub fn searchAlloc(a: A, session: *runtime.QuerySession, ref: manifest.ArtifactR
     var tokens = std.mem.tokenizeScalar(u8, normalized, ' ');
     while (tokens.next()) |term| try terms.append(a, term);
     if (terms.items.len == 0) return a.alloc(indexed.ScoredDoc, 0);
-    if (req.operator == .prefix_any_term) std.mem.sort([]const u8, terms.items, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.less);
+    if (req.operator == .prefix_any_term) @import("../sort_strings.zig").sort(terms.items);
     const Value = struct { score: u32 = 0, matched: usize = 0 };
     var scores = std.StringHashMapUnmanaged(Value).empty;
     defer {

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const platform_sync = @import("antfly_platform").sync;
 const platform_time = @import("antfly_platform").time;
@@ -2811,7 +2812,7 @@ pub const Executor = struct {
         if (count != request.publications.len) return error.ForeignPublicationNotFound;
         const bytes = self.pqgetvalue(result, 0, 1)[0..@intCast(self.pqgetlength(result, 0, 1))];
         if (bytes.len > foreign_source.SubscriptionOrigin.max_encoded_bytes) return error.ProgramLimitExceeded;
-        const parsed = try std.json.parseFromSlice([]const foreign_source.SubscriptionOrigin.Relation, a, bytes, .{ .allocate = .alloc_always });
+        const parsed = try record_reader.parseFromSlice([]const foreign_source.SubscriptionOrigin.Relation, a, bytes, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const observed: foreign_source.SubscriptionOrigin.Observation = .{ .provider_identity = try self.sqlProviderIdentityAlloc(a, conn, request.execution_deadline_ns), .relations = parsed.value };
         return observed.clone(a);

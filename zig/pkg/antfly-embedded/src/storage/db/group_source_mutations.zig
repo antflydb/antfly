@@ -18,6 +18,8 @@
 //! apply fence; generated mutations join the source row's existing atomic
 //! backend batch, including transaction resolution and replicated writes.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const groups = @import("group_sources.zig");
 const index = @import("group_source_index.zig");
 const graph = @import("query/graph_exec.zig");
@@ -51,7 +53,7 @@ pub const Plan = struct {
         const tmp = scratch.allocator();
         var templates: std.ArrayList(Template) = .empty;
         if (raw.len != 0) {
-            const configs = try std.json.parseFromSliceLeaky([]catalog.EnrichmentConfig, tmp, raw, .{});
+            const configs = try record_reader.parseFromSliceLeaky([]catalog.EnrichmentConfig, tmp, raw, .{});
             for (configs) |cfg| {
                 if (cfg.kind != .asset) continue;
                 try templates.append(tmp, .{
@@ -72,7 +74,7 @@ pub const Plan = struct {
         for (templates) |template| {
             if (template.group_source_json.len == 0) continue;
             if (entries.items.len == 32) return error.GroupedSourceLimitExceeded;
-            const source = try std.json.parseFromSliceLeaky(groups.Config, owned, template.group_source_json, .{ .allocate = .alloc_always });
+            const source = try record_reader.parseFromSliceLeaky(groups.Config, owned, template.group_source_json, .{ .allocate = .alloc_always });
             try source.validate();
             const name = try owned.dupe(u8, template.artifact_name);
             var horizon: u16 = 0;
@@ -83,7 +85,7 @@ pub const Plan = struct {
                 var depth: usize = 0;
                 while (upstream.len > 0 and depth < templates.len) : (depth += 1) {
                     if (std.mem.eql(u8, upstream, name)) {
-                        const prior = try std.json.parseFromSliceLeaky(groups.PriorContext, owned, consumer.prior_context_json, .{});
+                        const prior = try record_reader.parseFromSliceLeaky(groups.PriorContext, owned, consumer.prior_context_json, .{});
                         horizon = @max(horizon, prior.horizon_segments);
                         if (std.mem.indexOfScalar(u16, horizons.items, prior.horizon_segments) == null) try horizons.append(owned, prior.horizon_segments);
                         break;
@@ -99,7 +101,7 @@ pub const Plan = struct {
             // Generated templates use execution order, whereas the ordered
             // inventory uses declaration order. Persist the policy set in one
             // order so independently projected replicas write the same bytes.
-            std.mem.sort(u16, horizons.items, {}, std.sort.asc(u16));
+            stable_sort.sort(u16, horizons.items, {}, std.sort.asc(u16));
             try entries.append(owned, .{ .horizon = horizon, .horizons = try horizons.toOwnedSlice(owned), .name = name, .source = source, .configuration = groups.definitionDigest(name, source), .filter = if (source.filter == .null) .match_all else try graph.compilePatternFilter(owned, try groups.normalizedFilter(owned, source.filter)) });
         }
         return .{ .arena = arena, .entries = try entries.toOwnedSlice(owned) };

@@ -44,6 +44,8 @@ pub const TypeGenerator = struct {
     optional_nullable_type_name: ?[]const u8 = null,
     uses_optional_nullable: bool = false,
     uses_presence_aware_object: bool = false,
+    uses_value_reader: bool = false,
+    uses_shared_writer: bool = false,
     type_names_initialized: bool = false,
 
     pub fn init(arena: Allocator, w: *SourceWriter, resolver: *Resolver) TypeGenerator {
@@ -108,7 +110,11 @@ pub const TypeGenerator = struct {
             try self.emitOptionalNullableType(optional_nullable_type_name);
             try self.w.blank();
         }
-        if (self.uses_presence_aware_object) {
+        if (self.uses_shared_writer) {
+            try self.w.raw(@embedFile("object_writer.zig.txt"));
+            try self.w.blank();
+        }
+        if (self.uses_presence_aware_object or self.uses_optional_nullable or self.uses_value_reader) {
             try self.emitPresenceAwareObjectHelpers();
             try self.w.blank();
         }
@@ -162,7 +168,7 @@ pub const TypeGenerator = struct {
         try self.w.line("pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {{", .{});
         self.w.indent();
         try self.w.line("if (source == .null) return .null_value;", .{});
-        try self.w.line("return .{{ .value = try std.json.parseFromValueLeaky(T, allocator, source, options) }};", .{});
+        try self.w.line("return .{{ .value = try openApiReadValue(T, allocator, source, options) }};", .{});
         self.w.dedent();
         try self.w.line("}}", .{});
         try self.w.blank();
@@ -184,123 +190,11 @@ pub const TypeGenerator = struct {
     }
 
     fn emitPresenceAwareObjectHelpers(self: *TypeGenerator) !void {
-        try self.w.line("/// Parse an OpenAPI object without materializing a second JSON tree while", .{});
-        try self.w.line("/// rejecting explicit null for optional properties whose schemas are non-nullable.", .{});
-        try self.w.line("fn openApiParseObject(", .{});
-        self.w.indent();
-        try self.w.line("comptime T: type,", .{});
-        try self.w.line("comptime openapi_fields: anytype,", .{});
-        try self.w.line("allocator: std.mem.Allocator,", .{});
-        try self.w.line("source: anytype,", .{});
-        try self.w.line("options: std.json.ParseOptions,", .{});
-        self.w.dedent();
-        try self.w.line(") !T {{", .{});
-        self.w.indent();
-        try self.w.line("@setEvalBranchQuota(100_000);", .{});
-        try self.w.line("const struct_info = @typeInfo(T).@\"struct\";", .{});
-        try self.w.line("if (struct_info.is_tuple) @compileError(\"OpenAPI object parser does not accept tuples\");", .{});
-        try self.w.line("if (openapi_fields.len != struct_info.field_names.len) @compileError(\"OpenAPI object field descriptors must match the generated struct\");", .{});
-        try self.w.line("if (.object_begin != try source.next()) return error.UnexpectedToken;", .{});
-        try self.w.blank();
-        try self.w.line("var result: T = undefined;", .{});
-        try self.w.line("var fields_seen = @as([struct_info.field_names.len]bool, @splat(false));", .{});
-        try self.w.line("while (true) {{", .{});
-        self.w.indent();
-        try self.w.line("var name_token: ?std.json.Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);", .{});
-        try self.w.line("const field_name = switch (name_token.?) {{", .{});
-        self.w.indent();
-        try self.w.line("inline .string, .allocated_string => |slice| slice,", .{});
-        try self.w.line(".object_end => break,", .{});
-        try self.w.line("else => return error.UnexpectedToken,", .{});
-        self.w.dedent();
-        try self.w.line("}};", .{});
-        try self.w.blank();
-        try self.w.line("inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {{", .{});
-        self.w.indent();
-        try self.w.line("if (field_attrs.@\"comptime\") @compileError(\"comptime fields are not supported: \" ++ @typeName(T) ++ \".\" ++ field_name_zig);", .{});
-        try self.w.line("if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError(\"OpenAPI object field descriptor order does not match the generated struct\");", .{});
-        try self.w.line("if (std.mem.eql(u8, openapi_field[0], field_name)) {{", .{});
-        self.w.indent();
-        try self.w.line("openApiFreeAllocatedToken(allocator, name_token.?);", .{});
-        try self.w.line("name_token = null;", .{});
-        try self.w.line("if (openapi_field[2] and try source.peekNextTokenType() == .null) return error.UnexpectedToken;", .{});
-        try self.w.line("if (fields_seen[i]) {{", .{});
-        self.w.indent();
-        try self.w.line("switch (options.duplicate_field_behavior) {{", .{});
-        self.w.indent();
-        try self.w.line(".use_first => {{", .{});
-        self.w.indent();
-        try self.w.line("_ = try std.json.innerParse(Field, allocator, source, options);", .{});
-        try self.w.line("break;", .{});
-        self.w.dedent();
-        try self.w.line("}},", .{});
-        try self.w.line(".@\"error\" => return error.DuplicateField,", .{});
-        try self.w.line(".use_last => {{}},", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        try self.w.line("@field(result, field_name_zig) = try std.json.innerParse(Field, allocator, source, options);", .{});
-        try self.w.line("fields_seen[i] = true;", .{});
-        try self.w.line("break;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        self.w.dedent();
-        try self.w.line("}} else {{", .{});
-        self.w.indent();
-        try self.w.line("openApiFreeAllocatedToken(allocator, name_token.?);", .{});
-        try self.w.line("if (options.ignore_unknown_fields) try source.skipValue() else return error.UnknownField;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        try self.w.line("try openApiFillDefaultStructValues(T, openapi_fields, &result, &fields_seen);", .{});
-        try self.w.line("return result;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        try self.w.blank();
-
-        try self.w.line("fn openApiParseObjectFromValue(", .{});
-        self.w.indent();
-        try self.w.line("comptime T: type,", .{});
-        try self.w.line("comptime openapi_fields: anytype,", .{});
-        try self.w.line("allocator: std.mem.Allocator,", .{});
-        try self.w.line("source: std.json.Value,", .{});
-        try self.w.line("options: std.json.ParseOptions,", .{});
-        self.w.dedent();
-        try self.w.line(") !T {{", .{});
-        self.w.indent();
-        try self.w.line("@setEvalBranchQuota(100_000);", .{});
-        try self.w.line("const struct_info = @typeInfo(T).@\"struct\";", .{});
-        try self.w.line("if (struct_info.is_tuple) @compileError(\"OpenAPI object parser does not accept tuples\");", .{});
-        try self.w.line("if (openapi_fields.len != struct_info.field_names.len) @compileError(\"OpenAPI object field descriptors must match the generated struct\");", .{});
-        try self.w.line("if (source != .object) return error.UnexpectedToken;", .{});
-        try self.w.line("var result: T = undefined;", .{});
-        try self.w.line("var fields_seen = @as([struct_info.field_names.len]bool, @splat(false));", .{});
-        try self.w.line("var it = source.object.iterator();", .{});
-        try self.w.line("while (it.next()) |entry| {{", .{});
-        self.w.indent();
-        try self.w.line("const field_name = entry.key_ptr.*;", .{});
-        try self.w.line("inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, openapi_fields, 0..) |field_name_zig, Field, field_attrs, openapi_field, i| {{", .{});
-        self.w.indent();
-        try self.w.line("if (field_attrs.@\"comptime\") @compileError(\"comptime fields are not supported: \" ++ @typeName(T) ++ \".\" ++ field_name_zig);", .{});
-        try self.w.line("if (comptime !std.mem.eql(u8, field_name_zig, openapi_field[1])) @compileError(\"OpenAPI object field descriptor order does not match the generated struct\");", .{});
-        try self.w.line("if (std.mem.eql(u8, openapi_field[0], field_name)) {{", .{});
-        self.w.indent();
-        try self.w.line("if (openapi_field[2] and entry.value_ptr.* == .null) return error.UnexpectedToken;", .{});
-        try self.w.line("@field(result, field_name_zig) = try std.json.innerParseFromValue(Field, allocator, entry.value_ptr.*, options);", .{});
-        try self.w.line("fields_seen[i] = true;", .{});
-        try self.w.line("break;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        self.w.dedent();
-        try self.w.line("}} else if (!options.ignore_unknown_fields) return error.UnknownField;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
-        try self.w.line("try openApiFillDefaultStructValues(T, openapi_fields, &result, &fields_seen);", .{});
-        try self.w.line("return result;", .{});
-        self.w.dedent();
-        try self.w.line("}}", .{});
+        if (self.uses_presence_aware_object) {
+            try self.w.raw(@embedFile("object_reader.zig.txt"));
+            try self.w.blank();
+        }
+        try self.w.raw(@embedFile("object_value_reader.zig.txt"));
         try self.w.blank();
 
         try self.w.line("fn openApiFillDefaultStructValues(comptime T: type, comptime openapi_fields: anytype, result: *T, fields_seen: *[@typeInfo(T).@\"struct\".field_names.len]bool) !void {{", .{});
@@ -613,7 +507,13 @@ pub const TypeGenerator = struct {
         self.w.dedent();
         try self.w.line("}};", .{});
 
-        // Use a StaticStringMap for lookup
+        try self.w.line("return openApiEnumFromString(s);", .{});
+        self.w.dedent();
+        try self.w.line("}}", .{});
+        try self.w.blank();
+        // Share the wire-name map with complete-slice decoders.
+        try self.w.line("pub fn openApiEnumFromString(s: []const u8) error{{UnexpectedToken}}!@This() {{", .{});
+        self.w.indent();
         try self.w.line("const map = std.StaticStringMap(@This()).initComptime(.{{", .{});
         self.w.indent();
         for (schema.enum_values, 0..) |val, i| {
@@ -664,10 +564,26 @@ pub const TypeGenerator = struct {
             try self.w.blank();
             try self.w.line("pub fn jsonStringify(self: @This(), jw: anytype) !void {{", .{});
             self.w.indent();
-            try self.w.line("try jw.beginObject();", .{});
-            var emitted_json_props = std.StringArrayHashMapUnmanaged(void){};
-            try self.emitFlattenedSchemaJsonStringifyFields(schema, &emitted_json_props, &required_set, true, true);
-            try self.w.line("try jw.endObject();", .{});
+            // For ordinary objects metadata order is wire order. Nullable
+            // presence unions and external optional aliases need bespoke rules.
+            const shared = strict_optional_fields.count() > 0 and schema.properties.count() >= 3 and
+                for (schema.properties.keys()) |key| {
+                    if (!required_set.contains(key) and !strict_optional_fields.contains(key)) break false;
+                    // Raw quoted keys must be identical under every escaping option.
+                    for (key) |c| {
+                        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') break;
+                    } else continue;
+                    break false;
+                } else true;
+            if (shared) {
+                self.uses_shared_writer = true;
+                try self.w.line("try openApiWriteObject(&self, jw);", .{});
+            } else {
+                try self.w.line("try jw.beginObject();", .{});
+                var emitted_json_props = std.StringArrayHashMapUnmanaged(void){};
+                try self.emitFlattenedSchemaJsonStringifyFields(schema, &emitted_json_props, &required_set, true, true);
+                try self.w.line("try jw.endObject();", .{});
+            }
             self.w.dedent();
             try self.w.line("}}", .{});
         }
@@ -1278,6 +1194,16 @@ pub const TypeGenerator = struct {
         if (variants.items.len == 0) {
             try self.generateEmptyUnionJsonStubs();
         } else {
+            // Both entry points must agree on the discriminator wire values.
+            try self.w.line("const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{{", .{});
+            self.w.indent();
+            for (variants.items) |v| {
+                try self.w.line(".{{ \"{f}\", .{s} }},", .{ std.zig.fmtString(v.disc_value), v.field });
+            }
+            self.w.dedent();
+            try self.w.line("}});", .{});
+            try self.w.blank();
+
             // Raw-subtree parsers can probe only the discriminator and then
             // parse the selected variant directly. This avoids retaining a
             // complete std.json.Value tree beside large typed response rows.
@@ -1302,19 +1228,19 @@ pub const TypeGenerator = struct {
             try self.w.line("}},", .{});
             self.w.dedent();
             try self.w.line("}};", .{});
+            try self.w.line("return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {{", .{});
+            self.w.indent();
             for (variants.items) |v| {
-                try self.w.line("if (std.mem.eql(u8, disc_str, \"{f}\")) {{", .{std.zig.fmtString(v.disc_value)});
-                self.w.indent();
-                try self.w.line("return .{{ .{s} = try std.json.parseFromSliceLeaky({s}, allocator, input, options) }};", .{ v.field, v.zig_type });
-                self.w.dedent();
-                try self.w.line("}}", .{});
+                try self.w.line(".{s} => .{{ .{s} = try std.json.parseFromSliceLeaky({s}, allocator, input, options) }},", .{ v.field, v.field, v.zig_type });
             }
-            try self.w.line("return error.UnexpectedToken;", .{});
+            self.w.dedent();
+            try self.w.line("}};", .{});
             self.w.dedent();
             try self.w.line("}}", .{});
 
             try self.w.blank();
 
+            try self.w.line("pub const openApiValueUnion = true;", .{});
             try self.w.line("pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {{", .{});
             self.w.indent();
             try self.w.line("const value = try std.json.innerParse(std.json.Value, allocator, source, options);", .{});
@@ -1324,13 +1250,14 @@ pub const TypeGenerator = struct {
 
             try self.w.blank();
 
+            self.uses_value_reader = true;
             try self.w.line("pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {{", .{});
             self.w.indent();
             try self.w.line("if (source != .object) return error.UnexpectedToken;", .{});
             try self.w.line("const disc_val = source.object.get(\"{s}\") orelse {{", .{disc.property_name});
             self.w.indent();
             if (fallback_variant) |fallback| {
-                try self.w.line("return .{{ .{s} = try std.json.parseFromValueLeaky({s}, allocator, source, options) }};", .{ fallback.field, fallback.zig_type });
+                try self.w.line("return .{{ .{s} = try openApiReadValue({s}, allocator, source, options) }};", .{ fallback.field, fallback.zig_type });
             } else {
                 try self.w.line("return error.MissingField;", .{});
             }
@@ -1344,14 +1271,13 @@ pub const TypeGenerator = struct {
             try self.w.line("}};", .{});
 
             // Match discriminator value to variant
+            try self.w.line("return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {{", .{});
+            self.w.indent();
             for (variants.items) |v| {
-                try self.w.line("if (std.mem.eql(u8, disc_str, \"{s}\")) {{", .{v.disc_value});
-                self.w.indent();
-                try self.w.line("return .{{ .{s} = try std.json.parseFromValueLeaky({s}, allocator, source, options) }};", .{ v.field, v.zig_type });
-                self.w.dedent();
-                try self.w.line("}}", .{});
+                try self.w.line(".{s} => .{{ .{s} = try openApiReadValue({s}, allocator, source, options) }},", .{ v.field, v.field, v.zig_type });
             }
-            try self.w.line("return error.UnexpectedToken;", .{});
+            self.w.dedent();
+            try self.w.line("}};", .{});
             self.w.dedent();
             try self.w.line("}}", .{});
 
@@ -1596,7 +1522,7 @@ pub const TypeGenerator = struct {
 
         try self.w.line("fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {{", .{});
         self.w.indent();
-        try self.w.line("const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {{", .{});
+        try self.w.line("const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {{", .{});
         self.w.indent();
         try self.w.line("error.OutOfMemory => return err,", .{});
         try self.w.line("else => return null,", .{});
@@ -1611,7 +1537,7 @@ pub const TypeGenerator = struct {
         try self.w.blank();
 
         if (needs_singleton_selector_helper) {
-            try self.w.line("fn objectStringEquals(object: std.json.ObjectMap, comptime key: []const u8, comptime expected: []const u8) bool {{", .{});
+            try self.w.line("noinline fn objectStringEquals(object: std.json.ObjectMap, key: []const u8, expected: []const u8) bool {{", .{});
             self.w.indent();
             try self.w.line("const value = object.get(key) orelse return false;", .{});
             try self.w.line("return value == .string and std.mem.eql(u8, value.string, expected);", .{});
@@ -1621,9 +1547,9 @@ pub const TypeGenerator = struct {
             try self.w.blank();
         }
 
-        try self.w.line("fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {{", .{});
+        try self.w.line("noinline fn objectHasAnyKey(object: std.json.ObjectMap, keys: []const []const u8) bool {{", .{});
         self.w.indent();
-        try self.w.line("inline for (keys) |key| {{", .{});
+        try self.w.line("for (keys) |key| {{", .{});
         self.w.indent();
         try self.w.line("if (object.contains(key)) return true;", .{});
         self.w.dedent();
@@ -1682,6 +1608,7 @@ pub const TypeGenerator = struct {
                 try self.w.blank();
             }
 
+            try self.w.line("pub const openApiValueUnion = true;", .{});
             try self.w.line("pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {{", .{});
             self.w.indent();
             try self.w.line("const value = try std.json.innerParse(std.json.Value, allocator, source, options);", .{});
@@ -1691,6 +1618,7 @@ pub const TypeGenerator = struct {
 
             try self.w.blank();
 
+            self.uses_value_reader = true;
             try self.w.line("pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {{", .{});
             self.w.indent();
             try self.w.line("if (source != .object) return error.UnexpectedToken;", .{});
@@ -2679,7 +2607,7 @@ test "discriminated union emits raw fast path and one optional-discriminator fal
     try std.testing.expect(std.mem.indexOf(u8, output, "const DiscriminatorProbe = union(enum)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "kind: DiscriminatorProbe = .missing") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, ".legacy = try std.json.parseFromSliceLeaky(Legacy") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".legacy = try std.json.parseFromValueLeaky(Legacy") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ".legacy = try openApiReadValue(Legacy") != null);
 }
 
 test "undiscriminated recursive oneOf generates structural union" {

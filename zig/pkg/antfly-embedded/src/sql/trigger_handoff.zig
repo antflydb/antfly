@@ -19,6 +19,7 @@
 //! Replay verifies these receipts and applies prepared rows without executing
 //! trigger programs again. This is distinct from typed-domain row admission.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const manifest = @import("trigger_manifest.zig");
 const syntax = @import("trigger_definition.zig");
 const A = std.mem.Allocator;
@@ -111,7 +112,7 @@ pub const Envelope = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(Envelope) {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidSqlTriggerManifest;
-        var parsed = std.json.parseFromSlice(Envelope, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerManifest;
+        var parsed = record_reader.parseFromSlice(Envelope, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerManifest;
         errdefer parsed.deinit();
         const canonical = try parsed.value.encode(a);
         defer a.free(canonical);
@@ -145,7 +146,7 @@ pub fn encodeReceipts(a: A, receipts: []const Receipt) ![]u8 {
 }
 pub fn decodeReceipts(a: A, bytes: []const u8) !std.json.Parsed([]const Receipt) {
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidSqlTriggerManifest;
-    var parsed = std.json.parseFromSlice([]const Receipt, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerManifest;
+    var parsed = record_reader.parseFromSlice([]const Receipt, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerManifest;
     errdefer parsed.deinit();
     const canonical = try encodeReceipts(a, parsed.value);
     defer a.free(canonical);

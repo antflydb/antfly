@@ -15,6 +15,8 @@
 
 //! Exact indexed metadata predicates in a pinned native text snapshot.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const ant_json = @import("antfly-json");
 const local = @import("antfly_local_sources");
 const rows = @import("lake_index_sql_rows.zig");
 const corpus = @import("lake_index_native_text.zig");
@@ -446,7 +448,7 @@ pub const Identities = struct {
         var it = mappings.iterator();
         while (it.next()) |entry| {
             const intervals = entry.value_ptr.intervals.items;
-            std.mem.sort(Mapping, intervals, {}, struct {
+            stable_sort.sort(Mapping, intervals, {}, struct {
                 fn less(_: void, l: Mapping, r: Mapping) bool {
                     return l.file_lower < r.file_lower;
                 }
@@ -459,11 +461,7 @@ pub const Identities = struct {
         const hashes = try a.alloc([32]u8, result.files.count());
         var keys = result.files.keyIterator();
         for (hashes) |*hash| hash.* = corpus.term_directory.identity(keys.next().?.*);
-        std.mem.sort([32]u8, hashes, {}, struct {
-            fn less(_: void, l: [32]u8, r: [32]u8) bool {
-                return std.mem.order(u8, &l, &r) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sortDigests(hashes);
         defer a.free(hashes);
         const tie = try a.create(TieContext);
         const ranks = try a.alloc(u32, result.spanCount());
@@ -890,7 +888,7 @@ pub const Identities = struct {
         // shuffled and duplicate requested rows across child scratch resets.
         var positions: [128]usize = undefined;
         for (positions[0..ordinals.len], 0..) |*position, i| position.* = i;
-        if (self.deferred != null) std.mem.sort(usize, positions[0..ordinals.len], ordinals, struct {
+        if (self.deferred != null) stable_sort.sort(usize, positions[0..ordinals.len], ordinals, struct {
             fn less(values: []const u32, left: usize, right: usize) bool {
                 return values[left] < values[right];
             }
@@ -1001,7 +999,7 @@ fn PredicateResolver(comptime Set: type) type {
                 var arena = std.heap.ArenaAllocator.init(a);
                 defer arena.deinit();
                 const ca = arena.allocator();
-                const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ca, self.json, .{});
+                const parsed = try ant_json.parseFromSliceLeaky(std.json.Value, ca, self.json, .{});
                 const compiled = try Graph.compilePatternFilter(ca, parsed);
                 var conditions: std.ArrayList(Condition) = .empty;
                 if (!try collectConditionsTyped(ca, compiled, &conditions, 0, self.resolver.table)) return null;
@@ -1154,7 +1152,7 @@ fn PredicateResolver(comptime Set: type) type {
             errdefer result.deinit();
             const ca = result.arena.allocator();
             result.json = try ca.dupe(u8, json);
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ca, json, .{});
+            const parsed = try ant_json.parseFromSliceLeaky(std.json.Value, ca, json, .{});
             const compiled = try Graph.compilePatternFilter(ca, parsed);
             var conditions: std.ArrayList(Condition) = .empty;
             if (try collectConditionsTyped(ca, compiled, &conditions, 0, self.table)) {
@@ -1185,7 +1183,7 @@ fn PredicateResolver(comptime Set: type) type {
                 }
                 // Cardinality governs selective ordinal masks independently of
                 // cold metadata setup cost. Cheapest predicates short circuit first.
-                std.mem.sort(rows.Predicate, result.predicates.items, {}, struct {
+                stable_sort.sort(rows.Predicate, result.predicates.items, {}, struct {
                     fn less(_: void, left: rows.Predicate, right: rows.Predicate) bool {
                         return left.estimatedRows() < right.estimatedRows();
                     }
@@ -1217,7 +1215,7 @@ fn PredicateResolver(comptime Set: type) type {
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
             const sa = scratch.allocator();
-            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, sa, json, .{});
+            const parsed = try ant_json.parseFromSliceLeaky(std.json.Value, sa, json, .{});
             const compiled = try Graph.compilePatternFilter(sa, parsed);
             var conditions: std.ArrayList(Condition) = .empty;
             try requiredConditionsForTable(sa, compiled, &conditions, 0, self.table);
@@ -1280,7 +1278,7 @@ fn PredicateResolver(comptime Set: type) type {
         pub fn resolve(self: Self, a: A, json: []const u8) !?if (Set == Bitmap) Result else PredicateResult {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), json, .{});
+            const parsed = try ant_json.parseFromSlice(std.json.Value, arena.allocator(), json, .{});
             const compiled = try Graph.compilePatternFilter(arena.allocator(), parsed.value);
             if (Set == Bitmap) if (try self.openProducer(a, arena.allocator(), compiled)) |producer| return producer;
             var result = try self.value(a, arena.allocator(), compiled, 0, true);
@@ -1760,7 +1758,7 @@ fn PredicateResolver(comptime Set: type) type {
                     try blocks.append(ca, .{ .file = file_index, .group = block.key_ptr.group, .high = block.key_ptr.high, .rows = block.value_ptr });
                 }
             }
-            std.mem.sort(Selection.Block, blocks.items, {}, Selection.blockLess);
+            stable_sort.sort(Selection.Block, blocks.items, {}, Selection.blockLess);
             try self.scanInto(a, input, fields.items, .{ .blocks = blocks.items }, &result);
             return .{ .bitmap = result };
         }

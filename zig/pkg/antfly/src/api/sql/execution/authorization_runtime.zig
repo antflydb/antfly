@@ -15,6 +15,7 @@
 
 //! Statement-owned SQL rights layered over native credential caps and filters.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const sql = local.system_catalog_privileges;
 const catalog = local.sql_catalog;
@@ -242,7 +243,7 @@ pub const TransactionScope = struct {
             var private = request_context;
             private.setting_admin = true;
             const bytes = try server.source.systemCatalog(a, private, .{ .resolve_many = lookup });
-            const cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+            const cut = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
             try cut.validateAuthority(a, lookup);
             try cut.validateRelations(lookup);
             if (cut.tables.len != end - offset) return error.InvalidSqlBackendResponse;

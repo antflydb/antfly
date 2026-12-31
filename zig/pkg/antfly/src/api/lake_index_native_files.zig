@@ -17,6 +17,7 @@
 //! port. Each independently authenticated block is shared by the lake cache;
 //! authorization, cancellation, and reader leases remain query-owned.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
 const stores = @import("../serverless/artifacts/store.zig");
@@ -319,7 +320,7 @@ pub fn checkpointExtents(out: A, checkpoint: *const local.storage_lsm_backend.Ba
     return result;
 }
 pub fn sortExtents(extents: []Extent) void {
-    std.mem.sort(Extent, extents, {}, struct {
+    stable_sort.sort(Extent, extents, {}, struct {
         fn less(_: void, l: Extent, r: Extent) bool {
             return std.mem.lessThan(u8, l.path, r.path);
         }
@@ -403,7 +404,7 @@ pub fn publishCheckpoint(a: A, out: A, checkpoint: *const local.storage_lsm_back
         const size = try checkpoint.storage.fileSize(physical);
         file.* = try publishPrefix(a, out, checkpoint.storage, physical, relative, size, store, cancellation, budget, reuse);
     }
-    std.mem.sort(File, files, {}, struct {
+    stable_sort.sort(File, files, {}, struct {
         fn less(_: void, l: File, r: File) bool {
             return std.mem.order(u8, l.path, r.path) == .lt;
         }
@@ -441,7 +442,7 @@ pub fn publishCheckpointPaged(a: A, checkpoint: *const local.storage_lsm_backend
             file = try native_directory.pageFile(a, out, store, prior.domain, file, token, budget.work);
             change.* = .{ .path = file.path, .file = file };
         }
-        std.mem.sort(native_directory.FileChange, changes, {}, struct {
+        stable_sort.sort(native_directory.FileChange, changes, {}, struct {
             fn less(_: void, left: native_directory.FileChange, right: native_directory.FileChange) bool {
                 return std.mem.lessThan(u8, left.path, right.path);
             }
@@ -487,7 +488,7 @@ pub fn publishFiles(a: A, out: A, source: Storage, source_root: []const u8, path
         }
         file.* = .{ .path = try out.dupe(u8, path), .bytes = size, .chunks = chunks };
     }
-    std.mem.sort(File, files, {}, struct {
+    stable_sort.sort(File, files, {}, struct {
         fn less(_: void, left: File, right: File) bool {
             return std.mem.order(u8, left.path, right.path) == .lt;
         }
@@ -1339,7 +1340,7 @@ pub const Overlay = struct {
             };
             try names.put(a, copy_name, {});
         }
-        std.mem.sort([]u8, result.items, {}, struct {
+        stable_sort.sort([]u8, result.items, {}, struct {
             fn less(_: void, l: []u8, r: []u8) bool {
                 return std.mem.order(u8, l, r) == .lt;
             }

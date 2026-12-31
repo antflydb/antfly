@@ -31,6 +31,7 @@
 //! the durable job store) can carry forward.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const agent_tools = @import("agent_tools.zig");
 const retrieval_agent = @import("retrieval_agent.zig");
 const metadata = @import("antfly_metadata_openapi");
@@ -984,7 +985,7 @@ const Run = struct {
             try self.live.progress("finding", finding);
             return;
         };
-        const parsed = std.json.parseFromSliceLeaky(metadata.RetrievalAgentResult, self.arena, encoded, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
+        const parsed = record_reader.parseFromSliceLeaky(metadata.RetrievalAgentResult, self.arena, encoded, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
         const llm_used = outcome.llm_calls;
 
         var evidence_ids = std.ArrayListUnmanaged([]const u8).empty;
@@ -1498,7 +1499,7 @@ fn reportedUsage(arena: std.mem.Allocator, body: []const u8) struct { i64, i64 }
         iteration: ?i64 = null,
         tool_calls_made: ?i64 = null,
     };
-    const parsed = std.json.parseFromSliceLeaky(Usage, arena, body, .{ .ignore_unknown_fields = true }) catch return .{ 0, 0 };
+    const parsed = record_reader.parseFromSliceLeaky(Usage, arena, body, .{ .ignore_unknown_fields = true }) catch return .{ 0, 0 };
     const llm = if (parsed.usage) |usage| usage.llm_calls orelse (parsed.iteration orelse 0) else parsed.iteration orelse 0;
     return .{ llm, parsed.tool_calls_made orelse 0 };
 }
@@ -1527,7 +1528,7 @@ fn runResearchers(
         fn run(job: *@This()) void {
             const job_arena = job.arena_impl.allocator();
             const Peek = struct { max_internal_iterations: ?i64 = null };
-            const peek = std.json.parseFromSliceLeaky(Peek, job_arena, job.body, .{ .ignore_unknown_fields = true }) catch {
+            const peek = record_reader.parseFromSliceLeaky(Peek, job_arena, job.body, .{ .ignore_unknown_fields = true }) catch {
                 job.result = error.InvalidResearchAgentRequest;
                 return;
             };
@@ -1586,7 +1587,7 @@ pub const max_deadline_ms: u64 = 1_800_000;
 /// before full validation. Invalid or absent values use the default.
 pub fn deadlineMs(arena: std.mem.Allocator, body: []const u8) ?u64 {
     const Peek = struct { budget: ?struct { deadline_ms: ?i64 = null } = null };
-    const peek = std.json.parseFromSliceLeaky(Peek, arena, body, .{ .ignore_unknown_fields = true }) catch return null;
+    const peek = record_reader.parseFromSliceLeaky(Peek, arena, body, .{ .ignore_unknown_fields = true }) catch return null;
     const budget = peek.budget orelse return (Budget{}).deadline_ms;
     const value = budget.deadline_ms orelse return (Budget{}).deadline_ms;
     if (value < 1000 or value > max_deadline_ms) return (Budget{}).deadline_ms;
@@ -1602,7 +1603,7 @@ pub const Parsed = struct {
 /// so generated refinements never bypass the exact caller predicates.
 pub fn parseRequest(arena: std.mem.Allocator, body: []const u8) !Parsed {
     if (body.len == 0) return error.InvalidResearchAgentRequest;
-    const request = std.json.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
+    const request = record_reader.parseFromSliceLeaky(Request, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
     const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .allocate = .alloc_always }) catch return error.InvalidResearchAgentRequest;
     if (raw != .object) return error.InvalidResearchAgentRequest;
     if (std.mem.trim(u8, request.query, " \t\r\n").len == 0 or request.query.len > 16 * 1024) return error.InvalidResearchAgentRequest;
@@ -1943,7 +1944,7 @@ fn runJson(fake: *TestFake, io: ?std.Io, body: []const u8, options: Options) !st
     const encoded = try execute(std.testing.allocator, r[0], r[1], body, null, options);
     defer std.testing.allocator.free(encoded.body);
     try std.testing.expectEqualStrings("application/json", encoded.content_type);
-    return std.json.parseFromSlice(Result, std.testing.allocator, encoded.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    return record_reader.parseFromSlice(Result, std.testing.allocator, encoded.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
 test "research agent plans, researches, reflects, writes a cited report and verifies it" {

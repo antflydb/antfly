@@ -16,6 +16,7 @@
 // Consumer-owned completion references. Receipts preserve uncertain registration
 // identities; acknowledgements follow the consumer's durable decision.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const http_common = @import("../../../raft/transport/http_common.zig");
 const wire = @import("../../../pgwire/completion.zig");
 const server_mod = @import("../../http_server.zig");
@@ -209,7 +210,7 @@ pub fn prepareMetadata(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocat
     if (target.id == 0 or ((target.kind == .fk_initial or target.kind == .fk_generation) and target.publication_id == null)) return error.InvalidArgument;
     if (completion.join_begin) |begin| for (completion.outcomes.items[begin..]) |outcome| {
         const json = outcome.ddl_receipt_json orelse continue;
-        var receipt = try std.json.parseFromSlice(catalog.DdlReceipt, alloc, json, .{});
+        var receipt = try record_reader.parseFromSlice(catalog.DdlReceipt, alloc, json, .{});
         defer receipt.deinit();
         if (!refs.sameOwner(try owner(receipt.value), metadataTarget(target))) continue;
         var record = (try store.loadRegistration(alloc, try parseId(outcome.reference_id.?))) orelse continue;
@@ -254,7 +255,7 @@ pub fn rejectMetadata(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocato
     const begin = completion.join_begin orelse return;
     for (completion.outcomes.items[begin..]) |outcome| {
         const json = outcome.ddl_receipt_json orelse continue;
-        var parsed = try std.json.parseFromSlice(catalog.DdlReceipt, alloc, json, .{});
+        var parsed = try record_reader.parseFromSlice(catalog.DdlReceipt, alloc, json, .{});
         defer parsed.deinit();
         if (!refs.sameOwner(try owner(parsed.value), metadataTarget(target))) continue;
         const reference = try parseId(outcome.reference_id orelse continue);
@@ -473,7 +474,7 @@ pub fn pinJoinedControlled(server: *server_mod.ApiHttpServer, alloc: std.mem.All
 }
 fn pin(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, outcome: wire.Outcome, reference: [16]u8, retired_through: u64, context: operation.RequestContext) !void {
     if (outcome.ddl_receipt_json) |encoded| {
-        var parsed = try std.json.parseFromSlice(catalog.DdlReceipt, alloc, encoded, .{});
+        var parsed = try record_reader.parseFromSlice(catalog.DdlReceipt, alloc, encoded, .{});
         defer parsed.deinit();
         try change(server, alloc, reference, try owner(parsed.value), .pin, context, true, retired_through);
     } else if (outcome.transaction_id) |encoded| {
@@ -490,14 +491,14 @@ pub fn settled(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, rece
             continue;
         }
         if (outcome.ddl_receipt_json) |encoded| {
-            var parsed = try std.json.parseFromSlice(catalog.DdlReceipt, alloc, encoded, .{});
+            var parsed = try record_reader.parseFromSlice(catalog.DdlReceipt, alloc, encoded, .{});
             defer parsed.deinit();
             const target = try owner(parsed.value);
             var authority = context;
             authority.fk_generation_publication_authority = true;
             const bytes = try server.source.systemCatalog(alloc, authority, .{ .sql_completion_reference = reference });
             defer alloc.free(bytes);
-            var status = try std.json.parseFromSlice(refs.Status, alloc, bytes, .{});
+            var status = try record_reader.parseFromSlice(refs.Status, alloc, bytes, .{});
             defer status.deinit();
             const record = status.value.record orelse return false;
             if (!refs.sameOwner(target, record.owner)) return false;
@@ -510,7 +511,7 @@ pub fn settled(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, rece
             const physical = status.value.physical_name orelse return false;
             const state = try @import("../../relational_constraint_status.zig").collect(alloc, server.source, server.table_reads orelse return false, physical, context);
             defer alloc.free(state);
-            var coverage = try std.json.parseFromSlice(struct { schema_version: u32, state: []const u8, retirement: ?std.json.Value = null }, alloc, state, .{ .ignore_unknown_fields = true });
+            var coverage = try record_reader.parseFromSlice(struct { schema_version: u32, state: []const u8, retirement: ?std.json.Value = null }, alloc, state, .{ .ignore_unknown_fields = true });
             defer coverage.deinit();
             if (coverage.value.schema_version < target.schema_version or coverage.value.retirement != null or !(std.mem.eql(u8, coverage.value.state, "enforced") or std.mem.eql(u8, coverage.value.state, "invalid"))) return false;
             try change(server, alloc, reference, target, .complete, context, false, 0);
@@ -530,7 +531,7 @@ pub fn acknowledge(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, 
             continue;
         }
         if (outcome.ddl_receipt_json) |encoded| {
-            var parsed = try std.json.parseFromSlice(catalog.DdlReceipt, alloc, encoded, .{});
+            var parsed = try record_reader.parseFromSlice(catalog.DdlReceipt, alloc, encoded, .{});
             defer parsed.deinit();
             try change(server, alloc, reference, try owner(parsed.value), .acknowledge, context, false, 0);
         } else if (outcome.transaction_id) |encoded| {
@@ -606,7 +607,7 @@ fn consumerActionControlled(server: *server_mod.ApiHttpServer, alloc: std.mem.Al
     if (record.value.prepared and !record.value.execution_admitted) {
         if (request.action != .acknowledge) return true;
         if (record.value.outcome.ddl_receipt_json) |json| {
-            var parsed = try std.json.parseFromSlice(catalog.DdlReceipt, alloc, json, .{});
+            var parsed = try record_reader.parseFromSlice(catalog.DdlReceipt, alloc, json, .{});
             defer parsed.deinit();
             try change(server, alloc, request.reference_id, try owner(parsed.value), .abandon, context, true, floor);
             try change(server, alloc, request.reference_id, try owner(parsed.value), .acknowledge, context, true, floor);
@@ -651,7 +652,7 @@ fn consumerActionControlled(server: *server_mod.ApiHttpServer, alloc: std.mem.Al
         try store.putRegistrationControlled(request.reference_id, record.value, context);
     }
     const complete = if (outcome.ddl_receipt_json) |encoded| blk: {
-        var parsed = try std.json.parseFromSlice(catalog.DdlReceipt, alloc, encoded, .{});
+        var parsed = try record_reader.parseFromSlice(catalog.DdlReceipt, alloc, encoded, .{});
         defer parsed.deinit();
         try change(server, alloc, request.reference_id, try owner(parsed.value), .acknowledge, context, true, floor);
         break :blk true;
@@ -693,7 +694,7 @@ fn forwardOwnerControlled(server: *server_mod.ApiHttpServer, alloc: std.mem.Allo
     var response = try executor.execute(alloc, .{ .method = .POST, .uri = uri, .content_type = "application/json", .body = body, .timeout_ms = @intCast(timeout), .cancellation = &cancellation, .headers = &.{ .{ .name = auth.header_name, .value = token }, .{ .name = "X-Antfly-SQL-Settlement", .value = "owner-v12" }, .{ .name = @import("antfly_public_limits").Execution.timeout_header, .value = timeout_text } } });
     defer response.deinit(alloc);
     if (response.status != 200) return error.CompletionOwnerUnavailable;
-    var result = try std.json.parseFromSlice(struct { complete: bool }, alloc, response.body, .{});
+    var result = try record_reader.parseFromSlice(struct { complete: bool }, alloc, response.body, .{});
     defer result.deinit();
     return result.value.complete;
 }
@@ -861,7 +862,7 @@ fn recoverAbandonedRegistration(server: *server_mod.ApiHttpServer, store: *@impo
     if ((cold and record.value.joined) or !try store.claimAbandonedRegistration(reference, cold, context)) return;
     const floor = try store.registrationFloorControlled(reference, context);
     if (record.value.outcome.ddl_receipt_json) |json| {
-        var parsed = try std.json.parseFromSlice(catalog.DdlReceipt, alloc, json, .{});
+        var parsed = try record_reader.parseFromSlice(catalog.DdlReceipt, alloc, json, .{});
         defer parsed.deinit();
         try change(server, alloc, reference, try owner(parsed.value), .forget, context, true, floor);
     } else {

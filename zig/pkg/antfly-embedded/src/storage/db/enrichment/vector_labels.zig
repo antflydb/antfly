@@ -17,6 +17,7 @@
 //! source decoding and chunk planning. Scores are raw dot products, not
 //! probabilities. Vocabulary/model changes invalidate labels alone.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const ranking = @import("inference_chunker").ranking;
 pub const max_labels = 4096;
@@ -49,7 +50,7 @@ pub const Config = struct {
 };
 
 pub fn parse(alloc: Allocator, raw: []const u8) !std.json.Parsed(Config) {
-    var parsed = try std.json.parseFromSlice(Config, alloc, raw, .{});
+    var parsed = try record_reader.parseFromSlice(Config, alloc, raw, .{});
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

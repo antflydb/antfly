@@ -16,6 +16,7 @@
 //! Relationship predicates run before neighbor admission and path ranking.
 //! Metadata is a projection of the authoritative fact, not a late document join.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const schema = @import("../storage/schema.zig");
 const json_number = @import("../common/json_number.zig");
 const Allocator = std.mem.Allocator;
@@ -48,12 +49,12 @@ pub const Filter = struct {
     }
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !Filter {
-        const wire = try std.json.innerParse(Wire, alloc, source, options);
+        const wire = try record_reader.innerParse(Wire, alloc, source, options);
         return .{ .properties = wire.properties, .valid_at_ns = wire.valid_at_ns, .known_at_ns = wire.known_at_ns };
     }
 
     pub fn jsonParseFromValue(alloc: Allocator, source: std.json.Value, options: std.json.ParseOptions) !Filter {
-        const wire = try std.json.innerParseFromValue(Wire, alloc, source, options);
+        const wire = try record_reader.innerParseFromValue(Wire, alloc, source, options);
         return .{ .properties = wire.properties, .valid_at_ns = wire.valid_at_ns, .known_at_ns = wire.known_at_ns };
     }
 

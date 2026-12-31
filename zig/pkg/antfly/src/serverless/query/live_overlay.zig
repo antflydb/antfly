@@ -80,11 +80,7 @@ pub const Overlay = struct {
         var iterator = self.by_id.keyIterator();
         var i: usize = 0;
         while (iterator.next()) |key| : (i += 1) ordered[i] = key.*;
-        std.mem.sort([]const u8, ordered, {}, struct {
-            fn less(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.order(u8, l, r) == .lt;
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(ordered);
         self.cutoff = cutoff;
     }
     pub fn clone(self: *const Overlay, alloc: A, max_bytes: usize, resolver: ?BodyResolver) !Overlay {

@@ -17,6 +17,7 @@
 //! at a qualified snapshot is unproven, never a zero-effect outcome or a grant
 //! to replay an uncertain mutation. A Raft caller establishes ReadIndex first.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const completion = @import("transaction_completion.zig");
 pub const max_bytes = 4096;
 const A = std.mem.Allocator;
@@ -154,14 +155,14 @@ pub const Assembly = struct {
 
 pub fn decodeRequest(a: A, raw: []const u8) !Request {
     if (raw.len == 0 or raw.len > max_bytes) return error.InvalidHistoryAdmission;
-    var parsed = std.json.parseFromSlice(Request, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
+    var parsed = record_reader.parseFromSlice(Request, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
 }
 pub fn decodeReply(a: A, raw: []const u8, request: Request) !Reply {
     if (raw.len == 0 or raw.len > max_bytes) return error.HistoryCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(request);
     return parsed.value;

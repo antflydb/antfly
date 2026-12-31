@@ -17,6 +17,7 @@
 //! capabilities and cache ownership stay with the runtime. All system
 //! commands use the same request envelope and policy, including new tags.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const antfly = @import("runtime_root.zig");
 const platform_time = @import("antfly_platform").time;
 const convergence = @import("../metadata/catalog_convergence.zig");
@@ -170,7 +171,11 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         @max(1, remaining_ns / std.time.ns_per_ms),
                     ));
                     attempts += 1;
-                    const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
+                    var sample: antfly.public_api.operation.CatalogTiming = .{};
+                    const profile = if (input == .resolve_many) request.catalog_timing else null;
+                    var accepted = false;
+                    defer if (profile) |result| result.includeAttempt(&sample, accepted);
+                    const read = client.readSystemCatalogObserved(self.base_uris[index], input, attempt_ms, &cancellation, if (profile != null) &sample else null) catch |err| {
                         switch (input.readFailure(err, self.sql_snapshot_floor != 0)) {
                             .snapshot_unavailable => return error.SqlStatementReadUnavailable,
                             .propagate => return err,
@@ -212,6 +217,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     // A successful body alone cannot qualify the read on QuePaxa.
                     if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability() and read.sql_snapshot_version < self.sql_snapshot_floor)
                         return error.SqlStatementReadUnavailable;
+                    accepted = true;
                     self.noteMetadataAuthoritySuccess(index);
                     if (request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
                     if (request.sql_sequence_decoder_ready) |ready| ready.* = read.sql_sequence_decoder_ready;
@@ -273,7 +279,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     const head_started = self.awakeNs();
                     const bytes = try readSystemCatalog(self, alloc, bounded, .write_validation_revision);
                     defer alloc.free(bytes);
-                    var parsed = try std.json.parseFromSlice(antfly.metadata_api.MetadataHead, alloc, bytes, .{});
+                    var parsed = try record_reader.parseFromSlice(antfly.metadata_api.MetadataHead, alloc, bytes, .{});
                     defer parsed.deinit();
                     self.validation_head = parsed.value;
                     self.validation_head_started_ns = head_started;
@@ -322,7 +328,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
         fn readCatalogTable(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, context: antfly.public_api.operation.RequestContext) !?antfly.metadata.TableRecord {
             const bytes = try remoteSystemCatalog(ptr, a, context, .{ .table_record_read = name });
             defer a.free(bytes);
-            var parsed = try std.json.parseFromSlice(?antfly.metadata.TableRecord, a, bytes, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromSlice(?antfly.metadata.TableRecord, a, bytes, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             return if (parsed.value) |table| try antfly.metadata.table_manager.cloneTable(a, table) else null;
         }

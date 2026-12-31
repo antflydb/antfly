@@ -15,6 +15,7 @@
 
 //! Read-only source recovery. Missing receipts never grant replay authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const wire = local.storage_source_checkpoint_read;
 const metadata = @import("../metadata/api.zig");
@@ -33,7 +34,7 @@ pub const Port = struct {
 pub fn execute(port: ?Port, a: A, group: u64, table: []const u8, body: []const u8, context: operation.RequestContext) !wire.Reply {
     try context.ensureActive();
     if (body.len > wire.max_request_bytes) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromSlice(wire.Request, a, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromSlice(wire.Request, a, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     const input = parsed.value;
     try input.validate();

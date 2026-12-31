@@ -32,6 +32,7 @@
 //! returned generation path as its data root.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -205,7 +206,7 @@ pub fn pruneActivatedGenerations(
     const checkpoint_json = readFileAlloc(io, alloc, request.slot_activation_receipt_path, request.limits.max_receipt_bytes) catch
         return error.InvalidSeedActivationCheckpoint;
     defer alloc.free(checkpoint_json);
-    var checkpoint = std.json.parseFromSlice(SeededSlotActivationCheckpoint, alloc, checkpoint_json, .{ .ignore_unknown_fields = false }) catch
+    var checkpoint = record_reader.parseFromSlice(SeededSlotActivationCheckpoint, alloc, checkpoint_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidSeedActivationCheckpoint;
     defer checkpoint.deinit();
 
@@ -216,7 +217,7 @@ pub fn pruneActivatedGenerations(
         else => return err,
     };
     defer alloc.free(active_json);
-    var active = std.json.parseFromSlice(ActivationReceipt, alloc, active_json, .{ .ignore_unknown_fields = false }) catch
+    var active = record_reader.parseFromSlice(ActivationReceipt, alloc, active_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidActiveReceipt;
     defer active.deinit();
     try validateActiveForGC(alloc, active.value);
@@ -369,7 +370,7 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
     defer alloc.free(staged_receipt_path);
     const staged_receipt_json = try readFileAlloc(io, alloc, staged_receipt_path, request.limits.max_receipt_bytes);
     defer alloc.free(staged_receipt_json);
-    var staged_receipt = std.json.parseFromSlice(seed_artifact.Receipt, alloc, staged_receipt_json, .{ .ignore_unknown_fields = false }) catch
+    var staged_receipt = record_reader.parseFromSlice(seed_artifact.Receipt, alloc, staged_receipt_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidArtifactReceipt;
     defer staged_receipt.deinit();
     try @import("../../replication/hot_standby/replay_floor.zig").requireSeed(alloc, io, request.target_root, request.expected.identity, staged_receipt.value.checkpoint_lsn);
@@ -591,7 +592,7 @@ fn validateMaterializedActive(
     raw_root: []const u8,
     live_root: []const u8,
 ) !void {
-    var parsed = std.json.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch
+    var parsed = record_reader.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidActiveReceipt;
     defer parsed.deinit();
     const receipt = parsed.value;
@@ -623,13 +624,13 @@ fn validateMaterializedActive(
 }
 
 fn activeReceiptGenerationMatches(alloc: Allocator, raw: []const u8, generation: []const u8) bool {
-    var parsed = std.json.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch return false;
+    var parsed = record_reader.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch return false;
     defer parsed.deinit();
     return std.mem.eql(u8, parsed.value.generation, generation);
 }
 
 fn validateMaterializedHandoffAuthority(alloc: Allocator, raw: []const u8, request: ActivateRequest) !void {
-    var parsed = std.json.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch
+    var parsed = record_reader.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidActiveReceipt;
     defer parsed.deinit();
     const current = parsed.value;
@@ -691,7 +692,7 @@ fn requireLegacyRawTopology(alloc: Allocator, io: std.Io, root: []const u8) !voi
         format_version: u16,
         minimum_artifact_journal_reader: ?u32 = null,
     };
-    var header = std.json.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSeedTopology;
+    var header = record_reader.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSeedTopology;
     defer header.deinit();
     if (header.value.format_version == 0) return error.InvalidSeedTopology;
     if (header.value.format_version > 4 or header.value.minimum_artifact_journal_reader != null)
@@ -718,7 +719,7 @@ fn activateWithOptions(alloc: Allocator, request: ActivateRequest, options: Acti
     defer alloc.free(staged_receipt_path);
     const staged_receipt_json = try readFileAlloc(io, alloc, staged_receipt_path, request.limits.max_receipt_bytes);
     defer alloc.free(staged_receipt_json);
-    var staged_receipt = std.json.parseFromSlice(seed_artifact.Receipt, alloc, staged_receipt_json, .{}) catch return error.InvalidArtifactReceipt;
+    var staged_receipt = record_reader.parseFromSlice(seed_artifact.Receipt, alloc, staged_receipt_json, .{}) catch return error.InvalidArtifactReceipt;
     defer staged_receipt.deinit();
     try @import("../../replication/hot_standby/replay_floor.zig").requireSeed(alloc, io, request.target_root, request.expected.identity, staged_receipt.value.checkpoint_lsn);
 
@@ -966,7 +967,7 @@ fn validateActiveReceipt(
     capture_receipt_sha256: []const u8,
     generation_path: []const u8,
 ) !void {
-    var parsed = std.json.parseFromSlice(ActivationReceipt, alloc, raw, .{}) catch return error.InvalidActiveReceipt;
+    var parsed = record_reader.parseFromSlice(ActivationReceipt, alloc, raw, .{}) catch return error.InvalidActiveReceipt;
     defer parsed.deinit();
     const receipt = parsed.value;
     if (receipt.format_version != legacy_format_version) return error.UnsupportedActivationVersion;
@@ -994,14 +995,14 @@ fn validatePublishedGeneration(alloc: Allocator, generation_path: []const u8, re
 }
 
 fn verifyInstalledActivationEvidence(io: std.Io, alloc: Allocator, generation_path: []const u8, activation_json: []const u8, limits: seed_artifact.Limits) !void {
-    var active = std.json.parseFromSlice(ActivationReceipt, alloc, activation_json, .{}) catch return error.InvalidActiveReceipt;
+    var active = record_reader.parseFromSlice(ActivationReceipt, alloc, activation_json, .{}) catch return error.InvalidActiveReceipt;
     defer active.deinit();
     const receipt_path = try std.fs.path.join(alloc, &.{ generation_path, seed_artifact.receipt_name });
     defer alloc.free(receipt_path);
     const receipt_json = try readFileAlloc(io, alloc, receipt_path, limits.max_receipt_bytes);
     defer alloc.free(receipt_json);
     try expectSha256(receipt_json, active.value.seed_receipt_sha256, error.SeedReceiptDigestMismatch);
-    var installed = std.json.parseFromSlice(seed_artifact.Receipt, alloc, receipt_json, .{}) catch return error.InvalidArtifactReceipt;
+    var installed = record_reader.parseFromSlice(seed_artifact.Receipt, alloc, receipt_json, .{}) catch return error.InvalidArtifactReceipt;
     defer installed.deinit();
     const receipt = installed.value;
     if (!std.mem.eql(u8, receipt.generation, active.value.generation) or
@@ -1033,7 +1034,7 @@ pub fn validateActivatedGeneration(alloc: Allocator, expectation: StartupExpecta
         else => return err,
     };
     defer alloc.free(active_json);
-    var active = std.json.parseFromSlice(ActivationReceipt, alloc, active_json, .{}) catch return error.InvalidActiveReceipt;
+    var active = record_reader.parseFromSlice(ActivationReceipt, alloc, active_json, .{}) catch return error.InvalidActiveReceipt;
     defer active.deinit();
     const receipt = active.value;
     try expectIdentity(expectation.expected.identity, receipt.identity(), error.ActiveGenerationConflict);

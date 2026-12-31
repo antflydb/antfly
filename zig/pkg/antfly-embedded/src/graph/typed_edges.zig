@@ -191,11 +191,7 @@ pub const Updates = struct {
             count += 1;
         }
         const sorted = ordered[0..count];
-        std.mem.sort([]const u8, sorted, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(sorted);
         // Bound bulk-read scratch independently of ingestion batch size.
         var values: [256]?[]const u8 = undefined;
         var next_counts: [256]u64 = undefined;
@@ -328,11 +324,7 @@ pub const Cursor = struct {
     pub fn init(alloc: Allocator, txn: anytype, filter: anytype, lower: []const u8, upper: []const u8, resume_key: []const u8) !Cursor {
         const types = try alloc.dupe([]const u8, if (filter.mode == .all) &.{} else filter.types);
         errdefer alloc.free(types);
-        std.mem.sort([]const u8, types, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(types);
         // Index preparation is a durable prerequisite, not a silent scan
         // fallback that can change cursor interpretation across checkpoints.
         if (types.len > 0) _ = txn.get(ready_key) catch |err| switch (err) {

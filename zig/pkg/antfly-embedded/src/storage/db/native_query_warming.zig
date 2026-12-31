@@ -16,6 +16,7 @@
 //! Supervised, close-safe warming. Durable progress belongs to the repository;
 //! this owner only schedules bounded turns and supplies cancellation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const runtime = @import("../background_runtime.zig");
 const Cancellation = @import("antfly_cancellation").CancellationToken;
 const backup = @import("native_backup.zig");
@@ -43,7 +44,7 @@ pub fn readState(a: std.mem.Allocator, io: std.Io, path: []const u8) !?State {
         else => return err,
     };
     defer a.free(bytes);
-    const state = std.json.parseFromSliceLeaky(State, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const state = record_reader.parseFromSliceLeaky(State, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };

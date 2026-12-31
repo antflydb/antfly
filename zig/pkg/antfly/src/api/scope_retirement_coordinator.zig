@@ -16,6 +16,7 @@
 //! One ancestor quantum for coordinated scope retirement. Durable root and child identities own
 //! every effect; discovery never recaptures a mutable database/schema name.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const scopes = @import("../metadata/retirement/scope/ledger.zig");
 const wire = @import("../metadata/retirement/scope/wire.zig");
@@ -90,7 +91,7 @@ fn stepWithCatalog(driver: CatalogDriver, after: u64, context: local.api_operati
     var arena = std.heap.ArenaAllocator.init(driver.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const work = retained_work orelse ((try std.json.parseFromSliceLeaky(?scopes.Work, a, try driver.call(driver.source, a, context, .{ .scope_retirement_work = after }), .{})) orelse return 0);
+    const work = retained_work orelse ((try record_reader.parseFromSliceLeaky(?scopes.Work, a, try driver.call(driver.source, a, context, .{ .scope_retirement_work = after }), .{})) orelse return 0);
     const follow = try advance(driver, a, context, leads_metadata, work, if (retained_work != null) physical else null);
     if (follow) |next| {
         // Keep the original assignment and deadline. Bound the extra work to
@@ -124,7 +125,7 @@ fn advance(driver: CatalogDriver, a: std.mem.Allocator, context: local.api_opera
             }
             if (head.force) {
                 const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
-                const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, a, try driver.call(driver.source, a, context, .{ .sql_lock_read = .{
+                const cut = try record_reader.parseFromSliceLeaky(locks.Snapshot, a, try driver.call(driver.source, a, context, .{ .sql_lock_read = .{
                     .incarnation = head.metadata_incarnation,
                     .standalone = driver.standalone,
                     .actor = actor,
@@ -146,7 +147,7 @@ fn advance(driver: CatalogDriver, a: std.mem.Allocator, context: local.api_opera
                         .backend = source.registration.lease.backend,
                         .operation = .{ .fence = .close },
                     };
-                    const outcome = try std.json.parseFromSliceLeaky(locks.outcomes.Outcome, a, try driver.call(driver.source, a, context, .{ .sql_lock_mutate = request }), .{});
+                    const outcome = try record_reader.parseFromSliceLeaky(locks.outcomes.Outcome, a, try driver.call(driver.source, a, context, .{ .sql_lock_mutate = request }), .{});
                     _ = try outcome.result();
                     return null;
                 }
@@ -160,7 +161,7 @@ fn advance(driver: CatalogDriver, a: std.mem.Allocator, context: local.api_opera
             const lookup: roots.Lookup = .{ .group = child.lookup.group, .table = child.table, .id = child.id };
             const receipts = @import("../metadata/retirement/table/receipt.zig");
             const expected: receipts.Request = .{ .lookup = lookup, .effect = .{ .scope_admission = child } };
-            const admitted = try std.json.parseFromSliceLeaky(receipts.Observation, a, try driver.call(driver.source, a, context, .{ .table_retirement_receipt = expected }), .{});
+            const admitted = try record_reader.parseFromSliceLeaky(receipts.Observation, a, try driver.call(driver.source, a, context, .{ .table_retirement_receipt = expected }), .{});
             try admitted.requireFor(expected);
             if (!admitted.accepted) {
                 if (!leads_metadata) return null;
@@ -177,7 +178,7 @@ fn advance(driver: CatalogDriver, a: std.mem.Allocator, context: local.api_opera
                 var current = roots.Work{ .head = captured, .owner = null };
                 if (captured.phase == .retiring) {
                     const bytes = try driver.call(driver.source, a, context, .{ .table_retirement_owner_work = lookup });
-                    current = try std.json.parseFromSliceLeaky(roots.Work, a, bytes, .{});
+                    current = try record_reader.parseFromSliceLeaky(roots.Work, a, bytes, .{});
                     try requireChild(head, child, current.head);
                     if (current.head.revision < captured.revision) return error.ScopeRetirementChanged;
                 }
@@ -190,7 +191,7 @@ fn advance(driver: CatalogDriver, a: std.mem.Allocator, context: local.api_opera
         .publishing_catalog => .{ .publish = .{ .lookup = head.lookup, .expected_revision = head.progress.revision } },
         .published, .canceled => return null,
     };
-    const response = try std.json.parseFromSliceLeaky(wire.Observation, a, try driver.call(driver.source, a, context, .{ .scope_retirement_submit = .{ .admission = .{ .nonce = nonce, .head = 0 }, .operation = operation } }), .{});
+    const response = try record_reader.parseFromSliceLeaky(wire.Observation, a, try driver.call(driver.source, a, context, .{ .scope_retirement_submit = .{ .admission = .{ .nonce = nonce, .head = 0 }, .operation = operation } }), .{});
     if (response.outcome) |outcome| if (outcome.result == .rejected) switch (outcome.result.rejected) {
         .ScopeRetirementChanged, .SqlDatabaseInUse, .CatalogGenerationChanged, .CatalogPublicationProofPending => {},
         else => return outcome.result.rejected.toError(),

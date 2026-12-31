@@ -16,6 +16,7 @@
 //! Local-query request and response contracts shared by routing and storage.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const filter_predicate = @import("../storage/db/query/predicate.zig");
 const graph_mod = @import("../graph/graph.zig");
 const query_api = @import("query.zig");
@@ -203,6 +204,26 @@ pub const ParsedTextStatsRequest = union(TextStatsRequestMode) {
     }
 };
 
+pub fn graphRequestBudgeted(input: anytype) !@TypeOf(input) {
+    var req = input;
+    if (distributed_graph.executionDeadlineFromTimeoutMs(input.timeout_ms)) |relative| {
+        req.execution_deadline_ns = @min(relative, input.execution_deadline_ns orelse relative);
+    }
+    try @import("routing_budget.zig").RouteBudget.fromRequest(req).checkpoint();
+    return req;
+}
+
+/// The frontier changes start keys, not the indexes required by this group.
+/// An empty traversal still enters the same visibility and cancellation gate.
+pub fn graphExpandAdmission(alloc: std.mem.Allocator, req: distributed_graph.GraphExpandRequest) !db_mod.types.SearchRequest {
+    if (req.frontier.len == 0) return .{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
+    return distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]);
+}
+
+pub fn graphLookupOptions(req: distributed_graph.GraphEdgesRequest) db_mod.types.LookupOptions {
+    return .{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
+}
+
 pub fn graphHydrateRequestHasResolvedDocFilter(req: distributed_graph.GraphHydrateRequest) bool {
     return req.resolved_doc_filter != null;
 }
@@ -229,7 +250,7 @@ pub fn parseTextStatsRequest(
     table_name: []const u8,
     body: []const u8,
 ) !ParsedTextStatsRequest {
-    var parsed = try std.json.parseFromSlice(TextStatsRequestInput, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(TextStatsRequestInput, alloc, body, .{});
     defer parsed.deinit();
     const version = if (parsed.value._privacy_policy_version) |value| try query_contract.parsePrivacyPolicyVersion(value) else null;
     if (parsed.value.query_request) |query_value| {
@@ -372,7 +393,7 @@ pub fn parseAlgebraicPartialsRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !ParsedAlgebraicPartialsRequest {
-    var parsed = std.json.parseFromSlice(AlgebraicPartialsRequestInput, alloc, body, .{}) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(AlgebraicPartialsRequestInput, alloc, body, .{}) catch |err| switch (err) {
         error.UnknownField => return error.InvalidQueryRequest,
         else => return err,
     };
@@ -3357,14 +3378,14 @@ pub fn remoteDocumentArtifactManifestAlloc(alloc: std.mem.Allocator, remote: Rem
 }
 
 pub fn parseStorageKernelDocumentArtifactManifestResponse(alloc: std.mem.Allocator, body: []const u8) !db_mod.types.DocumentArtifactManifest {
-    var parsed = try std.json.parseFromSlice(RemoteDocumentArtifactManifest, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(RemoteDocumentArtifactManifest, alloc, body, .{});
     defer parsed.deinit();
 
     return try remoteDocumentArtifactManifestAlloc(alloc, parsed.value);
 }
 
 pub fn parseStorageKernelDocumentArtifactManifestsResponse(alloc: std.mem.Allocator, body: []const u8) !db_mod.types.DocumentArtifactManifestList {
-    var parsed = try std.json.parseFromSlice(RemoteDocumentArtifactManifests, alloc, body, .{});
+    var parsed = try record_reader.parseFromSlice(RemoteDocumentArtifactManifests, alloc, body, .{});
     defer parsed.deinit();
 
     var artifacts = try alloc.alloc(db_mod.types.DocumentArtifactManifest, parsed.value.artifacts.len);
@@ -3452,7 +3473,7 @@ fn encodeOwnerQuery(
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const projection = try std.json.parseFromSliceLeaky(@import("field_projection.zig").Request, a, req.field_projection_json, .{});
+        const projection = try record_reader.parseFromSliceLeaky(@import("field_projection.zig").Request, a, req.field_projection_json, .{});
         const selected = try @import("field_projection.zig").selection(a, projection);
         if (selected.object.count() != 0) {
             try appendJsonFieldName(alloc, &out, &first, "select");
@@ -3961,11 +3982,7 @@ pub const StorageKernelTypedLookup = struct {
         if (result.json.len > max_document_bytes) return error.InvalidResponse;
         const fields = try a.dupe([]const u8, result.json_null_fields);
         defer a.free(fields);
-        std.mem.sort([]const u8, fields, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(fields);
         try requireMetadata(result.json, fields);
         const encoded = try std.json.Stringify.valueAlloc(a, Wire{ .kind = .typed_primary_lookup_v1, .json = result.json, .json_null_fields = fields }, .{});
         errdefer a.free(encoded);
@@ -3975,7 +3992,7 @@ pub const StorageKernelTypedLookup = struct {
 
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !db_mod.types.LookupResult {
         if (bytes.len > max_bytes) return error.InvalidResponse;
-        var parsed = std.json.parseFromSlice(Wire, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidResponse;
+        var parsed = record_reader.parseFromSlice(Wire, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidResponse;
         defer parsed.deinit();
         try requireMetadata(parsed.value.json, parsed.value.json_null_fields);
         const flags = try db_mod.types.cloneJsonNullFields(a, parsed.value.json_null_fields);
@@ -4197,7 +4214,7 @@ pub fn parseStorageKernelPreflightSummary(
     alloc: std.mem.Allocator,
     response_json: []const u8,
 ) !db_mod.RuntimePreflightSummary {
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try record_reader.parseFromSlice(
         db_mod.RuntimePreflightSummary,
         alloc,
         response_json,
@@ -5265,7 +5282,7 @@ const RemoteSearchParser = struct {
         _ = try self.scanner.next();
     }
     fn read(self: *@This(), comptime T: type, alloc: std.mem.Allocator) !T {
-        return std.json.innerParse(T, alloc, &self.scanner, self.options);
+        return record_reader.innerParse(T, alloc, &self.scanner, self.options);
     }
     fn key(self: *@This(), alloc: std.mem.Allocator) !?[]const u8 {
         if (try self.scanner.peekNextTokenType() == .object_end) {
@@ -5541,7 +5558,7 @@ fn finishRemoteSearchResult(alloc: std.mem.Allocator, response: metadata_openapi
         if (profile != .object) return error.InvalidRemoteResponse;
         if (profile.object.get("_retained_capture")) |value| {
             const Capture = @typeInfo(@FieldType(db_mod.types.SearchResult, "retained_capture")).optional.child;
-            var parsed = std.json.parseFromValue(Capture, alloc, value, .{}) catch |err| switch (err) {
+            var parsed = record_reader.parseFromValue(Capture, alloc, value, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidRemoteResponse,
             };
@@ -5557,7 +5574,7 @@ fn finishRemoteSearchResult(alloc: std.mem.Allocator, response: metadata_openapi
         }
         if (profile.object.get("sort")) |value| {
             if (value != .null) {
-                var sort = try std.json.parseFromValue(metadata_openapi.SortProfile, alloc, value, .{ .ignore_unknown_fields = true });
+                var sort = try record_reader.parseFromValue(metadata_openapi.SortProfile, alloc, value, .{ .ignore_unknown_fields = true });
                 defer sort.deinit();
                 try result.setOwnedSortProfile(try remoteSortProfile(sort.value));
             }
@@ -5880,7 +5897,7 @@ fn parseRemoteGraphNodeStreaming(alloc: std.mem.Allocator, scratch: *std.heap.Ar
             document = try rawObjectSource(alloc, workspace, scanner, options);
         } else {
             inline for (@typeInfo(indexes_openapi.GraphResultNode).@"struct".field_names, @typeInfo(indexes_openapi.GraphResultNode).@"struct".field_types, 0..) |field, Field, i| {
-                if (i == index) @field(wire, field) = try std.json.innerParse(Field, scratch.allocator(), scanner, options);
+                if (i == index) @field(wire, field) = try record_reader.innerParse(Field, scratch.allocator(), scanner, options);
             }
         }
     }
@@ -5909,7 +5926,7 @@ fn parseRemoteGraphResultStreaming(alloc: std.mem.Allocator, scratch: std.mem.Al
     _ = try scanner.next();
     if (try scanner.next() != .end_of_document) return error.InvalidRemoteResponse;
     const Kind = enum { nodes, paths, bindings, aggregates };
-    const kind = try std.json.parseFromSliceLeaky(Kind, a, spans[0] orelse return error.MissingField, .{});
+    const kind = try record_reader.parseFromSliceLeaky(Kind, a, spans[0] orelse return error.MissingField, .{});
     const payload_index: usize = switch (kind) {
         .nodes => 1,
         .paths => 2,
@@ -5919,8 +5936,8 @@ fn parseRemoteGraphResultStreaming(alloc: std.mem.Allocator, scratch: std.mem.Al
     const payload = spans[payload_index] orelse return error.MissingField;
     inline for (fields, 0..) |_, i| if (spans[i] != null and i != 0 and i != payload_index and i != 6 and !(kind == .nodes and i == 5) and !(kind == .bindings and i == 7)) return error.UnknownField;
     const stats_span = spans[6] orelse return error.MissingField;
-    const stats = if (kind == .nodes or kind == .bindings) try std.json.parseFromSliceLeaky(indexes_openapi.GraphResultStats, a, stats_span, .{}) else exact: {
-        const value = try std.json.parseFromSliceLeaky(indexes_openapi.GraphExactResultStats, a, stats_span, .{});
+    const stats = if (kind == .nodes or kind == .bindings) try record_reader.parseFromSliceLeaky(indexes_openapi.GraphResultStats, a, stats_span, .{}) else exact: {
+        const value = try record_reader.parseFromSliceLeaky(indexes_openapi.GraphExactResultStats, a, stats_span, .{});
         break :exact indexes_openapi.GraphResultStats{ .returned_items = value.returned_items, .truncated = false };
     };
     if (spans[7]) |computed| {
@@ -5934,7 +5951,7 @@ fn parseRemoteGraphResultStreaming(alloc: std.mem.Allocator, scratch: std.mem.Al
             try expectScanner(&values_scanner, .array_begin);
             while (try values_scanner.peekNextTokenType() != .array_end) {
                 if (!value_arena.reset(.{ .retain_with_limit = 256 * 1024 })) _ = value_arena.reset(.free_all);
-                _ = try std.json.innerParse(std.json.ArrayHashMap(std.json.Value), value_arena.allocator(), &values_scanner, options);
+                _ = try record_reader.innerParse(std.json.ArrayHashMap(std.json.Value), value_arena.allocator(), &values_scanner, options);
             }
             _ = try values_scanner.next();
         }
@@ -5943,9 +5960,9 @@ fn parseRemoteGraphResultStreaming(alloc: std.mem.Allocator, scratch: std.mem.Al
     var result: db_mod.types.GraphSearchResult = .{ .name = try alloc.dupe(u8, name), .hits = &.{}, .total_hits = 0 };
     errdefer result.deinit(alloc);
     result.truncated = stats.truncated;
-    if (spans[5]) |status| result.metric_status = try parseRemoteGraphMetricStatusMap(alloc, try std.json.parseFromSliceLeaky(?std.json.ArrayHashMap(indexes_openapi.GraphMetricStatus), a, status, .{}));
+    if (spans[5]) |status| result.metric_status = try parseRemoteGraphMetricStatusMap(alloc, try record_reader.parseFromSliceLeaky(?std.json.ArrayHashMap(indexes_openapi.GraphMetricStatus), a, status, .{}));
     if (kind == .aggregates) {
-        const value = try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphAggregateValue), a, payload, .{});
+        const value = try record_reader.parseFromSliceLeaky(std.json.ArrayHashMap(indexes_openapi.GraphAggregateValue), a, payload, .{});
         if (value.map.count() == 0 or value.map.count() > graph_pattern_mod.max_count_aggregates) return error.InvalidRemoteResponse;
         result.aggregates = try parseRemoteGraphAggregates(alloc, value);
         if (!remoteGraphReturnedItemsMatch(stats.returned_items, result.aggregates.len)) return error.InvalidRemoteResponse;
@@ -5998,7 +6015,7 @@ fn parseRemoteGraphResultStreaming(alloc: std.mem.Allocator, scratch: std.mem.Al
                 }
             },
             .paths => {
-                const wire = try std.json.innerParse(indexes_openapi.GraphPathResult, ra, &rows, options);
+                const wire = try record_reader.innerParse(indexes_openapi.GraphPathResult, ra, &rows, options);
                 var parsed = try parseRemoteGraphPathResultNodes(alloc, &.{wire});
                 defer parsed.deinit(alloc);
                 try nodes.appendSlice(alloc, parsed.nodes);
@@ -6016,7 +6033,7 @@ fn parseRemoteGraphResultStreaming(alloc: std.mem.Allocator, scratch: std.mem.Al
                 alloc.free(values);
             },
             .bindings => {
-                const wire = try std.json.innerParse(indexes_openapi.GraphResultRow, ra, &rows, options);
+                const wire = try record_reader.innerParse(indexes_openapi.GraphResultRow, ra, &rows, options);
                 var parsed = try parseRemoteGraphRows(alloc, &.{wire});
                 defer parsed.deinit(alloc);
                 try matches.appendSlice(alloc, parsed.matches);
@@ -7336,7 +7353,7 @@ pub fn parseRemoteGraphMetricRerankStatus(
         const status_value = item.object.get("status") orelse return error.InvalidQueryResponse;
         const encoded = try std.json.Stringify.valueAlloc(alloc, status_value, .{});
         defer alloc.free(encoded);
-        var parsed = try std.json.parseFromSlice(indexes_openapi.GraphMetricStatus, alloc, encoded, .{});
+        var parsed = try record_reader.parseFromSlice(indexes_openapi.GraphMetricStatus, alloc, encoded, .{});
         defer parsed.deinit();
         result = try parseRemoteGraphMetricStatusValue(alloc, metric_name_value.string, parsed.value);
     }

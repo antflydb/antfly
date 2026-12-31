@@ -15,6 +15,7 @@
 
 //! Bounded range planning shared by native document readers and pending values.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 pub const Range = struct { offset: u64, length: usize };
 pub const Request = struct { key: []const u8, ranges: []const Range, output: [][]const u8 };
 pub const maximum_ranges = 512;
@@ -60,7 +61,7 @@ fn plan(size: usize, ranges: []const Range, context: anytype) !void {
         if (range.offset > size or range.length > size - range.offset) return error.EndOfStream;
         index.* = i;
     }
-    std.mem.sort(usize, order[0..ranges.len], ranges, struct {
+    stable_sort.sort(usize, order[0..ranges.len], ranges, struct {
         fn less(source: []const Range, left: usize, right: usize) bool {
             return source[left].offset < source[right].offset;
         }

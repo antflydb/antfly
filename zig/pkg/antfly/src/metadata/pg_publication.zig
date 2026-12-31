@@ -15,6 +15,7 @@
 
 //! Durable PostgreSQL publication membership, keyed by database incarnation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const feed = @import("changefeed_control.zig");
 const Identity = @import("../pgwire/pgoutput.zig").Identity;
 const A = std.mem.Allocator;
@@ -98,7 +99,7 @@ pub fn key(buffer: []u8, group: u64, database: feed.Digest, name: []const u8) ![
 
 pub fn parseWrite(a: A, bytes: []const u8) !std.json.Parsed(Write) {
     if (bytes.len == 0 or bytes.len > max_wire_bytes) return error.InvalidChangefeed;
-    var parsed = try std.json.parseFromSlice(Write, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Write, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;
@@ -106,7 +107,7 @@ pub fn parseWrite(a: A, bytes: []const u8) !std.json.Parsed(Write) {
 
 pub fn parseRecord(a: A, bytes: []const u8) !std.json.Parsed(Record) {
     if (bytes.len == 0 or bytes.len > max_wire_bytes) return error.ChangefeedCorrupt;
-    var parsed = try std.json.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Record, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

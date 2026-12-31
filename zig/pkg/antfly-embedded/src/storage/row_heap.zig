@@ -19,6 +19,7 @@
 //! MVCC/manifest ownership also protects its payload. No source lease is opened
 //! after observing a location, and physical relocation changes no row revision.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Crc32 = @import("antfly_hash").Crc32;
 const keys = @import("internal_keys.zig");
 const A = std.mem.Allocator;
@@ -264,7 +265,7 @@ pub fn resolveMany(a: A, reader: anytype, logical: []const []const u8, values: [
             at += 1;
         }
     };
-    std.mem.sort(Item, items, {}, Item.less);
+    stable_sort.sort(Item, items, {}, Item.less);
     const physical_keys = try a.alloc([]const u8, count);
     defer a.free(physical_keys);
     const physical_values = try a.alloc(?[]const u8, count);

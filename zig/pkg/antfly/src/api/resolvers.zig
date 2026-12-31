@@ -16,6 +16,8 @@
 //! Table-owned resolver resources. Runtime policy changes use the metadata
 //! compare-and-swap contract; data owners consume them through reconciliation.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const resolver = @import("antfly_resolver");
 const curation = local.storage_db_resolver_curation;
@@ -312,7 +314,7 @@ fn sampleForRequirements(server: anytype, a: std.mem.Allocator, snapshot: anytyp
                 else => continue,
             };
             const bytes = probe.bytes orelse continue;
-            const report = try std.json.parseFromSliceLeaky(curation.ProgressReport, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+            const report = try record_reader.parseFromSliceLeaky(curation.ProgressReport, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
             try mergeOwnerProgress(a, &result, probe.group, report);
         }
         offset += batch.len;
@@ -475,7 +477,7 @@ const catalog_read = @import("../metadata/resolver_catalog_read.zig");
 fn readResolverCatalog(server: anytype, a: std.mem.Allocator, input: catalog_read.Request, request: operation.RequestContext) !catalog_read.Page {
     try request.ensureActive();
     const bytes = try server.source.systemCatalog(a, request, .{ .resolver_catalog_read = input });
-    const page = try std.json.parseFromSliceLeaky(catalog_read.Page, a, bytes, .{});
+    const page = try record_reader.parseFromSliceLeaky(catalog_read.Page, a, bytes, .{});
     if (page.version != 1) return error.InvalidCatalogRecord;
     return page;
 }
@@ -536,13 +538,13 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
             return response(alloc, 200, .{ .redirects = try resolver.curation.redirectsWithOrigins(a, try cfg.effectiveAliasesAlloc(a), state, cfg.merges), .distinct = state.distinct, .revision = cfg.curation_revision });
         },
         .suppressions => return response(alloc, 200, .{
-            .configured = if (cfg.suppress_json.len > 0) try std.json.parseFromSliceLeaky(resolver.curation.Suppression, a, cfg.suppress_json, .{}) else resolver.curation.Suppression{},
+            .configured = if (cfg.suppress_json.len > 0) try record_reader.parseFromSliceLeaky(resolver.curation.Suppression, a, cfg.suppress_json, .{}) else resolver.curation.Suppression{},
             .runtime = (try resolver.curation.parseState(a, cfg.curation_json)).suppress,
             .revision = cfg.curation_revision,
         }),
         .render => {
             const Mention = struct { text: []const u8, label: []const u8, local_id: []const u8 = "query" };
-            const mention = try std.json.parseFromSliceLeaky(Mention, a, body, .{});
+            const mention = try record_reader.parseFromSliceLeaky(Mention, a, body, .{});
             const routing = local.storage_db_resolution_runtime;
             const excluded = try routing.siblingClaimedLabelsAlloc(a, all, &cfg);
             var parsed = try resolver.Resolver.initFromParts(a, cfg.table, cfg.key_template, .{ .labels = cfg.labels, .exclude_labels = excluded, .min_confidence = cfg.min_confidence orelse 0 }, cfg.type_must_match, "");
@@ -562,7 +564,7 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
             return response(alloc, 200, .{ .minted_key = minted, .key = index.canonical(minted), .table = cfg.table, .config_generation = cfg.effectiveGeneration(), .suppressed = suppressed });
         },
         .namespace => {
-            const intent = try std.json.parseFromSliceLeaky(curation.NamespaceRequest, a, body, .{});
+            const intent = try record_reader.parseFromSliceLeaky(curation.NamespaceRequest, a, body, .{});
             try server.authorizeIntegrityMutations(request, &.{.{ .table_name = intent.table, .deletes = &.{"resolver_namespace_authorization"} }});
             const plan = try curation.planNamespaceMetadata(a, table.indexes_json, resolver_name, intent);
             const grants = local.api_stored_destination_authorization;
@@ -593,7 +595,7 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
             if (server.source.vtable.system_catalog != null) {
                 const targets = [_]local.system_catalog_domain.Target{try local.system_catalog_domain.Target.parse(cfg.table)};
                 const bytes = try server.source.systemCatalog(a, request, .{ .resolve_many = .{ .targets = &targets } });
-                const bound = try std.json.parseFromSliceLeaky(local.system_catalog_domain.ResolvedMany, a, bytes, .{});
+                const bound = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.ResolvedMany, a, bytes, .{});
                 if (bound.tables.len != 1) return error.InvalidCatalogRecord;
                 destination_name = if (bound.tables[0]) |target| target.name else "";
             }
@@ -856,7 +858,7 @@ fn scanEntityConsumers(server: anytype, owner: std.mem.Allocator, snapshot: anyt
                 const targets = try a.alloc(domain.Target, end - offset);
                 for (destinations.keys()[offset..end], targets) |name, *target| target.* = try domain.Target.parse(name);
                 const reply = try server.source.systemCatalog(a, request, .{ .resolve_many = .{ .targets = targets, .expected_revision = revision } });
-                const bound = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, reply, .{});
+                const bound = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, reply, .{});
                 if (bound.tables.len != targets.len) return error.InvalidCatalogRecord;
                 revision = bound.revision;
                 for (bound.tables, destinations.values()[offset..end]) |target, *name| name.* = if (target) |table| table.name else "";
@@ -903,7 +905,7 @@ fn readNativeAuthority(server: anytype, a: std.mem.Allocator, table: anytype, in
     const root = try std.json.parseFromSliceLeaky(std.json.Value, a, if (table.indexes_json.len == 0) "{}" else table.indexes_json, .{});
     if (!native_authority.isNative(root)) return null;
     const bytes = try server.source.systemCatalog(a, request, .{ .resolver_catalog_read = .{ .table_name = table.name, .table_id = table.table_id, .mode = .authority, .authority = input, .expected_revision = cut } });
-    const view = try std.json.parseFromSliceLeaky(native_authority.View, a, bytes, .{});
+    const view = try record_reader.parseFromSliceLeaky(native_authority.View, a, bytes, .{});
     if (!view.native or view.table_id != table.table_id) return error.CatalogGenerationChanged;
     return view;
 }
@@ -953,7 +955,7 @@ fn publishAuthority(server: anytype, a: std.mem.Allocator, table: anytype, root:
     }
     try request.ensureActive();
     const bytes = try server.source.systemCatalog(a, request, .{ .resolver_authority_mutate = write });
-    const result = try std.json.parseFromSliceLeaky(native_authority.View, a, bytes, .{});
+    const result = try record_reader.parseFromSliceLeaky(native_authority.View, a, bytes, .{});
     if (!result.receipt) return error.ResolverCurationConflict;
     return result.stamp;
 }
@@ -1029,7 +1031,7 @@ fn proposalOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Alloc
     if (server.source.supports(.resolver_authority)) {
         var input: native_authority.Read = .{ .mode = .proposal, .id = id };
         if (op == .proposal_create) {
-            const proposed = try std.json.parseFromSliceLeaky(resolver.curation.ProposalRequest, a, body, .{});
+            const proposed = try record_reader.parseFromSliceLeaky(resolver.curation.ProposalRequest, a, body, .{});
             input = .{ .mode = .membership, .key = proposed.key, .id = try resolver.curation.proposalId(a, proposed) };
         } else if (op == .proposals) {
             const filter = try resolver.curation.proposalQuery(a, query);
@@ -1048,7 +1050,7 @@ fn proposalOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Alloc
         return response(alloc, 200, page);
     }
     if (op == .proposal_create) {
-        const input = try std.json.parseFromSliceLeaky(resolver.curation.ProposalRequest, a, body, .{});
+        const input = try record_reader.parseFromSliceLeaky(resolver.curation.ProposalRequest, a, body, .{});
         // Creation must prove the same namespace and authorization as an entity
         // action, without changing policy or scheduling model work.
         const proposal_id = try resolver.curation.proposalId(a, input);
@@ -1075,7 +1077,7 @@ fn proposalOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Alloc
         state = plan.state;
     } else {
         const Input = struct { options: ?resolver.curation.Options = null, pin_distinct: bool = false, actor: []const u8 = "", reason: []const u8 = "", expected_revision: ?u64 = null, wait: ?resolver.curation.Wait = null };
-        const input = try std.json.parseFromSliceLeaky(Input, a, if (body.len == 0) "{}" else body, .{});
+        const input = try record_reader.parseFromSliceLeaky(Input, a, if (body.len == 0) "{}" else body, .{});
         const decision: resolver.curation.ProposalDecision = .{ .accept = op == .proposal_accept, .options = input.options, .pin_distinct = input.pin_distinct, .actor = input.actor, .reason = input.reason, .expected_revision = input.expected_revision, .wait = input.wait };
         const proposal = try findProposal(state, id);
         const wanted: resolver.curation.ProposalState = if (decision.accept) .accepted else .rejected;
@@ -1108,7 +1110,7 @@ fn proposalOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Alloc
     if (op == .proposal_create and !server.source.supports(.resolver_authority)) try validateProposalPublicationCapacity(alloc, replacement, state);
     try request.ensureActive();
     _ = try publishAuthority(server, a, table, root, native, owned_templates.items, adoption_revision, request, admission);
-    if (op == .proposal_create) return response(alloc, 200, try findProposal(state, try resolver.curation.proposalId(a, try std.json.parseFromSliceLeaky(resolver.curation.ProposalRequest, a, body, .{}))));
+    if (op == .proposal_create) return response(alloc, 200, try findProposal(state, try resolver.curation.proposalId(a, try record_reader.parseFromSliceLeaky(resolver.curation.ProposalRequest, a, body, .{}))));
     return response(alloc, 200, .{ .proposal = try findProposal(state, id), .changed = true, .complete = true, .atomicity = "namespace", .applied = true, .results = @as([]const std.json.Value, &.{}) });
 }
 
@@ -1119,7 +1121,7 @@ fn entityOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocat
         try server.authorizeTableReads(a, request, &.{entity_table.name});
     } else try server.authorizeIntegrityMutations(request, &.{.{ .table_name = entity_table.name, .deletes = &.{key} }});
     const Input = struct { into: ?[]const u8 = null, replace: bool = false, pin_distinct: bool = false, absorbed: resolver.curation.Absorbed = .reject, actor: []const u8 = "", reason: []const u8 = "", expected_revision: ?u64 = null, wait: ?resolver.curation.Wait = null };
-    const input = try std.json.parseFromSliceLeaky(Input, a, if (body.len == 0) "{}" else body, .{});
+    const input = try record_reader.parseFromSliceLeaky(Input, a, if (body.len == 0) "{}" else body, .{});
     if (key.len == 0 or (op == .entity_merge and input.into == null)) return error.InvalidResolverCurationRequest;
     if (input.wait) |wait| if (wait.timeout_ms == 0 or wait.timeout_ms > 300000) return error.InvalidResolverCurationRequest;
     var root = try std.json.parseFromSliceLeaky(std.json.Value, a, if (entity_table.indexes_json.len == 0) "{}" else entity_table.indexes_json, .{});
@@ -1272,7 +1274,7 @@ fn entityProgressQuery(a: std.mem.Allocator, query: []const u8) !EntityProgressQ
 fn progressHeadsDigest(a: std.mem.Allocator, view: native_authority.View) ![32]u8 {
     const heads = try a.alloc(native_authority.records.Head, view.namespaces.len);
     for (view.namespaces, heads) |value, *head| head.* = value.head;
-    std.mem.sort(native_authority.records.Head, heads, {}, struct {
+    stable_sort.sort(native_authority.records.Head, heads, {}, struct {
         fn less(_: void, x: native_authority.records.Head, y: native_authority.records.Head) bool {
             return std.mem.lessThan(u8, x.key_template, y.key_template);
         }
@@ -1490,14 +1492,14 @@ fn reviewsOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Alloca
     var groups: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
     for (snapshot.ranges) |range| if (range.table_id == table.table_id) try groups.put(a, range.group_id, {});
     const ordered = try a.dupe(u64, groups.keys());
-    std.mem.sort(u64, ordered, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, ordered, {}, std.sort.asc(u64));
     if (groups.count() == 0) return error.StorageUnavailable;
     if (op == .review) {
         if (query.len > 0) return error.InvalidResolverCurationRequest;
         const token = try curation.decodeToken(GroupReviewToken, a, id);
         if (!groups.contains(token.group)) return error.ResolverCurationConflict;
         const Input = struct { actor: []const u8 = "", reason: []const u8 = "", decision: resolver.Decision, key: ?[]const u8 = null, table: ?[]const u8 = null, wait: ?resolver.curation.Wait = null };
-        const input = try std.json.parseFromSliceLeaky(Input, a, body, .{});
+        const input = try record_reader.parseFromSliceLeaky(Input, a, body, .{});
         const bytes = try std.json.Stringify.valueAlloc(a, curation.ReviewRequest{ .actor = input.actor, .reason = input.reason, .operation = .review, .resolver = cfg.name, .expected_revision = cfg.curation_revision, .id = token.value, .decision = input.decision, .key = input.key, .table = input.table }, .{});
         if (input.wait) |wait| if (wait.timeout_ms == 0 or wait.timeout_ms > 300000) return error.InvalidResolverCurationRequest;
         const reply = try server.executeResolverOperation(a, table.name, token.group, bytes, request);
@@ -1559,7 +1561,7 @@ fn mutationRequest(a: std.mem.Allocator, op: Operation, key: []const u8, body: [
         try root.object.put(a, "pin_distinct", .{ .bool = std.mem.eql(u8, query, "pin_distinct=true") });
     }
     try root.object.put(a, "action", .{ .string = action });
-    return std.json.parseFromSliceLeaky(resolver.curation.Request, a, try std.json.Stringify.valueAlloc(a, root, .{}), .{});
+    return record_reader.parseFromSliceLeaky(resolver.curation.Request, a, try std.json.Stringify.valueAlloc(a, root, .{}), .{});
 }
 
 const QueryFence = struct {
@@ -1608,7 +1610,7 @@ fn queryConfig(server: anytype, owner: std.mem.Allocator, a: std.mem.Allocator, 
         const seed_end = @min(seeds.len, seed_offset + 1024);
         const text_end = @min(texts.len, text_offset + 128);
         const bytes = try server.source.systemCatalog(page_allocator, request, .{ .resolver_catalog_read = .{ .table_name = cfg.table, .table_id = cfg.namespace_curation_table_id, .mode = .authority, .authority = .{ .mode = .policy, .expected_head = if (fence) |pinned| try pinned.expected(a, cfg) else null, .key_template = cfg.key_template, .seeds = seeds[seed_offset..seed_end], .texts = texts[text_offset..text_end], .aliases = if (profile != null or seed_offset == seed_end) &.{} else cfg.aliases, .query_profile = profile, .project_suppression = profile != null, .distinct = distinct, .complete_aliases = true } } });
-        const view = try std.json.parseFromSliceLeaky(native_authority.View, page_allocator, bytes, .{});
+        const view = try record_reader.parseFromSliceLeaky(native_authority.View, page_allocator, bytes, .{});
         if (!view.native or view.table_id != cfg.namespace_curation_table_id or view.namespaces.len != 1) return error.CatalogGenerationChanged;
         if (profile != null and view.namespaces[0].configured_suppression == null) return error.InvalidCatalogRecord;
         try joined.add(a, page_allocator, view.namespaces[0]);
@@ -1674,7 +1676,7 @@ test "resolver curation HTTP mention embedding rechecks admission before dispatc
 
 fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator, table: anytype, all: []const Config, cfg: Config, body: []const u8, request: operation.RequestContext, fence: ?*const QueryFence, admission: local.generating_mod.ChainControl) !@import("public_table_http.zig").OwnedResponse {
     const Input = struct { text: ?[]const u8 = null, extraction: ?std.json.Value = null };
-    const input = try std.json.parseFromSliceLeaky(Input, a, body, .{});
+    const input = try record_reader.parseFromSliceLeaky(Input, a, body, .{});
     if ((input.text == null) == (input.extraction == null) or cfg.source_artifact_kind != .asset) return error.InvalidArgument;
     const Server = @typeInfo(@TypeOf(server)).pointer.child;
     const Bridge = struct {
@@ -1754,7 +1756,7 @@ fn resolveQuery(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocator,
                 }
                 const bound: ?[]const ?domain.ResolvedTable = if (self.server.source.vtable.system_catalog != null) resolved: {
                     const bytes = try self.server.source.systemCatalog(arena, self.request, .{ .resolve_many = .{ .targets = targets } });
-                    const result = try std.json.parseFromSliceLeaky(domain.ResolvedMany, arena, bytes, .{});
+                    const result = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, arena, bytes, .{});
                     if (result.tables.len != targets.len) return error.InvalidCatalogRecord;
                     self.revision = result.revision;
                     break :resolved result.tables;

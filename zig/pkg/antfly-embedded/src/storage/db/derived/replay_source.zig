@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const backend_erased = @import("../../backend_erased.zig");
 const change_journal_mod = @import("change_journal.zig");
@@ -486,7 +487,7 @@ pub const Source = struct {
         const Context = struct {
             alloc: Allocator,
             scratch: change_journal_mod.BorrowedBinaryRecordScratch = .{},
-            rows: std.StringHashMapUnmanaged(*PendingDocumentGroup) = .empty,
+            rows: @import("../../../common/string_pointer_map.zig").StringPointerMap(PendingDocumentGroup) = .empty,
             sequence: u64 = 0,
 
             fn consume(raw: *anyopaque, sequence: u64, payload: []const u8) !void {
@@ -1169,7 +1170,7 @@ fn pendingDocumentGroupsToOwnedSlice(
     pending.deinit(alloc);
 
     if (groups.len > 1) {
-        std.mem.sort(PendingDocumentGroup, groups, {}, struct {
+        stable_sort.sort(PendingDocumentGroup, groups, {}, struct {
             fn lessThan(_: void, lhs: PendingDocumentGroup, rhs: PendingDocumentGroup) bool {
                 if (lhs.sequence != rhs.sequence) return lhs.sequence < rhs.sequence;
                 return std.mem.order(u8, lhs.doc_key, rhs.doc_key) == .lt;

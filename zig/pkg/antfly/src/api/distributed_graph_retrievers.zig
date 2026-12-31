@@ -31,6 +31,7 @@
 //! shard-local fast path (`requiresCoordinatorFusion`).
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const query_authorization = @import("query_authorization.zig");
 const db_mod = @import("antfly_local_sources").api_local_graph.db_mod;
 const graph_query_mod = @import("antfly_local_sources").graph_query;
@@ -413,7 +414,7 @@ fn globalListsAlloc(
     }
     const sets = try arena.alloc(graph_exec.NamedResultSet, lists.items.len);
     for (lists.items, sets) |*list, *set| {
-        std.mem.sort(db_mod.types.SearchHit, list.hits.items, {}, hitLess);
+        stable_sort.sort(db_mod.types.SearchHit, list.hits.items, {}, hitLess);
         const total = list.hits.items.len;
         const kept = @min(total, listWindow(req, list.name));
         set.* = .{

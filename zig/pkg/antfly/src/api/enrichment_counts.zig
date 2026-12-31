@@ -21,6 +21,7 @@
 //! `limit` documents are counted, and `next` resumes the walk. Counts are
 //! exact per page, not a snapshot across ranges.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const tables = @import("tables.zig");
 const catalog = @import("table_catalog.zig");
 const metadata_api = @import("../metadata/api.zig");
@@ -46,7 +47,7 @@ const OwnerPage = struct {
 
 pub fn parseRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(Request) {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
-    const parsed = std.json.parseFromSlice(Request, alloc, if (trimmed.len == 0) "{}" else trimmed, .{}) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Request, alloc, if (trimmed.len == 0) "{}" else trimmed, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidArgument,
     };
@@ -82,7 +83,7 @@ fn collectRanges(alloc: std.mem.Allocator, owners: []const *const metadata.Range
         const tmp = scratch.allocator();
         const plan = try std.json.Stringify.valueAlloc(tmp, .{ .origin_counts = .{ .from = start, .end = end, .limit = remaining } }, .{});
         const raw = try lookup.call(tmp, owner.start_key, plan);
-        const page = std.json.parseFromSliceLeaky(OwnerPage, tmp, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const page = record_reader.parseFromSliceLeaky(OwnerPage, tmp, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidResponse,
         };

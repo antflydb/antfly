@@ -15,6 +15,7 @@
 
 //! Request-owned authority cache retaining native pinned routing and fanout.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const operation = @import("antfly_local_sources").api_operation;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const http = @import("../../http_server.zig");
@@ -45,7 +46,7 @@ pub fn resolveOwners(
 ) !struct { revision: u64, owners: []const Owner } {
     if (physicals.len > 256) return error.CatalogCommandTooLarge;
     const reversed = try source.systemCatalog(scratch, context, .{ .resolve_many = .{ .storage_names = physicals, .expected_revision = revision } });
-    const names = try std.json.parseFromSliceLeaky(domain.ResolvedMany, scratch, reversed, .{});
+    const names = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, scratch, reversed, .{});
     if (names.logical_names.len != physicals.len or (revision != null and names.revision != revision.?)) return error.RowPolicyCatalogChanged;
     const owners = try scratch.alloc(Owner, physicals.len);
     var targets: std.ArrayList(domain.Target) = .empty;
@@ -61,7 +62,7 @@ pub fn resolveOwners(
     // No extra RPC on the ordinary, fully bound write path.
     if (targets.items.len != 0) {
         const forward = try source.systemCatalog(scratch, context, .{ .resolve_many = .{ .targets = targets.items, .expected_revision = names.revision } });
-        const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, scratch, forward, .{});
+        const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, scratch, forward, .{});
         if (resolved.revision != names.revision or resolved.tables.len != targets.items.len) return error.RowPolicyCatalogChanged;
         var next: usize = 0;
         for (physicals, names.logical_names, owners) |physical, logical, *owner| {

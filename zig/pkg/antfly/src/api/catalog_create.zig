@@ -17,6 +17,7 @@
 //! ingress layer resolves the target and authenticates the principal.
 //! Both protocols receive the same fully prepared catalog command.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.system_catalog_domain;
 const Context = local.api_operation.RequestContext;
@@ -115,7 +116,7 @@ pub fn reserveForRestore(server: *Server, physical_name: []const u8, request: ta
     prepared.indexes_json = expanded;
     const bytes = try submitScoped(server, alloc, target.value, physical_name, prepared, .{});
     defer alloc.free(bytes);
-    const result = std.json.parseFromSlice(catalog.MutationResult, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.MetadataMutationOutcomeUnknown;
+    const result = record_reader.parseFromSlice(catalog.MutationResult, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.MetadataMutationOutcomeUnknown;
     defer result.deinit();
     const resource = result.value.resource orelse return error.MetadataMutationOutcomeUnknown;
     if (result.value.revision == 0 or resource.kind != .table or resource.id == 0 or
@@ -218,7 +219,7 @@ const InitialAdmission = struct {
 
 pub fn matchesInitialAdmission(a: std.mem.Allocator, bytes: []const u8, expected: Server.FkInitialCreateBegin, digest: publication.Digest) bool {
     if (bytes.len > publication.max_bytes) return false;
-    const parsed = std.json.parseFromSlice(InitialAdmission, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const parsed = record_reader.parseFromSlice(InitialAdmission, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
     defer parsed.deinit();
     const proof = parsed.value;
     return proof.revision != 0 and proof.phase != .canceling and proof.phase != .canceled and
@@ -242,7 +243,7 @@ pub fn observeCreatedBinding(source: anytype, a: std.mem.Allocator, request: Con
     const read = observationContext(request) orelse return false;
     const bytes = source.systemCatalog(a, read, .{ .resolve = target }) catch return false;
     defer a.free(bytes);
-    const parsed = std.json.parseFromSlice(?catalog.ResolvedTable, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const parsed = record_reader.parseFromSlice(?catalog.ResolvedTable, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
     defer parsed.deinit();
     read.ensureActive() catch return false;
     const bound = parsed.value orelse return false;

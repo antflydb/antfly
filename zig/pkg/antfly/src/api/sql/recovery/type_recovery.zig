@@ -16,6 +16,7 @@
 //! Read-only recovery of namespace-owned type mutations. A token is an exact
 //! journal lookup identity, never a mutation replay or namespace authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const types = @import("../../../system_catalog/named_types.zig");
@@ -51,7 +52,7 @@ pub fn newReceipt(a: A, scratch: A, request: types.OutcomeRequest, revision: u64
     return withToken(a, request, token);
 }
 pub fn decodeOutcome(a: A, bytes: []const u8, request: types.OutcomeRequest, revision: u64) ?types.Outcome {
-    const outcome = (std.json.parseFromSliceLeaky(?types.Outcome, a, bytes, .{}) catch return null) orelse return null;
+    const outcome = (record_reader.parseFromSliceLeaky(?types.Outcome, a, bytes, .{}) catch return null) orelse return null;
     if (outcome == .pending) {
         outcome.pending.validate() catch return null;
         if (outcome.pending.revision < revision or !outcome.pending.matchesIncarnation(request.incarnation)) return null;
@@ -84,7 +85,7 @@ fn authorizeObservation(server: *http.ApiHttpServer, identity: ?http.Authenticat
         },
         else => return err,
     };
-    const snapshot = try std.json.parseFromSliceLeaky(types.Snapshot, a, bytes, .{});
+    const snapshot = try record_reader.parseFromSliceLeaky(types.Snapshot, a, bytes, .{});
     try snapshot.validate(a, lookup);
     try authorize(server, identity, a, snapshot.scopes[0].target);
     return std.mem.eql(u8, &snapshot.incarnation, &request.incarnation);
@@ -108,11 +109,11 @@ pub fn recoverIfType(server: *http.ApiHttpServer, identity: ?http.AuthenticatedI
     const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSqlRecoveryToken;
     const bytes = try scratch.alloc(u8, size);
     base64.Decoder.decode(bytes, encoded) catch return error.InvalidSqlRecoveryToken;
-    const header = std.json.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
+    const header = record_reader.parseFromSliceLeaky(struct { version: u8, kind: common.Receipt.Kind }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.version != 4 and header.kind != .type) return null;
     if (header.version != 4 or header.kind != .type) return error.InvalidSqlRecoveryToken;
     if (!server.source.supports(.sql_types)) return error.UnsupportedSqlExecution;
-    const token = std.json.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
+    const token = record_reader.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
     token.request.validate() catch return error.InvalidSqlRecoveryToken;
     const authorized = try authorizeObservation(server, identity, context, scratch, token.request);
     const owned = try a.dupe(u8, encoded);

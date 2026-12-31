@@ -1395,8 +1395,9 @@ Install Poppler (`pdftotext` and `pdftoppm`) and Tesseract with English language
 Build the local server and grep in the worktree, then run:
 
 ```sh
-(cd zig && zig build antfly grepaf -Doptimize=Debug -Dmetal=false -Dcuda=false -j2)
+(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly grepaf -Dlocal-inference=false -Dstrip=true -j1)
 bash scripts/smoke_native_sources.sh
+ANTFLY_SOURCE_SMOKE_ENGINE=lite bash scripts/smoke_native_sources.sh
 ```
 
 The smoke starts an isolated loopback database, acquires actual source/media
@@ -1405,7 +1406,13 @@ with the real grep executable. It covers text synchronization/deletion, PDF page
 timed audio, image captions, a video audio route, summaries, incomplete extraction,
 transient transcription failure, bounded cursor pagination, a 1,000-document
 member batch, source-versus-artifact trigram isolation, path/type exclusions and
-retained snapshot completion. The mixed-PDF checks import identical bytes through SharePoint text
+completion of generated members. The fixture holds the generator until the
+primary write is visible. A retained read must keep its empty lower bound
+after publication, while a fresh read must see the generated summary. Lite
+uses a single shard and checks live statements before and after publication.
+The ordinary publisher continues to request `full_index`.
+
+The mixed-PDF checks import identical bytes through SharePoint text
 publication and Drive native publication. The Drive fixture runs Tesseract on
 the pixels sent by the database. Other model HTTP replies
 are deterministic fixtures; this validates the integration, not GPU/model quality.

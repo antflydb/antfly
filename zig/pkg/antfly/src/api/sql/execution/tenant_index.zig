@@ -17,6 +17,8 @@
 //! checked by normal SQL and RLS. The grant, never a caller argument,
 //! chooses the collection, approved table, generation and root digest.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const engine = local.sql_runtime.tenant_retrieval;
 const http = @import("../../http_server.zig");
@@ -50,7 +52,7 @@ const Visibility = struct {
 
     fn read(a: A, raw: S, cut: grants.Cut, rows: usize) !Visibility {
         if (raw.len > 32 << 10) return error.Forbidden;
-        const record = std.json.parseFromSliceLeaky(struct {
+        const record = record_reader.parseFromSliceLeaky(struct {
             version: u8,
             grant_key: S,
             revision: u64,
@@ -104,7 +106,7 @@ fn fetch(a: A, server: *http.ApiHttpServer, table: S, prefix: S, digest: S, ctx:
     const reader = server.table_reads orelse return error.Forbidden;
     const doc = (try reader.lookup(a, table, key, .{ .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns, .cancellation = ctx.cancellation }, .read_index)) orelse return error.Forbidden;
     if (doc.json.len > 2 << 20) return error.SqlProgramLimitExceeded;
-    const envelope = std.json.parseFromSliceLeaky(struct { index_page: S }, a, doc.json, .{}) catch return error.Forbidden;
+    const envelope = record_reader.parseFromSliceLeaky(struct { index_page: S }, a, doc.json, .{}) catch return error.Forbidden;
     if (envelope.index_page.len > 512 << 10) return error.SqlProgramLimitExceeded;
     var hashed: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(envelope.index_page, &hashed, .{});
@@ -163,7 +165,7 @@ const BlockReader = struct {
                 start: usize,
                 values: []const S,
             };
-            const data = std.json.parseFromSliceLeaky(Payload, tmp, body, .{}) catch return error.Forbidden;
+            const data = record_reader.parseFromSliceLeaky(Payload, tmp, body, .{}) catch return error.Forbidden;
             const scope = data.scope;
             const m = self.manifest;
             if (data.values.len != block.rows or data.start != self.base or scope.table_id != self.table_id or
@@ -173,7 +175,7 @@ const BlockReader = struct {
         }
         const raw = self.data.?[ordinal - self.base];
         if (raw.len > 32768) return error.SqlProgramLimitExceeded;
-        return std.json.parseFromSliceLeaky([]const f64, self.arena.allocator(), raw, .{}) catch error.Forbidden;
+        return record_reader.parseFromSliceLeaky([]const f64, self.arena.allocator(), raw, .{}) catch error.Forbidden;
     }
 };
 
@@ -192,7 +194,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     var bytes: usize = root.len;
     var allowance = limits.publicationBytes(0);
     if (bytes > allowance) return error.SqlProgramLimitExceeded;
-    const manifest = std.json.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
+    const manifest = record_reader.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
     const restricted = manifest.version >= 3 and manifest.version <= 7;
     if ((manifest.version >= 4) != (manifest.authority != null)) return error.Forbidden;
     if (manifest.authority) |policy| {
@@ -255,7 +257,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
         const body = try fetch(tmp, server, table, prefix, digest, ctx);
         bytes += body.len;
         if (bytes > allowance) return error.SqlProgramLimitExceeded;
-        const page = std.json.parseFromSliceLeaky(Page, tmp, body, .{}) catch return error.Forbidden;
+        const page = record_reader.parseFromSliceLeaky(Page, tmp, body, .{}) catch return error.Forbidden;
         if (page.generation != pub1.generation or !std.mem.eql(u8, page.collection, pub1.collection) or
             !std.mem.eql(u8, page.tenant_id, tenant) or !std.mem.eql(u8, page.audience_id, cut.audience_id)) return error.Forbidden;
         const max_rows: usize = if (paged) 2048 else 256;
@@ -386,7 +388,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
             const labels = try a.alloc(S, aliases.count());
             var it = aliases.keyIterator();
             for (labels) |*out| out.* = it.next().?.*;
-            std.mem.sort(S, labels, {}, labelLess);
+            stable_sort.sort(S, labels, {}, labelLess);
             hit.aliases = labels;
         }
         result.hits = hits;

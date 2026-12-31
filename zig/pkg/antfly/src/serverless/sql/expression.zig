@@ -16,6 +16,7 @@
 //! Pointer-free scalar fragment instructions. Execution-only caches, settings
 //! captures and external decision providers never cross the worker boundary.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scalar = @import("antfly_local_sources").sql_scalar;
 const A = std.mem.Allocator;
 pub const Program = struct {
@@ -42,7 +43,7 @@ pub const Program = struct {
     pub fn jsonParse(a: A, source: anytype, options: std.json.ParseOptions) !Program {
         var lossless = options;
         lossless.parse_numbers = false;
-        const wire = try std.json.innerParse(Wire, a, source, lossless);
+        const wire = try record_reader.innerParse(Wire, a, source, lossless);
         for (wire.instructions) |*instruction| {
             if (instruction.operation != .literal) continue;
             const literal = &instruction.operation.literal;

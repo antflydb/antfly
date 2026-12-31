@@ -16,6 +16,7 @@
 //! Remote sparse generations use the native sparse index and its retained LSM
 //! checkpoint. No second posting codec or ranking implementation is involved.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const state = @import("lake_index_native_state.zig");
 const files = @import("lake_index_native_files.zig");
@@ -42,7 +43,7 @@ pub fn loadRoot(a: A, store: stores.ArtifactStore, ref: local.serverless_manifes
     if (ref.kind != .sparse_segment or !supportsMetadata(ref.metadata_version) or ref.byte_len > files.max_root_bytes) return error.InvalidNativeLakeSparseRoot;
     const bytes = try artifacts.readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, cancellation, cache);
     defer a.free(bytes);
-    const root = try std.json.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
+    const root = try record_reader.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
     if (root.version != ref.metadata_version or root.binding.sidecar_kind != .sparse or root.binding.column_bindings.len != 1 or root.config_json.len > 256 * 1024) return error.InvalidNativeLakeSparseRoot;
     try root.binding.validate();
     try root.generation.validate();
@@ -256,7 +257,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         defer uploaded.deinit(store.allocator);
         const declaration: Declared = .{ .name = wanted.name, .binding = binding, .artifact = .{ .kind = .sparse_segment, .name = wanted.name, .metadata_version = metadata_version, .artifact_id = uploaded.artifact_id, .byte_len = uploaded.byte_len, .checksum = uploaded.checksum } };
         const encoded = try std.json.Stringify.valueAlloc(ca, declaration, .{});
-        try result.append(out, try std.json.parseFromSliceLeaky(Declared, out, encoded, .{ .allocate = .alloc_always }));
+        try result.append(out, try record_reader.parseFromSliceLeaky(Declared, out, encoded, .{ .allocate = .alloc_always }));
     }
     return result.toOwnedSlice(out);
 }

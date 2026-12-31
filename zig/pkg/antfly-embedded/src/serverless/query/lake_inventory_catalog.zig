@@ -16,6 +16,7 @@
 //! Immutable snapshot file catalogs. Path-copying ordered trees reuse unchanged
 //! manifest chunks; selected readers never flatten the archive or sort its IDs.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const external = @import("../external_source/types.zig");
 const decoded = @import("lake_decoded_cache.zig");
 const Context = @import("lake_read_context.zig").Context;
@@ -459,7 +460,7 @@ pub const Index = struct {
             position.* = i;
             order.by_id.putAssumeCapacity(file.file_id, i);
         }
-        std.mem.sort(usize, order.order, hashes, struct {
+        stable_sort.sort(usize, order.order, hashes, struct {
             fn less(keys: [][32]u8, l: usize, r: usize) bool {
                 return std.mem.lessThan(u8, &keys[l], &keys[r]);
             }

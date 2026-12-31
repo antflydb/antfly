@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const json_helpers = @import("../api/json_helpers.zig");
 const schema_mod = @import("table_schema_impl.zig");
 
@@ -96,7 +97,7 @@ pub fn stampSchemaLifetimes(a: std.mem.Allocator, root: *std.json.ObjectMap, pre
     try stampColumnLineage(a, root, old.object, version);
     const indexes = root.get("relational_indexes") orelse return;
     if (indexes != .array or indexes.array.items.len == 0) return;
-    const projection = std.json.parseFromSliceLeaky(IndexLifetimesProjection, a, source, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const projection = record_reader.parseFromSliceLeaky(IndexLifetimesProjection, a, source, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
     };

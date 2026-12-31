@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const installation = @import("../system_catalog/replication/installation.zig");
 const Context = local.api_operation.RequestContext;
@@ -204,7 +205,7 @@ pub fn step(backing: std.mem.Allocator, source: anytype, driver: Driver, after: 
     try context.ensureActive();
     const bytes = try source.systemCatalog(a, context, .{ .sql_publication_capture_work = .{ .after = after.* } });
     if (bytes.len > installation.max_work_bytes) return error.CatalogCommandTooLarge;
-    const found = try std.json.parseFromSliceLeaky(?installation.Work, a, bytes, .{ .allocate = .alloc_always });
+    const found = try record_reader.parseFromSliceLeaky(?installation.Work, a, bytes, .{ .allocate = .alloc_always });
     after.* = if (found) |work| work.address else null;
     const work = found orelse return;
     var incarnation: [16]u8 = undefined;
@@ -247,7 +248,7 @@ pub fn stepCollection(backing: std.mem.Allocator, source: anytype, driver: Drive
     const a = arena.allocator();
     try context.ensureActive();
     const bytes = try source.systemCatalog(a, context, .{ .sql_publication_capture_work = .{ .collection = .{ .next = after.* } } });
-    const decoded = try std.json.parseFromSliceLeaky(?journal.CollectionWork, a, bytes, .{});
+    const decoded = try record_reader.parseFromSliceLeaky(?journal.CollectionWork, a, bytes, .{});
     const work = decoded orelse {
         after.* = null;
         return false;

@@ -16,6 +16,8 @@
 //! Administrator-only retry adapter. Each owner resets its exact failed
 //! checkpoint through durable 2PC; retries after partial progress are safe.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const reads = @import("table_read_source.zig");
 const writes = @import("table_write_source.zig");
 const records = @import("../common/topology_records.zig");
@@ -44,7 +46,7 @@ pub fn retry(
         try owners.append(alloc, range);
     };
     if (owners.items.len == 0 or owners.items.len > 4096) return error.TopologyChanged;
-    std.mem.sort(records.RangeRecord, owners.items, {}, struct {
+    stable_sort.sort(records.RangeRecord, owners.items, {}, struct {
         fn less(_: void, a: records.RangeRecord, b: records.RangeRecord) bool {
             return std.mem.order(u8, a.start_key, b.start_key) == .lt;
         }
@@ -67,7 +69,7 @@ pub fn retry(
             .cancellation = control.cancellation,
         }, .read_index)) orelse continue;
         defer response.deinit(alloc);
-        var command = try std.json.parseFromSlice(activation.Command, alloc, response.json, .{ .allocate = .alloc_always });
+        var command = try record_reader.parseFromSlice(activation.Command, alloc, response.json, .{ .allocate = .alloc_always });
         defer command.deinit();
         if (!command.value.retry or !std.mem.eql(u8, command.value.routing_key, owner.start_key)) return error.ConstraintActivationOwnerChanged;
         // Owner lookup may consume the remaining admission budget. Recheck
