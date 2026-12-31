@@ -2794,7 +2794,7 @@ const PlainKvDecode = struct {
     /// Which `PlainRecurrentState` slot a step at `position` reads: each parity
     /// is its own recording. 2 for a model without recurrent state.
     fn recurrentParity(self: *const PlainKvDecode, position: usize) u64 {
-        return if (self.recurrent != null) position % 2 else 2;
+        return if (self.recurrent) |*state| state.slot(position) else 2;
     }
 
     /// Return the recurrent state to the sequence's eager cache and stop
@@ -7022,6 +7022,15 @@ pub const NativeGenerationPipeline = struct {
     /// Whether a Qwen3-VL media prompt takes planned prefill chunks with its
     /// M-RoPE positions and DeepStack rows, then planned decode.
     fn plannedQwen3VlPrefillServes(self: *const NativeGenerationPipeline, prepared: *const qwen3vl_projector.PreparedPrompt, seq_len: usize, decode_state: *const NativeDecodeState, config: GenerationConfig) bool {
+        // A Qwen 3.5 vision prompt (LightOnOCR-3) carries its M-RoPE
+        // positions into the planned chunks; its recurrent layers take the
+        // slot pair (`plannedPrefillServes`).
+        if (self.gpt_config.family == .qwen3_5) {
+            if (prepared.deepstack_layer_count != 0 or prepared.input_embeddings == null or self.compiledWholeModel()) return false;
+            if (self.qwen_prefill_batch != null or (self.draft_cb != null and !plannedRoundsRequested(config))) return false;
+            if (prepared.token_ids.len < seq_len or prepared.plan.mrope_positions.len != 3 * seq_len) return false;
+            return self.plannedRecurrentPrefillEnabled() and decode_state.isPaged() and seq_len > 1 and decode_state.total_tokens == 0;
+        }
         if (self.gpt_config.family != .qwen3_vl or self.cb.kind() != .metal or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
         if (self.qwen_prefill_batch != null or (self.draft_cb != null and !plannedRoundsRequested(config))) return false;
         if (prepared.input_embeddings == null or prepared.token_ids.len < seq_len or prepared.plan.mrope_positions.len != 3 * seq_len) return false;
@@ -7054,9 +7063,15 @@ pub const NativeGenerationPipeline = struct {
     /// and read the target's KV through the same views.
     fn plannedPrefillServes(self: *const NativeGenerationPipeline, decode_state: *const NativeDecodeState, request: decoder_prefill.ChunkRequest, planned_rounds: bool) bool {
         if (!self.cb.traits().planned_prefill) return false;
-        if (!self.plainKvEnabled() or self.compiledWholeModel() or (self.draft_cb != null and !planned_rounds)) return false;
-        // A recurrent model's slots would advance over a chunk's rerun.
-        if (self.gpt_config.family == .qwen3_5 or decode_state.recurrent_state_cache != null) return false;
+        const recurrent = self.gpt_config.family == .qwen3_5;
+        const enabled = if (recurrent) self.plannedRecurrentPrefillEnabled() else self.plainKvEnabled();
+        if (!enabled or self.compiledWholeModel() or (self.draft_cb != null and !planned_rounds)) return false;
+        // Qwen 3.5's recurrent layers read one slot of `PlainRecurrentState`
+        // and write the other, committed once the chunk's frame ended, so a
+        // rerun reads the same state. Another model's recurrent cache has no
+        // such slots.
+        if (recurrent and decode_state.recurrent_state_cache == null) return false;
+        if (!recurrent and decode_state.recurrent_state_cache != null) return false;
         // The first chunk's append attaches the sequence.
         if (decode_state.kv_manager == null or decode_state.pool_id == null or (decode_state.sequence_id == null and decode_state.total_tokens != 0)) return false;
         // A sequence's view exists from its first chunk on: the first one
@@ -7066,7 +7081,7 @@ pub const NativeGenerationPipeline = struct {
         } else if (decode_state.total_tokens != 0) return false;
         // A Qwen3-VL prompt's chunks carry their positions; its delta shifts
         // only the text decoded after them.
-        if (decode_state.selection_capture_enabled or ((decode_state.qwen3vl_mrope_position_delta orelse 0) != 0 and self.gpt_config.family != .qwen3_vl)) return false;
+        if (decode_state.selection_capture_enabled or ((decode_state.qwen3vl_mrope_position_delta orelse 0) != 0 and self.gpt_config.family != .qwen3_vl and !recurrent)) return false;
         // A prompt-cache hit's attached prefix is the sequence's first rows,
         // which the views read as any earlier chunk's.
         if (request.capture_hidden or request.compact_selected or request.exact_repeat_probe) return false;
@@ -7090,10 +7105,10 @@ pub const NativeGenerationPipeline = struct {
         const end = request.total_chunk_end;
         if (chunk.len == 0 or chunk.len > end) return error.InvalidPrefillChunk;
         try decode_state.appendPrefillChunkWithCleanup(chunk.len, .{ .boundary = if (self.execution_cleanup_owner) |owner| owner.epoch() else null, .operation = self.cb.operationToken() });
-        const plain = try self.plainKvState(decode_state, end);
+        const start = end - chunk.len;
+        const plain = try self.plainKvStateFrom(decode_state, start);
         plain.drain(&self.cb);
         try plain.plan.setPipelined(false);
-        const start = end - chunk.len;
         plain.cache.positions = start;
         defer plain.cache.positions = decode_state.total_tokens;
         // A media prompt's chunk reads its assembled rows. The slice is a
@@ -7112,6 +7127,7 @@ pub const NativeGenerationPipeline = struct {
             .query_sequence_len = chunk.len,
             .kv_sequence_len = end,
             .plain_kv = &plain.cache,
+            .plain_recurrent = if (plain.recurrent) |*state| state else null,
             .position_delta = plain.position_delta,
             .visible_spans = spans,
             .mrope_positions = positioned.positions,
@@ -7128,7 +7144,8 @@ pub const NativeGenerationPipeline = struct {
         var forward = plan.backend();
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            plan.beginStepShifted(plan_mod.key("gpt-plain-prefill", &.{ chunk.len, @backingInt(request.output_intent), @intFromBool(part != null), if (spans) |runs| runs.len else 0, @intFromBool(positioned.positions != null), @intFromBool(positioned.deepstack != null) }), start, end, plain.position_delta);
+            // A recurrent model's chunk records once per slot it reads.
+            plan.beginStepShifted(plan_mod.key("gpt-plain-prefill", &.{ chunk.len, @backingInt(request.output_intent), @intFromBool(part != null), if (spans) |runs| runs.len else 0, @intFromBool(positioned.positions != null), @intFromBool(positioned.deepstack != null), plain.recurrentParity(start) }), start, end, plain.position_delta);
             const failure: anyerror = blk: {
                 const input: gpt_arch.PlainKvPrefillInput = if (part) |tensor| .{ .embeddings = .{
                     .hidden = plan.adoptAs(tensor, plan_mod.key("gpt-plain-prefill-rows", &.{})) catch |err| break :blk err,
@@ -7140,6 +7157,16 @@ pub const NativeGenerationPipeline = struct {
                     if (out.last_logits) |values| self.allocator.free(values);
                     break :blk err;
                 };
+                if (plain.recurrent) |*state| {
+                    state.commit(start, end);
+                    // The prompt's last chunk returns the state to the
+                    // sequence, which eager steps, prompt caches and later
+                    // requests read; planned steps go on from the slots.
+                    if (request.output_intent != .kv_only) state.writeBack(&self.cb) catch |err| {
+                        if (out.last_logits) |values| self.allocator.free(values);
+                        return err;
+                    };
+                }
                 if (plan_mod.stats_requested()) plan_mod.logStats(plan);
                 debugGenerationStage("executePrefill planned rows={d} end={d} output={s}", .{ chunk.len, end, @tagName(request.output_intent) });
                 return .{ .last_logits = out.last_logits, .greedy_token = out.greedy_token };
@@ -7191,6 +7218,12 @@ pub const NativeGenerationPipeline = struct {
     }
 
     fn plainKvState(self: *NativeGenerationPipeline, decode_state: *NativeDecodeState, length: usize) !*PlainKvDecode {
+        return self.plainKvStateFrom(decode_state, length - 1);
+    }
+
+    /// `plainKvState` for a forward whose first row is `first_row`: a
+    /// recurrent model's slots start from the state before that row.
+    fn plainKvStateFrom(self: *NativeGenerationPipeline, decode_state: *NativeDecodeState, first_row: usize) !*PlainKvDecode {
         const sequence_id = decode_state.sequence_id orelse return error.InvalidPagedKvState;
         // The prefill already filled this sequence's paged KV; a new
         // sequence makes new views.
@@ -7243,7 +7276,7 @@ pub const NativeGenerationPipeline = struct {
         if (plain.position_delta != 0 and self.gpt_config.family != .qwen3_5 and self.gpt_config.family != .qwen3_vl) return error.UnsupportedOperation;
         if (self.gpt_config.family == .qwen3_5) {
             const cache = if (decode_state.recurrent_state_cache) |*value| value else return error.UnsupportedOperation;
-            if (plain.recurrent == null) plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, length - 1)) orelse return error.UnsupportedOperation;
+            if (plain.recurrent == null) plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, first_row)) orelse return error.UnsupportedOperation;
         }
         return plain;
     }
@@ -7257,7 +7290,7 @@ pub const NativeGenerationPipeline = struct {
             PlainKvDecode.pipelines(&self.cb, self.plannedStepFusedHead() or self.plannedStepDeviceToken()))
         {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
-                if (plain.recurrent) |*state| state.committed = ids.len;
+                if (plain.recurrent) |*state| state.commit(ids.len - 1, ids.len);
                 return .{ .token = token };
             }
             // A model whose steps cannot hand their token over on the device
@@ -7301,7 +7334,7 @@ pub const NativeGenerationPipeline = struct {
             }
         };
         plain.cache.positions = ids.len;
-        if (plain.recurrent) |*state| state.committed = ids.len;
+        if (plain.recurrent) |*state| state.commit(ids.len - 1, ids.len);
         return logits;
     }
 
@@ -9248,6 +9281,20 @@ pub const NativeGenerationPipeline = struct {
         const turn_taking = self.execution_lock == null or
             (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
         return PlainKvDecode.enabled(&self.cb, self.plannedStepServes(), turn_taking);
+    }
+
+    /// Whether Qwen 3.5's prompt chunks run planned (`plannedPrefillChunk`)
+    /// on a backend that offers planned chunks: its recurrent layers read
+    /// and write `PlainRecurrentState`'s slot pair. They do so whether or
+    /// not the sequence's steps are planned; eager steps read the state the
+    /// last chunk wrote back. `ANTFLY_GPT_PLAIN_KV=0` keeps eager chunks, as
+    /// it keeps eager steps.
+    fn plannedRecurrentPrefillEnabled(self: *const NativeGenerationPipeline) bool {
+        if (!self.cb.traits().planned_prefill or !gpt_arch.qwen35PlainStepServes(&self.gpt_config)) return false;
+        if (!gpt_arch.PlainRecurrentState.backendSupported(&self.cb)) return false;
+        if (std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "0")) return false;
+        return self.execution_lock == null or
+            (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
     }
 
     /// Whether a greedy planned step takes the backend's fused head and
