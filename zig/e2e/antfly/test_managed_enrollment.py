@@ -1429,7 +1429,7 @@ def _managed_error_classes(offsets):
             log.seek(offset)
             for line in log:
                 match = re.search(
-                    rb"(?:pgwire statement stopped job=(?:execute|describe) "
+                    rb"(?:pgwire statement stopped job=(?:execute|describe|probe) "
                     rb"stage=(?:preparation|connection|admission|binding|receipt|execution|completion) "
                     rb"request=(?:signaled|expired|active) err="
                     rb"(?=(?:Canceled|Cancelled|QueryCanceled|DeadlineExceeded|Timeout)(?:\s|$))|"
@@ -1463,6 +1463,8 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
         + b"pgwire enrollment unresolved phase=notification class=DeadlineExceeded principal=private\n"
         + b"pgwire enrollment unresolved phase=other class=private\n"
         + b"pgwire statement stopped job=execute stage=execution request=active err=Timeout sql=private\n"
+        + b"pgwire statement stopped job=probe stage=preparation request=expired err=QueryCanceled catalog=private\n"
+        + b"pgwire statement stopped job=private stage=preparation request=expired err=Timeout\n"
         + b"pgwire statement stopped job=execute stage=binding request=active err=Timeout_private\n"
         + b"pgwire statement stopped job=describe stage=private request=expired err=QueryCanceled\n"
         + b"pgwire statement stopped job=execute stage=admission request=private err=DeadlineExceeded\n"
@@ -1476,6 +1478,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
     assert "phase=notification class=DeadlineExceeded" in result
     assert "job=execute stage=execution request=active err=Timeout" in result
+    assert "job=probe stage=preparation request=expired err=QueryCanceled" in result
     assert (
         "revisions=3 pending=renew renewed=true recovery=false advanced=false" in result
     )

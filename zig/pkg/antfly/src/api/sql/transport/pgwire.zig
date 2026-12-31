@@ -1722,14 +1722,14 @@ pub const Adapter = struct {
     fn descriptionCurrent(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request, description: wire.Description) !bool {
         const self: *Adapter = @ptrCast(@alignCast(raw));
         const credential: *Credential = @ptrCast(@alignCast(identity.context));
-        try validateRequest(request);
+        var job: Job = .{ .adapter = self, .alloc = alloc, .credential = credential, .request = request, .kind = .probe };
+        try job.validate();
         if (self.server.cfg.user_manager != credential.manager) return error.Unauthorized;
         const stamp = description.stamp orelse return false;
         if (!stamp.reusable or stamp.authority == 0 or stamp.authority != try credential.descriptionRevision()) return false;
         const previous = stamp.catalog orelse return true;
         var admission = self.server.sql_preparation_admission.tryAcquireLease() orelse return error.SqlWriteCapacityUnavailable;
         defer admission.release();
-        var job: Job = .{ .adapter = self, .alloc = alloc, .credential = credential, .request = request, .kind = .probe };
         try self.dispatch(&job);
         const current = job.catalog_stamp orelse return false;
         // The catalog RPC can span a grant change or credential expiry.
@@ -2112,7 +2112,7 @@ pub const Adapter = struct {
     }
 
     fn dispatch(self: *Adapter, job: *Job) !void {
-        if (job.kind == .notifications or job.kind == .notification_connect) try job.request.io.checkCancel() else try validateRequest(job.request);
+        if (job.kind == .notifications or job.kind == .notification_connect) try job.request.io.checkCancel() else try job.validate();
         if (self.server.cfg.user_manager != job.credential.manager) return error.Unauthorized;
         const io = http.ApiHttpServer.configuredDurableIo(self.server.cfg) orelse return error.SqlWriteCapacityUnavailable;
         var future = io.concurrent(Job.run, .{job}) catch return error.SqlWriteCapacityUnavailable;
@@ -4222,6 +4222,26 @@ const Job = struct {
     managed_stage: enum { preparation, connection, admission, binding, receipt, execution, completion } = .preparation,
     done: std.Io.Event = .unset,
 
+    // A cached description can expire during validation or a catalog
+    // probe, before runStatement. Keep the original stop class even if a
+    // subsequent boundary must report an unknown write outcome instead.
+    fn observeStop(self: *const Job, err: anyerror) void {
+        switch (self.kind) {
+            .probe, .describe, .execute => {},
+            else => return,
+        }
+        const state = statementStopState(&self.request, err) orelse return;
+        if (!@import("builtin").is_test and stopped_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+            std.log.warn("pgwire statement stopped job={s} stage={s} request={s} err={s}", .{ @tagName(self.kind), @tagName(self.managed_stage), @tagName(state), @errorName(err) });
+    }
+
+    fn validate(self: *const Job) !void {
+        validateRequest(self.request) catch |err| {
+            self.observeStop(err);
+            return err;
+        };
+    }
+
     fn run(self: *Job) void {
         defer self.done.set(self.request.io);
         self.runInner() catch |err| {
@@ -4411,20 +4431,19 @@ const Job = struct {
         // Every SQL completion boundary, including streamed/routine execution
         // and errors, must observe incoming messages beyond an older cache cut.
         if (self.kind == .execute) self.credential.notification_observation.revision = null;
-        try validateRequest(self.request);
+        try self.validate();
         if (self.kind == .probe) {
             // Extended protocol can revalidate the description before we
             // enter the statement, including before a ticketed EXECUTE.
-            self.catalog_stamp = catalogStamp(self.adapter.server, self.alloc, self.credential, self.request) catch |err|
+            self.catalog_stamp = catalogStamp(self.adapter.server, self.alloc, self.credential, self.request) catch |err| {
+                self.observeStop(err);
                 return @import("antfly_local_sources").sql_errors.catalogReadError(err);
+            };
             return;
         }
         const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
         self.runStatement(managed_write) catch |err| {
-            if (statementStopState(&self.request, err)) |state| {
-                if (!@import("builtin").is_test and stopped_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
-                    std.log.warn("pgwire statement stopped job={s} stage={s} request={s} err={s}", .{ @tagName(self.kind), @tagName(self.managed_stage), @tagName(state), @errorName(err) });
-            }
+            self.observeStop(err);
             const mapped = @import("../execution/managed_relation.zig").commandError(err, .{
                 .tracked = managed_write != null,
                 .applied = self.managed_write_applied,
@@ -7106,10 +7125,15 @@ test "SQL pgwire native stop observations preserve active, expired and signaled 
         try request.check();
     }
     try std.testing.expect(statementStopState(&request, error.Forbidden) == null);
+    var probe: Job = .{ .adapter = undefined, .alloc = std.testing.allocator, .credential = undefined, .request = request, .kind = .probe };
+    try probe.validate();
     request.deadline.raw.nanoseconds = request.deadline.clock.now(request.io).nanoseconds;
+    probe.request = request;
+    try std.testing.expectError(error.QueryCanceled, probe.validate());
     try std.testing.expectEqual(StopState.expired, statementStopState(&request, error.Timeout).?);
     cancel.store(true, .release);
     try std.testing.expectEqual(StopState.signaled, statementStopState(&request, error.QueryCanceled).?);
+    try std.testing.expectError(error.QueryCanceled, probe.validate());
     try std.testing.expectError(error.QueryCanceled, request.check());
 }
 
