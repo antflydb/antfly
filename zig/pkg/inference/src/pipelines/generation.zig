@@ -9287,12 +9287,15 @@ pub const NativeGenerationPipeline = struct {
     /// on a backend that offers planned chunks: its recurrent layers read
     /// and write `PlainRecurrentState`'s slot pair. They do so whether or
     /// not the sequence's steps are planned; eager steps read the state the
-    /// last chunk wrote back. `ANTFLY_GPT_PLAIN_KV=0` keeps eager chunks, as
-    /// it keeps eager steps.
+    /// last chunk wrote back. A backend opts in through
+    /// `BackendTraits.planned_recurrent_prefill` (off until measured);
+    /// `ANTFLY_GPT_PLAIN_KV=1` turns them on and `=0` off.
     fn plannedRecurrentPrefillEnabled(self: *const NativeGenerationPipeline) bool {
         if (!self.cb.traits().planned_prefill or !gpt_arch.qwen35PlainStepServes(&self.gpt_config)) return false;
         if (!gpt_arch.PlainRecurrentState.backendSupported(&self.cb)) return false;
-        if (std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "0")) return false;
+        const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "";
+        if (std.mem.eql(u8, choice, "0")) return false;
+        if (!self.cb.traits().planned_recurrent_prefill and !std.mem.eql(u8, choice, "1")) return false;
         return self.execution_lock == null or
             (self.cb.kind() == .metal and self.scheduler != null and self.scheduler_lease != null and self.io != null);
     }
