@@ -45,6 +45,7 @@ from conftest import (
     ready_index_status,
     resolve_binary_path,
 )
+from helpers import table_create_not_applied
 from test_scaling import (
     METADATA_MUTATION_NOT_ADMITTED_HEADER,
     METADATA_MUTATION_NOT_ADMITTED_VALUE,
@@ -155,6 +156,9 @@ def resolution_cluster(request: pytest.FixtureRequest):
         data_binary=resolve_binary_path(data) if data else None,
     )
     try:
+        # Registration alone cannot authorize a voter to install the
+        # statement timeline. Enroll every owner before the first DDL.
+        cluster.enroll_topology_voters(cluster.data_nodes)
         yield cluster
     finally:
         report = getattr(request.node, "rep_call", None)
@@ -308,14 +312,7 @@ class _Api:
                         raise AssertionError("unexpected table create observation")
                     deadline.sleep()
 
-            mutation_not_admitted = (
-                response.status_code == 503
-                and response.headers.get(METADATA_MUTATION_NOT_ADMITTED_HEADER, "")
-                .strip()
-                .lower()
-                == METADATA_MUTATION_NOT_ADMITTED_VALUE
-            )
-            if deadline is None or not mutation_not_admitted:
+            if deadline is None or not table_create_not_applied(response):
                 return self._check(response)
 
             last_not_admitted_response = (
@@ -588,6 +585,41 @@ def test_deadline_sleep_clamps_retry_after_to_remaining_time(
     deadline.sleep(2.0)
 
     assert sleep_delays == [0.25]
+
+
+@pytest.mark.parametrize(
+    "outcome,body,retry",
+    [
+        (
+            "not-applied-v1",
+            b'{"error":"metadata_mutation_not_applied","retryable":true}',
+            True,
+        ),
+        (
+            "not-applied-v1",
+            b'{"error":"metadata_mutation_not_applied","retryable":false}',
+            False,
+        ),
+        ("not-applied-v1", b"unavailable", False),
+        (
+            "unknown-v1",
+            b'{"error":"metadata_mutation_not_applied","retryable":true}',
+            False,
+        ),
+    ],
+    ids=["confirmed", "denied", "malformed", "conflicting"],
+)
+def test_create_table_requires_consistent_non_application_proof(outcome, body, retry):
+    response = _test_response(
+        "http://data-a/db/v1/tables/documents",
+        503,
+        headers={
+            **METADATA_MUTATION_NOT_ADMITTED_RESPONSE_HEADERS,
+            "X-Antfly-Raft-Mutation-Outcome": outcome,
+        },
+        body=body,
+    )
+    assert table_create_not_applied(response) is retry
 
 
 def test_create_table_retries_explicit_non_admission_within_deadline(
@@ -1042,6 +1074,12 @@ def _wait_for_mention_hydration(
                 and node["document"].get("canonical_name") == canonical_name
             )
         if hydrated:
+            # Every fixture has at most two input documents. The explicit
+            # match-all lane must still return the source, independently of
+            # the foreign documents hydrated by the traversal.
+            hits = last["responses"][0]["hits"]["hits"]
+            keys = [hit["_id"] for hit in hits]
+            assert keys.count(start_node) == 1, keys
             return graph
         deadline.sleep()
     raise AssertionError(
@@ -1052,18 +1090,22 @@ def _wait_for_mention_hydration(
     )
 
 
-replicated_resolution_backends = pytest.mark.parametrize(
-    "resolution_cluster",
-    [
-        "raft",
-        pytest.param(
-            "quepaxa",
-            marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-            ),
+_replicated_backends = [
+    "raft",
+    pytest.param(
+        "quepaxa",
+        marks=pytest.mark.skipif(
+            os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+            reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
         ),
-    ],
+    ),
+]
+replicated_resolution_backends = pytest.mark.parametrize(
+    "resolution_cluster", _replicated_backends, indirect=True
+)
+all_resolution_backends = pytest.mark.parametrize(
+    "resolution_cluster",
+    [pytest.param(None, id="single-replica"), *_replicated_backends],
     indirect=True,
 )
 
@@ -1082,6 +1124,45 @@ def test_multinode_autograph_resolves_promotes_and_hydrates_entities(
 @replicated_resolution_backends
 def test_multinode_autograph_recovers_after_data_restart(resolution_cluster):
     _exercise_multinode_autograph(resolution_cluster, restart_data=True)
+
+    # MATCH reads a second, filtered page of source rows before following
+    # the edges. Even after restart, every gateway must use the same reader
+    # for a shard's page, anchor scan and traversal within each statement.
+    payload = {
+        "graph_queries": {
+            "by_relation": {
+                "index": "relations_graph",
+                "match": {
+                    "anchor": "source",
+                    "nodes": {
+                        "source": {"filter": {"ids": ["doc:a"]}},
+                        "target": {"table": "entities"},
+                    },
+                    "edges": [
+                        {"from": "source", "to": "target", "types": ["mentions"]}
+                    ],
+                },
+                "return": {"bindings": ["target"], "limit": 10},
+            }
+        },
+        "limit": 10,
+    }
+    for base in resolution_cluster.data_api_urls:
+        node = _Api(base, resolution_cluster)
+        try:
+            # A graph-only request captures generations without retrieving
+            # any rows. An explicit match_all also returns the document page.
+            for options in ({"query": {"match_all": {}}}, {}):
+                result = node.query_table("documents", {**payload, **options})
+                graph = _graph_result(result, "by_relation")
+                assert graph is not None, result
+                keys = sorted(row["target"]["key"] for row in graph["rows"])
+                assert keys == ["org/antfly", "person/ada_lovelace"], (base, graph)
+                hits = result["responses"][0].get("hits", {}).get("hits", [])
+                expected = ["doc:a", "doc:b"] if options else []
+                assert sorted(hit["_id"] for hit in hits) == expected, (base, hits)
+        finally:
+            node.s.close()
 
 
 def _restart_data_owners(cluster):
@@ -1202,7 +1283,7 @@ def _exercise_multinode_autograph(
     api = _Api(cluster.data_api_urls[0], cluster)
 
     # Entities live in their own table (own shard group); documents are spread
-    # across multiple shards in an explicit multi-node metadata/data raft setup.
+    # across multiple shards on a separate replicated data plane.
     # Resolution reads entities cross-shard; promotion writes them cross-shard;
     # graph query hydrates the promoted entity documents through mention edges.
     api.create_table("entities", num_shards=1, deadline=_new_e2e_deadline())
@@ -1320,6 +1401,7 @@ def _exercise_multinode_autograph(
     assert second_entity_key in second_node_keys
 
 
+@all_resolution_backends
 def test_multinode_exact_candidates_follow_redirects_across_entity_shards(
     resolution_cluster,
 ):
@@ -1371,6 +1453,7 @@ def test_multinode_exact_candidates_follow_redirects_across_entity_shards(
     assert not {name.lower().replace(" ", "_") for name in names} & keys
 
 
+@all_resolution_backends
 def test_multinode_autograph_deleted_target_does_not_fail_surviving_graph(
     resolution_cluster,
 ):
