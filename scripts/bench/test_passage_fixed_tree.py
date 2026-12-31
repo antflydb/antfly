@@ -144,6 +144,26 @@ class FixedTree(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagree"):
             self.row()
 
+    def test_location_measurements_cannot_be_mixed_with_older_traces(self):
+        phases = ("indexed", "repeat")
+        totals = {name: {"reads": 0, "read_bytes": 0} for name in phases}
+        stages = [
+            {
+                "phase": name,
+                "stage_io": {
+                    key: {"reads": 0, "bytes": 0, "spans": 0}
+                    for key in fixture.SCAN_STAGES
+                },
+            }
+            for name in phases
+        ]
+        events = {"stages": stages}
+        old = fixture.measured_stages(events, totals, phases)
+        self.assertNotIn("vector_location", old["indexed"])
+        stages[-1]["stage_io"]["vector_location"] = {"spans": 1, "reads": 0, "bytes": 0}
+        with self.assertRaisesRegex(ValueError, "inconsistent stage"):
+            fixture.measured_stages(events, totals, phases)
+
     def test_posting_windows_require_sliced_work_in_both_passes(self):
         self.lines.append("passage_ordered_reads calls=2 bytes=400000 span=1048576")
         row = self.row()

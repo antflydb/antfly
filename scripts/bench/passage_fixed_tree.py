@@ -30,6 +30,7 @@ from pathlib import Path
 import passage_pressure as pressure
 from passage_retained_pressure import (
     DEVICE_STAGES,
+    SCAN_STAGES,
     PostingActivity,
     posting_profile,
     stage_totals,
@@ -151,8 +152,13 @@ def measured_stages(events, totals, phases):
         interval = totals[phase]
         physical = dict(reads=interval["reads"], bytes=interval["read_bytes"])
         counts = stage_totals([dict(io=physical, stage_io=sample["stage_io"])])
-        if counts is None or counts.keys() != set(DEVICE_STAGES):
+        if counts is None or counts.keys() not in (
+            set(DEVICE_STAGES),
+            set(SCAN_STAGES),
+        ):
             raise ValueError("missing stage breakdown")
+        if result and next(iter(result.values())).keys() != counts.keys():
+            raise ValueError("inconsistent stage breakdown")
         result[phase] = counts
     return result
 
