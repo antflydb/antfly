@@ -2102,7 +2102,7 @@ test "managed read resource requirements follow nested producers and reset at ev
         "SELECT payload FROM records EXCEPT SELECT tag FROM labels",
         "SELECT payload FROM records INTERSECT ALL SELECT tag FROM labels",
         "SELECT payload FROM records EXCEPT ALL SELECT tag FROM labels",
-        "SELECT count(*) FROM (SELECT payload FROM records INTERSECT ALL SELECT tag FROM labels) matched",
+        "SELECT count(*) FROM (SELECT payload FROM records INTERSECT ALL SELECT tag FROM labels) AS matching_rows",
         "WITH hidden AS MATERIALIZED (SELECT _id,payload FROM records EXCEPT ALL SELECT _id,tag FROM labels) SELECT _id FROM hidden",
         "SELECT length(string_agg(tag, ',' ORDER BY _id)) FROM labels",
     }) |sql| {
