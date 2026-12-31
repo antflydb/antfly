@@ -7108,6 +7108,11 @@ pub const NativeGenerationPipeline = struct {
         const recurrent = self.gpt_config.family == .qwen3_5;
         const enabled = if (recurrent) self.plannedRecurrentPrefillEnabled() else self.plainKvEnabled();
         if (!enabled or self.compiledWholeModel() or (self.draft_cb != null and !planned_rounds)) return false;
+        // A restored native checkpoint appends its new rows through its
+        // fitted cache (the device KV's attention-match binding), which a
+        // recorded forward cannot carry: its chunks run eager, as its decode
+        // steps do.
+        if (self.checkpoint_resume != null) return false;
         // Qwen 3.5's recurrent layers read one slot of `PlainRecurrentState`
         // and write the other, committed once the chunk's frame ended, so a
         // rerun reads the same state. Another model's recurrent cache has no
