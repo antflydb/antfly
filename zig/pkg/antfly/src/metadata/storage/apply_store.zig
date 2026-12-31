@@ -8296,6 +8296,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
         behind,
         snapshot,
         quepaxa,
+        missing_decoder,
         earlier_decoder,
         later_decoder,
         votes,
@@ -8322,7 +8323,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
         store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
         defer store.active_resolver_apply_position = .{};
         switch (cut) {
-            .bound_session => {},
+            .bound_session, .missing_decoder => {},
             .standalone => store.active_resolver_apply_position = .{},
             .no_term => store.active_resolver_apply_position.term = 0,
             .behind => cp.commit_index = 1,
@@ -8349,7 +8350,12 @@ test "initial child root receipt requires enrollment current reporter and exact 
         } else {
             try tx.put(cp_key, &encodeMetadataCheckpoint(cp));
         }
-        try tx.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group_id), try std.json.Stringify.valueAlloc(a, decoder, .{}));
+        const decoder_key = try ApplyStore.topologyActivationKeyForGroup(&buf, group_id);
+        if (cut == .missing_decoder) {
+            try tx.delete(decoder_key);
+        } else {
+            try tx.put(decoder_key, try std.json.Stringify.valueAlloc(a, decoder, .{}));
+        }
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .submission));
         const admission = store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .ordered);
         switch (cut) {
@@ -8452,7 +8458,7 @@ test "initial child root receipt requires enrollment across released Raft provis
         .namespace_id = system_catalog.default_namespace_id,
         .logical_name = "nodes",
         .min_ranges_explicit = true,
-        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1, .desired_replica_count = 1 },
+        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1 },
     });
     const prepared = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialCreatePrepare, a, prepared_bytes, .{});
     try std.testing.expectEqual(@as(usize, 1), prepared.child_ranges.len);
@@ -8491,7 +8497,13 @@ test "initial child root receipt requires enrollment across released Raft provis
             .{ .index = 3, .term = 1, .data = place },
         });
         defer outcome.deinit();
+        if (outcome.failure) |err| return err;
     }
+    // An obsolete placement policy makes the reservation a committed
+    // no-op. Require the exact hidden range before issuing receipts.
+    const reservation = (try store.initialGroupReservation(group, range.group_id)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(digest, reservation.plan_digest);
+    try std.testing.expectEqual(range.range_id, reservation.range_id);
     const replica = blk: {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
@@ -23642,7 +23654,7 @@ fn testReleasedRestorePublication(source: enum { retained, replayed }) !void {
         const cp_key = try a.dupe(u8, try ApplyStore.keyForGroup(&buf, group));
         const decoder_key = try a.dupe(u8, try ApplyStore.topologyActivationKeyForGroup(&buf, group));
         // A syntactically valid reservation alone cannot bypass the marker.
-        for (0..10) |fault| {
+        for (0..11) |fault| {
             var tx = try store.store.beginWriteTxn();
             defer tx.abort();
             store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
@@ -23672,6 +23684,7 @@ fn testReleasedRestorePublication(source: enum { retained, replayed }) !void {
                     try std.testing.expectError(error.NotFound, tx.get(try restore_staging.jobKey(&buf, group, other.id)));
                     continue;
                 },
+                10 => try tx.delete(decoder_key),
                 else => unreachable,
             }
             try applyRestoreStagingForTest(&store, &tx, group, reserve);
@@ -62537,7 +62550,7 @@ pub const ApplyStore = struct {
         const cp = (try checkpointTxn(txn, group)) orelse return false;
         if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return false;
         const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.bound_session_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return null,
+            error.TableTopologyProtocolUpgradeRequired => return false,
             else => return err,
         };
         if (activation.version != topology_protocol.bound_session_version or activation.statement_decoder_v1) return false;
