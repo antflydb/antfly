@@ -551,15 +551,14 @@ pub fn executeCoordinatorFusion(
             start.hits,
             consistency,
         ) catch |err| {
-            if (query_authorization.permissionFailure(err)) return err;
-            try checkFusionInputs(alloc, &req, &targets);
-            if (err == error.OutOfMemory and retained.denied) return error.GraphWorkBudgetExceeded;
-            return err;
+            const failure = if (err == error.OutOfMemory and retained.denied) error.GraphWorkBudgetExceeded else err;
+            return fusionFailure(alloc, &req, &targets, failure);
         };
         owned_graph_results.appendAssumeCapacity(graph_result);
         const stored = &owned_graph_results.items[owned_graph_results.items.len - 1];
         try checkFusionInputs(alloc, &req, &targets);
-        try admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stamp, stored);
+        admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stamp, stored) catch |err|
+            return fusionFailure(alloc, &req, &targets, err);
         try named_sets.append(arena, .{
             .name = retriever.name,
             .hits = stored.hits,
@@ -620,7 +619,8 @@ pub fn executeCoordinatorFusion(
         }
         if (missing and wants_bodies) {
             try checkFusionInputs(alloc, &req, &targets);
-            try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
+            hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base) catch |err|
+                return fusionFailure(alloc, &req, &targets, err);
         }
     }
     // Graph metric retrievers run per node and were merged across shards.
@@ -632,8 +632,19 @@ pub fn executeCoordinatorFusion(
 }
 
 fn checkFusionInputs(alloc: std.mem.Allocator, req: *const db_mod.types.SearchRequest, targets: *const query_authorization.ForeignReads) !void {
-    if (!targets.empty()) try targets.revalidate(alloc);
+    if (!targets.empty()) {
+        try @import("antfly_local_sources").api_query_response.checkDeadline(req);
+        try targets.revalidate(alloc);
+    }
     try query_authorization.checkCoordinator(req);
+}
+
+// An owner retry must first recheck every traversal that supplied its
+// input, including borrowed target grants outside the coordinator grant.
+fn fusionFailure(alloc: std.mem.Allocator, req: *const db_mod.types.SearchRequest, targets: *const query_authorization.ForeignReads, failure: anyerror) anyerror {
+    if (query_authorization.permissionFailure(failure)) return failure;
+    checkFusionInputs(alloc, req, targets) catch |err| return err;
+    return failure;
 }
 
 /// Captures the relations aggregations read that only fusion sees: each
@@ -809,8 +820,15 @@ test "artifact graph expansion retains earlier traversal grants through chained 
         defer target.deinit(a);
         try checkFusionInputs(a, &req, &targets);
     }
+    try std.testing.expectEqual(error.TopologyChanged, fusionFailure(a, &req, &targets, error.TopologyChanged));
     probe.revoke = true;
     try std.testing.expectError(error.Forbidden, checkFusionInputs(a, &req, &targets));
+    try std.testing.expectEqual(error.Forbidden, fusionFailure(a, &req, &targets, error.TopologyChanged));
+    try std.testing.expectEqual(error.RowPolicyDenied, fusionFailure(a, &req, &targets, error.RowPolicyDenied));
+    var expired = req;
+    expired.execution_deadline_ns = 0;
+    try std.testing.expectEqual(error.Timeout, fusionFailure(a, &expired, &targets, error.ReadPeerEndpointUnavailable));
+    try std.testing.expectEqual(error.RowPolicyDenied, fusionFailure(a, &expired, &targets, error.RowPolicyDenied));
 }
 
 test "artifact graph expansion checks live access around ranked and hydration fanout" {

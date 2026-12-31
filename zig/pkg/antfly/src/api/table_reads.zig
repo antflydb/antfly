@@ -7773,11 +7773,10 @@ pub const ProvisionedTableReadSource = struct {
                 consistency,
                 &meta,
                 worker_ctx.worker(),
-            ) catch |err| {
-                try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
-                return normalizeDistributedQueryOperationalError(err);
-            };
+            ) catch |err| return normalizeDistributedQueryOperationalError(err);
             defer merged.deinit();
+            // Only successful fusion needs the source again. Reacquiring
+            // after a denial could replace it with a retryable topology error.
             try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
             try checkQueryDeadline(req);
             const stamped_req = requestWithResultIdentityGeneration(distributed_graph_retrievers.postFusionRequest(req), merged);
@@ -32867,6 +32866,53 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 7002), prepared.route.?.group_id);
             try std.testing.expectEqual(@as(usize, 1), catalog.snapshot_count);
             try std.testing.expectEqual(@as(usize, 1), admission.begins);
+        }
+
+        test "artifact graph expansion preserves a fusion denial across source cutover" {
+            const Gate = struct {
+                admission: *TopologyReadAdmissionTracker,
+                checks: usize = 0,
+
+                fn deny(ptr: *anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.checks += 1;
+                    try std.testing.expectEqual(1, self.admission.ends);
+                    try std.testing.expectEqual(0, self.admission.active);
+                    self.admission.catalog.setGroup(7002);
+                    return error.RowPolicyDenied;
+                }
+            };
+            var catalog = MutableReadTopologyCatalog{};
+            var admission = TopologyReadAdmissionTracker{ .catalog = &catalog };
+            var source = ProvisionedTableReadSource.init(
+                "unused-fusion-denial",
+                catalog.iface(),
+                raft_mod.read_gate.alreadyReadSafeBarrier(),
+            );
+            source.prepare_for_read = admission.iface();
+            var gate = Gate{ .admission = &admission };
+            // Capturing a whole list runs fusion on the coordinator even
+            // with a single group. Deny as it hands off the first fanout.
+            const request = db_mod.types.SearchRequest{
+                .full_text = .{ .match = .{ .field = "title", .text = "alpha" } },
+                .graph_retrievers = &.{.{
+                    .name = "near",
+                    .start_set = "$full_text_results",
+                    .query = .{
+                        .query_type = .traverse,
+                        .index_name = "graph_idx",
+                        .start_nodes = .{ .result_ref = .{ .ref = "$query_results" } },
+                    },
+                }},
+                .relation_aggregation_sources = .{ .retrievers = true },
+                .captured_relations = &.{"$retriever_results.near"},
+                .relation_aggregations_json = "{\"page\":{\"from\":\"$retriever_results.near\",\"aggregation\":{\"type\":\"sum\",\"field\":\"amount\"}}}",
+                .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&gate, Gate.deny),
+            };
+            try std.testing.expectError(error.RowPolicyDenied, runDistributedQuery(&source, std.testing.allocator, "docs", request, .stale, null));
+            try std.testing.expectEqual(1, gate.checks);
+            try std.testing.expectEqual(1, admission.begins);
+            try std.testing.expectEqual(1, admission.ends);
         }
 
         test "distributed graph source read rejects topology change before aggregation" {
