@@ -7,6 +7,83 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Paced comparison on a716bcf6b8
+
+The optimized server at `a716bcf6b8` passed all three paced trials
+against native main at `ab85cadee4` on macOS arm64. This series measures the
+server before the batch admission change. The test harness and Sources
+changes through `9358ef420b` have the same Zig tree as `a716bcf6b8`.
+Use the [paced comparison command](published-search-reads.md#native-main-comparisons)
+with `--layout skewed`, a fresh checkout of each measured revision and
+a fresh output directory. Both binaries used `--release=fast`,
+`-Dstrip=true -j1`, `-Dlocal-inference=false` and
+`-Dstatement-terminal-trace=false`. The
+comparison verified both builds and rechecked the source revisions
+after the last trial. No trial reported a competing compiler, competing
+server or timing exclusion.
+
+Each run seeded 120,000 documents across 16 shards with four populated
+ranges, then replaced alternating batches of 24 and 120 rows 1,200 times
+at `full_index`. Three clients requested a materialized hourly histogram
+and one forced an exact scan. Each issued at a 100 ms cadence with a
+5 ms data control tick. The offered load caps throughput near 40 reads/s.
+
+The table gives each trial in order. The last four columns are elapsed
+p99 milliseconds for issued operations. Slots missed before dispatch
+have no observed latency. The runner also checked the deadlines against
+all offered slots.
+
+| Trial | Server | Completed reads | Missed slots | Acquire | Materialized | Exact | Confirmed commit |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | Main | 7,562 | 2 | 60.17 | 84.39 | 103.71 | 311.60 |
+| 2 | Candidate | 7,536 | 0 | 51.72 | 75.63 | 96.62 | 292.24 |
+| 3 | Candidate | 7,540 | 0 | 50.41 | 71.18 | 98.37 | 300.74 |
+| 4 | Main | 7,467 | 1 | 61.40 | 78.98 | 98.01 | 287.09 |
+| 5 | Candidate | 7,356 | 0 | 57.13 | 72.66 | 90.18 | 281.88 |
+| 6 | Main | 7,551 | 1 | 50.57 | 70.32 | 95.67 | 301.60 |
+
+All 22,432 candidate reads and 22,580 main reads passed the version and
+bucket checks. All 3,600 timed replacements per server committed. Both
+paths saw the final indexed sentinel in every trial. Every populated
+range advanced on both paths in each 200-batch window. No sampled reply
+reported a revision gap. All candidate requests completed, with no
+mixed batches, incorrect buckets, HTTP 503s or timeouts.
+
+Medians of the three p99s were 51.72 / 72.66 / 96.62 / 292.24 ms on the
+candidate and 60.17 / 78.98 / 98.01 / 301.60 ms on main. Each candidate
+trial cleared the respective release limits of 75 / 100 / 200 / 350 ms.
+Only the exact scan met its engineering target in every trial. Pairwise
+differences changed sign, so the results do not establish a uniform
+speedup. Peak sampled candidate RSS ranged from 2,008 to 2,181 MiB and
+disk use from 774 to 830 MiB. These samples cannot prove reclamation.
+
+The `native_phases.admission_paths` counters group each issued read once.
+On the candidate, 3,411 of 22,432 reads (15.2%) reacquired one or more
+shard readers to align their visibility. These reads accounted for
+1,666 of 1,755 admissions in the 20 ms and slower bins (94.9%). Main
+showed a similar pattern with 3,618 of 22,580 reads (16.0%) and 1,792
+of 1,878 slow admissions (95.4%). The first-attempt path without any
+reacquisition had a p99 below 18 ms in every trial. This narrows the
+next investigation to alignment during writes. The counters do not
+isolate time spent reacquiring readers from the delay that caused it.
+
+### Remaining commit latency drift
+
+Run `scripts/ci/zig-statement-latency.py --window 200` on the manifest
+with and without `--compare`. The median confirmed commit for each
+batch size rose from the first to the last window in all six runs.
+Within a trial and batch size, the increases ranged from 11.9 to 41.3 ms
+on the candidate and 23.5 to 39.0 ms on main (rounded p50s). Time from
+acknowledgment to final client confirmation stayed below 0.08 ms on
+the candidate. The paced run had no matched server spans to separate
+admission, consensus, storage and index visibility before acknowledgment.
+Measure those phases and debt on a separate diagnostic run. Verify two
+clean drain samples and slow-reader progress independently before
+claiming sustained qualification.
+
+The comparison manifest has SHA-256
+`c969f09d3ca91bcdfd3dc70a0a3cf4d9cd96cc0bb902fbab3267f897038b21e0`.
+
 ## Replication matrix and connector checks
 
 The release ladder omitted the independent increment workload. Its report
@@ -28,6 +105,115 @@ the four- and sixteen-shard `tagged-960` cases with ten replacements
 each. The two runs retired 22 decisions and reported no failures. These
 are correctness checks. Use the optimized comparison for timings.
 
+### Batch admission during a concurrent append
+
+The optimized server at `a716bcf6b8` passed 23 of 24 public replication
+cases. QuePaxa returned HTTP 500 with `SplitSourceProjectionNotReady`
+in the second burst of `test_concurrent_ordinary_increments_survive_recovery`.
+The same failure recurred once in five isolated repetitions. The first
+burst has 16 writers on one gateway and the second spreads 16 writers
+over the available gateways. The test checks both the counter and a
+distinct bit for every increment, then reopens the database. Retrying
+an unkeyed write after a lost response would invalidate the test.
+
+The storage path required exclusive transition readiness for an admission
+observation, so even a prepared append could reject a reader. The fix in
+`78223a01d3` uses the existing group lifetime pin and one committed read
+transaction for all the admission keys. The predecessor check at proposal
+still applies. The deterministic owner replacement test stages an append,
+verifies the published protocol and pin release, checks the transition
+fence and then changes the staging mode to replacement. Replacement must
+refuse both observations. Nine distinct storage cases passed across two
+filtered runs with zero skips, failures or reported leaks.
+
+Run the following from `zig/` for the owner replacement regression.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly-data-storage-test \
+  -Dstrip=true -j1 -Dlocal-inference=false -Dstatement-terminal-trace=false \
+  -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement"
+```
+
+The optimized server built with the two storage files at `78223a01d3`
+passed the same 24 public cases. All six JUnit reports verified the
+exact adapter names and outcomes. The failing QuePaxa case also passed
+15 more runs, each on a fresh cluster. No HTTP or client retry was added.
+The patch applied to the `9358ef420b` worktree had SHA-256
+`c4f76e956a84a1142d77c148b2a37cf26a737fc8d428d91f935ab879ba207370`.
+The optimized binary had SHA-256
+`4e7afb7ebff7721dd8c5fbc1d371353397c7468c175adf084082bd4a21279505`.
+Both storage blobs, the Sources tree and the fixture tree matched the
+committed inputs. The four encrypted recovery cases require independent
+fixtures and were outside this run.
+
+### Hourly retirement after the admission fix
+
+Use the storage change at `78223a01d3` and the same fixtures as the
+optimized comparison. The first three checks used the timing binary
+with `-Dstatement-terminal-trace=false`. The read assertions passed,
+but the retirement checks timed out looking for events that the binary
+could not emit. Exclude those attempts. Run the four cases separately
+with the trace-enabled binary. Retain the original timeouts.
+
+```sh
+cd zig
+python3 tools/run_bounded_zig_build.py -- build antfly \
+  -Dstrip=true -j1 -Dlocal-inference=false -Dstatement-terminal-trace=true \
+  -Dstatement-test-faults=false --prefix .zig-cache/qualification245/install
+export ANTFLY_BIN="$PWD/.zig-cache/qualification245/install/bin/antfly"
+export ANTFLY_E2E_STATEFUL_RAFT=1 ANTFLY_E2E_DISABLE_PROCESS_REUSE=1
+export ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation
+export ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1
+for profile in stress-small tagged-960-4-10 tagged-960-16-10 stress-medium
+do
+  python3 -m pytest -qs \
+    "e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[$profile]" || exit 1
+done
+```
+
+| Fixture | Rows | Shards | Replacements | Correct reads | Retired decisions |
+|---|---:|---:|---:|---:|---:|
+| `stress-small` | 960 | 4 | 8 | 208 | 9 |
+| `tagged-960-4-10` | 960 | 4 | 10 | 713 | 11 |
+| `tagged-960-16-10` | 960 | 16 | 10 | 793 | 11 |
+| `stress-medium` | 12,000 | 16 | 32 | 1,003 | 35 |
+
+All 2,717 reads passed. Both tagged tests observed intermediate versions
+on the materialized and scan routes without mixing batches. All 66
+decisions including seed writes retired. Each run ended with zero pending.
+The diagnostic binary had SHA-256
+`3470416963868153331a30dd50f5383c69e1d7a9d59726272ad5a552b147a65e`.
+Measure latency separately with tracing disabled.
+
+### Hourly controls after the admission fix
+
+Two attempts verified 7,712 and 8,000 correct reads and 1,200
+confirmed replacements each. In both cases a new compiler started during
+the workload. The fixture rejected both runs with `zig_overlap`.
+Exclude them from latency comparisons.
+
+The follow-up used the same optimized server as the public replication
+checks and a fresh local Raft cluster. To repeat the individual diagnostic
+in a fresh shell from the repository root, export `ANTFLY_BIN` with the
+absolute path to that binary. Use a new output directory. Keep host
+checks enabled.
+
+```sh
+cd zig
+out=$(mktemp -d)
+ANTFLY_COMPARISON_ARM=fresh ANTFLY_COMPARISON_SIZE=release \
+ANTFLY_COMPARISON_WORKLOAD=concurrent ANTFLY_COMPARISON_LAYOUT=skewed \
+ANTFLY_E2E_DATA_CONTROL_TICK_MS=5 ANTFLY_READER_PERIOD_MS=100 \
+ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation \
+ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 ANTFLY_E2E_STATEFUL_RAFT=1 \
+ANTFLY_COMPARISON_REPORT="$out/comparison.json" \
+ANTFLY_COMPARISON_PROGRESS="$out/progress.json" \
+uv run --frozen --project e2e/antfly python -m pytest -qs \
+  e2e/antfly/test_hourly_comparison.py::test_hourly_comparison
+```
+
+### Extended Sources checks
+
 With the merged `ad94719ffb` grepaf client, all 16 public federation
 tests passed. Sources at `acee3937c9` passed 738 tests with the Go race
 detector, including the client delivery tests, with 24 opt-in tests
@@ -44,8 +230,29 @@ Exclude its HTTP 400 and missing media results.
 
 The older server at `170c7317f6` still returned HTTP 503 from graph
 edge reads during the extended Lite suite. It predates `1f6a805f65`,
-which removed a second acquisition of the same replay lock. Repeat the
-full suite with that change and inspect any remaining failures separately.
+which removed a second acquisition of the same replay lock. The later
+run below checked both backends for a recurrence.
+
+Run the root tests of `go/pkg/sources` against disposable servers using
+`ANTFLY_SOURCE_SMOKE_ENGINE=lite` and then `local`. Use the loopback media
+fixture, 10 records, a knowledge scale of six, the merged grepaf client
+and the schema under `zig/pkg/grepaf/schema`. Run the two restart cases
+after each server reopens its storage. Keep the same Sources revision
+and server flags on both arms.
+
+With the Go code at `9358ef420b`, each engine passed 616 cases followed by
+both restart cases on the optimized `a716bcf6b8` server. Neither server log
+recorded a graph edge read failure. A sparse checkout initially omitted the
+schema fixture. Restoring that tracked directory resolved the test setup
+failure. The optimized `ab85cadee4` control also passed both suites on a
+second host. One initial control run timed out waiting for a mock migration
+job. The same test passed 15 isolated repeats with its original timeout.
+The optimized server with the admission correction at `78223a01d3` also
+passed 616 cases and both restarts on each engine, with no skips and no
+`ReadUnavailable` graph edge errors in either log.
+
+These checks establish behavior with local storage and synthetic providers.
+They do not cover permissions on a live provider account.
 
 ## Follow-up on the encryption qualification branch
 

@@ -57,27 +57,31 @@ Run balanced, read-only, saturation and slow-reader controls separately.
 
 ## Current evidence
 
-**Release remains blocked.** The optimized comparison covers a private
-integration on 7c57786b03 and predates the latest SQL changes. Each row records
-what a particular build proved. Run the [release checks](#required-on-one-candidate) together
-on the same candidate before promoting it.
+**Release remains blocked.** The optimized comparison of a716bcf6b8 with
+ab85cadee4 met the latency limits. Commit times still rose on both servers.
+The comparison predates the batch admission fix.
+[Two runs after the fix](published-search-reads-evidence.md#hourly-controls-after-the-admission-fix)
+passed the read and write checks but overlapped other builds. Exclude
+their timings. Run the [release checks](#required-on-one-candidate)
+together on the final binary before promoting it.
 
 | Check | Evidence | Remaining verification |
 | --- | --- | --- |
-| [Public replication](published-search-reads-evidence.md#replication-matrix-and-connector-checks) | Server 170c7317f6 passed all 20 shared cases and four schema variants with the a716bcf6b8 fixture. A duplicate Raft result can no longer substitute for hot standby. | Repeat on the release binary. Verify the encrypted recovery cases separately. |
+| [Public replication](published-search-reads-evidence.md#batch-admission-during-a-concurrent-append) | On a716bcf6b8, the unkeyed QuePaxa burst returned a 500. The optimized storage fix at 78223a01d3 passed all 24 public cases and 15 extra bursts after nine focused storage checks. | Run encrypted recovery separately. Keep the conditional proposal and store replacement checks in the release run. |
 | [Merge and revocation](published-search-reads-evidence.md#delivery-and-failover-controls) | On 78ba28d9bd the one-page QuePaxa case passed ten repeats. All 20 public checks and four additional revocations passed. | Repeat on the integrated build with one client submission, including delivery after owner replacement. |
 | [Lite export](published-search-reads-evidence.md#lite-export-after-deferred-reclamation) | On 7c57786b03 two [live exports with a full log](published-search-reads-evidence.md#full-redo-log-during-maintenance) failed. On 1701589107 three runs passed 597 checks each and six restart probes in total. | On the integrated tree include both redo layouts, the crash oracle, physical handoff, stable exports and bounded maintenance under pressure. |
 | [Pacing](published-search-reads-evidence.md#reader-admission-while-the-limiting-shard-is-idle) | On cd7c2f9da3 an early wake scheduled 2 ms instead of the remaining 250 µs. | Reproduce and retest the 750 µs wake. Compare per-request waits and alignment across all four clients. |
-| [Hourly comparison](published-search-reads-evidence.md#hourly-sentinel-and-the-six-rejected-trials) | All six trials failed the final sentinel because the harness changed the write destination. The small control now observes both changed histograms. A moving baseline invalidates the series. | Repeat on the integrated candidate with clean machine and timing records, including the final indexed write. |
+| [Hourly retirement](published-search-reads-evidence.md#hourly-retirement-after-the-admission-fix) | Four trace-enabled cases at 78223a01d3 passed 2,717 reads. The tagged tests observed intermediate versions on both routes. All 66 decisions retired. | Repeat at release scale with slow readers, cancellation and explicit reclamation checks. |
+| [Hourly comparison](published-search-reads-evidence.md#paced-comparison-on-a716bcf6b8) | The optimized a716bcf6b8 server passed three trials with 22,432 correct reads, no missed slots and 3,600 confirmed replacements. Both paths saw the final sentinel after every trial. | Verify the final server with the same settings. Keep the [six rejected trials](published-search-reads-evidence.md#hourly-sentinel-and-the-six-rejected-trials) out of the comparison. |
 | [Recovery owner](published-search-reads-evidence.md#follow-up-recovery-on-main) | cbb802bdf1 stopped the stale worker before retirement and allowed the owner to resume. | Repeat lost replies and successor races with both quorum protocols. |
 | [Vote read](published-search-reads-evidence.md#lost-vote-observation) | A dropped reply produced HTTP 500. Both trials on fb8fee26a3 recovered the identical vote from a surviving voter under one client submission. | Verify the full suite with that fault active. |
 | [Graph discovery](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection) | On 711cd51df3 both protocols recovered the forced busy read under one POST. | Require the same catalog fence and read controls on the release build. |
 | [Delivery](published-search-reads-evidence.md#recovery-and-graph-integrity) | All 81 public checks passed on a4179b8098, including reparenting and all 16 shared cases. Two additional lost cleanup replies passed separately on the same server. | Require all 83 together on the final binary. Preserve exact outcomes through PREPARE, delivery, release and handoff reply loss without inventing a receipt. |
 | [Graph policy](published-search-reads-evidence.md#recovery-and-graph-integrity) | All 25 graph, repair and journal tests passed on a4179b8098, including both previously failing rollbacks. | Repeat with the complete release ladder. Require continued replay after cleanup and eventual reclamation after successful replacement. |
-| [Provider checks](published-search-reads-evidence.md#inference-free-clients) | On 15547fd5bf the four failing knowledge reads, 375 concurrent Lite reads and both restart probes passed. Local storage passed all 597 Sources cases. | Close the separate [Lite retained snapshot failure](published-search-reads-evidence.md#lite-resolver-and-catalog-reads) in the full suite. Verify live permissions and revocation. |
+| [Provider checks](published-search-reads-evidence.md#extended-sources-checks) | With 9358ef420b Sources, optimized a716bcf6b8 passed 616 root tests and both restart cases on each of Lite and local storage. No graph read errors appeared in either log. | Retest on the release binary. Confirm live permissions, revocation and managed freshness separately. |
 | [Readiness](published-search-reads-evidence.md#ready-readers-and-close-delivery) | All 170 ranked cases and both catalog timing and admission checks passed on a4179b8098. | Bound retries after unrelated notifications and preserve ready order under load. |
-| [Earlier comparison](published-search-reads-evidence.md#optimized-paired-hourly-diagnostic) | Two clean a4179b8098 trials met the new latency limits. Both builds showed rising median commits. A separate diagnostic missed drain confirmation by 0.6 s. | Run the six-trial series on the final binary. Check every slot, same-size commit drift, resource recovery and two successive clean drain samples within 30 s. |
-| [Measurement](published-search-reads-evidence.md#optimized-native-main-comparison) | Three consecutive candidate trials met the release limits with 22,887 correct reads, nine missed slots and 3,600 confirmed replacements. Median commit latency rose on both arms. | Attribute the increase. Repeat on the final tree with the balanced, read-only, saturation, reclamation and slow-reader controls. |
+| [Commit drift](published-search-reads-evidence.md#remaining-commit-latency-drift) | Within each batch size the median commit became slower on both arms. The paced trials did not measure the internal phases. | Trace the slow writes and measure maintenance debt in a diagnostic run. Verify two successive clean drain samples within 30 s. |
+| [Measurement](published-search-reads-evidence.md#paced-comparison-on-a716bcf6b8) | Median p99s for acquisition, materialized and exact reads and indexed commits were 51.72, 72.66, 96.62 and 292.24 ms respectively. Each trial passed the four latency gates. The sign of the difference from ab85cadee4 varied by pair. | Only the exact scan reached its engineering target in all three trials. Run balanced, read-only, saturation, reclamation and slow-reader controls. |
 | [SQL session ownership](published-search-reads-evidence.md#sql-session-ownership) | The terminal write and acknowledgment preserve the admitted guard and coordinator lineage. The build with #2303 passed all 36 session checks at 170c7317f6. The corrected ranked cohort passed all three steps at 5538132f15. | Verify public COMMIT and replay under owner replacement on the exact release revision. |
 
 See [earlier public checks](published-search-reads-evidence.md#earlier-public-recovery-and-placement-checks)
@@ -139,11 +143,15 @@ still require a causal explanation and regression.
   repins and the latency of minimum revision admission.
 #### Comparison and deployment
 
-- [ ] Compare current main and the candidate with native visibility,
+- [x] Compare main ab85cadee4 and candidate a716bcf6b8 with native visibility,
   identical optimized builds and local inference disabled. Record
   acquisition, materialized reads, exact scans and indexed commits
   separately. Account for every scheduled slot, including missed offers.
   Keep the historical activation control separate from this comparison.
+- [ ] Repeat the series on the final binary. Pair commits by batch size
+  and collect phase timings, maintenance debt and two clean drain samples
+  separately from the paced measurements. Account for rising commit time
+  on both servers before closing sustained qualification.
 - [ ] Qualify the default main build on both distributed engines. Run the
   two-account application checks and staged rollout only after qualification.
 
