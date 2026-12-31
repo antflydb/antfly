@@ -16887,12 +16887,9 @@ fn chooseActivationQuantParallelPlan(
     const capped_cpu_count = @max(@as(usize, 1), @min(cpu_count, max_workers));
     if (capped_cpu_count <= 1) return .disabled();
 
-    // Each worker quantizes at least the minimum work: at 24 rows of 1024 a
-    // split over every core cost more in hand-offs than it saved.
     const work_units = rows * in_dim;
-    const min_work = @max(quantParallelMinWorkUnitsPerWorker(), 1);
-    if (work_units < min_work) return .disabled();
-    return .{ .worker_count = @max(1, @min(@min(capped_cpu_count, rows), work_units / min_work)) };
+    if (work_units < quantParallelMinWorkUnitsPerWorker()) return .disabled();
+    return .{ .worker_count = @min(capped_cpu_count, rows) };
 }
 
 fn kPreparedWorker(comptime kind: gguf_tensor_types.KnownTensorType, ctx: *KPreparedWorkerCtx) void {

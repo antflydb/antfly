@@ -141,16 +141,19 @@ pub const default_spin_ns: u64 = 100_000;
 const SpinPool = struct {
     workers: usize = 0,
     spin_ns: u64 = default_spin_ns,
-    /// The current round's jobs. Participants claim indices from `next`
-    /// until the batch is exhausted, so a batch larger than the pool still
-    /// runs here (several jobs per thread) instead of falling back to a
-    /// parked Io group, and uneven jobs balance across threads.
+    /// The current round's jobs. A batch that fits gives helper `i` job
+    /// `i` and the caller the last one, with no shared counter (ten cores
+    /// contending on one cost Qwen3 0.6B short decode 4%, 256 against 267
+    /// tok/s on an M4 Max). A larger batch is
+    /// claimed through `next` until exhausted, so it still runs here
+    /// (several jobs per thread) instead of falling back to a parked Io
+    /// group.
     batch: []const Job = &.{},
-    next: std.atomic.Value(usize) = .init(0),
+    next: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
     // Publish the participating worker count with the generation it belongs to.
     // A worker skipped by one round can observe its publication after the
     // next round starts. It must never read that next round's batch early.
-    generation: std.atomic.Value(u32) = .init(0),
+    generation: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     remaining: std.atomic.Value(u32) = .init(0),
     sleepers: std.atomic.Value(u32) = .init(0),
     caller_parked: std.atomic.Value(u32) = .init(0),
@@ -186,8 +189,10 @@ const SpinPool = struct {
         var seen = start_generation;
         while (true) {
             seen = self.awaitGeneration(seen);
-            if (index >= (seen & worker_count_mask)) continue;
-            self.runClaimed(self.batch);
+            const helpers = seen & worker_count_mask;
+            if (index >= helpers) continue;
+            const batch = self.batch;
+            if (batch.len == helpers + 1) batch[index].fn_ptr(batch[index].ctx) else self.runClaimed(batch);
             if (self.remaining.fetchSub(1, .seq_cst) == 1 and self.caller_parked.load(.seq_cst) != 0)
                 io().futexWake(u32, &self.remaining.raw, 1);
         }
@@ -225,7 +230,7 @@ const SpinPool = struct {
         const next = ((previous & ~worker_count_mask) +% (worker_count_mask + 1)) | @as(u32, @intCast(helpers));
         self.generation.store(next, .seq_cst);
         if (self.sleepers.load(.seq_cst) != 0) io().futexWake(u32, &self.generation.raw, std.math.maxInt(u32));
-        self.runClaimed(jobs);
+        if (jobs.len == helpers + 1) jobs[helpers].fn_ptr(jobs[helpers].ctx) else self.runClaimed(jobs);
         // Helpers usually finish with the caller. Park only after a full
         // window so a long kernel does not hold this core spinning.
         const start = nowNs();
