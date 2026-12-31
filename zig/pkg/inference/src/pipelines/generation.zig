@@ -9429,6 +9429,11 @@ pub const NativeGenerationPipeline = struct {
         // Qwen3-VL's planned steps are qualified on Metal only.
         if (self.gpt_config.family == .qwen3_vl and self.cb.kind() != .metal) return false;
         if (gpt_arch.qwen35PlainStepServes(&self.gpt_config)) {
+            // Native decodes Qwen 3.5 only through planned steps
+            // (`plannedStepsFixed`): the same tokens as its eager decode at
+            // its speed (LightOnOCR-3 0.8B, M4 Max CPU; plan-execution.md,
+            // "Native CPU kernels, round 8").
+            if (self.cb.kind() == .native) return true;
             const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse
                 return self.cb.kind() == .metal or (self.cb.kind() == .cuda and self.gpt_config.hasQwen35VisionArchitectureContract());
             return std.mem.eql(u8, choice, "1");
