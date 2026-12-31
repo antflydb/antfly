@@ -24482,3 +24482,131 @@ one-row projections; the short-prompt decode gap to llama.cpp (264 against
 - Q8_0 one-copy layout and warm Q8_0/F32 comparison.
 - Whisper native F16/BF16 encoder weights; Gemma 4 vision tower and Qwen3
   reranker planned defaults on native: not started.
+
+## Gemma 4 26B-A4B Metal prefill against llama.cpp, re-measured, 2026-12-31
+
+Branch `plan-2106-a4bmetal` (plan-2106 6a88117f84). The PR's three A4B
+Metal prefill items (a 195-token prompt 218 against 216 ms; prefill at depth
+5.0 to 8.3% behind; the long request 3.5 to 6% behind with the K/V pair as
+most of it) were measured before the F32-tile K/V pair became A4B's default
+(2026-12-26), before planned prefill became the only route (2026-12-30) and
+partly against llama.cpp 0da2b84 rather than the reference build in `~/ref`
+(1.2.0, 7b923e6). Re-measured on this head against 1.2.0, the long request
+and depth were already ahead; what was left was the short prompt.
+
+### How it was measured
+
+wolfspider (M4 Max, 36 GB), A4B Q4_0 GGUF with resident experts. "Served" is
+the ReleaseFast `bench-server` (`run`, preloaded, prompt cache off) against
+`llama-server -fa on -np 1`, the same chat messages, warm, two warm-ups a
+prompt, interleaved servers in one session under the GPU lock and the timing
+slot. The first token is the wall time of a `max_tokens` 1 request (median of
+six); a decode token is the 33-token request less the 1-token one, over 32.
+The dev CLI (`gpt generate --repeat`) loads the model again for every pass,
+so each pass pays a new session's first-request costs (a 110 to 140 ms idle
+device before the first layer, lazily uploaded norm weights); its short-prompt
+numbers are 140 to 150 ms above the served ones and were used only for
+depth and for attribution. wolfspider's three VMs leave about 25 GB
+available, under the live-memory admission's 9 GiB reserve for an 18.4 GB
+resident A4B, so every binary measured here carried a measurement-only patch
+(not committed) that lowers that reserve by environment.
+
+### Prompt chunks waited every other layer
+
+A planned A4B prompt chunk ran as 16 plan segments: `decoderLayerEvalStride`
+gave MoE models an evaluation every second layer even over a plain cache
+(dense models got none since e9f1432edd, written before MoE prompt chunks
+were planned), and each `evalTensor` ended the segment with a submit and a
+wait. The command-buffer trace of a 194-token prompt shows each pair of
+layers followed by an idle device while the host encoded the next pair. MoE
+chunks route on the device, so nothing reads those evaluations; a plain-cache
+prompt chunk now takes no mid-stack evaluation for any model (278e9e34c5).
+One segment a chunk; the 16-token ids are the same on the 194-, 3,477- and
+31,932-token prompts.
+
+### Prefill attention over a one-dimensional grid
+
+At 31,932 tokens the global layers' prefill attention
+(`antfly_prefill_attention_dsplit_hd512`) is 11.7 s of the prefill's 35.3 s
+of device time (by issuing it twice, `ANTFLY_METAL_TRACE_DISPATCH_REPEAT`,
+in one session; 896- and 512-row chunks give 11.7 and 11.8 s), 147 ms a head
+and layer, about 7.1 TFLOPS. The 2026-12-24 fit had put A4B's per-head cost
+at 2.6 s at 127,680 keys against 1.7 on E2B for the same kernel; 147 ms
+scales to 2.35 s there.
+
+The kernel alone, in a standalone Metal harness on wolfspider (the
+description's source with its stride constants, 896 query rows at the end of
+32,768 keys, best of six, three dispatches a command buffer):
+
+| heads / KV heads, K/V row | two-dimensional grid (as shipped) | one-dimensional grid |
+| --- | ---: | ---: |
+| 16 / 2, 1,024 halves (A4B) | 7.06 TFLOPS | 7.54 |
+| 8 / 1, 512 halves (E2B) | 7.43 | 7.43 |
+| 16 / 1, 1,024 halves | 7.59 | 7.57 |
+
+The row stride does not matter (one KV head in a 1,024-half row runs as fast
+as in a 512-half one) and neither does the head count; the number of KV heads
+does (on the laptop, a busier GPU, 16 / 4 ran 5.26 against 16 / 1's 6.66).
+The grid was `(ceil(q_len / 8), heads)`, and the threadgroups the GPU runs at
+once are not consecutive rows of it: they read both KV heads' rows. Over a
+one-dimensional grid of the same threadgroups, query tile fastest then head
+(and with the heads of a KV group adjacent, which measured the same), the
+threadgroups in flight read one KV head and A4B's geometry runs at the
+one-KV-head rate. Swapping the grid's axes gave 7.46. Each threadgroup's
+arithmetic is unchanged, so the outputs are the same bit for bit (the visible
+span test, which compares four heads over two KV heads with a reference,
+passes). The description (`lib/tile` `prefill_attention.renderEntry`) now
+takes the linear grid for every head width and the three Metal launch sites
+use `antfly_metal_prefill_sg8_grid` (03353d3e0e). The in-model gain at depth
+(about 0.7 s of the 11.7 at 31,932 tokens, by the harness's 6.7%) was not
+measured: see Not done.
+
+### Results
+
+Served first token and decode (ms; base 6a88117f84, "eval" 278e9e34c5;
+interleaved base, eval, llama.cpp, eval, base; the two values per arm are its
+two rounds; prompt tokens ours / llama.cpp's, whose template adds three):
+
+| prompt | base | eval | llama.cpp 1.2.0 | eval against llama.cpp |
+| --- | --- | --- | ---: | --- |
+| 194 / 197 tokens, first token | 213.6, 212.7 | 209.9, 209.6 | 205.8 | 1.8% behind |
+| 797 / 800 tokens, first token | 605.2, 604.4 | 600.3, 600.6 | 663.4 | 9.5% ahead |
+| 3,477 / 3,480 tokens, first token | 2,728.4, 2,725.2 | 2,709.9, 2,708.5 | 2,852.3 | 5.0% ahead |
+| decode a token after 194 | 10.36, 10.21 | 10.30, 10.20 | 9.60 | 6% behind |
+| decode a token after 797 | 10.77, 10.48 | 10.45, 10.51 | 10.06 | 4% behind |
+| decode a token after 3,477 | 11.25, 11.03 | 11.22, 11.00 | 10.40 | 6% behind |
+
+The 33-token responses are the same on both builds for all three prompts.
+At 194 tokens the served prefill is 26 command buffers with the device busy
+for 202 ms and never idle; the first token comes 7 to 8 ms after the device's
+202 ms, where llama.cpp's comes 0.8 ms after its `prompt_ms`.
+
+At depth (dev CLI, one pass, 16 tokens; the CLI's first-request costs are
+about 140 ms of each row): 31,932 tokens 35,580 ms (eval) and 35,722 (base)
+against llama.cpp's 40,132 `prompt_ms`, 11% ahead, the same ids. The
+2026-12-30 rows (planned prefill 14% ahead of llama.cpp 1.2.0 at 32k, 19% at
+131k, 18% at 250k) stand; "5.0 to 8.3% behind at depth" was against
+llama.cpp 0da2b84, which prefills 32k in 34.7 s where 1.2.0 takes 40.1.
+
+### Not done
+
+- The one-dimensional attention grid was not measured in the model: an
+  orphaned server of another session on wolfspider (pid 81629/81631, about
+  17.5 GB wired, no GPU lock) left no memory for a resident A4B for over an
+  hour. Owed: the b2 (03353d3e0e) ids against b1 on the 194-, 3,477- and
+  31,932-token prompts, its 31,932-token prefill against b1, the served rows
+  above with it, and E2B and E4B served rows against base (their global
+  layers have one and two KV heads; E4B's should gain).
+- The 194-token prompt is still 1.8% behind (4 ms). Its device time is
+  202 ms; the rest is host time around the prefill (7 to 8 ms against
+  llama.cpp's 0.8), not yet attributed.
+- Decode is 4 to 6% behind llama.cpp at every length here (planned step
+  GPU-bound, see A4B decode on Metal); not part of this work.
+- The K/V pair item in the PR is stale: the F32 tile is A4B's default since
+  2026-12-26.
+- Per-kernel device time inside a planned prefill frame: the encoder trace's
+  scopes switch (`ANTFLY_METAL_TRACE_ENCODER_TIMING_SCOPES`) does not split
+  the plan's layer frames, which time as one encoder each, and the dispatch
+  profile's labels are wrong after a runtime is recreated (pipelines keyed
+  by pointer); attribution here used `ANTFLY_METAL_TRACE_DISPATCH_REPEAT`
+  and command-buffer traces.
