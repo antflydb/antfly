@@ -48,10 +48,12 @@ pub const Config = struct {
     /// pipeline batches pairs.
     batch_size: usize = 8,
     /// Score through a plan (true) or on the backend directly (false).
-    /// Unset, Metal plans (one image 463 against 571 ms on an M4 Max) and
-    /// CUDA does not until its planned forward is no slower: on the GB10 it
-    /// was 3-5% behind (157 against 149 ms for one image, 1,289 against
-    /// 1,246 for eight). `gpt rerank` times both arms.
+    /// Unset, Metal and CUDA plan: Metal is faster planned (one image 463
+    /// against 571 ms on an M4 Max), and on CUDA the planned forward relaunches
+    /// its recorded frames and replays them without its calls, level with
+    /// the direct forward (GB10: one image 148.1 against 148.1 ms; see
+    /// plan-execution.md, "Qwen3 reranker forward replay"). `gpt rerank`
+    /// times both arms.
     planned: ?bool = null,
 };
 
@@ -334,7 +336,7 @@ pub const Pipeline = struct {
         };
         defer if (batch != 1) cb.free(embeddings);
 
-        const planned = (self.config.planned orelse (cb.kind() == .metal)) and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal);
+        const planned = (self.config.planned orelse true) and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal);
         return (try self.scoreBatchDevice(embeddings, batch, seq_len, visual_total, layer_count, positions, mask, deepstack, final_rows, planned)) orelse error.UnsupportedOperation;
     }
 
