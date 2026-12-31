@@ -261,17 +261,26 @@ pub fn install(a: A, txn: anytype, local: Namespace, scope: Scope, copy: ?Copy) 
     const donor = bytes(scope.donor);
     const receiver = bytes(scope.receiver);
     const here = bytes(local);
-    if (scope.transition == 0 or local.table_id != scope.donor.table_id or local.table_id != scope.receiver.table_id or
-        local.shard_id == scope.donor.shard_id or (local.eql(scope.receiver) != (copy != null)))
-        return error.InvalidTimelineOwner;
+    try scope.validate();
+    if (local.table_id != scope.donor.table_id) return error.InvalidTimelineOwner;
+    if (copy) |held| {
+        if (!std.meta.eql(held.scope(local), scope)) return error.InvalidTimelineOwner;
+    }
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     const enrollment = try inventory.dagMergeEnrollmentForTransition(scratch, txn, here, scope.transition, donor, receiver, .ordered);
+    // Only a real authority transfer needs distinct producer namespaces.
+    // A shared namespace cannot prove which physical root owns a DAG ledger.
+    if (enrollment) |e| {
+        if (!e.matchesMerge(scope.donor, scope.receiver)) return error.GraphConstraintOwnerChanged;
+    }
     if (enrollment == null or !enrollment.?.authority().eql(scope.donor)) {
         if (txn.get(pending_key)) |_| return error.MergeCopyFenced else |err| if (err != error.NotFound) return err;
         return;
     }
+    if (local.shard_id == scope.donor.shard_id or (local.eql(scope.receiver) != (copy != null)))
+        return error.InvalidTimelineOwner;
     const catalog = try inventory.load(scratch, txn) orelse return error.GraphConstraintNotReady;
     defer catalog.deinit();
     if (copy) |held| {

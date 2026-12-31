@@ -216,7 +216,7 @@ const Transfer = struct {
     fn fromCheckpoint(plan: *const Split.Prepared, cut: Split, route: activation.Range, prior: Copy) !Transfer {
         const donor = plan.prior.ranges[plan.parent_start + 1 - plan.receiver_slot];
         const transfer = Transfer{ .cut = cut, .table = plan.prior.table, .donor = donor, .receiver = route, .term = prior.state.copy_attempt.donor_term, .sequence = prior.state.bootstrap_applied_index, .copy = prior.donor_copy, .floor = prior.version_floor };
-        const begin = transfer.checkpoint(.begin_copy);
+        const begin = try transfer.checkpoint(.begin_copy);
         try prior.requireSame(try Copy.fromCheckpoint(begin.merge_checkpoint.?, begin.merge_replication.?, interval(cut, false)));
         return transfer;
     }
@@ -242,9 +242,11 @@ const Transfer = struct {
         };
     }
 
-    fn checkpoint(self: *const Transfer, kind: types.MergeReplicationCheckpoint.Kind) types.BatchRequest {
+    fn checkpoint(self: *const Transfer, kind: types.MergeReplicationCheckpoint.Kind) !types.BatchRequest {
         var req = self.batch();
         const range = interval(self.cut, false);
+        const donor = namespace(self.table, self.donor);
+        const receiver = namespace(self.table, self.receiver);
         req.merge_checkpoint = .{
             .kind = kind,
             .transition_id = self.cut.transition,
@@ -256,8 +258,9 @@ const Transfer = struct {
             .merged_start = self.cut.start,
             .merged_end = self.cut.end,
             .bootstrap_applied_index = if (kind == .bootstrap_complete) self.sequence else 0,
-            .page_receiver_namespace = namespace(self.table, self.receiver),
-            .page_source = .{ .namespace = namespace(self.table, self.donor), .applied_index = self.sequence, .pin_digest = self.copy },
+            .page_receiver_namespace = receiver,
+            .page_source = .{ .namespace = donor, .applied_index = self.sequence, .pin_digest = self.copy },
+            .timeline_sibling_domain = if (donor.eql(receiver)) try self.donor.domain(self.table) else null,
             .timeline_version_floor = self.floor,
         };
         return req;
@@ -379,7 +382,7 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
         // Even a completely deleted donor owns a version allocation floor.
         const first = try transfer.fetch(a, server, input, endpoint, null, request);
         transfer.floor = first.version_floor;
-        return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, transfer.checkpoint(.begin_copy)) };
+        return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, try transfer.checkpoint(.begin_copy)) };
     }
     const source = interval(cut, true);
     const prior = held.?;
@@ -389,7 +392,7 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
         // The release must be ordered before rollback, and the metadata
         // worker cannot retire the donor until both operations have applied.
         if (point.seal != null) return .{};
-        return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, transfer.checkpoint(.rollback)) };
+        return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, try transfer.checkpoint(.rollback)) };
     }
     if (prior.state.bootstrap_complete) {
         _ = try transfer.requireComplete(plan, prior);
@@ -444,12 +447,12 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
             try checked.requireCopy(try verifier.mergeDigest(a, source, transfer.floor, publication_mode), transfer.copy);
         }
         try request.ensureActive();
-        var next = transfer.checkpoint(.begin_copy);
+        var next = try transfer.checkpoint(.begin_copy);
         next.merge_checkpoint.?.timeline_dag_page = frame;
         return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, next) };
     }
     try cohort.requireCopy(try verifier.mergeDigest(a, source, transfer.floor, publication_mode), transfer.copy);
-    return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, transfer.checkpoint(.bootstrap_complete)) };
+    return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, try transfer.checkpoint(.bootstrap_complete)) };
 }
 
 test "ordered merge refusal must still belong to the observed parent prefix" {

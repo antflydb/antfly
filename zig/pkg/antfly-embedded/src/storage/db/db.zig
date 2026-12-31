@@ -10476,6 +10476,7 @@ pub const DB = struct {
             // A repeated begin cannot reopen cleanup or rewind a page.
             next.last_key = held.last_key;
         }
+        try next.requireReceiver(binding);
         if (checkpoint.kind == .rollback) {
             // Cancellation may race a lost begin acknowledgment. Never drop
             // a different attempt, or a receiver already sealed for a decision.
@@ -15195,7 +15196,7 @@ pub const DB = struct {
             (opts.timeline_clock == null or req.merge_replication == null))
             return error.InvalidBatchRequest;
         if (opts.timeline_clock == null) if (req.merge_checkpoint) |checkpoint| {
-            if (checkpoint.timeline_version_floor != 0 or checkpoint.timeline_dag_page != null) return error.InvalidBatchRequest;
+            if (checkpoint.timeline_version_floor != 0 or checkpoint.timeline_sibling_domain != null or checkpoint.timeline_dag_page != null) return error.InvalidBatchRequest;
         };
         if (opts.timeline_clock) |clock| if (req.merge_checkpoint != null or req.merge_replication != null) {
             if (clock.physical == 0 or clock.history_commit_ns != null) return error.InvalidTimelinePosition;
@@ -32993,6 +32994,7 @@ pub const DB = struct {
         if (!byteRangesEqual(active, durable)) return error.InvalidTimelineOwner;
         var copy = try TimelineCopy.load(alloc, txn) orelse return null;
         errdefer copy.deinit(alloc);
+        try copy.requireReceiver(binding);
         if (copy.state.receiver_group_id != group or copy.donor_namespace.table_id != binding.namespace.table_id)
             return error.InvalidTimelineOwner;
         _ = try copy.donorRange(active);
@@ -33005,6 +33007,7 @@ pub const DB = struct {
     pub fn timelineMergeCohort(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, query: @import("merge_contract.zig").TimelineMergeQuery) !TimelineCohort {
         if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeCohort", .{ self, alloc, group, range, query });
         const scope = query.scope;
+        const side = try scope.side(group, self.core.identity_namespace);
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         const checking = query.ledger == .validate_page;
@@ -33013,7 +33016,7 @@ pub const DB = struct {
         var prior = try self.timelineMergeRead(alloc, &txn, group);
         defer if (prior) |*copy| copy.deinit(alloc);
         if (prior) |copy| {
-            if (!std.meta.eql(copy.scope(self.core.identity_namespace), scope)) return error.MergeCopyFenced;
+            if (side != .receiver or !std.meta.eql(copy.scope(self.core.identity_namespace), scope)) return error.MergeCopyFenced;
         }
         var cohort = try self.requireTimelineMergeRange(&txn, range, scope);
         if (checking) {
@@ -33021,7 +33024,7 @@ pub const DB = struct {
             const copy = prior orelse return error.MergeCopyFenced;
             const position = try apply_receipts.readOrderedApplyReceiptTxn(&txn) orelse return error.MergeCopyFenced;
             if (position.index != check.predecessor or !std.meta.eql(copy.donor_copy, check.pin) or
-                copy.state.bootstrap_complete or !scope.receiver.eql(self.core.identity_namespace)) return error.MergeCopyFenced;
+                copy.state.bootstrap_complete or side != .receiver) return error.MergeCopyFenced;
             if (!cohort.moving_authority) return error.UnsupportedTimelineEffect;
             // Drop the writer on success too. Replay uses the same stage
             // function inside the checkpoint and receipt transaction.
@@ -33029,9 +33032,9 @@ pub const DB = struct {
             return cohort;
         }
         if (query.ledger == .export_page and
-            (!scope.donor.eql(self.core.identity_namespace) or !cohort.moving_authority))
+            (side != .donor or !cohort.moving_authority))
             return error.UnsupportedTimelineEffect;
-        if (scope.donor.eql(self.core.identity_namespace)) {
+        if (side == .donor) {
             const namespace = @import("online_source_contract.zig").namespaceBytes(scope.donor);
             cohort.history_pending = try MergeHistoryCut.drainPending(alloc, &txn, namespace);
             if (cohort.moving_authority) try TimelineDag.describeDonor(alloc, self.alloc, &txn, query, &cohort);
@@ -90969,6 +90972,7 @@ const SourceRebase = struct {
             }
             var staged = try TimelineCopy.load(db.alloc, &probe) orelse return error.MergeCopyFenced;
             errdefer staged.deinit(db.alloc);
+            try staged.requireReceiver(binding);
             _ = try db.requireTimelineMergeRange(&probe, active, staged.scope(binding.namespace));
             try staged.verifyParents(active, self.bounds, self.parents, self.receiver.retained);
             if (checking) {
@@ -189045,6 +189049,7 @@ const TimelineMergeTest = struct {
     const source_floor: u64 = 9007199254740999;
 
     version_floor: u64 = source_floor,
+    sibling_domain: ?[16]u8 = null,
     base: types.ByteRange,
     donor: types.ByteRange,
     doc: []const u8,
@@ -189097,6 +189102,7 @@ const TimelineMergeTest = struct {
                 .page_source = .{ .namespace = f.source, .applied_index = donor_position.index, .pin_digest = f.proof },
                 .page_receiver_namespace = namespace,
                 .timeline_version_floor = f.version_floor,
+                .timeline_sibling_domain = f.sibling_domain,
                 .bootstrap_applied_index = if (kind == .bootstrap_complete) donor_position.index else 0,
             },
         };
@@ -189524,11 +189530,15 @@ test "db ordered timeline merge pages enforce byte and row bounds with exclusive
 test "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically" {
     const F = TimelineMergeTest;
     const a = std.testing.allocator;
-    for ([_]bool{ true, false, true }, 0..) |retain_left, scenario| {
-        const indexed = scenario != 2;
+    for ([_]bool{ true, false, true, false }, 0..) |retain_left, scenario| {
+        const indexed = scenario < 2;
         var dir = try TestDirectory.init("timeline-merge");
         defer dir.cleanup();
         var f = F.init(retain_left);
+        if (scenario == 3) {
+            f.source = F.namespace;
+            f.sibling_domain = @splat(4);
+        }
         // Crash before worker replay with external dense, sparse and a
         // stripped direct field. None of these values exists in the JSON.
         const has_vectors = scenario == 1;
@@ -189581,6 +189591,9 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 2, page));
             var self_copy = f;
             self_copy.source = F.namespace;
+            self_copy.sibling_domain = null;
+            try std.testing.expectError(error.InvalidTimelineOwner, F.apply(&db, 2, self_copy.control(.begin_copy)));
+            self_copy.sibling_domain = initial.owner.incarnation;
             try std.testing.expectError(error.InvalidTimelineOwner, F.apply(&db, 2, self_copy.control(.begin_copy)));
             try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
             try F.apply(&db, 2, f.control(.begin_copy));
@@ -189669,6 +189682,11 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             var wrong_floor = f.control(.bootstrap_complete);
             wrong_floor.merge_checkpoint.?.timeline_version_floor += 1;
             try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 5, wrong_floor));
+            if (f.sibling_domain != null) {
+                var switched = f.control(.bootstrap_complete);
+                switched.merge_checkpoint.?.timeline_sibling_domain = @splat(9);
+                try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 5, switched));
+            }
             var foreign = f.control(.begin_copy);
             foreign.merge_checkpoint.?.page_source.?.namespace.range_id += 1;
             try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 5, foreign));
@@ -189714,6 +189732,11 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             var db = try DB.open(a, dir.path(), F.options);
             defer db.close();
             var invalid = parents;
+            if (f.sibling_domain != null) {
+                invalid[1 - receiver.retained].owner.incarnation = @splat(9);
+                try std.testing.expectError(error.InvalidTimelineOwner, db.checkOrderedTimelineSuccessor(entry, union_digest, &invalid, receiver));
+                invalid = parents;
+            }
             invalid[1 - receiver.retained].position.index += 1;
             try std.testing.expectError(error.InvalidTimelineBaseline, db.checkOrderedTimelineSuccessor(entry, union_digest, &invalid, receiver));
             invalid = parents;
