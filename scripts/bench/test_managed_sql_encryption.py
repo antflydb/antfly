@@ -40,6 +40,24 @@ def test_queries_have_independent_results_and_disclosure_limits():
     assert cases["ranked"].expected[:2] == [["r000127", "512"], ["r000255", "512"]]
 
 
+@pytest.mark.parametrize("rows,matched", [(129, 1), (132, 2), (4096, 32), (16384, 128)])
+def test_global_filter_and_cardinality_have_independent_open_counts(rows, matched):
+    cases = {case.name: case for case in bench.cases(rows, 97)}
+    filtered = cases["aggregate_filter"]
+    assert filtered.expected == [[str(matched), str(matched * 97)]]
+    assert filtered.parameters == (3,) and filtered.opened == matched
+    assert filtered.sql.count("FILTER (WHERE visits=$1)") == 2
+    conditional = cases["aggregate_case"]
+    assert conditional.parameters == (3,) and conditional.opened == matched
+    assert conditional.expected == filtered.expected
+    assert conditional.sql.count("CASE WHEN visits=$1") == 2
+    miss = cases["aggregate_miss"]
+    assert miss.parameters == (128,) and miss.expected == [["0"]] and miss.opened == 0
+    shared = cases["shared_count"]
+    assert shared.expected == [[str(rows)]] and shared.opened == 0
+    assert shared.shared_input and shared.rows_per_arm == rows
+
+
 @pytest.mark.parametrize("rows,twos,fours", [(129, 2, 2), (130, 4, 2), (257, 4, 4)])
 def test_lateral_producer_retains_both_consumers_without_reading_private_cells(
     rows, twos, fours
