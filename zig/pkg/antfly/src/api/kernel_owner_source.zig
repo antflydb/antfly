@@ -5685,6 +5685,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (err == error.IntentConflict or err == error.TimelineVersionConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
             if (decoded.rows) |r| {
                 if (self.deferForApplyCatalog(err, r.req, lease.entry, descriptor, position)) |retry| return retry;
+                // For ordinary rows applyMutationWithAdmission returns
+                // IntentConflict only after persisting (or replaying) the
+                // timeline rejection. A lease or preflight failure above
+                // cannot attest that the combined command had no effects.
+                if (err == error.IntentConflict and decoded.client_receipt == null and
+                    r.req.source_producer == .ordinary and r.req.hasOnlyOrdinaryDocumentEffects())
+                    decoded.ordered_intent_rejection = true;
                 if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             } else if (decoded.participant_effect == .frozen_prepare and err == error.StorageReadTemporarilyUnavailable) {
                 self.refreshApplyCatalog(lease.entry, descriptor, position);

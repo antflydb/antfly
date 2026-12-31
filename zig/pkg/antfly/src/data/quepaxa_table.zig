@@ -557,6 +557,15 @@ pub const TableHost = struct {
             if (self.shared_effects) |flag| flag.* = true;
         }
 
+        // Results.outcome verified the slot, command digest and prefix.
+        // Only the matching durable no-effect decision permits splitting
+        // this batch. Keep the dispatch state for individual requests.
+        fn noteResult(self: RowAttempt, result: @import("../common/replicated_write.zig").CommandResult) void {
+            const flag = self.shared_effects orelse return;
+            const rejection = result.rejection orelse return;
+            if (result.primary_effect_absent and rejection == error.IntentConflict) flag.* = false;
+        }
+
         pub fn failure(self: RowAttempt, err: anyerror) anyerror {
             // The queue needs the original cause to resolve the entire batch.
             // Only the result of a single request goes back to the caller.
@@ -894,6 +903,45 @@ pub const TableHost = struct {
         const submit = entry.work.submit_statement orelse return error.ReadUnavailable;
         return submit(entry.work.ptr, self.alloc, &read, .{ .scheduled = .{ .generation = entry.generation, .observer = observer } }, .{ .close = goal });
     }
+
+    /// Park the real FIFO until two normal callers are pending. The tests
+    /// can then force a combined command without depending on scheduling.
+    pub const HeldStatementQueue = if (@import("builtin").is_test) struct {
+        host: *TableHost,
+        entry: ?*Entry,
+
+        pub fn hold(host: *TableHost, group: u64) !@This() {
+            const entry = (try host.acquire(group)) orelse return error.TableNotMounted;
+            errdefer host.release(entry);
+            const queue = &entry.statement_queue;
+            try queue.mutex.lock(host.io);
+            defer queue.mutex.unlock(host.io);
+            if (queue.held or entry.max_local_batch < 2) return error.TestUnexpectedResult;
+            queue.held = true;
+            return .{ .host = host, .entry = entry };
+        }
+
+        pub fn waitForPair(self: @This()) !void {
+            const queue = &self.entry.?.statement_queue;
+            const io = self.host.io;
+            const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(3) });
+            while (true) {
+                try queue.mutex.lock(io);
+                const ready = queue.pending.first != queue.pending.last;
+                queue.mutex.unlock(io);
+                if (ready) return;
+                if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return error.Timeout;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+
+        pub fn release(self: *@This()) void {
+            const entry = self.entry orelse return;
+            entry.statement_queue.release(self.host.io);
+            self.host.release(entry);
+            self.entry = null;
+        }
+    } else void;
 
     // The caller has sampled peer votes against expected. No command can
     // inherit votes from another mount or be re-encoded on a later slot.
@@ -3419,6 +3467,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 error.RequestExpired => return err,
                 else => return unknownWriteOutcome(group, index, .result, err),
             };
+            if (read.row_attempt) |attempt| attempt.noteResult(outcome);
             _ = outcome.requireSuccess() catch |err| {
                 if (err == error.VersionConflict) {
                     if (mutation) |rows| if (rows.transaction != null and rows.transaction.? == .prepare) return error.MountedVoteRejected;
@@ -7395,6 +7444,21 @@ test "QuePaxa statement queue allows retry only before a fresh row can have effe
     try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, row.failure(error.Canceled));
     try std.testing.expectEqual(error.VersionConflict, row.failure(error.VersionConflict));
     try std.testing.expectEqual(error.EnrichmentRetryInProgress, row.failure(error.EnrichmentRetryInProgress));
+}
+
+test "QuePaxa statement queue splits only on a witnessed no-effect intent rejection" {
+    var effects = false;
+    var attempt: TableHost.RowAttempt = .{ .shared_effects = &effects };
+    attempt.noteSubmission();
+    attempt.noteResult(.{ .applied_index = 17, .rejection = error.IntentConflict });
+    try std.testing.expect(effects);
+    attempt.noteResult(.{ .applied_index = 17, .primary_effect_absent = true });
+    try std.testing.expect(effects);
+    attempt.noteResult(.{ .applied_index = 17, .rejection = error.VersionConflict, .primary_effect_absent = true });
+    try std.testing.expect(effects);
+    attempt.noteResult(.{ .applied_index = 17, .rejection = error.IntentConflict, .primary_effect_absent = true });
+    try std.testing.expect(!effects);
+    try std.testing.expectEqual(.submitted, attempt.dispatch);
 }
 
 test "QuePaxa statement queue separates histories and never replays ambiguous followers" {

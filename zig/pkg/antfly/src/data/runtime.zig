@@ -2891,7 +2891,7 @@ pub const RaftTableApplyStateMachine = struct {
                 error.TimelineVersionConflict => .version_conflict,
                 else => return err,
             };
-            self.recordApplyFailure(group_id, entry.index, entry.term, outcome);
+            self.recordApplyRejection(group_id, entry.index, entry.term, outcome, outcome == .intent_conflict and decoded.ordered_intent_rejection);
             return;
         };
         if (DataServer.trace_statement_rounds) current_apply.owner = platform_time.monotonicNs() -| owner_start;

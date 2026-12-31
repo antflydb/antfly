@@ -1623,6 +1623,8 @@ pub const Owned = struct {
     participant_commit: ?[16]u8 = null,
     // Assigned by ordered storage apply, never decoded from a request.
     applied_row_commit: ?[16]u8 = null,
+    // Observed only at the storage boundary, never read from the command.
+    ordered_intent_rejection: bool = false,
     closes_frontier: bool = false,
 
     coordinator_event: if (trace_enabled) ?CoordinatorEvent else void = if (trace_enabled) null else {},

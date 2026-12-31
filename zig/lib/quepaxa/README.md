@@ -884,6 +884,17 @@ confirms that no mutation was admitted. After possible submission, the
 same catalog error yields HTTP 409 with `write outcome unknown`. Reconcile
 the original command before issuing another write.
 
+The [QuePaxa statement queue](../../pkg/antfly/src/data/quepaxa_table.zig)
+can order writes from several callers together. A prepared transaction
+can lock one document in the batch. An increment can detect the conflict
+before submission while preparing its postimage. A blind write can first
+encounter the lock during ordered apply. In the latter case, splitting
+and retrying the original requests under their own deadlines requires the
+matching command result to certify that no primary row changed. A lost
+reply, a timeout after submission, or an intent error without that proof
+leaves the combined outcome unknown. The queue never resubmits those
+writes on the strength of the error alone.
+
 For schema changes, extension lifecycle commands, enrichment definitions
 and table restores, the [data gateway](../../pkg/antfly/src/data/runtime.zig)
 uses the same mutation routing rules with both engines. Discovery and direct
