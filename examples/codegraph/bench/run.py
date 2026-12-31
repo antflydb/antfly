@@ -37,7 +37,8 @@ GRAPH_PROMPT = (
 def run_one(task, arm, rep, args):
     out_path = os.path.join(args.out, f"{task['id']}.{arm}.{rep}.json")
     if os.path.exists(out_path):
-        return json.load(open(out_path))
+        with open(out_path) as f:
+            return json.load(f)
     mcp = {"mcpServers": {}}
     tools = list(TOOLS)
     if arm == "graph":
@@ -49,17 +50,41 @@ def run_one(task, arm, rep, args):
                 "CODEGRAPH_ROOTS": f"antfly={args.checkout}/antfly,colony={args.checkout}/colony",
             },
         }
-        tools += ["mcp__codegraph__codegraph_search", "mcp__codegraph__codegraph_explore", "mcp__codegraph__codegraph_impact"]
+        tools += [
+            "mcp__codegraph__codegraph_search",
+            "mcp__codegraph__codegraph_explore",
+            "mcp__codegraph__codegraph_impact",
+        ]
     cmd = [
-        "claude", "-p", task["prompt"], "--model", args.model,
-        "--output-format", "stream-json", "--verbose",
-        "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
-        "--tools", ",".join(TOOLS), "--allowedTools", ",".join(tools),
-        "--setting-sources", "",
-        "--append-system-prompt", PROMPT + (GRAPH_PROMPT if arm == "graph" else ""),
+        "claude",
+        "-p",
+        task["prompt"],
+        "--model",
+        args.model,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        "--mcp-config",
+        json.dumps(mcp),
+        "--tools",
+        ",".join(TOOLS),
+        "--allowedTools",
+        ",".join(tools),
+        "--setting-sources",
+        "",
+        "--append-system-prompt",
+        PROMPT + (GRAPH_PROMPT if arm == "graph" else ""),
     ]
     t0 = time.time()
-    proc = subprocess.run(cmd, cwd=args.checkout, capture_output=True, text=True, timeout=1800)
+    proc = subprocess.run(
+        cmd,
+        cwd=args.checkout,
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        check=False,
+    )
     calls, result = {}, None
     for line in proc.stdout.splitlines():
         try:
@@ -77,17 +102,33 @@ def run_one(task, arm, rep, args):
         raise RuntimeError(f"{task['id']} {arm}: no result ({proc.stderr[:300]})")
     u = result.get("usage", {})
     rec = {
-        "task": task["id"], "arm": arm, "rep": rep, "model": args.model,
-        "input_tokens": u.get("input_tokens", 0), "cache_creation_tokens": u.get("cache_creation_input_tokens", 0),
-        "cache_read_tokens": u.get("cache_read_input_tokens", 0), "output_tokens": u.get("output_tokens", 0),
-        "cost_usd": result.get("total_cost_usd"), "turns": result.get("num_turns"),
-        "tool_calls": sum(calls.values()), "tools": calls, "seconds": round(time.time() - t0, 1),
+        "task": task["id"],
+        "arm": arm,
+        "rep": rep,
+        "model": args.model,
+        "input_tokens": u.get("input_tokens", 0),
+        "cache_creation_tokens": u.get("cache_creation_input_tokens", 0),
+        "cache_read_tokens": u.get("cache_read_input_tokens", 0),
+        "output_tokens": u.get("output_tokens", 0),
+        "cost_usd": result.get("total_cost_usd"),
+        "turns": result.get("num_turns"),
+        "tool_calls": sum(calls.values()),
+        "tools": calls,
+        "seconds": round(time.time() - t0, 1),
         "answer": result.get("result", ""),
     }
-    rec["total_tokens"] = rec["input_tokens"] + rec["cache_creation_tokens"] + rec["cache_read_tokens"] + rec["output_tokens"]
+    rec["total_tokens"] = (
+        rec["input_tokens"]
+        + rec["cache_creation_tokens"]
+        + rec["cache_read_tokens"]
+        + rec["output_tokens"]
+    )
     with open(out_path, "w") as f:
         json.dump(rec, f, indent=1)
-    print(f"{task['id']:>4} {arm:<8} rep{rep} tokens={rec['total_tokens']:>8} calls={rec['tool_calls']:>3} ${rec['cost_usd']:.2f} {rec['seconds']}s", flush=True)
+    print(
+        f"{task['id']:>4} {arm:<8} rep{rep} tokens={rec['total_tokens']:>8} calls={rec['tool_calls']:>3} ${rec['cost_usd']:.2f} {rec['seconds']}s",
+        flush=True,
+    )
     return rec
 
 
@@ -103,10 +144,16 @@ def main():
     args = ap.parse_args()
     args.checkout = os.path.abspath(args.checkout)
     os.makedirs(args.out, exist_ok=True)
-    tasks = json.load(open(os.path.join(HERE, "tasks.json")))
+    with open(os.path.join(HERE, "tasks.json")) as f:
+        tasks = json.load(f)
     if args.tasks:
         tasks = [t for t in tasks if t["id"] in args.tasks.split(",")]
-    jobs = [(t, arm, rep) for rep in range(args.reps) for t in tasks for arm in ("baseline", "graph")]
+    jobs = [
+        (t, arm, rep)
+        for rep in range(args.reps)
+        for t in tasks
+        for arm in ("baseline", "graph")
+    ]
     with ThreadPoolExecutor(args.jobs) as pool:
         list(pool.map(lambda j: run_one(*j, args), jobs))
 

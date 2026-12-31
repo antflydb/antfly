@@ -29,41 +29,83 @@ EXT_LANG = {
 }
 
 SKIP_DIRS = {
-    "node_modules", "dist", "build", "vendor", "third_party", "deps", "testdata",
-    "generated", "oapi", ".git", "zig-out", ".zig-cache", "target", "__pycache__",
-    "antfarm", ".worktrees", "prebuilt",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    "third_party",
+    "deps",
+    "testdata",
+    "generated",
+    "oapi",
+    ".git",
+    "zig-out",
+    ".zig-cache",
+    "target",
+    "__pycache__",
+    "antfarm",
+    ".worktrees",
+    "prebuilt",
 }
-SKIP_FILE = re.compile(r"(generated|\.gen\.|\.pb\.go$|\.min\.js$|\.d\.ts$|_pb2|unicode_data|/tables\.zig$)")
+SKIP_FILE = re.compile(
+    r"(generated|\.gen\.|\.pb\.go$|\.min\.js$|\.d\.ts$|_pb2|unicode_data|/tables\.zig$)"
+)
 MAX_BYTES = 32 * 1024 * 1024
 
 # node type -> symbol kind
 DEFS = {
     "zig": {"function_declaration": "function", "test_declaration": "test"},
-    "go": {"function_declaration": "function", "method_declaration": "method", "type_spec": "type"},
+    "go": {
+        "function_declaration": "function",
+        "method_declaration": "method",
+        "type_spec": "type",
+    },
     "python": {"function_definition": "function", "class_definition": "class"},
     "rust": {
-        "function_item": "function", "function_signature_item": "function", "struct_item": "type",
-        "enum_item": "type", "trait_item": "type", "mod_item": "module", "union_item": "type",
+        "function_item": "function",
+        "function_signature_item": "function",
+        "struct_item": "type",
+        "enum_item": "type",
+        "trait_item": "type",
+        "mod_item": "module",
+        "union_item": "type",
     },
 }
 _JS = {
-    "function_declaration": "function", "generator_function_declaration": "function",
-    "class_declaration": "class", "abstract_class_declaration": "class",
-    "interface_declaration": "type", "type_alias_declaration": "type",
-    "enum_declaration": "type", "method_definition": "method",
+    "function_declaration": "function",
+    "generator_function_declaration": "function",
+    "class_declaration": "class",
+    "abstract_class_declaration": "class",
+    "interface_declaration": "type",
+    "type_alias_declaration": "type",
+    "enum_declaration": "type",
+    "method_definition": "method",
 }
 DEFS["typescript"] = DEFS["tsx"] = DEFS["javascript"] = _JS
 
-ZIG_CONTAINERS = {"struct_declaration", "enum_declaration", "union_declaration", "opaque_declaration"}
+ZIG_CONTAINERS = {
+    "struct_declaration",
+    "enum_declaration",
+    "union_declaration",
+    "opaque_declaration",
+}
 JS_FUNC_VALUES = {"arrow_function", "function_expression", "function"}
 CALL_NODES = {"call_expression", "call", "new_expression"}
 MEMBER_NODES = {
-    "field_expression", "selector_expression", "member_expression", "attribute",
-    "scoped_identifier", "generic_function",
+    "field_expression",
+    "selector_expression",
+    "member_expression",
+    "attribute",
+    "scoped_identifier",
+    "generic_function",
 }
 IDENT_NODES = {
-    "identifier", "property_identifier", "field_identifier", "type_identifier",
-    "shorthand_property_identifier", "package_identifier",
+    "identifier",
+    "property_identifier",
+    "field_identifier",
+    "type_identifier",
+    "shorthand_property_identifier",
+    "package_identifier",
 }
 
 _parsers: dict[str, ts.Parser] = {}
@@ -112,8 +154,12 @@ def callee(node):
 
 def signature(node, src: bytes) -> str:
     body = node.child_by_field_name("body")
-    end = body.start_byte if body is not None else min(node.end_byte, node.start_byte + 300)
-    sig = src[node.start_byte:end].decode("utf-8", "replace")
+    end = (
+        body.start_byte
+        if body is not None
+        else min(node.end_byte, node.start_byte + 300)
+    )
+    sig = src[node.start_byte : end].decode("utf-8", "replace")
     return " ".join(sig.split())[:300]
 
 
@@ -122,7 +168,9 @@ def doc_comment(node, lines: list[bytes]) -> str:
     i = node.start_point[0] - 1
     while i >= 0 and len(out) < 8:
         s = lines[i].strip()
-        if s.startswith((b"///", b"//", b"#", b"*", b"/**")) and not s.startswith(b"#["):
+        if s.startswith((b"///", b"//", b"#", b"*", b"/**")) and not s.startswith(
+            b"#["
+        ):
             out.append(s.lstrip(b"/#*! ").decode("utf-8", "replace"))
             i -= 1
         else:
@@ -132,7 +180,11 @@ def doc_comment(node, lines: list[bytes]) -> str:
         body = node.child_by_field_name("body")
         if body is not None and body.named_children:
             first = body.named_children[0]
-            if first.type == "expression_statement" and first.named_children and first.named_children[0].type == "string":
+            if (
+                first.type == "expression_statement"
+                and first.named_children
+                and first.named_children[0].type == "string"
+            ):
                 doc = " ".join(text(first.named_children[0]).strip("\"' \n").split())
     return doc[:400]
 
@@ -154,11 +206,17 @@ def extract_file(args):
 
     def add_symbol(node, name, kind, parent, sig_node=None):
         sig_node = sig_node or node
-        symbols.append({
-            "name": name, "kind": kind, "parent": parent,
-            "start": sig_node.start_point[0] + 1, "end": sig_node.end_point[0] + 1,
-            "sig": signature(sig_node, src), "doc": doc_comment(sig_node, lines),
-        })
+        symbols.append(
+            {
+                "name": name,
+                "kind": kind,
+                "parent": parent,
+                "start": sig_node.start_point[0] + 1,
+                "end": sig_node.end_point[0] + 1,
+                "sig": signature(sig_node, src),
+                "doc": doc_comment(sig_node, lines),
+            }
+        )
         return len(symbols) - 1
 
     def zig_import(node, name):
@@ -166,10 +224,20 @@ def extract_file(args):
             n = ch
             while n is not None and n.type == "field_expression":
                 n = n.named_children[0] if n.named_children else None
-            if n is not None and n.type == "builtin_function" and text(n).startswith("@import"):
+            if (
+                n is not None
+                and n.type == "builtin_function"
+                and text(n).startswith("@import")
+            ):
                 m = re.search(r'@import\("([^"]+)"\)', text(n))
                 if m:
-                    imports.append({"alias": name, "target": m.group(1), "line": node.start_point[0] + 1})
+                    imports.append(
+                        {
+                            "alias": name,
+                            "target": m.group(1),
+                            "line": node.start_point[0] + 1,
+                        }
+                    )
 
     # Iterative walk carrying the enclosing symbol index.
     stack = [(tree.root_node, -1)]
@@ -182,7 +250,14 @@ def extract_file(args):
             name = None
             kind = defs[t]
             if lang == "zig" and t == "test_declaration":
-                s = next((c for c in node.named_children if c.type in ("string", "identifier")), None)
+                s = next(
+                    (
+                        c
+                        for c in node.named_children
+                        if c.type in ("string", "identifier")
+                    ),
+                    None,
+                )
                 name = "test " + text(s).strip('"') if s is not None else "test"
             elif name_node is not None:
                 name = text(name_node)
@@ -190,17 +265,42 @@ def extract_file(args):
                 parent = scope
                 if lang == "go" and t == "method_declaration":
                     recv = node.child_by_field_name("receiver")
-                    m = re.search(r"\*?\s*([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*\)\s*$", text(recv)) if recv is not None else None
+                    m = (
+                        re.search(
+                            r"\*?\s*([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*\)\s*$", text(recv)
+                        )
+                        if recv is not None
+                        else None
+                    )
                     if m:
                         parent = ("type", m.group(1))
-                if kind == "function" and scope >= 0 and symbols[scope]["kind"] in ("type", "class"):
+                if (
+                    kind == "function"
+                    and scope >= 0
+                    and symbols[scope]["kind"] in ("type", "class")
+                ):
                     kind = "method"
                 child_scope = add_symbol(node, name, kind, parent)
-                if t in ("class_declaration", "abstract_class_declaration", "class_definition", "interface_declaration"):
+                if t in (
+                    "class_declaration",
+                    "abstract_class_declaration",
+                    "class_definition",
+                    "interface_declaration",
+                ):
                     for ch in node.children:
-                        if ch.type in ("class_heritage", "argument_list", "extends_type_clause", "extends_clause"):
+                        if ch.type in (
+                            "class_heritage",
+                            "argument_list",
+                            "extends_type_clause",
+                            "extends_clause",
+                        ):
                             for idn in re.findall(r"[A-Za-z_]\w*", text(ch)):
-                                if idn not in ("extends", "implements", "object", "metaclass"):
+                                if idn not in (
+                                    "extends",
+                                    "implements",
+                                    "object",
+                                    "metaclass",
+                                ):
                                     extends.append({"from": child_scope, "name": idn})
         elif lang == "zig" and t == "variable_declaration":
             named = node.named_children
@@ -224,57 +324,131 @@ def extract_file(args):
         elif t == "variable_declarator" and lang in ("typescript", "tsx", "javascript"):
             value = node.child_by_field_name("value")
             name_node = node.child_by_field_name("name")
-            if value is not None and name_node is not None and name_node.type == "identifier" and value.type in JS_FUNC_VALUES:
-                outer = node.parent.parent if node.parent is not None and node.parent.parent is not None and node.parent.parent.type == "export_statement" else node.parent
-                child_scope = add_symbol(node, text(name_node), "function", scope, sig_node=outer or node)
+            if (
+                value is not None
+                and name_node is not None
+                and name_node.type == "identifier"
+                and value.type in JS_FUNC_VALUES
+            ):
+                outer = (
+                    node.parent.parent
+                    if node.parent is not None
+                    and node.parent.parent is not None
+                    and node.parent.parent.type == "export_statement"
+                    else node.parent
+                )
+                child_scope = add_symbol(
+                    node, text(name_node), "function", scope, sig_node=outer or node
+                )
         elif t in CALL_NODES:
-            fn = node.child_by_field_name("function") or node.child_by_field_name("constructor")
+            fn = node.child_by_field_name("function") or node.child_by_field_name(
+                "constructor"
+            )
             c = callee(fn)
             if c:
-                calls.append({"from": scope, "recv": c[0], "name": c[1], "line": node.start_point[0] + 1})
+                calls.append(
+                    {
+                        "from": scope,
+                        "recv": c[0],
+                        "name": c[1],
+                        "line": node.start_point[0] + 1,
+                    }
+                )
         elif t in ("jsx_opening_element", "jsx_self_closing_element"):
             nm = node.child_by_field_name("name")
             if nm is not None and text(nm)[:1].isupper():
                 c = callee(nm)
                 if c:
-                    calls.append({"from": scope, "recv": c[0], "name": c[1], "line": node.start_point[0] + 1})
+                    calls.append(
+                        {
+                            "from": scope,
+                            "recv": c[0],
+                            "name": c[1],
+                            "line": node.start_point[0] + 1,
+                        }
+                    )
         elif t == "import_spec":  # go
             path = node.child_by_field_name("path")
             alias = node.child_by_field_name("name")
             if path is not None:
                 p = text(path).strip('"`')
-                imports.append({"alias": text(alias) if alias is not None else p.rsplit("/", 1)[-1], "target": p, "line": node.start_point[0] + 1})
+                imports.append(
+                    {
+                        "alias": text(alias)
+                        if alias is not None
+                        else p.rsplit("/", 1)[-1],
+                        "target": p,
+                        "line": node.start_point[0] + 1,
+                    }
+                )
             continue
         elif t == "import_statement" and lang in ("typescript", "tsx", "javascript"):
             source = node.child_by_field_name("source")
             if source is not None:
                 target = text(source).strip("\"'`")
                 names = []
-                for m in re.finditer(r"(?:(\w+)\s+as\s+)?(\w+)\s*(?:,|\}|from)", text(node)):
+                for m in re.finditer(
+                    r"(?:(\w+)\s+as\s+)?(\w+)\s*(?:,|\}|from)", text(node)
+                ):
                     if m.group(2) not in ("import", "type", "from"):
                         names.append(m.group(2))
-                imports.append({"alias": "", "names": names, "target": target, "line": node.start_point[0] + 1})
+                imports.append(
+                    {
+                        "alias": "",
+                        "names": names,
+                        "target": target,
+                        "line": node.start_point[0] + 1,
+                    }
+                )
             continue
         elif t in ("import_from_statement", "import_statement") and lang == "python":
             s = text(node)
-            m = re.match(r"from\s+([.\w]+)\s+import\s+(.+)", s, re.S)
+            m = re.match(r"from\s+([.\w]+)\s+import\s+(.+)", s, re.DOTALL)
             if m:
-                names = [x.strip().split(" as ")[-1].strip("() \n") for x in m.group(2).split(",")]
-                imports.append({"alias": "", "names": [n for n in names if n], "target": m.group(1), "line": node.start_point[0] + 1})
+                names = [
+                    x.strip().split(" as ")[-1].strip("() \n")
+                    for x in m.group(2).split(",")
+                ]
+                imports.append(
+                    {
+                        "alias": "",
+                        "names": [n for n in names if n],
+                        "target": m.group(1),
+                        "line": node.start_point[0] + 1,
+                    }
+                )
             else:
-                for m2 in re.finditer(r"([.\w]+)(?:\s+as\s+(\w+))?", s[len("import"):]):
-                    imports.append({"alias": m2.group(2) or m2.group(1).rsplit(".", 1)[-1], "target": m2.group(1), "line": node.start_point[0] + 1})
+                for m2 in re.finditer(
+                    r"([.\w]+)(?:\s+as\s+(\w+))?", s[len("import") :]
+                ):
+                    imports.append(
+                        {
+                            "alias": m2.group(2) or m2.group(1).rsplit(".", 1)[-1],
+                            "target": m2.group(1),
+                            "line": node.start_point[0] + 1,
+                        }
+                    )
             continue
         for ch in reversed(node.children):
             if ch.child_count or ch.type in IDENT_NODES:
                 stack.append((ch, child_scope))
 
-    return {"path": rel, "lang": lang, "lines": len(lines), "symbols": symbols, "calls": calls, "imports": imports, "extends": extends}
+    return {
+        "path": rel,
+        "lang": lang,
+        "lines": len(lines),
+        "symbols": symbols,
+        "calls": calls,
+        "imports": imports,
+        "extends": extends,
+    }
 
 
 def source_files(root: str):
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
+        )
         for fn in sorted(filenames):
             ext = os.path.splitext(fn)[1]
             if ext in EXT_LANG:

@@ -19,8 +19,22 @@ from mcp.server.fastmcp import FastMCP
 URL = os.environ.get("ANTFLY_URL", "http://127.0.0.1:8080").rstrip("/") + "/db/v1"
 TABLE = os.environ.get("CODEGRAPH_TABLE", "code")
 GRAPH = os.environ.get("CODEGRAPH_GRAPH", TABLE)
-ROOTS = dict(p.split("=", 1) for p in os.environ.get("CODEGRAPH_ROOTS", "").split(",") if "=" in p)
-FIELDS = ["repo", "path", "kind", "name", "qual", "start_line", "end_line", "signature", "doc"]
+ROOTS = dict(
+    p.split("=", 1)
+    for p in os.environ.get("CODEGRAPH_ROOTS", "").split(",")
+    if "=" in p
+)
+FIELDS = [
+    "repo",
+    "path",
+    "kind",
+    "name",
+    "qual",
+    "start_line",
+    "end_line",
+    "signature",
+    "doc",
+]
 IDENT = re.compile(r"^[A-Za-z_][\w.]*$")
 
 mcp = FastMCP("antfly-codegraph")
@@ -38,7 +52,9 @@ def hits(body: dict) -> list[dict]:
     return [dict(h["_source"], key=h["_id"]) for h in query(body)["hits"]["hits"]]
 
 
-def filters(repo: str | None, kind: str | None, extra: list[dict] | None = None) -> dict | None:
+def filters(
+    repo: str | None, kind: str | None, extra: list[dict] | None = None
+) -> dict | None:
     conj = list(extra or [])
     if repo:
         conj.append({"term": {"field": "repo", "value": repo}})
@@ -55,12 +71,18 @@ def loc(d: dict) -> str:
 
 def line(d: dict) -> str:
     sig = d.get("signature") or ""
-    return f"{d.get('kind')} {d.get('qual')}  {loc(d)}-{d.get('end_line')}" + (f"  | {sig[:140]}" if sig and d.get("kind") != "file" else "")
+    return f"{d.get('kind')} {d.get('qual')}  {loc(d)}-{d.get('end_line')}" + (
+        f"  | {sig[:140]}" if sig and d.get("kind") != "file" else ""
+    )
 
 
 def rank(ds: list[dict]) -> list[dict]:
     def is_test(d):
-        return d.get("kind") == "test" or (d.get("qual") or "").startswith("test ") or "test" in (d.get("path") or "").lower()
+        return (
+            d.get("kind") == "test"
+            or (d.get("qual") or "").startswith("test ")
+            or "test" in (d.get("path") or "").lower()
+        )
 
     return sorted(ds, key=is_test)
 
@@ -88,23 +110,46 @@ def read_source(d: dict, max_lines: int) -> str:
     if not root:
         return ""
     try:
-        with open(os.path.join(root, d["path"]), encoding="utf-8", errors="replace") as f:
+        with open(
+            os.path.join(root, d["path"]), encoding="utf-8", errors="replace"
+        ) as f:
             lines = f.readlines()
     except OSError:
         return ""
     start, end = d["start_line"], d["end_line"]
-    out = [f"{i:>6}  {lines[i - 1].rstrip()}" for i in range(start, min(end, start + max_lines - 1) + 1) if i <= len(lines)]
+    out = [
+        f"{i:>6}  {lines[i - 1].rstrip()}"
+        for i in range(start, min(end, start + max_lines - 1) + 1)
+        if i <= len(lines)
+    ]
     if end - start + 1 > max_lines:
-        out.append(f"        ... {end - start + 1 - max_lines} more lines (read {d['path']}:{start + max_lines}-{end})")
+        out.append(
+            f"        ... {end - start + 1 - max_lines} more lines (read {d['path']}:{start + max_lines}-{end})"
+        )
     return "\n".join(out)
 
 
 def neighbors(key: str, direction: str, edge_types: list[str], depth: int, limit: int):
-    res = query({"limit": 0, "graph_queries": {"n": {"index": "code", "traverse": {
-        "start": {"identities": [{"key": key, "table": TABLE}]},
-        "direction": direction, "edge_types": edge_types, "max_depth": depth, "limit": limit,
-        "include_paths": True, "include_documents": True, "fields": FIELDS,
-    }}}})["graph_results"]["n"]
+    res = query(
+        {
+            "limit": 0,
+            "graph_queries": {
+                "n": {
+                    "index": "code",
+                    "traverse": {
+                        "start": {"identities": [{"key": key, "table": TABLE}]},
+                        "direction": direction,
+                        "edge_types": edge_types,
+                        "max_depth": depth,
+                        "limit": limit,
+                        "include_paths": True,
+                        "include_documents": True,
+                        "fields": FIELDS,
+                    },
+                }
+            },
+        }
+    )["graph_results"]["n"]
     out = []
     for n in res.get("nodes", []):
         d = dict(n.get("document") or {}, key=n["key"], depth=n.get("depth", 1))
@@ -116,9 +161,15 @@ def neighbors(key: str, direction: str, edge_types: list[str], depth: int, limit
     return out, bool(res.get("stats", {}).get("truncated"))
 
 
-def edge_lines(title: str, ds: list[dict], truncated: bool, direction: str, anchor: dict) -> list[str]:
+def edge_lines(
+    title: str, ds: list[dict], truncated: bool, direction: str, anchor: dict
+) -> list[str]:
     if not ds:
-        note = " (it may be passed as a value, e.g. registered in a route table or vtable; grep the name to check)" if direction == "in" else ""
+        note = (
+            " (it may be passed as a value, e.g. registered in a route table or vtable; grep the name to check)"
+            if direction == "in"
+            else ""
+        )
         return [f"{title}: none found{note}"]
     out = [f"{title} ({len(ds)}{'+, truncated' if truncated else ''}):"]
     for d in rank(ds):
@@ -131,7 +182,9 @@ def edge_lines(title: str, ds: list[dict], truncated: bool, direction: str, anch
 
 
 @mcp.tool()
-def codegraph_search(query_text: str, repo: str = "", kind: str = "", limit: int = 12) -> str:
+def codegraph_search(
+    query_text: str, repo: str = "", kind: str = "", limit: int = 12
+) -> str:
     """Find symbols (functions, methods, types, tests, files) in the indexed
     repositories by name or by keywords. Use this instead of grep to locate
     where something is defined. `query_text` is an identifier (exact name or
@@ -146,7 +199,11 @@ def codegraph_search(query_text: str, repo: str = "", kind: str = "", limit: int
             out = [d for d in out if d["kind"] == kind]
     seen = {d["key"] for d in out}
     if len(out) < limit:
-        body = {"full_text_search": {"match": {"field": "search_text", "text": query_text}}, "limit": limit * 4, "fields": FIELDS}
+        body = {
+            "full_text_search": {"match": {"field": "search_text", "text": query_text}},
+            "limit": limit * 4,
+            "fields": FIELDS,
+        }
         f = filters(repo or None, kind or None)
         if f:
             body["filter_query"] = f
@@ -160,7 +217,13 @@ def codegraph_search(query_text: str, repo: str = "", kind: str = "", limit: int
 
 
 @mcp.tool()
-def codegraph_explore(symbol: str, repo: str = "", include_source: bool = True, max_source_lines: int = 80, max_edges: int = 30) -> str:
+def codegraph_explore(
+    symbol: str,
+    repo: str = "",
+    include_source: bool = True,
+    max_source_lines: int = 80,
+    max_edges: int = 30,
+) -> str:
     """Show one symbol in full: its definition (signature, doc comment and
     source), what it calls, and what calls it, each with file:line. Use this
     in place of reading a file and grepping for call sites. `symbol` is a
@@ -181,12 +244,21 @@ def codegraph_explore(symbol: str, repo: str = "", include_source: bool = True, 
                 out.append(src)
         if d.get("kind") in ("file", "type", "class", "impl", "module"):
             members, trunc = neighbors(d["key"], "out", ["contains"], 1, 200)
-            out += [f"members ({len(members)}{'+' if trunc else ''}):"] + [f"  {line(m)}" for m in sorted(members, key=lambda m: m.get("start_line") or 0)]
+            out += [f"members ({len(members)}{'+' if trunc else ''}):"] + [
+                f"  {line(m)}"
+                for m in sorted(members, key=lambda m: m.get("start_line") or 0)
+            ]
         if d.get("kind") == "file":
             imps, _ = neighbors(d["key"], "out", ["imports"], 1, 100)
             users, tr = neighbors(d["key"], "in", ["imports"], 1, 100)
-            out.append("imports: " + (", ".join(i.get("path", "") for i in imps) or "none resolved"))
-            out.append(f"imported by ({len(users)}{'+' if tr else ''}): " + (", ".join(i.get("path", "") for i in users) or "none resolved"))
+            out.append(
+                "imports: "
+                + (", ".join(i.get("path", "") for i in imps) or "none resolved")
+            )
+            out.append(
+                f"imported by ({len(users)}{'+' if tr else ''}): "
+                + (", ".join(i.get("path", "") for i in users) or "none resolved")
+            )
         else:
             callers, tr = neighbors(d["key"], "in", ["calls"], 1, max_edges)
             out += edge_lines("callers", callers, tr, "in", d)
@@ -196,12 +268,20 @@ def codegraph_explore(symbol: str, repo: str = "", include_source: bool = True, 
     if len(found) > 3:
         out.append("Other symbols with this name:")
         out += [f"  {line(d)}" for d in found[3:]]
-    out.append("Edges are resolved by name and scope, not types: calls through interfaces, function pointers or very common method names may be missing.")
+    out.append(
+        "Edges are resolved by name and scope, not types: calls through interfaces, function pointers or very common method names may be missing."
+    )
     return "\n".join(out)
 
 
 @mcp.tool()
-def codegraph_impact(symbol: str, repo: str = "", direction: str = "callers", depth: int = 3, limit: int = 80) -> str:
+def codegraph_impact(
+    symbol: str,
+    repo: str = "",
+    direction: str = "callers",
+    depth: int = 3,
+    limit: int = 80,
+) -> str:
     """Transitive call graph around a symbol. `direction` is "callers" (what
     would be affected by changing it; who reaches it) or "callees" (everything
     it reaches). Results are grouped by distance up to `depth` hops and each
@@ -212,16 +292,25 @@ def codegraph_impact(symbol: str, repo: str = "", direction: str = "callers", de
         return f"No symbol named {symbol!r}. Try codegraph_search with keywords."
     d = found[0]
     way = "in" if direction == "callers" else "out"
-    nodes, trunc = neighbors(d["key"], way, ["calls"], max(1, min(depth, 6)), min(limit, 400))
+    nodes, trunc = neighbors(
+        d["key"], way, ["calls"], max(1, min(depth, 6)), min(limit, 400)
+    )
     out = [f"{direction} of {line(d)}"]
     if len(found) > 1:
-        out.append("(other symbols share this name: " + "; ".join(f"{x['qual']} {loc(x)}" for x in found[1:]) + ")")
+        out.append(
+            "(other symbols share this name: "
+            + "; ".join(f"{x['qual']} {loc(x)}" for x in found[1:])
+            + ")"
+        )
     for depth_i in sorted({n["depth"] for n in nodes}):
         level = [n for n in nodes if n["depth"] == depth_i]
         out.append(f"depth {depth_i} ({len(level)}):")
         for n in rank(level):
             via = n.get("via", "").rsplit("#", 1)[-1]
-            out.append(f"  {n.get('kind')} {n.get('qual')}  {loc(n)}" + (f"  via {via}" if depth_i > 1 else ""))
+            out.append(
+                f"  {n.get('kind')} {n.get('qual')}  {loc(n)}"
+                + (f"  via {via}" if depth_i > 1 else "")
+            )
     if not nodes:
         out.append("none found")
     if trunc:
@@ -230,7 +319,9 @@ def codegraph_impact(symbol: str, repo: str = "", direction: str = "callers", de
 
 
 @mcp.tool()
-def codegraph_cypher(query_text: str, parameters: dict | None = None, max_rows: int = 50) -> str:
+def codegraph_cypher(
+    query_text: str, parameters: dict | None = None, max_rows: int = 50
+) -> str:
     """Run a read-only Cypher query over the code graph for questions the
     other tools do not answer (custom patterns, paths, aggregates). Nodes have
     label `Node` and properties repo, path, kind, name, qual, start_line,
@@ -245,10 +336,17 @@ def codegraph_cypher(query_text: str, parameters: dict | None = None, max_rows: 
       YIELD node AS s MATCH (a:Node)-[:CALLS]->(s) RETURN a.qual, s.qual
     A bare property filter such as `MATCH (n:Node {name: $name})` scans the
     whole table and is rejected with CypherStateBudgetExceeded."""
-    r = http.post(f"{URL}/graphs/{GRAPH}/query", json={"query": query_text, "parameters": parameters or {}})
+    r = http.post(
+        f"{URL}/graphs/{GRAPH}/query",
+        json={"query": query_text, "parameters": parameters or {}},
+    )
     body = r.json()
     if "error" in body:
-        hint = " Anchor the pattern with antfly.documentKey(n) = $key or seed it with CALL antfly.search(...)." if body["error"] == "CypherStateBudgetExceeded" else ""
+        hint = (
+            " Anchor the pattern with antfly.documentKey(n) = $key or seed it with CALL antfly.search(...)."
+            if body["error"] == "CypherStateBudgetExceeded"
+            else ""
+        )
         return f"Cypher error: {body['error']}: {body.get('message', '')}{hint}"
 
     def cell(c):

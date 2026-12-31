@@ -36,7 +36,8 @@ def split_ident(s: str) -> list[str]:
 class Repo:
     def __init__(self, name: str, jsonl: str, root: str):
         self.name, self.root = name, root
-        self.files = [json.loads(line) for line in open(jsonl)]
+        with open(jsonl) as fh:
+            self.files = [json.loads(line) for line in fh]
         self.paths = {f["path"] for f in self.files}
         self.sym = []  # dicts: file, name, kind, parent(gid|-1), key, ...
         self.file_names = collections.defaultdict(lambda: collections.defaultdict(list))
@@ -56,14 +57,23 @@ class Repo:
                 gid = len(self.sym)
                 p = s["parent"]
                 parent = base + p if isinstance(p, int) and p >= 0 else -1
-                rec = dict(s, file=f["path"], parent=parent, gid=gid, lang=f["lang"], pending=p if isinstance(p, list) else None)
+                rec = dict(
+                    s,
+                    file=f["path"],
+                    parent=parent,
+                    gid=gid,
+                    lang=f["lang"],
+                    pending=p if isinstance(p, list) else None,
+                )
                 self.sym.append(rec)
                 if f["lang"] == "go" and s["kind"] == "type":
                     go_types[(d, s["name"])] = gid
         # Go methods attach to their receiver type in the same package.
         for s in self.sym:
             if s["pending"]:
-                s["parent"] = go_types.get((posixpath.dirname(s["file"]), s["pending"][1]), -1)
+                s["parent"] = go_types.get(
+                    (posixpath.dirname(s["file"]), s["pending"][1]), -1
+                )
                 s["recv_type"] = s["pending"][1]
         seen = collections.Counter()
         for s in self.sym:
@@ -81,7 +91,9 @@ class Repo:
                 self.file_names[s["file"]][s["name"]].append(s["gid"])
                 self.by_name[s["name"]].append(s["gid"])
                 if s["parent"] < 0 or s.get("recv_type"):
-                    self.dir_names[posixpath.dirname(s["file"])][s["name"]].append(s["gid"])
+                    self.dir_names[posixpath.dirname(s["file"])][s["name"]].append(
+                        s["gid"]
+                    )
                 if s["parent"] >= 0:
                     self.children[s["parent"]][s["name"]].append(s["gid"])
 
@@ -92,9 +104,11 @@ class Repo:
             dirnames[:] = [d for d in dirnames if d not in ("node_modules", ".git")]
             if "go.mod" in filenames:
                 with open(os.path.join(dirpath, "go.mod")) as fh:
-                    m = re.search(r"^module\s+(\S+)", fh.read(), re.M)
+                    m = re.search(r"^module\s+(\S+)", fh.read(), re.MULTILINE)
                 if m:
-                    mods[m.group(1)] = os.path.relpath(dirpath, self.root).replace(os.sep, "/")
+                    mods[m.group(1)] = os.path.relpath(dirpath, self.root).replace(
+                        os.sep, "/"
+                    )
         return mods
 
     def resolve_imports(self):
@@ -120,7 +134,9 @@ class Repo:
                 elif f["lang"] == "go":
                     for mod, mdir in mods.items():
                         if t == mod or t.startswith(mod + "/"):
-                            cand = posixpath.normpath(posixpath.join(mdir, t[len(mod):].lstrip("/")))
+                            cand = posixpath.normpath(
+                                posixpath.join(mdir, t[len(mod) :].lstrip("/"))
+                            )
                             if cand in dirs:
                                 target = ("dir", cand)
                 elif f["lang"] in ("typescript", "tsx", "javascript"):
@@ -142,7 +158,12 @@ class Repo:
                         basedir = d
                         for _ in range(up - 1):
                             basedir = posixpath.dirname(basedir)
-                        rel = [posixpath.join(basedir, mod.replace(".", "/") + ".py"), posixpath.join(basedir, mod.replace(".", "/"), "__init__.py")]
+                        rel = [
+                            posixpath.join(basedir, mod.replace(".", "/") + ".py"),
+                            posixpath.join(
+                                basedir, mod.replace(".", "/"), "__init__.py"
+                            ),
+                        ]
                         cands = [c for c in rel if c in self.paths]
                     if len(cands) == 1:
                         target = ("file", cands[0])
@@ -159,14 +180,24 @@ class Repo:
                     aliases.setdefault(n, target)
                 if target[0] == "file":
                     targets.add(target[1])
-            f["aliases"], f["names"], f["import_files"], f["external"] = aliases, names, sorted(targets), external
+            f["aliases"], f["names"], f["import_files"], f["external"] = (
+                aliases,
+                names,
+                sorted(targets),
+                external,
+            )
 
     # ---- calls ---------------------------------------------------------
     def in_target(self, target, name, hint=None):
         table = self.file_names if target[0] == "file" else self.dir_names
         cands = table[target[1]].get(name, [])
         if len(cands) > 1 and hint:
-            narrowed = [g for g in cands if self.sym[g]["parent"] >= 0 and self.sym[self.sym[g]["parent"]]["name"] == hint]
+            narrowed = [
+                g
+                for g in cands
+                if self.sym[g]["parent"] >= 0
+                and self.sym[self.sym[g]["parent"]]["name"] == hint
+            ]
             cands = narrowed or cands
         if len(cands) > 1:
             top = [g for g in cands if self.sym[g]["parent"] < 0]
@@ -179,8 +210,14 @@ class Repo:
             cands = local.get(name, [])
             if cands:
                 if len(cands) > 1 and caller >= 0:
-                    same = [g for g in cands if self.sym[g]["parent"] == self.sym[caller]["parent"]]
-                    cands = same or [g for g in cands if self.sym[g]["parent"] < 0] or cands
+                    same = [
+                        g
+                        for g in cands
+                        if self.sym[g]["parent"] == self.sym[caller]["parent"]
+                    ]
+                    cands = (
+                        same or [g for g in cands if self.sym[g]["parent"] < 0] or cands
+                    )
                 return cands[:MAX_GLOBAL], "file"
             if name in f["names"]:
                 c = self.in_target(f["names"][name], name)
@@ -207,9 +244,17 @@ class Repo:
                 c = self.in_target(f["aliases"][recv], name, hint=recv)
                 if c:
                     return c, "import"
-            types = [g for g in local.get(recv, []) if self.sym[g]["kind"] in ("type", "class")]
+            types = [
+                g
+                for g in local.get(recv, [])
+                if self.sym[g]["kind"] in ("type", "class")
+            ]
             if not types:
-                glob = [g for g in self.by_name.get(recv, []) if self.sym[g]["kind"] in ("type", "class")]
+                glob = [
+                    g
+                    for g in self.by_name.get(recv, [])
+                    if self.sym[g]["kind"] in ("type", "class")
+                ]
                 types = glob if len(glob) <= MAX_GLOBAL else []
             c = [g for t in types for g in self.children[t].get(name, [])]
             if c:
@@ -241,8 +286,13 @@ class Repo:
             for e in f["extends"]:
                 cands, _ = self.resolve_call(f, base + e["from"], None, e["name"])
                 for g in cands:
-                    if self.sym[g]["kind"] in ("type", "class") and g != base + e["from"]:
-                        out[self.sym[base + e["from"]]["key"]]["extends"][self.sym[g]["key"]] = None
+                    if (
+                        self.sym[g]["kind"] in ("type", "class")
+                        and g != base + e["from"]
+                    ):
+                        out[self.sym[base + e["from"]]["key"]]["extends"][
+                            self.sym[g]["key"]
+                        ] = None
             for c in f["calls"]:
                 caller = base + c["from"] if c["from"] >= 0 else -1
                 cands, how = self.resolve_call(f, caller, c["recv"], c["name"])
@@ -254,7 +304,9 @@ class Repo:
                 for g in cands:
                     tgt = self.sym[g]["key"]
                     if tgt != src:
-                        out[src]["calls"].setdefault(tgt, {"line": c["line"], "via": how})
+                        out[src]["calls"].setdefault(
+                            tgt, {"line": c["line"], "via": how}
+                        )
         return out
 
     def documents(self):
@@ -264,23 +316,56 @@ class Repo:
             # Always send every edge type: a rewrite that omits `_edges` keeps
             # the document's previous edges, an explicit empty list retires them.
             e = edges.get(key, {})
-            return {"_edges": {"code": {t: [{"target": k, **({"metadata": m} if m else {})} for k, m in list(e.get(t, {}).items())[:2000]] for t in EDGE_TYPES}}}
+            return {
+                "_edges": {
+                    "code": {
+                        t: [
+                            {"target": k, **({"metadata": m} if m else {})}
+                            for k, m in list(e.get(t, {}).items())[:2000]
+                        ]
+                        for t in EDGE_TYPES
+                    }
+                }
+            }
 
         for f in self.files:
             key = f"{self.name}:{f['path']}"
-            yield key, {
-                "repo": self.name, "path": f["path"], "kind": "file", "lang": f["lang"],
-                "name": posixpath.basename(f["path"]), "qual": f["path"], "start_line": 1, "end_line": f["lines"],
-                "search_text": " ".join(split_ident(f["path"])), **edge_field(key),
-            }
+            yield (
+                key,
+                {
+                    "repo": self.name,
+                    "path": f["path"],
+                    "kind": "file",
+                    "lang": f["lang"],
+                    "name": posixpath.basename(f["path"]),
+                    "qual": f["path"],
+                    "start_line": 1,
+                    "end_line": f["lines"],
+                    "search_text": " ".join(split_ident(f["path"])),
+                    **edge_field(key),
+                },
+            )
         for s in self.sym:
-            words = split_ident(s["qual"]) + split_ident(posixpath.splitext(s["file"])[0])
-            yield s["key"], {
-                "repo": self.name, "path": s["file"], "kind": s["kind"], "lang": s["lang"],
-                "name": s["name"], "qual": s["qual"], "start_line": s["start"], "end_line": s["end"],
-                "signature": s["sig"], "doc": s["doc"],
-                "search_text": " ".join([s["name"], s["qual"], *words, s["doc"]]), **edge_field(s["key"]),
-            }
+            words = split_ident(s["qual"]) + split_ident(
+                posixpath.splitext(s["file"])[0]
+            )
+            yield (
+                s["key"],
+                {
+                    "repo": self.name,
+                    "path": s["file"],
+                    "kind": s["kind"],
+                    "lang": s["lang"],
+                    "name": s["name"],
+                    "qual": s["qual"],
+                    "start_line": s["start"],
+                    "end_line": s["end"],
+                    "signature": s["sig"],
+                    "doc": s["doc"],
+                    "search_text": " ".join([s["name"], s["qual"], *words, s["doc"]]),
+                    **edge_field(s["key"]),
+                },
+            )
 
 
 def create_table(client: httpx.Client, table: str):
@@ -288,11 +373,30 @@ def create_table(client: httpx.Client, table: str):
     tx = {"type": "string", "x-antfly-field": {"type": "text"}}
     body = {
         "num_shards": 1,
-        "schema": {"default_type": "node", "document_schemas": {"node": {"schema": {
-            "type": "object", "additionalProperties": True,
-            "properties": {"repo": kw, "path": kw, "kind": kw, "lang": kw, "name": kw, "qual": kw, "search_text": tx, "doc": tx},
-        }}}},
-        "indexes": {"code": {"type": "graph", "edge_types": [{"name": t} for t in EDGE_TYPES]}},
+        "schema": {
+            "default_type": "node",
+            "document_schemas": {
+                "node": {
+                    "schema": {
+                        "type": "object",
+                        "additionalProperties": True,
+                        "properties": {
+                            "repo": kw,
+                            "path": kw,
+                            "kind": kw,
+                            "lang": kw,
+                            "name": kw,
+                            "qual": kw,
+                            "search_text": tx,
+                            "doc": tx,
+                        },
+                    }
+                }
+            },
+        },
+        "indexes": {
+            "code": {"type": "graph", "edge_types": [{"name": t} for t in EDGE_TYPES]}
+        },
     }
     r = client.post(f"/tables/{table}", json=body)
     if r.status_code >= 300 and "exist" not in r.text:
@@ -301,10 +405,25 @@ def create_table(client: httpx.Client, table: str):
 
 def create_graph(client: httpx.Client, table: str):
     """Named graph over the table, so Cypher can query it at /graphs/<table>/query."""
-    rels = [{"name": t.upper(), "index": "code", "source_label": "Node", "target_label": "Node", "stored_type": t} for t in EDGE_TYPES]
-    r = client.post(f"/graphs/{table}", json={"labels": [{"name": "Node", "table": table}], "relationships": rels})
+    rels = [
+        {
+            "name": t.upper(),
+            "index": "code",
+            "source_label": "Node",
+            "target_label": "Node",
+            "stored_type": t,
+        }
+        for t in EDGE_TYPES
+    ]
+    r = client.post(
+        f"/graphs/{table}",
+        json={"labels": [{"name": "Node", "table": table}], "relationships": rels},
+    )
     if r.status_code >= 300 and r.status_code != 409 and "exist" not in r.text.lower():
-        print(f"warning: named graph not created: {r.status_code} {r.text[:200]}", file=sys.stderr)
+        print(
+            f"warning: named graph not created: {r.status_code} {r.text[:200]}",
+            file=sys.stderr,
+        )
 
 
 def main():
@@ -330,18 +449,31 @@ def main():
         repo = Repo(name, jsonl, root)
         repo.resolve_imports()
         docs = list(repo.documents())
-        n_edges = sum(len(v) for _, d in docs for v in d.get("_edges", {}).get("code", {}).values())
-        print(f"{name}: {len(repo.files)} files, {len(repo.sym)} symbols, {n_edges} edges, resolved in {time.time() - t0:.0f}s", file=sys.stderr)
+        n_edges = sum(
+            len(v)
+            for _, d in docs
+            for v in d.get("_edges", {}).get("code", {}).values()
+        )
+        print(
+            f"{name}: {len(repo.files)} files, {len(repo.sym)} symbols, {n_edges} edges, resolved in {time.time() - t0:.0f}s",
+            file=sys.stderr,
+        )
         print(f"{name}: {dict(repo.stats)}", file=sys.stderr)
         t0 = time.time()
-        batches = [docs[i:i + 500] for i in range(0, len(docs), 500)]
+        batches = [docs[i : i + 500] for i in range(0, len(docs), 500)]
         with ThreadPoolExecutor(4) as pool:
             done = 0
             for n in pool.map(send, batches):
                 done += n
                 if done % 50000 < 500:
-                    print(f"  {name}: {done}/{len(docs)} docs, {time.time() - t0:.0f}s", file=sys.stderr)
-        print(f"{name}: loaded {len(docs)} docs in {time.time() - t0:.0f}s", file=sys.stderr)
+                    print(
+                        f"  {name}: {done}/{len(docs)} docs, {time.time() - t0:.0f}s",
+                        file=sys.stderr,
+                    )
+        print(
+            f"{name}: loaded {len(docs)} docs in {time.time() - t0:.0f}s",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":
