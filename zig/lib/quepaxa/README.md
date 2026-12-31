@@ -1985,6 +1985,64 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### Recovery with an active full-text index
+
+[The five-voter repair test](../../bench/consensus/hosted_catalog_recovery.py)
+retries a counter increment with its original identity, verifies a fresh
+increment and checks every document and full-text match after a cold restart.
+A receipt lookup can switch local owners during recovery. Closing the old
+owner used to wait for a full index merge, and opening its replacement
+scanned every dictionary block to count terms.
+
+[Owner shutdown](../../pkg/antfly-embedded/src/storage/db/maintenance/text_merge_runtime.zig)
+now cancels unpublished merges at dictionary and checksum boundaries.
+It discards the staged output and keeps the inputs eligible for merging.
+[Index admission](../../pkg/antfly-embedded/src/index.zig) and merge
+budgeting use section sizes. Local status reads compute exact term counts
+on demand and cache them on the immutable segment.
+
+An [applying voter](../../pkg/antfly/src/quepaxa/peer.zig) holds the
+replica lock. During that interval a fresh authenticated read probe can
+observe the highest durable vote. The voter clears this bound before
+releasing the lock on every exit. The reader still needs a quorum and
+must recover and apply the prefix. The [regression](../../bench/consensus/http_replication_test.zig)
+stops one voter, stalls another during apply and then fails its storage
+callback. The reader recovers both decisions. The stalled voter retains
+its prior application cursor and its next probe observes a newer vote.
+
+### WAL compaction during catch-up
+
+On both engines the [active journal](../../pkg/antfly/src/storage/wal_runtime.zig)
+writes uncompressed blocks to avoid recompressing large entries during an
+inline flush. Sealed history keeps its compression. The [WAL](../../pkg/antfly-embedded/src/storage/wal.zig)
+also separates the next LSN from sequential entries during compaction.
+Writing that cursor into every sorted run used to make all runs overlap.
+The cursor and payload still share an atomic transaction. Key encoding,
+encryption and sync policy are unchanged.
+
+With 320 synced 256 KiB entries in a local stripped Debug experiment,
+peak compaction input fell from 73.5 MiB to 14.0 MiB. Total input fell
+from 211.9 MiB to 71.8 MiB across 45 flushes. Both runs recovered every
+entry. The WAL tests bound compaction input on a smaller fixture and
+reopen mixed runs after truncation, replacement and an unclean close.
+A retry of a truncated entry still returns its original LSN and a
+conflicting digest still fails.
+
+### Public reads after ownership changes
+
+The [tenant pool test](../../e2e/antfly/test_tenant_failover.py) pins
+the copy, source and grant table IDs, shard groups and voter rosters.
+After cutover a follower can report a higher applied index before the
+leader reports it. Each catalog replica must observe current leadership.
+The test checks placement throughout that wait and never reissues SQL.
+
+The [graph resolution tests](../../e2e/antfly/test_resolution.py) check
+text, vector and hybrid ranking across one and three shards. Each list
+applies its filters before fusion. Only the seed has a vector. A neighbor
+with a higher text score cannot replace it as the vector source. The
+coordinator checks owner and generation again when loading graph bindings
+and stored fields, then paginates the global result.
+
 ### Statement audience after a cold Raft election
 
 A hosted statement stores its batch as a JSON string in `statement_rows`.
