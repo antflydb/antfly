@@ -42,9 +42,12 @@ pub const Config = struct {
     /// Documents scored in one forward (`scoreDocuments`), as the text
     /// pipeline batches pairs.
     batch_size: usize = 8,
-    /// Score through a plan on Metal and CUDA; false runs the same forward
-    /// on the backend directly (the dev CLI's off arm).
-    planned: bool = true,
+    /// Score through a plan (true) or on the backend directly (false).
+    /// Unset, Metal plans (one image 463 against 571 ms on an M4 Max) and
+    /// CUDA does not until its planned forward is no slower: on the GB10 it
+    /// was 3-5% behind (157 against 149 ms for one image, 1,289 against
+    /// 1,246 for eight). `gpt rerank` times both arms.
+    planned: ?bool = null,
 };
 
 pub const Document = struct {
@@ -351,7 +354,7 @@ pub const Pipeline = struct {
             }
         };
         const forward = Forward{ .pipeline = self, .embeddings = embeddings, .batch = batch, .seq_len = seq_len, .positions = positions, .mask = mask, .deepstack = deepstack, .layer_count = layer_count, .final_rows = final_rows };
-        if (self.config.planned and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal)) {
+        if ((self.config.planned orelse (cb.kind() == .metal)) and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal)) {
             var hasher = std.hash.Wyhash.init(0x71336d72);
             hasher.update(std.mem.asBytes(&[_]usize{ batch, seq_len, hidden, self.gpt_config.num_hidden_layers, layer_count, @backingInt(cb.kind()) }));
             if (try plan_mod.runOnceStreamedAdopting(self.allocator, cb.*, multimodalPlans(), hasher.final(), .hidden, Forward, forward)) |logits| return logits;
