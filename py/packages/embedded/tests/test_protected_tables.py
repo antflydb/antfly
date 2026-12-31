@@ -183,15 +183,21 @@ def test_copy_limits_reject_invalid_values(copy_requests, field, value):
         rekey(**{field: value})
 
 
-def test_copy_limits_require_bounded_migration_or_noncancelled_rekey(copy_requests):
+def test_copy_limits_require_bounded_migration_and_timeout_only_cancellation(copy_requests):
     migrate, rekey = copy_requests
     for limits in (dict(timeout_ms=1), dict(max_batch_bytes=1)):
         with pytest.raises(ValueError, match="max_rows"):
             migrate(**limits)
         with pytest.raises(ValueError, match="max_rows"):
             migrate(stage_only=False, **limits)
+    assert rekey(cancel=True, timeout_ms=1)["copy_limits"] == {"timeout_ms": 1}
+    for options in (
+        {"max_batch_bytes": 1},
+        {"max_batch_bytes": 1, "timeout_ms": 1},
+        {"stage_only": True, "timeout_ms": 1},
+    ):
         with pytest.raises(ValueError):
-            rekey(cancel=True, **limits)
+            rekey(cancel=True, **options)
     with pytest.raises(ValueError, match="max_batch_bytes"):
         migrate(max_rows=1, operation_id="ab" * 16, max_batch_bytes=2**21 + 1)
     with pytest.raises(ValueError, match="max_batch_bytes"):
@@ -1468,6 +1474,22 @@ def _protected_projection_cases(rows):
         "SELECT COUNT(*) FILTER (WHERE octet_length(d.notes)>2) FROM ({}) d",
         "SELECT EXISTS(SELECT 1 FROM ({}) d GROUP BY d.notes HAVING COUNT(*)>1)",
         "SELECT count(*) FROM ({}) d ORDER BY count(d.notes)",
+        "SELECT a._id FROM reports a WHERE a.notes IN (SELECT DISTINCT d.notes FROM ({}) d "
+        "WHERE d.visits=a.visits) ORDER BY 1",
+        "SELECT a._id FROM reports a WHERE (a.visits,a.notes) IN (SELECT DISTINCT "
+        "d.visits,d.notes FROM ({}) d) ORDER BY 1",
+        "SELECT a._id FROM reports a WHERE (a.visits,a.notes) IN (SELECT DISTINCT "
+        "d.visits,d.notes FROM ({}) d WHERE d._id=a._id) ORDER BY 1",
+        "SELECT a._id,coalesce((SELECT DISTINCT octet_length(d.notes) FROM ({}) d WHERE "
+        "d.notes=a.notes),0) FROM reports a ORDER BY 1",
+        "SELECT a._id,coalesce((SELECT DISTINCT octet_length(d.notes) AS width FROM ({}) d "
+        "WHERE d.visits=a.visits ORDER BY width DESC LIMIT 1),0) FROM reports a ORDER BY 1",
+        "SELECT a._id,(SELECT count(*) FROM (SELECT DISTINCT d.notes FROM ({}) d) t WHERE "
+        "t.notes=a.notes) FROM reports a ORDER BY 1",
+        "SELECT a._id FROM reports a WHERE NOT EXISTS (SELECT DISTINCT d.notes FROM ({}) d "
+        "WHERE a.notes=d.notes) ORDER BY 1",
+        "SELECT sum(counted) FROM (SELECT count(d.notes) FILTER(WHERE d.visits=2) AS counted FROM ({}) d) t",
+        "SELECT a._id,(SELECT COUNT(DISTINCT d.notes) FROM ({}) d WHERE d.visits=a.visits) FROM reports a ORDER BY 1",
     ]
     with closing(sqlite3.connect(":memory:")) as reference:
         reference.create_function("octet_length", 1, len)
@@ -1480,6 +1502,18 @@ def _protected_projection_cases(rows):
                 # returns integers as decimal strings. SQLite uses 0/1 for EXISTS.
                 convert = bool if consumer.startswith("SELECT EXISTS(") else str
                 yield sql, [[convert(value) for value in row] for row in reference.execute(sql)]
+
+            # SQLite can discard DISTINCT in an EXISTS even when OFFSET
+            # consumes a row. Count the distinct non-null values independently.
+            paged = (
+                "SELECT a._id FROM reports a WHERE EXISTS (SELECT DISTINCT d.notes "
+                f"FROM ({source}) d WHERE d.visits=a.visits ORDER BY d.notes LIMIT 1 OFFSET 1) ORDER BY 1"
+            )
+            counts = (
+                "SELECT a._id FROM reports a WHERE "
+                f"(SELECT count(DISTINCT d.notes) FROM ({source}) d WHERE d.visits=a.visits)>1 ORDER BY 1"
+            )
+            yield paged, [list(row) for row in reference.execute(counts)]
 
 
 def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
@@ -1565,8 +1599,26 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
             "WITHIN GROUP (ORDER BY b._id) FROM reports b) AS picked FROM reports a ORDER BY 1"
         )
         public_percentile = percentile.format("a.visits=2")
-        public_expected = [["a", "a"], ["b", "d"], ["c", "a"], ["d", "d"]]
-        assert table.select(read, public_percentile, decrypt=True)["rows"] == public_expected
+        public_cases = [
+            (public_percentile, [["a", "a"], ["b", "d"], ["c", "a"], ["d", "d"]]),
+            (
+                "SELECT _id,(SELECT DISTINCT d.visits FROM reports d WHERE d.visits=2) AS n FROM reports ORDER BY _id",
+                [[key, "2"] for key, _, _ in rows],
+            ),
+            (
+                "SELECT a._id,(SELECT DISTINCT d.visits FROM reports d WHERE d.visits=a.visits) AS n "
+                "FROM reports a ORDER BY 1",
+                [[key, str(visits)] for key, visits, _ in rows],
+            ),
+            # The projection cannot change existence. Evaluating it would divide by zero.
+            (
+                "SELECT a._id FROM reports a WHERE EXISTS "
+                "(SELECT DISTINCT 1/(d.visits-a.visits) FROM reports d WHERE d.visits=a.visits) ORDER BY 1",
+                [[key] for key, _, _ in rows],
+            ),
+        ]
+        for sql, expected in public_cases:
+            assert table.select(read, sql, decrypt=True)["rows"] == expected, sql
         cases.extend(
             [
                 (percentile.format("a.notes IS NULL"), [[key, "d"] for key in "abcd"]),
@@ -1576,16 +1628,55 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
                 ),
             ]
         )
+        # A scalar checks cardinality after DISTINCT. A discarded column or
+        # a hidden DISTINCT ON key still needs its original access grants.
+        cases.extend(
+            [
+                (
+                    "SELECT a._id,octet_length((SELECT DISTINCT d.notes FROM reports d "
+                    "WHERE d._id IN ('a','b'))) AS n FROM reports a ORDER BY 1",
+                    [[key, "2"] for key, _, _ in rows],
+                ),
+                (
+                    "SELECT a._id,(SELECT DISTINCT ON (d.notes) d.visits FROM reports d "
+                    "WHERE d._id IN ('a','b') ORDER BY d.notes,d.visits DESC) AS n FROM reports a ORDER BY 1",
+                    [[key, "3"] for key, _, _ in rows],
+                ),
+                (
+                    "SELECT a._id FROM reports a WHERE EXISTS "
+                    "(SELECT DISTINCT d.notes FROM reports d WHERE d.visits=a.visits) ORDER BY 1",
+                    [[key] for key, _, _ in rows],
+                ),
+                (
+                    "SELECT a._id FROM reports a WHERE a.visits IN "
+                    "(SELECT DISTINCT ON (a.notes) d.visits FROM reports d WHERE d.visits=2) ORDER BY 1",
+                    [["a"], ["c"]],
+                ),
+                (
+                    "SELECT a._id FROM reports a WHERE (a.visits,a.visits) IN "
+                    "(SELECT DISTINCT ON (a.notes) d.visits,d.visits FROM reports d WHERE d.visits=2) ORDER BY 1",
+                    [["a"], ["c"]],
+                ),
+            ]
+        )
         cases.extend(_protected_projection_cases(rows))
         for sql, expected in cases:
             assert table.select(read, sql, decrypt=True)["rows"] == expected, sql
+
+        multiple = "SELECT (SELECT DISTINCT d.notes FROM reports d) AS bad FROM reports LIMIT 1"
+        with pytest.raises(af.errors.InvalidArgumentError, match="SqlCardinalityViolation"):
+            table.select(read, multiple, decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError, match="SqlDivisionByZero"):
+            table.select(read, "SELECT 1/(visits-2) FROM reports WHERE visits=2", decrypt=True)
 
         # Even a no-match or cardinality-only plan needs its private inputs.
         db.set_protected_table_revisions(8, 4)
         public = _proof(secret, policy, [reader], "read", relational=True, auth_revision=8)
         assert table.select(public, "SELECT count(*) FROM reports")["rows"] == [["4"]]
-        assert table.select(public, public_percentile)["rows"] == public_expected
-        for sql, _ in cases:
+        for sql, expected in public_cases:
+            assert table.select(public, sql)["rows"] == expected, sql
+        # Revocation takes precedence even over a real scalar cardinality error.
+        for sql, _ in [*cases, (multiple, None)]:
             with pytest.raises(af.errors.InvalidArgumentError):
                 table.select(read, sql, decrypt=True)
             with pytest.raises(af.errors.InvalidArgumentError):
@@ -2615,7 +2706,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         abandoned_version = inventory[1]["version"]
         abandoned_path = child.parent / f"{policy['table_id']}-{abandoned_version}.aflite"
         deploy("old", ["old"])
-        assert table.rekey_field(**request, cancel=True)["cleanup"] == "deferred"
+        assert table.rekey_field(**request, cancel=True, timeout_ms=60_000)["cleanup"] == "deferred"
         assert abandoned_path.is_file()
         assert table.file_inventory(operator_secret=secret)["file_generations"][1] == {
             "version": abandoned_version,
@@ -2633,7 +2724,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         wrong_field_key: _RekeyRequest = {**request, "field_key_id": "old"}
         with pytest.raises(af.errors.AntflyError):
             table.rekey_field(**wrong_field_key, cancel=True)
-        assert table.rekey_field(**request, cancel=True)["cleanup"] == "removed"
+        assert table.rekey_field(**request, cancel=True, timeout_ms=60_000)["cleanup"] == "removed"
         assert not abandoned_path.exists()
         assert table.rekey_field(**request, cancel=True)["cleanup"] == "absent"
         cancelled_request = request.copy()
