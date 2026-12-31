@@ -201,6 +201,54 @@ OCR failure block qualification, even when full-text search is ready. Run it
 before semantic/graph enrichment; a successful receipt measures extraction
 coverage, not OCR transcription accuracy, source authorization or public readiness.
 
+### Start a fresh PDF table with grounded recovery
+
+To process a sealed PDF publication directly with the pinned 0.8B reader
+and selective 4B recovery, use a fresh state directory and table. The
+first generation owns `document_units_v1`, `document_chunks_v1` and
+`document_text`. It has no dependency on historical readings or decisions.
+The reader file and recovery model below are the same pins used for
+migration. Supply the server's source connection and inference settings
+for your deployment.
+
+```bash
+load_pdf() {
+  ./grepstein load --state "$STATE" --url "$ANTFLY_URL" --table "$PDF_TABLE" \
+    --source-connection "$GCS_SOURCE_CONNECTION" \
+    --inference-url "$ANTFLY_INFERENCE_URL" \
+    --inference-secret antfly.antfly_inference.api_key \
+    --reader-config migration-reader.example.json --grounding \
+    --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a \
+    "$@"
+}
+load_pdf --create-table --create-only
+load_pdf
+./grepstein wait --url "$ANTFLY_URL" --table "$PDF_TABLE"
+./grepstein qualify --state "$STATE" --url "$ANTFLY_URL" --table "$PDF_TABLE" \
+  --concurrency 2 --output "$STATE/extraction-qualification.json"
+```
+
+Run `load_pdf` again after an interruption. Keep the same model revisions,
+connections and routing flags on resume and when loading a new publication
+with `--append-only`. The client checks the recipe before inserting records.
+Keep the original publication and checkpoint together.
+
+Grounding enables content-aware routing and separates literal text from
+generated descriptions. For this recipe the primary render is bounded at
+150 dpi, 1,600 pixels on the long edge and 2 MP. Recovery uses 240 dpi,
+2,880 pixels and 6 MP. Execution allows one image per batch, 8,192 output
+tokens per item and up to four recovery regions. The optional
+`--detector-model` takes a pinned detector. For content-aware routing
+without grounding, replace `--grounding` with `--content-aware`. All of
+these routing options require pinned Antfly readers and the PDF profile.
+
+Measure the first pass before reviewing any pages. Save the source hashes,
+window boundaries, model revisions, execution settings and qualification
+receipt alongside the search and citation results. Use a separate
+comparison against frozen readings for historical quality checks.
+
+### Single-reader PDF settings
+
 The PDF OCR profile uses LightOnOCR-3-4B on shared Antfly
 inference. For a throughput pilot, pass
 `--reader-config lightonocr-0.8b-reader.example.json` to select the
@@ -213,8 +261,7 @@ the [reader admission preflight](../../docs/reference/inference-runtime.md#quali
 before starting the pilot. Use the pilot's model revision, render size and
 output allowance. The reported scratch floor is for one page; measure throughput
 and transcription quality separately.
-The native `/read` contract uses
-an image-only prompt; the extraction producer sends no prompt to readers.
+The single-reader example sends an image to `/read` with no prompt.
 The profile permits up to 8192 output tokens per page, matching the native
 reader's dense-page ceiling. Redacted DOJ call-detail tables can exceed 2048
 because their HTML table structure and repeated redaction cells are part of the
@@ -867,7 +914,7 @@ Build both binaries from the same checkout, then run the real PDF-to-grep path:
 (cd examples/grepstein && GOWORK=off GOEXPERIMENT=simd \
   ANTFLY_GREPSTEIN_E2E_BINARY="$PWD/../../zig/zig-out/bin/antfly" \
   ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/grepaf" \
-  go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy)$' -count=1 -v)
+  go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy|GroundedLoad)$' -count=1 -v)
 ```
 
 This starts a standalone Antfly server and a loopback GCS protocol fixture,
