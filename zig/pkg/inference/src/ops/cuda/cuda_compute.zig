@@ -12622,7 +12622,7 @@ fn loraUpAdd(ctx: *anyopaque, base: CT, down: CT, up: CT, rows: usize, rank: usi
 /// with F32 output. Returns null (caller keeps the F32 pair path) for decode
 /// rows, non-SiLU activations, non-BF16 weights or without cuBLASLt.
 fn memorillaResearchGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
-    if (request.rows <= 1 or request.activation != .silu) return null;
+    if (request.rows <= 1 or request.activation != .silu or request.pre_norm_weight != null) return null;
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
     if (!cudaCublasLtEnabled() or self.cublaslt == null or self.ctx.info.compute_major < 8) return null;
     const rows = request.rows;
@@ -12698,10 +12698,19 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
 /// a row x intermediate value held against 6 here, and the extra passes over
 /// them. Plans every GEMM before any launch, so a decline runs nothing; every
 /// buffer comes from the ordinary allocator (the plan arena in a planned
-/// forward) in a fixed order.
+/// forward) in a fixed order. With a pre-norm (`preNormResidual`, the whole
+/// FFN sublayer) the RMS norm writes the BF16 activation itself and the down
+/// GEMM adds the input in its epilogue: no separate norm staging and no
+/// residual pass.
 fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
-    if (request.rows <= 1 or request.activation != .silu or request.pre_norm_weight != null) return null;
+    if (request.rows <= 1 or request.activation != .silu) return null;
     if (!cudaCublasLtEnabled() or self.cublaslt == null or self.ctx.info.compute_major < 8) return null;
+    const pre_norm = request.preNormResidual();
+    if (pre_norm) |norm| {
+        if (norm.offset != 0 or self.kernels.rms_norm_f32_bf16 == null) return null;
+        const norm_weight = tensorFromCt(norm.weight);
+        if (norm_weight.dtype != .f32 or norm_weight.elem_count != request.hidden_size) return null;
+    }
     const rows = request.rows;
     const hidden = request.hidden_size;
     const intermediate = request.intermediate_size;
@@ -12717,7 +12726,16 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         if (!isBf16Weight(weight) or weight.quant_type != null or weight.elem_count != weight_count or weight.buffer.len < try checkedMul(weight_count, 2)) return null;
     }
     try self.lighton.activation.init(&self.ctx);
-    const activation = try acquireBf16ActivationForCublasLt(self, input, rows, hidden, rows) orelse return null;
+    // The pre-norm writes its F32 rows beside the BF16 ones the GEMMs read
+    // (the kernel's contract); both are this call's temporaries.
+    var normed = if (pre_norm != null) try allocDeviceBuffer(self, try checkedMul(narrow_count, @sizeOf(f32))) else buffer_mod.DeviceBuffer{};
+    defer releaseDeviceBuffer(self, &normed);
+    var normed_bf16 = if (pre_norm != null) try allocDeviceBuffer(self, try checkedMul(narrow_count, 2)) else buffer_mod.DeviceBuffer{};
+    defer releaseDeviceBuffer(self, &normed_bf16);
+    const activation: Bf16Activation = if (pre_norm != null)
+        .{ .buffer = normed_bf16, .cast = false, .count = narrow_count }
+    else
+        try acquireBf16ActivationForCublasLt(self, input, rows, hidden, rows) orelse return null;
     const wide_bytes = try checkedMul(wide_count, 2);
     var gate_values = try allocDeviceBuffer(self, wide_bytes);
     defer releaseDeviceBuffer(self, &gate_values);
@@ -12741,18 +12759,22 @@ fn bf16ProjectionGatedFfn(self: *CudaCompute, request: *const ops.GatedFfnNoBias
         else => return err,
     };
     defer up_plan.deinit();
-    var down_plan = try prepareBf16Projection(self, output, product, down.buffer, workspace, rows, intermediate, hidden, false) orelse return null;
-    defer down_plan.deinit();
+    var down_plan: ?Bf16Projection = if (pre_norm == null) try prepareBf16Projection(self, output, product, down.buffer, workspace, rows, intermediate, hidden, false) orelse return null else null;
+    defer if (down_plan) |*plan| plan.deinit();
     const shape = try allocShape2(self.allocator, rows, hidden);
     errdefer self.allocator.free(shape);
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     var operation_profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
     defer if (operation_profile) |*scope| scope.end();
-    try convertBf16ActivationForCublasLt(self, input, activation, rows);
+    if (pre_norm) |norm| {
+        try self.kernels.launchRmsNormF32Bf16(&self.ctx, normed, normed_bf16, input.buffer, tensorFromCt(norm.weight).buffer, rows, hidden, norm.eps);
+        self.stats.launch_norm += 1;
+        self.stats.launch_norm_rms += 1;
+    } else try convertBf16ActivationForCublasLt(self, input, activation, rows);
     try gate_plan.submit(&self.ctx);
     try up_plan.submit(&self.ctx);
     try self.lighton.activation.runSeparateBf16Inputs(&self.ctx, .{ product.ptr, gate_values.ptr, up_values.ptr }, @intCast(wide_count));
-    try down_plan.submit(self);
+    if (down_plan) |*plan| try plan.submit(self) else try blas.matmulBf16WeightResidualF32Out(&self.ctx, output, product, down.buffer, input.buffer, workspace, rows, intermediate, hidden);
     self.stats.launch_elementwise += 1;
     self.stats.bf16_cublaslt_linear_calls += 3;
     const result = try createTensor(self, output, shape, narrow_count);
