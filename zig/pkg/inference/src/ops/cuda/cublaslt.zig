@@ -3032,7 +3032,7 @@ test "cold vendor layout and recipe reject malformed metadata before any CUDA or
     changed = layout;
     changed.alignments[3] = 512;
     try std.testing.expectError(error.CublasLtUnsupported, blas.prepareDenseLayout(&no_driver, changed));
-    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = undefined, .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
+    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = std.mem.zeroes(MatmulAlgo), .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
     var invocation = TensorCoreInvocation{ .input = .{ .ptr = 0x10000, .len = 3 * 32 * 2 }, .weight = .{ .ptr = 0x20000, .len = 16 * 32 * 2 }, .dst = .{ .ptr = 0x30000, .len = 3 * 16 * 4 }, .workspace = .{ .ptr = 0x40000, .len = 4096 } };
     try recipe.validate(invocation);
     invocation.weight.ptr += 2;
@@ -3488,7 +3488,7 @@ test "cold vendor BF16 output recipe validates exact reduced bytes and keeps pre
     blas.florence_canonical_f16_decode = false;
     blas.lighton_projection_profile = .off;
     const layout = CublasLt.DenseLayout{ .request = .{ .precision = .bf16, .output_precision = .bf16, .rows = 3, .in_dim = 32, .out_dim = 16 }, .workspace_bytes = 4096 };
-    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = undefined, .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
+    const recipe = CublasLt.DenseRecipe{ .owner = &blas, .key = try layout.key(&blas), .algo = std.mem.zeroes(MatmulAlgo), .workspace_size = 256, .selection = .heuristic, .precision = .bf16, .tuning = .{} };
     var invocation = TensorCoreInvocation{ .input = .{ .ptr = 0x10000, .len = 3 * 32 * 2 }, .weight = .{ .ptr = 0x20000, .len = 16 * 32 * 2 }, .dst = .{ .ptr = 0x30000, .len = 3 * 16 * 2 }, .workspace = .{ .ptr = 0x40000, .len = 4096 } };
     try recipe.validate(invocation);
     var ordinary = layout;
