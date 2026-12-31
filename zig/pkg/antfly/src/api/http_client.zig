@@ -816,7 +816,7 @@ pub const ApiHttpClient = struct {
         return switch (response.status) {
             200 => .{ .body = try self.alloc.dupe(u8, response.body) },
             404 => error.NotFound,
-            409 => if (std.mem.eql(u8, response.body, backup_contract.backup_wal_budget_body)) error.BackupSealWalBudgetExceeded else error.CatalogChanged,
+            409 => backupConflict(self.alloc, response.body, error.CatalogChanged),
             408, 504 => error.Timeout,
             503 => error.BackupRepositoryBusy,
             else => error.UnexpectedHttpStatus,
@@ -1090,19 +1090,7 @@ pub const ApiHttpClient = struct {
         };
         defer resp.deinit(self.alloc);
         if (resp.status != 201) {
-            if (resp.status == 409) {
-                var conflict = ant_json.parseFromSlice(
-                    struct { code: []const u8 },
-                    self.alloc,
-                    resp.body,
-                    .{ .ignore_unknown_fields = true },
-                ) catch return error.UnexpectedHttpStatus;
-                defer conflict.deinit();
-                if (std.mem.eql(u8, conflict.value.code, "backup_already_exists")) return error.BackupAlreadyExists;
-                if (std.mem.eql(u8, conflict.value.code, "backup_seal_wal_budget_exceeded")) return error.BackupSealWalBudgetExceeded;
-                if (std.mem.eql(u8, conflict.value.code, "table_catalog_changed")) return error.CatalogChanged;
-                if (std.mem.eql(u8, conflict.value.code, "backup_outcome_ambiguous")) return error.BackupOutcomeAmbiguous;
-            }
+            if (resp.status == 409) return backupConflict(self.alloc, resp.body, error.UnexpectedHttpStatus);
             if (resp.status == 503) {
                 var unavailable = ant_json.parseFromSlice(
                     struct { code: []const u8 },
@@ -1160,7 +1148,7 @@ pub const ApiHttpClient = struct {
             .body = body,
         });
         defer resp.deinit(self.alloc);
-        if (resp.status == 409 and std.mem.eql(u8, resp.body, backup_contract.backup_wal_budget_body)) return error.BackupSealWalBudgetExceeded;
+        if (resp.status == 409) return backupConflict(self.alloc, resp.body, error.UnexpectedHttpStatus);
         if (resp.status != 200) return error.UnexpectedHttpStatus;
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
     }
@@ -1188,7 +1176,7 @@ pub const ApiHttpClient = struct {
                 .body = body,
             });
             defer resp.deinit(self.alloc);
-            if (resp.status == 409 and std.mem.eql(u8, resp.body, backup_contract.backup_wal_budget_body)) return error.BackupSealWalBudgetExceeded;
+            if (resp.status == 409) return backupConflict(self.alloc, resp.body, error.UnexpectedHttpStatus);
             if (resp.status == 200) {
                 return .{
                     .body = try self.alloc.dupe(u8, resp.body),
@@ -4352,6 +4340,24 @@ fn remoteGroupQueryRejection(body: []const u8) anyerror {
     return error.UnexpectedHttpStatus;
 }
 
+// Preserve a remote seal failure across version skew and message changes.
+// Older pin-control peers send a plain-text 409 for a changed catalog.
+fn backupConflict(alloc: std.mem.Allocator, body: []const u8, fallback: anyerror) anyerror {
+    var conflict = ant_json.parseFromSlice(
+        struct { code: []const u8 },
+        alloc,
+        body,
+        .{ .ignore_unknown_fields = true },
+    ) catch return fallback;
+    defer conflict.deinit();
+    const code = conflict.value.code;
+    if (std.mem.eql(u8, code, "backup_seal_wal_budget_exceeded")) return error.BackupSealWalBudgetExceeded;
+    if (std.mem.eql(u8, code, "backup_already_exists")) return error.BackupAlreadyExists;
+    if (std.mem.eql(u8, code, "table_catalog_changed")) return error.CatalogChanged;
+    if (std.mem.eql(u8, code, "backup_outcome_ambiguous")) return error.BackupOutcomeAmbiguous;
+    return fallback;
+}
+
 fn remoteGroupConflictError(body: []const u8) anyerror {
     if (std.mem.eql(u8, body, "DocumentArtifactPublicationFailed")) return error.DocumentArtifactPublicationFailed;
     if (std.mem.eql(u8, body, "IndexGenerationMismatch")) return error.IndexGenerationMismatch;
@@ -5918,6 +5924,30 @@ fn consumerTests() type {
 
             executor.mode = .failure_unknown;
             try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
+        }
+
+        test "backup clients preserve remote WAL budget failures by code" {
+            const Executor = struct {
+                calls: usize = 0,
+                body: []const u8 = "{\"message\":\"different server wording\", \"code\":\"backup_seal_wal_budget_exceeded\"}",
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    return .{ .status = 409, .body = try alloc.dupe(u8, self.body) };
+                }
+            };
+            var executor: Executor = .{};
+            var client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+            const uri = "http://127.0.0.1:7777";
+            const control: backup_contract.BackupOperationControl = .{ .deadline_ns = std.math.maxInt(u64) };
+            try std.testing.expectError(error.BackupSealWalBudgetExceeded, client.fetchBackupPinControl(uri, 1, "docs", "{}", control));
+            try std.testing.expectError(error.BackupSealWalBudgetExceeded, client.fetchBackupTable(uri, "docs", "{}"));
+            try std.testing.expectError(error.BackupSealWalBudgetExceeded, client.fetchClusterBackup(uri, "{}"));
+            try std.testing.expectError(error.BackupSealWalBudgetExceeded, client.fetchClusterBackupFromEndpoints(&.{ uri, uri }, "{}"));
+            try std.testing.expectEqual(@as(usize, 4), executor.calls);
+            executor.body = "backup pin authority changed";
+            try std.testing.expectError(error.CatalogChanged, client.fetchBackupPinControl(uri, 1, "docs", "{}", control));
         }
 
         test "fenced backup forwarding treats post-send transport failure as ambiguous" {

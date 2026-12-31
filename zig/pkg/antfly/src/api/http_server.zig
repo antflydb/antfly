@@ -17275,6 +17275,7 @@ pub const ApiHttpServer = struct {
             error.CatalogChanged => return error.CatalogChanged,
             error.BackupAlreadyExists => return error.BackupAlreadyExists,
             error.BackupOutcomeAmbiguous => return error.BackupOutcomeAmbiguous,
+            error.BackupSealWalBudgetExceeded => return error.BackupSealWalBudgetExceeded,
             error.BackupAttemptLeaseLost => return error.BackupOutcomeAmbiguous,
             error.Canceled, error.Cancelled => return error.Canceled,
             error.Timeout, error.DeadlineExceeded => return error.DeadlineExceeded,
