@@ -7669,6 +7669,16 @@ fn depthwiseConvWeightCt(
             const key = try AudioCacheRecipe.depthwiseKey(&key_buf, self.name, self.kernel_size, self.hidden);
             const cache = self.store.huggingface and !audioHostOps().resident and (self.cb.kind() == .metal or self.cb.kind() == .cuda);
             if (cache) if (try self.cb.modelConstant(key, null)) |hit| return hit;
+            // A GGUF store on CUDA keeps the converted weight as a model
+            // constant under its projector identity, as its linear weights
+            // are, instead of reading and uploading it every request.
+            var gguf_layout: [64]u8 = undefined;
+            var gguf_key_buf: [256]u8 = undefined;
+            const gguf_key = if (!self.store.huggingface and !audioHostOps().resident)
+                self.store.cudaWeightKey(&gguf_key_buf, try std.fmt.bufPrint(&gguf_layout, "depthwise:{d}:{d}", .{ self.kernel_size, self.hidden }), self.name)
+            else
+                null;
+            if (gguf_key) |constant_key| if (try self.cb.modelConstant(constant_key, null)) |hit| return hit;
             if (cache and self.cb.kind() == .cuda) {
                 if (self.store.residentWeight(self.name)) |resident| {
                     defer self.cb.free(resident);
@@ -7718,10 +7728,11 @@ fn depthwiseConvWeightCt(
             const geometry = try AudioCacheRecipe.depthwiseSource(weight.shape, self.kernel_size, self.hidden, self.store.gguf == null);
             if (weight.data.len != geometry.elements) return error.InvalidTensorShape;
             const shape = [_]i32{ @intCast(self.kernel_size), @intCast(self.hidden) };
-            if (geometry.layout == .kernel_first) return self.finish(weight.data, &shape, key, cache);
-            const transposed = try transposeMatrix(self.allocator, weight.data, self.hidden, self.kernel_size);
-            defer self.allocator.free(transposed);
-            return self.finish(transposed, &shape, key, cache);
+            const transposed = if (geometry.layout == .kernel_first) null else try transposeMatrix(self.allocator, weight.data, self.hidden, self.kernel_size);
+            defer if (transposed) |values| self.allocator.free(values);
+            const data = transposed orelse weight.data;
+            if (gguf_key) |constant_key| return self.store.publishCudaWeight(constant_key, try deviceResidentFromFloat32(self.cb, data, &shape));
+            return self.finish(data, &shape, key, cache);
         }
     };
     return store.cached(name, Load{ .cb = store.cb, .allocator = allocator, .store = store, .name = name, .kernel_size = kernel_size, .hidden = hidden });
@@ -14841,8 +14852,13 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67347674);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.text_hidden, geometry.grid_x, geometry.grid_y, geometry.pooled_x, geometry.pooled_y, batch, @intFromBool(cfg.video_batch_after_first), @backingInt(cb.kind()) }));
+    // A replayed tower reads the request's positioned rows and the model's
+    // weights (model constants) and nothing else per request; the key
+    // holds every host value its calls take.
+    const replay_rows = [_]CT{positioned};
+    const replay: plan_mod.Replay = .{ .inputs = &replay_rows, .host = 0 };
     const projected = if (planned)
-        (try plan_mod.runDetachedWith(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
+        (try plan_mod.runDetachedReplayable(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward, replay)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
     else
         try sandwichTowerForward(cb, allocator, store, &weights, cfg, input);
     return .{ .embeddings = projected, .tokens = geometry.tokenCount() };
@@ -14957,5 +14973,21 @@ fn plannedAudioEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67346175);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.audio_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.output_hidden, cfg.text_hidden, inputs.valid_mask.len, segments.len, @backingInt(cb.kind()) }));
-    return (try plan_mod.runDetachedWith(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward)) orelse forward.run(cb);
+    // A replayed forward reads the request's rows and masks (and the
+    // inputs' tables, model constants or not) and nothing else per
+    // request; the host values its calls take are the mask and the spans.
+    var replay_inputs: std.ArrayList(CT) = .empty;
+    defer replay_inputs.deinit(allocator);
+    try replay_inputs.appendSlice(allocator, &.{ hidden, inputs.valid_ct, inputs.rel_in, inputs.ones });
+    if (inputs.segment_starts) |tensor| try replay_inputs.append(allocator, tensor);
+    if (inputs.segment_valid) |tensor| try replay_inputs.append(allocator, tensor);
+    try replay_inputs.appendSlice(allocator, inputs.scales);
+    try replay_inputs.appendSlice(allocator, inputs.relative_keys);
+    var host = std.hash.Wyhash.init(0x67346168);
+    host.update(std.mem.sliceAsBytes(inputs.valid_mask));
+    host.update(std.mem.sliceAsBytes(segments));
+    host.update(std.mem.sliceAsBytes(inputs.segments));
+    host.update(std.mem.asBytes(&[_]usize{ rows, inputs.relative_key_start, @intFromBool(inputs.segment_starts != null), @intFromBool(inputs.segment_valid != null), inputs.relative_keys.len }));
+    const replay: plan_mod.Replay = .{ .inputs = replay_inputs.items, .host = host.final() };
+    return (try plan_mod.runDetachedReplayable(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward, replay)) orelse forward.run(cb);
 }
