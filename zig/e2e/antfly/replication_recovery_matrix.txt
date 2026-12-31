@@ -246,6 +246,8 @@ test_online_merge_recovery.py::test_backup_recovers_lost_owner_reply[native-back
 test_online_merge_recovery.py::test_backup_recovers_lost_owner_reply[native-backup_freeze_crash-{engine}]
 test_resolution.py::test_multinode_autograph_resolves_promotes_and_hydrates_entities[exact_key-{engine}]
 test_resolution.py::test_multinode_autograph_resolves_promotes_and_hydrates_entities[prefix-{engine}]
+test_resolution.py::test_multinode_graph_ranks_sources_before_traversal[1-{engine}]
+test_resolution.py::test_multinode_graph_ranks_sources_before_traversal[3-{engine}]
 test_resolution.py::test_multinode_autograph_recovers_after_data_restart[{engine}]
 test_resolution.py::test_multinode_exact_candidates_follow_redirects_across_entity_shards[{engine}]
 test_resolution.py::test_multinode_autograph_deleted_target_does_not_fail_surviving_graph[{engine}]

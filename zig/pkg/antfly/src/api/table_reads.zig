@@ -7217,11 +7217,13 @@ pub const ProvisionedTableReadSource = struct {
         // Ordinary field lists are already projected. Scalar dependencies
         // still need the full winner until the public encoder runs.
         if (comptime Result == db_mod.types.SearchResult) {
-            // The graph coordinator consumes a materialized primary page.
-            // Stored fields, when requested, must be projected by the same
-            // readers as the keys. Never return private scoring inputs here.
-            if (!primary or !local_query_contract.primaryMembershipPage(req) or statementNeedsSource(req))
-                return error.UnsupportedQueryRequest;
+            // Materialize keys, scores and public projections on the same
+            // readers. Never return private scoring inputs to a graph step.
+            const supported = if (primary)
+                local_query_contract.primaryMembershipPage(req)
+            else
+                distributed_graph_retrievers.statementTextPage(req) != null;
+            if (!supported or statementNeedsSource(req)) return error.UnsupportedQueryRequest;
             var page_result = try executeRankedCohort(alloc, span.group_ids, req, &statement.pins, delivery);
             errdefer page_result.deinit();
             if (req.privacy_policy_version != null)
@@ -7445,7 +7447,8 @@ pub const ProvisionedTableReadSource = struct {
             try table_catalog.validateCatalogRouteFenceUntil(alloc, routed.catalog, table_name, prepared.fenceAt(0, prepared.routing_deadline_ns, req.cancellation), prepared.routing_deadline_ns);
             if (group_ids.len > 1) try validateQueryIdentity(alloc, routed.catalog, table_name, req);
         }
-        if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req)) {
+        const coordinator_fusion = distributed_graph_retrievers.requiresCoordinatorFusion(prepared.statement_timeline != null, group_ids.len, req);
+        if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !coordinator_fusion) {
             if ((control_only_storage_sources or routed.local_read_source != null or usesRetainedQueryCarrier(req)) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
                 const local_source = try routed.groupLocalSourceForGroup(alloc, group_ids[0], table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
                 return local_source.queryGroupLocal(alloc, group_ids[0], table_name, graphScopedSearchRequest(req, group_ids.len, table_name, routed.io_impl), .stale) catch |err| switch (err) {
@@ -7503,7 +7506,7 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
 
-        if (distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req) and !requiresDistributedGraphCoordinator(group_ids.len, req)) {
+        if (coordinator_fusion and !requiresDistributedGraphCoordinator(group_ids.len, req)) {
             // Distributed graph execution can cross table boundaries (see the
             // identical comment on the graph_queries coordinator branch
             // below). Release admission before the cross-range traversal
@@ -7511,16 +7514,18 @@ pub const ProvisionedTableReadSource = struct {
             // completed.
             prepared.releaseActivity();
             var worker_ctx = ProvisionedGraphWorkerContext.init(routed);
-            const worker = worker_ctx.worker();
-            var merged = distributed_graph_retrievers.executeCoordinatorFusion(
+            var meta: query_api.QueryResponseMeta = .{ .shard_count = logical_shard_count, .merged = true };
+            defer meta.deinit(alloc);
+            var merged = executeGraphFusion(
+                routed,
                 alloc,
-                .{ .ctx = routed, .func = provisionedAcrossGroupsFanoutCallback },
-                routed.catalog,
-                worker,
-                group_ids,
+                &routing_session,
                 table_name,
+                &prepared,
                 req,
-                .stale,
+                consistency,
+                &meta,
+                worker_ctx.worker(),
             ) catch |err| {
                 try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
                 return normalizeDistributedQueryOperationalError(err);
@@ -7529,12 +7534,7 @@ pub const ProvisionedTableReadSource = struct {
             try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
             try checkQueryDeadline(req);
             const stamped_req = requestWithResultIdentityGeneration(distributed_graph_retrievers.postFusionRequest(req), merged);
-            var meta: query_api.QueryResponseMeta = .{
-                .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
-                .shard_count = logical_shard_count,
-                .merged = true,
-            };
-            defer meta.deinit(alloc);
+            meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
             applyProvisionedQueryAggregations(routed, alloc, group_ids, table_name, stamped_req, &merged, &meta, null, null, .stale) catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
                     prepared.releaseActivity();
@@ -7558,22 +7558,23 @@ pub const ProvisionedTableReadSource = struct {
             defer meta.deinit(alloc);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
-            const fused_base = distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, base_req);
+            const fused_base = distributed_graph_retrievers.requiresCoordinatorFusion(prepared.statement_timeline != null, group_ids.len, base_req);
             const fused_selection = distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, base_req);
             var merged = if (fused_base) fused: {
                 // Traversal retrievers can cross tables, as in the fusion
                 // branch above; graph fanout below runs without admission too.
                 prepared.releaseActivity();
                 var fusion_worker_ctx = ProvisionedGraphWorkerContext.init(routed);
-                break :fused distributed_graph_retrievers.executeCoordinatorFusion(
+                break :fused executeGraphFusion(
+                    routed,
                     alloc,
-                    .{ .ctx = routed, .func = provisionedAcrossGroupsFanoutCallback },
-                    routed.catalog,
-                    fusion_worker_ctx.worker(),
-                    group_ids,
+                    &routing_session,
                     table_name,
+                    &prepared,
                     base_req,
-                    .stale,
+                    consistency,
+                    &meta,
+                    fusion_worker_ctx.worker(),
                 ) catch |err| return normalizeDistributedQueryOperationalError(err);
             } else if (try graphStatementBase(routed, alloc, &routing_session, table_name, &prepared, req, consistency, &meta)) |page|
                 page
@@ -10595,7 +10596,8 @@ pub const HostedProvisionedTableReadSource = struct {
         if (try ProvisionedTableReadSource.executeOwnerRankedQuery(self, alloc, table_name, &route_snapshot, routing_session.tableRanges(route_snapshot.table_id), req, consistency, start_ns, delivery)) |page| return page;
         if (pinned_reachable or req.hasDistributedFloor() or tables_api.liveDocumentStatement(route_snapshot.statement_timeline != null, req))
             return error.UnsupportedQueryRequest;
-        if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
+        const coordinator_fusion = distributed_graph_retrievers.requiresCoordinatorFusion(route_snapshot.statement_timeline != null, group_ids.len, req);
+        if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !coordinator_fusion and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
 
@@ -10613,27 +10615,28 @@ pub const HostedProvisionedTableReadSource = struct {
                 return try queryResponseRemote(self.internalExecutor(), alloc, route.remote.base_uri, group_ids[0], table_name, graphScopedSearchRequest(req, group_ids.len, table_name, self.io_impl));
         }
 
-        if (distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req) and !requiresDistributedGraphCoordinator(group_ids.len, req)) {
-            const worker = hostedGraphWorker(self);
-            var merged = distributed_graph_retrievers.executeCoordinatorFusion(
+        if (coordinator_fusion and !requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            var meta: query_api.QueryResponseMeta = .{ .shard_count = logical_shard_count, .merged = true };
+            defer meta.deinit(alloc);
+            var graph_source = self.*;
+            var page_owners: GraphPageOwners = .{ .alloc = alloc };
+            defer page_owners.deinit();
+            if (req.graph_retrievers.len != 0) graph_source.graph_page_owners = &page_owners;
+            var merged = executeGraphFusion(
+                &graph_source,
                 alloc,
-                .{ .ctx = self, .func = hostedAcrossGroupsFanoutCallback },
-                self.catalog,
-                worker,
-                group_ids,
+                &routing_session,
                 table_name,
+                &route_snapshot,
                 req,
                 consistency,
+                &meta,
+                hostedGraphWorker(&graph_source),
             ) catch |err| return normalizeDistributedQueryOperationalError(err);
             defer merged.deinit();
             try checkQueryDeadline(req);
             const stamped_req = requestWithResultIdentityGeneration(distributed_graph_retrievers.postFusionRequest(req), merged);
-            var meta: query_api.QueryResponseMeta = .{
-                .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
-                .shard_count = logical_shard_count,
-                .merged = true,
-            };
-            defer meta.deinit(alloc);
+            meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
             try applyHostedProvisionedQueryAggregations(self, alloc, group_ids, table_name, stamped_req, &merged, &meta, null, null, consistency);
             try checkQueryDeadline(stamped_req);
             try applyQueryPostProcessing(alloc, stamped_req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table_name));
@@ -10657,18 +10660,19 @@ pub const HostedProvisionedTableReadSource = struct {
             defer meta.deinit(alloc);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
-            const fused_base = distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, base_req);
+            const fused_base = distributed_graph_retrievers.requiresCoordinatorFusion(route_snapshot.statement_timeline != null, group_ids.len, base_req);
             const fused_selection = distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, base_req);
             var merged = if (fused_base)
-                distributed_graph_retrievers.executeCoordinatorFusion(
+                executeGraphFusion(
+                    &graph_source,
                     alloc,
-                    .{ .ctx = &graph_source, .func = hostedAcrossGroupsFanoutCallback },
-                    self.catalog,
-                    hostedGraphWorker(&graph_source),
-                    group_ids,
+                    &routing_session,
                     table_name,
+                    &route_snapshot,
                     base_req,
                     consistency,
+                    &meta,
+                    hostedGraphWorker(&graph_source),
                 ) catch |err| return normalizeDistributedQueryOperationalError(err)
             else if (try graphStatementBase(&graph_source, alloc, &routing_session, table_name, &route_snapshot, req, consistency, &meta)) |page|
                 page
@@ -11725,7 +11729,7 @@ fn needsProjectionOwner(req: db_mod.types.SearchRequest) bool {
     // Capture the projection requirement before reachable filters become
     // document IDs and before graph coordination strips the retrieval lanes.
     // A follower may have the base rows but cannot finish ordered enrichment.
-    return req.hierarchy_children != null or req.graph_queries.len != 0 or
+    return req.hierarchy_children != null or req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or
         req.full_text != null or req.dense != null or req.sparse != null or
         req.full_text_queries.len != 0 or req.dense_queries.len != 0 or
         req.sparse_queries.len != 0 or distributed_reachable.requestHasLeaf(req);
@@ -12230,10 +12234,94 @@ fn completeGraphMatchAnchorFilterAlloc(
     return try out.toOwnedSlice(alloc);
 }
 
-// A graph-only MATCH reads a shard identity snapshot before it asks for
-// the first anchor page. The owner may already reject the mandatory
-// authorization filter there. Keep the same coverage error at both stages,
-// without attributing unrelated retrieval failures to the anchor filter.
+// The first fanout ranks the sources. Further calls are membership and
+// document lookups at those exact generations, including non-seed rows
+// reached by traversal. Only the former can open a new statement.
+fn executeGraphFusion(
+    origin: anytype,
+    alloc: std.mem.Allocator,
+    session: *const table_catalog.RoutingSession,
+    table: []const u8,
+    span: anytype,
+    req: db_mod.types.SearchRequest,
+    consistency: raft_mod.ReadConsistency,
+    meta: *query_api.QueryResponseMeta,
+    worker: distributed_graph.Worker,
+) !db_mod.types.SearchResult {
+    const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
+    const Reader = struct {
+        source: @TypeOf(origin),
+        routing: *const table_catalog.RoutingSession,
+        captured: @TypeOf(span),
+        response: *query_api.QueryResponseMeta,
+        read_consistency: raft_mod.ReadConsistency,
+        ranked_seed: bool = false,
+
+        fn fetch(
+            ptr: ?*anyopaque,
+            a: std.mem.Allocator,
+            groups: []const u64,
+            request: db_mod.types.SearchRequest,
+            name: []const u8,
+            read: raft_mod.ReadConsistency,
+            generations: ?[]const ?u64,
+        ) anyerror!db_mod.types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            if (request.fusion_union and generations == null) {
+                if (try graphStatementBase(self.source, a, self.routing, name, self.captured, request, self.read_consistency, self.response)) |page| {
+                    if (comptime hosted) {
+                        if (self.source.graph_page_owners) |owners| owners.sealed = true;
+                    }
+                    self.ranked_seed = true;
+                    return page;
+                }
+            }
+            if (self.ranked_seed) {
+                const required = generations orelse return error.IdentityReadGenerationChanged;
+                if (!std.mem.eql(u64, groups, self.captured.group_ids)) return error.TopologyChanged;
+                return graphRowsAtGenerations(
+                    self.source,
+                    a,
+                    name,
+                    self.captured,
+                    self.routing.tableRanges(self.captured.table_id),
+                    request,
+                    self.read_consistency,
+                    required,
+                );
+            }
+            const fanout = if (hosted) hostedAcrossGroupsFanoutCallback else provisionedAcrossGroupsFanoutCallback;
+            return fanout(self.source, a, groups, request, name, read, generations);
+        }
+    };
+    var reader = Reader{ .source = origin, .routing = session, .captured = span, .response = meta, .read_consistency = consistency };
+    return distributed_graph_retrievers.executeCoordinatorFusion(
+        alloc,
+        .{ .ctx = &reader, .func = Reader.fetch },
+        origin.catalog,
+        worker,
+        span.group_ids,
+        table,
+        req,
+        if (hosted) consistency else .stale,
+    );
+}
+
+fn graphStatementRows(active: bool, req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    if (tables_api.graphPrimaryPage(active, req)) |page| return page;
+    if (!active or (!req.fusion_union and req.graph_queries.len == 0)) return null;
+    var rows = distributed_graph_retrievers.statementTextPage(req) orelse return null;
+    rows.clearGraphQueries();
+    if (!tables_api.liveDocumentStatement(true, rows) or rows.aggregations_json.len != 0 or
+        rows.relation_aggregations_json.len != 0 or statementNeedsSource(rows) or coordinatorScoresHits(rows)) return null;
+    // The coordinator retains the edge clock and foreign-table permission
+    // callback. Row filters, grants and the read deadline stay on the scan.
+    rows.graph_ttl_now_ns = 0;
+    rows.graph_query_diagnostic_sink = null;
+    rows.graph_table_read_authorizer = null;
+    return rows;
+}
+
 fn graphStatementBase(
     source: anytype,
     alloc: std.mem.Allocator,
@@ -12244,7 +12332,7 @@ fn graphStatementBase(
     consistency: raft_mod.ReadConsistency,
     meta: *query_api.QueryResponseMeta,
 ) !?db_mod.types.SearchResult {
-    const rows = tables_api.graphPrimaryPage(span.statement_timeline != null, req) orelse return null;
+    const rows = graphStatementRows(span.statement_timeline != null, req) orelse return null;
     // A planner refusal on an active timeline is not permission to fall
     // back to independent owner reads. Validate the complete route, then
     // release every row pin before a traversal can enter another table.
@@ -12267,6 +12355,10 @@ fn graphStatementBase(
     )) orelse error.UnsupportedQueryRequest;
 }
 
+// A graph-only MATCH reads a shard identity snapshot before it asks for
+// the first anchor page. The owner may already reject the mandatory
+// authorization filter there. Keep the same coverage error at both stages,
+// without attributing unrelated retrieval failures to the anchor filter.
 fn graphBaseScanError(req: db_mod.types.SearchRequest, err: anyerror) anyerror {
     const authorized_anchors = req.authorization_filter_query_json.len != 0 and
         !tables_api.graphRequestHasRetrievalLane(req) and distributed_graph.requiresCompleteMatchAnchors(req) and
@@ -12321,45 +12413,63 @@ fn MatchAnchorPager(comptime Source: type, comptime Span: type) type {
             defer if (filter) |value| alloc.free(value);
             installCompleteGraphMatchAnchorFilter(&anchor_req, filter);
             if (self.span.statement_timeline != null)
-                return self.statementPage(alloc, anchor_req) catch |err| return graphMatchAnchorScanError(filter != null, err);
+                return graphRowsAtGenerations(
+                    self.source,
+                    alloc,
+                    self.table_name,
+                    self.span,
+                    self.ranges,
+                    anchor_req,
+                    self.consistency,
+                    self.generations,
+                ) catch |err| return graphMatchAnchorScanError(filter != null, err);
 
             const legacy = if (Source == HostedProvisionedTableReadSource) queryHostedAcrossGroupsAtGenerations else queryProvisionedAcrossGroupsAtGenerations;
             return legacy(self.source, alloc, self.group_ids, anchor_req, self.table_name, self.consistency, self.generations) catch |err|
                 return graphMatchAnchorScanError(filter != null, err);
         }
-
-        fn statementPage(self: *@This(), alloc: std.mem.Allocator, request: db_mod.types.SearchRequest) !db_mod.types.SearchResult {
-            // The anchor population is the full authorized set of documents.
-            // Text indexes selected for retrieval must not restrict it. Keep
-            // the original filter, deadline, catalog span and generation pins.
-            var rows = request;
-            rows.index_name = null;
-            rows.primary_text_index_name = null;
-            // The outer graph traversal applies edge TTL at its frozen time.
-            // The primary key scan has no edges or graph projections.
-            rows.graph_ttl_now_ns = 0;
-            try validateRequiredIdentityGenerations(self.group_ids.len, self.generations);
-            var meta: query_api.QueryResponseMeta = .{};
-            defer meta.deinit(alloc);
-            var result = (try ProvisionedTableReadSource.ownerRankedResult(
-                db_mod.types.SearchResult,
-                self.source,
-                alloc,
-                self.table_name,
-                self.span,
-                self.ranges,
-                rows,
-                self.consistency,
-                platform_time.monotonicNs(),
-                &meta,
-            )) orelse return error.UnsupportedQueryRequest;
-            errdefer result.deinit();
-            const observed = try distributedIdentityGenerationsForGroupsAlloc(alloc, self.group_ids, result);
-            defer alloc.free(observed);
-            if (!std.mem.eql(?u64, self.generations, observed)) return error.IdentityReadGenerationChanged;
-            return result;
-        }
     };
+}
+
+// MATCH anchors, traversal membership checks and winner hydration all
+// read primary documents. A text index can select the seed list but
+// must never restrict these lookups. Require every source generation
+// even for shards with no matching keys.
+fn graphRowsAtGenerations(
+    source: anytype,
+    alloc: std.mem.Allocator,
+    table: []const u8,
+    span: anytype,
+    ranges: []const *const metadata_table_manager.RangeRecord,
+    request: db_mod.types.SearchRequest,
+    consistency: raft_mod.ReadConsistency,
+    generations: []const ?u64,
+) !db_mod.types.SearchResult {
+    try validateRequiredIdentityGenerations(span.group_ids.len, generations);
+    var rows = request;
+    rows.index_name = null;
+    rows.primary_text_index_name = null;
+    rows.graph_ttl_now_ns = 0;
+    if (!local_query_contract.primaryMembershipPage(rows)) return error.UnsupportedQueryRequest;
+    var meta: query_api.QueryResponseMeta = .{};
+    defer meta.deinit(alloc);
+    var result = (try ProvisionedTableReadSource.ownerRankedResult(
+        db_mod.types.SearchResult,
+        source,
+        alloc,
+        table,
+        span,
+        ranges,
+        rows,
+        consistency,
+        platform_time.monotonicNs(),
+        &meta,
+    )) orelse return error.UnsupportedQueryRequest;
+    errdefer result.deinit();
+    const observed = try distributedIdentityGenerationsForGroupsAlloc(alloc, span.group_ids, result);
+    defer alloc.free(observed);
+    if (!std.mem.eql(?u64, generations, observed)) return error.IdentityReadGenerationChanged;
+    return result;
 }
 
 fn canDeferDistributedDocuments(req: db_mod.types.SearchRequest) bool {
@@ -13817,7 +13927,7 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
             (if (req.hierarchy_grouped_matches) req.return_mode != .unit_with_chunks else req.return_mode != .unit))) or
         (req.hierarchy_group_level == .source and req.hierarchy_grouped_matches and
             (req.return_mode != .parent_with_chunks or req.full_text_queries.len > 1 or req.highlight != null)) or
-        req.hierarchy_children != null or req.fusion_union or
+        req.hierarchy_children != null or req.fusion_union or req.graph_retrievers.len != 0 or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
         req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense != null or
         (req.dense_queries.len != 0 and !statement_fusion.enabled(req) and
@@ -16064,6 +16174,7 @@ fn requiresDistributedGraphCoordinator(
     if (req.graph_table_read_authorizer != null) return true;
     return distributed_graph.supportsCrossRange(req) and
         (group_count > 1 or
+            req.graph_retrievers.len != 0 or
             distributed_graph.requiresCompleteMatchAnchors(req) or
             graphRequestHasQualifiedIdentity(req) or
             graphRequestHasResultRef(req));
@@ -36701,7 +36812,7 @@ fn consumerTests() type {
             try std.testing.expect(requiresDistributedGraphCoordinator(2, req));
         }
 
-        test "graph retrievers require the distributed coordinator only past one group" {
+        test "graph retrievers use the coordinator across groups and for a single published text owner" {
             const retrievers = [_]db_mod.types.NamedGraphRetriever{.{
                 .name = "near",
                 .start_set = "$full_text_results",
@@ -36713,12 +36824,16 @@ fn consumerTests() type {
             }};
             const req = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
 
-            try std.testing.expect(!distributed_graph_retrievers.requiresCoordinatorFusion(1, req));
-            try std.testing.expect(distributed_graph_retrievers.requiresCoordinatorFusion(2, req));
-            try std.testing.expect(distributed_graph_retrievers.requiresCoordinatorFusion(3, req));
+            try std.testing.expect(!distributed_graph_retrievers.requiresCoordinatorFusion(false, 1, req));
+            var text = req;
+            text.full_text = .{ .match = .{ .field = "title", .text = "alpha" } };
+            try std.testing.expect(!distributed_graph_retrievers.requiresCoordinatorFusion(false, 1, text));
+            try std.testing.expect(distributed_graph_retrievers.requiresCoordinatorFusion(true, 1, text));
+            try std.testing.expect(distributed_graph_retrievers.requiresCoordinatorFusion(false, 2, req));
+            try std.testing.expect(distributed_graph_retrievers.requiresCoordinatorFusion(false, 3, req));
 
             const no_retrievers = db_mod.types.SearchRequest{};
-            try std.testing.expect(!distributed_graph_retrievers.requiresCoordinatorFusion(3, no_retrievers));
+            try std.testing.expect(!distributed_graph_retrievers.requiresCoordinatorFusion(false, 3, no_retrievers));
         }
 
         test "single-group graph requests carry the complete-snapshot execution scope" {
@@ -37186,6 +37301,30 @@ fn consumerTests() type {
             try std.testing.expect(retrieval.full_text.? == .match);
             try std.testing.expect(tables_api.graphPrimaryPage(true, .{ .graph_queries = &graph_queries }) == null);
             try std.testing.expect(tables_api.graphPrimaryPage(true, .{ .graph_queries = &graph_queries, .full_text = retrieval.full_text }) == null);
+
+            var ranked: db_mod.types.SearchRequest = .{
+                .graph_queries = &graph_queries,
+                .full_text = retrieval.full_text,
+                .graph_ttl_now_ns = 123,
+                .offset = 2,
+                .limit = 5,
+                .execution_deadline_ns = 789,
+            };
+            try std.testing.expect(graphStatementRows(false, ranked) == null);
+            const text_page = graphStatementRows(true, ranked).?;
+            try std.testing.expectEqual(0, text_page.graph_queries.len);
+            try std.testing.expectEqual(0, text_page.graph_ttl_now_ns);
+            try std.testing.expectEqual(2, text_page.offset);
+            try std.testing.expectEqual(5, text_page.limit);
+            try std.testing.expectEqual(789, text_page.execution_deadline_ns.?);
+            ranked.clearGraphQueries();
+            ranked.fusion_union = true;
+            ranked.merge_config = .{ .strategy = .rrf, .rank_constant = 60 };
+            const seed = graphStatementRows(true, ranked).?;
+            try std.testing.expect(!seed.fusion_union and seed.merge_config == null);
+            try std.testing.expectEqual(0, seed.offset);
+            try std.testing.expectEqual(7, seed.limit);
+            try std.testing.expect(ranked.fusion_union and ranked.merge_config != null);
 
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();

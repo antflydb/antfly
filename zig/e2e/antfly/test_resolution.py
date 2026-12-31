@@ -50,6 +50,7 @@ from test_scaling import (
     METADATA_MUTATION_NOT_ADMITTED_HEADER,
     METADATA_MUTATION_NOT_ADMITTED_VALUE,
     MultiNodeScalingCluster,
+    _table_group_ids,
 )
 
 AUTOGRAPH_E2E_TIMEOUT_S = 115.0
@@ -1119,6 +1120,116 @@ def test_multinode_autograph_resolves_promotes_and_hydrates_entities(
     _exercise_multinode_autograph(
         resolution_cluster, candidate_search=candidate_search, restart_data=False
     )
+
+
+@replicated_resolution_backends
+@pytest.mark.parametrize("num_shards", [1, 3])
+def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_shards):
+    # The same text search is a complete page, the source for MATCH, and
+    # the seed list for a traversal. Only the final fusion can page it.
+    cluster = resolution_cluster
+    api = _Api(cluster.data_api_urls[0], cluster)
+    targets = ["0:leaf", "z:leaf"]
+    seed = "8:seed"
+    try:
+        api.create_table(
+            "documents",
+            num_shards=num_shards,
+            indexes={"links": {"type": "graph", "edge_types": [{"name": "cites"}]}},
+            deadline=_new_e2e_deadline(),
+        )
+        for key in targets:
+            api.insert(
+                "documents",
+                key,
+                {"title": "other", "blocked": key == targets[1]},
+                sync_level="full_index",
+                deadline=_new_e2e_deadline(),
+            )
+        api.insert(
+            "documents",
+            seed,
+            {
+                "title": "alpha",
+                "_edges": {"links": {"cites": [{"target": key} for key in targets]}},
+            },
+            sync_level="full_index",
+            deadline=_new_e2e_deadline(),
+        )
+    finally:
+        api.s.close()
+
+    text = {"match": {"field": "title", "text": "alpha"}}
+    graph = {
+        "by_relation": {
+            "index": "links",
+            "match": {
+                "anchor": "source",
+                "nodes": {"source": {"filter": {"ids": [seed]}}, "target": {}},
+                "edges": [{"from": "source", "to": "target", "types": ["cites"]}],
+            },
+            "return": {"bindings": ["target"], "limit": 10},
+        }
+    }
+    fusion = {
+        "retrievers": {
+            "text": {"text": {"query": text}},
+            "near": {
+                "traverse": {
+                    "index": "links",
+                    "start": {"result_ref": "$retrievers.text", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                }
+            },
+        },
+        "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
+    }
+    expected_groups = _table_group_ids(cluster, "documents")
+    assert expected_groups is not None and len(expected_groups) == num_shards
+    # The first text and traversal hits tie under equal RRF weights.
+    # Their ID tiebreaker orders the first leaf before the seed.
+    ranked = [targets[0], seed, targets[1]]
+    visible = ranked[:2]
+    unblocked = {"bool": {"must_not": [{"term": {"field": "blocked", "value": True}}]}}
+    for base in cluster.data_api_urls:
+        node = _Api(base, cluster)
+        try:
+            for request, expected in (
+                ({"query": text, "graph_queries": graph}, [seed]),
+                (fusion, ranked),
+                ({**fusion, "graph_queries": graph, "fields": ["title"]}, ranked),
+                ({**fusion, "graph_queries": graph, "fields": []}, ranked),
+                ({**fusion, "offset": 1, "limit": 2}, ranked[1:]),
+                ({**fusion, "query": {"ids": visible}}, visible),
+                ({**fusion, "query": unblocked, "fields": []}, visible),
+                # An excluded source must never seed a traversal.
+                ({**fusion, "query": {"ids": targets}}, []),
+            ):
+                result = node.query_table("documents", {**request, "limit": 10})
+                response = result["responses"][0]
+                assert {
+                    int(item["group_id"]) for item in response["shard_reads"]
+                } == expected_groups, (base, result)
+                hits = response["hits"]["hits"]
+                assert [hit["_id"] for hit in hits] == expected, (base, request, result)
+                if request.get("fields") == []:
+                    assert all(not hit.get("_source") for hit in hits), hits
+                else:
+                    for hit in hits:
+                        title = "alpha" if hit["_id"] == seed else "other"
+                        assert hit["_source"]["title"] == title, (base, hit)
+                        if "fields" in request:
+                            assert set(hit["_source"]) == {"title"}, hit
+                if "graph_queries" in request:
+                    bindings = _graph_result(result, "by_relation")
+                    assert bindings is not None, result
+                    assert (
+                        sorted(row["target"]["key"] for row in bindings["rows"])
+                        == targets
+                    ), result
+        finally:
+            node.s.close()
 
 
 @replicated_resolution_backends

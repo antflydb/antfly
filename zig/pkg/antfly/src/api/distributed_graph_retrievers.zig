@@ -119,11 +119,15 @@ const usesRetainedQueryCarrier = db_mod.types.SearchRequest.usesRetainedQueryCar
 /// `graph` operations and grouped hierarchy matches take their own
 /// coordinators, which fuse their base retrieval through this module
 /// (`graphCoordinatorBaseRequest`, `requiresGroupedSelectionFusion`).
-pub fn requiresCoordinatorFusion(group_count: usize, req: db_mod.types.SearchRequest) bool {
+pub fn requiresCoordinatorFusion(statement_active: bool, group_count: usize, req: db_mod.types.SearchRequest) bool {
     if (req.hierarchy_grouped_matches) return false;
     // A retriever's whole list exists only inside fusion, on one group too.
     if (req.relationAggregationsNeedLists() and unionFusionSupported(req)) return true;
-    if (group_count <= 1) return false;
+    if (group_count <= 1) {
+        // A published text statement cannot carry a traversal into its
+        // storage reader, even when only one owner supplies the seed.
+        return group_count == 1 and statement_active and req.graph_retrievers.len != 0 and statementTextPage(req) != null;
+    }
     if (req.graph_retrievers.len > 0) return true;
     return search_exec.composedListCount(req) > 1 and unionFusionSupported(req);
 }
@@ -163,6 +167,23 @@ pub fn postFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchReq
     return copy;
 }
 
+/// A single text list can be ranked directly on one set of statement
+/// readers. Keep its entire candidate window for traversal and global
+/// fusion. The page offset and graph weights apply only to the final list.
+pub fn statementTextPage(req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    if (search_exec.composedListCount(req) != 1 or !control_contract.hasStatementText(req)) return null;
+    if (req.full_text != null and req.full_text.? == .match_all) return null;
+    if (req.full_text_queries.len == 1 and req.full_text_queries[0].query == .match_all) return null;
+    var rows = req;
+    if (req.fusion_union) {
+        rows.limit = control_contract.pagingCandidateWindow(control_contract.componentPaging(req));
+        rows.offset = 0;
+        rows.fusion_union = false;
+        rows.merge_config = null;
+    }
+    return rows;
+}
+
 /// The union fanout's request: each shard keeps the coordinator's candidate
 /// window for every list and returns its whole fused union with per-list
 /// scores. Coordinator stages run once, after global fusion, so none ride to
@@ -198,7 +219,10 @@ fn baseComponentRequest(req: db_mod.types.SearchRequest, window: u32) db_mod.typ
         .return_mode = req.return_mode,
         .offset = 0,
         .limit = window,
+        // Membership is a key-only statement. Winner hydration supplies
+        // its projection explicitly after deriving the same predicates.
         .include_stored = false,
+        .include_all_fields = false,
     });
 }
 
@@ -620,34 +644,34 @@ pub const ConsumerTests = struct {
             .query = .{ .query_type = .traverse, .index_name = "g", .start_nodes = .{ .keys = &.{} } },
         }};
         const with_retrievers = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
-        try std.testing.expect(!requiresCoordinatorFusion(1, with_retrievers));
-        try std.testing.expect(requiresCoordinatorFusion(2, with_retrievers));
-        try std.testing.expect(!requiresCoordinatorFusion(2, db_mod.types.SearchRequest{}));
+        try std.testing.expect(!requiresCoordinatorFusion(false, 1, with_retrievers));
+        try std.testing.expect(requiresCoordinatorFusion(false, 2, with_retrievers));
+        try std.testing.expect(!requiresCoordinatorFusion(false, 2, db_mod.types.SearchRequest{}));
         // Hybrid text + vector fuses globally on several groups only.
         const hybrid = db_mod.types.SearchRequest{
             .full_text = .{ .match_all = {} },
             .dense = .{ .vector = &.{ 1, 0 }, .k = 10 },
         };
-        try std.testing.expect(requiresCoordinatorFusion(3, hybrid));
-        try std.testing.expect(!requiresCoordinatorFusion(1, hybrid));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, hybrid));
+        try std.testing.expect(!requiresCoordinatorFusion(false, 1, hybrid));
         // Highlighting, text filters, evaluation and the graph metric blend
         // fuse globally too.
         var highlighted = hybrid;
         highlighted.highlight = .{};
-        try std.testing.expect(requiresCoordinatorFusion(3, highlighted));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, highlighted));
         var text_filtered = hybrid;
         text_filtered.filter_text = .{ .match_all = {} };
-        try std.testing.expect(requiresCoordinatorFusion(3, text_filtered));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, text_filtered));
         var evaluated = hybrid;
         evaluated.evaluation_limit = 20;
-        try std.testing.expect(requiresCoordinatorFusion(3, evaluated));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, evaluated));
         var blended = hybrid;
         blended.graph_metric_rerank = .{ .index_name = "g", .metric_name = "pagerank" };
-        try std.testing.expect(requiresCoordinatorFusion(3, blended));
+        try std.testing.expect(requiresCoordinatorFusion(false, 3, blended));
         // Graph operations and grouped matches use their own coordinators.
         var grouped = hybrid;
         grouped.hierarchy_grouped_matches = true;
-        try std.testing.expect(!requiresCoordinatorFusion(3, grouped));
+        try std.testing.expect(!requiresCoordinatorFusion(false, 3, grouped));
         try std.testing.expect(requiresGroupedSelectionFusion(3, grouped));
         try std.testing.expect(!requiresGroupedSelectionFusion(1, grouped));
         // Shards refuse text filters alongside traversals.
@@ -836,6 +860,7 @@ test "artifact graph expansion pins membership and stored hits to the ranked sha
             try fixture.expectInherited(self.parent.*, req, self.revoked, self.parent.filter_query_json);
             try std.testing.expect(req.filter_doc_ids_positive and req.filter_doc_ids.len == 1);
             try std.testing.expectEqualStrings("visible", req.filter_doc_ids[0]);
+            if (!req.include_stored) try std.testing.expect(!req.include_all_fields and req.fields.len == 0);
 
             const id = try alloc.dupe(u8, "visible");
             errdefer alloc.free(id);
