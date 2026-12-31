@@ -439,6 +439,7 @@ const mappings = [_]Mapping{
     .{ .status = .capacity_unavailable, .err = error.CapacityUnavailable },
     .{ .status = .timeline_version_conflict, .err = error.TimelineVersionConflict },
     .{ .status = .timeline_topology_busy, .err = error.TimelineTopologyBusy },
+    .{ .status = .timeline_unique_constraint_violation, .err = error.TimelineUniqueConstraintViolation },
     .{ .status = .timeline_artifact_epoch_changed, .err = error.TimelineArtifactEpochChanged },
     .{ .status = .timeline_artifact_scope_changed, .err = error.TimelineArtifactScopeChanged },
     .{ .status = .timeline_artifact_invalid_command, .err = error.TimelineArtifactInvalidCommand },
@@ -1805,6 +1806,13 @@ test "ordered merge identity failures survive owner callbacks without a generic 
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 17);
         try validateFailureEnvelope(wire, &failure, abi.abi_version);
     }
+}
+
+test "recorded duplicate-key refusal stays distinct from a raw storage error" {
+    const recorded = statusFromError(error.TimelineUniqueConstraintViolation);
+    try std.testing.expectEqual(@as(u32, 1253), @backingInt(recorded));
+    try std.testing.expect(recorded != statusFromError(error.UniqueConstraintViolation));
+    try std.testing.expectError(error.TimelineUniqueConstraintViolation, statusToError(recorded));
 }
 
 test "ordered policy rejections retain distinct identities across the storage owner boundary" {

@@ -746,6 +746,7 @@ pub const Participant = struct {
                     if (p.prepared_v1) |prepared| {
                         switch (@as(anyerror, err)) {
                             error.VersionConflict, error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return .version_conflict,
+                            error.UniqueConstraintViolation => if (prepared.requiresUniqueAbsence()) return .unique_constraint_violation,
                             else => {},
                         }
                         // A policy may become active between admission and
@@ -928,6 +929,11 @@ pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: [
         .version_conflict => {
             if (parsed.value.operation.prepare.prepared_v1 == null) return error.InvalidTimelineRecord;
             return error.TimelineVersionConflict;
+        },
+        .unique_constraint_violation => {
+            const prepared = parsed.value.operation.prepare.prepared_v1 orelse return error.InvalidTimelineRecord;
+            if (!prepared.requiresUniqueAbsence()) return error.InvalidTimelineRecord;
+            return error.TimelineUniqueConstraintViolation;
         },
         else => {
             const prepared = parsed.value.operation.prepare.prepared_v1 orelse return error.InvalidTimelineRecord;
@@ -2901,7 +2907,28 @@ fn checkPrepareRejection(a: std.mem.Allocator, target: Target, probe: visibility
 
     const parsed = try Participant.parse(a, target.fence, (try Stamp.decode(stamp, target.fence)).participant, body);
     defer parsed.deinit();
-    if (parsed.value.operation.prepare.prepared_v1.?.hasPolicy()) {
+    const packet = parsed.value.operation.prepare.prepared_v1.?;
+    var duplicate = Owner{ .current = probe, .failure = error.UniqueConstraintViolation, .busy = true };
+    for (packet.predicates) |predicate| {
+        if (!predicate.unique_absence) continue;
+        // The committed PREPARE must retain the duplicate-key outcome
+        // before the caller can observe it, even if the row is later gone.
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, applyParticipantWithAdmission(a, &duplicate, target.table, target.fence, receipt, stamp, body, true));
+        try std.testing.expectEqual(0, duplicate.size);
+        duplicate.busy = false;
+        try std.testing.expectError(error.TimelineUniqueConstraintViolation, applyParticipantWithAdmission(a, &duplicate, target.table, target.fence, receipt, stamp, body, true));
+        var reopened = Owner{ .current = probe, .failure = null, .bytes = duplicate.bytes, .size = duplicate.size };
+        try std.testing.expectError(error.TimelineUniqueConstraintViolation, applyParticipant(a, &reopened, target.table, target.fence, receipt, stamp, body));
+        try std.testing.expectEqual(0, reopened.votes);
+        break;
+    } else {
+        try std.testing.expectError(error.UniqueConstraintViolation, applyParticipantWithAdmission(a, &duplicate, target.table, target.fence, receipt, stamp, body, true));
+        try std.testing.expectEqual(0, duplicate.size);
+        duplicate.size = visibility.Rejection.unique_constraint_violation.encode(receipt, &duplicate.bytes).len;
+        try std.testing.expectError(error.InvalidTimelineRecord, applyParticipant(a, &duplicate, target.table, target.fence, receipt, stamp, body));
+        try std.testing.expectEqual(1, duplicate.votes);
+    }
+    if (packet.hasPolicy()) {
         var waiting = Owner{ .current = probe, .failure = error.RowPolicyReadersActive };
         try std.testing.expectError(error.RowPolicyReadersActive, applyParticipantWithAdmission(a, &waiting, target.table, target.fence, receipt, stamp, body, true));
         try std.testing.expectEqual(0, waiting.size);
@@ -3463,6 +3490,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
             };
             try operation.prepared_v1.?.restore(&intent);
             try std.testing.expectEqualDeep(insert.predicates, intent.predicates);
+            try checkPrepareRejection(a, target, probe, &decoded.stamp, decoded.participant_body.?);
             try std.testing.expectEqualStrings(insert.row_policy_principal_proof, intent.row_policy_principal_proof);
         }
         for ([_]local.storage_db_types.TransactionVersionPredicate{

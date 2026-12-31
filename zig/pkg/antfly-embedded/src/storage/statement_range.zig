@@ -61,6 +61,7 @@ pub const Rejection = enum(u8) {
     row_policy_forbidden = 23,
     row_policy_mutation_unsupported = 24,
     row_policy_unsupported = 25,
+    unique_constraint_violation = 26,
 
     const authority = @import("../usermgr/row_policy_authority.zig");
     pub const PolicyRejection = authority.MutationRejection;
@@ -210,6 +211,7 @@ pub const Rejection = enum(u8) {
             23 => .row_policy_forbidden,
             24 => .row_policy_mutation_unsupported,
             25 => .row_policy_unsupported,
+            26 => .unique_constraint_violation,
             else => error.InvalidTimelineRecord,
         };
     }
@@ -401,6 +403,11 @@ pub const PreparedVoteV1 = struct {
             for (self.graph_writes) |edge| if (!std.math.isFinite(edge.weight)) return error.InvalidGraphEdges;
         }
     };
+
+    pub fn requiresUniqueAbsence(self: *const PreparedVoteV1) bool {
+        for (self.predicates) |predicate| if (predicate.unique_absence) return true;
+        return false;
+    }
 
     pub fn hasPolicy(self: *const PreparedVoteV1) bool {
         const proof = self.guarded orelse return false;
