@@ -288,11 +288,16 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     if (source.artifact.format == .native and (source.artifact.native_manifest_size_bytes != 0 or legacy_pin != null)) {
         const work_path = completed_work;
         const pin = if (legacy_pin) |*verified| verified else null;
-        var manifest = (try materialization.stepWithBudget(alloc, env.io, location, source.artifact, pin, input.scope, work_path, protection, context.cancellation, env.source_byte_budget)) orelse return false;
-        defer manifest.deinit();
-        if (native_backup.isLogical(manifest.value())) {
-            const selected = if (pin) |verified| verified.apply(source.artifact) else source.artifact;
-            return materializePinnedNativeLogical(alloc, env, &transition, input, selected, location, owner_range, work_path, protection, manifest.value(), context);
+        {
+            var manifest = try materialization.stepWithBudget(alloc, env.io, location, source.artifact, pin, input.scope, work_path, protection, context.cancellation, env.source_byte_budget);
+            if (manifest == null) return false;
+            // A logical vector view can take ownership. A physical decoder
+            // reopens its verified copy and needs no simultaneous parse.
+            defer if (manifest) |*loaded| loaded.deinit();
+            if (native_backup.isLogical(manifest.?.value())) {
+                const selected = if (pin) |verified| verified.apply(source.artifact) else source.artifact;
+                return materializePinnedNativeLogical(alloc, env, &transition, input, selected, location, owner_range, work_path, protection, &manifest, context);
+            }
         }
         const files = try std.fmt.allocPrint(alloc, "{s}/files", .{work_path});
         defer alloc.free(files);
@@ -389,7 +394,8 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     return true;
 }
 
-fn materializePinnedNativeLogical(alloc: std.mem.Allocator, env: Environment, transition: *generation.ExclusiveTransition, input: Request, artifact: metadata_staging.SourceArtifact, location: *backups.BackupLocation, owner_range: db.types.ByteRange, root: []const u8, protection: ?@import("antfly_local_sources").common_directory_key.Managed, manifest: *const native_backup.Manifest, context: operation.RequestContext) !bool {
+fn materializePinnedNativeLogical(alloc: std.mem.Allocator, env: Environment, transition: *generation.ExclusiveTransition, input: Request, artifact: metadata_staging.SourceArtifact, location: *backups.BackupLocation, owner_range: db.types.ByteRange, root: []const u8, protection: ?@import("antfly_local_sources").common_directory_key.Managed, loaded: *?native_backup.LoadedManifest, context: operation.RequestContext) !bool {
+    const manifest = loaded.*.?.value();
     const logical = @import("../api/restore_native_logical.zig");
     const store_artifact = logical.findArtifact(manifest, "store.bin") orelse return error.InvalidNativeBackupManifest;
     var store = (try logical.stepPinnedPart(alloc, env.io, location, artifact.snapshot_path, store_artifact, input.scope, root, protection, context.cancellation, env.source_byte_budget)) orelse return false;
@@ -407,9 +413,6 @@ fn materializePinnedNativeLogical(alloc: std.mem.Allocator, env: Environment, tr
         break :bytes try backups.readFileFromLocationUsingIoLimited(alloc, env.io, location, path, seal.max_export_receipt_bytes);
     } else null;
     defer if (receipt) |bytes| alloc.free(bytes);
-    const materialization = @import("../api/restore_materialization.zig");
-    const retained_manifest = try materialization.readPinnedNativeManifest(alloc, env.io, root, artifact);
-    defer alloc.free(retained_manifest);
     const vector_tree = if (native_backup.hasSourceVectors(manifest))
         try std.fs.path.join(alloc, &.{ root, "files", @import("../api/restore_vector_spool.zig").basename })
     else
@@ -424,14 +427,13 @@ fn materializePinnedNativeLogical(alloc: std.mem.Allocator, env: Environment, tr
             .store = &store_reader,
             .journal = if (journal_reader) |*reader| reader else null,
             .cohort_receipt = receipt,
-            .manifest = manifest,
             .repository_schema_digest = artifact.repository_schema_digest,
         },
         .expected_namespace = input.scope.source_namespace,
         .owner_range = owner_range,
         .cohort_seal = artifact.cohort_seal,
         .cancellation = context.cancellation,
-    }, .{ .manifest = retained_manifest, .vector_tree = vector_tree }, context);
+    }, .{ .pinned = .{ .loaded = loaded, .root = root, .artifact = artifact }, .vector_tree = vector_tree }, context);
     return true;
 }
 
@@ -482,7 +484,11 @@ fn materializeProtectedNativeLogical(alloc: std.mem.Allocator, env: Environment,
 }
 
 const NativeDecoderFiles = struct {
-    manifest: ?[]const u8 = null,
+    pinned: ?struct {
+        loaded: *?native_backup.LoadedManifest,
+        root: []const u8,
+        artifact: metadata_staging.SourceArtifact,
+    } = null,
     vector_tree: ?[]const u8,
 };
 
@@ -501,22 +507,27 @@ fn publishSinglePassDecoder(alloc: std.mem.Allocator, env: Environment, transiti
     const vectors = if (native_files) |files| open: {
         const tree = files.vector_tree orelse break :open null;
         const key = protection orelse return error.LsmDirectoryKeyRequired;
-        var manifest: ?native_backup.LoadedManifest = if (files.manifest) |raw| try native_backup.parseManifestBytes(alloc, raw) else null;
-        defer if (manifest) |*loaded| loaded.deinit();
+        var legacy: ?native_backup.LoadedManifest = null;
+        const owner = if (files.pinned) |pin| pin.loaded else &legacy;
         const vector_spool = @import("../api/restore_vector_spool.zig");
-        break :open try vector_spool.View.open(alloc, env.io, candidate.path(), tree, &manifest, scope, key);
+        break :open try vector_spool.View.open(alloc, env.io, candidate.path(), tree, owner, scope, key);
     } else null;
     defer if (vectors) |view| view.release();
     if (vectors) |view| opts.restore_source_vector_storage = view.storage();
-    try db.DB.materializeRestoreSourceDecoder(&candidate, alloc, env.io, candidate.path(), opts, plan);
+    var active_plan = plan;
+    if (native_files) |files| if (files.pinned) |pin| {
+        // View.open moved the decoded inventory on success. Borrow from
+        // its current owner only for this synchronous materialization.
+        const owner = if (vectors) |view| &view.manifest else pin.loaded;
+        const input = if (active_plan.native_logical) |*logical| logical else return error.InvalidRestoreSourceCheckpoint;
+        input.manifest = if (owner.*) |*loaded| loaded.value() else return error.InvalidRestoreSourceCheckpoint;
+    };
+    try db.DB.materializeRestoreSourceDecoder(&candidate, alloc, env.io, candidate.path(), opts, active_plan);
     // Initialize the protected primary before attaching the immutable vector files.
     if (vectors) |view| try view.linkInto(candidate.path(), plan.cancellation);
 
-    if (native_files) |files| if (files.manifest) |raw| {
-        const record = @import("../api/restore_materialization.zig").retained_native_manifest;
-        const manifest_path = try std.fs.path.join(alloc, &.{ candidate.path(), record });
-        defer alloc.free(manifest_path);
-        _ = try native_backup.writeFileDurable(env.io, manifest_path, raw);
+    if (native_files) |files| if (files.pinned) |pin| {
+        try @import("../api/restore_materialization.zig").retainPinnedNativeManifest(alloc, env.io, pin.root, candidate.path(), pin.artifact, plan.cancellation);
     };
 
     const candidate_marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{candidate.path()});
@@ -2656,6 +2667,14 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         // downloads may need a turn for each file before row import can start.
         for (0..if (logical_vectors) 200 else 16) |_| {
             const page = try executeResident(request_arena.allocator(), &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{});
+            if (logical_vectors) {
+                // Both explicit and recovered manifest pins survive restart.
+                // The vector spool never needs a second inventory of its own.
+                const retained = @import("../api/restore_materialization.zig").retained_native_manifest;
+                try std.testing.expect(!try restoreFilePresent(alloc, env.io, work_root, "files/" ++ retained));
+                if (page.rows != 0)
+                    try std.testing.expect(try restoreFilePresent(alloc, env.io, cache_path, retained));
+            }
             if (page.rows != 0) break :blk page;
         }
         return error.TestUnexpectedResult;

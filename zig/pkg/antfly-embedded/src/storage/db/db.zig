@@ -54020,7 +54020,7 @@ pub const DB = struct {
 
         var rebuilt: usize = 0;
         for (names.items) |name| {
-            var result = try rebuildDenseIndexSlice(self.async_context, name, 2048, null, .restore, null);
+            var result = try rebuildDenseIndexSlice(self.async_context, name, 2048, null, .{ .restore = self }, null);
             defer result.deinit(self.async_context.alloc);
             if (!result.complete()) return error.RestoreDenseCoverageProofIncomplete;
             try self.publishRestoredNamespaceDenseCut(alloc, name, result);
@@ -95143,19 +95143,11 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
     entry: *const index_manager_mod.IndexManager.DenseIndex,
     rebuild_chunk_size: usize,
     resume_key: ?[]const u8,
+    source_read: *docstore_mod.DocStore.Txn,
+    source_sequence: u64,
 ) !DenseRebuildSliceResult {
     const field_name = entry.field_name;
     const dims = entry.dims;
-    // Primary rows and fallback vector payloads must come from one cut, even
-    // for callers which do not supply the durable repair snapshot themselves.
-    var owned_snapshot: ?docstore_mod.DocStore.Txn = if (ctx.snapshot_read_txn == null) try ctx.store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
-    defer if (owned_snapshot) |*txn| txn.abort();
-    const source_read = ctx.snapshot_read_txn orelse &owned_snapshot.?;
-    const source_sequence = try ctx.store.lastReplaySequenceFromTxn(source_read, 0);
-    if (ctx.snapshot_read_txn != null and ctx.repair_sequence != source_sequence)
-        return error.RepairSourceChanged;
-    if (entry.index.experimentalPostingDurableAppliedSequence()) |covered|
-        if (covered > source_sequence) return error.RepairSourceChanged;
 
     const bounds = try VectorRepairBounds.capture(ctx.alloc, source_read, if (ctx.snapshot_read_txn != null) ctx.index_manager.byte_range else null);
     defer bounds.deinit(ctx.alloc);
@@ -95408,19 +95400,10 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
     rebuild_chunk_size: usize,
     resume_key: ?[]const u8,
     authored_coverage: ?DB.AuthoredVectorCoverage,
+    source_read: *docstore_mod.DocStore.Txn,
+    source_sequence: u64,
 ) !DenseRebuildSliceResult {
     const expected_dims = entry.dims;
-    var owned_snapshot: ?docstore_mod.DocStore.Txn = if (ctx.snapshot_read_txn == null)
-        try ctx.store.beginReadTxnWithBlockCacheAdmission(.transient)
-    else
-        null;
-    defer if (owned_snapshot) |*txn| txn.abort();
-    const source_read = ctx.snapshot_read_txn orelse &owned_snapshot.?;
-    const source_sequence = try ctx.store.lastReplaySequenceFromTxn(source_read, 0);
-    if (ctx.snapshot_read_txn != null and ctx.repair_sequence != source_sequence)
-        return error.RepairSourceChanged;
-    if (entry.index.experimentalPostingDurableAppliedSequence()) |covered|
-        if (covered > source_sequence) return error.RepairSourceChanged;
     if (builtin.is_test) if (test_dense_repair_source_pinned) |hook|
         try hook.call(hook.ctx, ctx, source_read);
 
@@ -95591,7 +95574,7 @@ fn rebuildDenseIndexSlice(
     index_name: []const u8,
     rebuild_chunk_size: usize,
     resume_key: ?[]const u8,
-    source: enum { automatic, primary, artifacts, restore },
+    source: union(enum) { automatic, primary, artifacts, restore: *DB },
     authored_coverage: ?DB.AuthoredVectorCoverage,
 ) !DenseRebuildSliceResult {
     // Pin the index before choosing its source, and hold the same admission
@@ -95606,17 +95589,48 @@ fn rebuildDenseIndexSlice(
         .primary => false,
         .artifacts => true,
     };
-    var result = if (artifacts)
-        try rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key, authored_coverage)
-    else
-        try rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key);
+    // Primary rows, fallback vector payloads and any baseline proof must
+    // describe the same committed snapshot. Release it before publication.
+    var restore_guard: ?@import("artifact_source_gap.zig").Guard = null;
+    var result = scan: {
+        var owned_snapshot: ?docstore_mod.DocStore.Txn = if (ctx.snapshot_read_txn == null) try ctx.store.beginReadTxnWithBlockCacheAdmission(.transient) else null;
+        defer if (owned_snapshot) |*txn| txn.abort();
+        const source_read = ctx.snapshot_read_txn orelse &owned_snapshot.?;
+        const source_sequence = try ctx.store.lastReplaySequenceFromTxn(source_read, 0);
+        if (ctx.snapshot_read_txn != null and ctx.repair_sequence != source_sequence)
+            return error.RepairSourceChanged;
+        if (entry.index.experimentalPostingDurableAppliedSequence()) |covered|
+            if (covered > source_sequence) return error.RepairSourceChanged;
+        if (source == .restore and entry.index.leann != null)
+            restore_guard = try @import("artifact_source_gap.zig").Guard.capture(source_read);
+        break :scan if (artifacts)
+            try rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key, authored_coverage, source_read, source_sequence)
+        else
+            try rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key, source_read, source_sequence);
+    };
     errdefer result.deinit(ctx.alloc);
-    if (source == .restore) {
-        if (entry.index.leann) |graph| {
-            if (resume_key != null or !result.complete() or try graph.replaySourceCount() != result.rebuilt)
-                return error.RestoreDenseCoverageProofIncomplete;
-            try graph.requireShadowBindings();
+    if (restore_guard) |guard| {
+        // A copied primary can already have a nonzero checkpoint. Incremental
+        // replay cannot originate its seal. Only this private full scan may
+        // establish a baseline, under both apply and graph record admission.
+        const manager = ctx.index_manager;
+        if (manager.leann_range_pending.load(.acquire) or !manager.leann_records_mutex.tryLock())
+            return error.RepairSourceChanged;
+        defer manager.leann_records_mutex.unlock();
+        const graph = entry.index.leann.?;
+        if (resume_key != null or !result.complete() or try graph.replaySourceCount() != result.rebuilt)
+            return error.RestoreDenseCoverageProofIncomplete;
+        try graph.requireShadowBindings();
+        const sequence = result.source_sequence orelse return error.RestoreDenseCoverageProofIncomplete;
+        {
+            var current = try ctx.store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer current.abort();
+            try guard.requireCurrent(&current);
+            if (try ctx.store.lastReplaySequenceFromTxn(&current, 0) != sequence)
+                return error.RepairSourceChanged;
         }
+        if (try source.restore.shadowLeannProjection(manager, entry.config, guard, sequence)) |projection|
+            try projection.graph.publishRebuiltProjection(projection.seal, null);
     }
     if (source == .restore and artifacts and densePublicationTargetUsesArtifactCounter(entry)) {
         // Only a complete, unresumed scan of the private generation proves
@@ -199672,6 +199686,78 @@ test "db capacity deferred dense repairs exclusively own both model generations 
         try std.testing.expect(repaired);
         try std.testing.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex(cfg.name).?.index.stats().active_count);
     }
+}
+
+test "db native snapshot LEANN restore rejects source movement before sealing the receiver cut" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("db");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{
+        .index_backends = .{ .leann_replication = true },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "profiles", .kind = .dense_vector, .config_json =
+        \\{"field":"embedding","dims":4,"metric":"l2_squared","external":true,"embedding_name":"profiles","algorithm":"leann","leann":{"max_degree":8}}
+    });
+    // A donor with no matching vectors still has a nonzero replay cut.
+    // Neither a copied checkpoint nor a matching count is a receiver proof.
+    const manager = db.core.index_manager;
+    const entry = manager.denseIndex("profiles").?;
+    const graph = entry.index.leann.?;
+    const config = types.indexConfigHash(entry.config);
+    const store = db.core.store;
+    try store.ensureReplayNextSequenceAtLeast(84);
+    try apply_state.saveProjectionCheckpoint(store, "profiles", .{ .config_hash = config, .applied_sequence = 83 });
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try @import("artifact_publication.zig").stageAuthority(&txn, .{
+            .mode = .activate,
+            .namespace = @splat(1),
+            .authority_epoch = 1,
+            .catalog_digest = @splat(2),
+            .producer_name = "",
+            .producer_generation = 0,
+            .sources = &.{},
+            .mutations = &.{},
+            .publication_digest = @splat(0),
+        });
+        try txn.commit();
+    }
+    try std.testing.expect(try manager.captureNamespaceDenseNow(entry, 83) == null);
+    const Change = struct {
+        advance: bool,
+        fn run(ptr: *anyopaque, ctx: *AsyncContext, source: *docstore_mod.DocStore.Txn) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 83), try ctx.store.lastReplaySequenceFromTxn(source, 0));
+            if (self.advance) return ctx.store.ensureReplayNextSequenceAtLeast(85);
+            var txn = try ctx.store.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("artifact_source_gap.zig").record(&txn);
+            try txn.commit();
+        }
+    };
+    for ([_]bool{ false, true }) |advance| {
+        var change = Change{ .advance = advance };
+        test_dense_repair_source_pinned = .{ .ctx = &change, .call = Change.run };
+        defer test_dense_repair_source_pinned = null;
+        const expected = if (advance) error.RepairSourceChanged else error.EnrichmentSourceChanged;
+        try std.testing.expectError(expected, db.rebuildDenseIndexesForTargetCoverage(a));
+        try std.testing.expect(graph.replicated.?.replay_seal == null);
+    }
+    try apply_state.saveProjectionCheckpoint(store, "profiles", .{ .config_hash = config, .applied_sequence = 84 });
+    try std.testing.expectEqual(@as(usize, 0), try db.rebuildDenseIndexesForTargetCoverage(a));
+    const seal = graph.replicated.?.replay_seal.?;
+    try std.testing.expectEqual(db.root_incarnation, seal.root);
+    try std.testing.expectEqual(@as(u64, 84), seal.applied_sequence);
+    try std.testing.expectEqual(@as(u64, 1), seal.baseline.?.gap_epoch);
+    try std.testing.expectEqual(@as(u64, 83), seal.baseline.?.boundary.?.replay_sequence);
+    var pinned = (try manager.captureNamespaceDenseNow(entry, 84)) orelse return error.MissingRestoredLeannSeal;
+    defer pinned.deinit();
 }
 
 test "db dense artifact repair retains one source cut across concurrent payload and membership changes" {

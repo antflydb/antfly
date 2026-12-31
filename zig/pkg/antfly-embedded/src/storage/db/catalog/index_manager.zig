@@ -21161,7 +21161,8 @@ pub const IndexManager = struct {
             }
             const name = try alloc.dupe(u8, entry.config.name);
             errdefer alloc.free(name);
-            try out.append(alloc, .{ .index_name = name, .records = try records.toOwnedSlice(alloc) });
+            try out.ensureUnusedCapacity(alloc, 1);
+            out.appendAssumeCapacity(.{ .index_name = name, .records = try records.toOwnedSlice(alloc) });
         }
         return out.toOwnedSlice(alloc);
     }
@@ -21183,6 +21184,20 @@ pub const IndexManager = struct {
         }
     }
 
+    // Record keys for an index differ only in their final big-endian u64.
+    // Keep the original bound alive for the whole read transaction. No page
+    // transition needs to allocate or retain an item from the previous page.
+    fn advanceLeannCursor(cursor: []u8, key: []const u8, inclusive: bool) !u64 {
+        const index = internal_keys.leannRecordRaftIndex(key) orelse return error.InvalidLeannRecordKey;
+        if (key.len != cursor.len) return error.InvalidLeannRecordKey;
+        const suffix = key.len - 8;
+        if (!std.mem.eql(u8, cursor[0..suffix], key[0..suffix])) return error.InvalidLeannRecordKey;
+        const before = std.mem.readInt(u64, cursor[suffix..][0..8], .big);
+        if (index < before or (index == before and !inclusive)) return error.InvalidLeannRecordKey;
+        @memcpy(cursor[suffix..], key[suffix..]);
+        return index;
+    }
+
     fn drainLeannRecordsFor(self: *IndexManager, store: *docstore_mod.DocStore, index_name: []const u8, incarnation: u64, leann_store: *leann_store_mod.LeannStore) !void {
         var fetch_ctx = LeannChunkFetch{ .manager = self, .store = store, .index_name = index_name, .incarnation = incarnation, .leann_store = leann_store };
         const fetcher: leann_store_mod.GenerationFetcher = .{ .ctx = &fetch_ctx, .fetch = LeannChunkFetch.fetch };
@@ -21190,16 +21205,14 @@ pub const IndexManager = struct {
         defer self.alloc.free(lower);
         const upper = try leannRecordUpperAlloc(self.alloc, index_name);
         defer self.alloc.free(upper);
-        var cursor = try self.alloc.dupe(u8, lower);
-        defer self.alloc.free(cursor);
         var txn = try store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer txn.abort();
         while (true) {
-            var page = try store.scanReadTxnPage(self.alloc, &txn, cursor, true, upper, 64, 64 << 20);
+            var page = try store.scanReadTxnPage(self.alloc, &txn, lower, true, upper, 64, 64 << 20);
             defer page.deinit(self.alloc);
             if (page.items.len == 0) return;
             for (page.items) |item| {
-                const raft_index = internal_keys.leannRecordRaftIndex(item.key) orelse return error.InvalidLeannRecordKey;
+                const raft_index = try advanceLeannCursor(lower, item.key, false);
                 const own = leann_replicated_mod.unwrapIncarnation(item.value) orelse {
                     leann_store.skipRecord(raft_index);
                     continue;
@@ -21215,8 +21228,6 @@ pub const IndexManager = struct {
                 };
                 if (outcome == .rejected) std.log.warn("leann record rejected index={s} raft_index={d}", .{ index_name, raft_index });
             }
-            self.alloc.free(cursor);
-            cursor = try self.alloc.dupe(u8, page.items[page.items.len - 1].key);
         }
     }
 
@@ -21246,7 +21257,8 @@ pub const IndexManager = struct {
                 defer txn.abort();
                 var page = try store.scanReadTxnPage(self.alloc, &txn, lower, false, upper, 4096, 256 << 20);
                 defer page.deinit(self.alloc);
-                for (page.items) |item| try doomed.append(self.alloc, try self.alloc.dupe(u8, item.key));
+                try doomed.ensureUnusedCapacity(self.alloc, page.items.len);
+                for (page.items) |item| doomed.appendAssumeCapacity(try self.alloc.dupe(u8, item.key));
             }
             if (doomed.items.len == 0) continue;
             var txn = try store.beginWriteTxn();
@@ -21274,7 +21286,8 @@ pub const IndexManager = struct {
                 defer txn.abort();
                 var page = try store.scanReadTxnPage(self.alloc, &txn, lower, false, upper, 4096, 256 << 20);
                 defer page.deinit(self.alloc);
-                for (page.items) |item| try doomed.append(self.alloc, try self.alloc.dupe(u8, item.key));
+                try doomed.ensureUnusedCapacity(self.alloc, page.items.len);
+                for (page.items) |item| doomed.appendAssumeCapacity(try self.alloc.dupe(u8, item.key));
             }
             if (doomed.items.len == 0) return;
             var txn = try store.beginWriteTxn();
@@ -21311,15 +21324,14 @@ pub const IndexManager = struct {
             var floor: ?u64 = null;
             var txn = try self.store.beginReadTxnWithBlockCacheAdmission(.transient);
             defer txn.abort();
-            var cursor = try m.alloc.dupe(u8, lower);
-            defer m.alloc.free(cursor);
             var first = true;
             while (true) {
-                var page = try self.store.scanReadTxnPage(m.alloc, &txn, cursor, !first, upper, 64, 64 << 20);
+                var page = try self.store.scanReadTxnPage(m.alloc, &txn, lower, !first, upper, 64, 64 << 20);
                 defer page.deinit(m.alloc);
-                first = false;
                 if (page.items.len == 0) break;
                 for (page.items) |item| {
+                    const raft_index = try advanceLeannCursor(lower, item.key, first);
+                    first = false;
                     const own = leann_replicated_mod.unwrapIncarnation(item.value) orelse continue;
                     if (own.incarnation != self.incarnation or !leann_replicated_mod.isChunkRecord(own.record)) continue;
                     const chunk = leann_replicated_mod.decodeChunkRecord(own.record) catch continue;
@@ -21330,11 +21342,8 @@ pub const IndexManager = struct {
                     }
                     if (chunk.total != parts.?.len) return error.InvalidRecord;
                     if (parts.?[chunk.seq] == null) parts.?[chunk.seq] = try alloc.dupe(u8, chunk.data);
-                    const raft_index = internal_keys.leannRecordRaftIndex(item.key).?;
                     floor = if (floor) |f| @min(f, raft_index) else raft_index;
                 }
-                m.alloc.free(cursor);
-                cursor = try m.alloc.dupe(u8, page.items[page.items.len - 1].key);
             }
             const ps = parts orelse return error.GenerationUnavailable;
             var total: usize = 0;
@@ -68123,6 +68132,27 @@ fn checkPersistentBackfillAfterElision(hbc_json: []const u8) !void {
     defer results.deinit();
     try std.testing.expect(results.items.items.len > 0);
     try std.testing.expectEqual(after_backfill, embedder.documents);
+}
+
+test "LEANN statement reader advances one owned record key across pages and rejects misplaced records" {
+    const a = std.testing.allocator;
+    const cursor = try internal_keys.leannRecordKeyAlloc(a, "profiles", 0);
+    defer a.free(cursor);
+    const first = try a.dupe(u8, cursor);
+    defer a.free(first);
+    try std.testing.expectEqual(@as(u64, 0), try IndexManager.advanceLeannCursor(cursor, first, true));
+    try std.testing.expectError(error.InvalidLeannRecordKey, IndexManager.advanceLeannCursor(cursor, first, false));
+    for (1..134) |i| {
+        const key = try internal_keys.leannRecordKeyAlloc(a, "profiles", i);
+        defer a.free(key);
+        try std.testing.expectEqual(@as(u64, i), try IndexManager.advanceLeannCursor(cursor, key, false));
+    }
+    const other = try internal_keys.leannRecordKeyAlloc(a, "sibling!", 135);
+    defer a.free(other);
+    for ([_][]const u8{ first, other, other[0 .. other.len - 1] }) |bad| {
+        try std.testing.expectError(error.InvalidLeannRecordKey, IndexManager.advanceLeannCursor(cursor, bad, false));
+        try std.testing.expectEqual(@as(u64, 133), internal_keys.leannRecordRaftIndex(cursor).?);
+    }
 }
 
 test "LEANN statement reader retains the replay origin when ordered catalog activation comes after the first checkpoint" {

@@ -853,7 +853,8 @@
     ["installDurableTree", "rename"],
     ["save", "writeAtomic"],
     ["pinLegacyNativeForOwner", "writeAtomic"],
-    ["stepWithBudget", "writeAtomic", "writeAtomic", "writeAtomic"]
+    ["stepWithBudget", "writeAtomic", "writeAtomic", "retainPinnedNativeManifest"],
+    ["retainPinnedNativeManifest", "copyVerifiedManifest", "rename"]
   ],
   "antfly/src/api/restore_peer_materialization.zig": [
     ["step", "setLength"],
@@ -1569,7 +1570,7 @@
     ["writeLegacyLogicalReferenceFixture", "createFile", "writer"],
     ["testVerifiedDecoderOrigin", "createFile", "createFile", "writeStreamingAll", "writer", "openFile", "openFile", "openFile", "openFile", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writePositionalAll", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable", "writeFileDurable"],
     ["ensureSource", "copyFileFromLocationVerifiedUsingIo", "writeFileDurable", "writeFileDurable", "copyDirectoryFromLocationUsingIoWithCancellation"],
-    ["publishSinglePassDecoder", "writeFileDurable", "writeFileDurable"],
+    ["publishSinglePassDecoder", "retainPinnedNativeManifest", "writeFileDurable"],
     ["releaseSourceAt", "writeFileDurable"],
     ["testInterruptedRelease", "writeFileDurable"],
     ["testReleasedDecoderCuts", "writeFileDurable"],
