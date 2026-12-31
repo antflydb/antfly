@@ -318,8 +318,7 @@ def _enrollment(report, pins):
     require_matrix(report, rolling.FOCUS, pins, rolling.CASES, "quepaxa_enrollment")
     if report.get("complete") is not True:
         raise ValueError("incomplete rolling enrollment")
-    for case, record in report["quepaxa_enrollment"].items():
-        rolling.validate(case, record)
+    rolling.validate_enrollments(report["quepaxa_enrollment"])
 
 
 # Run and replay share the same ordered checks. Validate each scope before

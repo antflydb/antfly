@@ -111,8 +111,11 @@ def test_case_selection_and_pinned_package(monkeypatch, tmp_path):
         assert executable == binary and not root.exists()
         calls.append((mode, history))
 
+    def inventory(*_):
+        return hashlib.sha256("/".join(calls[-1]).encode()).hexdigest()
+
     monkeypatch.setattr(enrollment, "_run", run)
-    monkeypatch.setattr(enrollment, "_active_stores", lambda *_: "1" * 64)
+    monkeypatch.setattr(enrollment, "_active_stores", inventory)
     case = "quepaxa-document-full"
     for selected in ([], [case, case], ["raft-document-full"]):
         with pytest.raises(ValueError):
@@ -126,6 +129,15 @@ def test_case_selection_and_pinned_package(monkeypatch, tmp_path):
     assert calls == [("document", "full")]
     assert enrollment.qualify(binary, pin)["complete"]
     assert len(calls) == 5
+    pair = [case, "quepaxa-document-compacted"]
+    partial = enrollment.qualify(binary, pin, pair)
+    assert partial["passed"] == pair and not partial["complete"]
+    with pytest.raises(ValueError, match="incomplete QuePaxa enrollment"):
+        enrollment.validate_enrollments(partial["quepaxa_enrollment"])
+    monkeypatch.setattr(enrollment, "_active_stores", lambda *_: "1" * 64)
+    for selected in (pair, [case, "quepaxa-relational-full"], None):
+        with pytest.raises(ValueError, match="reused QuePaxa enrollment inventory"):
+            enrollment.qualify(binary, pin, selected)
     assert set(tmp_path.iterdir()) == {binary}
 
     def replace(*args):
@@ -159,17 +171,26 @@ def test_stopped_inventory_requires_distinct_scopes_and_fresh_epoch(
             ring.write_text(json.dumps({"active": ring.stem}))
     monkeypatch.setattr(enrollment, "data_root_id", lambda raw: raw)
     monkeypatch.setattr(enrollment, "applied_checkpoint", lambda *_: (8, 42))
-    monkeypatch.setattr(enrollment.local, "fingerprint", lambda path: (None, "a" * 64))
+    envelopes = {}
+    monkeypatch.setattr(
+        enrollment.local, "fingerprint", lambda path: (None, envelopes[path.parent])
+    )
     owners = set()
 
     def verify(cli, path, owner, ring, allowed):
         assert allowed == (ring.stem,)
         owners.add(owner)
-        return {"store_id": owner, "sha256": "a" * 64}
+        return {"store_id": owner, "sha256": envelopes.setdefault(path, "a" * 64)}
 
     monkeypatch.setattr(enrollment, "verify", verify)
-    assert len(enrollment._active_stores("antfly", tmp_path)) == 64
-    assert len(owners) == 18
+    first = enrollment._active_stores("antfly", tmp_path)
+    assert len(first) == 64 and len(owners) == len(envelopes) == 18
+    assert enrollment._active_stores("antfly", tmp_path) == first
+    # Even identical membership and store IDs cannot hide a fresh envelope.
+    changed = next(iter(envelopes))
+    envelopes[changed] = "b" * 64
+    assert enrollment._active_stores("antfly", tmp_path) != first
+    envelopes[changed] = "a" * 64
     monkeypatch.setattr(
         enrollment, "verify", lambda *_: {"store_id": "same", "sha256": "a" * 64}
     )

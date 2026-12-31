@@ -6525,6 +6525,7 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "absent-reader",
         "replayed-evidence",
         "partial-enrollment",
+        "reused-enrollment",
         "skipped-volume",
         "wrong-profile",
         "missing-platform",
@@ -6655,7 +6656,9 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             "hosted_catalog_recovery": hashlib.sha256(driver.read_bytes()).hexdigest(),
         },
         quepaxa_enrollment={
-            case: gate.rolling._observations(*gate.rolling.CASES[case], "b" * 64)
+            case: gate.rolling._observations(
+                *gate.rolling.CASES[case], hashlib.sha256(case.encode()).hexdigest()
+            )
             for case in auxiliary
         },
     )
@@ -6669,6 +6672,11 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         migration["encryption_migrations"][cases[0]] = migration_evidence(cases[1])
     elif fault == "partial-enrollment":
         enrollment["complete"] = False
+    elif fault == "reused-enrollment":
+        stores = enrollment["quepaxa_enrollment"]
+        field = "active_store_inventory_sha256"
+        copied = stores["quepaxa-document-full"][field]
+        stores["quepaxa-document-compacted"][field] = copied
     elif fault == "skipped-volume":
         migration["volume_recovery"]["verified_cases"] -= 1
     elif fault == "wrong-profile":

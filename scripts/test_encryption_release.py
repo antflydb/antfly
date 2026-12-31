@@ -855,6 +855,7 @@ def test_release_audit_rechecks_identical_byte_replacements(
         ("float-size", "inconsistent release inputs"),
         ("wrong-observation", r"invalid encryption observation resume\.job_id"),
         ("wrong-driver", "mismatched package evidence"),
+        ("reused-enrollment", "reused QuePaxa enrollment inventory"),
         ("float-version", "inconsistent release inputs"),
     ],
 )
@@ -893,6 +894,11 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
         report["rolling_enrollment"]["sha256"]["hosted_catalog_recovery"] = report[
             "sha256"
         ]["components"]
+    elif change == "reused-enrollment":
+        stores = report["rolling_enrollment"]["quepaxa_enrollment"]
+        field = "active_store_inventory_sha256"
+        copied = stores["quepaxa-document-full"][field]
+        stores["quepaxa-relational-full"][field] = copied
     elif change == "float-version":
         report["version"] = 1.0
     # Re-pin after mutation so the digest gate cannot hide semantic failures.
