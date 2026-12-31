@@ -195,6 +195,12 @@ pub fn cudaProfileForArch(
                 model_manifest.model_type == .generator and
                 model_manifest.isQwen3VlGenerationSafetensorsBundle())
                 .qwen3_vl_generation
+            else if (task == .classifier and model_manifest.isQwen3VlReranker() and
+                (model_manifest.nativeWeightArtifactKind() == .safetensors or model_manifest.usesGgufWeights()) and
+                denseCausalTransformerGeometrySupported(cfg))
+                // The generative yes/no reranker: the VL decoder's prefill
+                // (M-RoPE, DeepStack) with the two-row head on its final row.
+                .qwen3_vl_generation
             else
                 null,
             .qwen3_5 => if (model_manifest.decider_declared and !model_manifest.decider_unsupported and
@@ -1050,8 +1056,8 @@ pub fn prepareWithOptions(
     if (cuda_compute.qualified_decide_q8) cuda_compute.runtime_policy.workspace_bytes = gliner_specialty.cuda_matmul_workspace_bytes;
     // A Qwen3 generative reranker only prefills: its Q8_0 layer projections
     // keep the tensor-core layout alone (one weight copy).
-    cuda_compute.q8_packed_projections = cuda_profile == .causal_transformer and source_task == .classifier and
-        model_manifest.isQwen3TextReranker();
+    cuda_compute.q8_packed_projections = (cuda_profile == .causal_transformer or cuda_profile == .qwen3_vl_generation) and
+        source_task == .classifier and model_manifest.isQwen3GenerativeReranker();
     cuda_compute.qualified_span_fp32 = model_manifest.gliner_specialty_profile != null;
     if (model_manifest.gliner_specialty_profile) |profile| {
         // Model admission reserves this exact shared sequential GEMM bound.
