@@ -642,7 +642,12 @@ const ReadDelivery = struct {
     }
 
     fn checkpoint(self: @This(), opts: anytype) !void {
-        if (@TypeOf(opts) == db_mod.types.ScanOptions) try checkScanOptionsActive(opts) else try checkLookupOptionsActive(opts);
+        switch (@TypeOf(opts)) {
+            db_mod.types.ScanOptions => try checkScanOptionsActive(opts),
+            db_mod.types.LookupOptions => try checkLookupOptionsActive(opts),
+            table_router.RouteBudget => try opts.checkpoint(),
+            else => @compileError("unsupported read delivery controls"),
+        }
         try self.validate();
     }
 
@@ -650,7 +655,9 @@ const ReadDelivery = struct {
     // original generation was retired while the storage call ran.
     fn finish(self: @This(), alloc: std.mem.Allocator, opts: anytype, result: anytype) !@TypeOf(result) {
         var owned = result;
-        errdefer if (owned) |*value| value.deinit(alloc);
+        errdefer if (owned) |*value| {
+            if (@TypeOf(value.*) == db_mod.types.SearchResult) value.deinit() else value.deinit(alloc);
+        };
         try self.checkpoint(opts);
         return owned;
     }
@@ -7893,10 +7900,12 @@ pub const ProvisionedTableReadSource = struct {
         max_work: u32,
     ) !?db_mod.RuntimePreflightSummary {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
+        const delivery = try ReadDelivery.admit(self, consistency);
+        const budget = table_router.RouteBudget.fromRequest(req);
+        try delivery.checkpoint(budget);
         if (self.distributed_router != null) {
             var hosted = self.routedHostedSource();
-            return HostedProvisionedTableReadSource.preflightQuery(
+            const summary = try HostedProvisionedTableReadSource.preflightQuery(
                 &hosted,
                 alloc,
                 table_name,
@@ -7904,6 +7913,7 @@ pub const ProvisionedTableReadSource = struct {
                 consistency,
                 max_work,
             );
+            return delivery.finish(alloc, budget, summary);
         }
         var attempt: usize = 0;
         while (attempt < topology_read_attempt_limit) : (attempt += 1) {
@@ -7916,6 +7926,7 @@ pub const ProvisionedTableReadSource = struct {
             var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, local_consistency, readPreparationKindForQuery(req));
             defer prepared.deinit();
             const group_ids = prepared.group_ids;
+            try delivery.checkpoint(budget);
             if (group_ids.len == 0) return null;
             try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, routed.catalog, table_name, group_ids.len);
             try validateResolvedDocFilterForGroups(alloc, routed.catalog, table_name, group_ids, req);
@@ -7927,15 +7938,18 @@ pub const ProvisionedTableReadSource = struct {
                 if (plan.reason == .no_io and group_ids.len > 1) recordParallelFanoutFallback(.preflight);
                 break :blk preflightProvisionedGroups(routed, alloc, group_ids, table_name, req, .stale, max_work);
             };
-            return result catch |err| switch (err) {
+            const summary = result catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
+                    try delivery.checkpoint(budget);
                     prepared.releaseActivity();
                     try routed.prepareResidentGroupsForReadRetry(alloc, table_name, group_ids);
+                    try delivery.checkpoint(budget);
                     if (attempt + 1 < topology_read_attempt_limit) continue;
                     return error.StorageReadTemporarilyUnavailable;
                 },
                 else => return err,
             };
+            return delivery.finish(alloc, budget, summary);
         }
         unreachable;
     }
@@ -8047,7 +8061,7 @@ pub const ProvisionedTableReadSource = struct {
         var pinned: RoutePinnedCatalog = undefined;
         var routed: ProvisionedTableReadSource = undefined;
         try self.bindRouteFence(table_name, fence, &route_storage, &pinned, &routed);
-        return try queryGroupLocal(&routed, alloc, group_id, table_name, req, consistency);
+        return routed.groupSearch(query_api.QueryResponse, alloc, group_id, table_name, req, consistency, null);
     }
 
     fn searchResultGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !?db_mod.types.SearchResult {
@@ -8056,7 +8070,7 @@ pub const ProvisionedTableReadSource = struct {
         var pinned: RoutePinnedCatalog = undefined;
         var routed: ProvisionedTableReadSource = undefined;
         try self.bindRouteFence(table_name, fence, &route_storage, &pinned, &routed);
-        return try searchResultGroupLocal(&routed, alloc, group_id, table_name, req, consistency);
+        return routed.groupSearch(db_mod.types.SearchResult, alloc, group_id, table_name, req, consistency, null);
     }
 
     fn textStatsGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, body: []const u8) !?query_api.QueryResponse {
@@ -8324,51 +8338,7 @@ pub const ProvisionedTableReadSource = struct {
         max_work: u32,
     ) !?db_mod.RuntimePreflightSummary {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
-        var attempt: usize = 0;
-        while (attempt < topology_read_attempt_limit) : (attempt += 1) {
-            // A routed data-Raft query may run on a leader that only recently
-            // applied the base document state. When the deployment installs a
-            // derived-state barrier, complete ReadIndex plus full-index catchup
-            // before admitting the query. Point-read visibility alone is not
-            // enough: otherwise an acknowledged full_index write can produce
-            // an empty successful search (and joins can silently skip work).
-            var read_activity = if (self.graph_read_barrier != null and consistency != .stale)
-                try self.prepareKnownGroupReadStrict(
-                    alloc,
-                    group_id,
-                    table_name,
-                    .{ .search = req },
-                    consistency,
-                    readPreparationKindForQuery(req),
-                    0,
-                    try queryRemainingTimeoutMs(req),
-                    req.cancellation orelse .none,
-                )
-            else
-                try self.prepareKnownGroupRead(
-                    alloc,
-                    group_id,
-                    table_name,
-                    .{ .search = req },
-                    consistency,
-                    readPreparationKindForQuery(req),
-                    0,
-                );
-            defer if (read_activity) |*activity| activity.deinit();
-            const local_source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
-            return local_source.preflightQueryGroupLocal(alloc, group_id, table_name, req, self.localReadConsistency(consistency), max_work) catch |err| switch (err) {
-                error.ResidentDbRetryRequired => {
-                    if (read_activity) |*activity| activity.deinit();
-                    read_activity = null;
-                    try self.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
-                    if (attempt + 1 < topology_read_attempt_limit) continue;
-                    return error.StorageReadTemporarilyUnavailable;
-                },
-                else => return err,
-            };
-        }
-        unreachable;
+        return self.groupSearch(db_mod.RuntimePreflightSummary, alloc, group_id, table_name, req, consistency, max_work);
     }
 
     fn preflightQueryGroupLocalPhysical(
@@ -8530,69 +8500,100 @@ pub const ProvisionedTableReadSource = struct {
 
     fn queryGroupCoordinator(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !?query_api.QueryResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
-        if (self.distributed_router != null) {
-            const fence = try self.coordinatorGroupFence(alloc, group_id, table_name, req);
-            var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
-            var pinned = routePinnedCatalogForFence(self.catalog, table_name, fence, &route_storage);
-            var hosted = self.routedHostedSource();
-            hosted.catalog = pinned.source();
-            return HostedProvisionedTableReadSource.queryGroupLocal(&hosted, alloc, group_id, table_name, req, consistency);
-        }
-        return queryGroupLocal(ptr, alloc, group_id, table_name, req, consistency);
+        return self.coordinateGroupSearch(query_api.QueryResponse, alloc, group_id, table_name, req, consistency);
     }
 
     fn searchResultGroupCoordinator(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !?db_mod.types.SearchResult {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
-        if (self.distributed_router != null) {
-            const fence = try self.coordinatorGroupFence(alloc, group_id, table_name, req);
-            var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
-            var pinned = routePinnedCatalogForFence(self.catalog, table_name, fence, &route_storage);
-            var hosted = self.routedHostedSource();
-            hosted.catalog = pinned.source();
-            return HostedProvisionedTableReadSource.searchResultGroupLocal(&hosted, alloc, group_id, table_name, req, consistency);
-        }
-        return searchResultGroupLocal(ptr, alloc, group_id, table_name, req, consistency);
+        return self.coordinateGroupSearch(db_mod.types.SearchResult, alloc, group_id, table_name, req, consistency);
     }
 
-    fn queryGroupLocal(
-        ptr: *anyopaque,
+    fn coordinateGroupSearch(
+        self: *ProvisionedTableReadSource,
+        comptime Reply: type,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
         req: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
-    ) !?query_api.QueryResponse {
-        const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
-        var attempt: usize = 0;
-        while (attempt < topology_read_attempt_limit) : (attempt += 1) {
-            var read_activity = if (self.graph_read_barrier != null and consistency != .stale)
-                try self.prepareKnownGroupReadStrict(
-                    alloc,
-                    group_id,
-                    table_name,
-                    .{ .search = req },
-                    consistency,
-                    readPreparationKindForQuery(req),
-                    0,
-                    try queryRemainingTimeoutMs(req),
-                    req.cancellation orelse .none,
-                )
-            else
-                try self.prepareKnownGroupRead(
-                    alloc,
-                    group_id,
-                    table_name,
-                    .{ .search = req },
-                    consistency,
-                    readPreparationKindForQuery(req),
-                    0,
-                );
+    ) !?Reply {
+        if (self.distributed_router == null) return self.groupSearch(Reply, alloc, group_id, table_name, req, consistency, null);
+
+        const delivery = try ReadDelivery.admit(self, consistency);
+        const budget = table_router.RouteBudget.fromRequest(req);
+        try delivery.checkpoint(budget);
+        const fence = try self.coordinatorGroupFence(alloc, group_id, table_name, req);
+        var route_storage: [1]table_catalog.CatalogGroupRoute = undefined;
+        var pinned = routePinnedCatalogForFence(self.catalog, table_name, fence, &route_storage);
+        var hosted = self.routedHostedSource();
+        hosted.catalog = pinned.source();
+        try delivery.checkpoint(budget);
+        const response = if (Reply == query_api.QueryResponse)
+            try HostedProvisionedTableReadSource.queryGroupLocal(&hosted, alloc, group_id, table_name, req, consistency)
+        else
+            try HostedProvisionedTableReadSource.searchResultGroupLocal(&hosted, alloc, group_id, table_name, req, consistency);
+        return delivery.finish(alloc, budget, response);
+    }
+
+    // The request and the route can be revoked independently. Borrow both
+    // until the synchronous owner call and every resident retry finish.
+    fn groupBudget(self: *const ProvisionedTableReadSource, request: table_router.RouteBudget, pair: *table_catalog.AdmissionCancellation) table_router.RouteBudget {
+        const fence = self.expected_route_fence orelse return request;
+        pair.* = .{ .request = request.cancellation orelse .none, .admission = fence.admission_cancellation };
+        var budget = request;
+        if (pair.admission.ptr != null) budget.cancellation = pair.token();
+        const limit = request.clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
+        budget.clock.deadline_ns = earliestDeadline(request.clock.deadline_ns, limit);
+        return budget;
+    }
+
+    fn groupSearch(
+        self: *ProvisionedTableReadSource,
+        comptime Reply: type,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        input: db_mod.types.SearchRequest,
+        consistency: raft_mod.ReadConsistency,
+        max_work: ?u32,
+    ) !?Reply {
+        const delivery = try ReadDelivery.admit(self, consistency);
+        var pair: table_catalog.AdmissionCancellation = undefined;
+        const budget = self.groupBudget(.fromRequest(input), &pair);
+        var req = input;
+        req.cancellation = budget.cancellation;
+        req.execution_deadline_ns = budget.clock.deadline_ns;
+        for (0..topology_read_attempt_limit) |attempt| {
+            try delivery.checkpoint(budget);
+            // A recently elected leader may have applied primary rows but
+            // not the derived index. Finish its barrier before read activity.
+            var read_activity = try self.prepareKnownGroupReadWithFallback(
+                alloc,
+                group_id,
+                table_name,
+                .{ .search = req },
+                consistency,
+                readPreparationKindForQuery(req),
+                0,
+                self.graph_read_barrier == null or consistency == .stale,
+                try budget.remainingTimeoutMs(),
+                req.cancellation orelse .none,
+            );
             defer if (read_activity) |*activity| activity.deinit();
-            return self.groupLocalSource().queryGroupLocal(alloc, group_id, table_name, req, self.localReadConsistency(consistency)) catch |err| switch (err) {
+            const local = if (Reply == db_mod.RuntimePreflightSummary or self.expected_route_fence != null)
+                try self.groupLocalSourceForGroup(alloc, group_id, table_name, budget.clock, req.cancellation)
+            else
+                self.groupLocalSource();
+            try delivery.checkpoint(budget);
+            const admitted = self.localReadConsistency(consistency);
+            const response = (switch (Reply) {
+                db_mod.RuntimePreflightSummary => local.preflightQueryGroupLocal(alloc, group_id, table_name, req, admitted, max_work.?),
+                query_api.QueryResponse => local.queryGroupLocal(alloc, group_id, table_name, req, admitted),
+                db_mod.types.SearchResult => local.searchResultGroupLocal(alloc, group_id, table_name, req, admitted),
+                else => @compileError("unsupported group search reply"),
+            }) catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
+                    try delivery.checkpoint(budget);
                     if (read_activity) |*activity| activity.deinit();
                     read_activity = null;
                     try self.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
@@ -8601,6 +8602,7 @@ pub const ProvisionedTableReadSource = struct {
                 },
                 else => return err,
             };
+            return delivery.finish(alloc, budget, response);
         }
         unreachable;
     }
@@ -8634,55 +8636,6 @@ pub const ProvisionedTableReadSource = struct {
         return try query_api.encodeValidatedQueryResponses(alloc, table_name, response_req, meta, result, null, .{ .ptr = &execution, .check = LocalQueryExecution.validateDelivery });
     }
 
-    fn searchResultGroupLocal(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        table_name: []const u8,
-        req: db_mod.types.SearchRequest,
-        consistency: raft_mod.ReadConsistency,
-    ) !?db_mod.types.SearchResult {
-        const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
-        var attempt: usize = 0;
-        while (attempt < topology_read_attempt_limit) : (attempt += 1) {
-            var read_activity = if (self.graph_read_barrier != null and consistency != .stale)
-                try self.prepareKnownGroupReadStrict(
-                    alloc,
-                    group_id,
-                    table_name,
-                    .{ .search = req },
-                    consistency,
-                    readPreparationKindForQuery(req),
-                    0,
-                    try queryRemainingTimeoutMs(req),
-                    req.cancellation orelse .none,
-                )
-            else
-                try self.prepareKnownGroupRead(
-                    alloc,
-                    group_id,
-                    table_name,
-                    .{ .search = req },
-                    consistency,
-                    readPreparationKindForQuery(req),
-                    0,
-                );
-            defer if (read_activity) |*activity| activity.deinit();
-            return self.groupLocalSource().searchResultGroupLocal(alloc, group_id, table_name, req, self.localReadConsistency(consistency)) catch |err| switch (err) {
-                error.ResidentDbRetryRequired => {
-                    if (read_activity) |*activity| activity.deinit();
-                    read_activity = null;
-                    try self.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
-                    if (attempt + 1 < topology_read_attempt_limit) continue;
-                    return error.StorageReadTemporarilyUnavailable;
-                },
-                else => return err,
-            };
-        }
-        unreachable;
-    }
-
     fn searchResultGroupLocalPhysical(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -8705,22 +8658,7 @@ pub const ProvisionedTableReadSource = struct {
         body: []const u8,
     ) !?query_api.QueryResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        var attempt: usize = 0;
-        while (attempt < topology_read_attempt_limit) : (attempt += 1) {
-            var read_activity = try self.prepareKnownGroupRead(alloc, group_id, table_name, null, .stale, .general, 0);
-            defer if (read_activity) |*activity| activity.deinit();
-            return self.groupLocalSource().textStatsGroupLocal(alloc, group_id, table_name, body) catch |err| switch (err) {
-                error.ResidentDbRetryRequired => {
-                    if (read_activity) |*activity| activity.deinit();
-                    read_activity = null;
-                    try self.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
-                    if (attempt + 1 < topology_read_attempt_limit) continue;
-                    return error.StorageReadTemporarilyUnavailable;
-                },
-                else => return err,
-            };
-        }
-        unreachable;
+        return self.groupFragment(.text_stats, alloc, group_id, table_name, body);
     }
 
     fn textStatsGroupLocalPhysical(
@@ -8742,12 +8680,35 @@ pub const ProvisionedTableReadSource = struct {
         body: []const u8,
     ) !?query_api.QueryResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        var attempt: usize = 0;
-        while (attempt < topology_read_attempt_limit) : (attempt += 1) {
+        return self.groupFragment(.algebraic, alloc, group_id, table_name, body);
+    }
+
+    fn groupFragment(
+        self: *ProvisionedTableReadSource,
+        comptime kind: LocalFragment,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+    ) !?query_api.QueryResponse {
+        const delivery = try ReadDelivery.admit(self, .stale);
+        var pair: table_catalog.AdmissionCancellation = undefined;
+        const budget = self.groupBudget(.{}, &pair);
+        for (0..topology_read_attempt_limit) |attempt| {
+            try delivery.checkpoint(budget);
             var read_activity = try self.prepareKnownGroupRead(alloc, group_id, table_name, null, .stale, .general, 0);
             defer if (read_activity) |*activity| activity.deinit();
-            return self.groupLocalSource().algebraicPartialsGroupLocal(alloc, group_id, table_name, body) catch |err| switch (err) {
+            const local = if (self.expected_route_fence != null)
+                try self.groupLocalSourceForGroup(alloc, group_id, table_name, budget.clock, budget.cancellation)
+            else
+                self.groupLocalSource();
+            try delivery.checkpoint(budget);
+            const response = (switch (kind) {
+                .text_stats => local.textStatsGroupLocal(alloc, group_id, table_name, body),
+                .algebraic => local.algebraicPartialsGroupLocal(alloc, group_id, table_name, body),
+            }) catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
+                    try delivery.checkpoint(budget);
                     if (read_activity) |*activity| activity.deinit();
                     read_activity = null;
                     try self.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
@@ -8756,6 +8717,7 @@ pub const ProvisionedTableReadSource = struct {
                 },
                 else => return err,
             };
+            return delivery.finish(alloc, budget, response);
         }
         unreachable;
     }
@@ -26243,6 +26205,132 @@ fn consumerTests() type {
             try std.testing.expectError(error.HAReadRequiresPrimary, reads.documentArtifactManifestGroupLocal(a, 7001, "docs", "key", "summary", .read_index));
             try std.testing.expectError(error.HAReadRequiresPrimary, reads.documentArtifactManifestsGroupLocal(a, 7001, "docs", "key", .read_index));
             try std.testing.expectEqual(@as(usize, 11), fixture.calls);
+        }
+
+        test "provisioned routed searches keep the original role and both cancellation sources through group delivery" {
+            const Fixture = struct {
+                state: @import("../storage/hot_standby/public_gate_state.zig").State = .{},
+                primary: @import("../replication/hot_standby/primary.zig").Primary = undefined,
+                action: enum { replay, promote, absent, retry, deny, cancel, revoke } = .replay,
+                stopped: std.atomic.Value(bool) = .init(false),
+                revoked: bool = false,
+                calls: usize = 0,
+
+                fn check(raw: *const anyopaque) !void {
+                    const self: *const @This() = @ptrCast(@alignCast(raw));
+                    if (self.revoked) return error.Forbidden;
+                }
+
+                fn grant(raw: *anyopaque) !void {
+                    return check(raw);
+                }
+
+                fn complete(raw: *anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    switch (self.action) {
+                        .cancel => self.stopped.store(true, .release),
+                        .revoke => self.revoked = true,
+                        .replay => self.state.publishStandbyProgress(.{ .received_lsn = 8, .applied_lsn = 8, .safe_read_lsn = 8 }),
+                        .promote, .absent, .retry, .deny => {
+                            self.state.beginPromotion();
+                            self.state.publishPrimary(&self.primary, false);
+                            if (self.action == .retry) return error.ResidentDbRetryRequired;
+                            if (self.action == .deny) return error.RowPolicyDenied;
+                        },
+                    }
+                }
+
+                fn query(raw: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expect(req.derived_release == null);
+                    try complete(raw);
+                    if (self.action == .absent) return null;
+                    return .{ .json = try a.dupe(u8, "{}") };
+                }
+
+                fn routed(raw: *anyopaque, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, table: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+                    try std.testing.expectEqual(group, fence.route.group_id);
+                    if (fence.admission_cancellation.ptr != null) try std.testing.expect(req.cancellation != null);
+                    return query(raw, a, group, table, req, consistency);
+                }
+
+                fn search(raw: *anyopaque, a: std.mem.Allocator, _: metadata_api.CatalogRouteFence, _: u64, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?db_mod.types.SearchResult {
+                    try complete(raw);
+                    const hits = try a.alloc(db_mod.types.SearchHit, 1);
+                    errdefer a.free(hits);
+                    hits[0] = .{ .id = try a.dupe(u8, "hidden") };
+                    return .{ .alloc = a, .hits = hits, .total_hits = 1 };
+                }
+
+                fn preflight(raw: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency, _: u32) !?db_mod.RuntimePreflightSummary {
+                    try complete(raw);
+                    return try cloneRuntimePreflightSummary(a, .{ .result_refs = &.{"owned"} });
+                }
+
+                fn routedPreflight(raw: *anyopaque, a: std.mem.Allocator, _: metadata_api.CatalogRouteFence, group: u64, table: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) !?db_mod.RuntimePreflightSummary {
+                    return preflight(raw, a, group, table, req, consistency, max_work);
+                }
+
+                fn fragment(raw: *anyopaque, a: std.mem.Allocator, _: metadata_api.CatalogRouteFence, _: u64, _: []const u8, _: []const u8) !?query_api.QueryResponse {
+                    try complete(raw);
+                    return .{ .json = try a.dupe(u8, "{}") };
+                }
+            };
+            const a = std.testing.allocator;
+            var fixture = Fixture{};
+            fixture.state.configureStandby(.{ .received_lsn = 7, .applied_lsn = 7, .safe_read_lsn = 7 });
+            var source = ProvisionedTableReadSource.init("must-not-open", SingleGroupReadTestCatalog.iface(), raft_mod.read_gate.alreadyReadSafeBarrier());
+            _ = source.withHotStandbyReadGate(.{ .shared = &fixture.state });
+            _ = source.withLocalReadSource(.{ .ptr = &fixture, .vtable = &.{
+                .lookup = undefined,
+                .scan = undefined,
+                .query = undefined,
+                .query_group_local = Fixture.query,
+                .query_group_local_routed = Fixture.routed,
+                .search_result_group_local_routed = Fixture.search,
+                .preflight_query_group_local = Fixture.preflight,
+                .preflight_query_group_local_routed = Fixture.routedPreflight,
+                .text_stats_group_local_routed = Fixture.fragment,
+                .algebraic_partials_group_local_routed = Fixture.fragment,
+            } });
+            const coordinator = source.source();
+            var routed = coordinator;
+            routed.route_fence = try catalogRouteFenceForGroup(a, source.catalog, "docs", 7001, source.catalog.budget(null), null);
+            var stable = (try routed.textStatsGroupLocal(a, 7001, "docs", "{}")).?;
+            defer stable.deinit(a);
+            fixture.action = .promote;
+            try std.testing.expectError(error.HAReadRequiresPrimary, coordinator.queryGroupLocal(a, 7001, "docs", .{}, .stale));
+            // Primary reads still fail if another tenure of the same primary
+            // takes over. This includes misses and non-JSON result ownership.
+            try std.testing.expectError(error.HAReadRequiresPrimary, routed.searchResultGroupLocal(a, 7001, "docs", .{}, .read_index));
+            try std.testing.expectError(error.HAReadRequiresPrimary, routed.preflightQueryGroupLocal(a, 7001, "docs", .{}, .read_index, 1));
+            try std.testing.expectError(error.HAReadRequiresPrimary, coordinator.preflightQuery(a, "docs", .{}, .read_index, 1));
+            try std.testing.expectError(error.HAReadRequiresPrimary, routed.textStatsGroupLocal(a, 7001, "docs", "{}"));
+            try std.testing.expectError(error.HAReadRequiresPrimary, routed.algebraicPartialsGroupLocal(a, 7001, "docs", "{}"));
+            fixture.action = .absent;
+            try std.testing.expectError(error.HAReadRequiresPrimary, routed.queryGroupLocal(a, 7001, "docs", .{}, .read_index));
+            fixture.action = .retry;
+            try std.testing.expectError(error.HAReadRequiresPrimary, routed.queryGroupLocal(a, 7001, "docs", .{}, .read_index));
+            fixture.action = .deny;
+            try std.testing.expectError(error.RowPolicyDenied, routed.queryGroupLocal(a, 7001, "docs", .{}, .read_index));
+            try std.testing.expectEqual(@as(usize, 10), fixture.calls);
+
+            _ = source.withHotStandbyReadGate(null);
+            const req = db_mod.types.SearchRequest{ .cancellation = db_mod.types.CancellationToken.fromAtomic(&fixture.stopped) };
+            fixture.action = .cancel;
+            try std.testing.expectError(error.Cancelled, routed.searchResultGroupLocal(a, 7001, "docs", req, .read_index));
+            fixture.stopped.store(false, .release);
+            fixture.action = .revoke;
+            routed.route_fence.?.admission_cancellation = .{ .ptr = &fixture, .check_fn = Fixture.check };
+            try std.testing.expectError(error.Forbidden, routed.queryGroupLocal(a, 7001, "docs", req, .read_index));
+            fixture.revoked = false;
+            try std.testing.expectError(error.Forbidden, routed.algebraicPartialsGroupLocal(a, 7001, "docs", "{}"));
+            fixture.revoked = false;
+            try std.testing.expectError(error.Forbidden, coordinator.queryGroupLocal(a, 7001, "docs", .{
+                .derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&fixture, Fixture.grant),
+            }, .read_index));
+            try std.testing.expectEqual(@as(usize, 14), fixture.calls);
         }
 
         test "provisioned routed searches stop streaming document scans at standby revocation" {
