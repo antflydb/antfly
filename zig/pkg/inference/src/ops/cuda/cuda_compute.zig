@@ -106,6 +106,7 @@ const grouped_bf16_mod = @import("grouped_bf16_matmul.zig");
 const bf16_logit_heads_mod = @import("bf16_logit_heads.zig");
 const dense_bf16_tiles_mod = @import("dense_bf16_tiles.zig");
 const dense_q4_0_i8_tiles_mod = @import("dense_q4_0_i8_tiles.zig");
+const paged_causal_tiles_mod = @import("paged_causal_tiles.zig");
 const cublaslt_mod = @import("cublaslt.zig");
 const cudnn_sdpa_mod = @import("cudnn_sdpa.zig");
 const cuda_artifact = @import("artifact.zig");
@@ -4700,6 +4701,12 @@ pub const CudaCompute = struct {
     /// generative rerankers): one weight copy, and no projection left on the
     /// SIMT kernel for want of a packed copy.
     q8_packed_projections: bool = false,
+    /// Several-row projections over those weights take the int8 activation
+    /// tiles; false keeps the F16 tensor-core kernel (the dev CLI's
+    /// `--q8-tc` arm).
+    q8_i8_tiles: bool = true,
+    /// The first dense causal prefill on the tensor-core tiles is logged.
+    dense_causal_tiles_logged: bool = false,
     laya_optimizations: bool = false,
     laya_fusion: bool = false,
     /// Training retains many small gradients alongside large model tensors.
@@ -25017,7 +25024,7 @@ fn tryQ4_0I8Tiles(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: *cons
 /// than the F16 WMMA kernel: the input is quantized per 32-value block, as
 /// the GGUF q8_1 projections do.
 fn q8I8TilesEligible(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) bool {
-    if (rows < 2 or !q8PackedOnly(weight) or !dense_q4_0_i8_tiles_mod.supportsDevice(&self.ctx.info)) return false;
+    if (!self.q8_i8_tiles or rows < 2 or !q8PackedOnly(weight) or !dense_q4_0_i8_tiles_mod.supportsDevice(&self.ctx.info)) return false;
     return dense_q4_0_i8_tiles_mod.q8Accepts(rows, in_dim, out_dim, tcQuantBuffer(weight, .q8_0_hmma).?);
 }
 
@@ -33163,6 +33170,70 @@ fn launchDenseGqaRequest(self: *CudaCompute, request: *const kernels_mod.GqaAtte
     return self.kernels.launchGqaAttentionF32(&self.ctx, request);
 }
 
+/// Every dense causal prefill (each sequence's keys are its own rows from
+/// position zero; no mask, bias or window) at head width 128 or 256 takes the `lib/tile`
+/// tensor-core tiles (`prefill_attention.PagedCausal`) over token-major F16
+/// copies of K and V, one launch per sequence. The scalar kernel walks every
+/// key serially per query row.
+fn tryDenseCausalTiles(
+    self: *CudaCompute,
+    dst: buffer_mod.DeviceBuffer,
+    q: buffer_mod.DeviceBuffer,
+    k: buffer_mod.DeviceBuffer,
+    v: buffer_mod.DeviceBuffer,
+    batch: usize,
+    seq_len: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) !bool {
+    const tiles_mod = paged_causal_tiles_mod;
+    // Strict F32 sessions (qualified F32 attention) keep the F32 kernels, and
+    // an explicit prefill profile (`.off` or a required route) keeps its own.
+    if (self.strict_f32_weights or self.kernels.gqa_prefill_profile != .automatic or !self.kernels.paged_causal_tiles_enabled or !tiles_mod.supportsDevice(&self.ctx.info) or batch == 0 or seq_len < 16) return false;
+    if ((head_dim != 128 and head_dim != 256) or kv_heads == 0 or heads % kv_heads != 0) return false;
+    const group = heads / kv_heads;
+    if (group > 16 or !std.math.isPowerOfTwo(group)) return false;
+    if (self.kernels.paged_causal_tiles.needsPreparation(head_dim) and (self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active)) return false;
+    const kv_row = try checkedMul(kv_heads, head_dim);
+    const q_row = try checkedMul(heads, head_dim);
+    const kv_values = try checkedMul(try checkedMul(batch, seq_len), kv_row);
+    const half_bytes = try checkedMul(kv_values, @sizeOf(u16));
+    var staged = try allocOperationScratch(self, try checkedMul(half_bytes, 2));
+    defer releaseDeviceBuffer(self, &staged);
+    const keys = buffer_mod.DeviceBuffer{ .ptr = staged.ptr, .len = half_bytes };
+    const values = buffer_mod.DeviceBuffer{ .ptr = staged.ptr + half_bytes, .len = half_bytes };
+    try self.kernels.launchF32ToF16(&self.ctx, keys, k, kv_values);
+    try self.kernels.launchF32ToF16(&self.ctx, values, v, kv_values);
+    const sequence_q_bytes = try checkedMul(try checkedMul(seq_len, q_row), @sizeOf(f32));
+    const sequence_kv_bytes = try checkedMul(try checkedMul(seq_len, kv_row), @sizeOf(u16));
+    for (0..batch) |item| {
+        const request: tiles_mod.Request = .{
+            .output = .{ .ptr = dst.ptr + item * sequence_q_bytes, .len = sequence_q_bytes },
+            .query = .{ .ptr = q.ptr + item * sequence_q_bytes, .len = sequence_q_bytes },
+            .keys = .{ .ptr = keys.ptr + item * sequence_kv_bytes, .len = sequence_kv_bytes },
+            .values = .{ .ptr = values.ptr + item * sequence_kv_bytes, .len = sequence_kv_bytes },
+            .rows = seq_len,
+            .heads = heads,
+            .kv_heads = kv_heads,
+            .head_dim = head_dim,
+            .capacity = seq_len,
+            .query_start = 0,
+        };
+        // Offsets keep 16-byte alignment only for whole 8-value rows.
+        if (!tiles_mod.eligible(&request)) {
+            if (item == 0) return false;
+            return error.InvalidCudaState;
+        }
+        try self.kernels.paged_causal_tiles.launch(&self.ctx, &request);
+    }
+    if (!self.dense_causal_tiles_logged) {
+        self.dense_causal_tiles_logged = true;
+        std.log.info("cuda_dense_causal_tiles: status=active batch={d} seq_len={d} heads={d} kv_heads={d} head_dim={d}", .{ batch, seq_len, heads, kv_heads, head_dim });
+    }
+    return true;
+}
+
 fn gqaDenseAttention(
     ctx: *anyopaque,
     q_ct: CT,
@@ -33227,28 +33298,33 @@ fn gqaDenseAttention(
     else
         null;
 
-    const attention_launch = launchDenseGqaRequest(self, &.{
-        .dst = device,
-        .q = q_tensor.buffer,
-        .k = k_tensor.buffer,
-        .v = v_tensor.buffer,
-        .attn_or_mask = mask_device,
-        .bias = bias_buffer,
-        .batch = batch,
-        .q_seq_len = q_seq_len,
-        .kv_seq_len = kv_seq_len,
-        .num_heads = num_heads,
-        .num_kv_heads = num_kv_heads,
-        .head_dim = head_dim,
-        .query_position_offset = query_position_offset,
-        .kv_position_offset = kv_position_offset,
-        .sliding_window = sliding_window,
-        .total_sequence_len = mask_sequence_len,
-        .mask_len = mask_len,
-        .bias_mode = bias_mode,
-    }, step_scalars) catch |err| {
-        return err;
-    };
+    const dense_causal = step_scalars == null and mask_len == 0 and bias_mode == 0 and sliding_window == 0 and
+        kv_seq_len == q_seq_len and query_position_offset == 0 and kv_position_offset == 0;
+    const attention_launch = if (dense_causal and try tryDenseCausalTiles(self, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, batch, q_seq_len, num_heads, num_kv_heads, head_dim))
+        .prefill_paged_tiles
+    else
+        launchDenseGqaRequest(self, &.{
+            .dst = device,
+            .q = q_tensor.buffer,
+            .k = k_tensor.buffer,
+            .v = v_tensor.buffer,
+            .attn_or_mask = mask_device,
+            .bias = bias_buffer,
+            .batch = batch,
+            .q_seq_len = q_seq_len,
+            .kv_seq_len = kv_seq_len,
+            .num_heads = num_heads,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = head_dim,
+            .query_position_offset = query_position_offset,
+            .kv_position_offset = kv_position_offset,
+            .sliding_window = sliding_window,
+            .total_sequence_len = mask_sequence_len,
+            .mask_len = mask_len,
+            .bias_mode = bias_mode,
+        }, step_scalars) catch |err| {
+            return err;
+        };
     noteGqaAttentionLaunch(self, attention_launch, head_dim, q_seq_len);
     if (q_seq_len > 1) {
         const phase_kernel_id: []const u8 = switch (attention_launch) {
@@ -47432,10 +47508,23 @@ test "CUDA batched causal GQA prefill at head width 128 matches an F64 reference
     defer cb.free(kct);
     const vct = try cb.fromFloat32Shape(v, &.{ B * S, KH * D });
     defer cb.free(vct);
-    const output = try cb.gqaCausalAttention(qct, kct, vct, null, B, S, H, KH, D);
-    defer cb.free(output);
-    const actual = try cb.toFloat32(output, a);
-    defer a.free(actual);
+    // The D128 F32 tiled kernel (a strict F32 session), then the
+    // tensor-core tiles over F16 K/V.
+    for ([_]bool{ false, true }) |tiles| {
+        compute.strict_f32_weights = !tiles;
+        defer compute.strict_f32_weights = false;
+        const before = compute.stats.launch_attention_gqa_prefill_paged_tiles;
+        const output = try cb.gqaCausalAttention(qct, kct, vct, null, B, S, H, KH, D);
+        defer cb.free(output);
+        const actual = try cb.toFloat32(output, a);
+        defer a.free(actual);
+        if (tiles and paged_causal_tiles_mod.supportsDevice(&compute.ctx.info))
+            try std.testing.expectEqual(before + 1, compute.stats.launch_attention_gqa_prefill_paged_tiles);
+        try expectBatchedCausalGqaMatchesF64(q, k, v, actual, B, S, H, KH, D);
+    }
+}
+
+fn expectBatchedCausalGqaMatchesF64(q: []const f32, k: []const f32, v: []const f32, actual: []const f32, comptime B: usize, comptime S: usize, comptime H: usize, comptime KH: usize, comptime D: usize) !void {
     var worst: f64 = 0;
     for (0..B) |b| for (0..S) |row| for (0..H) |h| {
         const kv = h / (H / KH);
@@ -47458,7 +47547,7 @@ test "CUDA batched causal GQA prefill at head width 128 matches an F64 reference
             worst = @max(worst, @abs(value - actual[((b * S + row) * H + h) * D + d]));
         }
     };
-    // BF16 tensor-core products on SM 12.1, F32 elsewhere.
+    // F16 K/V and probabilities on the tensor-core tiles, F32 elsewhere.
     try std.testing.expect(worst < 2e-2);
 }
 
