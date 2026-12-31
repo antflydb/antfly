@@ -1235,10 +1235,6 @@ pub const NativePrograms = struct {
     records: [8]NativeProgramRecord = @splat(.{}),
     count: u8 = 0,
     unrecorded_calls: u64 = 0,
-    fallback_no_prepared_native_program: u64 = 0,
-    fallback_unsupported_call: u64 = 0,
-    fallback_begin_call_declined: u64 = 0,
-    last_begin_call_error: FailureText = .{},
 };
 /// One copied sample from the latest actually entered authored Call. Frame
 /// counters include its acquisition/cold preparation and run, before close.
@@ -1336,44 +1332,6 @@ test "Native authored Call records are bounded copied invocation values and disa
     for (0..12) |i| nativeProgram(.{ .identity = i + 100, .entered = true, .returned = true, .selected_steps = 1, .selected_pairs = 0, .assigned_dispatches = 1 });
     try a.expectEqual(@as(u8, 8), outer.native_programs.count);
     try a.expect(outer.native_programs.unrecorded_calls > 0);
-}
-
-pub const NativeProgramFallback = enum { no_prepared_native_program, unsupported_call, begin_call_declined };
-pub inline fn nativeProgramFallback(reason: NativeProgramFallback, failure: ?anyerror) void {
-    if (active_kernels == null) return;
-    nativeProgramFallbackEnabled(reason, failure);
-}
-noinline fn nativeProgramFallbackEnabled(reason: NativeProgramFallback, failure: ?anyerror) void {
-    var cursor = active_kernels;
-    while (cursor) |scope| : (cursor = scope.previous) {
-        const out = &scope.native_programs;
-        switch (reason) {
-            .no_prepared_native_program => out.fallback_no_prepared_native_program +|= 1,
-            .unsupported_call => out.fallback_unsupported_call +|= 1,
-            .begin_call_declined => {
-                out.fallback_begin_call_declined +|= 1;
-                if (failure) |err| out.last_begin_call_error = FailureText.init(@errorName(err));
-            },
-        }
-    }
-}
-
-test "Native legacy selection reasons stay factual copied and disabled without constructor attribution" {
-    const t = @import("std").testing;
-    try t.expect(!kernelEnabled());
-    nativeProgramFallback(.no_prepared_native_program, null);
-    var scope = KernelScope{};
-    scope.begin();
-    defer _ = scope.finish();
-    nativeProgramFallback(.no_prepared_native_program, null);
-    nativeProgramFallback(.unsupported_call, null);
-    nativeProgramFallback(.begin_call_declined, error.AuthoredPagedWriteRequiresExclusiveBlock);
-    const copied = scope.native_programs;
-    scope.native_programs = .{};
-    try t.expectEqual(@as(u64, 1), copied.fallback_no_prepared_native_program);
-    try t.expectEqual(@as(u64, 1), copied.fallback_unsupported_call);
-    try t.expectEqual(@as(u64, 1), copied.fallback_begin_call_declined);
-    try t.expectEqual(@as(u8, 0), copied.count);
 }
 
 test "Native Call address reuse never combines different selected static program metadata" {

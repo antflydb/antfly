@@ -24089,3 +24089,204 @@ architecture capture", "planned prompt chunks", "plain steps after a
 speculative", "decode state reserves KV ahead" and "CUDA prefill KV
 reservation".
 
+## Native CPU kernels, round 6, 2026-12-31
+
+wolfspider M4 Max CPU (10 performance and 4 efficiency cores), ReleaseFast
+pruned dev CLI (`-Ddev-architectures=gpt`), arms interleaved under
+wolf-fifo and the timing slot, 64 generated tokens, second warm pass.
+llama.cpp is `llama-server -ngl 0 --device none -c 20000` (10 threads) in
+the same session. Every number of ours is the planned route
+(`NativeGenerationPipeline`, the dev CLI default). Base is plan-2106
+c20865ab58, hB is round 5's head (4a71976325), h2 is a7cecacc58 (the
+pool fixes), h3 is 15fcaa53e7 (h2 plus Q5_K on the GGUF-block program).
+
+### Short-prompt prefill regression: plans wider than the pool
+
+Qwen3 0.6B short prefill went 25 ms (base) -> 34 ms (hB). Most of it came
+from the round 5 pool change. `max_workers` went from 8 to 16 on macOS,
+while the pool itself was sized from the performance cores (10 workers).
+The quantized plans (`chooseQuantLinearParallelPlan`,
+`chooseQuantLinearColumnParallelPlan`, `chooseActivationQuantParallelPlan`)
+sized themselves from `std.Thread.getCpuCount()` (14) and capped at
+`max_workers`. A 24-row prefill therefore split its Q8_K activation
+quantization into 14 jobs (`ANTFLY_QUANT_PARALLEL_DEBUG`: 168 calls per
+pass). The spinning pool refuses batches larger than its helpers, so each
+of those calls fell back to the caller's parked Io group. Before the
+change, 8 jobs fitted the 7 helpers.
+
+Measured on hB with `ANTFLY_QUANT_PARALLEL_WORKERS`, 10 runs each:
+default 34 ms, 10 workers 26, 8 workers 29, 4 workers 47, 1 worker 143.
+
+Fixes:
+
+- The three plans size from `linalg.pool.cachedCpuCount()`: the pool's
+  budget, which covers performance cores, cgroup limits and
+  `ANTFLY_INFERENCE_CPU_THREADS`. Row and column splits write disjoint
+  outputs, so results do not change.
+- The spinning pool no longer refuses a batch larger than its helpers.
+  Such a batch is claimed through a counter until it is exhausted. A batch
+  that fits keeps fixed assignment (helper `i` runs job `i`, the caller
+  runs the last). A first version claimed every batch through the counter
+  and cost short decode 4% (256 against 267 tok/s). The counter and the
+  generation word sit on their own cache lines. Test: "spinning pool runs
+  batches larger than the pool once per job".
+- `ANTFLY_INFERENCE_CPU_THREADS` accepts up to `max_workers` (16) on macOS.
+- Bounding activation-quantization workers by work (16 K values each) was
+  tried and reverted: 27 ms against 26 with the split over every worker.
+
+The remaining 1-2 ms against base is a cost of the GGUF-block program
+(`KRawQ8K`). Each call widens its weights into SMMLA pair operands
+(`buildPair`). At 24 rows that is amortized over only 12 row pairs, and
+it is about a third of the projection time. Base avoided it for Qwen3's
+Q6_K matrices by reading the widened F32 copies that round 5 deleted (2.5
+GB). Closing it means repacking once at load into an interleaved layout
+that replaces the GGUF blocks, as llama.cpp's CPU repack does, and having
+both the one-row and the row-pair programs read that layout. Not done.
+
+### Q5_K: the GGUF-block program, no prepared copies
+
+Planned Qwen3 0.6B Q5_K ran at 23 tok/s decode and 4.4 GiB peak for a
+0.52 GB checkpoint. Q5_K still built its prepared copies (row-major blocks
+and 4-, 8- and 16-column panels). Its one-row projections are not in
+`singleRowPackedKColumns` (Q4_K and Q6_K only), so they ran on one core.
+They also used F32 activations: their output matched the PyTorch F32
+forward to 1e-4.
+
+`Q4Q5KRawFormat(high_bit)` now serves both Q4_K (144-byte blocks) and
+Q5_K (176-byte blocks). It uses the same scales, minimums and per-block
+program, and adds Q5_K's fifth bit from `qh` (bit `s` of byte `l`, as
+llama.cpp's `dequantize_row_q5_K`). `kReadsGgufBlocks` admits Q5_K on ARM,
+so no prepared copy is built, and one-row decode splits panels across the
+pool. Test: "K-quant GGUF-block q8_K rows match their one-row form and
+llama.cpp's product", now covering Q5_K.
+
+Qualification: first-token top-100 TVD on 12 raw prompts (`n3prompts`,
+`n4prompts` p00-p05, 250 to 5,121 tokens) against an independent PyTorch
+F32 forward over the dequantized GGUF weights (`n6ref.py`, which is
+`n4ref.py` with unit leading dimensions squeezed), and against llama.cpp.
+
+| Qwen3 0.6B Q5_K (pure) | mean TVD to PyTorch F32 | mean TVD to llama.cpp | top-1 equal to F32 |
+|---|---|---|---|
+| old (prepared panels, F32 activations) | 0.0000 | 0.1082 | 12 / 12 |
+| new (GGUF blocks, Q8_K activations) | 0.0981 | 0.1314 | 10 / 12 |
+| llama.cpp | 0.1082 | | 10 / 12 |
+
+New minus llama.cpp distance to F32: -0.0101 ± 0.0791, closer on 7 of 12.
+The new route trades the old route's F32-activation exactness for
+llama.cpp's arithmetic class, like our Q4_K and Q6_K routes.
+`--f32-activations` keeps the exact form.
+
+| Qwen3 0.6B | Prefill ms h2 / h3 / llama.cpp | Decode tok/s h2 / h3 / llama.cpp | Peak RSS GiB h2 / h3 |
+|---|---|---|---|
+| Q5_K pure, short (23) | 379 / 27 / 20-22 | 23.4 / 258 / 299-308 | 4.44 / 0.53 |
+| Q5_K pure, ~1k | 3,703 / 802 / 896-900 | 21.5 / 145.8 / 135-137 | 4.45 / 1.05 |
+| Q5_K pure, ~3k | 10,799 / 2,898 / 3,463-3,476 | 18.2 / 63.2 / 56-59 | 5.45 / 1.61 |
+| Q5_K_M, short | 311 / 29 / 20-22 | 32.5 / 229 / 299-305 | 3.37 / 0.57 |
+| Q5_K_M, ~1k | 3,239 / 782 / 897-902 | 31.4 / 145.5 / 136 | 3.82 / 1.06 |
+| Q5_K_M, ~3k | 9,689 / 2,856 / 3,468-3,476 | 24.5 / 63.1 / 58-59 | 4.05 / 1.85 |
+
+Q4_K_M token ids are identical between h2 and h3, as are prefill and decode.
+
+### The authored native decoder program is deleted
+
+`execution/native_decoder_program.zig` (2,551 lines) was reachable only
+through the live whole-model executor (`live_model_executor.zig`, with
+native and F32 KV). On native, nothing in the server or the dev CLI builds
+that executor; only `bench/unified_execution.zig` (`runDecoder`) and tests
+do. The server and the dev CLI run `NativeGenerationPipeline`, whose
+decoder never set `native_program`.
+
+Planned (dev CLI) against authored (bench `runDecoder`: prompt plus 64
+decode steps, logits copied each step) on the same session, Qwen3 0.6B,
+total ms for prompt plus 64 tokens. The bench uses synthetic token ids, so
+the totals compare cost, not outputs.
+
+| Format | short: authored / planned | ~1k: authored / planned |
+|---|---|---|
+| F32 | 1,253 / 1,343 | 2,103 / 2,003 |
+| Q8_0 | 267 / 378 | 1,415 / 1,291 |
+| Q5_K (old prepared route) | 2,968 / 3,134 | 6,689 / 6,707 |
+| Q4_K_M (authored declines; eager) | 283 / 265 | 1,621 / 1,215 |
+
+The authored program is bit-identical to the eager decoder by
+construction (its "original parity" tests). At short prompts planned took
+7% (F32) and 42% (Q8_0) longer; at 1k planned was faster. With Q5_K on the
+GGUF-block program (above), Q5_K is now declined by the authored program
+and planned is 11x faster. Planned short Q8_0 prefill (153 ms for 23
+tokens, against 26 for Q4_K_M) is the gap to close next. The bench's
+chunked-prefill check fails (`ChunkedPrefillOutputChanged`) at 1k for Q8_0,
+Q5_K_M and Q4_K_M on the live executor. That is the eager route, not
+planned.
+
+Deleted: the program, its definition template slot (`session_decoder`),
+the live executor's preparation, statistics and construction reports, the
+decoder runtime's `native_program` hook, the legacy-fallback counters
+(`nativeProgramFallback`), the 44 tests in the file, 16 in
+`architecture_session.zig` and 3 elsewhere. The one-layer F32 fixture that the
+prompt-lookup tests use moved to `execution/decoder_test_fixture.zig`.
+
+Still left after the deletion (dead but compiled lazily):
+- the `Authored*` source-query helpers in `native_compute.zig`;
+- `runtime_observation.NativePrograms` and `NativeProgramBank`;
+- the native program call storage in `physical_buffers.zig`.
+
+### Server native decode is eager by default
+
+On native, a non-streaming server request without a prompt cache runs
+with `execution_lock` set (`canIsolateGeneration`). `plainKvEnabled` then
+sees no turn-taking: only Metal with a scheduler lease counts. Such a
+request therefore decodes eagerly (`gpt_arch.forward`), a non-plan path,
+unless `ANTFLY_GPT_PLAIN_KV=1`. Streaming and prompt-cache requests take
+planned steps. Routing native server requests to planned steps under the
+scheduler's turn is still to do. It decides whether the eager decoder can
+be deleted.
+
+### Timings (two interleaved rounds, same session)
+
+Qwen3 0.6B Q4_K_M:
+
+| Prompt | Prefill ms base / hB / h2 / llama.cpp | Decode tok/s base / hB / h2 / llama.cpp | Peak RSS GiB base / hB / h2 / llama-server |
+|---|---|---|---|
+| short (23) | 24-25 / 33-34 / 26 / 16.8 | 256-257 / 261-263 / 266.7 / 335-339 | 3.35 / 0.53 / 0.52-0.84 / 3.1 |
+| ~1k | 951-954 / 800-804 / 783-784 / 799-802 | 102.7-103.1 / 147.1-147.5 / 148.5-148.8 / 140-142 | 3.88-4.30 / 1.02 / 1.01-1.02 |
+| ~3k | 3,615-3,623 / 2,876-2,877 / 2,842-2,849 / 3,168-3,177 | 40.6-40.7 / 63.2-63.4 / 63.6 / 59.1-59.5 | 5.32 / 1.81 / 1.80-1.81 |
+
+Gemma 4 E2B Q4_0:
+
+| Prompt | Prefill ms base / hB / h2 / llama.cpp | Decode tok/s base / hB / h2 / llama.cpp | Peak RSS GiB base / hB / h2 |
+|---|---|---|---|
+| short (31) | 99 / 53 / 53 / 29-31 | 92.6-92.8 / 98.8-99.1 / 98.9-99.1 / 128 | 1.64 / 1.61-1.62 / 1.62 |
+| ~1k | 1,068-1,070 / 716-718 / 714-720 / 599-609 | 77.7-77.8 / 78.6-78.7 / 79.1-79.5 / 112 | 2.36 / 1.94 / 1.93-2.07 |
+| ~3k | 3,107-3,114 / 2,116-2,128 / 2,110-2,115 / 1,927-1,935 | 67.2-67.4 / 68.9-69.3 / 69.6-69.7 / 97-98 | 3.05-3.14 / 2.62-2.63 / 2.76 |
+
+Token ids for h2 are identical to hB for both models. E2B ~3k peak RSS
+was 2.76 GiB for h2 against 2.62-2.63 for hB in both rounds. Not
+investigated.
+
+Filtered tests:
+- h2 tree, Debug `-Dtest-architectures=gpt`, filters "pool", "spinning",
+  "dispatchJobs", "quant linear parallel", "small-row quant", "K-quant
+  GGUF-block", "Q4_0", "paged decode", "native dense decoders": 199
+  selected, 164 passed, 35 skipped, 0 failed.
+- Deletion tree (dabcca5401), filters "K-quant", "Q4_K", "Q5_K", "Q6_K",
+  "Q4_0", "paged decode", "prompt lookup", "live", "session decoder",
+  "physical decoder", "decoder storage", "native dense decoders", "Qwen3",
+  "pool", "spinning", "dispatchJobs", "quant linear parallel", "small-row
+  quant", "Native Call", "authored", "Whisper constructor", "Native
+  Whisper late": 546 selected, 453 passed, 92 skipped. The one failure is
+  "actual candidate Laya refinement retires first numerical bank while
+  original output floor remains live". It hits `ArchitectureNotBuilt`
+  (modern_bert) because the binary is pruned to gpt, and it is unrelated.
+- `zig build check -Dstrip=true` passed with and without `-Dcuda=true`.
+
+### Not done
+
+- Short Qwen3 prefill is 26 ms against base's 24-25 and llama.cpp's 17;
+  this needs the load-time repack described above.
+- Qwen3 short decode is 267 tok/s against 338, and E2B decode is 1.3-1.4x
+  behind llama.cpp. Neither was profiled this round.
+- Planned F32 and Q8_0 short prompts trail the deleted authored program
+  (Q8_0 short prefill 153 ms).
+- Native server decode is eager by default (above).
+- Tasks 3-4 (Whisper F16/BF16 encoder weights; Gemma 4 vision tower and
+  Qwen3 reranker planned defaults) were not started.

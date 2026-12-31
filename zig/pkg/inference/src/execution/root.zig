@@ -44,7 +44,6 @@ pub const decode_batch = @import("decode_batch.zig");
 pub const decoder_work = @import("decoder_work.zig");
 pub const decoder_step_executor = @import("decoder_step_executor.zig");
 pub const decoder_forward = @import("decoder_forward.zig");
-pub const native_decoder_program = @import("native_decoder_program.zig");
 pub const decoder_storage = @import("decoder_storage.zig");
 pub const sequence_pool = @import("sequence_pool.zig");
 pub const text_inputs = @import("text_inputs.zig");
@@ -89,7 +88,6 @@ test {
     _ = @import("../architectures/frontends/marker_classifier.zig");
     _ = @import("../backends/compute_factory.zig");
     _ = @import("decoder_forward.zig");
-    _ = @import("native_decoder_program.zig");
     _ = @import("decoder_storage.zig");
     _ = @import("executable.zig");
     _ = @import("diagnostics.zig");
