@@ -6463,6 +6463,8 @@ pub const DB = struct {
         resource_manager: ?*resource_manager_mod.ResourceManager,
     ) !void {
         const async_resources = self.core.asyncResources();
+        if (self.start_index_workers and self.start_independent_maintenance)
+            async_resources.index_manager.vector_block_checkpoint_wake = .{ .ptr = self.local_execution, .notify = wakeSourceCheckpoint };
         // Register the cleanup destination once, before the first job. A
         // retry callback can otherwise read this pair concurrently with a
         // second retirement scheduling another pass.
@@ -32542,6 +32544,7 @@ pub const DB = struct {
             capture_target_sequence,
             cancellation,
             selected_indexes,
+            if (backup_seal_only) @import("native_backup_seal.zig").wal_budget_bytes else null,
         );
         defer generated_checkpoints.deinit();
         const generated_metadata_pin_root = try std.fmt.allocPrint(self.alloc, "{s}/.generated-metadata-pin", .{staging_root});
@@ -32568,7 +32571,10 @@ pub const DB = struct {
             const vector_root = try std.fs.path.join(self.alloc, &.{ staging_root, "source-vectors" });
             defer self.alloc.free(vector_root);
             var remaining_wal = seal.wal_budget_bytes - wal_bytes;
-            vector_bytes = try source.sealQuerySnapshot(io, vector_root, &remaining_wal, cancellation);
+            vector_bytes = source.sealQuerySnapshot(io, vector_root, &remaining_wal, cancellation) catch |err| switch (err) {
+                error.QueryCandidateBudgetExceeded => return if (backup_seal_only) error.BackupSealWalBudgetExceeded else err,
+                else => return err,
+            };
         };
         if (seal_only) {
             if (wal_bytes > seal.wal_budget_bytes) return error.BackupSealWalBudgetExceeded;
@@ -51398,6 +51404,13 @@ pub const DB = struct {
             .source_checkpoint => {
                 if (independentSourceRecoveryCancelled(self)) return false;
                 if (self.local_execution.source_vectors.load(.acquire)) |source| try source.checkpointMaintenance();
+                if (self.core.index_manager.vectorBlockCheckpointPending() and !independentSourceRecoveryCancelled(self)) {
+                    const previous = self.core.index_manager.vector_block_publication_revision.load(.acquire);
+                    defer DB.refreshPublishedVectors(self.async_context, previous);
+                    var lease = self.tryAcquireIndexCatalogReadLease() orelse return false;
+                    defer lease.release();
+                    _ = try self.core.index_manager.checkpointVectorBlockWalOnline();
+                }
                 return false;
             },
             .source_consolidation => {
@@ -51500,7 +51513,8 @@ pub const DB = struct {
             .columns = self.relational_column_maintenance.pending.load(.acquire) and !self.relational_column_maintenance.backing_off.load(.acquire),
             .row_heap = self.core.store.row_heap_collection_pending.load(.acquire),
             .scan_pause_ns = if (source) |value| value.activeScanPauseNs() else null,
-            .background_checkpoint = if (source) |value| !independentSourceRecoveryCancelled(self) and value.checkpointPending() else false,
+            .background_checkpoint = !independentSourceRecoveryCancelled(self) and
+                (self.core.index_manager.vectorBlockCheckpointPending() or (if (source) |value| value.checkpointPending() else false)),
         };
     }
 
@@ -210038,6 +210052,25 @@ test "source vector sealed backup retains exact payloads across writes and porta
     defer source.close();
     try source.addIndex(.{ .name = "model", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"external\":true}" });
     try source.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"text\":\"before\",\"_embeddings\":{\"model\":[1,0,0]}}" }}, .sync_level = .full_index });
+    // Exercise the actual pin and hardlink paths with an exhausted
+    // aggregate copy budget. A later cohort must still open these files.
+    {
+        const pin_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/zero-budget-pin", .{tmp.sub_path});
+        defer a.free(pin_root);
+        const sealed = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/zero-budget-indexes", .{tmp.sub_path});
+        defer a.free(sealed);
+        var checkpoints = try source.core.index_manager.pinSelectedNativeBackupCheckpoints(
+            std.testing.io,
+            pin_root,
+            source.core.nextDerivedSequence(),
+            .none,
+            null,
+            0,
+        );
+        defer checkpoints.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try checkpoints.walPrefixBytes());
+        try std.testing.expect(try checkpoints.seal(std.testing.io, sealed, .none, 0) > 0);
+    }
     const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "doc", "model");
     defer a.free(key);
     // Retention must not depend on fitting a still-active vector WAL into

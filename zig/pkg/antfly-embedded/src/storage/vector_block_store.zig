@@ -776,6 +776,16 @@ pub const Store = struct {
         return self.wal_has_mutations and self.wal_committed_bytes >= wal_checkpoint_bytes;
     }
 
+    /// Retain headroom for concurrent appends if maintenance falls behind.
+    pub fn walNeedsBackpressure(self: *const Store) bool {
+        return self.wal_has_mutations and self.wal_committed_bytes >= 2 * wal_checkpoint_bytes;
+    }
+
+    pub fn walExtentPressure(self: *const Store) bool {
+        const manifest = self.manifest orelse return false;
+        return self.wal_has_mutations and manifest.sealed_wals.count + 1 >= vector_manifest.wal_extents.max_extents;
+    }
+
     pub fn checkpointedThrough(self: *const Store) u64 {
         return self.segment_covered_source_sequence;
     }

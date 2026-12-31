@@ -1600,6 +1600,7 @@ pub const IndexManager = struct {
     // detached checkpoint construction.
     native_backup_pin_mu: std.atomic.Mutex = .unlocked,
     vector_block_build_mu: std.atomic.Mutex = .unlocked,
+    vector_block_checkpoint_wake: ?source_payload_store_mod.Store.CheckpointWake = null,
     idle_wal_mu: std.atomic.Mutex = .unlocked,
     idle_posting_cursor: usize = 0,
     // A snapshot builder writes its reserved immutable generation without
@@ -5804,6 +5805,13 @@ pub const IndexManager = struct {
     }
 
     fn installVectorBlockGeneration(self: *IndexManager, generation: *SharedVectorBlockGeneration) void {
+        self.prepareVectorBlockResidency(generation);
+        self.lockAtomicWithBackoff(&self.native_backup_pin_mu);
+        defer self.native_backup_pin_mu.unlock();
+        self.installVectorBlockGenerationLocked(generation);
+    }
+
+    fn prepareVectorBlockResidency(self: *IndexManager, generation: *SharedVectorBlockGeneration) void {
         generation.opened.resource_manager = self.resource_manager;
         if (self.resource_manager) |manager| generation.opened.attachServingMemory(manager);
         if (generation.opened.external_payloads) |source| if (self.resource_manager) |resources| {
@@ -5823,8 +5831,9 @@ pub const IndexManager = struct {
                 ) catch null;
             }
         };
-        self.lockAtomicWithBackoff(&self.native_backup_pin_mu);
-        defer self.native_backup_pin_mu.unlock();
+    }
+
+    fn installVectorBlockGenerationLocked(self: *IndexManager, generation: *SharedVectorBlockGeneration) void {
         self.lockAtomicWithBackoff(&self.vector_block_generation_mu);
         const previous = self.vector_block_generation;
         self.vector_block_generation = generation;
@@ -5871,8 +5880,15 @@ pub const IndexManager = struct {
     /// successor before CURRENT changes the append target; old query leases
     /// keep their persistent vector-WAL view without replay or payload copies.
     fn sealVectorBlockWal(self: *IndexManager) !void {
-        const current = self.acquireVectorBlockGeneration() orelse return;
-        defer current.release();
+        self.lockAtomicWithBackoff(&self.native_backup_pin_mu);
+        defer self.native_backup_pin_mu.unlock();
+        if (self.vector_block_generation) |current| _ = try self.sealVectorBlockWalLocked(current);
+    }
+
+    // Both the backup pin and vector writer are held. Only CURRENT's live
+    // generation can give up its append target, never a query's older lease.
+    fn sealVectorBlockWalLocked(self: *IndexManager, current: *SharedVectorBlockGeneration) !bool {
+        std.debug.assert(self.vector_block_generation == current);
         var opened = try current.opened.clone(self.alloc);
         var owned = true;
         defer if (owned) opened.deinit();
@@ -5881,12 +5897,41 @@ pub const IndexManager = struct {
         var installed = false;
         defer if (!installed) generation.release();
         const sealed = generation.opened.store.sealWal() catch |err| {
-            if (generation.opened.store.poisoned) self.clearVectorBlockGeneration();
+            if (generation.opened.store.poisoned) self.clearVectorBlockGenerationLocked();
             return err;
         };
-        if (!sealed) return;
-        self.installVectorBlockGeneration(generation);
+        if (!sealed) return false;
+        self.prepareVectorBlockResidency(generation);
+        self.installVectorBlockGenerationLocked(generation);
         installed = true;
+        return true;
+    }
+
+    /// Native posting generations and primary/source vectors are independently
+    /// complete. Omit the entire optional accelerator if its writer is busy or
+    /// its extent list is full. Never copy or hardlink a mutable oversized WAL.
+    fn backupVectorGenerationLocked(self: *IndexManager, target: u64, budget: ?u64) !?*SharedVectorBlockGeneration {
+        const current = self.vector_block_generation orelse return null;
+        const store = &current.opened.store;
+        if (store.covered_source_sequence != target or self.vector_block_projection_dirty.load(.acquire)) return null;
+        if (budget) |limit| {
+            const manifest = store.manifest orelse return null;
+            const active = store.wal_committed_bytes - try manifest.sealed_wals.bytes();
+            const oversized = active > limit or if (store.directoryScope() != null) wire: {
+                const path = try vector_block_store_mod.checkpointWalPathAlloc(self.alloc, store.root_dir, store.wal_generation);
+                defer self.alloc.free(path);
+                break :wire try store.activeWalWireBytes(path, active) > limit;
+            } else false;
+            if (oversized) {
+                // The normal order is build -> pin. Never wait in reverse.
+                if (!self.vector_block_build_mu.tryLock()) return null;
+                defer self.vector_block_build_mu.unlock();
+                if (self.vector_block_base_staging.load(.acquire) or !try self.sealVectorBlockWalLocked(current)) return null;
+            }
+        }
+        const result = self.vector_block_generation orelse return null;
+        result.retain();
+        return result;
     }
 
     pub fn clearVectorBlockGenerationForTest(self: *IndexManager) void {
@@ -6071,7 +6116,15 @@ pub const IndexManager = struct {
         else
             0;
         const fixture_cut = fixture_limit != 0 and opened.store.wal_committed_bytes >= fixture_limit;
-        if (!self.vector_block_base_staging.load(.acquire) and try opened.checkpointWalToDelta(fixture_cut)) {
+        // Workerless writers retain the normal checkpoint watermark. Give
+        // independent maintenance one more run of overlap before backpressure.
+        const inline_checkpoint = if (self.vector_block_checkpoint_wake == null)
+            opened.store.shouldCheckpointWal()
+        else
+            opened.store.walNeedsBackpressure();
+        if ((fixture_cut or inline_checkpoint) and
+            !self.vector_block_base_staging.load(.acquire) and try opened.checkpointWalToDelta(true))
+        {
             // Publication rotated WAL and CURRENT. Reopen so the installed
             // query lease owns exactly the new sparse generation rather than
             // the pre-checkpoint mmap/WAL view retained by the builder.
@@ -6100,8 +6153,10 @@ pub const IndexManager = struct {
         generation.* = .{ .alloc = self.alloc, .opened = opened, .source_snapshot = source_snapshot };
         if (generation.source_snapshot) |*snapshot| generation.opened.external_payloads = snapshot;
         opened_owned = false;
+        const wake_checkpoint = opened.store.shouldCheckpointWal() and !current.opened.store.shouldCheckpointWal();
         self.installVectorBlockGeneration(generation);
         self.vector_block_projection_dirty.store(false, .release);
+        if (wake_checkpoint) if (self.vector_block_checkpoint_wake) |wake| wake.notify(wake.ptr);
         return true;
     }
 
@@ -6115,24 +6170,48 @@ pub const IndexManager = struct {
         entry: *DenseIndex,
         covered_source_sequence: u64,
     ) !bool {
-        if (self.vector_block_storage == null) return false;
-        if (self.vector_block_base_staging.load(.acquire)) return false;
-        self.lockAtomicWithBackoff(&self.vector_block_build_mu);
+        return self.publishNativeVectorPrefix(.{ .base = .{ .entry = entry, .sequence = covered_source_sequence } });
+    }
+
+    pub fn vectorBlockCheckpointPending(self: *IndexManager) bool {
+        if (self.vector_block_projection_dirty.load(.acquire) or self.vector_block_base_staging.load(.acquire)) return false;
+        const current = self.acquireVectorBlockGeneration() orelse return false;
+        defer current.release();
+        const store = &current.opened.store;
+        return store.shouldCheckpointWal() or store.walExtentPressure();
+    }
+
+    pub fn checkpointVectorBlockWalOnline(self: *IndexManager) !bool {
+        return self.publishNativeVectorPrefix(.{ .delta = .{} });
+    }
+
+    const NativeVectorPublication = union(enum) { base: struct { entry: *DenseIndex, sequence: u64 }, delta: struct { force: bool = false } };
+
+    /// Reserve a single generation, seal its prefix, and build off the write
+    /// path. A delta preserves the entire base and the same source watermark.
+    fn publishNativeVectorPrefix(self: *IndexManager, mode: NativeVectorPublication) !bool {
+        if (self.vector_block_storage == null or self.vector_block_base_staging.load(.acquire)) return false;
+        if (mode == .base) {
+            self.lockAtomicWithBackoff(&self.vector_block_build_mu);
+        } else if (!self.vector_block_build_mu.tryLock()) return false;
         var locked = true;
         defer if (locked) self.vector_block_build_mu.unlock();
         if (self.vector_block_base_staging.swap(true, .acq_rel)) return false;
         defer self.vector_block_base_staging.store(false, .release);
-
         if (self.vector_block_projection_dirty.load(.acquire)) return false;
         var current = self.acquireVectorBlockGeneration() orelse return false;
         defer current.release();
-        // This operation creates the preferred shard layout. Requiring that
-        // layout here makes the native initial-load path unreachable and
-        // falls back to a full primary-LSM artifact scan. Exact precision and
-        // source coverage are the safe admission proof; cardinality is
-        // certified again on the compacted base before installation.
-        if (!vectorBlockGenerationExactAtSequence(current, covered_source_sequence)) return false;
-        if (current.opened.baseOnlyVectorCount() != null) return false;
+        const store = &current.opened.store;
+        const covered_source_sequence = store.covered_source_sequence;
+        switch (mode) {
+            .base => {
+                // Exact coverage is enough. This operation creates the preferred
+                // layout, so requiring it here would force a primary-LSM scan.
+                if (!vectorBlockGenerationExactAtSequence(current, mode.base.sequence)) return false;
+                if (current.opened.baseOnlyVectorCount() != null) return false;
+            },
+            .delta => if (!mode.delta.force and !store.shouldCheckpointWal() and !store.walExtentPressure()) return false,
+        }
         try self.sealVectorBlockWal();
         const sealed_current = self.acquireVectorBlockGeneration() orelse return error.VectorBlockStoreRequiresReopen;
         current.release();
@@ -6153,12 +6232,21 @@ pub const IndexManager = struct {
         var opened = try current.opened.clone(build_alloc);
         defer opened.deinit();
         if (builtin.is_test) if (test_before_vector_block_primary_snapshot_build) |hook| try hook.call(hook.ctx);
-        var build = (try opened.stageDeltasToBaseCancellable(
-            (vector_block_store_mod.BaseBuildOptions{}).shard_count,
-            (vector_block_store_mod.BaseBuildOptions{}).spool_buffer_bytes,
-            if (self.resource_manager) |manager| .fromAtomic(&manager.physical_maintenance_stopping) else .none,
-        )) orelse return false;
-        defer build.deinit();
+        var delta: ?vector_block_store_mod.StagedWalCheckpoint = null;
+        defer if (delta) |*checkpoint| checkpoint.deinit();
+        var base: ?vector_block_store_mod.StagedBaseBuild = null;
+        defer if (base) |*staged| staged.deinit();
+        const build = if (mode == .base) blk: {
+            base = (try opened.stageDeltasToBaseCancellable(
+                (vector_block_store_mod.BaseBuildOptions{}).shard_count,
+                (vector_block_store_mod.BaseBuildOptions{}).spool_buffer_bytes,
+                if (self.resource_manager) |manager| .fromAtomic(&manager.physical_maintenance_stopping) else .none,
+            )) orelse return false;
+            break :blk &base.?;
+        } else blk: {
+            delta = (try opened.stageWalToDeltaWithPolicy(true, false)) orelse return false;
+            break :blk &delta.?.build;
+        };
 
         // Reuse the staged corpus across bounded optimistic retries. Only the
         // committed suffix and replacement reader metadata need preparation
@@ -6173,16 +6261,19 @@ pub const IndexManager = struct {
                 if (latest >= build.generation) build.disarmCleanup();
                 return error.VectorBlockGenerationReservationLost;
             }
-            var prepared = try publisher.prepareStagedBaseBuild(&build, .{ .flatten_prefix = prefix });
+            var prepared = if (delta) |*checkpoint|
+                try publisher.prepareStagedWalCheckpoint(checkpoint)
+            else
+                try publisher.prepareStagedBaseBuild(build, .{ .flatten_prefix = prefix });
             defer prepared.deinit();
             var compacted = try prepared.openReaders(self.alloc, &live.opened);
             var compacted_owned = true;
             defer if (compacted_owned) compacted.deinit();
-            const coverage_count = denseVectorArtifactCoverageCount(&compacted, entry);
-            if (compacted.store.covered_source_sequence < covered_source_sequence or
-                (compacted.store.covered_source_sequence == covered_source_sequence and
-                    (coverage_count == null or coverage_count.? != entry.index.stats().active_count)))
-                return false;
+            if (compacted.store.covered_source_sequence < covered_source_sequence) return false;
+            if (mode == .base and compacted.store.covered_source_sequence == covered_source_sequence) {
+                const coverage_count = denseVectorArtifactCoverageCount(&compacted, mode.base.entry) orelse return false;
+                if (coverage_count != mode.base.entry.index.stats().active_count) return false;
+            }
             const generation = try self.createVectorBlockGeneration(compacted);
             compacted_owned = false;
             var installed = false;
@@ -6219,11 +6310,14 @@ pub const IndexManager = struct {
             // Artifact references resolve against the source snapshot attached
             // to the installed generation, including its durable WAL suffix.
             // Flattening the source can rewrite the whole payload corpus.
-            if (self.source_payload_store) |source| source.requestConsolidation();
+            if (mode == .base) {
+                if (self.source_payload_store) |source| source.requestConsolidation();
+                std.log.debug("shared vector-block native generations compacted sequence={} vectors={}", .{ covered_source_sequence, mode.base.entry.index.stats().active_count });
+            }
             prepared.reclaimObsolete();
-            std.log.debug("shared vector-block native generations compacted sequence={} vectors={}", .{ covered_source_sequence, entry.index.stats().active_count });
             return true;
         }
+        if (mode != .base) return false; // retry from the next maintenance turn
         return error.VectorBlockSnapshotAdvancedWithoutWal;
     }
 
@@ -11279,7 +11373,7 @@ pub const IndexManager = struct {
         capture_target_sequence: u64,
         cancellation: CancellationToken,
     ) !NativeBackupCheckpoints {
-        return self.pinSelectedNativeBackupCheckpoints(io, native_pin_root, capture_target_sequence, cancellation, null);
+        return self.pinSelectedNativeBackupCheckpoints(io, native_pin_root, capture_target_sequence, cancellation, null, null);
     }
 
     pub fn pinSelectedNativeBackupCheckpoints(
@@ -11289,7 +11383,9 @@ pub const IndexManager = struct {
         capture_target_sequence: u64,
         cancellation: CancellationToken,
         selected: ?[]const []const u8,
+        wal_budget: ?u64,
     ) !NativeBackupCheckpoints {
+        var remaining = wal_budget;
         if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
@@ -11367,9 +11463,11 @@ pub const IndexManager = struct {
                     .selected_generation = pin.generation,
                 });
             };
-            if (try entry.index.nativeBackupGeneration(self.alloc, capture_target_sequence)) |generation_value| {
+            try cancellation.check();
+            if (try entry.index.nativeBackupGenerationForSeal(self.alloc, capture_target_sequence, remaining)) |generation_value| {
                 var generation = generation_value;
                 defer generation.deinit();
+                if (remaining) |*limit| limit.* = std.math.sub(u64, limit.*, generation.wal_committed_bytes) catch return error.BackupSealWalBudgetExceeded;
                 has_native_dense = has_native_dense or entry.index.leann == null;
                 const current_relative = try self.retainNativeBackupAllocation(
                     &native_owned,
@@ -11465,7 +11563,7 @@ pub const IndexManager = struct {
             result.artifacts.appendAssumeCapacity(.{ .index_name = name, .backend_root = "", .checkpoint = .{ .lsm = checkpoint } });
         }
         if (has_native_dense and nativeBackupStoragePublicationCompatible(self.vector_block_storage)) {
-            if (self.acquireVectorBlockGeneration()) |vector_generation| {
+            if (try self.backupVectorGenerationLocked(capture_target_sequence, remaining)) |vector_generation| {
                 defer vector_generation.release();
                 const store = &vector_generation.opened.store;
                 if (store.manifest) |manifest_value| {
@@ -15972,14 +16070,7 @@ pub const IndexManager = struct {
     /// Check the same standalone producer contract as upsert without staging
     /// changes to an owner whose catalog is pinned for transfer.
     pub fn requireUnchangedEnrichments(self: *IndexManager, configs: []const types.EnrichmentConfig) !void {
-        self.catalog_mutex.lockShared();
-        defer self.catalog_mutex.unlockShared();
-        for (configs) |cfg| {
-            const entry = self.getEnrichmentByName(cfg.name) orelse return error.IntegrityTopologyBusy;
-            var internal = try enrichmentFromPublic(self.alloc, cfg);
-            defer internal.deinit(self.alloc);
-            if (!try unchangedEnrichment(self.alloc, entry.*, internal)) return error.IntegrityTopologyBusy;
-        }
+        if (!try self.enrichmentsUnchanged(configs)) return error.IntegrityTopologyBusy;
     }
 
     fn enrichmentsUnchanged(self: *IndexManager, configs: []const types.EnrichmentConfig) !bool {
@@ -63163,6 +63254,73 @@ test "native vector block readiness fails closed when storage is detached" {
     // artifact path; only an explicit pre-start rollout brake can select the
     // legacy mode.
     try std.testing.expect(!manager.vectorBlockReadyAtSequence(7));
+}
+
+test "backup rotates only oversized vector WALs and checkpoints without excluding writers" {
+    const alloc = std.testing.allocator;
+    var memory = lsm_backend_mod.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var manager = try IndexManager.init(alloc, "/backup-vector-wal");
+    defer manager.deinit();
+    manager.setVectorBlockStorage(memory.storage());
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    {
+        var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .float32 });
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{1} }}, 1, .{});
+    }
+    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
+    const old = manager.acquireVectorBlockGeneration().?;
+    defer old.release();
+    const size = old.opened.store.wal_committed_bytes;
+    try std.testing.expect(size > 0);
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        const fits = (try manager.backupVectorGenerationLocked(1, size)).?;
+        defer fits.release();
+        try std.testing.expect(fits == old);
+        {
+            try std.testing.expect(manager.vector_block_build_mu.tryLock());
+            defer manager.vector_block_build_mu.unlock();
+            try std.testing.expect(try manager.backupVectorGenerationLocked(1, size - 1) == null);
+        }
+        const rotated = (try manager.backupVectorGenerationLocked(1, size - 1)).?;
+        defer rotated.release();
+        try std.testing.expectEqual(old.opened.store.wal_generation + 1, rotated.opened.store.wal_generation);
+        try std.testing.expectEqual(size, try rotated.opened.store.manifest.?.sealed_wals.bytes());
+        const again = (try manager.backupVectorGenerationLocked(1, 0)).?;
+        defer again.release();
+        try std.testing.expect(again == rotated);
+    }
+    const Probe = struct {
+        fn beforeBuild(raw: *anyopaque) !void {
+            const m: *IndexManager = @ptrCast(@alignCast(raw));
+            try std.testing.expect(m.vector_block_build_mu.tryLock());
+            defer m.vector_block_build_mu.unlock();
+            try std.testing.expect(m.native_backup_pin_mu.tryLock());
+            m.native_backup_pin_mu.unlock();
+            // A concurrent append must survive publication of the older prefix.
+            var writer = try vector_block_store_mod.Store.open(m.alloc, m.vector_block_storage.?, m.vector_block_generation.?.opened.store.root_dir);
+            defer writer.deinit();
+            try writer.appendBatch(2, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 2, .revision = 2, .vector = &.{2} }}, 2, .{});
+            const next = try vector_block_store_mod.Store.openWithBlocks(m.alloc, m.vector_block_storage.?, writer.root_dir);
+            m.installVectorBlockGeneration(try m.createVectorBlockGeneration(next));
+        }
+    };
+    const previous = test_before_vector_block_primary_snapshot_build;
+    test_before_vector_block_primary_snapshot_build = .{ .ctx = &manager, .call = Probe.beforeBuild };
+    defer test_before_vector_block_primary_snapshot_build = previous;
+    try std.testing.expect(!try manager.checkpointVectorBlockWalOnline());
+    try std.testing.expect(try manager.publishNativeVectorPrefix(.{ .delta = .{ .force = true } }));
+    try std.testing.expectEqualSlices(f32, &.{1}, (try old.opened.get("a", 1, 1)).vector.vectorView().?);
+    var reopened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.store.covered_source_sequence);
+    try std.testing.expectEqualSlices(f32, &.{2}, (try reopened.get("a", 2, 2)).vector.vectorView().?);
 }
 
 test "exact sparse vector generation remains eligible for mutation capture before serving compaction" {
