@@ -23,6 +23,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -362,9 +363,13 @@ def test_remote_document_grant_revocation(
             timeout_s=90,
         )
         assert topology, cluster.debug_logs()
-        _, groups = topology
+        table_id, groups = topology
         (group,) = groups
-        owners = _placement_rosters(cluster.last_metadata_snapshots[0], groups)[group]
+        snapshot = cluster.last_metadata_snapshots[0]
+        (physical,) = [
+            item["name"] for item in snapshot["tables"] if item["table_id"] == table_id
+        ]
+        owners = _placement_rosters(snapshot, groups)[group]
         (gateway,) = set(cluster.data_node_ids) - owners
         gateway_url = cluster.data_api_urls[cluster.data_node_ids.index(gateway)]
         _create_external_index(cluster, seed, table, "dense", {"dimension": 3})
@@ -418,10 +423,11 @@ def test_remote_document_grant_revocation(
     keys = f"/auth/v1/users/{reader}/api-keys"
     api.put(policy, {"term": {"tier": "gold"}})
     prefix = f"/internal/v1/groups/{group}/tables/"
+    retained_path = f"{prefix}{quote(physical, safe='')}/retained-read"
     documents = f"{api.url}/tables/{table}/documents"
     # A shuffle profile by itself doesn't establish that a second process
     # served the right input. Use a non-key equality to force a broadcast
-    # and intercept that table's query on its actual owner.
+    # and wait for the right table's pinned page on its actual owner.
     joined = {
         "full_text_search": {"field": "body", "match": "shipment"},
         "fields": ["body"],
@@ -530,7 +536,7 @@ def test_remote_document_grant_revocation(
         ):
             if not path.startswith(prefix):
                 return False
-            retained = path.endswith("/retained-read")
+            retained = path == retained_path
             search = retained and reads.exchange.operation == "ranked_search"
             if embedding:
                 # The compact worker and full query routes both return hits.
@@ -560,9 +566,14 @@ def test_remote_document_grant_revocation(
                     return sorted(_retained_row_ids(body)) == sorted(owner_rows)
                 if not (search or path.endswith("/query")):
                     return False
-                page = json.loads(body)["responses"][0]
-                return sorted(h["_id"] for h in page["hits"]["hits"]) == sorted(
-                    owner_rows
+                # An HTTP 200 can contain a failed subquery. Intercept only
+                # a completed published result for the authorized documents.
+                (page,) = json.loads(body)["responses"]
+                return (
+                    page.get("status") == 200
+                    and page.get("consistency", {}).get("mode") == "published"
+                    and sorted(h["_id"] for h in page["hits"]["hits"])
+                    == sorted(owner_rows)
                 )
             if joining:
                 return bool(body) and (

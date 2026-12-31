@@ -18342,6 +18342,24 @@ pub const DataServer = struct {
         return owned.req;
     }
 
+    fn contextSweepDeadline(self: *DataServer, routing: *const MaintenanceRouting) ?u64 {
+        const clock = self.write_source.catalog.budget(null);
+        const sweep = &self.context_maintenance_sweep;
+        const deadline = sweep.roundDeadline(routing, clock.nowNs()) orelse return null;
+        if (self.context_sweep_needed) return deadline;
+        if (!self.contextSourcesForSweep(deadline)) return null;
+        self.context_sweep_needed = true;
+        // A failed hint still requires a sweep. If the catalog probe spent
+        // this turn's budget, start routing next time without probing again.
+        // No shared routing read failed, so only pace the context worker.
+        const now = clock.nowNs();
+        if (now >= deadline) {
+            sweep.retry_at_ns = now +| std.time.ns_per_s;
+            return null;
+        }
+        return deadline;
+    }
+
     /// Leader-only context maintenance: one bounded job per round, for the
     /// next led group (reconcile, shadow backfill, topology, inbox, and
     /// outbox delivery run inside the owner and propose their effects).
@@ -18353,17 +18371,13 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.context_maintenance_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = self.context_maintenance_sweep.roundDeadline(routing, catalog.budget(null).nowNs()) orelse return;
         // Skip the per-group sweep while no table declares context sources
         // (checked against a cached catalog digest at most once a second),
         // but only after one full sweep without any: that sweep refreshes
         // every group's topology (clearing dependents a removal or a restart
         // left behind) and drains what they staged.
         const was_idle = !self.context_sweep_needed;
-        if (was_idle) {
-            if (!self.contextSourcesForSweep(deadline)) return;
-            self.context_sweep_needed = true;
-        }
+        const deadline = self.contextSweepDeadline(routing) orelse return;
         for (0..8) |_| {
             const visit = (try self.context_maintenance_sweep.next(routing, self.alloc, catalog, deadline)) orelse {
                 if (self.context_idle_sweep) self.context_sweep_needed = false;
@@ -72545,8 +72559,12 @@ fn consumerTests() type {
 
         test "context maintenance catalog capture shares the sweep deadline and never blocks on legacy readers" {
             const catalog = antfly.public_api.table_catalog;
+            const VoprIo = @import("vopr").vopr_io.VoprIo;
             const Probe = struct {
                 deadline: ?u64 = null,
+                clock: ?*VoprIo = null,
+                hints: usize = 0,
+                routes: usize = 0,
 
                 fn admin(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
                     return error.UnexpectedUnboundedRead;
@@ -72554,7 +72572,21 @@ fn consumerTests() type {
                 fn bounded(raw: *anyopaque, budget: catalog.RoutingBudget) !antfly.metadata_api.AdminSnapshot {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.deadline = budget.deadline_ns;
+                    self.hints += 1;
+                    if (self.clock) |clock| try clock.advance(budget.deadline_ns.? - budget.nowNs());
                     return error.Timeout;
+                }
+                fn acquire(raw: *anyopaque, budget: catalog.RoutingBudget, _: bool) !*catalog.RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.routes += 1;
+                    try budget.checkpoint();
+                    return catalog.RoutingGeneration.create(std.testing.allocator, .{
+                        .metadata_group_id = 1,
+                        .metadata_incarnation = @splat('a'),
+                        .catalog_revision = 1,
+                        .tables = &.{},
+                        .ranges = &.{},
+                    }, budget);
                 }
                 fn free(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {
                     unreachable;
@@ -72572,10 +72604,46 @@ fn consumerTests() type {
                 .admin_snapshot = Probe.admin,
                 .admin_snapshot_with_budget = Probe.bounded,
                 .free_admin_snapshot = Probe.free,
+                .acquire_routing_generation = Probe.acquire,
             };
             reader.catalog = source;
             try std.testing.expectError(error.Timeout, reader.read(std.testing.allocator));
             try std.testing.expectEqual(deadline, probe.deadline.?);
+
+            // An idle probe that consumes the budget must not start routing
+            // on that deadline or impose backoff on the other sweep workers.
+            var clock = try VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
+            defer clock.deinit();
+            const io = clock.io();
+            source.io = runtime_io_abi.Borrow.init(&io);
+            probe = .{ .clock = &clock };
+            const server = try std.testing.allocator.create(DataServer);
+            defer std.testing.allocator.destroy(server);
+            server.alloc = std.testing.allocator;
+            server.backend_runtime = null;
+            server.context_host = .{ .primitives = undefined };
+            defer server.context_host.?.deinit();
+            server.write_source.catalog = source;
+            server.context_sweep_needed = false;
+            server.context_maintenance_sweep = .{};
+            const sweep = &server.context_maintenance_sweep;
+            defer sweep.deinit();
+            var routing: DataServer.MaintenanceRouting = .{};
+            defer routing.deinit();
+
+            try std.testing.expect(server.contextSweepDeadline(&routing) == null);
+            try std.testing.expect(server.context_sweep_needed);
+            try std.testing.expectEqual(1, probe.hints);
+            try std.testing.expectEqual(0, probe.routes);
+            try std.testing.expectEqual(0, routing.retry_at_ns);
+            try std.testing.expectEqual(source.budget(null).nowNs() + std.time.ns_per_s, sweep.retry_at_ns);
+            try clock.advance(std.time.ns_per_s - 1);
+            try std.testing.expect(server.contextSweepDeadline(&routing) == null);
+            try clock.advance(1);
+            const fresh = server.contextSweepDeadline(&routing) orelse return error.ExpectedFreshBudget;
+            try std.testing.expect(try sweep.next(&routing, std.testing.allocator, source, fresh) == null);
+            try std.testing.expectEqual(1, probe.hints);
+            try std.testing.expectEqual(1, probe.routes);
         }
 
         test "protected Raft restore publishes only a durable decoder barrier without writing rows" {

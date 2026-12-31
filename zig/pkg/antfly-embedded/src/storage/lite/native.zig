@@ -10435,6 +10435,14 @@ pub const NativeFile = struct {
         return requested or (self.header.protected_redo and (self.externally_locked or self.pipelined_seal));
     }
 
+    /// Maintenance may request a deferred commit, but a full WAL can force
+    /// a physical publication. Only an actual deferral leaves the prior
+    /// durable header parked for sync(). Keep no-sync handles barrier-free.
+    fn commitPhysicalMaintenance(self: *NativeFile, requested: bool) !bool {
+        try self.commitTransactionWithDurability(requested, null);
+        return requested or (!self.no_sync and self.durable_header == null);
+    }
+
     fn checkpointRedoLogWithDurabilityImpl(self: *NativeFile, durable: bool) anyerror!void {
         // installCommitForFold can already have written the mixed commit's
         // external pages. Keep their IDs private until all roots are staged.
@@ -10890,9 +10898,9 @@ pub const NativeFile = struct {
         self.rotate_redo_on_checkpoint = durable and self.header.segmented_redo and
             !(builtin.is_test and self.test_skip_redo_log_zero);
         defer self.rotate_redo_on_checkpoint = false;
-        try self.commitTransactionWithDurability(durable, null);
+        const published = try self.commitPhysicalMaintenance(durable);
 
-        // Everything above is durable now (if `durable`); only space reclamation is
+        // Everything above is durable now (if `published`); only space reclamation is
         // left. `redo.writer` was never touched by the commit just above
         // (every diversion point was disabled), so its `tail` still names
         // exactly the log bytes every diverted commit before this call
@@ -10973,13 +10981,15 @@ pub const NativeFile = struct {
         // are, still valid, until a later, genuinely durable fold (byte
         // pressure, the explicit API, or this same idle path once pressure
         // makes it durable) retries this and actually reclaims them.
-        if (!durable) {
+        if (!published) {
             redo.writer = redo_log.Writer.initAt(self.file, io, self.header.redoOffset(), self.header.redo_log_capacity, old_tail, new_checkpoint_sequence);
             redo.fold_start_offset = old_tail;
             return;
         }
+        // Both layouts just published a physical slot. Advance the writer
+        // and mapped proof before any fallible segment rotation or erasure.
+        redo.durable_sequence = @max(redo.durable_sequence, new_checkpoint_sequence);
         if (self.header.segmented_redo) {
-            redo.durable_sequence = @max(redo.durable_sequence, new_checkpoint_sequence);
             const selected = self.header.redoOffset();
             const rotated = selected != previous_offset;
             const tail = if (rotated) 0 else old_tail;
@@ -11175,7 +11185,7 @@ pub const NativeFile = struct {
         var next_header = self.header;
         next_header.redo_log_capacity = target_capacity;
         try self.writeDiskHeaderTo(self.file, next_header);
-        if (!self.skip_barriers) try self.file.sync(io);
+        if (!self.syncsSkipped()) try self.file.sync(io);
         self.header.redo_log_capacity = target_capacity;
         self.last_synced_header = self.header;
 
@@ -12478,7 +12488,7 @@ pub const NativeFile = struct {
             self.test_fail_redo_log_erase = null;
             return err;
         };
-        if (!self.skip_barriers) try self.file.sync(io);
+        if (!self.syncsSkipped()) try self.file.sync(io);
     }
 
     /// A cut anywhere since this process last looked may have removed
@@ -15624,7 +15634,7 @@ pub const NativeFile = struct {
         if (cancel) |token| try token.check();
         // No cancellation checks after checkpoint publication begins: preserve
         // the usual uncertain-outcome fencing across the durability boundary.
-        try self.commitTransactionWithDurability(durable, null);
+        const published = try self.commitPhysicalMaintenance(durable);
         // §9 (redo + reclamation): `redo.checkpointing = true` above sent
         // this commit through the same real, physical-slot-write branch
         // of `publishCheckpoint` that `checkpointRedoLog`'s own build
@@ -15641,7 +15651,7 @@ pub const NativeFile = struct {
         // commit that is otherwise perfectly fine.
         if (self.redo) |*redo| {
             const new_sequence = self.activeCheckpoint().commit_sequence;
-            if (durable) {
+            if (published) {
                 redo.checkpoint_sequence = new_sequence;
                 redo.fold_start_offset = redo.writer.tail;
             } else if (redo.unsynced_from == null and !self.no_sync) {
@@ -15656,7 +15666,7 @@ pub const NativeFile = struct {
             // it follows the commit regardless.
             redo.durable_sequence = new_sequence;
             redo.writer.last_sequence = new_sequence;
-            if (durable and !self.no_sync) self.publishRedoLogState();
+            if (published and !self.no_sync) self.publishRedoLogState();
         }
         return count;
     }
@@ -24226,44 +24236,6 @@ pub const NativeFile = struct {
         if (changed and self.rotate_redo_on_checkpoint) {
             try self.prepareRedoSegmentRotation(&next, previous);
         }
-        // perf/lwa-fold-boundary: the general case of the same stamp the
-        // certify-on-commit branch above already applies for itself --
-        // most commits never go through that branch at all, so this is
-        // where they get it instead. Harmless to reapply when that
-        // branch already ran (same value, `next.commit_sequence` is
-        // unchanged by this line too in that case).
-        //
-        // perf/lwa-read-audit: `!deferred_publication` added -- missing
-        // here (unlike the certify-on-commit branch above, which already
-        // requires it). `redo.checkpointing` means "this commit certifies
-        // no unfolded logical work remains" (`reclaimPagesImpl`'s own
-        // ledger-only commit, gated on exactly that), which makes the
-        // stamp semantically correct even then -- but a *deferred*
-        // publish (`durable=false`'s ride-along path, a few lines below)
-        // never reaches `publishCheckpoint`'s real slot-write tail at
-        // all: it only appends a redo-log record (`CompactCheckpoint`,
-        // which carries no `redo_folded_through` of its own by design)
-        // and stages `next` into `self.header` directly. Stamping here
-        // regardless left `self.header`'s in-memory active checkpoint
-        // slot permanently ahead of what the physical slot page (last
-        // written by the previous real fold) actually holds, with
-        // nothing short of the *next* real fold ever reconciling the
-        // two -- confirmed live: `captureFullReadSnapshot`'s fresh,
-        // by-path reopen recovered a `redo_folded_through` two behind
-        // the live `self.header`'s, with every other field of the same
-        // active slot byte-identical. Same shape as 6c82ab8a0e
-        // (`stageAllocatorCertificate` stamping a value never reaching
-        // the publish it was sealed against) -- a stamp applied somewhere
-        // that does not control (or, here, does not even reach) the
-        // actual serialized bytes. Skipping the stamp on the deferred
-        // path is always safe (`redo_folded_through` simply carries
-        // forward unchanged, same as any ordinary diverted commit),
-        // and keeps `self.header` from ever running ahead of the
-        // physical slot for this field: the next commit that actually
-        // reaches this same site with `deferred_publication == false`
-        // (or a real fold) applies it for real, serialized together
-        // with everything else in that commit's own slot write.
-        if (changed and !deferred_publication and (self.redo == null or self.redo.?.checkpointing)) next.redo_folded_through = next.commit_sequence;
         if (deferred_publication) {
             defer self.notifyPublication();
             // Keep the last durable checkpoint slots intact until an explicit
@@ -24447,6 +24419,10 @@ pub const NativeFile = struct {
             } else return;
         }
         if (changed) {
+            // Stamp only a real slot, including a deferred request that
+            // could not append even its minimum tracking record. A compact
+            // WAL checkpoint carries no fold boundary and returned above.
+            if (self.redo == null or self.redo.?.checkpointing) next.redo_folded_through = next.commit_sequence;
             recoveryDebugLog("durable commit commit_sequence={d} durable_header_was_set={}", .{ next.commit_sequence, self.durable_header != null });
             const manifest_prepared = if (self.manifest_commits_enabled) try self.tryBuildCommitManifest(&next) else false;
             // A redo-log file's own durability barrier runs inside
@@ -40827,6 +40803,64 @@ fn createSingleExtentRedoForTest(allocator: Allocator, io: std.Io, path: []const
     errdefer file.close();
     try file.enableRedoLog(capacity, false);
     return file;
+}
+
+test "lite redo log checkpoint advances the durable frontier on a single extent" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |force_slot| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testPath(a, tmp, "single-extent-fold.aflite");
+        defer a.free(path);
+        var file = try createSingleExtentRedoForTest(a, std.testing.io, path, .{}, 64 * 1024);
+        defer file.close();
+        try file.beginTransaction();
+        try file.putDocument("alpha", "value");
+        try file.commitTransaction();
+
+        const before = file.durableSequence();
+        if (force_slot) file.redo.?.writer.capacity = file.redo.?.writer.tail + 1;
+        try file.checkpointRedoLogWithDurability(!force_slot);
+
+        // An older layout erases the folded log in place. A reader must
+        // already see the physical slot's sequence when that log is gone.
+        const checkpoint = file.activeCheckpoint();
+        try std.testing.expect(checkpoint.commit_sequence > before);
+        try std.testing.expectEqual(checkpoint.commit_sequence, checkpoint.redo_folded_through);
+        try std.testing.expectEqual(checkpoint.commit_sequence, file.durableSequence());
+        const region = (try file.regionForInode()).?;
+        const published = region.readLogStateChecked().?;
+        try std.testing.expectEqual(checkpoint.commit_sequence, published.checkpoint_sequence);
+        try std.testing.expectEqual(checkpoint.commit_sequence, published.durable_sequence);
+    }
+}
+
+test "lite redo log checkpoint erases an unprotected no_sync extent without a file barrier" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "no-sync-fold.aflite");
+    defer a.free(path);
+    const Counting = struct {
+        var syncs: std.atomic.Value(u64) = .init(0);
+        fn fileSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            _ = syncs.fetchAdd(1, .monotonic);
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileSync = Counting.fileSync;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var file = try NativeFile.createWithRedoLog(a, io, path, .{ .no_sync = true }, 64 * 1024);
+    defer file.close();
+    try file.beginTransaction();
+    try file.putDocument("alpha", "value");
+    try file.commitTransaction();
+    try std.testing.expect(!file.header.segmented_redo and file.redo.?.writer.tail != 0);
+    Counting.syncs.store(0, .monotonic);
+    try file.checkpointRedoLog();
+    try std.testing.expectEqual(0, file.redo.?.writer.tail);
+    try std.testing.expectEqual(0, Counting.syncs.load(.monotonic));
 }
 
 test "lite redo log cross-process: a forked child catches up across a deferred fold's skipped sequence" {

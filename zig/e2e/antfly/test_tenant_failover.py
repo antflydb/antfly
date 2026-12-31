@@ -762,6 +762,7 @@ def _install_document_cluster(
     delivery=False,
     recovery=False,
     native=False,
+    protected_writers=False,
     transaction_tables=(),
     transaction_limits=None,
     rows_per_tenant=1,
@@ -899,7 +900,12 @@ def _install_document_cluster(
         if seed_extra:
             seed_extra(c, admin)
         pin = _install_tenant_policy(
-            c, admin, c.table_ids["tenant_docs"], column, declarative=partition_indexes
+            c,
+            admin,
+            c.table_ids["tenant_docs"],
+            column,
+            declarative=partition_indexes or protected_writers,
+            migrate=protected_writers,
         )
         if storage_mode == "relational":
             pin["native_sql_writes"] = True
@@ -1016,8 +1022,15 @@ def _install_document_cluster(
                         },
                     },
                 )
+                protected = protected_writers and name == "native_rows"
                 target = _install_tenant_policy(
-                    c, admin, c.table_ids[name], column, name
+                    c,
+                    admin,
+                    c.table_ids[name],
+                    column,
+                    name,
+                    declarative=protected,
+                    migrate=protected,
                 )
                 tables.append(
                     {
@@ -3213,12 +3226,102 @@ def test_tenant_tools(tenant_cluster):
 
 
 @_tenant_pgwire_backends("pgwire-rw")
-def test_tenant_pgwire_transactions(tenant_cluster):
+def test_tenant_managed_sql_after_writer_barrier(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
     base = _install_document_cluster(
-        c, 2, documents=True, native=True, indexed_writes=True
+        c, 2, documents=True, indexed_writes=True, protected_writers=True
     )[0]
+    writer = _placement_sql(base, "SHOW TENANT WRITER ON tenant_docs", ())
+    assert writer["writer_version"] == 1
+    assert int(writer["table_id"]) == c.table_ids["tenant_docs"]
+    password = secrets.token_urlsafe(24)
+    grant, sql, command = _tenant_worker(c, base, ("tenant_docs",), password=password)
+    grant(sql_transactions=True)
+    key = _native_key("t0", "a")
+
+    def label():
+        return sql("SELECT label FROM tenant_docs WHERE _id=$1", [key])["rows"]
+
+    with psycopg.connect(
+        host="127.0.0.1",
+        port=c.pgwire_ports[0],
+        dbname="default",
+        user="tenant-worker",
+        password=password,
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        conn.execute("UPDATE tenant_docs SET label='point' WHERE _id=%s", (key,))
+        assert label() == [["point"]]
+        changed = conn.execute(
+            "UPDATE tenant_docs SET label='set' WHERE label='point' RETURNING _id"
+        ).fetchall()
+        assert changed == [(key,)]
+        payload = {
+            "id": "approved-update",
+            "statements": [
+                {
+                    "statement": "UPDATE tenant_docs SET label='receipt' WHERE _id=$1",
+                    "parameters": [key],
+                }
+            ],
+        }
+        command("COMMIT TENANT TRANSACTION", payload)
+        assert label() == [["receipt"]]
+        start = command("POLL TENANT CHANGES", {})["cursor"]
+        conn.execute("BEGIN READ WRITE")
+        conn.execute("UPDATE tenant_docs SET label='block' WHERE _id=%s", (key,))
+        assert label() == [["receipt"]]
+        conn.execute("COMMIT")
+        command("COMMIT TENANT TRANSACTION", payload)
+        assert label() == [["block"]]
+        conn.execute("BEGIN READ WRITE")
+        conn.execute("DELETE FROM tenant_docs WHERE _id=%s", (key,))
+        grant(sql_transactions=True, raw_changes=True)
+        with pytest.raises(psycopg.Error):
+            conn.execute("COMMIT")
+        conn.execute("ROLLBACK")
+    # A raw request has no SQL intent, even for a key in the caller's scope.
+    denied = requests.post(
+        base + "/tables/tenant_docs/batch",
+        json={"deletes": [key]},
+        auth=("tenant-worker", password),
+        timeout=20,
+    )
+    assert denied.status_code == 403, denied.text[:180]
+    assert label() == [["block"]]
+    events = command("POLL TENANT CHANGES", {"after": start})["events"]
+    assert [event["keys"] for event in events] == [[key]]
+
+
+@_tenant_pgwire_backends("pgwire-rw")
+def test_tenant_pgwire_transactions(tenant_cluster):
+    _pgwire_transactions(tenant_cluster, protected_writers=False)
+
+
+@_tenant_pgwire_backends("pgwire-rw")
+def test_tenant_pgwire_transactions_after_writer_barrier(tenant_cluster):
+    # The barrier outlives the migration. Mix scoped and ordinary writers
+    # in the same transaction without enabling an online migration.
+    _pgwire_transactions(tenant_cluster, protected_writers=True)
+
+
+def _pgwire_transactions(c, *, protected_writers):
+    psycopg = pytest.importorskip("psycopg")
+    base = _install_document_cluster(
+        c,
+        2,
+        documents=True,
+        native=True,
+        indexed_writes=True,
+        protected_writers=protected_writers,
+    )[0]
+    if protected_writers:
+        for table in ("tenant_docs", "native_rows"):
+            writer = _placement_sql(base, f"SHOW TENANT WRITER ON {table}", ())
+            assert int(writer["table_id"]) == c.table_ids[table]
+            assert writer["writer_version"] == 1
     password = secrets.token_urlsafe(24)
     tables = ("tenant_docs", "native_docs", "native_rows")
     grant, sql, command = _tenant_worker(c, base, tables, password=password)

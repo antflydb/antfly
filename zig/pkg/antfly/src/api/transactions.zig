@@ -980,8 +980,7 @@ fn decodeCoordinatorLineage(group: ?u64, encoded: ?[]const u8) !?[16]u8 {
 }
 
 pub const PendingTerminalAcknowledgement = struct {
-    txn_id: db_mod.types.TxnId,
-    owner_node_id: u64,
+    guard: Mutation,
     coordinator_group_id: u64,
     coordinator_table_name: []u8,
     coordinator_lineage: ?[16]u8 = null,
@@ -1080,7 +1079,7 @@ pub const ExternalPreparationSeal = struct {
 pub const PendingSessionRecovery = union(enum) {
     external_preparation: struct { txn_id: db_mod.types.TxnId, seal: []u8, prepared: bool, aborted: bool, committed: bool, volatile_payload_available: bool = true },
     commit: struct {
-        txn_id: db_mod.types.TxnId,
+        guard: Mutation,
         begin_timestamp: u64,
         sync_level: db_mod.types.SyncLevel,
         /// A prior visibility attempt reached durable repair debt. Recovery
@@ -6908,9 +6907,9 @@ pub const SessionRegistry = struct {
         return abort.version;
     }
 
-    pub fn recordSqlAttemptAbort(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, publication: ?ExecutionPlan.Publication, cause: SqlAbortAcknowledgement) !?DurableSessionStore.Version {
-        const abort = (try self.persistAttemptAbort(alloc, txn_id, publication, null, cause, null)) orelse return null;
-        return abort.version;
+    pub fn recordSqlAttemptAbort(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, publication: ?ExecutionPlan.Publication, cause: SqlAbortAcknowledgement, reason: ?CommitConflictReason) !?void {
+        _ = (try self.persistAttemptAbort(alloc, guard.id, publication, guard, cause, reason)) orelse return null;
+        return {};
     }
 
     pub fn recordTerminalAbortWithReason(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, reason: ?CommitConflictReason) !?void {
@@ -7559,6 +7558,9 @@ pub const SessionRegistry = struct {
         }
 
         if (!candidate.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
+        // Bind completion to the lease held when the recovery work was claimed.
+        // Reloading a session after RPCs must not borrow its successor's tenure.
+        const guard = try self.mutation(alloc, txn_id, owner_node_id);
 
         if (candidate.terminal_commit) |terminal| {
             // A pending terminal response is not the API/storage handoff. Keep
@@ -7576,7 +7578,7 @@ pub const SessionRegistry = struct {
                 const cloned_request = if (cloned_plan == null) try (candidate.staged orelse return error.InvalidTransactionSessionRecord).clone(alloc) else null;
                 return .{
                     .commit = .{
-                        .txn_id = txn_id,
+                        .guard = guard,
                         .begin_timestamp = candidate.begin_timestamp,
                         // Repair debt for one participant does not weaken another
                         // participant's still-live visibility contract. Exact
@@ -7598,8 +7600,7 @@ pub const SessionRegistry = struct {
             const group_id = terminal.coordinator_group_id orelse return null;
             const table_name = terminal.coordinator_table_name orelse return error.InvalidTransactionSessionRecord;
             return .{ .acknowledge = .{
-                .txn_id = txn_id,
-                .owner_node_id = owner_node_id,
+                .guard = guard,
                 .coordinator_group_id = group_id,
                 .coordinator_table_name = try alloc.dupe(u8, table_name),
                 .coordinator_lineage = terminal.coordinator_lineage,
@@ -7609,7 +7610,7 @@ pub const SessionRegistry = struct {
         const cloned_plan = try takeRecoveryPlan(&candidate, alloc);
         const cloned_request = if (cloned_plan == null) try (candidate.staged orelse return error.InvalidTransactionSessionRecord).clone(alloc) else null;
         return .{ .commit = .{
-            .txn_id = txn_id,
+            .guard = guard,
             .begin_timestamp = candidate.begin_timestamp,
             .sync_level = candidate.sync_level,
             .repair_required = false,
@@ -13199,6 +13200,10 @@ test "transaction commit execution yields through caller io and preserves owners
 }
 
 test "durable transaction sessions retain terminal commit coordinator handoff" {
+    try std.testing.expect((try decodeCoordinatorLineage(7001, null)) == null);
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, decodeCoordinatorLineage(null, "07070707070707070707070707070707"));
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, decodeCoordinatorLineage(7001, "00000000000000000000000000000000"));
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, decodeCoordinatorLineage(7001, "ab"));
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/txn-session-terminal", .{tmp.sub_path});
@@ -14598,6 +14603,7 @@ test "background recovery adopts an expired shared-store owner lease" {
     defer owner.deinit(alloc);
     owner.durable_scope = .cluster_shared;
     const session = try owner.begin(alloc, .{ .sync_level = .write }, 7);
+    const first_guard = try owner.mutation(alloc, session.txn_id, 7);
     var request = try parseCommitRequest(alloc,
         \\{"read_set":[],"tables":{"docs":{"inserts":{"doc:a":{"value":1}}}}}
     );
@@ -14622,6 +14628,31 @@ test "background recovery adopts an expired shared-store owner lease" {
     try std.testing.expect(claimed == .commit);
     const status = (try adopter.getStatus(alloc, session.txn_id)).?;
     try std.testing.expectEqual(@as(u64, 12), status.owner_node_id);
+
+    // The old owner's late result must not revert the new owner's final
+    // receipt, even when both responses name the very same coordinator.
+    const guard = claimed.commit.guard;
+    try std.testing.expectEqual(@as(u64, 12), guard.owner);
+    var result: distributed_txn.ExecuteResult = .{ .participant_count = 1, .coordinator_group_id = 42, .coordinator_table_name = "docs", .coordinator_lineage = @splat(9) };
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, adopter.recordTerminalResult(alloc, guard.id, .committed, false, result, guard));
+    result.participant_count = 2;
+    _ = (try adopter.recordTerminalResult(alloc, guard.id, .committed, false, result, guard)).?;
+    try std.testing.expectError(error.SessionLeaseLost, owner.markTerminalCoordinatorAcknowledgedForMutation(alloc, first_guard));
+    // A lost reply between durable handoff and the final ACK must not
+    // downgrade the member to a table name or substitute a fresh lineage.
+    var replay = (try adopter.claimPendingRecovery(alloc, session.txn_id, 12, lease.expires_at_ms * std.time.ns_per_ms + 2)) orelse return error.TestExpectedEqual;
+    defer replay.deinit(alloc);
+    try std.testing.expect(replay == .acknowledge);
+    try std.testing.expectEqualDeep(result.coordinator_lineage, replay.acknowledge.coordinator_lineage);
+    try std.testing.expectEqualDeep(guard.id, replay.acknowledge.guard.id);
+    try std.testing.expectEqual(@as(u64, 42), replay.acknowledge.coordinator_group_id);
+    _ = (try adopter.markTerminalCoordinatorAcknowledgedForMutation(alloc, replay.acknowledge.guard)).?;
+    try std.testing.expectError(error.SessionLeaseLost, owner.recordTerminalResult(alloc, first_guard.id, .committed_recovery_pending, false, result, first_guard));
+    var settled = (try durable.load(session.txn_id)).?;
+    defer settled.deinit(durable.alloc);
+    try std.testing.expect(settled.terminal_commit.?.status == .committed);
+    try std.testing.expect(settled.terminal_commit.?.coordinator_acknowledged);
+    try std.testing.expect(!sessionNeedsRecovery(settled));
 }
 
 test "transaction session registry only adopts durable sessions after lease expiry" {
