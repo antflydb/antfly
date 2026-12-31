@@ -21,7 +21,8 @@
 //! `--prefill-chunk-size N` caps prompt chunks at N rows.
 //! Speculative decoding takes `--draft-model <dir>` (`--speculative-k N`,
 //! `--speculation-policy auto|force|off`, and the measurement flags
-//! `--speculation-plain-first` and `--speculation-unpipelined`).
+//! `--speculation-plain-first`, `--speculation-unpipelined` and
+//! `--planned-rounds`).
 
 const std = @import("std");
 const direct = @import("direct.zig");
@@ -37,6 +38,7 @@ const Options = struct {
     speculation_policy: generation.SpeculationPolicy = .auto,
     speculation_plain_first: bool = false,
     speculation_unpipelined: bool = false,
+    planned_rounds: bool = false,
     ignore_eos: bool = false,
     /// `--prefill-chunk-size N`: prompt chunks of at most N rows.
     prefill_chunk_size: ?[]const u8 = null,
@@ -58,6 +60,8 @@ const Options = struct {
                 result.speculation_plain_first = true;
             } else if (std.mem.eql(u8, arg, "--speculation-unpipelined")) {
                 result.speculation_unpipelined = true;
+            } else if (std.mem.eql(u8, arg, "--planned-rounds")) {
+                result.planned_rounds = true;
             } else if (std.mem.eql(u8, arg, "--ignore-eos")) {
                 result.ignore_eos = true;
             } else if (std.mem.eql(u8, arg, "--print-token-ids")) {
@@ -153,6 +157,7 @@ fn servedArguments(
         try argv.appendSlice(allocator, &.{ "--speculation-policy", @tagName(opts.speculation_policy) });
         if (opts.speculation_plain_first) try argv.append(allocator, "--speculation-plain-first");
         if (opts.speculation_unpipelined) try argv.append(allocator, "--speculation-unpipelined");
+        if (opts.planned_rounds) try argv.append(allocator, "--planned-rounds");
     }
 }
 

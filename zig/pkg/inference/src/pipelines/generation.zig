@@ -2302,7 +2302,12 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // Gemma 4 E2B and E4B on CUDA decode at least as fast planned as through
     // the gated decoder (GB10, 4k and 18k: E2B 7.94 vs 8.07 and 9.10 vs 9.25
     // ms a token, E4B 14.51 vs 14.55 and 16.55 vs 16.57, same tokens).
-    if (backend == .cuda and config.family == .gemma and !config.usesMoe() and !std.mem.eql(u8, choice, "0")) return true;
+    // Gemma 4 26B-A4B on CUDA decodes planned at least as fast as its
+    // resident decode, with the same text (GB10, served, 400 to 130,902
+    // tokens: 25.0 against 25.4 ms a token at 130,902; plan-execution.md,
+    // "Gemma 4 26B-A4B planned decode on CUDA").
+    if (backend == .cuda and config.family == .gemma and (!config.usesMoe() or gemma4_runtime.hasQualifiedA4bDecoder(config.*)) and
+        !std.mem.eql(u8, choice, "0")) return true;
     // On native E2B decodes 34.9 tok/s planned against 30.5 through the
     // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
     // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
@@ -2316,19 +2321,29 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
 /// run as planned forwards over its paged KV views: where the backend
-/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B
-/// and E4B text takes them, the models whose planned chunks were measured
-/// at least as fast as the gated prefill with the same tokens (GB10,
-/// served, 4k and 18k); other models and media prompts keep their prefill
-/// there until they are measured.
+/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B,
+/// E4B and 26B-A4B (text and media) take them, the models whose
+/// planned chunks were measured at least as fast as their gated or resident
+/// prefill with the same tokens (GB10, served); other models keep their
+/// prefill there until they are measured.
 pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKind, config: *const gpt_mod.Config, media: bool) bool {
     if (!traits.planned_prefill) return false;
     if (backend != .cuda) return true;
-    return !media and config.family == .gemma and !config.usesMoe() and
-        (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null);
+    if (config.family != .gemma) return false;
+    // 26B-A4B: planned chunks are level with the resident prefill, same text
+    // (GB10, served, 400 to 130,902 tokens: 8,610 against 8,596 ms at
+    // 31,772; an image prompt 280 against 278 ms to the first token, its
+    // visible spans through `cacheAppendAttentionSpans`; plan-execution.md,
+    // "Gemma 4 26B-A4B planned decode on CUDA").
+    _ = media;
+    if (config.usesMoe()) return gemma4_runtime.hasQualifiedA4bDecoder(config.*);
+    // E2B and E4B media prompts: planned chunks give the gated prefill's text
+    // at its speed or faster (GB10, served, image and 5 s audio: E2B 112.7
+    // against 113.0 ms, E4B 133.2 against 142.3 ms to the first token).
+    return config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null;
 }
 
-test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4 E2B and E4B text" {
+test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4" {
     const llama: gpt_mod.Config = .{ .family = .llama, .hidden_size = 64, .num_hidden_layers = 1, .num_attention_heads = 1, .intermediate_size = 128, .vocab_size = 2 };
     const metal = ops.BackendTraits.forKind(.metal);
     const cuda = ops.BackendTraits.forKind(.cuda);
@@ -2350,9 +2365,11 @@ pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Con
     if (!draft_config.gemma4_mtp_assistant or (backend != .metal and backend != .cuda)) return false;
     if (!isPureGreedyConfig(config) or config.grammar != null or config.kv_cache_mode == .select_v1 or config.prompt_cache_enabled) return false;
     if (draft_config.sliding_window > target.sliding_window) return false;
-    // A CUDA target with a draft keeps its drafted decode unless planned
-    // steps are asked for: planned rounds there are unmeasured.
-    if (backend == .cuda and !std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1")) return false;
+    // On CUDA, as on Metal, drafting trails planned greedy decode: E2B
+    // (GB10, 256 tokens) drafted through the gated decoder at 23-32 tok/s
+    // and as planned rounds at 34-46 against 110-128 greedy, and neither
+    // kept greedy's tokens at every depth (plan-execution.md, "Gemma 4
+    // 26B-A4B planned decode on CUDA").
     return gpt_arch.plainKvServes(&target) and plannedStepsRequested(backend, &target);
 }
 
@@ -7166,6 +7183,16 @@ pub const NativeGenerationPipeline = struct {
         const assumed = plan.options.assume_optional_answers;
         plan.options.assume_optional_answers = false;
         defer plan.options.assume_optional_answers = assumed;
+        // A sequence's first chunk runs without frames where a frame is a
+        // device recording: its first write to each layer makes the layer's
+        // device KV and block table, which a recording cannot allocate. In a
+        // frame, every segment declined in turn and reran the chunk (26B-A4B,
+        // 16 segments: 42 reruns), and segments that declined three times
+        // ran unframed for good, so a server's later long prompts took twice
+        // the prefill time (31,772 tokens: 16.1 s against 8.7 s).
+        const framed = plan.options.frames;
+        if (start == 0 and self.cb.traits().frames_are_recordings) plan.options.frames = false;
+        defer plan.options.frames = framed;
         var forward = plan.backend();
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
@@ -12647,10 +12674,11 @@ test "qualified A4B Metal target disables speculative verification upfront" {
     };
     try std.testing.expect(!supportsSpeculativeTargetVerification(.metal, a4b_config));
     try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, a4b_config));
-    // Its text decodes through planned steps on Metal without being asked.
+    // Its text decodes through planned steps on Metal and CUDA without
+    // being asked.
     if (platform.env.getenv("ANTFLY_GPT_PLAIN_KV") == null) {
         try std.testing.expect(plannedStepsRequested(.metal, &a4b_config));
-        try std.testing.expect(!plannedStepsRequested(.cuda, &a4b_config));
+        try std.testing.expect(plannedStepsRequested(.cuda, &a4b_config));
         // A dense Gemma 4 decodes through planned steps on CUDA.
         try std.testing.expect(plannedStepsRequested(.cuda, &.{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35 }));
     }
@@ -16711,6 +16739,8 @@ test "generation prefill entry honors admitted cursor shapes and eager logits wi
     var plan = try runtime.scheduler.native_generate.PrefillChunkPlan.init(a, ids.len, 2, 4096, .shared, .fixed_ceiling);
     defer plan.deinit(a);
     const result = try pipeline.executePrefill(&ids, ids.len, 0, &state, .{ .max_tokens = 2, .prefill_chunk_size = 99, .prefill_chunk_plan = plan }, false, false, null);
+    // The planned chunks' sequence state goes before the KV manager it views.
+    defer pipeline.releasePlainKv();
     defer if (result.last_logits) |values| a.free(values);
     defer if (result.last_hidden) |hidden| pipeline.cb.free(hidden);
     try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, Probe.rows[0..Probe.count]);

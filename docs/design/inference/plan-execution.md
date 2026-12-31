@@ -22448,3 +22448,181 @@ stinkbug.
   DiffusionGemma, and it is still the `--tower source` arm. Revisit once
   those models move to the shared block.
 - The tower's 280-token gap to llama.cpp (kernels).
+
+## Gemma 4 26B-A4B planned decode on CUDA, 2026-12-31
+
+Branch `plan-2106-gemmacuda3`. 26B-A4B on CUDA now decodes through the
+planned step by default (`plannedStepsRequested`). `ANTFLY_GPT_PLAIN_KV=0`
+still selects the resident runtime's eager decode with its bounded replay.
+Prompt chunks stay on the resident prefill for now (see below).
+
+**Served A/B** (GB10, `antfly-inference-dev run`, ReleaseFast `install`
+built at 433909a6f9, exclusive priority lane, `depth_bench.py`, 65 greedy
+tokens a request, medians of 3 (2 at 261,772)). What each arm ran:
+- plan: planned prefill and planned decode;
+- resident: the same binary with `ANTFLY_GPT_PLAIN_KV=0`;
+- llama.cpp: v1.2.0, `-c 140000`, or 262144 for the last row.
+
+Device MiB is nvidia-smi's peak for the server.
+
+| Prompt tokens | Prefill ms plan / resident / llama.cpp | Decode ms a token plan / resident / llama.cpp | Device MiB plan / resident / llama.cpp |
+|---:|---|---|---|
+| 400 | 176 / 156 / 230 | 12.30 / 12.68 / 13.47 | 15,216 / 15,232 / 17,375 |
+| 4,034 | 874 / 882 / 1,397 | 13.18 / 13.48 / 14.54 | 16,341 / 16,598 / 17,377 |
+| 31,772 | 16,080 (8,714, 16,080, 16,168) / 8,721 / 11,682 | 15.89 / 16.39 / 17.23 | 17,054 / 17,143 / 17,377 |
+| 130,902 | 75,248 (68,134, 75,923, 75,248) / 67,384 / 79,512 | 25.02 / 25.36 / 26.29 | 19,035 / 19,079 / 17,377 |
+| 261,772 | 223,539 (219,707, 227,371) / 225,239 / 239,992 | 38.18 (38.65, 37.71) / 37.36 (37.81, 36.90) / 38.42 | 21,605 / 21,700 / 19,881 |
+
+Plan and resident texts are identical in every row and repetition.
+llama.cpp's text differs from both, as it did before. In the CLI
+(`gpt generate`, 31-token and 4k prompts, 129 tokens, three requests a
+process) the plan arm gives the resident arm's token ids.
+
+**Decode.** The planned step is faster than the resident runtime and
+llama.cpp up to 130,902 tokens. At 261,772 tokens it is 2.2% behind the
+resident runtime but still ahead of llama.cpp. That is the same start-up
+gap the earlier A4B planned-step work found (four forwards before the first
+relaunch).
+
+**Why planned prefill is not the A4B default yet.** A server's first long
+prompt is level with the resident prefill. The repeated prompts after it
+took up to twice as long (31,772 tokens: 16.1 s against 8.7 s).
+- **Cause, from the plan stats.** The first chunk of the second request
+  started framed: the arena layout scoped by its KV bound already existed.
+  Its first write to each layer makes that layer's device KV and block
+  table (`ensureLayerBlockTable` → `preparePersistentCudaBufferReallocation`),
+  which a CUDA recording cannot allocate. So every one of A4B's 16 segments
+  declined in turn and reran the chunk: 43 forwards for one chunk, 42
+  declined.
+- **Why it stayed slow.** `PlanCompute.no_frame` counts declines in a row
+  per segment and resets them only on a framed success. Segments that
+  declined three times then ran without frames for the rest of the
+  process: 15 eager calls a chunk, about 415 ms of host time a chunk against
+  150.
+- **Fix (7b27478eda).** A sequence's first chunk runs unframed where frames
+  are recordings (`plannedPrefillChunk`). Its allocations then happen
+  outside a capture.
+- **Status.** The re-measurement with A4B prefill admitted (measurement
+  build a1ebd01fdb on glowworm, `~/gc3/bin-v`; queued as
+  `~/gc3/after-v.sh`, output `~/gc3/a4b-v1.out`) had not run at hand-off.
+  A4B is out of `plannedPrefillRequested` until it shows planned prefill at
+  or under the resident prefill. 400 tokens was also 13% slower (176
+  against 156 ms).
+
+**The "19 frame declines" on E2B's repeated 18k request.** It is one
+declined frame a request (the first chunk), with the same cause as above;
+the stats line repeats the count once per forward. E2B's chunk is one
+segment, so it declines once and reruns once. The same fix covers it.
+
+**Visible spans on CUDA.** CUDA now has `cacheAppendAttentionSpans`
+(`BackendTraits.cache_attention_visible_spans`). Paged attention already
+took spans with each call (`AttentionContext.visible_spans`), so A4B image
+prompts can take planned chunks.
+
+**Media prompts (E2B, plan vs gated vs llama.cpp with mmproj, served ms,
+medians of 5).** These ran on the 433909a6f9 build, which admitted media to
+planned prefill.
+
+| Case | plan | gated | llama.cpp |
+|---|---:|---:|---:|
+| 1 image, first token | 112.7 | 113.0 | 108.0 |
+| 1 image, 64 tokens | 603.8 | 603.8 | 629.2 |
+| 5 s audio, first token | 37.9 | 38.9 | 43.7 |
+| audio, 64 tokens | 539.4 | 538.8 | 578.3 |
+
+Plan and gated texts are identical. E4B and A4B media rows were queued
+(`~/gc3/media-e4b1.out`, `~/gc3/media-a4b1.out`). Media stays off the
+CUDA planned prefill by default until those rows are in. Separately, E2B's
+image first token trails llama.cpp by 4%.
+
+**MTP drafting on CUDA.** Planned greedy decode, same tokens as gated (GB10,
+CLI, 256 tokens, exclusive lane), tok/s planned / gated:
+- E2B, 31 tokens: 127.7 / 125.3;
+- E2B, 4k: 125.0 / 122.8;
+- E2B, 18k: 111.0 / 109.5.
+
+The drafted arms of the first run failed: the assistant's model directory
+is `.../-unquantized-assistant/default`. A corrected run (`~/gc3/spec2.sh`,
+output `~/gc3/spec-s2-{E2B,E4B}`, parse with `python3 ~/gc3/specparse.py
+<dir>`) measures drafted gated k=2/3 and planned rounds k=2/3. It was queued
+at hand-off. `gpt generate` passes `--planned-rounds` now (5b1b24550a).
+Speculative CUDA timing is approved by the coordinator for this
+measurement.
+
+**Not done.**
+- The rows the queued jobs above will produce.
+- Removing the CUDA early return in `plannedSpeculationRequested`, pending
+  the drafting rows. Earlier CUDA drafting ran at 20-28 tok/s against about
+  110 greedy.
+- The KV checkpoint port and the gated decoder deletion.
+- `scripts/check_pruned_builds.sh` and `zig build check` both ways. Laptop
+  disk was under the 25 GB floor; the glowworm ReleaseFast install builds of
+  433909a6f9 and a1ebd01fdb compiled the code.
+
+### After the first-chunk fix
+
+**A4B planned prefill** (measurement build a1ebd01fdb, which is 7b27478eda
+with A4B prefill admitted; served, same lane and arms as above; ms, medians
+of 3, samples in brackets):
+
+| Prompt tokens | Prefill plan / resident / llama.cpp | Decode ms a token plan / resident / llama.cpp |
+|---:|---|---|
+| 400 | 157.7 (169.0, 157.7, 154.7) / 154.5 / 232.9 | 12.47 / 12.41 / 13.21 |
+| 4,034 | 871.0 / 859.7 / 1,420.1 | 13.50 / 13.30 / 14.57 |
+| 31,772 | 8,610 (8,547, 8,610, 8,621) / 8,596 / 11,622 | 16.04 / 16.02 / 17.08 |
+| 130,902 | 65,874 / 65,785 / 78,865 | 25.03 / 24.96 / 26.09 |
+
+- The repeated-request regression is gone. Planned prefill is level with
+  the resident prefill: within 0.1 to 2%, inside the spread at every depth.
+- Plan and resident texts are identical in every row.
+- In this session, planned decode is within 1.5% of the resident decode
+  in either direction. The earlier session had the plan ahead.
+- A4B text takes planned chunks again (e4a18693ba). A4B image prompts stay
+  on the resident prefill. On the build before the fix they ran 2,321
+  against 282 ms to the first token (same text) from the same regression,
+  and they have not been re-measured on the fixed build.
+
+**E2B and E4B media take planned chunks on CUDA (6bc5492776).** Served ms,
+medians of 5, plan / gated / llama.cpp with its mmproj. Plan and gated
+texts are identical.
+
+| Case | E2B | E4B |
+|---|---|---|
+| 1 image, first token | 112.7 / 113.0 / 108.0 | 133.2 / 142.3 / 153.1 |
+| 1 image, 64 tokens | 603.8 / 603.8 / 629.2 | 1,011 / 1,040 / 1,086 |
+| 5 s audio, first token | 37.9 / 38.9 / 43.7 | 53.6 / 58.1 / 76.6 |
+| audio, 64 tokens | 539.4 / 538.8 / 578.3 | 948 / 963 / 1,005 |
+
+E2B's image first token still trails llama.cpp by 4%; the split between
+the tower and the prefill has not been measured.
+
+**Drafting on CUDA (E2B, CLI, 256 tokens, tok/s; ids are an md5 prefix of
+the token ids).**
+
+| Prompt | Planned greedy | Drafted gated k=2 / 3 | Planned rounds k=2 / 3 | Acceptance, gated k=2 / rounds k=2 |
+|---|---:|---|---|---|
+| 31 | 127.6 (d50fcccc) | 31.3 / 29.3 (6e1f5f7e) | 46.1 / 41.3 (e6deed06) | 0.29 / 0.38 |
+| 4k | 124.9 (77863587) | 23.4 / 22.4 (77863587) | 42.6 / 38.2 (8c9bd907) | 0.09 / 0.33 |
+| 18k | 110.3 (6ea5ce04) | 32.2 / 31.3 (6ea5ce04) | 39.8 / 33.7 (6ea5ce04) | 0.65 / 0.34 |
+
+- Drafting trails planned greedy by 3 to 5 times. A forced assistant draft
+  on CUDA now decodes as planned greedy steps in the server as well as the
+  CLI (b295cf29ab: `plannedSpeculationRequested` drops its CUDA
+  exception). `ANTFLY_GPT_PLAIN_KV=0` still takes the drafted gated route.
+- **Open correctness bug:** neither speculative route is lossless on CUDA.
+  Planned rounds give other ids than greedy at 31 and 4k tokens, and the
+  drafted gated decoder at 31. Serving is unaffected now that forced
+  drafts decode greedily. The speculative verify needs fixing before
+  drafting comes back on CUDA.
+
+**Checks** (glowworm, at 6bc5492776):
+- `zig build check -Dstrip=true` with and without `-Dcuda=true`: passed.
+- Debug CUDA `test-bin`: built.
+- `scripts/check_pruned_builds.sh --jobs 2`: 68 builds, 0 failed.
+
+**A4B image prompts on planned chunks** (measurement build 8af1ff79bd,
+served, medians of 5, plan / resident / llama.cpp with mmproj, ms): first
+token 280.3 / 278.2 / 385.6, 64 tokens 1,143 / 1,158 / 1,204. Same text in
+plan and resident. The image's visible spans reach the sliding layers
+through CUDA's new `cacheAppendAttentionSpans`. A4B media now takes planned
+chunks on CUDA too.
