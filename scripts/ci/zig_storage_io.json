@@ -1124,9 +1124,11 @@
     ["restoreProjection", "openFile"]
   ],
   "antfly/src/metadata/quepaxa_rebuild.zig": [
-    ["publish", "createFile", "writePositionalAll", "rename"],
+    ["publish", "snapshot_files.replaceControl"],
+    ["pending", "openFile"],
     ["seed", "rename"],
-    ["rebuild", "rename"]
+    ["rebuildPlanned", "renamePreserve"],
+    ["stageGeneration", "snapshot_files.create", "snapshot_files.replaceControl"]
   ],
   "antfly/src/metadata/quepaxa_replica_host.zig": [
     ["compactLiveCatalog", "snapshot_files.create"],

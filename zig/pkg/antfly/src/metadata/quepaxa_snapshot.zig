@@ -331,6 +331,7 @@ pub fn installVerifiedSnapshot(group: anytype, snapshot: Snapshot) !void {
 
 test {
     _ = @import("quepaxa_catalog_checkpoint.zig");
+    _ = @import("quepaxa_rebuild.zig");
 }
 
 test "file checkpoint preserves metadata snapshot cut and witness checks in streaming inspection" {

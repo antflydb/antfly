@@ -29,6 +29,7 @@ const protected = @import("../raft/storage/snapshot_payload_encryption.zig");
 const KeyringPin = @import("../data/storage/managed_apply_snapshot.zig").KeyringPin;
 const snapshot = @import("quepaxa_snapshot.zig");
 const rebuild = @import("quepaxa_rebuild.zig");
+const runtime = @import("quepaxa_catalog_runtime.zig");
 
 pub const application = @import("quepaxa_catalog.zig").application_id;
 pub const group = local.common_group_ids.main_metadata_group_id;
@@ -139,6 +140,7 @@ fn checkEnrollment(io: std.Io, root: Dir, claim: []const u8, rebuilt: bool) !voi
 
 const Selection = struct {
     root: Dir,
+    runtime_lock: ?File,
     lock: ?File,
     marker: ?files.Published,
     selector: files.Published,
@@ -147,10 +149,18 @@ const Selection = struct {
     source: files.Published,
     claim: []const u8,
 
-    fn open(io: std.Io, input: Input, claim: []const u8, limit: u64) !Selection {
+    fn open(a: A, io: std.Io, input: Input, claim: []const u8, limit: u64) !Selection {
         const root = try Dir.cwd().openDir(io, input.path, .{ .iterate = true, .follow_symlinks = false });
         errdefer root.close(io);
         try checkEnrollment(io, root, claim, input.voter_generation != null);
+        // A rebuild holds this sibling lock across closing and reopening the
+        // same replica. Take the locks in runtime order. Read-only verification
+        // can be invoked from a stopped rotation already holding both locks.
+        const runtime_lock = if (input.operation == .rewrap)
+            try runtime.lockMetadataRoot(a, io, input.path, .quepaxa)
+        else
+            null;
+        errdefer if (runtime_lock) |f| f.close(io);
         const lock = if (input.operation == .rewrap) try replica.lockReplica(io, root) else null;
         errdefer if (lock) |f| f.close(io);
         const marker = if (input.voter_generation != null)
@@ -170,6 +180,7 @@ const Selection = struct {
         errdefer source.file.close(io);
         const result: Selection = .{
             .root = root,
+            .runtime_lock = runtime_lock,
             .lock = lock,
             .marker = marker,
             .selector = selector,
@@ -188,6 +199,7 @@ const Selection = struct {
         self.selector.file.close(io);
         if (self.marker) |m| m.file.close(io);
         if (self.lock) |f| f.close(io);
+        if (self.runtime_lock) |f| f.close(io);
         self.root.close(io);
     }
 
@@ -215,7 +227,7 @@ fn runCatalog(comptime count: usize, a: A, io: std.Io, input: Input, shared: *co
     const cfg = configuration(count, input);
     const claim = replica.claim_prefix ++ std.fmt.bytesToHex(try cfg.genesisIdentity(), .lower);
     const limit = @min(input.max_bytes, ReplicaLog(count).PeerProtocol.max_handoff_snapshot_bytes);
-    const selection = try Selection.open(io, input, claim, limit);
+    const selection = try Selection.open(a, io, input, claim, limit);
     defer selection.close(io);
     var key = try peerKey(a, io, input, shared, cfg);
     defer std.crypto.secureZero(u8, &key);
@@ -422,7 +434,10 @@ test "file checkpoint preserves metadata snapshot authority across compacted and
         defer a.free(old);
         const next = try tmp.dir.realPathFileAlloc(io, "next", a);
         defer a.free(next);
-        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        try tmp.dir.createDir(io, "voter", .default_dir);
+        const root = try tmp.dir.openDir(io, "voter", .{ .iterate = true });
+        defer root.close(io);
+        const path = try tmp.dir.realPathFileAlloc(io, "voter", a);
         defer a.free(path);
         const members = [_]u64{ 1, 5, 7, 9, 12 };
         const input: Input = .{
@@ -435,14 +450,14 @@ test "file checkpoint preserves metadata snapshot authority across compacted and
         };
         const cfg = configuration(count, input);
         const claim = replica.claim_prefix ++ std.fmt.bytesToHex(try cfg.genesisIdentity(), .lower);
-        try tmp.dir.writeFile(io, .{ .sub_path = claim, .data = "" });
-        try tmp.dir.writeFile(io, .{ .sub_path = replica.ready_name, .data = "" });
-        if (input.voter_generation) |v| try tmp.dir.writeFile(io, .{ .sub_path = marker_name, .data = &v });
+        try root.writeFile(io, .{ .sub_path = claim, .data = "" });
+        try root.writeFile(io, .{ .sub_path = replica.ready_name, .data = "" });
+        if (input.voter_generation) |v| try root.writeFile(io, .{ .sub_path = marker_name, .data = &v });
         const generation = if (rebuilt)
-            try wal.Generation.stageSnapshotInstall(io, tmp.dir, .{ .index = 13, .hash = @splat(23) })
+            try wal.Generation.stageSnapshotInstall(io, root, .{ .index = 13, .hash = @splat(23) })
         else
-            try wal.Generation.stage(io, tmp.dir, .{ .index = 19, .hash = @splat(27) }, .{ .index = 13, .hash = @splat(23) });
-        const dir = try generation.openDir(io, tmp.dir);
+            try wal.Generation.stage(io, root, .{ .index = 19, .hash = @splat(27) }, .{ .index = 13, .hash = @splat(23) });
+        const dir = try generation.openDir(io, root);
         defer dir.close(io);
         try dir.createDir(io, wal.wal_name, .default_dir);
         const journal = try dir.openDir(io, wal.wal_name, .{});
@@ -481,7 +496,7 @@ test "file checkpoint preserves metadata snapshot authority across compacted and
                 .journal = try wal.JournalPin.capture(io, journal, false),
             };
         };
-        try generation.publish(io, tmp.dir, &staged);
+        try generation.publish(io, root, &staged);
 
         const before = try runWithKey(a, io, input, &shared);
         defer a.free(before);
@@ -536,7 +551,14 @@ test "file checkpoint preserves metadata snapshot authority across compacted and
         var rotate = input;
         rotate.operation = .{ .rewrap = .{ .id = generation.id, .current = old, .replacement = next } };
         {
-            const lock = try replica.lockReplica(io, tmp.dir);
+            const lock = try runtime.lockMetadataRoot(a, io, input.path, .quepaxa);
+            defer lock.close(io);
+            try std.testing.expectError(error.MetadataRootAlreadyOpen, runWithKey(a, io, rotate, &shared));
+            const read = try runWithKey(a, io, input, &shared);
+            a.free(read);
+        }
+        {
+            const lock = try replica.lockReplica(io, root);
             defer lock.close(io);
             try std.testing.expectError(error.ReplicaAlreadyOpen, runWithKey(a, io, rotate, &shared));
         }
@@ -547,14 +569,14 @@ test "file checkpoint preserves metadata snapshot authority across compacted and
         {
             // A valid selector checksum does not establish the authenticated cut.
             // Swapping even an equivalent selector must invalidate an old audit.
-            const selection = try Selection.open(io, input, claim, input.max_bytes);
+            const selection = try Selection.open(a, io, input, claim, input.max_bytes);
             defer selection.close(io);
             var other_cut = generation;
             other_cut.snapshot.hash[0] ^= 1;
             if (other_cut.cut.index == other_cut.snapshot.index) other_cut.cut.hash = other_cut.snapshot.hash;
-            try other_cut.publish(io, tmp.dir, &staged);
+            try other_cut.publish(io, root, &staged);
             try std.testing.expectError(error.InvalidMetadataSnapshot, runWithKey(a, io, rotate, &shared));
-            try generation.publish(io, tmp.dir, &staged);
+            try generation.publish(io, root, &staged);
             try std.testing.expectError(error.SourceFileChanged, selection.check(io, input, selection.source));
         }
         const recovered = try runWithKey(a, io, input, &shared);
@@ -576,7 +598,7 @@ test "file checkpoint preserves metadata snapshot authority across compacted and
         try std.testing.expectEqualStrings(original.digest, changed.digest);
         try std.testing.expectEqualStrings(original.ciphertext_digest, changed.ciphertext_digest);
         try std.testing.expect(!std.mem.eql(u8, original.sha256, changed.sha256));
-        try std.testing.expectEqualDeep(@as(?wal.Generation, generation), try wal.Generation.read(io, tmp.dir));
+        try std.testing.expectEqualDeep(@as(?wal.Generation, generation), try wal.Generation.read(io, root));
         try tmp.dir.deleteFile(io, "old");
         const retry = try runWithKey(a, io, rotate, &shared);
         defer a.free(retry);

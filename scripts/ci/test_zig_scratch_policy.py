@@ -8952,10 +8952,16 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         src = ROOT / "antfly/src/metadata"
         rebuild = (src / "quepaxa_rebuild.zig").read_text()
         seed = function_flow(rebuild, "seed")
-        replay = function_flow(rebuild, "rebuild")
+        replay = function_flow(rebuild, "rebuildPlanned")
+        stage = function_flow(rebuild, "stageGeneration")
+        verify = function_flow(rebuild, "verifyCandidate")
+        finish = function_flow(rebuild, "finish")
+        self.assertIn("rebuildPlanned(", function_flow(rebuild, "rebuild"))
         self.assertNotIn("WAL.open(", seed)
         self.assertNotIn("exportHotStandbyCheckpoint(", rebuild)
-        self.assertLess(seed.index("replica_wal.zig"), seed.index("log.copyDecisions("))
+        self.assertLess(
+            seed.index("replica_wal.open("), seed.index("log.copyDecisions(")
+        )
         self.assertLess(
             seed.index("replica.openProjection("),
             seed.index("fresh.copyHotStandbyCheckpoint("),
@@ -8967,9 +8973,47 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         store = (src / "storage/apply_store.zig").read_text()
         for name in ("copyHotStandbyCheckpoint", "importHotStandbyCheckpoint"):
             self.assertIn("self.importCheckpointRows(", function_flow(store, name))
+        self.assertIn("log.applyOne(", function_flow(rebuild, "applyThrough"))
         self.assertLess(
-            replay.index("rebuilt.log.applyOne("),
-            replay.index("publish(io,rebuilt.genesis.dir"),
+            replay.index("applyThrough(rebuilt,anchor)"),
+            replay.index("operation.finish(io,rebuilt,anchor)"),
+        )
+        self.assertLess(
+            replay.index("operation.finish(io,rebuilt,anchor)"),
+            replay.index("Dir.renamePreserve("),
+        )
+        self.assertLess(
+            replay.index("stageGeneration("),
+            replay.index("operation.finish(io,slot.*.?,anchor)"),
+        )
+        self.assertIn("snapshots.protection(", stage)
+        self.assertIn("snapshots.Snapshot.openGeneration(", verify)
+        self.assertIn("replica_wal.readRetained(", verify)
+        self.assertIn("confirmCompactedApplication(", verify)
+        publication = stage.index("selected.publishTracked(")
+        for check in (
+            "writeCaughtUpVoter(",
+            "writeCompactedVoter(",
+            "verifyCandidate(",
+            "plan.pending(",
+        ):
+            self.assertLess(stage.index(check), publication)
+        self.assertLess(
+            finish.index("publish(io,root,"),
+            finish.index("dir.deleteFile(io,pending_name)"),
+        )
+        self.assertIn("error.CatalogRebuildPending", function_flow(rebuild, "peerKey"))
+        sealed = (src / "quepaxa_catalog_checkpoint.zig").read_text()
+        selection = function_flow(sealed, "open")
+        self.assertLess(
+            selection.index("runtime.lockMetadataRoot("),
+            selection.index("replica.lockReplica("),
+        )
+        inspection = function_flow(sealed, "inspect")
+        self.assertIn("protected.verifyInspected(", inspection)
+        self.assertLess(
+            inspection.index("protected.rewrapInspected("),
+            inspection.index("files.moveStaging("),
         )
         host = (src / "quepaxa_replica_host.zig").read_text()
         for entry in ("openOnRouter", "openRestoring"):
