@@ -11755,6 +11755,138 @@ def test_membership_snapshot_needs_no_public_gateway(failure, expected_error):
         assert cluster.last_metadata_snapshot_observations[1]["error"]
 
 
+def _write_profile_page(cluster, session, table, page, offset, *, writer, generated):
+    from test_index_lifecycle import _leann_doc, _leann_vector
+
+    assert page and offset >= 0
+    docs = {key: _leann_doc("profiles", i) for i, key in enumerate(page, start=offset)}
+    assert len(docs) == len(page)
+    batch = _batch_cluster_docs_when_writable(
+        cluster, session, table, inserts=docs, sync_level="full_index", timeout_s=60
+    )
+    loaded = offset + len(page)
+    if batch is not None:
+        assert type(batch.get("inserted")) is int and batch["inserted"] == len(page)
+    else:
+        # The setup helper returns None only after a read-index pass matched
+        # every fresh random ID, body and packed embedding. This proves the
+        # rows, not publication. Reconcile the index without replaying a write
+        # or treating observation as an acknowledgement from the server.
+        observed = {}
+
+        def published():
+            cluster.assert_processes_alive()
+            try:
+                response = session.get(
+                    f"{writer}/tables/{table}/indexes/profiles",
+                    timeout=5,
+                    allow_redirects=False,
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                return False
+            observed["status"] = _read_status(response.status_code)
+            if response.status_code in (404, 409, 503):
+                return False
+            assert response.status_code == 200, observed
+            status = ready_index_status(
+                _check_response(response), until="complete", require_query_fresh=True
+            )
+            if not status:
+                return False
+            count = status.get("total_indexed", status.get("doc_count"))
+            observed["count"] = count if type(count) is int else None
+            return observed["count"] == loaded
+
+        assert wait_until(published, timeout_s=60), (
+            f"uncertain profile page never published {loaded} rows, {observed}"
+        )
+
+    if generated or batch is None:
+        # Loading profiles into a mixed table also requires a durable
+        # generated skip for each document without content. For a reconciled
+        # write check both boundary rows before advancing to the next page.
+        probes = [("profiles", _leann_vector(offset), page[0])]
+        if batch is None and len(page) > 1:
+            probes.append(("profiles", _leann_vector(loaded - 1), page[-1]))
+        _check_vector_probes(
+            cluster,
+            session,
+            table,
+            probes,
+            apis=[writer],
+            timeout_s=120,
+            loaded_profiles=loaded if generated else None,
+        )
+
+
+@pytest.mark.parametrize(
+    "outcome", ["confirmed", "missing", "stale", "wrong_count", "denied"]
+)
+def test_profile_page_observation_requires_publication_and_rank(monkeypatch, outcome):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from test_index_lifecycle import _leann_doc, _leann_vector
+
+    page = ["row-1", "row-2"]
+    submit = Mock(return_value={"inserted": 1} if outcome == "wrong_count" else None)
+    query = Mock()
+    ready = Mock(
+        return_value=None
+        if outcome == "stale"
+        else {"total_indexed": 1 if outcome == "missing" else 4}
+    )
+    poll = Mock(side_effect=lambda fn, *, timeout_s: fn())
+    for name, callback in (
+        ("_batch_cluster_docs_when_writable", submit),
+        ("_check_vector_probes", query),
+        ("ready_index_status", ready),
+        ("wait_until", poll),
+    ):
+        monkeypatch.setitem(_write_profile_page.__globals__, name, callback)
+    response = requests.Response()
+    response.status_code = 403 if outcome == "denied" else 200
+    response._content = b'{"status":{}}'
+    cluster = SimpleNamespace(assert_processes_alive=Mock())
+    session = SimpleNamespace(get=Mock(return_value=response))
+
+    def run():
+        _write_profile_page(
+            cluster, session, "profiles", page, 2, writer="api", generated=True
+        )
+
+    if outcome == "confirmed":
+        run()
+        ready.assert_called_once_with(
+            {"status": {}}, until="complete", require_query_fresh=True
+        )
+        query.assert_called_once_with(
+            cluster,
+            session,
+            "profiles",
+            [
+                ("profiles", _leann_vector(2), "row-1"),
+                ("profiles", _leann_vector(3), "row-2"),
+            ],
+            apis=["api"],
+            timeout_s=120,
+            loaded_profiles=4,
+        )
+    else:
+        with pytest.raises(AssertionError):
+            run()
+        query.assert_not_called()
+    if outcome == "wrong_count":
+        session.get.assert_not_called()
+    submit.assert_called_once_with(
+        cluster,
+        session,
+        "profiles",
+        inserts={key: _leann_doc("profiles", i) for i, key in enumerate(page, start=2)},
+        sync_level="full_index",
+        timeout_s=60,
+    )
+
+
 def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, chained):
     mixed = kind in ("mixed", "mixed-buffer", "mixed-cold")
     assert mixed or kind in ("generated", "leann", "chunked")
@@ -11838,31 +11970,15 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         batch_size = 32 if generated else len(profile_keys)
         for offset in range(0, len(profile_keys), batch_size):
             page = profile_keys[offset : offset + batch_size]
-            result = _batch_cluster_docs_when_writable(
+            _write_profile_page(
                 cluster,
                 session,
                 table,
-                inserts={
-                    key: _leann_doc("profiles", i)
-                    for i, key in enumerate(page, start=offset)
-                },
-                sync_level="full_index",
-                timeout_s=60,
+                page,
+                offset,
+                writer=writer,
+                generated=generated,
             )
-            assert result is not None and result["inserted"] == len(page)
-            if generated:
-                # A successful profile ranking alone leaves generated skips
-                # unaccounted for. Settle both projections at each batch cut
-                # before adding more work to the replacement history.
-                _check_vector_probes(
-                    cluster,
-                    session,
-                    table,
-                    [("profiles", _leann_vector(offset), page[0])],
-                    apis=[writer],
-                    timeout_s=120,
-                    loaded_profiles=offset + len(page),
-                )
         profile_probes = [
             ("profiles", _leann_vector(i), profile_keys[i])
             for i in (7, len(profile_keys) - 1)
