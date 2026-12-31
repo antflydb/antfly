@@ -36,6 +36,7 @@ from recovery.quepaxa import (
     catalog_targets,
     data_directories,
     data_store_count,
+    parse_consensus_owner,
 )
 
 
@@ -231,6 +232,36 @@ def verify_receipts(report):
         )
 
     return bytes.fromhex(incarnation).decode("ascii"), applications
+
+
+def drill_identities(report):
+    """Yield independently created identities from one verified kind drill."""
+    if report["audit"] == "kind-lite-recovery":
+        return
+    # A volume drill includes every data-rotation step. Separate files and
+    # audit names alone cannot establish that both workloads actually ran.
+    # verify_receipts already checked every catalog owner against this cut.
+    catalog = report.get("catalog_rotations", report["rotations"])
+    yield (
+        "incarnation",
+        parse_consensus_owner(catalog[0]["key_dependency"]["member"])[0],
+    )
+    for restart in report["rotation_restarts"]:
+        yield "PVC", restart["pvc_uid"]
+        for field in ("inventory_pod_uid", "interrupted_pod_uid", "resumed_pod_uid"):
+            yield "pod", restart[field]
+        yield "checkpoint", restart["checkpoint_sha256"]
+        auth = restart["auth"]
+        yield "auth root", auth["key_dependency"]["member"]
+        yield "store", auth["store_id"]
+        yield "envelope", auth["sha256"]
+    for volume in report.get("volumes", ()):
+        yield "PVC", volume["restored_uid"]
+    for row in report["rotations"] + report.get("catalog_rotations", []):
+        yield "store", row["store_id"]
+        yield "envelope", row["envelope_sha256"]
+        if row["store"] == "data-apply-store":
+            yield "data root", row["key_dependency"]["member"]
 
 
 class DataProgress:

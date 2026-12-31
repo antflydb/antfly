@@ -56,6 +56,7 @@ from recovery.kind_receipts import (
     auth_receipt,
     checked_controls,
     data_groups,
+    drill_identities,
     verify_receipts,
     verify_data_placement,
 )
@@ -810,6 +811,7 @@ def qualify_suite(receipts, expected, *, cluster, shards, max_age):
         )
     results = {}
     pins = []
+    identities = set()
     for path, digest in receipts:
         source = _load_report(Path(path), binary_digest(digest))
         audit = (
@@ -825,6 +827,10 @@ def qualify_suite(receipts, expected, *, cluster, shards, max_age):
             if audit in ("kind-data-rotation", "kind-volume-recovery")
             else None,
         )
+        for role, identity in drill_identities(source.document):
+            if (role, identity) in identities:
+                raise ValueError(f"reused {role} across kind drills")
+            identities.add((role, identity))
         pins.extend(source.pins)
 
     # The four files are independent inputs. Recheck the earliest observation

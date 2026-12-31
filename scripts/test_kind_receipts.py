@@ -19,9 +19,9 @@ from recovery.kind_receipts import data_targets, verify_receipts
 from recovery.quepaxa import catalog_targets
 
 
-def add_receipts(report):
-    incarnation = "ab".encode().hex() * 16
-    sequence = 0
+def add_receipts(report, *, incarnation="ab" * 16, offset=0):
+    incarnation = incarnation.encode().hex()
+    sequence = offset
 
     def receipts(voters, targets):
         nonlocal sequence
@@ -71,7 +71,7 @@ def add_receipts(report):
                 n,
                 incarnation,
                 {group: 17 + i for i, group in enumerate(groups)},
-                f"{n:032x}",
+                f"{offset + n:032x}",
             ),
         )
     from recovery.kind import (
