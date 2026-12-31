@@ -21720,26 +21720,36 @@ fn nativeDefinitionRuntimes148(a: std.mem.Allocator, expect_shared: bool) !void 
 }
 
 test "native authored mixed KBlock singles actual Source and public Runtime preserve caps current B page crossings cancellation and original parity" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaConfig(std.testing.allocator, 256, 2, false);
     try nativeAuthoredSourceStorageCase(cfg, true);
 }
 
 test "native authored all packed projection matrices actual Source public Runtime preserve joint pair admission B page crossings cancellation and original parity" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaConfig(std.testing.allocator, 256, 2, false);
     try nativeAuthoredSourceProjectionCase(cfg, true, true);
 }
 
 test "native authored natural paired activation pack actual Source and public Runtime preserve exact cap B and original parity" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaPackedConfig(std.testing.allocator, 1);
     try nativeAuthoredSourceProjectionCase(cfg, true, true);
 }
 
 test "native authored natural single activation pack actual Source and public Runtime preserve exact cap B and original parity" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try @import("native_decoder_program.zig").Testing.parsedLlamaPackedConfig(std.testing.allocator, 1);
     try nativeAuthoredSourceStorageCase(cfg, true);
 }
 
 test "native authored complete packed embedding projection and tied head actual Source public Runtime exact cap B and original parity" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const authored = @import("native_decoder_program.zig");
     inline for (.{ false, true }) |tied| {
         const cfg = try authored.Testing.parsedLlamaPackedConfigWithTying(std.testing.allocator, 1, tied);

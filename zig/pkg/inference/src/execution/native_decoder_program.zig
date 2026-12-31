@@ -2056,6 +2056,8 @@ test "native authored mixed packed dense pair and unprepared source decline befo
 }
 
 test "native authored mixed KBlock post-entry cancellation poisons without replay and original reset recovers bitwise" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedLlamaConfig(std.testing.allocator, 256, 1, false);
     try nativeAuthoredCancellationStorageCase(cfg, true);
 }
@@ -2096,6 +2098,8 @@ fn quantizedFormatProgramOomCase(a: std.mem.Allocator, paired: bool, packed_rows
     a.free(output);
 }
 test "native authored mixed KBlock retained source views route metadata and assigned Frame unwind every allocation failure" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, quantizedSingleProgramOomCase, .{});
 }
@@ -2110,10 +2114,14 @@ test "native authored all Q4_K Q5_K projection matrices retain original joint pa
     try nativeAuthoredDecodeProjectionSteps(cfg, 11, 6, true, true);
 }
 test "native authored paired KBlock post-entry cancellation requires reset and recovers original bitwise output" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedLlamaConfig(std.testing.allocator, 256, 1, false);
     try nativeAuthoredCancellationProjectionCase(cfg, true, true);
 }
 test "native authored paired KBlock joint metadata both assigned slots and shared pack bank unwind every allocation failure" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -2155,10 +2163,14 @@ test "native authored complete Q4_K Q5_K matrices including embedding and tied h
     }
 }
 test "native authored complete packed matrices cancellation poisons once and actual KV reset restores original output" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     const cfg = try TestModel.parsedLlamaPackedConfigWithTying(std.testing.allocator, 1, true);
     try nativeAuthoredCancellationMatrixCase(cfg, true, true, true);
 }
 test "native authored packed row route retained source output bank and joint projection setup unwind every allocation failure" {
+    const prepared_k = @import("../ops/native_compute.zig").preparedQ4KCopiesForTest();
+    defer prepared_k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
