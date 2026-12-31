@@ -784,7 +784,15 @@ func (c *CollaborationConnector) Read(ctx context.Context, r Request, item Item)
 	for _, input := range items {
 		if input.ID == item.ID && (attachment == "" || configString(input.Metadata, "attachment_id") == attachment) {
 			if input.Revision != item.Revision {
-				return nil, &RevisionChangedError{Expected: item.Revision, Actual: input.Revision}
+				changed := &RevisionChangedError{Expected: item.Revision, Actual: input.Revision}
+				// A difference in extracted text alone cannot establish mailbox churn.
+				if c.ProviderName == ProviderGoogleWorkspace && ref.Resource == "gmail" {
+					old, current := configString(item.Metadata, "history_id"), configString(input.Metadata, "history_id")
+					if old != "" && current != "" && old != current {
+						return nil, &ParentChangeError{cause: changed, account: ref.Container, parent: ref.ID}
+					}
+				}
+				return nil, changed
 			}
 			return input.Bytes, nil
 		}

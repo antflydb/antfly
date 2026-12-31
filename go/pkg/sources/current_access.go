@@ -152,20 +152,36 @@ func (c *CollaborationConnector) authorizeInventoryOnce(ctx context.Context, r R
 		live := *c
 		live.Cache = nil
 		config.preview = false
-		refs, err := live.workspaceRefs(ctx, config)
+		account, err := live.gmailAccount(ctx)
 		if err != nil {
 			return err
 		}
-		selected := make(map[string]string, len(refs))
-		for _, ref := range refs {
-			selected[ref.ID] = ref.Container
-		}
+		// Check every retained identity before reporting a changed selection,
+		// including when the mailbox or selected label is now empty.
+		parents := make(map[string]struct{}, len(inventory.Objects))
 		for _, item := range inventory.Objects {
 			var ref collaborationRef
 			if json.Unmarshal([]byte(configString(item.Metadata, "acquisition")), &ref) != nil ||
-				ref.Resource != "gmail" || ref.Container == "" || selected[ref.ID] != ref.Container {
-				return fmt.Errorf("%w: retained Gmail message outside current selection", ErrInvalidInput)
+				ref.Resource != "gmail" || ref.Container != account || !googleFileID(ref.ID) {
+				return ErrInvalidInput
 			}
+			if r.SourceNamespace != "" {
+				id, _ := c.collaborationIdentity(r.SourceNamespace, ref)
+				if item.ID != id {
+					return ErrInvalidInput
+				}
+			}
+			parents[ref.ID] = struct{}{}
+		}
+		refs, err := live.gmailRefs(ctx, config, account)
+		if err != nil {
+			return err
+		}
+		for _, ref := range refs {
+			delete(parents, ref.ID)
+		}
+		if len(parents) != 0 {
+			return &SelectionChangeError{account: account, missing: parents}
 		}
 		return nil
 	}
