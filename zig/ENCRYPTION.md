@@ -9701,6 +9701,14 @@ its own decrypt grant even if the client sees only public IDs or a
 count. Nested aggregates, user-defined functions and subqueries in
 these predicates are outside this managed plaintext path.
 
+For a global aggregate, storage can apply a public `WHERE` clause and
+a public filter shared by every aggregate before opening protected
+values. Both predicates must be fully evaluable at the scan. They
+retain separate parameter bindings even when they compare the same
+column. A grouped query still needs rows that contribute to no
+aggregate, since those rows can create a group. The executor keeps the
+original predicates for fallback scans and checks all required grants.
+
 Managed SQL accepts searched `CASE`, `IN` and `NOT IN` in projections,
 filters, join conditions, grouping, ordering and supported aggregate
 arguments. An equijoin still needs a direct equality. Authorization
@@ -12886,6 +12894,15 @@ usual minimum interval, while retaining the configured log tail. The
 recipient verifies that the authenticated checkpoint includes it as a
 learner before Raft can install the snapshot.
 
+During an admitted single-learner transfer, the leader limits compaction
+to the learner's acknowledged log position. It checks the limit when
+scheduling a checkpoint and again at publication. An existing compacted
+prefix can be republished for the current roster. Transport completion
+does not advance the limit. Before statement promotion the leader
+requires recent contact, no pending snapshot and an acknowledgement
+through its current applied position. A stalled learner can increase WAL
+retention. Check its progress before estimating free space for rotation.
+
 With all four settings configured, `ANTFLY_RAFT_CHECKPOINT_ENTRIES`
 sets both the retained entry count and minimum compaction interval to
 the same positive number. A short interval increases checkpoint traffic.
@@ -14484,6 +14501,17 @@ checks the detached copy for the original body and checks the surviving
 stores, portable archive and recovered stores for both versions. The
 checks include the raw bodies and their Base64 encodings at each byte
 alignment. They supplement the authenticated recovery and index reads.
+
+For Raft, install the statement route with all voters online. A backup
+control for an existing route can proceed with an unavailable voter
+only if a majority confirms reader support and the leader can verify
+the original protocol barrier and installation against its durable route.
+The check requires an unchanged voter set, an uncompacted log of at most
+4,096 entries and an installation no larger than 128 KiB. A changed
+owner, a pending membership change, a negative reader response or a
+malformed response prevents this fallback. The leader rechecks the
+evidence at append. If the original evidence is unavailable, restore
+voter availability or use a previously verified backup.
 
 For QuePaxa, take an initial backup with every voter online. The first
 backup may need to activate its decoder on each group. A majority can
