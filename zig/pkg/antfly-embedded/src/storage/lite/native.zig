@@ -10925,8 +10925,10 @@ pub const NativeFile = struct {
             redo.fold_start_offset = old_tail;
             return;
         }
+        // Both layouts just published a physical slot. Advance the writer
+        // and mapped proof before any fallible segment rotation or erasure.
+        redo.durable_sequence = @max(redo.durable_sequence, new_checkpoint_sequence);
         if (self.header.segmented_redo) {
-            redo.durable_sequence = @max(redo.durable_sequence, new_checkpoint_sequence);
             const selected = self.header.redoOffset();
             const rotated = selected != previous_offset;
             const tail = if (rotated) 0 else old_tail;
@@ -11122,7 +11124,7 @@ pub const NativeFile = struct {
         var next_header = self.header;
         next_header.redo_log_capacity = target_capacity;
         try self.writeDiskHeaderTo(self.file, next_header);
-        if (!self.skip_barriers) try self.file.sync(io);
+        if (!self.syncsSkipped()) try self.file.sync(io);
         self.header.redo_log_capacity = target_capacity;
         self.last_synced_header = self.header;
 
@@ -12416,7 +12418,7 @@ pub const NativeFile = struct {
             self.test_fail_redo_log_erase = null;
             return err;
         };
-        if (!self.skip_barriers) try self.file.sync(io);
+        if (!self.syncsSkipped()) try self.file.sync(io);
     }
 
     /// A cut anywhere since this process last looked may have removed
