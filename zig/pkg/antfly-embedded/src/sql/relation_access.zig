@@ -1168,6 +1168,10 @@ test "SQL relation access authorizes each alias before projecting live managed f
         // requirement once. Dropping the grant still rejects the whole plan.
         .{ .sql = "WITH cached AS MATERIALIZED (SELECT octet_length(notes) AS n FROM reports WHERE visits=3) SELECT sum(n),count(*) FROM (SELECT n FROM cached UNION ALL SELECT n FROM cached) d", .grants = &.{1} },
         .{ .sql = "SELECT r.visits,(SELECT max(balance) FROM reports) FROM reports r", .grants = &.{ 0, 2 } },
+        .{ .sql = "SELECT r.visits,(SELECT DISTINCT s.balance FROM reports s WHERE s.visits=r.visits) FROM reports r", .grants = &.{ 0, 2 } },
+        .{ .sql = "SELECT r.visits,(SELECT DISTINCT s.notes FROM reports s WHERE s.visits=r.visits) FROM reports r", .grants = &.{ 0, 1 } },
+        .{ .sql = "SELECT r.visits FROM reports r WHERE r.visits = ANY (SELECT DISTINCT ON (r.notes) s.visits FROM reports s)", .grants = &.{ 1, 0 } },
+        .{ .sql = "SELECT r.visits FROM reports r WHERE r.visits IN (SELECT DISTINCT s.balance FROM reports s)", .grants = &.{ 0, 2, 2 } },
         // A lateral percentile's fraction can be the only live use of the
         // protected outer field. Removing the reducer removes decryption
         // demand, but does not waive the grant for its lexical reference.

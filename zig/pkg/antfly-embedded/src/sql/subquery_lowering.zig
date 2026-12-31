@@ -272,6 +272,7 @@ const Builder = struct {
             if (column.expression) |value| if (self.nestedOuterScalar(value, &scope)) return true;
         }
         if (query.predicate) |predicate| if (self.nestedOuterPredicate(predicate, &scope)) return true;
+        for (query.distinct orelse &.{}) |key| if (self.nestedOuterScalar(key, &scope)) return true;
         for (query.group_by) |value| if (self.nestedOuterScalar(value, &scope)) return true;
         if (query.having) |value| if (self.nestedOuterScalar(value, &scope)) return true;
         for (query.order_by) |order| {
@@ -413,7 +414,7 @@ const Builder = struct {
         const exists = std.mem.eql(u8, expression.call.name, "$exists");
         const original = if (exists) expression.call.subquery.? else try self.valueQuery(expression.call.subquery.?, false);
         if (exists and (original.count_all or @import("aggregate_binding.zig").accepts(original.*))) return error.UnsupportedSqlShape;
-        if (original.set_operation != null or original.ctes.len != 0 or original.order_by.len != 0 or original.limit != null or original.offset != null or original.group_by.len != 0 or original.having != null or @import("window_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
+        if (scalarBoundary(original.*)) return error.UnsupportedSqlShape;
         if (!exists and original.columns.len != 1 and !original.count_all) return error.InvalidSqlParameters;
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
@@ -546,7 +547,7 @@ const Builder = struct {
     /// Binding that child independently rejects outer references: correlated
     /// top-K/group/window semantics must not be silently changed by hoisting.
     fn valueQuery(self: *Builder, original: *const ast.Select, wrap_aggregate: bool) !*const ast.Select {
-        if (original.set_operation == null and original.ctes.len == 0 and original.order_by.len == 0 and original.limit == null and original.offset == null and original.group_by.len == 0 and original.having == null and !@import("window_binding.zig").accepts(original.*) and !(wrap_aggregate and (original.count_all or @import("aggregate_binding.zig").accepts(original.*)))) return original;
+        if (!scalarBoundary(original.*) and !(wrap_aggregate and (original.count_all or @import("aggregate_binding.zig").accepts(original.*)))) return original;
         const wrapped = try self.alloc.create(ast.Select);
         wrapped.* = .{
             .source = try self.relation(.{ .derived = .{ .query = original, .alias = "$value_source", .columns = &.{"$value"} } }),
@@ -609,7 +610,7 @@ const Builder = struct {
         }
         const original = try self.valueQuery(expression.call.subquery.?, true);
         if (expression.call.args.len != 1 or original.columns.len != 1 or original.count_all) return error.InvalidSqlParameters;
-        if (original.set_operation != null or original.ctes.len != 0 or original.order_by.len != 0 or original.limit != null or original.offset != null or original.group_by.len != 0 or original.having != null or @import("aggregate_binding.zig").accepts(original.*) or @import("window_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
+        if (scalarBoundary(original.*) or @import("aggregate_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
         const value = original.columns[0].expression orelse try self.scalar(.{ .column = original.columns[0].field });
@@ -673,7 +674,7 @@ const Builder = struct {
         if (try self.quantifiedNeedsApply(expression.call.subquery.?)) return self.quantifiedProducer(expression, if (insensitive) .ilike else .like, every, negated);
         const original = try self.valueQuery(expression.call.subquery.?, true);
         if (expression.call.args.len != 1 or original.columns.len != 1 or original.count_all) return error.InvalidSqlParameters;
-        if (original.set_operation != null or original.ctes.len != 0 or original.order_by.len != 0 or original.limit != null or original.offset != null or original.group_by.len != 0 or original.having != null or @import("aggregate_binding.zig").accepts(original.*) or @import("window_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
+        if (scalarBoundary(original.*) or @import("aggregate_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
         const value = original.columns[0].expression orelse try self.scalar(.{ .column = original.columns[0].field });
@@ -724,7 +725,7 @@ const Builder = struct {
         if (try self.quantifiedNeedsApply(expression.call.subquery.?)) return self.quantifiedProducer(expression, .eq, false, false);
         const original = try self.valueQuery(expression.call.subquery.?, true);
         if (expression.call.args.len != 1 or original.columns.len != 1 or original.count_all) return error.InvalidSqlParameters;
-        if (original.set_operation != null or original.ctes.len != 0 or original.order_by.len != 0 or original.limit != null or original.offset != null or original.group_by.len != 0 or original.having != null or @import("aggregate_binding.zig").accepts(original.*) or @import("window_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
+        if (scalarBoundary(original.*) or @import("aggregate_binding.zig").accepts(original.*)) return error.UnsupportedSqlShape;
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
         const value = original.columns[0].expression orelse try self.scalar(.{ .column = original.columns[0].field });
@@ -869,6 +870,7 @@ const Builder = struct {
         const original = expression.call.subquery.?;
         const operands = expression.call.args[0].call.args;
         if (operands.len == 0 or operands.len > 256) return error.InvalidSqlSyntax;
+        if (original.distinct != null and try self.quantifiedNeedsApply(original)) return self.tupleProducer(original, operands);
         var local: Names = .empty;
         if (original.source) |source| try aliases(self.alloc, source, &local, self.prepared_scope) else if (original.table) |table| try local.put(self.alloc, table.table, {});
         var keys: std.ArrayList(Key) = .empty;
@@ -1078,7 +1080,10 @@ const Builder = struct {
     }
 
     fn scalarBoundary(query: ast.Select) bool {
-        return query.set_operation != null or query.ctes.len != 0 or query.order_by.len != 0 or query.limit != null or query.offset != null or query.group_by.len != 0 or query.having != null or @import("window_binding.zig").accepts(query);
+        // Scalar cardinality and membership must observe the child's distinct
+        // rows. Replacing its outputs with COUNT/MIN first would also rebind
+        // any hidden DISTINCT ON keys against the synthetic aggregate.
+        return query.distinct != null or query.set_operation != null or query.ctes.len != 0 or query.order_by.len != 0 or query.limit != null or query.offset != null or query.group_by.len != 0 or query.having != null or @import("window_binding.zig").accepts(query);
     }
 
     fn scalarNeedsApply(self: *Builder, query: ast.Select) !bool {

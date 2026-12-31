@@ -980,6 +980,40 @@ test "SQL derived demand keeps DISTINCT keys bound across grouped and ranked sta
     });
 }
 
+test "SQL derived demand checks scalar cardinality after DISTINCT and pagination" {
+    try checkDerivedResults(&.{
+        .{ .sql = "SELECT (SELECT DISTINCT d.v FROM (VALUES (3),(3)) d(v) WHERE d.v=3)", .expected = &.{3} },
+        .{ .sql = "SELECT (SELECT DISTINCT d.v FROM (VALUES (1),(1),(2),(2)) d(v) WHERE d.v=r.k) FROM (VALUES (1),(2)) r(k) ORDER BY r.k", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT coalesce((SELECT DISTINCT d.v FROM (VALUES (3),(3)) d(v) WHERE d.v>3),-1)", .expected = &.{-1} },
+        .{ .sql = "SELECT (SELECT DISTINCT d.v FROM (VALUES (1),(1),(2)) d(v) ORDER BY d.v LIMIT 1 OFFSET 1)", .expected = &.{2} },
+        .{ .sql = "SELECT (SELECT DISTINCT count(*) FROM (VALUES (1),(1),(2),(2)) d(v) GROUP BY d.v)", .expected = &.{2} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE EXISTS (SELECT DISTINCT d.v FROM (VALUES (1),(1),(2)) d(v) WHERE d.v=r.k OFFSET 1)", .expected = &.{} },
+    });
+    var backend: SetTestBackend = .{};
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "SELECT (SELECT DISTINCT d.v FROM (VALUES (3),(3),(4)) d(v) WHERE d.v>0)",
+        "SELECT (SELECT d.v FROM (VALUES (3),(3)) d(v) WHERE d.v=3)",
+    }) |sql| {
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        try std.testing.expectError(error.SqlCardinalityViolation, @import("runtime.zig").execute(a, backend.backend(), &compiled, &.{}, .{ .page_rows = 1 }));
+    }
+}
+
+test "SQL derived demand keeps DISTINCT membership keys in the correct outer scope" {
+    try checkDerivedResults(&.{
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k IN (SELECT DISTINCT d.v FROM (VALUES (1),(1),(3)) d(v)) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k NOT IN (SELECT DISTINCT d.v FROM (VALUES (1),(1),(NULL)) d(v))", .expected = &.{} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k > ANY (SELECT DISTINCT d.v FROM (VALUES (1),(1)) d(v)) ORDER BY k", .expected = &.{ 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k = ANY (SELECT DISTINCT d.v FROM (VALUES (1),(1),(3)) d(v) WHERE d.v=r.k) ORDER BY k", .expected = &.{ 1, 3 } },
+        // Only the hidden key refers to the outer scope. No predicate or
+        // output reference can tell the planner that it needs an Apply.
+        .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE k = ANY (SELECT DISTINCT ON (r.k) d.v FROM (VALUES (2),(2)) d(v))", .expected = &.{2} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE (k,k) IN (SELECT DISTINCT ON (r.k) d.v,d.w FROM (VALUES (2,2),(2,2)) d(v,w))", .expected = &.{2} },
+    });
+}
+
 test "SQL derived demand keeps set output separate from correlated lexical inputs" {
     try checkDerivedResults(&.{
         .{ .sql = "SELECT k FROM (VALUES (1,11),(2,12),(3,13)) r(k,z) WHERE k IN (SELECT v FROM (VALUES (1),(2)) s(v) UNION ALL SELECT 3) ORDER BY k", .expected = &.{ 1, 2, 3 } },
