@@ -472,7 +472,7 @@ measurement leaves the existing reservation in place.
 | Storage adapter | 11.59 | 14.53 | 26.63 | — |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
 | Distributed | 9.21 | 11.18 | 17.99 | — |
-| Serverless | 4.86 | 6.71 | 8.63 | — |
+| Serverless | 5.29 | 6.71 | 8.63 | — |
 | CLI | 2.73 | 3.35 | 4.00 | — |
 | Local query | 0.19 | 0.21 | 0.16 | — |
 | Enrichment | 1.48 | 2.24 | 1.63 | 0.79 |
@@ -483,6 +483,10 @@ measurement leaves the existing reservation in place.
 | Mapped Fast entry | — | — | 0.53 | — |
 | Native compiler runtime | 0.19 | — | 0.19 | — |
 | Zig executable link | — | 4.47 | 2.09 | — |
+
+A cold stripped Debug repeat of `runtime-unit-serverless` on Apple Silicon
+at `9d54228e16` sampled 4,730,421,248 bytes with local inference disabled.
+The table uses this higher peak across the two candidate runs.
 
 The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
 used the baseline GNU target and included local inference. We use its

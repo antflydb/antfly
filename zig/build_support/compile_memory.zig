@@ -60,7 +60,7 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-storage-kernel", .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040 },
         .{ .name = "antfly-storage-engine", .darwin_debug = 11 * GB, .linux_debug = 13 * GB, .darwin_fast = 22_377_906_176, .linux_fast = 8 * GB },
         .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_240_431_104, .linux_debug = 10 * GB, .darwin_fast = 16_098_738_176 },
-        .{ .name = "antfly-runtime-serverless", .darwin_debug = 4_351_655_936, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
+        .{ .name = "antfly-runtime-serverless", .darwin_debug = 4_730_421_248, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
         .{ .name = "antfly-runtime-cli", .darwin_debug = 2_443_919_360, .linux_debug = 3 * GB, .darwin_fast = 3_580_870_656 },
         .{ .name = "antfly-runtime-local_query", .darwin_debug = 174 * MB, .linux_debug = 187 * MB, .darwin_fast = 145 * MB },
         .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_322_975_232, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
