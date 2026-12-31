@@ -1956,6 +1956,26 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 30 UTC journaled SQL and foreign keys
+
+The [catalog fault tests](../../e2e/antfly/test_metadata_mutation_discovery.py)
+dropped successful replies to role, named type, function, cast and sequence
+creation. They also blocked the issuing gateway's outcome lookups during admission.
+Each gateway returned an unknown receipt. A second gateway recovered the
+original object ID, generation and revision from a cold quorum that excluded
+the responding metadata voter. The test also checked the original token
+after another creation, including reuse of the same cast name. All ten
+Raft and QuePaxa cases passed. The QuePaxa function and cast cases enabled
+ranked SQL before removing a voter.
+
+The [foreign-key cases](../../e2e/antfly/test_relational_integrity_recovery.py)
+and [type retirement](../../e2e/antfly/test_system_catalog.py) passed on
+both engines. The six scenarios covered child split, partition creation,
+cold restart with an unvalidated constraint, parent support indexes, drain
+and cascading retirement. Both runs used stripped Debug server
+`0bc8722f5487f9f013c1346dc387179d472367b98b0520372bdb4716c2e84f68`
+for the metadata, data and CLI processes.
+
 ### December 30 UTC encrypted recovery and graph handoff
 
 The [receipt recovery](../../e2e/antfly/test_replication_conformance.py)
