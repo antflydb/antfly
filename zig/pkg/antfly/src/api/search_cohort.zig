@@ -1854,6 +1854,7 @@ test "retained read client search cohort counts work against retry cadence" {
 const WindowRetry = struct {
     changed_bounds: bool = false,
     retries: u4 = 0,
+    prefix_misses: u4 = 0,
     readmit: bool = false,
     resume_ns: u64 = 0,
     pin_position: u64 = 0,
@@ -1904,7 +1905,10 @@ const WindowRetry = struct {
             // or a failure after capture is a separate event.
             if (turn.phase == .fence and (err == error.Backpressured or err == error.ReadUnavailable)) {
                 turn.fence_misses +|= 1;
-                if (err == error.ReadUnavailable) turn.prefix_misses +|= 1;
+                if (err == error.ReadUnavailable) {
+                    turn.prefix_misses +|= 1;
+                    self.prefix_misses += 1;
+                }
             }
             // A newly displaced local leader cannot make progress by
             // re-admitting its old route. Return to owner discovery before
@@ -1921,9 +1925,13 @@ const WindowRetry = struct {
             const wait = retryRemaining(delay, start, now);
             if (budget.deadline_ns) |end| if (end -| now <= wait) return err;
             if (opts.deadline_ns) |end| if (end -| time.monotonicNs() <= wait) return err;
-            // Only a local owner that rechecks its route on capture may
-            // reuse admission, and only before a pin or remount.
-            self.readmit = remount or !part.recapturable or turn.phase != .fence;
+            // Give in-flight apply the short backoffs to finish. A vote
+            // observed after admission may need a fresh quorum read to
+            // advance the applied prefix. Refresh just this owner once,
+            // outside the fence and within the same retry budget.
+            const refresh_prefix = turn.phase == .fence and err == error.ReadUnavailable and
+                opts.required_lineage != null and self.prefix_misses == 4;
+            self.readmit = remount or !part.recapturable or turn.phase != .fence or refresh_prefix;
             self.resume_ns = now +| wait;
             // The native reader can outrun its owner's completed prefix.
             // Prefer the prefix observed by the failed pin. Apply can finish
@@ -2702,6 +2710,73 @@ test "retained read client search cohort reuses local admission only before pinn
         try std.testing.expectEqual(failed_prefix, turn.prefix_misses);
         try std.testing.expectEqual(@as(usize, if (busy_pin or remount) 3 else 2), state.admitted);
         try std.testing.expectEqual(2, state.validated);
+        try std.testing.expectEqual(0, state.pinned);
+    }
+}
+
+test "retained read client search cohort refreshes a stalled local prefix once without losing other pins" {
+    const Scenario = enum { recover, unavailable, busy };
+    const Test = struct {
+        fn admit(raw: *anyopaque) !void {
+            const owner = Fixture.Owner.get(raw);
+            if (owner.state.admitted == 2) {
+                // A vote arrived between the first quorum read and capture.
+                // Only another admission can drive the prefix forward.
+                try std.testing.expectEqual(4, owner.probed);
+                owner.state.displaced += 1;
+            }
+            try Fixture.Owner.admit(raw);
+        }
+
+        fn capture(raw: *anyopaque, a: std.mem.Allocator) !?Fence {
+            const owner = Fixture.Owner.get(raw);
+            const state = owner.state;
+            try std.testing.expectEqual(1, state.pinned);
+            try std.testing.expectEqual(0, state.held);
+            owner.probed += 1;
+            if (state.fault == .busy) return null;
+            if (state.admitted == 2 or state.fault == .lost) return error.ReadUnavailable;
+            return Fixture.Owner.capture(raw, a);
+        }
+    };
+
+    for ([_]Scenario{ .recover, .unavailable, .busy }) |scenario| {
+        const T = visibility_clock.Time;
+        var state = Fixture{ .independent = true, .windows = .{
+            visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+            visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42),
+        } };
+        state.fault = switch (scenario) {
+            .recover => .none,
+            .unavailable => .lost,
+            .busy => .busy,
+        };
+        var first = Fixture.Owner{ .state = &state, .id = 10 };
+        var second = Fixture.Owner{ .state = &state, .id = 4 };
+        var parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
+        parts[1].recapturable = true;
+        parts[1].admit = Test.admit;
+        parts[1].capture = Test.capture;
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.replay_budget = .init(null);
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
+        if (scenario == .recover) {
+            var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+            defer cohort.deinit();
+            try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
+            try std.testing.expectEqual(2, state.validated);
+            try std.testing.expectEqual(2, state.total_pins);
+            try std.testing.expectEqual(4, turn.window_retries);
+        } else {
+            const expected = if (scenario == .busy) error.Backpressured else error.ReadUnavailable;
+            try std.testing.expectError(expected, acquire(Fixture.Pin, std.testing.allocator, &parts, opts));
+            try std.testing.expectEqual(1, state.total_pins);
+            try std.testing.expectEqual(11, turn.window_retries);
+        }
+        try std.testing.expectEqual(@as(usize, if (scenario == .busy) 2 else 3), state.admitted);
+        try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(0, state.pinned);
     }
 }
