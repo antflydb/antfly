@@ -23092,6 +23092,135 @@ test "relational integrity restore staging cancellation survives snapshots witho
     _ = try txn.get(try restore_staging.identityKey(&buf, group_id, .group, 701));
 }
 
+test "relational integrity restore staging enrolls only a complete released cohort under the current catalog" {
+    const alloc = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/released", .{tmp.sub_path});
+    var store = try ApplyStore.init(alloc, .{ .root_dir = root });
+    defer store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "01010101010101010101010101010101".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    const ns: @FieldType(restore_staging.SourceArtifact, "source_namespace") = .{ .table_id = 1, .shard_id = 601, .range_id = 601 };
+    const target: restore_staging.Target = .{
+        .source_table_id = 1,
+        .table = .{ .table_id = 11, .name = "documents", .schema_json = "{}" },
+        .ranges = &.{.{ .table_id = 11, .group_id = 701, .range_id = 701, .doc_identity_shard_id = 701, .doc_identity_range_id = 701, .start_key = "" }},
+        .source_artifacts = &.{.{
+            .target_group_id = 701,
+            .source_namespace = ns,
+            .format = .native,
+            .snapshot_path = "snapshot",
+            .artifact_size_bytes = 1,
+            .artifact_sha256 = @splat(2),
+            .cohort_seal = .{ .digest = @splat(3), .fence = .{
+                .role = .backup_snapshot,
+                .transition_id = 55,
+                .attempt = 3,
+                .peer_group_id = 601,
+                .owner_group_id = 601,
+                .namespace = ns,
+                .catalog_digest = @splat(1),
+            } },
+        }},
+    };
+    const plan: restore_staging.Plan = .{
+        .id = @splat(4),
+        .cohort_digest = @splat(9),
+        .targets = &.{target},
+        .source_location = "file:///archive",
+        .source_connection = "released_fixture",
+    };
+    const digest = try plan.digest(alloc);
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    var buf: [256]u8 = undefined;
+    // Possession of a valid plan digest alone cannot change publication
+    // policy for an unsealed archive, active source or current reservation.
+    for (0..7) |fault| {
+        var candidate = target;
+        var artifact = target.source_artifacts[0];
+        var other = plan;
+        switch (fault) {
+            0 => artifact.cohort_seal = null,
+            1 => candidate.table.statement_timeline = .{ .activation_epoch = 7, .lineage = @splat(3) },
+            2 => other.expected_incarnation = incarnation,
+            3 => other.source_connection = "",
+            4 => other.source_location = "",
+            5 => artifact.cohort_seal.?.fence.peer_group_id += 1,
+            6 => artifact.cohort_seal.?.digest = @splat(0),
+            else => unreachable,
+        }
+        candidate.source_artifacts = &.{artifact};
+        other.targets = &.{candidate};
+        const job: restore_staging.Job = .{ .plan = other, .plan_digest = try other.digest(a) };
+        if (fault < 5) {
+            try std.testing.expect(try job.releasedPublicationPlan(a, incarnation) == null);
+        } else try std.testing.expectError(error.InvalidRestoreStaging, job.releasedPublicationPlan(a, incarnation));
+    }
+    const table_key = try a.dupe(u8, try tableKeyForGroup(&buf, group, 11));
+    const job_key = try a.dupe(u8, try restore_staging.jobKey(&buf, group, plan.id));
+    const incarnation_key = try a.dupe(u8, try metadataIncarnationKeyForGroup(&buf, group));
+    // A new distributed reservation cannot omit its timeline marker.
+    store.active_resolver_apply_position = .{ .term = 1, .index = 1 };
+    try applyRestoreStagingForTest(&store, &txn, group, .{ .id = plan.id, .action = .reserve, .plan = plan });
+    try std.testing.expectError(error.NotFound, txn.get(job_key));
+    // Reproduce the pre-timeline reservation and its durable owner work.
+    store.active_resolver_apply_position = .{};
+    try applyRestoreStagingForTest(&store, &txn, group, .{ .id = plan.id, .action = .reserve, .plan = plan });
+    const original = try a.dupe(u8, try txn.get(job_key));
+    store.active_resolver_apply_position = .{ .term = 1, .index = 7 };
+    defer store.active_resolver_apply_position = .{};
+    for ([_]restore_staging.Command{
+        .{ .id = plan.id, .action = .imported, .expected_revision = 1, .receipt = .{ .group_id = 701, .range_id = 701, .plan_digest = digest, .completion_digest = @splat(1) } },
+        .{ .id = plan.id, .action = .validated, .expected_revision = 2, .receipt = .{ .group_id = 701, .range_id = 701, .plan_digest = digest, .completion_digest = @splat(2) } },
+        .{ .id = plan.id, .action = .publish, .expected_revision = 2 },
+    }) |command| try applyRestoreStagingForTest(&store, &txn, group, command);
+    try std.testing.expectError(error.NotFound, txn.get(table_key));
+    const publish: restore_staging.Command = .{
+        .id = plan.id,
+        .action = .publish,
+        .expected_revision = 2,
+        .released_publication = .{ .expected_incarnation = incarnation, .plan_digest = digest, .requires_statement_timeline = true },
+    };
+    const encoded = try std.json.Stringify.valueAlloc(a, publish, .{});
+    const transition: TransitionCommand = .{ .apply_restore_staging = encoded };
+    const wire = try encodeTransitionCommand(a, transition);
+    try std.testing.expect(try transition.reservesStatementTimeline(a));
+    try std.testing.expect(statementEntry(wire));
+    try std.testing.expect(containsStatementEntry(wire));
+    var wrong = publish;
+    wrong.action = .begin_cancel;
+    try std.testing.expectError(error.InvalidRestoreStaging, wrong.validate(a));
+    wrong = publish;
+    wrong.released_publication.?.requires_statement_timeline = false;
+    try std.testing.expectError(error.InvalidRestoreStaging, wrong.validate(a));
+    wrong = publish;
+    wrong.released_publication.?.plan_digest[0] ^= 1;
+    try applyRestoreStagingForTest(&store, &txn, group, wrong);
+    wrong = publish;
+    wrong.released_publication.?.expected_incarnation[0] ^= 1;
+    try applyRestoreStagingForTest(&store, &txn, group, wrong);
+    const receipt_key = try a.dupe(u8, try restore_staging.receiptKey(&buf, group, plan.id, .validating, 701));
+    const validated = try a.dupe(u8, try txn.get(receipt_key));
+    try txn.delete(receipt_key);
+    try applyRestoreStagingForTest(&store, &txn, group, publish);
+    try std.testing.expectError(error.NotFound, txn.get(table_key));
+    try std.testing.expect((try decodeMetadataIncarnationRecord(try txn.get(incarnation_key))).statement_format == .none);
+    try txn.put(receipt_key, validated);
+    try applyRestoreStagingForTest(&store, &txn, group, publish);
+    try applyRestoreStagingForTest(&store, &txn, group, publish);
+    const published = try decodeTableRecord(a, try txn.get(table_key));
+    try std.testing.expect(published.requires_statement_timeline and published.statement_timeline == null);
+    try std.testing.expect((try decodeMetadataIncarnationRecord(try txn.get(incarnation_key))).statement_format == .native);
+    try std.testing.expectEqualSlices(u8, original, try txn.get(job_key));
+    try std.testing.expectEqualSlices(u8, validated, try txn.get(receipt_key));
+}
+
 test "relational integrity restore staging overwrite keeps old generation until fenced atomic cutover" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -61465,12 +61594,32 @@ pub const ApplyStore = struct {
                     const cancel_required = job.value.plan.cancellationOwnerCount();
                     if ((command.action == .publish and !counts.publicationReady(next)) or
                         (command.action == .finish_cancel and (next.state != .canceling or next.completed_owners != cancel_required))) return;
-                    // Also guard jobs staged by an earlier binary, before
-                    // deleting a replacement or publishing any part of the set.
+                    // Derive only the destination of a released backup. Job
+                    // bytes, owner scopes and receipts keep their old digest.
+                    var publication_plan = job.value.plan;
+                    if (command.released_publication) |binding| {
+                        if (self.active_resolver_apply_position.index == 0 or catalog != null or catalog_progress or
+                            !std.mem.eql(u8, &command.id, &job.value.plan.id) or !std.mem.eql(u8, &binding.plan_digest, &job.value.plan_digest) or
+                            !try metadataIncarnationMatchesTxn(txn, group_id, binding.expected_incarnation)) return;
+                        publication_plan = (job.value.releasedPublicationPlan(catalog_arena.allocator(), binding.expected_incarnation) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => return,
+                        }) orelse return;
+                        // The counter alone cannot prove coverage for a job
+                        // whose original reservation predates this decoder.
+                        for (publication_plan.targets) |target| for (target.ranges) |range| {
+                            for ([_]restore_staging.State{ .importing, .validating }) |phase| {
+                                var receipt_buf: [256]u8 = undefined;
+                                const key = try restore_staging.receiptKey(&receipt_buf, group_id, command.id, phase, range.group_id);
+                                const receipt = (try stagingGet(txn, key)) orelse return;
+                                const record = restore_staging.ReceiptRecord.decode(receipt) catch return;
+                                if (record.payload.len != @sizeOf(restore_staging.Digest) or std.mem.allEqual(u8, record.payload, 0)) return;
+                            }
+                        };
+                    }
                     if (command.action == .publish) {
-                        const plan = job.value.plan;
-                        if (try self.invalidRestoreTimelines(&plan)) return;
-                        if (markedRestoreTargets(plan.targets)) {
+                        if (try self.invalidRestoreTimelines(&publication_plan)) return;
+                        if (command.released_publication == null and markedRestoreTargets(publication_plan.targets)) {
                             var identity_buf: [192]u8 = undefined;
                             const identity = try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&identity_buf, group_id)));
                             if (identity.statement_format == .none) return;
@@ -61541,7 +61690,7 @@ pub const ApplyStore = struct {
                         else => return err,
                     };
                     const publication_sequences = if (command.action == .publish) try handoffSequenceOverlay(catalog_arena.allocator(), job.value.plan.targets) else sql_sequence_bindings.Overlay{};
-                    if (command.action == .publish) for (job.value.plan.targets) |target| {
+                    if (command.action == .publish) for (publication_plan.targets) |target| {
                         if (target.native_reset != null) {
                             if (target.native_drop_settlement != null) _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.lost_native_settlement_version);
                             try native_settlement.requireResetDrop(catalog_arena.allocator(), txn, group_id, target);
@@ -61575,6 +61724,9 @@ pub const ApplyStore = struct {
                                 resource.* = prepared.resource;
                             };
                         };
+                        // Install the decoder floor atomically with the first
+                        // publication writes, after the full roster is admitted.
+                        if (command.released_publication != null) _ = try requireStatementFormatTxn(txn, group_id);
                         for (view_publications.items) |prepared| try self.writeSqlViewAuxTxn(txn, group_id, prepared);
                         try self.applyColumnSequenceHandoffsTxn(catalog_arena.allocator(), txn, group_id, job.value.plan);
                         for (job.value.plan.targets) |target| if (target.replace) |old| {
@@ -74457,9 +74609,9 @@ fn markedRestoreTargets(targets: anytype) bool {
     return false;
 }
 
-// Publication carries only a job ID. Enroll the decoder at reservation,
-// while the immutable destination tables are still on the wire. Neither a
-// replacement's prior table nor later progress receipts confer authority.
+// Enroll at reservation. A released job needs an explicit, digest-bound
+// publication to reserve the decoder. A bare publish, replacement's prior
+// table or later progress receipt cannot confer this authority.
 fn restoreReservesTimeline(alloc: std.mem.Allocator, bytes: []const u8, comptime shape: enum { command, plan }) !bool {
     if (bytes.len > restore_staging.max_encoded_bytes) return error.InvalidMetadataTransitionEncoding;
     if (!possibleTimelineRequirement(bytes)) return false;
@@ -74468,6 +74620,7 @@ fn restoreReservesTimeline(alloc: std.mem.Allocator, bytes: []const u8, comptime
     const Header = if (shape == .plan) Plan else struct {
         action: ?restore_staging.Command.Action = null,
         plan: ?Plan = null,
+        released_publication: ?struct { requires_statement_timeline: bool } = null,
     };
     var header = record_reader.parseFromSlice(Header, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -74475,6 +74628,10 @@ fn restoreReservesTimeline(alloc: std.mem.Allocator, bytes: []const u8, comptime
     };
     defer header.deinit();
     const plan = if (shape == .plan) header.value else blk: {
+        if (header.value.action == .publish) {
+            const released = header.value.released_publication orelse return false;
+            return released.requires_statement_timeline;
+        }
         if (header.value.action != .reserve) return false;
         break :blk header.value.plan orelse return false;
     };

@@ -1845,6 +1845,54 @@ pub const Job = struct {
     completed_owners: u32 = 0,
     published_owners: u32 = 0,
 
+    /// Both released coordinators recorded the named connection and location
+    /// on a provider reservation. Local staging plans cannot opt into it.
+    pub fn hasReleasedPublicationSource(self: *const Job) bool {
+        return self.plan.expected_incarnation == null and self.plan.source_location.len != 0 and
+            self.plan.source_connection.len != 0;
+    }
+
+    /// Released backup workers reserved a sealed cohort before the catalog
+    /// acquired statement timelines. Never rewrite their job, owner scope or
+    /// receipt digest. A new publication may propose a fresh destination
+    /// roster, recomputed here from that exact immutable plan at both ends.
+    pub fn releasedPublicationPlan(self: *const Job, arena: std.mem.Allocator, incarnation: [32]u8) !?Plan {
+        const original = &self.plan;
+        if (!self.hasReleasedPublicationSource() or original.catalog_binding != null or
+            original.preparing_sources or original.audience_bindings.len != 0 or
+            original.external_fk_parents.len != 0 or original.constraint_name_guard != null or
+            original.type_retirement != null or original.truncate_preparation != null) return null;
+        for (original.targets) |target| {
+            if (target.table.statement_timeline != null or target.table.requires_statement_timeline or
+                target.replace != null or target.rewrite != null or target.empty_generation or
+                target.native_reset != null or target.population != null or target.materialized_view != null or
+                target.source_artifacts.len == 0 or target.source_artifacts.len != target.ranges.len) return null;
+            for (target.source_artifacts) |artifact| {
+                const seal = artifact.cohort_seal orelse return null;
+                if (std.mem.allEqual(u8, &seal.digest, 0) or seal.fence.owner_group_id != seal.fence.peer_group_id)
+                    return error.InvalidRestoreStaging;
+                _ = seal.fence.encode() catch return error.InvalidRestoreStaging;
+            }
+        }
+        if (std.mem.allEqual(u8, &incarnation, 0)) return error.InvalidRestoreStaging;
+        try self.validateRetained(arena);
+        // Check the backup snapshot role, source namespace and single cohort
+        // across every selected shard. Bindings are validation scratch only.
+        var cohort = original.*;
+        try cohort.bindCohortAudiences(arena, true);
+        const targets = try arena.dupe(Target, original.targets);
+        var any_document = false;
+        for (targets) |*target| {
+            target.table.requires_statement_timeline = try tables.freshDocumentTimeline(arena, target.table);
+            any_document = any_document or target.table.requires_statement_timeline;
+        }
+        if (!any_document) return null;
+        var publication = original.*;
+        publication.expected_incarnation = incarnation;
+        publication.targets = targets;
+        return publication;
+    }
+
     /// Validate a retained metadata job, never a reserve command supplied by
     /// a caller. The digest includes catalog custody and both image bindings.
     pub fn validateRetained(self: Job, alloc: std.mem.Allocator) !void {
@@ -2757,6 +2805,14 @@ pub const Command = struct {
     plan: ?Plan = null,
     receipt: ?OwnerReceipt = null,
     source_artifact: ?SourceArtifact = null,
+    /// Only a new, version-gated publish can enroll an already reserved
+    /// released job. The full plan digest commits to all destination IDs,
+    /// schema definitions and source artifacts that determine the roster.
+    released_publication: ?struct {
+        expected_incarnation: [32]u8,
+        plan_digest: Digest,
+        requires_statement_timeline: bool,
+    } = null,
 
     pub const Action = enum { reserve, cancel_reservation, imported, validated, source_handoff_checked, begin_cutover, old_fenced, begin_activation, parent_activated, target_admissions_activated, publish, begin_cancel, canceled, finish_cancel, freeze_rewrite, rewrite_source_ready, parent_fenced, catalog_owner_published };
 
@@ -2784,7 +2840,8 @@ pub const Command = struct {
     }
 
     pub fn nativeJsonSkipField(self: Command, comptime name: []const u8) bool {
-        return (std.mem.eql(u8, name, "record_reservation_outcome") and !self.record_reservation_outcome) or
+        return (std.mem.eql(u8, name, "released_publication") and self.released_publication == null) or
+            (std.mem.eql(u8, name, "record_reservation_outcome") and !self.record_reservation_outcome) or
             (std.mem.eql(u8, name, "record_receipt_identity") and !self.record_receipt_identity);
     }
 
@@ -2816,6 +2873,11 @@ pub const Command = struct {
         if (self.action == .catalog_owner_published and !catalog_import) return error.InvalidRestoreStaging;
         if (reservation != null and self.action != .reserve) return error.InvalidRestoreStaging;
         if (self.record_reservation_outcome and self.action != .reserve) return error.InvalidRestoreStaging;
+        if (self.released_publication) |released| {
+            if (self.action != .publish or !released.requires_statement_timeline or self.expected_revision == 0 or
+                std.mem.allEqual(u8, &released.plan_digest, 0) or std.mem.allEqual(u8, &released.expected_incarnation, 0))
+                return error.InvalidRestoreStaging;
+        }
         if (std.mem.allEqual(u8, &self.id, 0)) return error.InvalidRestoreStaging;
         if ((self.action == .rewrite_source_ready) != (self.source_artifact != null)) return error.InvalidRestoreStaging;
         if (self.action == .reserve) {

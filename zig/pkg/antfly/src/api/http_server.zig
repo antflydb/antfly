@@ -26940,6 +26940,23 @@ pub const ApiHttpServer = struct {
     pub fn applyRewriteStagingCommand(self: *ApiHttpServer, job: *std.json.Parsed(@import("../metadata/restore_staging.zig").Job), command_value: @import("../metadata/restore_staging.zig").Command, context: api_operation.RequestContext) !void {
         var command = command_value;
         command.record_receipt_identity = command.receipt != null;
+        if (command.action == .publish and self.cfg.deployment_mode != .standalone and job.value.hasReleasedPublicationSource()) {
+            // A released reservation has no catalog identity or timeline
+            // marker. Only the current catalog can authorize its publication.
+            var snapshot = (try self.source.linearizableSnapshot(context)) orelse return error.MetadataCapabilityUnavailable;
+            defer self.source.freeAdminSnapshot(&snapshot);
+            try context.checkMetadataIncarnation(snapshot.status.metadata_incarnation);
+            const incarnation = snapshot.status.metadata_incarnation orelse return error.MetadataCapabilityUnavailable;
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            if (try job.value.releasedPublicationPlan(scratch.allocator(), incarnation) != null) {
+                command.released_publication = .{
+                    .expected_incarnation = incarnation,
+                    .plan_digest = job.value.plan_digest,
+                    .requires_statement_timeline = true,
+                };
+            }
+        }
         if (command.action == .begin_cutover or command.action == .begin_activation or command.action == .publish) {
             var authorization = std.heap.ArenaAllocator.init(self.alloc);
             defer authorization.deinit();
