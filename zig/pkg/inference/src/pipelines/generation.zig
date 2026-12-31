@@ -7334,7 +7334,11 @@ pub const NativeGenerationPipeline = struct {
             // step's scratch and block tables follow the sequence's reserved
             // KV, so a layout another request recorded at another bound
             // would miss a place on its first replay.
-            made.plan.setArenaScope(@as(u64, manager.reservedTokenCapacity(sequence_id) catch 0));
+            // A restored native checkpoint attends through its fitted cache,
+            // whose scratch differs from paged attention's: its forwards
+            // keep their own layouts.
+            const reserved: u64 = manager.reservedTokenCapacity(sequence_id) catch 0;
+            made.plan.setArenaScope(if (self.checkpoint_resume != null) std.hash.Wyhash.hash(0x6669747465642d6b, std.mem.asBytes(&reserved)) else reserved);
             self.plain_kv = made;
             if (plan_mod.stats_requested()) std.log.info("plain kv: sequence {d} at {d} tokens, reserving {d} ahead, {d} blocks with reservations", .{
                 sequence_id, decode_state.total_tokens, decode_state.kv_reserve_ahead_tokens, manager.logicalBlocksWithReservationsCount(sequence_id) catch 0,

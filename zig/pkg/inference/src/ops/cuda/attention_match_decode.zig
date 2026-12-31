@@ -91,6 +91,11 @@ pub const Slot = struct {
     /// Partial launches per query row: one per 256 kept rows after the
     /// append. A launch argument, so a change records the frame again.
     splits: usize = 0,
+    /// The most splits the slot's attention can take, which sizes its
+    /// scratch: a planned forward's arena layout then holds at every split
+    /// count, so a step past 256 more rows records its frame again without
+    /// missing an arena place.
+    max_splits: usize = 0,
     compressed: bool = false,
 };
 
@@ -325,7 +330,11 @@ pub const Runner = struct {
             const head = state.heads[index];
             var end = index + 1;
             while (end < state.heads.len and state.heads[end].layer == head.layer) : (end += 1) {}
-            slot.* = .{ .layer = head.layer, .offset = at * stride, .heads = end - index, .dim = head.dim, .window = head.window };
+            // A local window keeps at most its window plus one append; a
+            // full-history layer at most the admitted context.
+            var kept: usize = if (head.window != 0) @as(usize, head.window) + 512 else checkpoint.max_context_tokens;
+            for (state.heads[index..end]) |member| kept = @max(kept, member.capacity);
+            slot.* = .{ .layer = head.layer, .offset = at * stride, .heads = end - index, .dim = head.dim, .window = head.window, .max_splits = (kept + 255) / 256 };
             index = end;
         }
         try self.reserve(&self.table, layers * stride);
@@ -508,7 +517,7 @@ pub const Runner = struct {
     /// Scratch a planned attention of `query_rows` rows takes from the slot.
     pub fn attendScratch(self: *const Runner, slot: *const Slot, query_rows: usize, query_heads: usize) !AttendScratch {
         if (query_rows == 0 or query_heads == 0 or query_heads > 256 or query_heads % slot.heads != 0 or slot.splits == 0) return error.InvalidAttentionShape;
-        const per_row = query_heads * slot.splits * (slot.dim + 2) * 4;
+        const per_row = query_heads * @max(slot.splits, slot.max_splits) * (slot.dim + 2) * 4;
         const rotation_per_row = if (slot.compressed) query_heads * slot.dim * 4 else 0;
         const chunk_rows = @min(@as(usize, 16), self.max_scratch_bytes / (per_row + rotation_per_row));
         if (chunk_rows == 0) return error.CompactionWorkspaceLimit;
