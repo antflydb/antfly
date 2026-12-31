@@ -6028,9 +6028,19 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         retire = function_flow(coordinator, "retireReadLocks")
         self.assertIn("tryexecution.Adapter.hasOnlyReadLocks(", retire)
         self.assertIn(
-            "completeScoped(server,user,context,id,&.{},false,true,guard)", retire
+            "completeScoped(server,user,context,id,&.{},.retire_read,guard)", retire
         )
         seal = function_flow(coordinator, "completeSession")
+        self.assertIn("constretire_read=purpose==.retire_read;", seal)
+        self.assertLess(
+            seal.index("trypurpose.needsLockCohort("),
+            seal.index(".attachPreparation("),
+        )
+        self.assertIn(".intent=purpose.pending(", seal)
+        self.assertLess(
+            seal.index("if(retire_read)break:deliver;"),
+            seal.index("Registry.admit("),
+        )
         self.assertIn(
             "sealExternalPlanWithGuard(server.alloc,id,seal,encoded,guard,context)",
             seal,

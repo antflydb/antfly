@@ -111274,7 +111274,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
     const a = arena.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const Mode = enum { commit, abort_early, abort_incoming, abort_prepared, reject_mixed, reuse_source, delivery_ack, reject_stale };
+    const Mode = enum { commit, abort_early, abort_incoming, abort_prepared, reject_mixed, reuse_source, delivery_ack, reject_stale, retire_read };
     const frame: L.scopes.Command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) };
     const source: L.locks.Backend = .{ .incarnation = @splat(0x11), .id = @splat(2), .fence = 1 };
     const contender: L.locks.Backend = .{ .incarnation = @splat(0x11), .id = @splat(8), .fence = 1 };
@@ -111321,13 +111321,17 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
             try std.testing.expectEqual(expected, actual.receipt.?.outcome);
         }
     };
-    for ([_]bool{ false, true }) |standalone| for ([_]Mode{ .commit, .abort_early, .abort_incoming, .abort_prepared, .reject_mixed, .reuse_source, .delivery_ack, .reject_stale }) |mode| {
+    for ([_]bool{ false, true }) |standalone| for ([_]Mode{ .commit, .abort_early, .abort_incoming, .abort_prepared, .reject_mixed, .reuse_source, .delivery_ack, .reject_stale, .retire_read }) |mode| {
         if (standalone and mode == .reject_stale) continue;
         const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/prepared-lock-{any}-{s}", .{ tmp.sub_path, standalone, @tagName(mode) });
         var identity = try T.identity(a, .named, 93, "held-locks");
         identity.session = .{ .owner_node_id = if (standalone) 0 else 9, .connection_id = @splat('a'), .standalone = standalone };
         identity.lock_scope = .{ .backend = source, .command = frame };
         var lease = try identity.preparedLockLease(a, T.group);
+        if (mode == .retire_read) {
+            identity.kind = .session_commit;
+            identity.gid = "";
+        }
         var rejected_admission: ?P.Mutation = null;
         var decided = false;
         var finished = false;
@@ -111351,7 +111355,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                 try Helper.scope(&store, a, identity, source, 10, .{ .register = registration });
                 try Helper.scope(&store, a, identity, source, 11, .{ .begin = frame });
                 try Helper.scope(&store, a, identity, source, 12, .{ .bind = .{ .command = frame, .transaction = identity.txn_id } });
-                for (0..4) |i| try Helper.scope(&store, a, identity, source, @intCast(13 + i), .{ .effect = .{ .command = frame, .effect = .{ .backend = source, .sequence = i + 1, .nonce = @splat(@as(u8, @intCast(13 + i))), .action = .{ .try_acquire = .{ .resource = @splat(@as(u8, @intCast(20 + i))), .mode = .{ .advisory = .exclusive }, .scope = if (i == 3) .session else .{ .transaction = .{ .id = identity.txn_id, .subtransaction = 0 } } } } } } });
+                for (0..@as(usize, if (mode == .retire_read) 0 else 4)) |i| try Helper.scope(&store, a, identity, source, @intCast(13 + i), .{ .effect = .{ .command = frame, .effect = .{ .backend = source, .sequence = i + 1, .nonce = @splat(@as(u8, @intCast(13 + i))), .action = .{ .try_acquire = .{ .resource = @splat(@as(u8, @intCast(20 + i))), .mode = .{ .advisory = .exclusive }, .scope = if (i == 3) .session else .{ .transaction = .{ .id = identity.txn_id, .subtransaction = 0 } } } } } } });
                 var other = registration;
                 other.lease.backend = contender;
                 other.connection = @splat('b');
@@ -111359,7 +111363,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                 try Helper.scope(&store, a, identity, contender, 30, .{ .register = other });
                 try Helper.scope(&store, a, identity, contender, 31, .{ .begin = frame });
                 var admission = T.admission(identity);
-                if (mode == .delivery_ack) {
+                if (mode == .delivery_ack or mode == .retire_read) {
                     // Actual metadata enrollment, not a hand-written frozen
                     // participant or manufactured native release receipt.
                     try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 901, .name = "prepared_rows", .schema_json = if (standalone) "{}" else preparedRegistrySchemaForTest(1) } });
@@ -111392,7 +111396,17 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                     const primary_path = try std.fmt.allocPrintSentinel(a, "{s}-data-primary", .{root}, 0);
                     var primary = try docstore.DocStore.open(alloc, primary_path.ptr, .{});
                     defer primary.close();
-                    for ([_]controls.Command.Operation{ .begin, .finish }) |operation| {
+                    const last: controls.Command.Operation = if (mode == .retire_read) .{ .acquire = .{
+                        .backend = (try enrolled.admission.registration()).lease.backend,
+                        .sequence = 1,
+                        .nonce = @splat(40),
+                        .action = .{ .try_acquire = .{
+                            .resource = try enrolled.admission.binding.table(),
+                            .mode = .{ .table = .access_share },
+                            .scope = .{ .transaction = .{ .id = identity.txn_id, .subtransaction = 0 } },
+                        } },
+                    } } else .finish;
+                    for ([_]controls.Command.Operation{ .begin, last }) |operation| {
                         var writer = try primary.beginWriteTxn();
                         errdefer writer.abort();
                         try controls.apply(a, &writer, enrolled.admission.binding.identity, spec.route.route.group_id, if (standalone) .document else .relational, .{ .admission = enrolled.admission, .checked = checked, .operation = operation });
@@ -111403,6 +111417,18 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                         defer read.abort();
                         break :completion try controls.snapshot(a, &read, enrolled.admission.binding.identity, .{ .admission = enrolled.admission });
                     };
+                    if (mode == .retire_read) {
+                        try std.testing.expect(completed.scope.?.command != null);
+                        try std.testing.expectEqual(1, completed.owner.?.resources);
+                        try std.testing.expectEqual(0, admission.operation.admit.participants.len);
+                        admission.standalone = standalone;
+                        admission.admission.head = (try Helper.read(&store, a, identity)).head;
+                        rejected_admission = admission;
+                        var cancellation = admission;
+                        cancellation.operation = .{ .cancel_admission = .{ .original_actor = admission.actor, .original = admission.operation.admit } };
+                        try store.applyStandaloneCommand(T.group, .{ .apply_sql_prepared_transaction = try std.json.Stringify.valueAlloc(a, cancellation, .{}) });
+                        continue;
+                    }
                     try std.testing.expect(completed.scope != null and completed.scope.?.command == null);
                     try std.testing.expectEqualDeep(@as(?L.scopes.Command, try enrolled.admission.command()), completed.scope.?.completed);
                     try Helper.scope(&store, a, identity, source, 38, .{ .data_ack = .{ .generation = enrolled.admission.generation, .command = frame, .native = completed } });
@@ -111495,10 +111521,10 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                 continue;
             }
             const before = try Helper.read(&store, a, identity);
-            if (mode == .reject_mixed or mode == .reject_stale) {
+            if (mode == .reject_mixed or mode == .reject_stale or mode == .retire_read) {
                 try std.testing.expectEqual(@as(usize, 0), before.records.len);
                 try std.testing.expectEqual(@as(usize, 0), before.receipts.len);
-                if (mode == .reject_stale) {
+                if (mode != .reject_mixed) {
                     // Rejoin the original immutable rejection after a lost
                     // cancellation reply and each real cold store reopen.
                     var cancellation = rejected_admission.?;
@@ -111508,7 +111534,7 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                     try store.applyStandaloneCommand(T.group, .{ .apply_sql_prepared_transaction = bytes });
                     try store.applyStandaloneCommand(T.group, .{ .apply_sql_prepared_transaction = bytes });
                     const outcome = (try std.json.parseFromSliceLeaky(?P.outcomes.Outcome, a, try store.sqlPreparedOutcome(a, T.group, cancellation), .{})).?;
-                    try std.testing.expectEqual(.CatalogGenerationChanged, outcome.rejected);
+                    if (mode == .retire_read) try std.testing.expectEqual(.ExternalTransactionAdmissionExpired, outcome.rejected) else try std.testing.expectEqual(.CatalogGenerationChanged, outcome.rejected);
                     try store.applyStandaloneCommand(T.group, .{ .apply_sql_prepared_transaction = try std.json.Stringify.valueAlloc(a, rejected_admission.?, .{}) });
                     const replay = try Helper.read(&store, a, identity);
                     try std.testing.expectEqual(before.head, replay.head);
@@ -111517,16 +111543,55 @@ test "SQL prepared transaction named lock participant survives bounded cold hand
                 }
                 const scope = (try Helper.scopeRead(&store, a, identity, source, null)).scope.?;
                 if (scope.transaction != null) {
+                    if (mode == .retire_read and scope.releasing and scope.data != null and scope.data.?.count() != 0) {
+                        // Reopen both stores after each native step. The directory
+                        // remains authoritative without a frozen participant.
+                        const live = participant: {
+                            var read = try store.store.beginReadTxn();
+                            defer read.abort();
+                            break :participant (try L.scopes.Data.readParticipant(a, &read, .{ .home = .metadata, .group = T.group, .incarnation = source.incarnation }, source, 1)).?;
+                        };
+                        try std.testing.expect(live.command_open);
+                        try std.testing.expectEqual(1, scope.data.?.open);
+                        const controls = @import("antfly_local_sources").storage_pessimistic_lock_control;
+                        const primary_path = try std.fmt.allocPrintSentinel(a, "{s}-data-primary", .{root}, 0);
+                        var primary = try docstore.DocStore.open(alloc, primary_path.ptr, .{});
+                        defer primary.close();
+                        const native = snapshot: {
+                            var read = try primary.beginReadTxn();
+                            defer read.abort();
+                            break :snapshot try controls.snapshot(a, &read, live.admission.binding.identity, .{ .admission = live.admission });
+                        };
+                        if (native.scope.?.state != .retired) {
+                            var writer = try primary.beginWriteTxn();
+                            errdefer writer.abort();
+                            try controls.apply(a, &writer, live.admission.binding.identity, live.spec.route.route.group_id, if (standalone) .document else .relational, .{
+                                .admission = live.admission,
+                                .checked = .{ .source = scope, .participant = live, .admitted_at_ms = 1 },
+                                .operation = .close,
+                            });
+                            try writer.commit();
+                        } else {
+                            try std.testing.expect(native.frozen == null);
+                            try std.testing.expectEqual(0, native.owner.?.resources);
+                            try Helper.scope(&store, a, identity, source, @intCast(150 + pass), .{ .data_retire = .{ .generation = live.admission.generation, .native = native } });
+                        }
+                        continue;
+                    }
                     try Helper.scope(&store, a, identity, source, @intCast(150 + pass), .{ .release_unadmitted = rejected_admission.? });
-                    if (mode == .reject_stale and pass == 1) {
+                    if (mode != .reject_mixed and pass == 1) {
                         const pending = (try Helper.scopeRead(&store, a, identity, source, null)).scope.?;
                         try std.testing.expect(pending.transaction != null and pending.releasing);
                         try std.testing.expect(pending.transaction.?.decision == null);
                     }
                     continue;
                 }
-                if (mode == .reject_stale) {
+                if (mode != .reject_mixed) {
                     try std.testing.expect(pass > 1);
+                    if (mode == .retire_read) {
+                        try std.testing.expectEqual(0, scope.data.?.open);
+                        try std.testing.expectEqual(0, scope.data.?.count());
+                    }
                     // Unadmitted read retirement must not finish the parent
                     // DDL command. Its independent release still has no decision.
                     try std.testing.expectEqualDeep(identity.lock_scope.?.command, scope.command.?);

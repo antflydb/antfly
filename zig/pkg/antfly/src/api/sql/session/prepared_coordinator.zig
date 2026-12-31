@@ -1192,6 +1192,19 @@ test "SQL prepared native retirement resumes a lost rollback only for the sealed
     const receipt: registry.Receipt = .{ .kind = identity.kind, .owner = owner, .txn_id = identity.txn_id, .session = identity.session.?, .lock_scope = identity.lock_scope, .gid = "", .status = .pending };
     try receipt.validate();
 
+    // A private read keeps the live directory on the release path. No
+    // recovery may reinterpret its empty seal as a read-only COMMIT.
+    try std.testing.expect(!try SessionPurpose.retire_read.needsLockCohort(0, 0, false));
+    try std.testing.expectError(error.InvalidTxnRequest, SessionPurpose.retire_read.needsLockCohort(1, 0, false));
+    try std.testing.expectError(error.InvalidTxnRequest, SessionPurpose.retire_read.needsLockCohort(0, 1, false));
+    try std.testing.expectError(error.InvalidTxnRequest, SessionPurpose.retire_read.needsLockCohort(0, 0, true));
+    try std.testing.expect(try SessionPurpose.commit.needsLockCohort(0, 0, false));
+    try std.testing.expect(try SessionPurpose.rollback.needsLockCohort(0, 0, false));
+    try std.testing.expect(SessionPurpose.retire_read.pending(owner, true) == .observe);
+    try std.testing.expect(SessionPurpose.commit.pending(owner, true) == .commit_empty);
+    try std.testing.expect(SessionPurpose.commit.pending(owner, false) == .observe);
+    try std.testing.expect(SessionPurpose.rollback.pending(owner, true) == .rollback);
+
     // Admission survived, but the first abort proposal did not. A live
     // read-only COMMIT and a restarted observer have the same empty cohort.
     try std.testing.expect(try pendingSessionAction(a, identity, receipt, admitted, .observe, 999) == null);
@@ -2092,11 +2105,45 @@ fn recoverEmptyCohort(source: *Registry, a: A, before: registry.Record, now_ns: 
     return record;
 }
 
+// A private read has no outcome to install at a data participant. In particular,
+// preparing its ACCESS SHARE grants would first finish every command, attach
+// resolution participants, and then cancel that very preparation. Preserve the
+// open directory instead. The durable rejection fences the read's purpose and
+// release_unadmitted retires each native owner, including open commands, before
+// the metadata scope may detach. COMMIT and ROLLBACK still freeze their cohort.
+const SessionPurpose = enum {
+    commit,
+    rollback,
+    retire_read,
+
+    fn needsLockCohort(self: @This(), tables: usize, participants: usize, metadata_effects: bool) !bool {
+        switch (self) {
+            .commit => return true,
+            .rollback => {
+                if (tables != 0) return error.InvalidTxnRequest;
+                return true;
+            },
+            .retire_read => {
+                if (tables != 0 or participants != 0 or metadata_effects) return error.InvalidTxnRequest;
+                return false;
+            },
+        }
+    }
+
+    fn pending(self: @This(), owner: registry.Owner, empty: bool) PendingIntent {
+        return switch (self) {
+            .commit => if (empty) .{ .commit_empty = owner } else .observe,
+            .rollback => .{ .rollback = owner },
+            .retire_read => .observe,
+        };
+    }
+};
+
 /// Scoped COMMIT uses the existing external decision graph. The local seal is
 /// durable before native admission; every later error is reconciliation debt,
 /// never permission to run the ordinary commit coordinator under the same ID.
 pub fn commitScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, guard: transactions.Mutation, tables: []const distributed.TableCommitRequest, abort: bool) !sql_session.CommitResult {
-    return completeScoped(server, user, context, guard.id, tables, abort, false, guard);
+    return completeScoped(server, user, context, guard.id, tables, if (abort) .rollback else .commit, guard);
 }
 
 /// Retire the private admission of a SELECT or population source. Its
@@ -2113,11 +2160,11 @@ pub fn retireReadLocks(server: *http.ApiHttpServer, user: ?http.AuthenticatedIde
     var state = (try durable.loadIntoControlled(server.alloc, id, context)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);
     if (!try execution.Adapter.hasOnlyReadLocks(server.alloc, state)) return error.UnsupportedSqlExecution;
-    return completeScoped(server, user, context, id, &.{}, false, true, guard);
+    return completeScoped(server, user, context, id, &.{}, .retire_read, guard);
 }
 
-fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool, guard: ?transactions.Mutation) !sql_session.CommitResult {
-    return try completeSession(server, user, context, id, tables, abort, retire_read, guard, null) orelse error.InvalidLockScope;
+fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, purpose: SessionPurpose, guard: ?transactions.Mutation) !sql_session.CommitResult {
+    return try completeSession(server, user, context, id, tables, purpose, guard, null) orelse error.InvalidLockScope;
 }
 
 const TenantCommit = @import("../execution/tenant_block.zig").Commit;
@@ -2127,13 +2174,15 @@ const TenantCommit = @import("../execution/tenant_block.zig").Commit;
 /// decision for the whole session, including the grant predicates.
 pub fn commitMixedTenant(context: local.api_operation.RequestContext, guard: transactions.Mutation, tables: []const distributed.TableCommitRequest, tenant: *const TenantCommit) !?sql_session.CommitResult {
     if (context.native_service != null) return error.InvalidLockScope;
-    return completeSession(tenant.root.server, tenant.root.identity.*, context, guard.id, tables, false, false, guard, tenant);
+    return completeSession(tenant.root.server, tenant.root.identity.*, context, guard.id, tables, .commit, guard, tenant);
 }
 
-fn completeSession(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool, guard: ?transactions.Mutation, tenant: ?*const TenantCommit) !?sql_session.CommitResult {
+fn completeSession(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, purpose: SessionPurpose, guard: ?transactions.Mutation, tenant: ?*const TenantCommit) !?sql_session.CommitResult {
     const frame = context.sql_command_fence;
     if ((frame == null) != (tenant != null)) return error.InvalidLockScope;
-    if (abort and tables.len != 0) return error.InvalidTxnRequest;
+    const abort = purpose == .rollback;
+    const retire_read = purpose == .retire_read;
+    if (purpose != .commit and (tables.len != 0 or tenant != null)) return error.InvalidTxnRequest;
     if (server.txn_sessions.durable == null) return error.SqlPreparedDurabilityUnavailable;
     const info = (try server.txn_sessions.readInfoControlled(id, context)) orelse return error.SqlTransactionNotActive;
     var state = (try server.txn_sessions.readSqlStateControlled(server.alloc, id, null, context)) orelse return error.SqlTransactionNotActive;
@@ -2161,7 +2210,7 @@ fn completeSession(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentit
         if (!try constraints.isMixedStatement(cohort.manifest)) return null;
         if (state.metadata.catalog_generations.entries.items.len != 0 or state.metadata.notifications.commands.items.len != 0)
             return error.InvalidLockScope;
-    } else {
+    } else if (try purpose.needsLockCohort(tables.len, cohort.manifest.len, state.metadata.catalog_generations.entries.items.len != 0 or state.metadata.notifications.commands.items.len != 0)) {
         @import("data_locks.zig").attachPreparation(server, a, context, id, &cohort) catch |err| {
             diagnoseScopedFailure(.lock_cohort, err, @errorReturnTrace());
             return err;
@@ -2257,12 +2306,7 @@ fn completeSession(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentit
     try context.ensureActive();
     const recovery_owner = try identity.owner(a);
     var delivery: SessionDelivery = .{
-        .intent = if (abort)
-            .{ .rollback = recovery_owner }
-        else if (!retire_read and generation_cohort == null and cohort.manifest.len == 0)
-            .{ .commit_empty = recovery_owner }
-        else
-            .observe,
+        .intent = purpose.pending(recovery_owner, generation_cohort == null and cohort.manifest.len == 0),
     };
     var plan = (server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard, context) catch |err| {
         diagnoseScopedFailure(.seal, err, @errorReturnTrace());
