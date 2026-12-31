@@ -263,6 +263,12 @@ ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32_rows24, true, 32,
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32, false, 32, 1, 1, __nv_bfloat16)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows16, false, 32, 1, 2, __nv_bfloat16)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows24, false, 32, 1, 3, __nv_bfloat16)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split2, true, 2, 1, 1, float)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split2_rows16, true, 2, 1, 2, float)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split2_rows24, true, 2, 1, 3, float)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split2, false, 2, 1, 1, __nv_bfloat16)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split2_rows16, false, 2, 1, 2, __nv_bfloat16)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split2_rows24, false, 2, 1, 3, __nv_bfloat16)
 
 #define ANTFLY_Q8_ROWS_ENTRY(name, f32, split, tiles, groups, out_type) \
 extern "C" __global__ void __launch_bounds__(split * 32) name( \
