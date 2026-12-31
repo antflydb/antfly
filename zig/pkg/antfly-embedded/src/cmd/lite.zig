@@ -991,10 +991,12 @@ fn promoteWithRestore(
     var staged = try lite_restore_staging.stageAfliteRestoreBackupWithOptions(allocator, path, opts.table, opts.backup_id, opts.location, .{ .file_key_provider = file_key, .staging_dir = opts.staging_dir });
     errdefer staged.deinit(allocator);
 
+    const pin = std.fmt.bytesToHex(staged.table_manifest_sha256, .lower);
     const accepted = try restore_fn(restore_ctx, allocator, opts.table, .{
         .backup_id = staged.backup_id,
         .location = staged.location,
         .connection = opts.connection,
+        .table_manifest_sha256 = &pin,
     }, opts.idempotency_key);
     return .{ .staged = staged, .accepted = accepted };
 }
@@ -3190,6 +3192,7 @@ test "lite promote helper stages backup then submits normal restore request" {
                 .scope = "table",
                 .table_name = table,
                 .backup_id = request.backup_id,
+                .table_manifest_sha256 = request.table_manifest_sha256,
                 .phase = "queued",
                 .cancel_requested = false,
                 .durability_pending_table_count = 0,
@@ -3218,6 +3221,8 @@ test "lite promote helper stages backup then submits normal restore request" {
     try std.testing.expectEqualStrings("9223372036854775807", admitted.job_id);
     try std.testing.expectEqualStrings("queued", admitted.phase);
     try std.testing.expectEqualStrings(staged.backup_id, admitted.backup_id);
+    const pin = std.fmt.bytesToHex(staged.table_manifest_sha256, .lower);
+    try std.testing.expectEqualStrings(&pin, admitted.table_manifest_sha256.?);
     try std.testing.expectEqualStrings("docs", capture.table);
     try std.testing.expectEqualStrings(staged.backup_id, capture.backup_id);
     try std.testing.expectEqualStrings(staged.location, capture.location);

@@ -806,6 +806,33 @@ pub const AntflyClient = struct {
         if (!validRestoreJobId(job.job_id) or std.meta.stringToEnum(Phase, job.phase) == null or
             (!std.mem.eql(u8, job.scope, "table") and !std.mem.eql(u8, job.scope, "cluster")))
             return error.InvalidRestoreResponse;
+        try verifyRestoreCompletion(job);
+    }
+
+    /// Pinned table jobs record exactly one durable publication at completion.
+    /// Released unpinned jobs can lack per-table checkpoints, and cluster jobs
+    /// can skip existing tables. Neither may report pending durability as success.
+    fn verifyRestoreCompletion(job: openapi.types.RestoreJob) !void {
+        if (!std.mem.eql(u8, job.phase, "succeeded")) return;
+        if (job.durability_pending_table_count != 0) return error.InvalidRestoreResponse;
+        if (job.result) |result| {
+            if (result != .object) return error.InvalidRestoreResponse;
+            if (result.object.get("durability")) |value| {
+                if (value != .string or !std.mem.eql(u8, value.string, "durable")) return error.InvalidRestoreResponse;
+            }
+            if (result.object.get("status")) |value| {
+                if (value != .string or !std.mem.eql(u8, value.string, "completed")) return error.InvalidRestoreResponse;
+            }
+            inline for (.{ "failed_table_count", "durability_pending_table_count" }) |name| {
+                if (result.object.get(name)) |value| {
+                    if (value != .integer or value.integer != 0) return error.InvalidRestoreResponse;
+                }
+            }
+        }
+        if (job.table_manifest_sha256 == null and job.native_manifest_sha256 == null and job.destination_primary_key_policy_id == null) return;
+        if (!std.mem.eql(u8, job.scope, "table") or job.cancel_requested or job.attempt_id <= 0 or
+            (job.total_table_count orelse 1) != 1 or job.published_table_count != 1 or job.completed_table_count != 1)
+            return error.InvalidRestoreResponse;
     }
 
     fn verifyRestoreAdmission(job: openapi.types.RestoreJob, backup_id: []const u8, scope: []const u8, key: ?[]const u8) !void {
@@ -1307,6 +1334,75 @@ test "backup and restore client requires opaque resumable job IDs" {
         try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreAdmission(job, "daily", "cluster", "retained"));
         try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob(id, try restoreResponseForTest(200, job)));
     }
+}
+
+test "backup and restore client requires durable pinned publication" {
+    const verify = AntflyClient.verifyRestoreJob;
+    const pin: [64]u8 = @splat('a');
+    const policy: [32]u8 = @splat('b');
+    const table: openapi.types.RestoreJob = .{
+        .job_id = "1",
+        .attempt_id = 1,
+        .scope = "table",
+        .table_name = "docs",
+        .backup_id = "daily",
+        .phase = "succeeded",
+        .cancel_requested = false,
+        .durability_pending_table_count = 0,
+        .published_table_count = 1,
+        .completed_table_count = 1,
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+    };
+    var portable = table;
+    portable.table_manifest_sha256 = &pin;
+    var native = table;
+    native.native_manifest_sha256 = &pin;
+    native.destination_primary_key_policy_id = &policy;
+    for ([_]openapi.types.RestoreJob{ portable, native }) |job| {
+        try verify(job);
+        inline for (.{ "attempt_id", "published_table_count", "completed_table_count" }) |field| {
+            var incomplete = job;
+            @field(incomplete, field) = 0;
+            try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreAdmission(incomplete, "daily", "table", null));
+            try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.checkedRestoreJob(job.job_id, try restoreResponseForTest(200, incomplete)));
+            try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreProgress(job, incomplete));
+            try std.testing.expectError(error.InvalidRestoreResponse, verify(incomplete));
+        }
+        var cancelled = job;
+        cancelled.cancel_requested = true;
+        try std.testing.expectError(error.InvalidRestoreResponse, verify(cancelled));
+        cancelled.phase = "cancelled";
+        try verify(cancelled);
+        var other = job;
+        other.total_table_count = 2;
+        try std.testing.expectError(error.InvalidRestoreResponse, verify(other));
+    }
+
+    var historical = table;
+    historical.completed_table_count = 0;
+    historical.published_table_count = 0;
+    try verify(historical);
+    var cluster = table;
+    cluster.scope = "cluster";
+    cluster.table_name = null;
+    cluster.total_table_count = 3;
+    cluster.completed_table_count = 2;
+    cluster.published_table_count = 2;
+    try verify(cluster);
+    cluster.durability_pending_table_count = 1;
+    try std.testing.expectError(error.InvalidRestoreResponse, verify(cluster));
+    cluster.durability_pending_table_count = 0;
+    for ([_][]const u8{ "{\"status\":\"partial\"}", "{\"failed_table_count\":1}", "{\"durability_pending_table_count\":1}" }) |raw| {
+        var result = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+        defer result.deinit();
+        cluster.result = result.value;
+        try std.testing.expectError(error.InvalidRestoreResponse, verify(cluster));
+    }
+    var pending = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"restore\":\"committed\",\"durability\":\"pending\"}", .{});
+    defer pending.deinit();
+    native.result = pending.value;
+    try std.testing.expectError(error.InvalidRestoreResponse, verify(native));
 }
 
 test "backup and restore client validates admission and detached status phases" {

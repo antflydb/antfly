@@ -22,6 +22,7 @@ subprocess and verifying stdout JSON and exit codes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -494,12 +495,15 @@ def cli_reply_server():
     calls = []
     replies = []
     admissions = []
+    submissions = []
     late_response = threading.Event()
     exceeded_request_budget = threading.Event()
     delay = False
 
     class Handler(BaseHTTPRequestHandler):
         def send_job(self, status, response=None):
+            if callable(response):
+                response = response()
             body = json.dumps(response if response is not None else job).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -508,7 +512,7 @@ def cli_reply_server():
             self.wfile.write(body)
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            submissions.append(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.command, self.path, self.headers.get("Idempotency-Key")))
             if admissions:
                 self.send_job(*admissions.pop(0))
@@ -571,6 +575,7 @@ def cli_reply_server():
                 calls=calls,
                 replies=replies,
                 admissions=admissions,
+                submissions=submissions,
                 late_response=late_response,
                 exceeded_request_budget=exceeded_request_budget,
             )
@@ -888,7 +893,18 @@ def test_cli_preserves_unconfirmed_receipts(case, restore_wait_server):
 
 
 @pytest.mark.parametrize(
-    "mode", ["timeout", "changed", "handoff", "no-wait", "terminal"]
+    "mode",
+    [
+        "timeout",
+        "changed",
+        "handoff",
+        "no-wait",
+        "terminal",
+        "missing-pin",
+        "changed-pin",
+        "pending",
+        "incomplete",
+    ],
 )
 def test_restore_cli_tracks_encrypted_lite_promotion(
     mode, restore_wait_server, tmp_path
@@ -931,13 +947,30 @@ def test_restore_cli_tracks_encrypted_lite_promotion(
         "--idempotency-key",
         job["idempotency_key"],
     ]
+
+    def staged_pin():
+        manifest = target / f"{job['backup_id']}-metadata.json"
+        return hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+    # Compute the expected pin from the staged bytes, independently of the
+    # request. Staging happens inside the command before the first POST.
+    def admission():
+        if mode == "missing-pin":
+            return job
+        return dict(job, table_manifest_sha256=staged_pin())
+
+    server.admissions.append((202, admission))
     expected = [("POST", "/db/v1/tables/docs/restore", job["idempotency_key"])]
     if mode == "timeout":
         args.extend(["--wait-timeout", "0"])
-    elif mode == "no-wait":
+    elif mode in {"no-wait", "missing-pin"}:
         args.append("--no-wait")
-    elif mode == "terminal":
-        job.update(phase="succeeded", published_table_count=1, completed_table_count=1)
+    elif mode in {"terminal", "incomplete"}:
+        job.update(
+            phase="succeeded",
+            published_table_count=1,
+            completed_table_count=int(mode != "incomplete"),
+        )
     else:
         attempt = dict(
             job,
@@ -948,23 +981,37 @@ def test_restore_cli_tracks_encrypted_lite_promotion(
         )
         if mode == "changed":
             attempt["idempotency_key"] = "other-admission"
-        server.replies.append((200, attempt))
+        if mode == "pending":
+            attempt["durability_pending_table_count"] = 1
+
+        def completion():
+            pin = "0" * 64 if mode == "changed-pin" else staged_pin()
+            return dict(attempt, table_manifest_sha256=pin)
+
+        server.replies.append((200, completion))
         expected.append(("GET", f"/db/v1/restore/jobs/{job['job_id']}", None))
 
     result = subprocess.run(
         [*command, *args], text=True, capture_output=True, timeout=10
     )
     assert server.calls == expected, result.stderr
-    assert not server.replies
-    if mode in {"changed", "timeout"}:
+    assert not server.replies and not server.admissions
+    assert json.loads(server.submissions[0])["table_manifest_sha256"] == staged_pin()
+    if mode in {"missing-pin", "incomplete"}:
         assert result.returncode != 0
-        error = "InvalidRestoreResponse" if mode == "changed" else "RestoreWaitTimeout"
+        assert "InvalidRestoreResponse" in result.stderr
+        assert not result.stdout
+        return
+    if mode in {"changed", "changed-pin", "pending", "timeout"}:
+        assert result.returncode != 0
+        error = "RestoreWaitTimeout" if mode == "timeout" else "InvalidRestoreResponse"
         assert error in result.stderr
     else:
         assert result.returncode == 0, result.stderr
     receipt = parse_json(result.stdout)
     assert receipt["job_id"] == job["job_id"]
     assert receipt["idempotency_key"] == job["idempotency_key"]
+    assert receipt["table_manifest_sha256"] == staged_pin()
     assert receipt["phase"] == (
         "succeeded" if mode in {"handoff", "terminal"} else "running"
     )
