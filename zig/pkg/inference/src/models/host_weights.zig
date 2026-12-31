@@ -268,6 +268,10 @@ pub const HostPreparation = struct {
     intent: enum { execute, device_upload } = .execute,
     include_auxiliary_tensors: bool = false,
     bind_native_packed_experts: bool = false,
+    /// The native backend executes this session: its projection and
+    /// embedding kernels read every GGUF block format directly, so dense
+    /// decoders keep one quantized copy (`nativeKeepsGptWeightQuantizedOnly`).
+    native_execution: bool = false,
 };
 
 /// Detect the model architecture from config.json.
@@ -1614,6 +1618,54 @@ pub fn shouldKeepResidentGptWeightQuantizedOnly(
     };
 }
 
+/// Native dense decoders read their GGUF blocks directly: projections go
+/// through the quantized linear routes and embedding rows dequantize on
+/// lookup (`embeddingLookupInto`), so a widened F32 copy is never read. A
+/// Qwen3 0.6B Q4_K_M load kept 2.5 GB of such copies against a 0.46 GB
+/// checkpoint. Device uploads keep the shared policy above.
+fn nativeKeepsGptWeightQuantizedOnly(store: tensor_store_mod.TensorStore, arch_config: ArchConfig, key: []const u8, source_name: []const u8) !bool {
+    if (comptime !model_definition.hasPayload(.gpt)) return false;
+    if (store.kind() != .gguf or std.meta.activeTag(arch_config) != .gpt) return false;
+    const config = arch_config.gpt;
+    switch (config.family) {
+        .llama, .mistral, .qwen2, .qwen3, .qwen3_vl => {},
+        else => return false,
+    }
+    if (config.usesMoe() or !nativeDenseDecoderMatrixKey(key)) return false;
+    const file = store.ggufFile() orelse return false;
+    const tensor = gguf_mod.tensor_catalog.Catalog.init(file).find(source_name) orelse return false;
+    return nativeReadsQuantizedGptWeight(tensor.tensor_type);
+}
+
+fn nativeDenseDecoderMatrixKey(key: []const u8) bool {
+    if (isGptEmbeddingTableKey(key) or std.mem.eql(u8, key, "lm_head.weight")) return true;
+    if (!std.mem.startsWith(u8, key, "model.layers.")) return false;
+    const suffixes = [_][]const u8{ ".self_attn.q_proj.weight", ".self_attn.k_proj.weight", ".self_attn.v_proj.weight", ".self_attn.o_proj.weight", ".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight" };
+    for (suffixes) |suffix| if (std.mem.endsWith(u8, key, suffix)) return true;
+    return false;
+}
+
+fn nativeReadsQuantizedGptWeight(tensor_type: gguf_mod.tensor_types.TensorType) bool {
+    return switch (tensor_type) {
+        .known => |known| switch (known) {
+            .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+test "native dense decoders keep quantized projections and embeddings only" {
+    try std.testing.expect(nativeDenseDecoderMatrixKey("model.embed_tokens.weight"));
+    try std.testing.expect(nativeDenseDecoderMatrixKey("lm_head.weight"));
+    try std.testing.expect(nativeDenseDecoderMatrixKey("model.layers.3.mlp.down_proj.weight"));
+    try std.testing.expect(!nativeDenseDecoderMatrixKey("model.layers.3.input_layernorm.weight"));
+    try std.testing.expect(!nativeDenseDecoderMatrixKey("visual.blocks.0.attn.qkv.weight"));
+    try std.testing.expect(nativeReadsQuantizedGptWeight(.{ .known = .Q4_K }));
+    try std.testing.expect(nativeReadsQuantizedGptWeight(.{ .known = .Q6_K }));
+    try std.testing.expect(!nativeReadsQuantizedGptWeight(.{ .known = .F16 }));
+}
+
 pub fn defaultResidentExpertsPerLayer(arch_config: ArchConfig) usize {
     return switch (arch_config) {
         .gpt => |cfg| blk: {
@@ -2119,7 +2171,9 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
             continue;
         }
 
-        if (direct_quant_enabled and ((keep_gliner_q8 and try storeTensorIsQuantized(allocator, store, full_name)) or try shouldKeepResidentWeightQuantizedOnly(allocator, store, arch_config, key, full_name))) {
+        if (direct_quant_enabled and ((keep_gliner_q8 and try storeTensorIsQuantized(allocator, store, full_name)) or try shouldKeepResidentWeightQuantizedOnly(allocator, store, arch_config, key, full_name) or
+            (preparation.native_execution and try nativeKeepsGptWeightQuantizedOnly(store, arch_config, key, full_name))))
+        {
             const tensor_ref = try store.describeTensor(allocator, full_name);
             defer {
                 var ref = tensor_ref;
