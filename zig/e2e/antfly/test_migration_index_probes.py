@@ -1196,6 +1196,56 @@ def _reader_reply(status=200, **body):
     )
 
 
+def test_remote_raft_readers_require_consistent_leadership_before_dispatch():
+    from retained_statement_qualification import raft_reader_authority
+
+    def report(leader=8, term=12):
+        return {
+            "stores": [
+                dict(
+                    store_id=node,
+                    group_statuses=[
+                        dict(
+                            group_id=7,
+                            local_voter=True,
+                            local_leader=node == leader,
+                            raft_term=term,
+                            raft_applied_index=9,
+                        )
+                    ],
+                )
+                for node in (8, 9, 10)
+            ],
+            "merged_group_statuses": [
+                dict(group_id=7, leader_store_id=leader, leader_known=True)
+            ],
+        }
+
+    def read(other):
+        return raft_reader_authority([report(), other, report()], 7, {8, 9, 10})
+
+    assert read(report()) == (8, 12)
+    for other in (None, report(leader=9), report(term=11)):
+        assert read(other) is None
+    for change in (
+        dict(local_voter=False),
+        dict(local_leader=True),
+        dict(raft_term=13),
+        dict(raft_applied_index=0),
+        dict(transition_pending=True),
+        dict(joint_consensus=True),
+    ):
+        stale = report()
+        stale["stores"][1]["group_statuses"][0].update(change)
+        assert read(stale) is None
+    stale = report()
+    stale["merged_group_statuses"][0]["leader_store_id"] = 9
+    assert read(stale) is None
+    stale = report()
+    stale["stores"][1]["store_id"] = 8
+    assert read(stale) is None
+
+
 @pytest.mark.parametrize(
     "fault", [None, "admit", "capture", "cancel", "next", "denied", "uncertain"]
 )

@@ -351,6 +351,25 @@ def _check_remote_statement(cluster, reads, request, case):
         result = reads.during(owner_page, change, fetch, 200, "POST", at_reply=True)
         return statements.denied(case, result, 403)
 
+    if cluster.data_backend == "raft":
+        # The write may have finished on a newly elected owner. Recheck the
+        # independent reports before sending even the first SQL capture.
+        # Once a request reaches an owner, no failed cut may be replayed.
+        def ready():
+            current = cluster.fully_replicated_topology(
+                case.table, shard_count=1, replica_count=len(owners)
+            )
+            if current != topology:
+                return None
+            for view in cluster.last_metadata_snapshots:
+                if _placement_rosters(view, groups)[group] != owners:
+                    return None
+            return statements.raft_reader_authority(
+                cluster.last_metadata_snapshots, group, owners
+            )
+
+        authority = wait_until(ready, timeout_s=30)
+        assert authority, f"{case.mode} has no agreed Raft statement owner"
     initial = wait_until(lambda: reads.initial(case, fetch), timeout_s=30)
     assert initial is not None, case.mode
     # Hold the first page request after the owner issued a cursor but

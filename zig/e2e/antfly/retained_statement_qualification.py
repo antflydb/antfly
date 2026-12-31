@@ -757,6 +757,51 @@ class StandbyPage:
         )
 
 
+def raft_reader_authority(snapshots, group, owners):
+    """Require the named voters and all catalog replicas to agree before dispatch."""
+    if not snapshots or not owners:
+        return None
+    agreed = None
+    for snapshot in snapshots:
+        if snapshot is None:
+            return None
+        reports = [
+            (int(store["store_id"]), status)
+            for store in snapshot["stores"]
+            for status in store.get("group_statuses", ())
+            if int(status["group_id"]) == group and status.get("local_voter")
+        ]
+        if len(reports) != len(owners) or {node for node, _ in reports} != owners:
+            return None
+        leaders = [node for node, state in reports if state.get("local_leader")]
+        terms = {int(state.get("raft_term", 0)) for _, state in reports}
+        if len(leaders) != 1 or len(terms) != 1 or 0 in terms:
+            return None
+        if any(
+            int(state.get("raft_applied_index", 0)) <= 0
+            or state.get("joint_consensus")
+            or state.get("transition_pending")
+            for _, state in reports
+        ):
+            return None
+        merged = [
+            item
+            for item in snapshot["merged_group_statuses"]
+            if int(item["group_id"]) == group
+        ]
+        if (
+            len(merged) != 1
+            or not merged[0].get("leader_known")
+            or int(merged[0]["leader_store_id"]) != leaders[0]
+        ):
+            return None
+        current = (leaders[0], terms.pop())
+        if agreed is not None and current != agreed:
+            return None
+        agreed = current
+    return agreed
+
+
 def cases():
     return tuple(Workload(mode, f"retained_{mode}") for mode in MODES)
 
