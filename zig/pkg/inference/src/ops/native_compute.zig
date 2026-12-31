@@ -7949,7 +7949,7 @@ pub fn preparedQ4KCopiesForTest() PreparedQ4KCopiesForTest {
     return .{};
 }
 const PreparedQ4KCopiesForTest = struct {
-    fn done(_: @This()) void {
+    pub fn done(_: @This()) void {
         q4k_prepared_copies_for_test = false;
     }
 };
