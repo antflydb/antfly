@@ -133,6 +133,7 @@ def _unconfirmed_errors(positions):
         rb"(?m)^scoped SQL admission failure stage="
         rb"(payload|cohort|lock_cohort|admit|prepare|recover|session|session_receipt|"
         rb"session_scope|session_outbox_ack|session_native_recover|session_index_scope|"
+        rb"session_load|session_read|session_reject_cancel|session_reject_release|session_reject_native|"
         rb"predecessor_resolve|predecessor_lock_release|command|seal) "
         rb"err=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
     )
@@ -164,7 +165,13 @@ def _unconfirmed_errors(positions):
             observations.add(
                 b"cause=" + cause + b" finish=" + finish + b" entered=" + entered
             )
-    details = sorted(observations)[:3] + sorted(phases)[:2]
+    # Preserve the specific failed release step even when command, implicit
+    # scope and session layers also reported the same terminal failure.
+    details = sorted(
+        observations,
+        key=lambda value: (not value.startswith(b"observed=scoped/session_"), value),
+    )[:4]
+    details = sorted(details) + sorted(phases)[:2]
     return ", ".join(value.decode("ascii") for value in details)
 
 
