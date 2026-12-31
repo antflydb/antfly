@@ -9875,8 +9875,9 @@ fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext)
         return getenvUsize("ANTFLY_DENSE_DECODE_EVAL_STRIDE") orelse 0;
     }
     // A planned prefill chunk over a plain cache runs as the plan's frames;
-    // an evaluation every other layer would end a segment there and wait.
-    if (decode_context) |dc| if (dc.plain_kv != null and !config.usesMoe()) return 0;
+    // an evaluation every other layer would end a segment there and wait
+    // (MoE chunks route their experts on the device, so they too).
+    if (decode_context) |dc| if (dc.plain_kv != null) return 0;
     if (config.usesMoe() or decode_context != null) return 2;
     return 1;
 }
@@ -9924,6 +9925,15 @@ test "a row-batched plain-KV decode step is recognized as decode, same as a sing
     // keeps the old "not yet known to be one planned frame" fallback.
     const prefill = DecodeContext{ .total_sequence_len = 8, .query_sequence_len = 8, .kv_sequence_len = 8 };
     try std.testing.expect(!isDecodeStep(&prefill));
+    try std.testing.expectEqual(@as(usize, 2), decoderLayerEvalStride(moe_cfg, &prefill));
+
+    // A planned prompt chunk over a plain cache streams as the plan's frames
+    // with no mid-stack evaluation, dense or MoE: an evaluation every other
+    // layer would submit and wait there.
+    const chunk = DecodeContext{ .total_sequence_len = 8, .query_sequence_len = 8, .kv_sequence_len = 8, .plain_kv = &cache };
+    try std.testing.expect(!isDecodeStep(&chunk));
+    try std.testing.expectEqual(@as(usize, 0), decoderLayerEvalStride(dense_cfg, &chunk));
+    try std.testing.expectEqual(@as(usize, 0), decoderLayerEvalStride(moe_cfg, &chunk));
 }
 
 fn disableSlidingAttentionDebug() bool {
