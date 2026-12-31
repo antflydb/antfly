@@ -782,7 +782,9 @@ FOCUSED = {
         },
     },
     STANDBY_UPGRADE_FOCUS: {
-        "test_standby": {"test_released_plaintext_standby_verifier_upgrade": (None,)},
+        "test_standby": {
+            "test_released_plaintext_standby_verifier_upgrade": migration.MODES,
+        },
     },
     SELECTOR_FOCUS: {
         "test_context_sources_auth": {

@@ -14652,18 +14652,24 @@ checks that decoding the released bytes produces the same current schema.
 This path supports interrupted plaintext upgrades. It does not recognize
 intermediate encrypted formats.
 
-The [standby drill](e2e/antfly/test_standby.py) captures a real plaintext
-seed, releases its slot and stops the release primary. A fresh candidate
-standby opens the original seed offline and reads the original row.
-Standalone v0.3.10 did not enroll a store verifier. The archive command
-must reject this empty set. An otherwise recoverable seed cannot authorize
-retirement. The drill then opens the original primary with the candidate
-under the standalone lease, checks its hybrid identity and writes a second
-row under HA. It strips only the public enrollment records from a copy of
-the successor checkpoint. The recovery archive resides on a separate
-encrypted volume. Recovery must fail while that volume is detached, then
-reconstruct the exact pinned bytes after remount. A live standby must serve
-both generations of data without acquiring the primary signing keys.
+The [standby drill](e2e/antfly/test_standby.py) runs separate document and
+relational cases. The released primary captures a plaintext seed, releases
+its slot and stops. A fresh candidate standby opens that seed offline and
+checks the original rows. The v0.3.10 and v0.3.12 HA listeners fence
+`POST /rows/query`, so the relational case probes the `by_body` index
+on cold standalone opens of the released and candidate binaries.
+
+The original seed has no store verifier and cannot authorize retirement.
+The candidate enrolls the primary, writes under HA and checks its hybrid
+identity across restart. The drill removes only public enrollment records
+from a copy of the successor checkpoint. The verifier archive lives on
+a separate encrypted volume. Recovery must fail while it is detached and
+reconstruct the exact pinned bytes after remount. The standby installs
+that seed without the primary signing keys, replays a new write and
+acknowledges it under RemoteApply. After restart and promotion, the drill
+checks the former primary's fence, all rows and the relational index.
+The separate current-writer migration drill covers independent encrypted
+metadata stores and their key rotation.
 
 The [Raft drill](e2e/antfly/test_backup_restore.py) starts three released
 metadata voters and three released data voters. It observes every original

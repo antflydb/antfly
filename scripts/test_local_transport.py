@@ -3655,6 +3655,21 @@ def test_standby_seed_needs_its_own_metadata_key_remount(tmp_path):
         local.verify_results(path, matrix, require_volume=True)
 
 
+@pytest.mark.parametrize("mode", ["document", "relational"])
+def test_released_standby_subset_requires_its_own_verifier_remount(tmp_path, mode):
+    matrix = local.FOCUSED[local.STANDBY_UPGRADE_FOCUS]
+    name = f"test_standby.py::test_released_plaintext_standby_verifier_upgrade[{mode}]"
+    path = tmp_path / "results.xml"
+    suite = results(path, [name], volume=True)
+    passed, _ = local.verify_results(path, matrix, selection=[name])
+    assert passed == [name]
+    _, marker = volume_evidence(suite[0])
+    marker.set("name", "encrypted_standby_metadata_key_remount")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, selection=[name])
+
+
 @pytest.mark.parametrize("name", sorted(local.migration.NODES))
 def test_selected_migration_requires_a_cold_remount(tmp_path, name):
     path = tmp_path / "migration.xml"
@@ -4423,13 +4438,13 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     assert (
         report["volume_recovery"]["verified_cases"]
         == {
-            local.STANDBY_UPGRADE_FOCUS: 1,
+            local.STANDBY_UPGRADE_FOCUS: 2,
             local.INDEX_UPGRADE_FOCUS: 2,
             local.RAFT_UPGRADE_FOCUS: 4,
         }[focus]
     )
-    assert report["volume_recovery"].get("verified_remounts", 0) == int(
-        focus == local.STANDBY_UPGRADE_FOCUS
+    assert report["volume_recovery"].get("verified_remounts", 0) == (
+        2 if focus == local.STANDBY_UPGRADE_FOCUS else 0
     )
 
 
@@ -4654,9 +4669,10 @@ def test_encryption_contract_matches_current_writers_and_released_backends():
             "plaintext_raft" in node
             for node in local.expected_cases(local.FOCUSED[focus])
         )
-    assert local.expected_cases(local.FOCUSED[local.STANDBY_UPGRADE_FOCUS]) == {
-        "test_standby.py::test_released_plaintext_standby_verifier_upgrade"
-    }
+    standby = "test_standby.py::test_released_plaintext_standby_verifier_upgrade"
+    enrolled = local.expected_cases(local.FOCUSED[local.STANDBY_UPGRADE_FOCUS])
+    assert enrolled == {f"{standby}[{mode}]" for mode in ("document", "relational")}
+    assert collected_ids(standby) == sorted(enrolled)
 
 
 @pytest.mark.parametrize("node", sorted(local.migration.NODES))
