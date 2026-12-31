@@ -11455,7 +11455,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     # Includes hierarchy, vector routing, graph anchor grants
                     # and role or grant loss at the group handoff, plus the
                     # graph fusion and page projection request fixtures.
-                    ("table_reads.zig", "consumerTests"): 41,
+                    ("table_reads.zig", "consumerTests"): 42,
                     ("internal_group_operations.zig", "consumerTests"): 1,
                     ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,
@@ -17270,9 +17270,11 @@ class DatabaseFilePolicy(unittest.TestCase):
                 write.index("protected_text." + direct + "("),
                 write.index(".beginAtomicWrite("),
             )
+        forwarding = function_flow(text, "prepareMergedSegmentToFileWithSourceMap")
+        self.assertIn("self.prepareMergedSegmentToFileWithOptions(", forwarding)
         for name, segment_id in (
             ("indexSegmentFromSinkBuilder", "seg_id"),
-            ("prepareMergedSegmentToFileWithSourceMap", "new_seg_id"),
+            ("prepareMergedSegmentToFileWithOptions", "new_seg_id"),
         ):
             write = function_flow(text, name)
             self.assertIn(

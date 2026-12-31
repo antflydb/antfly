@@ -651,7 +651,7 @@
     ["beginAtomicWrite", "beginAtomicWriteWithPermit"],
     ["materializeWithSink", "createFilePortable", "writer"],
     ["indexSegmentFromSinkBuilder", "beginAtomicWrite", "finishMapped", "finishSource"],
-    ["prepareMergedSegmentToFileWithSourceMap", "beginAtomicWrite", "finishMapped", "finishSource"],
+    ["prepareMergedSegmentToFileWithOptions", "beginAtomicWrite", "finishMapped", "finishSource"],
     ["mapSegmentFile", "mmap", "openat"],
     ["authenticatedScratchDirectory", "privateScratchDirectory"],
     ["loadSegmentRange", "openImmutableSource"],
