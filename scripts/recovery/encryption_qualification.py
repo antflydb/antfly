@@ -323,6 +323,15 @@ def _migration_pins(row):
         yield "post-recovery envelopes", audit["envelopes_sha256"]
         if name != "retained-4":  # The detached copy shares the donor's IDs.
             yield "post-recovery stores", audit["store_ids_sha256"]
+    if departure := row["post_recovery"].get("raft_departure"):
+        for field in (
+            "root_sha256",
+            "data_sha256",
+            "wal_sha256",
+            "session_sha256",
+            "session_inventory_sha256",
+        ):
+            yield "Raft departure", departure[field]
     if cancelled := row.get("cancelled_owners"):
         # The staging plan commits to this restore's source artifacts, even
         # though cancellation prevented the target from being published.
@@ -512,7 +521,7 @@ def _validate(backend, mode, row):
         _validate_voters(expect, row, mode, backend)
     _validate_readers(expect, row, backend, mode)
     if not standby:
-        _validate_recovered_voters(expect, row)
+        _validate_recovered_voters(expect, row, backend)
 
 
 def _validate_readers(expect, row, backend, mode):
@@ -647,6 +656,7 @@ def _validate_voters(expect, row, mode, backend):
         cancelled_stores=3 * retained_stores,
         predecessor="migration",
         successor="successor",
+        **({"raft_departure_sha256": valid_nonempty_pin} if backend == "raft" else {}),
     )
     expect(
         "retained",
@@ -758,7 +768,7 @@ def _validate_voters(expect, row, mode, backend):
         raise ValueError("rejoin did not verify the complete restored workload")
 
 
-def _validate_recovered_voters(expect, row):
+def _validate_recovered_voters(expect, row, backend):
     # A departed voter remains a separate retirement obligation. The
     # detached copy of voter 4 has its own envelopes but the same store IDs.
     incoming = row["rejoin"]["node"]
@@ -782,6 +792,11 @@ def _validate_recovered_voters(expect, row):
             p == placement and all(_positive(n) for pair in p for n in pair)
         ),
         inventories=lambda audits: isinstance(audits, dict) and audits.keys() == names,
+        **(
+            {"raft_departure": lambda value: isinstance(value, dict)}
+            if backend == "raft"
+            else {}
+        ),
     )
     audits = row["post_recovery"]["inventories"]
     for name, audit in audits.items():
@@ -815,6 +830,34 @@ def _validate_recovered_voters(expect, row):
         or len({a["inventory_sha256"] for a in audits.values()}) != 5
     ):
         raise ValueError("mismatched post-recovery primary inventories")
+    if backend == "raft":
+        # The full outgoing image is a stopped archive. Its live source must
+        # have retired the same groups and retained its session and apply keys.
+        node = row["replacement"]["departing"]
+        departure = row["post_recovery"]["raft_departure"]
+        binding = dict(
+            node=node,
+            primary_sha256=audits[str(node)]["envelopes_sha256"],
+            root_sha256=valid_nonempty_pin,
+            data_sha256=valid_nonempty_pin,
+            wal_sha256=valid_nonempty_pin,
+            session_sha256=valid_nonempty_pin,
+        )
+        groups = row["enrollment"]["groups"]
+        _expect(
+            row["post_recovery"],
+            "raft_departure",
+            **binding,
+            removed_groups=lambda g: g == groups and all(_positive(n) for n in g),
+            session_copies=lambda n: _positive(n) and n >= 2,
+            session_inventory_sha256=valid_nonempty_pin,
+        )
+        if canonical_json_sha256({key: departure[key] for key in binding}) != row[
+            "rewrap"
+        ]["raft_departure_sha256"] or departure["session_inventory_sha256"] in {
+            a["inventory_sha256"] for a in audits.values()
+        }:
+            raise ValueError("mismatched post-recovery Raft departure")
 
 
 def _validate_standby(expect, row, mode):

@@ -598,6 +598,22 @@ def migration_evidence(name):
                 plan_blake3=pin("cancelled"), revision=3, groups=3, assignments=9
             )
             steps["retained"]["dependencies"] = 13
+        else:
+            departure = dict(
+                node=6,
+                primary_sha256=inventories["6"]["envelopes_sha256"],
+                root_sha256=pin("root-6"),
+                data_sha256=pin("data-6"),
+                wal_sha256=pin("wal-6"),
+                session_sha256=pin("session-6"),
+            )
+            steps["rewrap"]["raft_departure_sha256"] = canonical_json_sha256(departure)
+            steps["post_recovery"]["raft_departure"] = dict(
+                **departure,
+                removed_groups=groups.copy(),
+                session_copies=3,
+                session_inventory_sha256=pin("post-session-6"),
+            )
 
     def reader(step, **observed):
         steps[step] = dict(

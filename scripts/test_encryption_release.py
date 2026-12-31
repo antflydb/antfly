@@ -557,6 +557,64 @@ def test_post_rejoin_requires_every_approved_physical_copy(node, fault):
         migration.validate(node, report)
 
 
+@pytest.mark.parametrize(
+    "node", [node for node in VOTERS if migration.NODES[node][0] == "raft"]
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-disk",
+        "missing-archive-pin",
+        "copied-inventory",
+        "node",
+        "primary_sha256",
+        "root_sha256",
+        "data_sha256",
+        "wal_sha256",
+        "session_sha256",
+        "session_copies",
+        "removed_groups",
+    ],
+)
+def test_raft_departure_requires_the_original_disk_and_archive(node, fault):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    post = facts["post_recovery"]
+    stopped = post["raft_departure"]
+    if fault == "missing-disk":
+        del post["raft_departure"]
+    elif fault == "missing-archive-pin":
+        del facts["rewrap"]["raft_departure_sha256"]
+    elif fault == "copied-inventory":
+        stopped["session_inventory_sha256"] = post["inventories"]["6"][
+            "inventory_sha256"
+        ]
+    else:
+        stopped[fault] = {
+            "node": 4,
+            "primary_sha256": post["inventories"]["4"]["envelopes_sha256"],
+            "session_copies": 1,
+            "removed_groups": facts["enrollment"]["groups"][:-1],
+        }.get(fault, "e" * 64)
+    with pytest.raises(
+        ValueError, match="raft_departure|Raft departure|post_recovery|rewrap"
+    ):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize(
+    "node", [node for node in VOTERS if migration.NODES[node][0] == "quepaxa"]
+)
+def test_quepaxa_history_cannot_use_a_drained_raft_receipt(node):
+    report = migration_evidence(node)
+    donor = next(n for n in VOTERS if migration.NODES[n][0] == "raft")
+    report["observations"]["post_recovery"]["raft_departure"] = migration_evidence(
+        donor
+    )["observations"]["post_recovery"]["raft_departure"]
+    with pytest.raises(ValueError, match="post_recovery"):
+        migration.validate(node, report)
+
+
 @pytest.mark.parametrize("node", STANDBY)
 @pytest.mark.parametrize(
     "field,value",

@@ -114,6 +114,129 @@ def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
         current.audit(target, ring)
 
 
+@pytest.mark.parametrize(
+    "fault",
+    (
+        None,
+        "reused-group",
+        "hidden-archive",
+        "pending-cleanup",
+        "pending-intent",
+        "quarantine",
+        "substituted-disk",
+        "changed-session",
+        "changed-data",
+        "changed-wal",
+        "extra-archive",
+    ),
+)
+def test_raft_departure_reconciles_retained_image_and_drained_disk(
+    tmp_path, monkeypatch, fault
+):
+    import shutil
+    import zlib
+
+    import voter_qualification as voter
+
+    root = tmp_path / "data-6-replicas"
+    root.mkdir()
+    identity = b"AFROOTI1" + struct.pack("<I", 1) + bytes(range(16))
+    identity += struct.pack("<I", zlib.crc32(identity))
+    (root / "root_identity.checkpoint").write_bytes(identity)
+    binary = tmp_path / "cli"
+    binary.touch()
+    ring = tmp_path / "successor"
+    ring.touch()
+    target = SimpleNamespace(backend="raft", cli_binary=binary)
+    session = root / "api-transaction-sessions"
+    group = root / "group-42"
+    table = group / "table-db"
+    journal = table / "change_journal"
+    data = root / "data-apply-groups/group-42"
+    wal = group / "node-6/raft-log/state-wal"
+    files = {}
+    stores = {}
+    for index, path in enumerate(
+        (session, table, journal, root / "data-apply-store", data, wal), 1
+    ):
+        path.mkdir(parents=True)
+        envelope = path / "directory.key"
+        envelope.write_bytes(bytes([index]))
+        files[envelope] = voter.file_sha256(envelope)
+        if path in (session, table, journal):
+            stores[str(path.relative_to(root))] = dict(
+                store_id=f"{index:032x}", sha256=files[envelope].hex()
+            )
+    (group / "table-directory-key.enrolled").touch()
+    (session / "wal").mkdir()
+    (session / "wal.protection").write_bytes(bytes(64))
+    (session / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+    cut = voter._PrimaryCut(root, (42,), stores)
+    destination = tmp_path / "departing-voter"
+    departure = voter._RaftDeparture.retain(6, cut, destination, files)
+    assert departure.archive.digest == cut.digest
+    assert not voter._retirement_settled(root)
+    trash = root / ".antfly-drop-trash"
+    trash.mkdir()
+    moved = group.rename(trash / "retired-replica-group-42-1")
+    assert not voter._retirement_settled(root)
+    if fault != "pending-cleanup":
+        shutil.rmtree(moved)
+        assert voter._retirement_settled(root)
+    if fault in ("pending-intent", "quarantine"):
+        name = (
+            ".antfly-replica-retirement"
+            if fault == "pending-intent"
+            else ".antfly-recovery-quarantine"
+        )
+        (root / name).mkdir()
+        (root / name / "batch").touch()
+    elif fault == "reused-group":
+        shutil.copytree(destination / group.name, group)
+    elif fault == "hidden-archive":
+        shutil.copytree(destination / group.name, root / "stash/copy")
+    elif fault == "substituted-disk":
+        (root / "root_identity.checkpoint").write_bytes(identity[:-1] + b"x")
+    elif fault == "changed-session":
+        (session / "directory.key").write_bytes(b"other")
+    elif fault == "changed-data":
+        (data / "directory.key").write_bytes(b"other")
+    elif fault == "changed-wal":
+        (destination / wal.relative_to(root) / "directory.key").write_bytes(b"other")
+    elif fault == "extra-archive":
+        shutil.copytree(session, destination / "extra")
+
+    def audit(cluster, successor, copies):
+        assert cluster is target and successor == ring
+        result = []
+        for item in copies:
+            receipt = dict(ref=item["ref"])
+            if item["format"] == "directory_key":
+                assert item["path"] == str(session / "directory.key")
+                receipt.update(
+                    wrapping_key_id="successor",
+                    expected_sha256=item["sha256"],
+                    object_id=stores[session.name]["store_id"],
+                )
+            result.append(receipt)
+        return copies, dict(
+            copies=result, inventory_sha256=canonical_json_sha256(copies)
+        )
+
+    monkeypatch.setattr(voter, "_audit_successor", audit)
+    if fault is not None:
+        with pytest.raises((ValueError, AssertionError)):
+            departure.audit(target, ring)
+        return
+    result = departure.audit(target, ring)
+    assert departure.binding.items() <= result.items()
+    assert result["removed_groups"] == [42] and result["session_copies"] >= 2
+    assert result["session_sha256"] == stores[session.name]["sha256"]
+    (session / "wal/index").write_bytes(struct.pack("<16xQQ36x", 2, 1))
+    reread = departure.audit(target, ring)
+    assert reread["session_inventory_sha256"] != result["session_inventory_sha256"]
+
+
 @pytest.mark.parametrize("mode", ["observe", "submit", "abort", "expired", "retry"])
 def test_restore_voters_pause_only_at_native_dispatch(tmp_path, mode):
     import os

@@ -19,7 +19,9 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -398,6 +400,14 @@ class _PrimaryCut:
             snapshots=snapshots,
             roster=roster,
         )
+        return self._audit_selected(
+            target, successor, identity, selected, snapshots, roster
+        )
+
+    def _audit_selected(self, target, successor, identity, selected, snapshots, roster):
+        root = self.root
+        root_id = identity[12:28].hex()
+        authority = root / "root_identity.checkpoint"
         names = {str(store.relative_to(root)) for store in selected}
         assert names == self.stores.keys()
         controls = {
@@ -437,6 +447,113 @@ class _PrimaryCut:
             store_ids_sha256=backup.canonical_json_sha256(observed),
             envelopes_sha256=self.digest,
             inventory_sha256=report["inventory_sha256"],
+        )
+
+
+def _retirement_settled(root):
+    # Raft removes each entire group by durable rename. Its background
+    # worker can still own trash or an intent after metadata permits exit.
+    for entry in root.iterdir():
+        if entry.name.startswith("group-"):
+            return False
+        if entry.name in (
+            ".antfly-drop-trash",
+            ".antfly-drop-repair",
+            ".antfly-replica-retirement",
+            ".antfly-recovery-quarantine",
+        ):
+            if not stat.S_ISDIR(entry.lstat().st_mode) or any(entry.iterdir()):
+                return False
+    return True
+
+
+@dataclass(frozen=True)
+class _RaftDeparture:
+    """An enrolled archive and its separately checked, drained source disk."""
+
+    node: int
+    source: Path
+    archive: _PrimaryCut
+    identity: bytes
+    data: dict
+    wal: dict
+
+    @classmethod
+    def retain(cls, node, cut, destination, envelopes):
+        root = cut.root
+        identity = (root / "root_identity.checkpoint").read_bytes()
+
+        def pins(directories):
+            return {
+                str(path.relative_to(root) / "directory.key"): envelopes[
+                    path / "directory.key"
+                ].hex()
+                for path, _ in directories
+            }
+
+        # The independently authenticated cold-start pins exclude the
+        # primary stores, which have just been rewrapped under the successor.
+        data = pins(backup._data_apply_directories(root, cut.groups, identity))
+        wal = pins(backup._raft_wal_directories(root, node, cut.groups, identity))
+        shutil.copytree(root, destination, symlinks=True)
+        archive = _PrimaryCut(destination.resolve(strict=True), cut.groups, cut.stores)
+        assert archive.root.stat().st_dev == root.stat().st_dev
+        return cls(node, root, archive, identity, data, wal)
+
+    @property
+    def binding(self):
+        return dict(
+            node=self.node,
+            primary_sha256=self.archive.digest,
+            root_sha256=hashlib.sha256(self.identity).hexdigest(),
+            data_sha256=backup.canonical_json_sha256(self.data),
+            wal_sha256=backup.canonical_json_sha256(self.wal),
+            session_sha256=self.archive.stores["api-transaction-sessions"]["sha256"],
+        )
+
+    def _check_disk(self, root, primaries, consensus):
+        # Scan the entire physical tree, including any nonstandard archive,
+        # instead of inferring absence from the active group list alone.
+        members, required, generations, _ = stopped.directory_envelope_members(root)
+        expected = {
+            root / name / "directory.key": row["sha256"]
+            for name, row in primaries.items()
+        }
+        expected.update({root / name: pin for name, pin in consensus.items()})
+        assert required <= members == expected.keys(), "unexpected Raft departure copy"
+        assert all(file_sha256(path).hex() == pin for path, pin in expected.items()), (
+            "changed Raft departure envelope"
+        )
+        authority = root / "root_identity.checkpoint"
+        generations[authority] = stopped.file_generation(authority.lstat())
+        stopped.validate_data_root(root, generations, {}, self.identity[12:28].hex())
+        return generations
+
+    def audit(self, target, successor):
+        assert target.backend == "raft"
+        assert _retirement_settled(self.source), "incomplete Raft replica cleanup"
+        archived = self._check_disk(
+            self.archive.root, self.archive.stores, self.data | self.wal
+        )
+        # Group WALs retire with the tables. The session and independent
+        # apply projections remain on the physical disk. Recheck their keys
+        # and the live session WAL controls against this *stopped* cut.
+        owners = stopped.store_owners("raft", self.identity[12:28].hex(), ())
+        stores = {name: self.archive.stores[name] for name in owners}
+        physical = self._check_disk(self.source, stores, self.data)
+        selected = {self.source / name: owner for name, owner in owners.items()}
+        snapshots = {
+            path: stopped.directory_envelope_members(path) for path in selected
+        }
+        session = _PrimaryCut(self.source, (), stores)._audit_selected(
+            target, successor, self.identity, selected, snapshots, physical
+        )
+        assert stopped.roster_current(archived)
+        return dict(
+            **self.binding,
+            removed_groups=list(self.archive.groups),
+            session_copies=session["verified_copies"],
+            session_inventory_sha256=session["inventory_sha256"],
         )
 
 
@@ -1196,8 +1313,8 @@ class Migration:
             # rolling rewrap restarts every voter before the small learner
             # workload needs a fresh encrypted checkpoint on each range.
             target.process_env["ANTFLY_RAFT_CHECKPOINT_ENTRIES"] = "1"
-        predecessor, cuts = self._roll(
-            target, session, topology, rows, markers, indexes, primary_ids
+        predecessor, cuts, departure = self._roll(
+            target, session, topology, rows, markers, indexes, primary_ids, envelopes
         )
         if target.backend == "raft":
             from raft_migration_checkpoints import prime_raft_checkpoints as prime
@@ -1221,8 +1338,12 @@ class Migration:
             priming_rows=len(rows) - restored_rows,
             sha256=backup.canonical_json_sha256(receipts),
         )
-        departing = max(
-            set(target.data_node_ids) - donors, default=max(target.data_node_ids)
+        departing = (
+            departure.node
+            if departure
+            else max(
+                set(target.data_node_ids) - donors, default=max(target.data_node_ids)
+            )
         )
         receiver, placement = self._replace(
             target,
@@ -1236,7 +1357,7 @@ class Migration:
             schema_version,
         )
         # The receiver and departing voter are stopped. Close the two
-        # remaining writers before examining any of the five disk images.
+        # remaining writers before examining the original and retained disks.
         peers = {
             node: process
             for node, process in zip(
@@ -1256,6 +1377,10 @@ class Migration:
         )
         assert len({cut.root for cut in cuts.values()}) == len(cuts) == 5
         inventories = {name: cut.audit(target, successor) for name, cut in cuts.items()}
+        retired = {}
+        if departure is not None:
+            assert departure.source not in {cut.root for cut in cuts.values()}
+            retired["raft_departure"] = departure.audit(target, successor)
         observations = self.evidence.observations
         self.evidence.record(
             "post_recovery",
@@ -1269,6 +1394,7 @@ class Migration:
             cold_reopen_sha256=observations["rejoin"]["sha256"],
             released_sha256=observations["reader_rejoin"]["released_sha256"],
             inventories=inventories,
+            **retired,
         )
 
     def _stop_for_rewrap(
@@ -1334,9 +1460,9 @@ class Migration:
             )
             progress.append(backup._vector_writer_progress(pending))
 
-    def _roll(self, target, session, topology, rows, markers, indexes, primary_ids):
-        import shutil
-
+    def _roll(
+        self, target, session, topology, rows, markers, indexes, primary_ids, envelopes
+    ):
         setting = f"ANTFLY_{target.backend.upper()}_PRIMARY_KEYRING"
         predecessor = Path(target.process_env[setting])
         successor = keyring(target.root / "successor.json", "successor")
@@ -1345,6 +1471,7 @@ class Migration:
         identities = set()
         private = set()
         cuts = {}
+        departure = None
         live = {
             str(group): dict(
                 voters=list(map(str, voter_ids)), quorum=len(voter_ids) // 2 + 1
@@ -1399,6 +1526,17 @@ class Migration:
             if index == 0:
                 donor = replica.resolve(strict=True)
                 history_manifest = copies
+            elif target.backend == "raft" and node == voter_ids[-1]:
+                # A graceful Raft drain deletes the group directories. Keep
+                # the designated departing voter's own successor image during
+                # its existing stop, separate from voter 4's pre-rotation copy.
+                departure = _RaftDeparture.retain(
+                    node,
+                    cuts[str(node)],
+                    target.root.parent / "departing-voter",
+                    {path.resolve(strict=True): pin for path, pin in envelopes.items()},
+                )
+                cuts[str(node)] = departure.archive
             controller.during = controller.observe(offline=node)
             target.voter_primary_keyrings[node] = successor
             with ExitStack() as reads:
@@ -1442,7 +1580,13 @@ class Migration:
         assert identities == primary_ids, "rewrap changed the active store identities"
         assert len(private) == 2 * sum(map(len, self.cancelled_groups.values()))
         assert private.isdisjoint(identities)
+        assert (departure is not None) == (target.backend == "raft")
         target.process_env[setting] = str(successor)
+        archived = {}
+        if departure:
+            archived["raft_departure_sha256"] = backup.canonical_json_sha256(
+                departure.binding
+            )
         self.evidence.record(
             "rewrap",
             scope="session_table_journal",
@@ -1454,6 +1598,7 @@ class Migration:
             cancelled_stores=len(private),
             predecessor="migration",
             successor="successor",
+            **archived,
         )
         saved_groups = sorted(
             set(topology[1]).union(self.cancelled_groups.get(voter_ids[0], ()))
@@ -1469,7 +1614,7 @@ class Migration:
             history_manifest,
         )
         assert cuts["retained-4"].store_ids == cuts["4"].store_ids
-        return identities | private, cuts
+        return identities | private, cuts, departure
 
     def _retire(
         self,
@@ -1645,6 +1790,11 @@ class Migration:
                             **learner.require_activation(ready),
                         )
             stopped = target.data_procs[target.data_node_ids.index(departing)]
+            if target.backend == "raft":
+                root = target._data_volume(departing) / f"data-{departing}-replicas"
+                assert backup.wait_until(
+                    lambda: _retirement_settled(root), timeout_s=30, interval_s=0.25
+                ), ("incomplete Raft replica cleanup", departing)
             stopped.kill()
             stopped.wait(timeout=10)
 
