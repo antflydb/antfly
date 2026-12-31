@@ -935,7 +935,8 @@ jobs:
           from recovery.zig_evidence import require_passes
 
           with open(sys.argv[1], errors="replace") as log:
-              require_passes(log, CATALOG_RECOVERY_TESTS)
+              checked = require_passes(log, CATALOG_RECOVERY_TESTS)
+          print(f"Verified {len(checked)} catalog recovery and native retirement tests")
           PY
 
       - name: Check bounded statement activation on Raft and QuePaxa

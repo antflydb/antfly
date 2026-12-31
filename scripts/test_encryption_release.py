@@ -26,6 +26,7 @@ import pytest
 
 from recovery import encryption_qualification as migration
 from recovery import encryption_release as gate
+from recovery.zig_evidence import require_passes
 from test_local_transport import (
     _ACTIVATION_SCALE,
     _drill_envelope,
@@ -155,6 +156,48 @@ def test_release_requires_named_engine_results_in_the_statement_ladder():
     assert {
         name: names.count(name) for name in required if names.count(name) != 1
     } == {}
+
+
+def test_native_retirement_requires_each_retained_proof_in_catalog_and_release():
+    required = (
+        "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history",
+        "SQL native generation retirement cold loss evidence outlives public job expiry without deciding named custody",
+        "SQL native generation retirement counted publication rejoins exact loss proof across cold verification",
+    )
+    checks = _engine_results()
+    summary = "Build Summary: 61/61 steps succeeded\n"
+    for name in required:
+        assert name in migration.CATALOG_RECOVERY_TESTS
+        assert name in checks
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks((incomplete + summary).splitlines())
+
+
+def test_recovery_evidence_distinguishes_test_modules_from_text_in_a_name():
+    scope = "SQL scope retirement native drainage fences new commands preserves completion and retains exact cold proof"
+    assert scope in migration.CATALOG_RECOVERY_TESTS
+    other = "another.test.required"
+    summary = "Build Summary: 61/61 steps succeeded"
+    lines = [
+        f"1/2 metadata.retirement.scope.test.test.{scope}...",
+        f"TIMING\t1\t2\t3\t4\tmetadata.retirement.scope.test.test.{scope}",
+        "OK",
+        f"2/2 module.test.{other}...OK",
+        "2 passed; 0 skipped; 0 failed; 0 leaked.",
+        summary,
+    ]
+    assert require_passes(lines, (scope, other)) == sorted((scope, other))
+    with pytest.raises(ValueError, match="missing engine evidence"):
+        require_passes(lines, (scope, "required"))
+    with pytest.raises(ValueError, match="required engine regression did not pass"):
+        require_passes([lines[0], "SKIP", *lines[3:]], (scope, other))
+    # The same header could be a test.zig module or a declaration that
+    # starts with test. A single result cannot satisfy two required names.
+    ambiguous = ["1/1 module.test.test.required...OK", summary]
+    assert require_passes(ambiguous, ("test.required",)) == ["test.required"]
+    with pytest.raises(ValueError, match="ambiguous Zig test name"):
+        require_passes(ambiguous, ("required", "test.required"))
 
 
 def test_private_projection_order_requires_the_planner_target_in_ci_and_release():

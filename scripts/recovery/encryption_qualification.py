@@ -93,6 +93,9 @@ CATALOG_RECOVERY_TESTS = (
     "SQL scope retirement raced committed definition and topology commands preserve custody without blocking later entries",
     "SQL scope retirement native drainage fences new commands preserves completion and retains exact cold proof",
     "SQL scope retirement physical children borrow exact root custody without independent catalog publication",
+    "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history",
+    "SQL native generation retirement cold loss evidence outlives public job expiry without deciding named custody",
+    "SQL native generation retirement counted publication rejoins exact loss proof across cold verification",
 )
 
 # Independent storage checks exercise the same read paths without

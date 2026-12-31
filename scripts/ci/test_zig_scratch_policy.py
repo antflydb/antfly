@@ -6851,10 +6851,21 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "-Dstrip=true",
             "-j1",
             "--summary all",
+            'tee "$log"',
+            'python3 -B - "$log"',
             "from recovery.encryption_qualification import CATALOG_RECOVERY_TESTS",
+            "from recovery.zig_evidence import require_passes",
             "require_passes(log, CATALOG_RECOVERY_TESTS)",
         ):
             self.assertIn(part, job)
+        # These filters select the native proof readers and the counted
+        # publication writer in the same catalog build as cold scope recovery.
+        metadata = (ROOT / "antfly/build/metadata_tests.zig").read_text()
+        scope = metadata.split("const scope_retirement_tests = b.addTest(", 1)[1].split(
+            "\n    });", 1
+        )[0]
+        for name in ("SQL scope retirement", "SQL native generation retirement"):
+            self.assertIn(f'"{name}"', scope)
         self.assertIn("scripts/fixtures/quepaxa_catalog.py", workflow)
         self.assertGreaterEqual(
             workflow.count("scripts/test_quepaxa_catalog_restart.py"), 2
