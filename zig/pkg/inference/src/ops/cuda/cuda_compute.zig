@@ -33982,13 +33982,14 @@ fn gqaPagedAttentionInto(
 /// Settle a planned decode step's KV write for one layer before its graph
 /// runs: the storage path an eager write takes, with the kernel left to the
 /// graph. Returns what the step's kernels take from the layer.
-pub fn settlePlanStepKv(self: *CudaCompute, request: ops.PagedKvViewRequest, length: usize) ![16]u64 {
+pub fn settlePlanStepKv(self: *CudaCompute, request: ops.PagedKvViewRequest, length: usize, rows: usize) ![16]u64 {
     const storage = request.kv_storage orelse return error.CudaPagedKvUnsupported;
     const hook = storage.device_write_hook orelse return error.DeviceWriteUnsupported;
     if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return error.CudaPagedKvUnsupported;
     const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
     if (owner.compute != self) return error.CudaPagedKvUnsupported;
-    const bytes = try checkedMul(try checkedMul(request.kv_heads, request.head_dim), @sizeOf(f32));
+    const settled_rows = @max(1, @min(rows, length));
+    const bytes = try checkedMul(try checkedMul(try checkedMul(request.kv_heads, request.head_dim), @sizeOf(f32)), settled_rows);
     // Never read: settling launches nothing.
     var unused: u32 = 0;
     const source: kv_storage_runtime.DeviceKvRef = .{ .handle = @ptrCast(&unused), .byte_offset = 0, .byte_len = bytes };
@@ -33996,7 +33997,8 @@ pub fn settlePlanStepKv(self: *CudaCompute, request: ops.PagedKvViewRequest, len
         .sequence_id = request.sequence_id,
         .layer_index = request.layer_index,
         .total_token_count = length,
-        .suffix_token_count = 1,
+        // A prompt chunk's rows: a sliding layer's ring grows to hold them.
+        .suffix_token_count = @intCast(settled_rows),
         .position_offset = 0,
         .num_kv_heads = @intCast(request.kv_heads),
         .head_dim = @intCast(request.head_dim),
