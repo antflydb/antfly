@@ -1857,7 +1857,9 @@ pub const PlanCompute = struct {
             self.stats.pre_ns += self.pre_end -| pre_start;
         };
         self.pre_end = pre_start;
-        var frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = place };
+        // The step reaches every frame of a step's forward: one that will not
+        // relaunch still settles the step's KV growth before its capture.
+        var frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = place, .step = self.step };
         var survivors: []*Handle = &.{};
         if (may_frame and self.inner.vtable.regions.plan_segment.relaunch != null and self.segmentStatic(nodes)) static: {
             const key = self.staticKey(place, nodes) orelse break :static;
