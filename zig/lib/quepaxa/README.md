@@ -1956,6 +1956,24 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 31 UTC changefeed recovery
+
+The [PostgreSQL replication suite](../../e2e/antfly/test_pgwire_replication.py)
+passed 21 cases on macOS arm64 with PostgreSQL 18.7. Seventeen used
+`pg_recvlogical` to resume a stream across restart. They included exported
+snapshots, multiple tables, cross-node reads, protected spool recovery and
+split or merge. The other four checked listener protection markers and
+cold mounts. The server now releases the stream before sending CopyDone.
+After a lost slot-drop reply, a new attempt needs evidence that the old
+revision can no longer close the slot.
+
+All 14 [native changefeed cases](../../e2e/antfly/test_online_merge_recovery.py)
+passed on the same stripped Debug server
+`cf9c7936c2a96f53268ec6147625842156ba507006d103febf7765ef6e84a9b8`.
+Each engine recovered snapshots and streams on a cold metadata quorum,
+rotated the provider on reseed and completed a checkpoint-owner merge
+with interruptions at begin, chunk transfer, seal and acceptance.
+
 ### December 30 UTC journaled SQL and foreign keys
 
 The [catalog fault tests](../../e2e/antfly/test_metadata_mutation_discovery.py)
