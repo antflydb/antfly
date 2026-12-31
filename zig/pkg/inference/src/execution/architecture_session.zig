@@ -8607,25 +8607,32 @@ fn whisperEncoderPlanned(self: *const ArchSession) bool {
 
 /// Whisper's encoder through a plan kept between requests (one per input
 /// shape), its output detached back to `cb`: the forward is ComputeBackend
-/// ops end to end, so any backend can take the plan. Null when the forward
-/// needs an entry plans cannot represent; the caller then runs it on `cb`.
+/// ops end to end, so any backend can take the plan. The features are
+/// uploaded before the forward and are its one per-request input, so a
+/// backend that relaunches recorded frames (CUDA) replays the whole encoder
+/// over a new clip without running its calls. Null when the forward needs
+/// an entry plans cannot represent; the caller then runs it on `cb`.
 fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, config: whisper_arch.Config, mel: []const f32, shape: [3]i32) !?ops.CT {
     const cache = try planCache(self);
     const Forward = struct {
         allocator: std.mem.Allocator,
         config: whisper_arch.Config,
-        mel: []const f32,
+        features: ops.CT,
         shape: [3]i32,
 
         pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
-            const features = try backend.fromFloat32Shape(f.mel, &f.shape);
-            defer backend.free(features);
-            return whisper_arch.encoderForwardTensor(backend, f.allocator, f.config, features, @intCast(f.shape[0]), @intCast(f.shape[2]));
+            return whisper_arch.encoderForwardTensor(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]));
         }
     };
+    const features = try cb.fromFloat32Shape(mel, &shape);
+    defer cb.free(features);
     const key = plan_mod.key("whisper-encoder", &[_]usize{ @intCast(shape[0]), @intCast(shape[1]), @intCast(shape[2]) });
-    const forward = Forward{ .allocator = allocator, .config = config, .mel = mel, .shape = shape };
-    return plan_mod.runDetached(allocator, cb.*, cache, key, .hidden, Forward, forward);
+    const forward = Forward{ .allocator = allocator, .config = config, .features = features, .shape = shape };
+    var options = plan_mod.optionsFor(cb);
+    // The features are a new tensor each request: named by first use.
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    return plan_mod.runDetachedReplayable(cb.*, cache, key, options, Forward, forward, .{ .inputs = &.{features}, .host = 0 });
 }
 
 /// A Decider decoder forward through a plan kept between requests
