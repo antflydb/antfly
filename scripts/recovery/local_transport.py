@@ -20,6 +20,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -158,6 +159,13 @@ DISCONNECT_CASES = {
     for backend in ("raft", "quepaxa")
 }
 REPLICA_FOCUS = "encrypted-replica-recovery"
+PAGE_FOCUS = "encrypted-statement-pages"
+PAGE_TEST = "test_encrypted_statement_pages"
+PAGE_WIDTH = 64
+PAGE_CASES = {
+    f"{PAGE_TEST}.py::{PAGE_TEST}[{backend}]": backend
+    for backend in ("raft", "quepaxa")
+}
 STATEMENT_FOCUS = "encrypted-statement-recovery"
 STATEMENT_TEST = "test_encrypted_statement_recovery_preserves_superseded_receipt"
 PENDING_TEST = "test_encrypted_pending_increment_retains_original_acknowledgement"
@@ -925,6 +933,7 @@ FOCUSED = {
             migration.TAKEOVER_TEST: tuple(migration.TAKEOVER_CASES)
         }
     },
+    PAGE_FOCUS: {PAGE_TEST: {PAGE_TEST: tuple(PAGE_CASES.values())}},
     STATEMENT_FOCUS: {
         "test_replication_conformance": {
             STATEMENT_TEST: tuple(STATEMENT_PROFILES),
@@ -2362,6 +2371,50 @@ def quepaxa_successors(case, restore, unmatched):
     return report
 
 
+def statement_pages(case, name, unmatched):
+    """Bind the first published read to the physical order and six key checks."""
+    message = f"invalid statement page evidence for {name}"
+    props = case.findall("./properties/property[@name='statement_pages']")
+    if len(props) != 1:
+        raise ValueError(message)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(message) from exc
+    if (
+        not isinstance(row, dict)
+        or row.keys() != {"backend", "table", "instant", "groups", "boundary"}
+        or row["backend"] != PAGE_CASES[name]
+        or type(row["instant"]) is not int
+        or not 0 < row["instant"] < 1 << 128
+        or not isinstance(groups := row["groups"], list)
+        or len(groups) != PAGE_WIDTH + 1
+        or any(
+            type(k) is not int or not 0 < k < 1 << 64 for k in [row["table"], *groups]
+        )
+        or len(set(groups)) != len(groups)
+        or not isinstance(boundary := row["boundary"], list)
+        or len(boundary) != 6
+    ):
+        raise ValueError(message)
+    expected = [(node, group) for node in (4, 5, 6) for group in groups[-2:]]
+    stores = set()
+    for item, pair in zip(boundary, expected, strict=True):
+        if (
+            not isinstance(item, list)
+            or len(item) != 3
+            or any(type(k) is not int for k in item[:2])
+            or tuple(item[:2]) != pair
+            or not isinstance(item[2], str)
+            or not re.fullmatch("[0-9a-f]{32}", item[2])
+            or item[2] in stores
+        ):
+            raise ValueError(message)
+        stores.add(item[2])
+    unmatched.remove(props[0])
+    return row
+
+
 def _checkpoint_record(case, catalog, family, positions, vectors):
     """Read one catalog-bound case property with exact unsigned positions."""
     message = f"invalid managed checkpoint {family} evidence for {catalog}"
@@ -2514,6 +2567,7 @@ CASE_EVIDENCE = {
     "managed_checkpoint_supersession": "managed checkpoint supersession",
     "secondary_index_recovery": "secondary index",
     "statement_recovery": "statement recovery",
+    "statement_pages": "statement page",
     "cold_data_account": "cold data account recovery",
     "query_revocation": "query revocation",
     "remote_document_grant": "remote document grant",
@@ -2694,6 +2748,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 "replica_takeover",
                 pending["replica_takeover"],
                 f"missing or invalid controller takeover evidence: {name}",
+            )
+        if name in PAGE_CASES:
+            timings.setdefault("statement_pages", {})[name] = statement_pages(
+                case, name, pending["statement_pages"]
             )
         if name in STATEMENT_CASES:
             facts = case.findall("./properties/property[@name='statement_recovery']")
@@ -3178,6 +3236,7 @@ def qualify_focused(
         migration.FOCUS,
         migration.TAKEOVER_FOCUS,
         STATEMENT_FOCUS,
+        PAGE_FOCUS,
         SECONDARY_FOCUS,
         RESTORE_FOCUS,
         SESSION_FOCUS,
@@ -3195,6 +3254,8 @@ def qualify_focused(
         TENANT_VOLUME_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
+    if focus == PAGE_FOCUS:
+        env["ANTFLY_QUALIFY_STATEMENT_PAGES"] = "1"
     if focus in EMBEDDED_FOCUSES:
         env.update(
             ANTFLY_LIBRARY=str(tools["embedded"]),

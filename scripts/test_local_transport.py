@@ -657,6 +657,26 @@ def results(path, names, *, volume=False):
                 name="replica_takeover",
                 value=json.dumps(takeover_evidence(name)),
             )
+        if name in local.PAGE_CASES:
+            groups = list(range(local.PAGE_WIDTH + 1, 0, -1))
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="statement_pages",
+                value=json.dumps(
+                    dict(
+                        backend=local.PAGE_CASES[name],
+                        table=100,
+                        instant=1 << 64,
+                        groups=groups,
+                        boundary=[
+                            [node, group, f"{node * 100 + group:032x}"]
+                            for node in (4, 5, 6)
+                            for group in groups[-2:]
+                        ],
+                    )
+                ),
+            )
         if name in local.STATEMENT_CASES:
             ET.SubElement(
                 ET.SubElement(case, "properties"),
@@ -1718,6 +1738,75 @@ def test_managed_sql_inventory_matches_pytest_collection():
     assert cases == sorted(local.expected_cases(matrix)) == sorted(MANAGED_SQL_GRANTS)
 
 
+def test_statement_page_inventory_matches_both_consensus_owners():
+    module = f"{local.PAGE_TEST}.py"
+    cases = set(collected_ids(f"{module}::{local.PAGE_TEST}"))
+    matrix = local.FOCUSED[local.PAGE_FOCUS]
+    assert cases == local.expected_cases(matrix) == local.PAGE_CASES.keys()
+    assert set(local.PAGE_CASES.values()) == {"raft", "quepaxa"}
+    evidence = (
+        local.E2E.parents[1] / "pkg/antfly/src/metadata/storage/statement_evidence.zig"
+    )
+    assert f"pub const per_page = {local.PAGE_WIDTH};" in evidence.read_text()
+    assert f"PAGE_SIZE = {local.PAGE_WIDTH}\n" in (local.E2E / module).read_text()
+
+
+@pytest.mark.parametrize("case", local.PAGE_CASES)
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "backend",
+        "table",
+        "instant",
+        "roster",
+        "ordinal",
+        "store",
+        "voter",
+        "extra",
+        "short",
+        "inline",
+    ],
+)
+def test_statement_page_evidence_binds_published_roster(tmp_path, case, change):
+    matrix = local.FOCUSED[local.PAGE_FOCUS]
+    path = tmp_path / "pages.xml"
+    results(path, [case])
+    tree = ET.parse(path)
+    props = tree.find(".//testcase/properties")
+    fact = props.find("property[@name='statement_pages']")
+    row = json.loads(fact.get("value"))
+    if change == "missing":
+        props.remove(fact)
+    elif change == "duplicate":
+        props.append(fact)
+    elif change == "backend":
+        row["backend"] = "raft" if row["backend"] == "quepaxa" else "quepaxa"
+    elif change == "table":
+        row["table"] = True
+    elif change == "instant":
+        row["instant"] = 1 << 128
+    elif change == "roster":
+        row["groups"][0] = row["groups"][1]
+    elif change == "ordinal":
+        row["boundary"][0][1] = row["groups"][0]
+    elif change == "store":
+        row["boundary"][0][2] = row["boundary"][2][2]
+    elif change == "voter":
+        row["boundary"][0][0] = 6
+    elif change == "extra":
+        row["unknown"] = 0
+    elif change == "short":
+        row["boundary"].pop()
+    else:
+        row["groups"].pop(0)
+    fact.set("value", json.dumps(row))
+    tree.write(path)
+    with pytest.raises(ValueError, match="statement page"):
+        local.verify_results(path, matrix, selection=[case])
+
+
 def test_statement_inventory_matches_pytest_collection():
     expected = local.expected_cases(local.FOCUSED[local.STATEMENT_FOCUS])
     observed = collected_cases("test_replication_conformance.py")
@@ -2697,6 +2786,7 @@ def test_sdk_recovery_requires_stable_library(
         ("data-account-rotation", 2, {"antfly"}),
         ("encrypted-replica-recovery", 82, {"antfly"}),
         ("encrypted-statement-recovery", 4, {"antfly"}),
+        ("encrypted-statement-pages", 2, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-controller-takeover", 4, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
@@ -2821,6 +2911,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.REPLICA_FOCUS,
                 local.migration.TAKEOVER_FOCUS,
                 local.STATEMENT_FOCUS,
+                local.PAGE_FOCUS,
                 local.PEER_FOCUS,
                 local.PEER_DISK_FOCUS,
                 local.TENANT_FOCUS,
@@ -2865,6 +2956,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.TENANT_VOLUME_FOCUS,
             local.OWNER_FOCUS,
         )
+        assert env.get("ANTFLY_QUALIFY_STATEMENT_PAGES") == (
+            "1" if focus == local.PAGE_FOCUS else None
+        )
         assert env.get("ANTFLY_E2E_QUEPAXA") == (
             "1"
             if focus
@@ -2874,6 +2968,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.REPLICA_FOCUS,
                 local.migration.TAKEOVER_FOCUS,
                 local.STATEMENT_FOCUS,
+                local.PAGE_FOCUS,
                 local.RESTORE_FOCUS,
                 local.SECONDARY_FOCUS,
                 local.SESSION_FOCUS,
