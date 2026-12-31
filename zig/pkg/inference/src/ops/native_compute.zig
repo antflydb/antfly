@@ -7931,7 +7931,7 @@ fn preparedKBlockAdditionalBytes(storage: *const QuantizedStorage) usize {
         .known => |value| value,
         else => return 0,
     };
-    if (known != .Q1_0 and known != .Q4_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return 0;
+    if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return 0;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return 0;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return 0;
     if ((known == .Q8_0 or known == .Q8_1 or known == .Q8_K) and storage.packed_expert != null) return 0;
@@ -13667,8 +13667,17 @@ fn linearNoBiasQuantizedWithWorkspace(
                     noteNativeQuantOuterDispatch(.legacy_activation, .successful_return);
                     return true;
                 }
-                if (storage.preparedBytes(.row_major_blocks)) |prepared_blocks| {
-                    try linearNoBiasLegacyPreparedActivation(storage.allocator, io, input, prepared_blocks, storage.preparedBytes(.panel4), known != .Q4_0, output, rows, in_dim, out_dim);
+                // Several rows read the GGUF blocks too: the tiles widen each
+                // block's nibbles at load (`Q4_0RawLegacyBlocks`), so Q4_0
+                // holds no prepared copy.
+                if (known == .Q4_0) {
+                    if (storage.raw_bytes.len == out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes) {
+                        try linearNoBiasLegacyPreparedActivation(storage.allocator, io, input, storage.raw_bytes, null, false, .q4_0_raw, output, rows, in_dim, out_dim);
+                        noteNativeQuantOuterDispatch(.legacy_activation, .successful_return);
+                        return true;
+                    }
+                } else if (storage.preparedBytes(.row_major_blocks)) |prepared_blocks| {
+                    try linearNoBiasLegacyPreparedActivation(storage.allocator, io, input, prepared_blocks, storage.preparedBytes(.panel4), true, .prepared, output, rows, in_dim, out_dim);
                     noteNativeQuantOuterDispatch(.legacy_activation, .successful_return);
                     return true;
                 }
@@ -14070,6 +14079,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                             in_dim,
                             out_dim,
                             known == .Q5_0 or known == .Q5_1,
+                            .prepared,
                         );
                         noteNativeQuantOuterDispatch(.legacy_activation_pair, .successful_return);
                         return true;
@@ -14556,7 +14566,13 @@ fn linearQuantizedTripleWithCleanup(
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
             const row_blocks = in_dim / values_per_block;
             if (shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks)) {
-                if (projections.prepared(.row_major_blocks)) |prepared| {
+                const raw_bytes = out_dim * row_blocks * Q4_0RawLegacyBlocks.block_bytes;
+                if (known == .Q4_0 and storage_a.raw_bytes.len == raw_bytes and storage_b.raw_bytes.len == raw_bytes and storage_c.raw_bytes.len == raw_bytes) {
+                    try linearLegacyPreparedActivationTriple(storage_a.allocator, io, input, storage_a.raw_bytes, storage_b.raw_bytes, storage_c.raw_bytes, null, null, null, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, false, .q4_0_raw);
+                    noteNativeQuantOuterDispatch(.legacy_activation_triple, .successful_return);
+                    return true;
+                }
+                if (known != .Q4_0) if (projections.prepared(.row_major_blocks)) |prepared| {
                     const prepared_a = prepared[0];
                     const prepared_b = prepared[1];
                     const prepared_c = prepared[2];
@@ -14579,11 +14595,12 @@ fn linearQuantizedTripleWithCleanup(
                         rows,
                         in_dim,
                         out_dim,
-                        known != .Q4_0,
+                        true,
+                        .prepared,
                     );
                     noteNativeQuantOuterDispatch(.legacy_activation_triple, .successful_return);
                     return true;
-                }
+                };
             }
             if (genericQuantPairDotFn(storage_a.tensor_type)) |dot_fn| {
                 try projections.applyGeneric(io, input, rows, in_dim, out_dim, dot_fn);
@@ -14986,7 +15003,9 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
         if (q8KPanel16PreparedEnabled()) try prepareQ8_KPanel16PackedStorage(storage);
         return;
     }
-    if (known != .Q1_0 and known != .Q4_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
+    // Q4_0 builds no prepared copy: its tiles read the GGUF blocks
+    // (`Q4_0RawLegacyBlocks`, `linearNoBiasQ4_0RawActivationRow`).
+    if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return;
     if ((known == .Q8_0 or known == .Q8_1) and storage.packed_expert != null) return;
@@ -15247,7 +15266,7 @@ fn ensurePreparedKBlock(
         .known => |value| value,
         else => return,
     };
-    if (known != .Q1_0 and known != .Q4_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return;
+    if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return;
     if (nativePreparedStorageComplete(storage, known)) return;
     while (!self.data.quantized_prepare_lock.tryLock()) {
         platform.time.yieldBriefly();
@@ -23687,6 +23706,7 @@ const LegacyPreparedActivationWorkerCtx = struct {
     out_start: usize = 0,
     out_end: usize = 0,
     use_mr4: bool = false,
+    legacy_blocks: LegacyWeightBlocks = .prepared,
     err: ?anyerror = null,
 };
 
@@ -23705,6 +23725,7 @@ fn LegacyPreparedActivationProjectedWorkerCtx(comptime projection_count: usize) 
         out_start: usize = 0,
         out_end: usize = 0,
         use_mr4: bool,
+        legacy_blocks: LegacyWeightBlocks,
         err: ?anyerror = null,
     };
 }
@@ -25655,6 +25676,7 @@ fn legacyPreparedActivationWorker(ctx: *LegacyPreparedActivationWorkerCtx) void 
         ctx.out_start,
         ctx.out_end,
         ctx.use_mr4,
+        ctx.legacy_blocks,
     );
 }
 
@@ -25663,7 +25685,7 @@ fn legacyPreparedActivationWorkerJob(raw: *anyopaque) void {
 }
 
 fn legacyPreparedActivationPairWorker(ctx: *LegacyPreparedActivationPairWorkerCtx) void {
-    legacyPreparedActivationGroupedApply(2, ctx.q_values, ctx.input_scales, ctx.input_sums, .{ ctx.prepared_blocks[0], ctx.prepared_blocks[1] }, .{ ctx.prepared_panel_blocks[0], ctx.prepared_panel_blocks[1] }, .{ null, null }, .{ ctx.output[0], ctx.output[1] }, ctx.rows, ctx.in_dim, ctx.out_dim, ctx.out_start, ctx.out_end, ctx.use_mr4);
+    legacyPreparedActivationGroupedApply(2, ctx.q_values, ctx.input_scales, ctx.input_sums, .{ ctx.prepared_blocks[0], ctx.prepared_blocks[1] }, .{ ctx.prepared_panel_blocks[0], ctx.prepared_panel_blocks[1] }, .{ null, null }, .{ ctx.output[0], ctx.output[1] }, ctx.rows, ctx.in_dim, ctx.out_dim, ctx.out_start, ctx.out_end, ctx.use_mr4, ctx.legacy_blocks);
 }
 
 fn legacyPreparedActivationPairWorkerJob(raw: *anyopaque) void {
@@ -25671,7 +25693,7 @@ fn legacyPreparedActivationPairWorkerJob(raw: *anyopaque) void {
 }
 
 fn legacyPreparedActivationTripleWorker(ctx: *LegacyPreparedActivationTripleWorkerCtx) void {
-    legacyPreparedActivationGroupedApply(3, ctx.q_values, ctx.input_scales, ctx.input_sums, .{ ctx.prepared_blocks[0], ctx.prepared_blocks[1], ctx.prepared_blocks[2] }, .{ ctx.prepared_panel_blocks[0], ctx.prepared_panel_blocks[1], ctx.prepared_panel_blocks[2] }, .{ ctx.bias[0], ctx.bias[1], ctx.bias[2] }, .{ ctx.output[0], ctx.output[1], ctx.output[2] }, ctx.rows, ctx.in_dim, ctx.out_dim, ctx.out_start, ctx.out_end, ctx.use_mr4);
+    legacyPreparedActivationGroupedApply(3, ctx.q_values, ctx.input_scales, ctx.input_sums, .{ ctx.prepared_blocks[0], ctx.prepared_blocks[1], ctx.prepared_blocks[2] }, .{ ctx.prepared_panel_blocks[0], ctx.prepared_panel_blocks[1], ctx.prepared_panel_blocks[2] }, .{ ctx.bias[0], ctx.bias[1], ctx.bias[2] }, .{ ctx.output[0], ctx.output[1], ctx.output[2] }, ctx.rows, ctx.in_dim, ctx.out_dim, ctx.out_start, ctx.out_end, ctx.use_mr4, ctx.legacy_blocks);
 }
 
 fn legacyPreparedActivationTripleWorkerJob(raw: *anyopaque) void {
@@ -27630,23 +27652,84 @@ inline fn preparedLegacyValues(block: []const u8) *const [32]u8 {
     return block[prepared_legacy_values_offset..][0..prepared_legacy_values_bytes];
 }
 
+/// Where the legacy activation tiles (`quant_cpu.legacy_*`) read their
+/// weight blocks. `prepared` is the 40-byte int8 copy (F32 scale, F32
+/// minimum, 32 int8 values) that Q4_1/Q5_0/Q5_1 still build. `q4_0_raw` reads
+/// the GGUF Q4_0 blocks in place (18 bytes: F16 scale, 16 nibble bytes) and
+/// widens the nibbles to the same centered int8 values at load, so Q4_0
+/// keeps one quantized copy and every output matches the prepared tiles.
+const LegacyWeightBlocks = enum(u8) {
+    prepared,
+    q4_0_raw,
+
+    fn Layout(comptime self: LegacyWeightBlocks) type {
+        return switch (self) {
+            .prepared => PreparedLegacyBlocks,
+            .q4_0_raw => Q4_0RawLegacyBlocks,
+        };
+    }
+
+    fn blockBytes(self: LegacyWeightBlocks) usize {
+        return switch (self) {
+            inline else => |tag| tag.Layout().block_bytes,
+        };
+    }
+};
+
+const PreparedLegacyBlocks = struct {
+    const block_bytes = prepared_legacy_block_bytes;
+    inline fn values(block: []const u8) [32]u8 {
+        return preparedLegacyValues(block).*;
+    }
+    inline fn scale(block: []const u8) f32 {
+        return preparedLegacyScale(block);
+    }
+    inline fn min(block: []const u8) f32 {
+        return preparedLegacyMin(block);
+    }
+};
+
+const Q4_0RawLegacyBlocks = struct {
+    const block_bytes = 18;
+    /// Element `i` is `qs[i] & 15`, element `i + 16` is `qs[i] >> 4`, each
+    /// minus 8: `writePreparedLegacyBlock`'s values for Q4_0.
+    inline fn values(block: []const u8) [32]u8 {
+        const packed_bits: U8x16 = block[2..18].*;
+        const low: U8x16 = (packed_bits & @as(U8x16, @splat(0x0f))) -% @as(U8x16, @splat(8));
+        const high: U8x16 = (packed_bits >> @as(@Vector(16, u3), @splat(4))) -% @as(U8x16, @splat(8));
+        return @bitCast(std.simd.join(low, high));
+    }
+    inline fn scale(block: []const u8) f32 {
+        return decodeFp16Le(block[0], block[1]);
+    }
+    /// The prepared copy stores Q4_0's minimum as +0.0; the tiles keep the
+    /// same `min * sum` term so every association matches.
+    inline fn min(block: []const u8) f32 {
+        _ = block;
+        return 0.0;
+    }
+};
+
 fn validatePreparedLegacyActivationBlocks(
     prepared_blocks: []const u8,
     prepared_panel_blocks: ?[]const u8,
     in_dim: usize,
     out_dim: usize,
+    legacy_blocks: LegacyWeightBlocks,
 ) !usize {
     const values_per_block: usize = 32;
     if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
     const row_blocks = in_dim / values_per_block;
-    if (prepared_blocks.len != out_dim * row_blocks * prepared_legacy_block_bytes) return error.InvalidQuantizedDataSize;
+    if (prepared_blocks.len != out_dim * row_blocks * legacy_blocks.blockBytes()) return error.InvalidQuantizedDataSize;
     if (prepared_panel_blocks) |blocks| {
+        if (legacy_blocks != .prepared) return error.InvalidQuantizedDataSize;
         if (blocks.len != preparedLegacyPanelByteSize(out_dim, row_blocks)) return error.InvalidQuantizedDataSize;
     }
     return row_blocks;
 }
 
-inline fn preparedLegacyPanelBlock(
+inline fn legacyPanelBlock(
+    comptime Blocks: type,
     panel_blocks: ?[]const u8,
     prepared_blocks: []const u8,
     row_blocks: usize,
@@ -27657,23 +27740,25 @@ inline fn preparedLegacyPanelBlock(
 ) []const u8 {
     if (panel_blocks) |panel| {
         const panel_idx = out_col / prepared_q8_0_panel_nr;
-        const panel_base = (panel_idx * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-        return panel[panel_base + lane * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+        const panel_base = (panel_idx * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+        return panel[panel_base + lane * Blocks.block_bytes ..][0..Blocks.block_bytes];
     }
-    return prepared_blocks[(out_col + lane) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+    return prepared_blocks[(out_col + lane) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
 }
 
-inline fn dotLegacyPreparedQ8_0Block(
+inline fn dotLegacyQ8_0Block(
+    comptime Blocks: type,
     qx: *const [32]u8,
     input_scale: f32,
     input_sum_f: f32,
     prepared_block: []const u8,
 ) f32 {
-    const dot = dotI8I8Block(qx, preparedLegacyValues(prepared_block));
-    return input_scale * (preparedLegacyScale(prepared_block) * @as(f32, @floatFromInt(dot)) + preparedLegacyMin(prepared_block) * input_sum_f);
+    const dot = dotI8I8Block(qx, &Blocks.values(prepared_block));
+    return input_scale * (Blocks.scale(prepared_block) * @as(f32, @floatFromInt(dot)) + Blocks.min(prepared_block) * input_sum_f);
 }
 
-inline fn addLegacyPreparedQ8_0Block4MR4(
+inline fn addLegacyQ8_0Block4MR4(
+    comptime Blocks: type,
     qx0: *const [32]u8,
     qx1: *const [32]u8,
     qx2: *const [32]u8,
@@ -27686,18 +27771,18 @@ inline fn addLegacyPreparedQ8_0Block4MR4(
     w3: []const u8,
     acc: *[4][4]f32,
 ) void {
-    const dots = dotI8I8Block4MR4(qx0, qx1, qx2, qx3, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+    const dots = dotI8I8Block4MR4(qx0, qx1, qx2, qx3, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
     const weight_scales = [_]f32{
-        preparedLegacyScale(w0),
-        preparedLegacyScale(w1),
-        preparedLegacyScale(w2),
-        preparedLegacyScale(w3),
+        Blocks.scale(w0),
+        Blocks.scale(w1),
+        Blocks.scale(w2),
+        Blocks.scale(w3),
     };
     const weight_mins = [_]f32{
-        preparedLegacyMin(w0),
-        preparedLegacyMin(w1),
-        preparedLegacyMin(w2),
-        preparedLegacyMin(w3),
+        Blocks.min(w0),
+        Blocks.min(w1),
+        Blocks.min(w2),
+        Blocks.min(w3),
     };
     inline for (0..4) |rr| {
         inline for (0..4) |cc| {
@@ -27723,12 +27808,13 @@ inline fn legacyPreparedActivationGroupedApply(
     out_start: usize,
     out_end: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) void {
     if (projection_count == 2) {
-        legacyPreparedActivationPairApply(q_values, input_scales, input_sums, prepared_blocks[0], prepared_panels[0], prepared_blocks[1], prepared_panels[1], outputs[0], outputs[1], rows, in_dim, out_dim, out_start, out_end, use_mr4);
+        legacyPreparedActivationPairApply(q_values, input_scales, input_sums, prepared_blocks[0], prepared_panels[0], prepared_blocks[1], prepared_panels[1], outputs[0], outputs[1], rows, in_dim, out_dim, out_start, out_end, use_mr4, legacy_blocks);
     } else {
         comptime std.debug.assert(projection_count == 3);
-        legacyPreparedActivationTripleApply(q_values, input_scales, input_sums, prepared_blocks[0], prepared_panels[0], prepared_blocks[1], prepared_panels[1], prepared_blocks[2], prepared_panels[2], biases[0], biases[1], biases[2], outputs[0], outputs[1], outputs[2], rows, in_dim, out_dim, out_start, out_end, use_mr4);
+        legacyPreparedActivationTripleApply(q_values, input_scales, input_sums, prepared_blocks[0], prepared_panels[0], prepared_blocks[1], prepared_panels[1], prepared_blocks[2], prepared_panels[2], biases[0], biases[1], biases[2], outputs[0], outputs[1], outputs[2], rows, in_dim, out_dim, out_start, out_end, use_mr4, legacy_blocks);
     }
 }
 
@@ -27748,8 +27834,11 @@ fn legacyPreparedActivationPairApply(
     out_start: usize,
     out_end: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) void {
-    legacyPreparedActivationGroupedLoop(2, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, out_start, out_end, use_mr4);
+    switch (legacy_blocks) {
+        inline else => |tag| legacyPreparedActivationGroupedLoop(tag.Layout(), 2, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, out_start, out_end, use_mr4),
+    }
 }
 
 fn legacyPreparedActivationTripleApply(
@@ -27774,11 +27863,15 @@ fn legacyPreparedActivationTripleApply(
     out_start: usize,
     out_end: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) void {
-    legacyPreparedActivationGroupedLoop(3, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, out_start, out_end, use_mr4);
+    switch (legacy_blocks) {
+        inline else => |tag| legacyPreparedActivationGroupedLoop(tag.Layout(), 3, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, out_start, out_end, use_mr4),
+    }
 }
 
 inline fn legacyPreparedActivationGroupedLoop(
+    comptime Blocks: type,
     comptime projection_count: usize,
     q_values: []const u8,
     input_scales: []const f32,
@@ -27810,7 +27903,7 @@ inline fn legacyPreparedActivationGroupedLoop(
 
     const values_per_block: usize = 32;
     const row_blocks = in_dim / values_per_block;
-    const row_stride = row_blocks * prepared_legacy_block_bytes;
+    const row_stride = row_blocks * Blocks.block_bytes;
 
     // tile-codegen:begin quant_cpu.legacy_grouped_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
@@ -27869,21 +27962,21 @@ inline fn legacyPreparedActivationGroupedLoop(
                         @as(f32, @floatFromInt(input_sum_row2[block_idx])),
                         @as(f32, @floatFromInt(input_sum_row3[block_idx])),
                     };
-                    const a0 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 0);
-                    const a1 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 1);
-                    const a2 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 2);
-                    const a3 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 3);
-                    addLegacyPreparedQ8_0Block4MR4(qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, a0, a1, a2, a3, &acc_a);
-                    const b0 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 0);
-                    const b1 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 1);
-                    const b2 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 2);
-                    const b3 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 3);
-                    addLegacyPreparedQ8_0Block4MR4(qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, b0, b1, b2, b3, &acc_b);
-                    const c0 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 0) else {};
-                    const c1 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 1) else {};
-                    const c2 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 2) else {};
-                    const c3 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 3) else {};
-                    if (projection_count == 3) addLegacyPreparedQ8_0Block4MR4(qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, c0, c1, c2, c3, &acc_c);
+                    const a0 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 0);
+                    const a1 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 1);
+                    const a2 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 2);
+                    const a3 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 3);
+                    addLegacyQ8_0Block4MR4(Blocks, qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, a0, a1, a2, a3, &acc_a);
+                    const b0 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 0);
+                    const b1 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 1);
+                    const b2 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 2);
+                    const b3 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 3);
+                    addLegacyQ8_0Block4MR4(Blocks, qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, b0, b1, b2, b3, &acc_b);
+                    const c0 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 0) else {};
+                    const c1 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 1) else {};
+                    const c2 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 2) else {};
+                    const c3 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 3) else {};
+                    if (projection_count == 3) addLegacyQ8_0Block4MR4(Blocks, qx0, qx1, qx2, qx3, &input_scales_for_block, &input_sums_for_block, c0, c1, c2, c3, &acc_c);
                 }
                 inline for (0..4) |lane| {
                     out_row_a0[o + lane] = acc_a[0][lane];
@@ -27918,9 +28011,9 @@ inline fn legacyPreparedActivationGroupedLoop(
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
                 const input_scale = input_scale_row[block_idx];
                 const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                acc_a += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_a[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
-                acc_b += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_b[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
-                if (projection_count == 3) acc_c += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_c[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
+                acc_a += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_a[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
+                acc_b += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_b[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
+                if (projection_count == 3) acc_c += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_c[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
             }
             out_row_a[o] = acc_a;
             out_row_b[o] = acc_b;
@@ -27943,33 +28036,33 @@ inline fn legacyPreparedActivationGroupedLoop(
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
                 const input_scale = input_scale_row[block_idx];
                 const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                const a0 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 0);
-                const a1 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 1);
-                const a2 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 2);
-                const a3 = preparedLegacyPanelBlock(prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 3);
-                const b0 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 0);
-                const b1 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 1);
-                const b2 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 2);
-                const b3 = preparedLegacyPanelBlock(prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 3);
-                const c0 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 0) else {};
-                const c1 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 1) else {};
-                const c2 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 2) else {};
-                const c3 = if (projection_count == 3) preparedLegacyPanelBlock(prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 3) else {};
-                const dots_a = dotI8I8Block4(qx, preparedLegacyValues(a0), preparedLegacyValues(a1), preparedLegacyValues(a2), preparedLegacyValues(a3));
-                const dots_b = dotI8I8Block4(qx, preparedLegacyValues(b0), preparedLegacyValues(b1), preparedLegacyValues(b2), preparedLegacyValues(b3));
-                const dots_c = if (projection_count == 3) dotI8I8Block4(qx, preparedLegacyValues(c0), preparedLegacyValues(c1), preparedLegacyValues(c2), preparedLegacyValues(c3)) else {};
-                acc_a0 += input_scale * (preparedLegacyScale(a0) * @as(f32, @floatFromInt(dots_a[0])) + preparedLegacyMin(a0) * input_sum_f);
-                acc_a1 += input_scale * (preparedLegacyScale(a1) * @as(f32, @floatFromInt(dots_a[1])) + preparedLegacyMin(a1) * input_sum_f);
-                acc_a2 += input_scale * (preparedLegacyScale(a2) * @as(f32, @floatFromInt(dots_a[2])) + preparedLegacyMin(a2) * input_sum_f);
-                acc_a3 += input_scale * (preparedLegacyScale(a3) * @as(f32, @floatFromInt(dots_a[3])) + preparedLegacyMin(a3) * input_sum_f);
-                acc_b0 += input_scale * (preparedLegacyScale(b0) * @as(f32, @floatFromInt(dots_b[0])) + preparedLegacyMin(b0) * input_sum_f);
-                acc_b1 += input_scale * (preparedLegacyScale(b1) * @as(f32, @floatFromInt(dots_b[1])) + preparedLegacyMin(b1) * input_sum_f);
-                acc_b2 += input_scale * (preparedLegacyScale(b2) * @as(f32, @floatFromInt(dots_b[2])) + preparedLegacyMin(b2) * input_sum_f);
-                acc_b3 += input_scale * (preparedLegacyScale(b3) * @as(f32, @floatFromInt(dots_b[3])) + preparedLegacyMin(b3) * input_sum_f);
-                if (projection_count == 3) acc_c0 += input_scale * (preparedLegacyScale(c0) * @as(f32, @floatFromInt(dots_c[0])) + preparedLegacyMin(c0) * input_sum_f);
-                if (projection_count == 3) acc_c1 += input_scale * (preparedLegacyScale(c1) * @as(f32, @floatFromInt(dots_c[1])) + preparedLegacyMin(c1) * input_sum_f);
-                if (projection_count == 3) acc_c2 += input_scale * (preparedLegacyScale(c2) * @as(f32, @floatFromInt(dots_c[2])) + preparedLegacyMin(c2) * input_sum_f);
-                if (projection_count == 3) acc_c3 += input_scale * (preparedLegacyScale(c3) * @as(f32, @floatFromInt(dots_c[3])) + preparedLegacyMin(c3) * input_sum_f);
+                const a0 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 0);
+                const a1 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 1);
+                const a2 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 2);
+                const a3 = legacyPanelBlock(Blocks, prepared_panel_blocks_a, prepared_blocks_a, row_blocks, row_stride, o, block_idx, 3);
+                const b0 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 0);
+                const b1 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 1);
+                const b2 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 2);
+                const b3 = legacyPanelBlock(Blocks, prepared_panel_blocks_b, prepared_blocks_b, row_blocks, row_stride, o, block_idx, 3);
+                const c0 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 0) else {};
+                const c1 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 1) else {};
+                const c2 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 2) else {};
+                const c3 = if (projection_count == 3) legacyPanelBlock(Blocks, prepared_panel_blocks_c, prepared_blocks_c, row_blocks, row_stride, o, block_idx, 3) else {};
+                const dots_a = dotI8I8Block4(qx, &Blocks.values(a0), &Blocks.values(a1), &Blocks.values(a2), &Blocks.values(a3));
+                const dots_b = dotI8I8Block4(qx, &Blocks.values(b0), &Blocks.values(b1), &Blocks.values(b2), &Blocks.values(b3));
+                const dots_c = if (projection_count == 3) dotI8I8Block4(qx, &Blocks.values(c0), &Blocks.values(c1), &Blocks.values(c2), &Blocks.values(c3)) else {};
+                acc_a0 += input_scale * (Blocks.scale(a0) * @as(f32, @floatFromInt(dots_a[0])) + Blocks.min(a0) * input_sum_f);
+                acc_a1 += input_scale * (Blocks.scale(a1) * @as(f32, @floatFromInt(dots_a[1])) + Blocks.min(a1) * input_sum_f);
+                acc_a2 += input_scale * (Blocks.scale(a2) * @as(f32, @floatFromInt(dots_a[2])) + Blocks.min(a2) * input_sum_f);
+                acc_a3 += input_scale * (Blocks.scale(a3) * @as(f32, @floatFromInt(dots_a[3])) + Blocks.min(a3) * input_sum_f);
+                acc_b0 += input_scale * (Blocks.scale(b0) * @as(f32, @floatFromInt(dots_b[0])) + Blocks.min(b0) * input_sum_f);
+                acc_b1 += input_scale * (Blocks.scale(b1) * @as(f32, @floatFromInt(dots_b[1])) + Blocks.min(b1) * input_sum_f);
+                acc_b2 += input_scale * (Blocks.scale(b2) * @as(f32, @floatFromInt(dots_b[2])) + Blocks.min(b2) * input_sum_f);
+                acc_b3 += input_scale * (Blocks.scale(b3) * @as(f32, @floatFromInt(dots_b[3])) + Blocks.min(b3) * input_sum_f);
+                if (projection_count == 3) acc_c0 += input_scale * (Blocks.scale(c0) * @as(f32, @floatFromInt(dots_c[0])) + Blocks.min(c0) * input_sum_f);
+                if (projection_count == 3) acc_c1 += input_scale * (Blocks.scale(c1) * @as(f32, @floatFromInt(dots_c[1])) + Blocks.min(c1) * input_sum_f);
+                if (projection_count == 3) acc_c2 += input_scale * (Blocks.scale(c2) * @as(f32, @floatFromInt(dots_c[2])) + Blocks.min(c2) * input_sum_f);
+                if (projection_count == 3) acc_c3 += input_scale * (Blocks.scale(c3) * @as(f32, @floatFromInt(dots_c[3])) + Blocks.min(c3) * input_sum_f);
             }
             out_row_a[o] = acc_a0;
             out_row_a[o + 1] = acc_a1;
@@ -27992,9 +28085,9 @@ inline fn legacyPreparedActivationGroupedLoop(
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
                 const input_scale = input_scale_row[block_idx];
                 const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                acc_a += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_a[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
-                acc_b += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_b[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
-                if (projection_count == 3) acc_c += dotLegacyPreparedQ8_0Block(qx, input_scale, input_sum_f, prepared_blocks_c[o * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
+                acc_a += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_a[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
+                acc_b += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_b[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
+                if (projection_count == 3) acc_c += dotLegacyQ8_0Block(Blocks, qx, input_scale, input_sum_f, prepared_blocks_c[o * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes]);
             }
             out_row_a[o] = acc_a;
             out_row_b[o] = acc_b;
@@ -28018,15 +28111,37 @@ fn legacyPreparedActivationApply(
     out_start: usize,
     out_end: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
+) void {
+    switch (legacy_blocks) {
+        inline else => |tag| legacyActivationApplyBlocks(tag.Layout(), q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, out_start, out_end, use_mr4),
+    }
+}
+
+fn legacyActivationApplyBlocks(
+    comptime Blocks: type,
+    q_values: []const u8,
+    input_scales: []const f32,
+    input_sums: []const i32,
+    prepared_blocks: []const u8,
+    prepared_panel_blocks: ?[]const u8,
+    bias: ?[]const f32,
+    output: []f32,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    out_start: usize,
+    out_end: usize,
+    use_mr4: bool,
 ) void {
     if (out_start == 0 and out_end == out_dim) {
-        legacyPreparedActivationApplyFullMR2(q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, use_mr4);
+        legacyPreparedActivationApplyFullMR2(Blocks, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, use_mr4);
         return;
     }
 
     const values_per_block: usize = 32;
     const row_blocks = in_dim / values_per_block;
-    const row_stride = row_blocks * prepared_legacy_block_bytes;
+    const row_stride = row_blocks * Blocks.block_bytes;
 
     // tile-codegen:begin quant_cpu.legacy_range_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     for (0..rows) |r| {
@@ -28039,11 +28154,11 @@ fn legacyPreparedActivationApply(
             var acc = optionalLinearBiasAt(bias, o);
             const w_off = o * row_stride;
             for (0..row_blocks) |block_idx| {
-                const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const input_scale = input_scale_row[block_idx];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dot = dotI8I8Block(qx, preparedLegacyValues(block));
-                acc += input_scale * (preparedLegacyScale(block) * @as(f32, @floatFromInt(dot)) + preparedLegacyMin(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
+                const dot = dotI8I8Block(qx, &Blocks.values(block));
+                acc += input_scale * (Blocks.scale(block) * @as(f32, @floatFromInt(dot)) + Blocks.min(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
             }
             out_row[o] = acc;
         }
@@ -28054,27 +28169,27 @@ fn legacyPreparedActivationApply(
             var acc3 = optionalLinearBiasAt(bias, o + 3);
             for (0..row_blocks) |block_idx| {
                 const panel_blocks = if (prepared_panel_blocks) |panel| blk: {
-                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * prepared_legacy_block_bytes];
+                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * Blocks.block_bytes];
                 } else null;
-                const w0 = if (panel_blocks) |panel| panel[0..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w1 = if (panel_blocks) |panel| panel[prepared_legacy_block_bytes..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w2 = if (panel_blocks) |panel| panel[2 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w3 = if (panel_blocks) |panel| panel[3 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const w0 = if (panel_blocks) |panel| panel[0..][0..Blocks.block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w1 = if (panel_blocks) |panel| panel[Blocks.block_bytes..][0..Blocks.block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w2 = if (panel_blocks) |panel| panel[2 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w3 = if (panel_blocks) |panel| panel[3 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dots = dotI8I8Block4(qx, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+                const dots = dotI8I8Block4(qx, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
                 const input_scale = input_scale_row[block_idx];
                 if (!use_mr4) {
-                    acc0 += input_scale * preparedLegacyScale(w0) * @as(f32, @floatFromInt(dots[0]));
-                    acc1 += input_scale * preparedLegacyScale(w1) * @as(f32, @floatFromInt(dots[1]));
-                    acc2 += input_scale * preparedLegacyScale(w2) * @as(f32, @floatFromInt(dots[2]));
-                    acc3 += input_scale * preparedLegacyScale(w3) * @as(f32, @floatFromInt(dots[3]));
+                    acc0 += input_scale * Blocks.scale(w0) * @as(f32, @floatFromInt(dots[0]));
+                    acc1 += input_scale * Blocks.scale(w1) * @as(f32, @floatFromInt(dots[1]));
+                    acc2 += input_scale * Blocks.scale(w2) * @as(f32, @floatFromInt(dots[2]));
+                    acc3 += input_scale * Blocks.scale(w3) * @as(f32, @floatFromInt(dots[3]));
                 } else {
                     const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                    acc0 += input_scale * (preparedLegacyScale(w0) * @as(f32, @floatFromInt(dots[0])) + preparedLegacyMin(w0) * input_sum_f);
-                    acc1 += input_scale * (preparedLegacyScale(w1) * @as(f32, @floatFromInt(dots[1])) + preparedLegacyMin(w1) * input_sum_f);
-                    acc2 += input_scale * (preparedLegacyScale(w2) * @as(f32, @floatFromInt(dots[2])) + preparedLegacyMin(w2) * input_sum_f);
-                    acc3 += input_scale * (preparedLegacyScale(w3) * @as(f32, @floatFromInt(dots[3])) + preparedLegacyMin(w3) * input_sum_f);
+                    acc0 += input_scale * (Blocks.scale(w0) * @as(f32, @floatFromInt(dots[0])) + Blocks.min(w0) * input_sum_f);
+                    acc1 += input_scale * (Blocks.scale(w1) * @as(f32, @floatFromInt(dots[1])) + Blocks.min(w1) * input_sum_f);
+                    acc2 += input_scale * (Blocks.scale(w2) * @as(f32, @floatFromInt(dots[2])) + Blocks.min(w2) * input_sum_f);
+                    acc3 += input_scale * (Blocks.scale(w3) * @as(f32, @floatFromInt(dots[3])) + Blocks.min(w3) * input_sum_f);
                 }
             }
             out_row[o] = acc0;
@@ -28086,11 +28201,11 @@ fn legacyPreparedActivationApply(
             var acc = optionalLinearBiasAt(bias, o);
             const w_off = o * row_stride;
             for (0..row_blocks) |block_idx| {
-                const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const input_scale = input_scale_row[block_idx];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dot = dotI8I8Block(qx, preparedLegacyValues(block));
-                acc += input_scale * (preparedLegacyScale(block) * @as(f32, @floatFromInt(dot)) + preparedLegacyMin(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
+                const dot = dotI8I8Block(qx, &Blocks.values(block));
+                acc += input_scale * (Blocks.scale(block) * @as(f32, @floatFromInt(dot)) + Blocks.min(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
             }
             out_row[o] = acc;
         }
@@ -28099,6 +28214,7 @@ fn legacyPreparedActivationApply(
 }
 
 fn legacyPreparedActivationApplyFullMR2(
+    comptime Blocks: type,
     q_values: []const u8,
     input_scales: []const f32,
     input_sums: []const i32,
@@ -28113,7 +28229,7 @@ fn legacyPreparedActivationApplyFullMR2(
 ) void {
     const values_per_block: usize = 32;
     const row_blocks = in_dim / values_per_block;
-    const row_stride = row_blocks * prepared_legacy_block_bytes;
+    const row_stride = row_blocks * Blocks.block_bytes;
 
     // tile-codegen:begin quant_cpu.legacy_single_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
@@ -28147,18 +28263,18 @@ fn legacyPreparedActivationApplyFullMR2(
                 }
                 for (0..row_blocks) |block_idx| {
                     const panel_blocks = if (prepared_panel_blocks) |panel| blk: {
-                        const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-                        break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * prepared_legacy_block_bytes];
+                        const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+                        break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * Blocks.block_bytes];
                     } else null;
-                    const w0 = if (panel_blocks) |panel| panel[0..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                    const w1 = if (panel_blocks) |panel| panel[prepared_legacy_block_bytes..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                    const w2 = if (panel_blocks) |panel| panel[2 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                    const w3 = if (panel_blocks) |panel| panel[3 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                    const w0 = if (panel_blocks) |panel| panel[0..][0..Blocks.block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                    const w1 = if (panel_blocks) |panel| panel[Blocks.block_bytes..][0..Blocks.block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                    const w2 = if (panel_blocks) |panel| panel[2 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                    const w3 = if (panel_blocks) |panel| panel[3 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                     const qx0: *const [32]u8 = input_q_row0[block_idx * values_per_block ..][0..values_per_block];
                     const qx1: *const [32]u8 = input_q_row1[block_idx * values_per_block ..][0..values_per_block];
                     const qx2: *const [32]u8 = input_q_row2[block_idx * values_per_block ..][0..values_per_block];
                     const qx3: *const [32]u8 = input_q_row3[block_idx * values_per_block ..][0..values_per_block];
-                    const dots = dotI8I8Block4MR4(qx0, qx1, qx2, qx3, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+                    const dots = dotI8I8Block4MR4(qx0, qx1, qx2, qx3, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
                     const scales = [_]f32{ input_scale_row0[block_idx], input_scale_row1[block_idx], input_scale_row2[block_idx], input_scale_row3[block_idx] };
                     const sums = [_]f32{
                         @as(f32, @floatFromInt(input_sum_row0[block_idx])),
@@ -28166,8 +28282,8 @@ fn legacyPreparedActivationApplyFullMR2(
                         @as(f32, @floatFromInt(input_sum_row2[block_idx])),
                         @as(f32, @floatFromInt(input_sum_row3[block_idx])),
                     };
-                    const weight_scales = [_]f32{ preparedLegacyScale(w0), preparedLegacyScale(w1), preparedLegacyScale(w2), preparedLegacyScale(w3) };
-                    const weight_mins = [_]f32{ preparedLegacyMin(w0), preparedLegacyMin(w1), preparedLegacyMin(w2), preparedLegacyMin(w3) };
+                    const weight_scales = [_]f32{ Blocks.scale(w0), Blocks.scale(w1), Blocks.scale(w2), Blocks.scale(w3) };
+                    const weight_mins = [_]f32{ Blocks.min(w0), Blocks.min(w1), Blocks.min(w2), Blocks.min(w3) };
                     inline for (0..4) |row_idx| {
                         inline for (0..4) |lane| {
                             acc[row_idx][lane] += scales[row_idx] * (weight_scales[lane] * @as(f32, @floatFromInt(dots[row_idx * 4 + lane])) + weight_mins[lane] * sums[row_idx]);
@@ -28188,18 +28304,18 @@ fn legacyPreparedActivationApplyFullMR2(
                 var acc3 = acc0;
                 const w_off = o * row_stride;
                 for (0..row_blocks) |block_idx| {
-                    const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                    const qw = preparedLegacyValues(block);
-                    const weight_scale = preparedLegacyScale(block);
-                    const weight_min = preparedLegacyMin(block);
+                    const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                    const qw = Blocks.values(block);
+                    const weight_scale = Blocks.scale(block);
+                    const weight_min = Blocks.min(block);
                     const qx0: *const [32]u8 = input_q_row0[block_idx * values_per_block ..][0..values_per_block];
                     const qx1: *const [32]u8 = input_q_row1[block_idx * values_per_block ..][0..values_per_block];
                     const qx2: *const [32]u8 = input_q_row2[block_idx * values_per_block ..][0..values_per_block];
                     const qx3: *const [32]u8 = input_q_row3[block_idx * values_per_block ..][0..values_per_block];
-                    acc0 += input_scale_row0[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row0[block_idx])));
-                    acc1 += input_scale_row1[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row1[block_idx])));
-                    acc2 += input_scale_row2[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx2, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row2[block_idx])));
-                    acc3 += input_scale_row3[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx3, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row3[block_idx])));
+                    acc0 += input_scale_row0[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row0[block_idx])));
+                    acc1 += input_scale_row1[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row1[block_idx])));
+                    acc2 += input_scale_row2[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx2, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row2[block_idx])));
+                    acc3 += input_scale_row3[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx3, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row3[block_idx])));
                 }
                 out_row0[o] = acc0;
                 out_row1[o] = acc1;
@@ -28229,22 +28345,22 @@ fn legacyPreparedActivationApplyFullMR2(
             var acc13 = acc03;
             for (0..row_blocks) |block_idx| {
                 const panel_blocks = if (prepared_panel_blocks) |panel| blk: {
-                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * prepared_legacy_block_bytes];
+                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * Blocks.block_bytes];
                 } else null;
-                const w0 = if (panel_blocks) |panel| panel[0..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w1 = if (panel_blocks) |panel| panel[prepared_legacy_block_bytes..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w2 = if (panel_blocks) |panel| panel[2 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w3 = if (panel_blocks) |panel| panel[3 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const w0 = if (panel_blocks) |panel| panel[0..][0..Blocks.block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w1 = if (panel_blocks) |panel| panel[Blocks.block_bytes..][0..Blocks.block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w2 = if (panel_blocks) |panel| panel[2 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w3 = if (panel_blocks) |panel| panel[3 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const qx0: *const [32]u8 = input_q_row0[block_idx * values_per_block ..][0..values_per_block];
                 const qx1: *const [32]u8 = input_q_row1[block_idx * values_per_block ..][0..values_per_block];
-                const dots = dotI8I8Block4MR2(qx0, qx1, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+                const dots = dotI8I8Block4MR2(qx0, qx1, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
                 const scale0 = input_scale_row0[block_idx];
                 const scale1 = input_scale_row1[block_idx];
-                const ws0 = preparedLegacyScale(w0);
-                const ws1 = preparedLegacyScale(w1);
-                const ws2 = preparedLegacyScale(w2);
-                const ws3 = preparedLegacyScale(w3);
+                const ws0 = Blocks.scale(w0);
+                const ws1 = Blocks.scale(w1);
+                const ws2 = Blocks.scale(w2);
+                const ws3 = Blocks.scale(w3);
                 if (!use_mr4) {
                     acc00 += scale0 * ws0 * @as(f32, @floatFromInt(dots[0]));
                     acc01 += scale0 * ws1 * @as(f32, @floatFromInt(dots[1]));
@@ -28257,10 +28373,10 @@ fn legacyPreparedActivationApplyFullMR2(
                 } else {
                     const sum0 = @as(f32, @floatFromInt(input_sum_row0[block_idx]));
                     const sum1 = @as(f32, @floatFromInt(input_sum_row1[block_idx]));
-                    const wm0 = preparedLegacyMin(w0);
-                    const wm1 = preparedLegacyMin(w1);
-                    const wm2 = preparedLegacyMin(w2);
-                    const wm3 = preparedLegacyMin(w3);
+                    const wm0 = Blocks.min(w0);
+                    const wm1 = Blocks.min(w1);
+                    const wm2 = Blocks.min(w2);
+                    const wm3 = Blocks.min(w3);
                     acc00 += scale0 * (ws0 * @as(f32, @floatFromInt(dots[0])) + wm0 * sum0);
                     acc01 += scale0 * (ws1 * @as(f32, @floatFromInt(dots[1])) + wm1 * sum0);
                     acc02 += scale0 * (ws2 * @as(f32, @floatFromInt(dots[2])) + wm2 * sum0);
@@ -28285,18 +28401,18 @@ fn legacyPreparedActivationApplyFullMR2(
             var acc1 = acc0;
             const w_off = o * row_stride;
             for (0..row_blocks) |block_idx| {
-                const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const qx0: *const [32]u8 = input_q_row0[block_idx * values_per_block ..][0..values_per_block];
                 const qx1: *const [32]u8 = input_q_row1[block_idx * values_per_block ..][0..values_per_block];
-                const qw = preparedLegacyValues(block);
-                const weight_scale = preparedLegacyScale(block);
+                const qw = Blocks.values(block);
+                const weight_scale = Blocks.scale(block);
                 if (!use_mr4) {
-                    acc0 += input_scale_row0[block_idx] * weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, qw)));
-                    acc1 += input_scale_row1[block_idx] * weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, qw)));
+                    acc0 += input_scale_row0[block_idx] * weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, &qw)));
+                    acc1 += input_scale_row1[block_idx] * weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, &qw)));
                 } else {
-                    const weight_min = preparedLegacyMin(block);
-                    acc0 += input_scale_row0[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row0[block_idx])));
-                    acc1 += input_scale_row1[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row1[block_idx])));
+                    const weight_min = Blocks.min(block);
+                    acc0 += input_scale_row0[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx0, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row0[block_idx])));
+                    acc1 += input_scale_row1[block_idx] * (weight_scale * @as(f32, @floatFromInt(dotI8I8Block(qx1, &qw))) + weight_min * @as(f32, @floatFromInt(input_sum_row1[block_idx])));
                 }
             }
             out_row0[o] = acc0;
@@ -28316,21 +28432,21 @@ fn legacyPreparedActivationApplyFullMR2(
             var acc3 = optionalLinearBiasAt(bias, o + 3);
             for (0..row_blocks) |block_idx| {
                 const panel_blocks = if (prepared_panel_blocks) |panel| blk: {
-                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * prepared_legacy_block_bytes;
-                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * prepared_legacy_block_bytes];
+                    const panel_off = ((o / prepared_q8_0_panel_nr) * row_blocks + block_idx) * prepared_q8_0_panel_nr * Blocks.block_bytes;
+                    break :blk panel[panel_off..][0 .. prepared_q8_0_panel_nr * Blocks.block_bytes];
                 } else null;
-                const w0 = if (panel_blocks) |panel| panel[0..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w1 = if (panel_blocks) |panel| panel[prepared_legacy_block_bytes..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w2 = if (panel_blocks) |panel| panel[2 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
-                const w3 = if (panel_blocks) |panel| panel[3 * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const w0 = if (panel_blocks) |panel| panel[0..][0..Blocks.block_bytes] else prepared_blocks[(o + 0) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w1 = if (panel_blocks) |panel| panel[Blocks.block_bytes..][0..Blocks.block_bytes] else prepared_blocks[(o + 1) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w2 = if (panel_blocks) |panel| panel[2 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 2) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
+                const w3 = if (panel_blocks) |panel| panel[3 * Blocks.block_bytes ..][0..Blocks.block_bytes] else prepared_blocks[(o + 3) * row_stride + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dots = dotI8I8Block4(qx, preparedLegacyValues(w0), preparedLegacyValues(w1), preparedLegacyValues(w2), preparedLegacyValues(w3));
+                const dots = dotI8I8Block4(qx, &Blocks.values(w0), &Blocks.values(w1), &Blocks.values(w2), &Blocks.values(w3));
                 const input_scale = input_scale_row[block_idx];
                 const input_sum_f = @as(f32, @floatFromInt(input_sum_row[block_idx]));
-                acc0 += input_scale * (preparedLegacyScale(w0) * @as(f32, @floatFromInt(dots[0])) + preparedLegacyMin(w0) * input_sum_f);
-                acc1 += input_scale * (preparedLegacyScale(w1) * @as(f32, @floatFromInt(dots[1])) + preparedLegacyMin(w1) * input_sum_f);
-                acc2 += input_scale * (preparedLegacyScale(w2) * @as(f32, @floatFromInt(dots[2])) + preparedLegacyMin(w2) * input_sum_f);
-                acc3 += input_scale * (preparedLegacyScale(w3) * @as(f32, @floatFromInt(dots[3])) + preparedLegacyMin(w3) * input_sum_f);
+                acc0 += input_scale * (Blocks.scale(w0) * @as(f32, @floatFromInt(dots[0])) + Blocks.min(w0) * input_sum_f);
+                acc1 += input_scale * (Blocks.scale(w1) * @as(f32, @floatFromInt(dots[1])) + Blocks.min(w1) * input_sum_f);
+                acc2 += input_scale * (Blocks.scale(w2) * @as(f32, @floatFromInt(dots[2])) + Blocks.min(w2) * input_sum_f);
+                acc3 += input_scale * (Blocks.scale(w3) * @as(f32, @floatFromInt(dots[3])) + Blocks.min(w3) * input_sum_f);
             }
             out_row[o] = acc0;
             out_row[o + 1] = acc1;
@@ -28341,14 +28457,14 @@ fn legacyPreparedActivationApplyFullMR2(
             var acc = optionalLinearBiasAt(bias, o);
             const w_off = o * row_stride;
             for (0..row_blocks) |block_idx| {
-                const block = prepared_blocks[w_off + block_idx * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes];
+                const block = prepared_blocks[w_off + block_idx * Blocks.block_bytes ..][0..Blocks.block_bytes];
                 const input_scale = input_scale_row[block_idx];
                 const qx: *const [32]u8 = input_q_row[block_idx * values_per_block ..][0..values_per_block];
-                const dot = dotI8I8Block(qx, preparedLegacyValues(block));
+                const dot = dotI8I8Block(qx, &Blocks.values(block));
                 if (!use_mr4) {
-                    acc += input_scale * preparedLegacyScale(block) * @as(f32, @floatFromInt(dot));
+                    acc += input_scale * Blocks.scale(block) * @as(f32, @floatFromInt(dot));
                 } else {
-                    acc += input_scale * (preparedLegacyScale(block) * @as(f32, @floatFromInt(dot)) + preparedLegacyMin(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
+                    acc += input_scale * (Blocks.scale(block) * @as(f32, @floatFromInt(dot)) + Blocks.min(block) * @as(f32, @floatFromInt(input_sum_row[block_idx])));
                 }
             }
             out_row[o] = acc;
@@ -28537,6 +28653,18 @@ fn q4_0RawRowRange(q_values: []const u8, scales: []const f32, raw: []const u8, o
     }
 }
 
+/// The prepared int8 copy the runtime no longer builds for Q4_0, for tests
+/// that compare the prepared tiles against the GGUF-block tiles.
+fn prepareQ4_0CopyForTest(storage: *QuantizedStorage) !void {
+    if (!storage.tensor_type.eql(.{ .known = .Q4_0 }) or storage.preparedBytes(.row_major_blocks) != null) return;
+    const block_count = storage.raw_bytes.len / Q4_0RawLegacyBlocks.block_bytes;
+    const prepared = try storage.allocator.alloc(u8, block_count * prepared_legacy_block_bytes);
+    errdefer storage.allocator.free(prepared);
+    for (0..block_count) |b| writePreparedLegacyBlock(.Q4_0, prepared[b * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes], storage.raw_bytes[b * Q4_0RawLegacyBlocks.block_bytes ..][0..Q4_0RawLegacyBlocks.block_bytes]);
+    storage.setPreparedBytes(.row_major_blocks, prepared, 0, @intCast(block_count));
+    try prepareLegacyPanelPackedStorage(storage);
+}
+
 test "one-row Q4_0 projection from GGUF blocks matches the prepared legacy path bit for bit" {
     const a = std.testing.allocator;
     const in_dim = 1536;
@@ -28570,10 +28698,105 @@ test "one-row Q4_0 projection from GGUF blocks matches the prepared legacy path 
     // one-worker shapes (the whole-row form).
     quantizeLegacyActivationInto(input, &q_values, &scales, &sums, 1, in_dim, row_blocks);
     for ([_]usize{ out_dim, 256, 130, 64 }) |width| {
-        try linearLegacyPreparedActivationDispatch(null, &q_values, &scales, &sums, prepared[0 .. width * row_blocks * prepared_legacy_block_bytes], null, null, false, want[0..width], 1, in_dim, width);
+        try linearLegacyPreparedActivationDispatch(null, &q_values, &scales, &sums, prepared[0 .. width * row_blocks * prepared_legacy_block_bytes], null, null, false, .prepared, want[0..width], 1, in_dim, width);
         try linearNoBiasQ4_0RawActivationRow(input, raw[0 .. width * row_blocks * 18], got[0..width], in_dim, width);
         try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want[0..width])), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got[0..width])));
     }
+}
+
+test "Q4_0 legacy tiles read from GGUF blocks match the prepared copy bit for bit" {
+    const a = std.testing.allocator;
+    const in_dim = 512;
+    const out_dim = 300;
+    const row_blocks = in_dim / 32;
+    const max_rows = 37;
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var raw: [3][]u8 = undefined;
+    var prepared: [3][]u8 = undefined;
+    var panel: [3][]u8 = undefined;
+    for (0..3) |p| {
+        raw[p] = try a.alloc(u8, out_dim * row_blocks * 18);
+        for (0..out_dim * row_blocks) |b| {
+            const block = raw[p][b * 18 ..][0..18];
+            const d: f16 = @floatCast((random.float(f32) - 0.3) * 0.05);
+            std.mem.writeInt(u16, block[0..2], @bitCast(d), .little);
+            random.bytes(block[2..18]);
+        }
+        prepared[p] = try a.alloc(u8, out_dim * row_blocks * prepared_legacy_block_bytes);
+        for (0..out_dim * row_blocks) |b| writePreparedLegacyBlock(.Q4_0, prepared[p][b * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes], raw[p][b * 18 ..][0..18]);
+        panel[p] = try a.alloc(u8, preparedLegacyPanelByteSize(out_dim, row_blocks));
+        for (0..out_dim / prepared_q8_0_panel_nr) |panel_idx| for (0..row_blocks) |block_idx| for (0..prepared_q8_0_panel_nr) |lane| {
+            @memcpy(panel[p][((panel_idx * row_blocks + block_idx) * prepared_q8_0_panel_nr + lane) * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes], prepared[p][((panel_idx * prepared_q8_0_panel_nr + lane) * row_blocks + block_idx) * prepared_legacy_block_bytes ..][0..prepared_legacy_block_bytes]);
+        };
+    }
+    defer for (0..3) |p| {
+        a.free(raw[p]);
+        a.free(prepared[p]);
+        a.free(panel[p]);
+    };
+    const input = try a.alloc(f32, max_rows * in_dim);
+    defer a.free(input);
+    for (input, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.37) * 3.0;
+    const bias = try a.alloc(f32, out_dim);
+    defer a.free(bias);
+    for (bias, 0..) |*x, i| x.* = @cos(@as(f32, @floatFromInt(i)));
+    const q = try quantizeLegacyActivation(a, input, max_rows, in_dim, row_blocks);
+    defer a.free(q.q_values);
+    defer a.free(q.input_scales);
+    defer a.free(q.input_sums);
+    var want: [3][]f32 = undefined;
+    var got: [3][]f32 = undefined;
+    for (0..3) |p| {
+        want[p] = try a.alloc(f32, max_rows * out_dim);
+        got[p] = try a.alloc(f32, max_rows * out_dim);
+    }
+    defer for (0..3) |p| {
+        a.free(want[p]);
+        a.free(got[p]);
+    };
+    const Bits = struct {
+        fn expect(x: []const f32, y: []const f32) !void {
+            try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(x)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(y)));
+        }
+    };
+    // Row counts cover the MR4, MR2 and odd-row tiles; widths cover whole
+    // panels, edge columns and one-worker shapes; both column- and
+    // row-parallel splits run with an Io, and the serial programs without.
+    for ([_]?std.Io{ null, std.testing.io }) |io| for ([_]usize{ 1, 2, 3, 4, 5, 8, 17, max_rows }) |rows| for ([_]usize{ out_dim, 258, 64, 7 }) |width| for ([_]bool{ false, true }) |use_mr4| {
+        const n = rows * width;
+        const qv = q.q_values[0 .. rows * in_dim];
+        const qs = q.input_scales[0 .. rows * row_blocks];
+        const qm = q.input_sums[0 .. rows * row_blocks];
+        const w_prepared = prepared[0][0 .. width * row_blocks * prepared_legacy_block_bytes];
+        const w_panel: ?[]const u8 = if (width % prepared_q8_0_panel_nr == 0) panel[0][0..preparedLegacyPanelByteSize(width, row_blocks)] else null;
+        try linearLegacyPreparedActivationDispatch(io, qv, qs, qm, w_prepared, w_panel, bias[0..width], use_mr4, .prepared, want[0][0..n], rows, in_dim, width);
+        try linearLegacyPreparedActivationDispatch(io, qv, qs, qm, raw[0][0 .. width * row_blocks * 18], null, bias[0..width], use_mr4, .q4_0_raw, got[0][0..n], rows, in_dim, width);
+        try Bits.expect(want[0][0..n], got[0][0..n]);
+        // A column range (the column-parallel worker's form).
+        if (width > 9) {
+            @memset(want[0][0..n], 0);
+            @memset(got[0][0..n], 0);
+            legacyPreparedActivationApply(qv, qs, qm, w_prepared, w_panel, null, want[0][0..n], rows, in_dim, width, 3, width - 2, use_mr4, .prepared);
+            legacyPreparedActivationApply(qv, qs, qm, raw[0][0 .. width * row_blocks * 18], null, null, got[0][0..n], rows, in_dim, width, 3, width - 2, use_mr4, .q4_0_raw);
+            try Bits.expect(want[0][0..n], got[0][0..n]);
+        }
+        // Pair and triple (grouped tiles).
+        var w3: [3][]const u8 = undefined;
+        var r3: [3][]const u8 = undefined;
+        var p3: [3]?[]const u8 = undefined;
+        for (0..3) |p| {
+            w3[p] = prepared[p][0 .. width * row_blocks * prepared_legacy_block_bytes];
+            r3[p] = raw[p][0 .. width * row_blocks * 18];
+            p3[p] = if (width % prepared_q8_0_panel_nr == 0) panel[p][0..preparedLegacyPanelByteSize(width, row_blocks)] else null;
+        }
+        try linearLegacyPreparedActivationPairDispatch(io, qv, qs, qm, w3[0], p3[0], w3[1], p3[1], want[0][0..n], want[1][0..n], rows, in_dim, width, use_mr4, .prepared);
+        try linearLegacyPreparedActivationPairDispatch(io, qv, qs, qm, r3[0], null, r3[1], null, got[0][0..n], got[1][0..n], rows, in_dim, width, use_mr4, .q4_0_raw);
+        for (0..2) |p| try Bits.expect(want[p][0..n], got[p][0..n]);
+        try linearLegacyPreparedActivationTripleDispatch(io, qv, qs, qm, w3[0], p3[0], w3[1], p3[1], w3[2], p3[2], bias[0..width], null, bias[0..width], want[0][0..n], want[1][0..n], want[2][0..n], rows, in_dim, width, use_mr4, .prepared);
+        try linearLegacyPreparedActivationTripleDispatch(io, qv, qs, qm, r3[0], null, r3[1], null, r3[2], null, bias[0..width], null, bias[0..width], got[0][0..n], got[1][0..n], got[2][0..n], rows, in_dim, width, use_mr4, .q4_0_raw);
+        for (0..3) |p| try Bits.expect(want[p][0..n], got[p][0..n]);
+    };
 }
 
 fn linearNoBiasLegacyPreparedActivation(
@@ -28583,12 +28806,13 @@ fn linearNoBiasLegacyPreparedActivation(
     prepared_blocks: []const u8,
     prepared_panel_blocks: ?[]const u8,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
     output: []f32,
     rows: usize,
     in_dim: usize,
     out_dim: usize,
 ) !void {
-    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks, prepared_panel_blocks, in_dim, out_dim);
+    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks, prepared_panel_blocks, in_dim, out_dim, legacy_blocks);
     const values_per_block: usize = 32;
     if (rows == 1 and in_dim <= small_row_q8_0_stack_max_in_dim) {
         var q_values_buf: [small_row_q8_0_stack_max_in_dim]u8 = undefined;
@@ -28601,7 +28825,7 @@ fn linearNoBiasLegacyPreparedActivation(
         quantizeLegacyActivationInto(input, q_values, input_scales, input_sums, rows, in_dim, row_blocks);
         noteNativeQuantPhase(.legacy_activation_quant, quant_start);
         const compute_start = nativeQuantPhaseStart();
-        try linearLegacyPreparedActivationDispatch(io, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, null, use_mr4, output, rows, in_dim, out_dim);
+        try linearLegacyPreparedActivationDispatch(io, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, null, use_mr4, legacy_blocks, output, rows, in_dim, out_dim);
         noteNativeQuantPhase(.legacy_compute, compute_start);
         return;
     }
@@ -28610,7 +28834,7 @@ fn linearNoBiasLegacyPreparedActivation(
     defer allocator.free(q.input_scales);
     defer allocator.free(q.input_sums);
     const compute_start = nativeQuantPhaseStart();
-    try linearLegacyPreparedActivationDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks, prepared_panel_blocks, null, use_mr4, output, rows, in_dim, out_dim);
+    try linearLegacyPreparedActivationDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks, prepared_panel_blocks, null, use_mr4, legacy_blocks, output, rows, in_dim, out_dim);
     noteNativeQuantPhase(.legacy_compute, compute_start);
 }
 
@@ -28624,6 +28848,7 @@ fn linearLegacyPreparedActivationParallel(
     prepared_panel_blocks: ?[]const u8,
     bias: ?[]const f32,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
     output: []f32,
     rows: usize,
     in_dim: usize,
@@ -28650,6 +28875,7 @@ fn linearLegacyPreparedActivationParallel(
                 .prepared_panel_blocks = prepared_panel_blocks,
                 .bias = bias,
                 .use_mr4 = use_mr4,
+                .legacy_blocks = legacy_blocks,
                 .output = output,
                 .rows = rows,
                 .in_dim = in_dim,
@@ -28679,6 +28905,7 @@ fn linearLegacyPreparedActivationParallel(
             .prepared_panel_blocks = prepared_panel_blocks,
             .bias = bias,
             .use_mr4 = use_mr4,
+            .legacy_blocks = legacy_blocks,
             .output = output[chunk.start * out_dim .. chunk.end * out_dim],
             .rows = chunk.end - chunk.start,
             .in_dim = in_dim,
@@ -28702,13 +28929,14 @@ fn linearLegacyPreparedActivationDispatch(
     prepared_panel_blocks: ?[]const u8,
     bias: ?[]const f32,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
     output: []f32,
     rows: usize,
     in_dim: usize,
     out_dim: usize,
 ) !void {
-    if (try linearLegacyPreparedActivationParallel(io, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, use_mr4, output, rows, in_dim, out_dim)) return;
-    legacyPreparedActivationApply(q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim, use_mr4);
+    if (try linearLegacyPreparedActivationParallel(io, q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, use_mr4, legacy_blocks, output, rows, in_dim, out_dim)) return;
+    legacyPreparedActivationApply(q_values, input_scales, input_sums, prepared_blocks, prepared_panel_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim, use_mr4, legacy_blocks);
 }
 
 fn linearLegacyPreparedActivationProjectedParallel(
@@ -28725,6 +28953,7 @@ fn linearLegacyPreparedActivationProjectedParallel(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !bool {
     comptime std.debug.assert(projection_count == 2 or projection_count == 3);
     const WorkerCtx = LegacyPreparedActivationProjectedWorkerCtx(projection_count);
@@ -28752,6 +28981,7 @@ fn linearLegacyPreparedActivationProjectedParallel(
             contexts[i].out_start = chunk.start;
             contexts[i].out_end = chunk.end;
             contexts[i].use_mr4 = use_mr4;
+            contexts[i].legacy_blocks = legacy_blocks;
             contexts[i].err = null;
             inline for (0..projection_count) |projection| {
                 contexts[i].prepared_blocks[projection] = prepared_blocks_values[projection];
@@ -28784,6 +29014,7 @@ fn linearLegacyPreparedActivationProjectedParallel(
         contexts[i].out_start = 0;
         contexts[i].out_end = out_dim;
         contexts[i].use_mr4 = use_mr4;
+        contexts[i].legacy_blocks = legacy_blocks;
         contexts[i].err = null;
         inline for (0..projection_count) |projection| {
             contexts[i].prepared_blocks[projection] = prepared_blocks_values[projection];
@@ -28812,9 +29043,10 @@ fn linearLegacyPreparedActivationPairDispatch(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !void {
-    if (try linearLegacyPreparedActivationProjectedParallel(2, io, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, use_mr4)) return;
-    legacyPreparedActivationGroupedApply(2, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, 0, out_dim, use_mr4);
+    if (try linearLegacyPreparedActivationProjectedParallel(2, io, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, use_mr4, legacy_blocks)) return;
+    legacyPreparedActivationGroupedApply(2, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ null, null }, .{ output_a, output_b }, rows, in_dim, out_dim, 0, out_dim, use_mr4, legacy_blocks);
 }
 
 fn linearLegacyPreparedActivationTripleDispatch(
@@ -28838,9 +29070,10 @@ fn linearLegacyPreparedActivationTripleDispatch(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !void {
-    if (try linearLegacyPreparedActivationProjectedParallel(3, io, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, use_mr4)) return;
-    legacyPreparedActivationGroupedApply(3, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, 0, out_dim, use_mr4);
+    if (try linearLegacyPreparedActivationProjectedParallel(3, io, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, use_mr4, legacy_blocks)) return;
+    legacyPreparedActivationGroupedApply(3, q_values, input_scales, input_sums, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, 0, out_dim, use_mr4, legacy_blocks);
 }
 
 fn linearNoBiasLegacyPreparedActivationPair(
@@ -28857,9 +29090,10 @@ fn linearNoBiasLegacyPreparedActivationPair(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !void {
-    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks_a, prepared_panel_blocks_a, in_dim, out_dim);
-    const row_blocks_b = try validatePreparedLegacyActivationBlocks(prepared_blocks_b, prepared_panel_blocks_b, in_dim, out_dim);
+    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks_a, prepared_panel_blocks_a, in_dim, out_dim, legacy_blocks);
+    const row_blocks_b = try validatePreparedLegacyActivationBlocks(prepared_blocks_b, prepared_panel_blocks_b, in_dim, out_dim, legacy_blocks);
     if (row_blocks_b != row_blocks) return error.InvalidQuantizedLinearShape;
     const values_per_block: usize = 32;
     if (rows == 1 and in_dim <= small_row_q8_0_stack_max_in_dim) {
@@ -28870,14 +29104,14 @@ fn linearNoBiasLegacyPreparedActivationPair(
         const input_scales = input_scales_buf[0..row_blocks];
         const input_sums = input_sums_buf[0..row_blocks];
         quantizeLegacyActivationInto(input, q_values, input_scales, input_sums, rows, in_dim, row_blocks);
-        try linearLegacyPreparedActivationPairDispatch(io, q_values, input_scales, input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, use_mr4);
+        try linearLegacyPreparedActivationPairDispatch(io, q_values, input_scales, input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, use_mr4, legacy_blocks);
         return;
     }
     const q = try quantizeLegacyActivation(allocator, input, rows, in_dim, row_blocks);
     defer allocator.free(q.q_values);
     defer allocator.free(q.input_scales);
     defer allocator.free(q.input_sums);
-    try linearLegacyPreparedActivationPairDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, use_mr4);
+    try linearLegacyPreparedActivationPairDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, use_mr4, legacy_blocks);
 }
 
 fn linearLegacyPreparedActivationTriple(
@@ -28900,10 +29134,11 @@ fn linearLegacyPreparedActivationTriple(
     in_dim: usize,
     out_dim: usize,
     use_mr4: bool,
+    legacy_blocks: LegacyWeightBlocks,
 ) !void {
-    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks_a, prepared_panel_blocks_a, in_dim, out_dim);
-    const row_blocks_b = try validatePreparedLegacyActivationBlocks(prepared_blocks_b, prepared_panel_blocks_b, in_dim, out_dim);
-    const row_blocks_c = try validatePreparedLegacyActivationBlocks(prepared_blocks_c, prepared_panel_blocks_c, in_dim, out_dim);
+    const row_blocks = try validatePreparedLegacyActivationBlocks(prepared_blocks_a, prepared_panel_blocks_a, in_dim, out_dim, legacy_blocks);
+    const row_blocks_b = try validatePreparedLegacyActivationBlocks(prepared_blocks_b, prepared_panel_blocks_b, in_dim, out_dim, legacy_blocks);
+    const row_blocks_c = try validatePreparedLegacyActivationBlocks(prepared_blocks_c, prepared_panel_blocks_c, in_dim, out_dim, legacy_blocks);
     if (row_blocks_b != row_blocks or row_blocks_c != row_blocks) return error.InvalidQuantizedLinearShape;
     const values_per_block: usize = 32;
     if (rows == 1 and in_dim <= small_row_q8_0_stack_max_in_dim) {
@@ -28914,14 +29149,14 @@ fn linearLegacyPreparedActivationTriple(
         const input_scales = input_scales_buf[0..row_blocks];
         const input_sums = input_sums_buf[0..row_blocks];
         quantizeLegacyActivationInto(input, q_values, input_scales, input_sums, rows, in_dim, row_blocks);
-        try linearLegacyPreparedActivationTripleDispatch(io, q_values, input_scales, input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, prepared_blocks_c, prepared_panel_blocks_c, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, use_mr4);
+        try linearLegacyPreparedActivationTripleDispatch(io, q_values, input_scales, input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, prepared_blocks_c, prepared_panel_blocks_c, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, use_mr4, legacy_blocks);
         return;
     }
     const q = try quantizeLegacyActivation(allocator, input, rows, in_dim, row_blocks);
     defer allocator.free(q.q_values);
     defer allocator.free(q.input_scales);
     defer allocator.free(q.input_sums);
-    try linearLegacyPreparedActivationTripleDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, prepared_blocks_c, prepared_panel_blocks_c, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, use_mr4);
+    try linearLegacyPreparedActivationTripleDispatch(io, q.q_values, q.input_scales, q.input_sums, prepared_blocks_a, prepared_panel_blocks_a, prepared_blocks_b, prepared_panel_blocks_b, prepared_blocks_c, prepared_panel_blocks_c, bias_a, bias_b, bias_c, output_a, output_b, output_c, rows, in_dim, out_dim, use_mr4, legacy_blocks);
 }
 
 inline fn preparedQ1_0Scale(block: []const u8) f32 {
@@ -43911,6 +44146,11 @@ test "legacy prepared activation panel path matches row-major prepared path" {
         };
         defer storage.deinit();
         try prepareNativeQuantizedStorage(&storage);
+        // Q4_0 keeps only its GGUF blocks (the tiles widen them at load).
+        if (known == .Q4_0) {
+            try std.testing.expect(storage.preparedBytes(.row_major_blocks) == null and storage.preparedBytes(.panel4) == null);
+            continue;
+        }
         try std.testing.expect(storage.preparedBytes(.row_major_blocks) != null);
         try std.testing.expect(storage.preparedBytes(.panel4) != null);
         try std.testing.expectEqual(out_dim * row_blocks * prepared_legacy_block_bytes, storage.preparedBytes(.row_major_blocks).?.len);
@@ -43921,9 +44161,9 @@ test "legacy prepared activation panel path matches row-major prepared path" {
         defer allocator.free(q.input_scales);
         defer allocator.free(q.input_sums);
         var row_major_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
-        legacyPreparedActivationApply(q.q_values, q.input_scales, q.input_sums, storage.preparedBytes(.row_major_blocks).?, null, null, &row_major_output, rows, in_dim, out_dim, 0, out_dim, false);
+        legacyPreparedActivationApply(q.q_values, q.input_scales, q.input_sums, storage.preparedBytes(.row_major_blocks).?, null, null, &row_major_output, rows, in_dim, out_dim, 0, out_dim, false, .prepared);
         var panel_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
-        legacyPreparedActivationApply(q.q_values, q.input_scales, q.input_sums, storage.preparedBytes(.row_major_blocks).?, storage.preparedBytes(.panel4), null, &panel_output, rows, in_dim, out_dim, 0, out_dim, false);
+        legacyPreparedActivationApply(q.q_values, q.input_scales, q.input_sums, storage.preparedBytes(.row_major_blocks).?, storage.preparedBytes(.panel4), null, &panel_output, rows, in_dim, out_dim, 0, out_dim, false, .prepared);
 
         for (panel_output, row_major_output) |actual, expected| {
             try std.testing.expectApproxEqAbs(expected, actual, 1e-6);
@@ -44021,9 +44261,13 @@ test "legacy prepared pair and triple activation paths are wired and panel-safe"
         try prepareNativeQuantizedStorage(&storage_a);
         try prepareNativeQuantizedStorage(&storage_b);
         try prepareNativeQuantizedStorage(&storage_c);
-        try std.testing.expect(storage_a.preparedBytes(.row_major_blocks) != null);
-        try std.testing.expect(storage_a.preparedBytes(.panel4) != null);
-        try std.testing.expectEqual(preparedLegacyPanelByteSize(out_dim, format_row_blocks), storage_a.preparedBytes(.panel4).?.len);
+        if (known == .Q4_0) {
+            try std.testing.expect(storage_a.preparedBytes(.row_major_blocks) == null);
+        } else {
+            try std.testing.expect(storage_a.preparedBytes(.row_major_blocks) != null);
+            try std.testing.expect(storage_a.preparedBytes(.panel4) != null);
+            try std.testing.expectEqual(preparedLegacyPanelByteSize(out_dim, format_row_blocks), storage_a.preparedBytes(.panel4).?.len);
+        }
 
         const single_a = try allocator.alloc(f32, rows * out_dim);
         defer allocator.free(single_a);
@@ -56531,7 +56775,7 @@ test "legacy projection owner independent F64 rows tails guards and timing" {
                 biases[projection] = self.bias;
                 outputs[projection] = self.outputs[projection];
             }
-            legacyPreparedActivationGroupedApply(count, self.q, self.scales, self.sums, blocks, panels, biases, outputs, self.rows, self.width, self.columns, self.start, self.end, self.mr4);
+            legacyPreparedActivationGroupedApply(count, self.q, self.scales, self.sums, blocks, panels, biases, outputs, self.rows, self.width, self.columns, self.start, self.end, self.mr4, .prepared);
         }
     };
     const cases = [_][3]usize{ .{ 0, 1, 8 }, .{ 1, 1, 9 }, .{ 2, 2, 17 }, .{ 3, 8, 33 }, .{ 4, 2, 16 }, .{ 5, 8, 32 }, .{ 7, 2, 16 }, .{ 8, 8, 128 }, .{ 9, 8, 33 } };
@@ -56561,6 +56805,7 @@ test "legacy projection owner independent F64 rows tails guards and timing" {
                     }
                 }
                 try prepareNativeQuantizedStorage(&storage[projection]);
+                try prepareQ4_0CopyForTest(&storage[projection]);
                 decoded_weights[projection] = try a.alloc(f32, columns * width);
                 try quant_codec.dequantizeToFloat32(dtype, raw, decoded_weights[projection]);
             }
@@ -56651,6 +56896,7 @@ test "projection workers preserve bounded row column dispatch and guarded output
                 }
                 storage.* = .{ .tensor_type = dtype, .raw_bytes = raw, .raw_owned = true, .shape = try a.dupe(i64, &.{ @intCast(columns), width }), .allocator = a };
                 try prepareNativeQuantizedStorage(storage);
+                try prepareQ4_0CopyForTest(storage);
             }
             defer for (&storages) |*storage| storage.deinit();
             const input = try a.alloc(f32, rows * width);
@@ -56687,7 +56933,7 @@ test "projection workers preserve bounded row column dispatch and guarded output
                     }
                     for (outputs) |v| @memset(v, -777);
                     const performed = if (legacy)
-                        try linearLegacyPreparedActivationProjectedParallel(count, std.testing.io, q.q_values, q.input_scales, q.input_sums, blocks_full, panels, bias, out, rows, width, columns, true)
+                        try linearLegacyPreparedActivationProjectedParallel(count, std.testing.io, q.q_values, q.input_scales, q.input_sums, blocks_full, panels, bias, out, rows, width, columns, true, .prepared)
                     else
                         try linearQ8_0ProjectedParallel(count, std.testing.io, input, raw, blocks_opt, panels, bias, out, rows, width, columns);
                     if (performed) performed_cases += 1;

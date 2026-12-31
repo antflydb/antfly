@@ -90,6 +90,7 @@ const Field = enum {
     q3_panel_blocks_a,
     q3_panel_blocks_b,
     q3_panel_blocks_c,
+    legacy_blocks,
 
     fn binding(self: Field) struct { name: []const u8, source: ?[]const u8 = null, stride: ?[]const u8 = null } {
         return switch (self) {
@@ -654,7 +655,7 @@ const schedules = [_]Schedule{
     },
     .{
         .name = "linearLegacyPreparedActivationParallel",
-        .parameters = &.{ .io, .q_values, .input_scales, .input_sums, .prepared_blocks_required, .prepared_panel_blocks, .bias, .use_mr4, .output, .rows, .in_dim, .out_dim },
+        .parameters = &.{ .io, .q_values, .input_scales, .input_sums, .prepared_blocks_required, .prepared_panel_blocks, .bias, .use_mr4, .legacy_blocks, .output, .rows, .in_dim, .out_dim },
         .initial = setup_legacy,
         .column_plan = .ordinary,
         .column_debug = .{ .label = "legacy_prepared_activation_parallel_cols", .multiline = false },
@@ -668,6 +669,7 @@ const schedules = [_]Schedule{
             .prepared_panel_blocks,
             .bias,
             .use_mr4,
+            .legacy_blocks,
             .output,
             .rows,
             .in_dim,
