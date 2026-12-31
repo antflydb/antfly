@@ -25,10 +25,11 @@ pub const basename = "lake-range.key";
 const scope = "antfly/lake-range-cache/v1";
 const max_bytes = Envelope.maxEncodedBytes(.{ .scope = scope.len, .key = 64 });
 
-/// Caller holds OWNER.lock and must erase out when the last cache user exits.
+/// Caller holds OWNER.lock, owns the returned dependency and must erase
+/// out when the last cache user exits.
 /// A moved cache must be discarded. A wrong key, damaged envelope or
 /// unavailable provider disables this tier without replacing the marker.
-pub fn mount(a: std.mem.Allocator, io: std.Io, root_dir: []const u8, keyring_path: []const u8, out: *[32]u8) !void {
+pub fn mount(a: std.mem.Allocator, io: std.Io, root_dir: []const u8, keyring_path: []const u8, out: *[32]u8) !record.KeyDependency.Registration {
     errdefer std.crypto.secureZero(u8, out);
     if (keyring_path.len == 0 or std.mem.indexOfScalar(u8, keyring_path, 0) != null) return error.InvalidArgument;
     var dir = try std.Io.Dir.cwd().openDir(io, root_dir, .{});
@@ -39,14 +40,17 @@ pub fn mount(a: std.mem.Allocator, io: std.Io, root_dir: []const u8, keyring_pat
     const encoded = dir.readFileAlloc(io, basename, a, .limited(max_bytes)) catch |err| switch (err) {
         error.FileNotFound => {
             try io.randomSecure(out);
-            const fresh = try envelope.wrap(a, io, out);
-            defer a.free(fresh);
-            return publish(dir, io, fresh, false);
+            const fresh = try envelope.wrapTracked(a, io, out);
+            defer a.free(fresh.encoded);
+            var dependency = try fresh.dependency.register(a);
+            errdefer dependency.deinit();
+            try publish(dir, io, fresh.encoded, false);
+            return dependency;
         },
         else => return err,
     };
     defer a.free(encoded);
-    _ = try envelope.unlock(encoded, out);
+    return (try envelope.unlock(encoded, out)).register(a);
 }
 
 fn ownerId(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![64]u8 {
@@ -104,15 +108,12 @@ pub fn audit(a: std.mem.Allocator, io: std.Io, root: []const u8, current: []cons
     const target = replacement orelse return report(a, dependency, encoded);
     var next: Keyring = .{ .alloc = a, .io = io, .path = target };
     const envelope = forOwner(&next, &owner);
-    const fresh = try envelope.wrap(a, io, &master);
-    defer a.free(fresh);
-    var recovered: [32]u8 = undefined;
-    defer std.crypto.secureZero(u8, &recovered);
-    const updated = try envelope.unlock(fresh, &recovered);
-    if (!std.crypto.timing_safe.eql([32]u8, master, recovered)) return error.CorruptInput;
-    const result = try report(a, updated, fresh);
+    const fresh = try envelope.wrapTracked(a, io, &master);
+    defer a.free(fresh.encoded);
+    try envelope.verifyIssued(fresh, &master);
+    const result = try report(a, fresh.dependency, fresh.encoded);
     errdefer a.free(result);
-    try publish(dir, io, fresh, true);
+    try publish(dir, io, fresh.encoded, true);
     try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, dir);
     return result;
 }
@@ -131,7 +132,9 @@ test "external lake range cache envelope binds root and preserves failed mounts"
     defer a.free(root);
     var first: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &first);
-    try mount(a, io, root, path, &first);
+    var original = try mount(a, io, root, path, &first);
+    defer original.deinit();
+    try std.testing.expectEqual(.disposable, original.value.describe(.cache_envelope).recovery);
     const encoded = try tmp.dir.readFileAlloc(io, basename, a, .limited(max_bytes));
     defer a.free(encoded);
     try std.testing.expect(std.mem.indexOf(u8, encoded, &first) == null);
@@ -154,7 +157,10 @@ test "external lake range cache envelope binds root and preserves failed mounts"
     try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
         \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cipher":"aes256-gcm"},{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     });
-    try mount(a, io, root, path, &key);
+    var reopened = try mount(a, io, root, path, &key);
+    defer reopened.deinit();
+    try std.testing.expectEqualStrings(original.value.key_id, reopened.value.key_id);
+    try std.testing.expect(original.value.identity.eql(reopened.value.identity));
     try std.testing.expectEqualSlices(u8, &first, &key);
     encoded[encoded.len - 1] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = basename, .data = encoded });
@@ -192,7 +198,9 @@ test "external lake range cache offline rewrap requires an existing stopped owne
     {
         const lock = try tmp.dir.createFile(io, directory_name ++ "/" ++ lock_name, .{ .lock = .exclusive });
         defer lock.close(io);
-        try mount(a, io, dir, old, &key);
+        var mounted = try mount(a, io, dir, old, &key);
+        defer mounted.deinit();
+        try std.testing.expectEqualStrings("old", mounted.value.key_id);
         try std.testing.expectError(error.WouldBlock, audit(a, io, root, old, new));
     }
     const before = try audit(a, io, root, old, null);
@@ -217,6 +225,8 @@ test "external lake range cache offline rewrap requires an existing stopped owne
     try std.testing.expectEqualStrings("disposable", descriptor.get("recovery").?.string);
     var reopened: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &reopened);
-    try mount(a, io, dir, new, &reopened);
+    var mounted = try mount(a, io, dir, new, &reopened);
+    defer mounted.deinit();
+    try std.testing.expectEqualStrings("new", mounted.value.key_id);
     try std.testing.expectEqualSlices(u8, &key, &reopened);
 }

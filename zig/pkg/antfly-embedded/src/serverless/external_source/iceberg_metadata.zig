@@ -19,6 +19,7 @@
 //! URI. It intentionally stops before Avro manifest-list/manifest decoding.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 
 pub const SnapshotRef = struct {
@@ -462,7 +463,7 @@ fn hashJsonCanonical(
             defer keys.deinit(alloc);
             var it = object.iterator();
             while (it.next()) |entry| try keys.append(alloc, entry.key_ptr.*);
-            std.mem.sort([]const u8, keys.items, {}, struct {
+            stable_sort.sort([]const u8, keys.items, {}, struct {
                 fn lessThan(_: void, left: []const u8, right: []const u8) bool {
                     return std.mem.order(u8, left, right) == .lt;
                 }

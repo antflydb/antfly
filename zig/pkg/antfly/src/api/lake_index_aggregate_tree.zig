@@ -232,11 +232,7 @@ fn incremental(a: A, backing: tree.Store, left: Index, right: Index, prior: Prev
     };
     var it = visitor.keys.keyIterator();
     for (edits) |*edit| edit.* = .{ .key = it.next().?.*, .value = null };
-    std.mem.sort(tree.Mutation, edits, {}, struct {
-        fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-            return std.mem.lessThan(u8, l.key, r.key);
-        }
-    }.less);
+    tree.Mutation.sortByKey(edits);
     if (edits.len == 0) return prior.parent;
     const Lookup = struct {
         cursor: tree.Cursor,

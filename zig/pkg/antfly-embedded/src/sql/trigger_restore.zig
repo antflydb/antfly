@@ -16,6 +16,8 @@
 //! Pure identity handoff for the existing staged generation plan. Import and
 //! replay never execute a VM or resolve an object by its display name.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const triggers = @import("../system_catalog/triggers.zig");
 const attributes = @import("../system_catalog/column_identities.zig");
 const routines = @import("../system_catalog/routines.zig");
@@ -89,7 +91,7 @@ pub fn prepare(a: A, original: triggers.State, source_columns: ?attributes.State
             const source = (source_columns orelse return error.CatalogGenerationChanged).columnById(id) orelse return error.CatalogGenerationChanged;
             target.* = (try destinationColumn(source, destination)).id;
         }
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
         entry.update_columns = ids;
         if (entry.predicate) |predicate| entry.predicate = try rewritePredicate(a, predicate, source_columns, destination);
         entry.generation = std.math.add(u32, entry.generation, 1) catch return error.SqlProgramLimitExceeded;
@@ -97,7 +99,7 @@ pub fn prepare(a: A, original: triggers.State, source_columns: ?attributes.State
     try next.validate();
     const encoded = try next.encode(a);
     defer a.free(encoded);
-    return std.json.parseFromSliceLeaky(triggers.State, a, encoded, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(triggers.State, a, encoded, .{ .allocate = .alloc_always });
 }
 fn destinationColumn(source: attributes.Column, destination: Destination) !attributes.Column {
     const explicit = for (destination.columns_mapping) |mapping| {

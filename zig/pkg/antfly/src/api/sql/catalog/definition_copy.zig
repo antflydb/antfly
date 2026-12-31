@@ -16,6 +16,7 @@
 //! Definition-only SQL copying uses current grants and immutable source owners.
 //! Publication remains the existing native table/catalog transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const ast = local.sql_ast;
 const catalog = local.sql_catalog;
@@ -36,7 +37,7 @@ pub fn prepare(raw: *anyopaque, a: A, input: ast.CreateTable, limits: catalog.De
     var private = root.context;
     private.setting_admin = true;
     const destination_bytes = try root.server.source.systemCatalog(a, private, .{ .resolve_many = destination_lookup });
-    const destination_cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, destination_bytes, .{ .allocate = .alloc_always });
+    const destination_cut = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, destination_bytes, .{ .allocate = .alloc_always });
     try destination_cut.validateRelations(destination_lookup);
     if (destination_cut.relations[0] != null) {
         if (!input.if_not_exists) return error.CatalogAlreadyExists;
@@ -114,7 +115,7 @@ pub fn prepare(raw: *anyopaque, a: A, input: ast.CreateTable, limits: catalog.De
     // second metadata round trip for each independently authorized binding.
     const lookup: domain.ResolveMany = .{ .relations = source_targets, .expected_revision = root.revision, .expected_relation_epoch = destination_cut.relation_epoch };
     const bytes = try root.server.source.systemCatalog(a, private, .{ .resolve_many = lookup });
-    const cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try cut.validateRelations(lookup);
     if (cut.revision != destination_cut.revision) return error.CatalogGenerationChanged;
     for (cut.relations, source_tables, source_targets) |found, table, target| {

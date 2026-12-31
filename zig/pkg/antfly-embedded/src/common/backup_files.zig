@@ -84,6 +84,43 @@ pub const Publication = struct {
         return true;
     }
 
+    // An unsealed single-shard export has a companion manifest. Its name
+    // is fixed by the archive name. Retry only an identical regular file,
+    // including after a crash between committing the pair's two names.
+    const Companion = struct {
+        alloc: Allocator,
+        bytes: []const u8,
+
+        fn ensure(self: Companion, io: std.Io, parent: Dir, archive: []const u8, cancellation: CancellationToken) !void {
+            const name = try std.fmt.allocPrint(self.alloc, "{s}.manifest.json", .{archive});
+            defer self.alloc.free(name);
+            if (try writeIfAbsent(io, parent, name, self.bytes, cancellation)) return;
+            var file = try parent.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
+            defer file.close(io);
+            const initial = try file.stat(io);
+            if (initial.kind != .file or initial.size != self.bytes.len) return error.PathAlreadyExists;
+            var block: [8192]u8 = undefined;
+            defer std.crypto.secureZero(u8, &block);
+            var offset: usize = 0;
+            while (offset < self.bytes.len) {
+                try cancellation.check();
+                const n = @min(block.len, self.bytes.len - offset);
+                if (try file.readPositionalAll(io, block[0..n], offset) != n or
+                    !std.mem.eql(u8, block[0..n], self.bytes[offset..][0..n])) return error.PathAlreadyExists;
+                offset += n;
+            }
+            const current = try parent.statFile(io, name, .{ .follow_symlinks = false });
+            if (!@import("backup_generation.zig").localArtifactStatsEqual(initial, current)) return error.SourceFileChanged;
+            try fs_paths.syncDirectoryHandlePortable(io, parent);
+        }
+    };
+
+    pub fn writeControlFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
+        var parent = try Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+        defer parent.close(io);
+        if (!try writeIfAbsent(io, parent, std.fs.path.basename(path), bytes, .none)) return error.PathAlreadyExists;
+    }
+
     pub fn writeIfAbsent(io: std.Io, parent: Dir, basename: []const u8, data: []const u8, cancellation: CancellationToken) !bool {
         var staged = try stage(io, parent, basename);
         defer staged.deinit(io);
@@ -105,11 +142,7 @@ pub const Verification = struct {
     /// Only verify() constructs this evidence, after the unscoped archive
     /// identity, terminal frame, EOF and source generation all verify.
     pub fn reportJson(self: *const Verification, alloc: Allocator) ![]u8 {
-        const dependency: @import("secret_record.zig").KeyDependency = .{
-            .identity = codec.keyIdentity(&self.archive.stream_id),
-            .key_id = self.archive.wrapping_key_id,
-            .cipher = self.archive.envelope_cipher,
-        };
+        const dependency = try self.archive.verifiedFor(codec.keyIdentity(&self.archive.stream_id));
         return dependency.reportJson(alloc, .backup_stream, .{
             .format = "afe",
             .size_bytes = self.size_bytes,
@@ -147,7 +180,7 @@ pub fn verifyAuthSeed(validate: codec.PayloadValidator, alloc: Allocator, io: st
     const scanned = try verifyStream(alloc, io, path, keyring, limit, limit, .{ .binding = binding, .generation = generation, .validate = validate });
     defer scanned.archive.deinit(alloc);
     if (scanned.archive.manifest_bytes != 8 or scanned.archive.payload_bytes == 0) return error.InvalidEncryptedBackup;
-    const dependency = record.KeyDependency{ .identity = binding, .key_id = scanned.archive.wrapping_key_id, .cipher = scanned.archive.envelope_cipher };
+    const dependency = try scanned.archive.verifiedFor(binding);
     return dependency.reportJson(alloc, .backup_stream, .{
         .format = "auth_seed",
         .credentials_validated = true,
@@ -988,17 +1021,18 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     var hash_buffer: [8192]u8 = undefined;
     var hashed = limited.interface.hashed(&hash, &hash_buffer);
     const stream = if (check_digest) &hashed.reader else &limited.interface;
-    switch (operation) {
-        .rewrap => |new_path| {
+    var destination_key = switch (operation) {
+        .rewrap => |new_path| blk: {
             var new: Keyring = .{ .alloc = alloc, .io = io, .path = new_path };
-            try codec.rewrap(alloc, io, ring.provider(), new.provider(), stream, &writer.interface, default_input_limit);
+            break :blk try codec.rewrap(alloc, io, ring.provider(), new.provider(), stream, &writer.interface, default_input_limit);
         },
-        .rekey => |options| {
+        .rekey => |options| blk: {
             var new: Keyring = .{ .alloc = alloc, .io = io, .path = options.new_keyring };
-            try codec.rekeyWithCipher(alloc, io, ring.provider(), new.provider(), stream, &writer.interface, default_input_limit, options.cipher);
+            break :blk try codec.rekeyWithCipher(alloc, io, ring.provider(), new.provider(), stream, &writer.interface, default_input_limit, options.cipher);
         },
         .encrypt => |cipher| try codec.sealWithCipher(alloc, io, ring.provider(), cipher, selection.manifest, stream, &writer.interface),
-    }
+    };
+    defer destination_key.deinit();
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
     if (check_digest) {
         const digest = hash.finalResult();
@@ -1012,7 +1046,146 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     try staged.publish(io);
 }
 
-pub const StagedOutput = struct {
+/// Pin this value before begin. The sealer and optional digest write
+/// through one staged file. The producer only gets the outer writer.
+pub const ArchiveOutput = struct {
+    const Hashed = std.Io.Writer.Hashed(std.crypto.hash.sha2.Sha256);
+    const keys = @import("secret_record.zig");
+    const Token = @import("antfly_cancellation").CancellationToken;
+
+    pub const Protection = union(enum) {
+        sealed: struct { provider: keys.KeyProvider, cipher: ?Cipher = null },
+        plaintext,
+        // Only an explicit plaintext export may replace an existing file.
+        replace_plaintext: struct {
+            inputs: []const ?[]const u8,
+            make_path: bool,
+            validate: ?Validate = null,
+        },
+    };
+
+    const Validate = *const fn (Allocator, std.Io, std.Io.File) anyerror!void;
+
+    pub const Digest = union(enum) {
+        none,
+        record,
+        // A repository copy already authenticates an encrypted reader.
+        // For clear input, also hash the exact bytes written.
+        verify: struct { bytes: u64, sha256: ?[]const u8 },
+    };
+
+    pub const Options = struct {
+        digest: Digest = .none,
+        companion: ?[]const u8 = null,
+        cancellation: Token = .none,
+    };
+
+    /// The dependency borrows the sealer's registration until deinit.
+    pub const Receipt = struct {
+        bytes: u64,
+        sha256: ?[32]u8,
+        dependency: ?keys.KeyDependency,
+    };
+
+    alloc: Allocator,
+    io: std.Io,
+    staged: StagedOutput,
+    sink: std.Io.File.Writer,
+    buffer: []u8,
+    hashed: ?Hashed = null,
+    sealer: ?codec.Sealer = null,
+    validate: ?Validate = null,
+    options: Options,
+    finished: bool = false,
+
+    pub fn begin(self: *ArchiveOutput, alloc: Allocator, io: std.Io, destination: []const u8, protection: Protection, buffer: []u8, options: Options) !*std.Io.Writer {
+        try options.cancellation.check();
+        if (options.companion != null and (protection != .plaintext or options.digest != .verify or
+            options.digest.verify.sha256 == null)) return error.InvalidArgument;
+        const validate = if (protection == .replace_plaintext) protection.replace_plaintext.validate else null;
+        const staged = switch (protection) {
+            .sealed, .plaintext => try StagedOutput.create(alloc, io, destination),
+            .replace_plaintext => |replace| try StagedOutput.createPlainReplacement(alloc, io, destination, replace.inputs, .{
+                .make_path = replace.make_path,
+                .read = validate != null,
+            }),
+        };
+        const hash = switch (options.digest) {
+            .none => false,
+            .record => true,
+            .verify => |expected| expected.sha256 != null,
+        };
+        // File.Reader's streaming fallback fills the outer writer directly.
+        // Give it the caller's buffer, never two layers sharing the same slice.
+        // A sealer already owns its frame buffer and writes complete frames.
+        const buffer_hash = hash and protection != .sealed;
+        self.* = .{
+            .alloc = alloc,
+            .io = io,
+            .staged = staged,
+            .sink = staged.file.writer(io, if (buffer_hash) &.{} else buffer),
+            .validate = validate,
+            .buffer = buffer,
+            .options = options,
+        };
+        errdefer self.deinit();
+        if (hash) self.hashed = Hashed.initHasher(&self.sink.interface, .init(.{}), if (buffer_hash) buffer else &.{});
+        const wire = if (self.hashed) |*output| &output.writer else &self.sink.interface;
+        switch (protection) {
+            .plaintext, .replace_plaintext => return wire,
+            .sealed => |key| {
+                self.sealer = try codec.Sealer.initWithCipher(alloc, io, key.provider, key.cipher, "", wire);
+                try options.cancellation.check();
+                return &self.sealer.?.interface;
+            },
+        }
+    }
+
+    pub fn stagingPath(self: *const ArchiveOutput) []const u8 {
+        return self.staged.path;
+    }
+
+    pub fn commit(self: *ArchiveOutput) !Receipt {
+        if (self.finished) return error.InvalidArgument;
+        self.finished = true;
+        const cancellation = self.options.cancellation;
+        try cancellation.check();
+        const dependency = if (self.sealer) |*archive| blk: {
+            try archive.finish();
+            break :blk try archive.completedDependency();
+        } else null;
+        if (self.hashed) |*hash| try hash.writer.flush();
+        try self.sink.end();
+        const bytes = self.sink.logicalPos();
+        const sha256 = if (self.hashed) |*hash| hash.hasher.finalResult() else null;
+        if (self.options.digest == .verify) {
+            const expected = self.options.digest.verify;
+            if (expected.bytes != bytes) return error.BackupArtifactIntegrityMismatch;
+            if (expected.sha256) |digest| {
+                if (!std.mem.eql(u8, &std.fmt.bytesToHex(sha256.?, .lower), digest)) return error.BackupArtifactIntegrityMismatch;
+            }
+        }
+        if (self.staged.replacement_inputs != null) {
+            try cancellation.check();
+            const generation = try self.staged.file.stat(self.io);
+            if (self.validate) |validate| try validate(self.alloc, self.io, self.staged.file);
+            try self.staged.replaceChecked(self.io, generation, cancellation);
+        } else {
+            const companion: ?Publication.Companion = if (self.options.companion) |bytes_| .{ .alloc = self.alloc, .bytes = bytes_ } else null;
+            try self.staged.publishChecked(self.io, cancellation, companion);
+        }
+        return .{ .bytes = bytes, .sha256 = sha256, .dependency = dependency };
+    }
+
+    pub fn deinit(self: *ArchiveOutput) void {
+        if (self.sealer) |*archive| archive.deinit(self.alloc);
+        std.crypto.secureZero(u8, self.buffer);
+        self.staged.deinit(self.alloc, self.io);
+        self.* = undefined;
+    }
+};
+
+const StagedOutput = struct {
     path: []const u8,
     destination: []const u8,
     parent: Dir,
@@ -1021,7 +1194,7 @@ pub const StagedOutput = struct {
     replacement_inputs: ?[]const ?[]const u8,
     state: enum { writing, closed, published } = .writing,
 
-    pub fn create(alloc: Allocator, io: std.Io, destination: []const u8) !StagedOutput {
+    fn create(alloc: Allocator, io: std.Io, destination: []const u8) !StagedOutput {
         return createPrivate(alloc, io, destination, null, .{ .make_path = true });
     }
 
@@ -1032,7 +1205,7 @@ pub const StagedOutput = struct {
 
     /// Borrow the source names until publication. Callers validating the
     /// completed stream can request read access to the same descriptor.
-    pub fn createReplacement(alloc: Allocator, io: std.Io, destination: []const u8, inputs: []const ?[]const u8, options: Options) !StagedOutput {
+    fn createPlainReplacement(alloc: Allocator, io: std.Io, destination: []const u8, inputs: []const ?[]const u8, options: Options) !StagedOutput {
         return createPrivate(alloc, io, destination, inputs, options);
     }
 
@@ -1067,24 +1240,40 @@ pub const StagedOutput = struct {
 
     /// For explicit replacement exports only. Bind the published name to the
     /// generation selected before validation, even when a destination exists.
-    pub fn replaceVerified(self: *StagedOutput, io: std.Io, verified: std.Io.File.Stat) !void {
+    fn replaceVerified(self: *StagedOutput, io: std.Io, verified: std.Io.File.Stat) !void {
+        try self.replaceChecked(io, verified, .none);
+    }
+
+    fn replaceChecked(self: *StagedOutput, io: std.Io, verified: std.Io.File.Stat, cancellation: Publication.CancellationToken) !void {
         const inputs = self.replacement_inputs orelse return error.InvalidArgument;
+        try cancellation.check();
         try self.finishWriting(io, verified);
+        try cancellation.check();
         try Publication.requireSeparateOutput(io, self.parent, std.fs.path.basename(self.destination), inputs);
         try Dir.rename(self.parent, std.fs.path.basename(self.path), self.parent, std.fs.path.basename(self.destination), io);
         self.state = .published;
         fs_paths.syncDirectoryHandlePortable(io, self.parent) catch return error.DurabilityOutcomeUnknown;
     }
 
-    pub fn publish(self: *StagedOutput, io: std.Io) !void {
+    fn publish(self: *StagedOutput, io: std.Io) !void {
+        try self.publishChecked(io, .none, null);
+    }
+
+    fn publishChecked(self: *StagedOutput, io: std.Io, cancellation: Publication.CancellationToken, companion: ?Publication.Companion) !void {
         if (self.replacement_inputs != null) return error.InvalidArgument;
+        try cancellation.check();
         try self.finishWriting(io, null);
+        try cancellation.check();
+        if (companion) |manifest| {
+            try manifest.ensure(io, self.parent, std.fs.path.basename(self.destination), cancellation);
+            try cancellation.check();
+        }
         const name = std.fs.path.basename(self.path);
         try linkTemporaryFile(io, self.parent, name, self.parent, std.fs.path.basename(self.destination), self.inode);
         self.state = .published;
     }
 
-    pub fn deinit(self: *StagedOutput, alloc: Allocator, io: std.Io) void {
+    fn deinit(self: *StagedOutput, alloc: Allocator, io: std.Io) void {
         if (self.state == .writing) self.file.close(io);
         if (self.state != .published) {
             const name = std.fs.path.basename(self.path);
@@ -1097,6 +1286,187 @@ pub const StagedOutput = struct {
         self.* = undefined;
     }
 };
+
+test "encrypted backup stream publishes its registered key and exact wire digest" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keyring", a);
+    defer a.free(key_path);
+    var keyring: Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/backup.afe", .{tmp.sub_path});
+    defer a.free(path);
+    const body = "ANTFLYB\nsingle sealed payload";
+    var buffer: [37]u8 = undefined;
+    {
+        var output: ArchiveOutput = undefined;
+        const writer = try output.begin(a, io, path, .{ .sealed = .{ .provider = keyring.provider() } }, &buffer, .{ .digest = .record });
+        defer output.deinit();
+        try writer.writeAll(body);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "backup.afe", .{}));
+        const receipt = try output.commit();
+        try std.testing.expectError(error.InvalidArgument, output.commit());
+        const verified = try verify(a, io, path, key_path, 4096, 4096);
+        defer verified.archive.deinit(a);
+        try std.testing.expectEqual(receipt.bytes, verified.size_bytes);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(receipt.sha256.?, .lower), &verified.sha256);
+        try std.testing.expect(receipt.dependency.?.eql(try verified.archive.verifiedFor(codec.keyIdentity(&verified.archive.stream_id))));
+        try std.testing.expectEqual(body.len, verified.archive.payload_bytes);
+    }
+    try std.testing.expect(std.mem.allEqual(u8, &buffer, 0));
+    var bytes: [4096]u8 = undefined;
+    const wire = try tmp.dir.readFile(io, "backup.afe", &bytes);
+    try std.testing.expect(std.mem.indexOf(u8, wire, body) == null);
+}
+
+test "encrypted backup stream keeps the archive as the commit point for a plain companion pair" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const src = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source", .{tmp.sub_path});
+    defer a.free(src);
+    const dst = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/export.afb", .{tmp.sub_path});
+    defer a.free(dst);
+    const manifest = "{\"shards\":[]}";
+    const name = "export.afb.manifest.json";
+    const payload = try a.alloc(u8, 128 * 1024 + 7);
+    defer a.free(payload);
+    @memset(payload, 0x71);
+    try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = payload });
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
+    const expected: Integrity = .{ .size = payload.len, .sha256 = &std.fmt.bytesToHex(digest, .lower) };
+    var wrong = expected;
+    wrong.sha256 = &@as([64]u8, @splat('0'));
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, copyPlainArchive(a, io, src, dst, wrong, manifest));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, name, .{}));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{\"shards\":{}}" });
+    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "export.afb", .{}));
+    try tmp.dir.deleteFile(io, name);
+    // Recreate a crash after companion sync but before linking the archive.
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = manifest });
+    try copyPlainArchive(a, io, src, dst, expected, manifest);
+    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest));
+    const restored = try tmp.dir.readFileAlloc(io, "export.afb", a, .limited(payload.len + 1));
+    defer a.free(restored);
+    try std.testing.expectEqualSlices(u8, payload, restored);
+    var entries = tmp.dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(io)) |_| count += 1;
+    try std.testing.expectEqual(3, count);
+}
+
+test "encrypted backup stream writer cancels after sync and rejects mismatched repository copies" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/copy.afb", .{tmp.sub_path});
+    defer a.free(path);
+    const Stop = struct {
+        output: *const ArchiveOutput,
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.output.staged.state == .closed) return error.Canceled;
+        }
+    };
+    var buffer: [8]u8 = undefined;
+    const data = "portable bytes";
+    for ([_]bool{ true, false }) |replace| {
+        var output: ArchiveOutput = undefined;
+        const stop: Stop = .{ .output = &output };
+        // Observe the descriptor only once the writer is initialized.
+        const policy: ArchiveOutput.Protection = if (replace)
+            .{ .replace_plaintext = .{ .inputs = &.{}, .make_path = false } }
+        else
+            .plaintext;
+        const writer = try output.begin(a, io, path, policy, &buffer, .{});
+        defer output.deinit();
+        output.options.cancellation = .{ .ptr = &stop, .check_fn = Stop.check };
+        try writer.writeAll(data);
+        try std.testing.expectError(error.Canceled, output.commit());
+        try std.testing.expectError(error.InvalidArgument, output.commit());
+    }
+    for ([_]ArchiveOutput.Digest{
+        .{ .verify = .{ .bytes = data.len - 1, .sha256 = null } },
+        .{ .verify = .{ .bytes = data.len, .sha256 = &@as([64]u8, @splat('0')) } },
+    }) |digest| {
+        var output: ArchiveOutput = undefined;
+        const writer = try output.begin(a, io, path, .plaintext, &.{}, .{ .digest = digest });
+        defer output.deinit();
+        try writer.writeAll(data);
+        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, output.commit());
+    }
+    var entries = tmp.dir.iterate();
+    try std.testing.expect(try entries.next(io) == null);
+}
+
+test "encrypted backup stream changed staging file cannot replace the earlier archive" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/prev.afb", .{tmp.sub_path});
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "prev.afb", .data = "earlier" });
+    {
+        var stage = try StagedOutput.createPlainReplacement(a, io, path, &.{}, .{ .read = true });
+        defer stage.deinit(a, io);
+        try Publication.writeAndSync(io, stage.file, "checked", .none);
+        const verified = try stage.file.stat(io);
+        try stage.file.setLength(io, 1);
+        try std.testing.expectError(error.SourceFileChanged, stage.replaceVerified(io, verified));
+    }
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("earlier", try tmp.dir.readFile(io, "prev.afb", &buf));
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("prev.afb", (try entries.next(io)).?.name);
+    try std.testing.expect(try entries.next(io) == null);
+}
+
+test "encrypted backup stream cleanup leaves an unrelated file at a replaced stage name" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/prev.afb", .{tmp.sub_path});
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "prev.afb", .data = "earlier" });
+    var buf: [32]u8 = undefined;
+    for ([_]bool{ true, false }) |replace| {
+        const name = blk: {
+            var stage = if (replace)
+                try StagedOutput.createPlainReplacement(a, io, path, &.{}, .{})
+            else
+                try StagedOutput.create(a, io, path);
+            defer stage.deinit(a, io);
+            try Publication.writeAndSync(io, stage.file, "checked", .none);
+            const verified = try stage.file.stat(io);
+            const name = std.fs.path.basename(stage.path);
+            try tmp.dir.rename(name, tmp.dir, "moved", io);
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "other writer" });
+            if (replace) {
+                try std.testing.expectError(error.SourceFileChanged, stage.replaceVerified(io, verified));
+            } else {
+                try std.testing.expectError(error.SourceFileChanged, stage.publish(io));
+            }
+            break :blk try a.dupe(u8, name);
+        };
+        defer a.free(name);
+        try std.testing.expectEqualStrings("other writer", try tmp.dir.readFile(io, name, &buf));
+        try std.testing.expectEqualStrings("earlier", try tmp.dir.readFile(io, "prev.afb", &buf));
+        try std.testing.expectEqualStrings("checked", try tmp.dir.readFile(io, "moved", &buf));
+        try tmp.dir.deleteFile(io, "moved");
+    }
+}
 
 pub const IndexedUse = union(enum) {
     /// Acquire and own the shared lock. Descriptor-only imports have no path.
@@ -1128,16 +1498,24 @@ pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path
     return view;
 }
 
-/// Atomically publishes a fully synced temporary file without ever replacing
-/// an existing user artifact. Linking is the commit point: it is one metadata
-/// operation, fails if `output_path` already exists, and keeps the completed
-/// inode reachable if cleanup of the temporary name is interrupted.
-pub fn publishTemporaryFileNoReplace(io: std.Io, temporary_path: []const u8, output_path: []const u8) !void {
-    var parent = try Dir.cwd().openDir(io, std.fs.path.dirname(output_path) orelse ".", .{});
-    defer parent.close(io);
-    const initial = try Dir.cwd().statFile(io, temporary_path, .{ .follow_symlinks = false });
-    if (initial.kind != .file) return error.SourceFileChanged;
-    try linkTemporaryFile(io, .cwd(), temporary_path, parent, std.fs.path.basename(output_path), initial.inode);
+/// Stream a portable repository object into the requested AFB export.
+/// The manifest is the last prerequisite for linking the archive.
+pub fn copyPlainArchive(alloc: Allocator, io: std.Io, input: []const u8, destination: []const u8, expected: Integrity, manifest: []const u8) !void {
+    var source = try Dir.cwd().openFile(io, input, .{ .allow_directory = false });
+    defer source.close(io);
+    const stat = try source.stat(io);
+    if (stat.kind != .file or stat.size != expected.size) return error.BackupArtifactIntegrityMismatch;
+    var output: ArchiveOutput = undefined;
+    var buffer: [64 * 1024]u8 = undefined;
+    const writer = try output.begin(alloc, io, destination, .plaintext, &buffer, .{
+        .digest = .{ .verify = .{ .bytes = expected.size, .sha256 = expected.sha256 } },
+        .companion = manifest,
+    });
+    defer output.deinit();
+    var reader = source.reader(io, &.{});
+    try reader.interface.streamExact64(writer, stat.size);
+    try verifySourcePath(io, input, stat);
+    _ = try output.commit();
 }
 
 fn linkTemporaryFile(io: std.Io, source: Dir, temporary: []const u8, parent: Dir, destination: []const u8, inode: std.Io.File.INode) !void {
@@ -1147,13 +1525,6 @@ fn linkTemporaryFile(io: std.Io, source: Dir, temporary: []const u8, parent: Dir
     if (current.kind != .file or current.inode != inode) return error.SourceFileChanged;
     try source.deleteFile(io, temporary);
     try fs_paths.syncDirectoryHandlePortable(io, parent);
-}
-
-pub fn deleteFile(io: std.Io, path: []const u8) !void {
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.deleteFileAbsolute(io, path)
-    else
-        try std.Io.Dir.cwd().deleteFile(io, path);
 }
 
 test "backup preflight retained archive verification rejects replacement during key lookup" {
@@ -1174,6 +1545,9 @@ test "backup preflight retained archive verification rejects replacement during 
     try encrypt(alloc, io, input, path, keyring);
     const expected = try verify(alloc, io, path, keyring, 4096, 4096);
     defer expected.archive.deinit(alloc);
+    var relabeled = expected;
+    relabeled.archive.stream_id[0] = if (expected.archive.stream_id[0] == '0') '1' else '0';
+    try std.testing.expectError(error.InvalidEncryptedBackup, relabeled.reportJson(alloc));
     const report_bytes = try expected.reportJson(alloc);
     defer alloc.free(report_bytes);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, report_bytes, .{});

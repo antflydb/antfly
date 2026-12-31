@@ -22,8 +22,10 @@ import hashlib
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
+from recovery import lifecycle, operation_control
 from recovery.authority import (
     load_recovery_profiles,
     pin_file,
@@ -40,7 +42,7 @@ from recovery.native import (
 )
 from recovery.manifest_trust import attestation_path
 from recovery.generations import current_generations, path_absent, recovery_generation
-from recovery.evidence import unique_fields
+from recovery.evidence import RecoveryDeadlineExceeded, unique_fields
 from recovery.retained_inventory import (
     inventory,
 )
@@ -57,6 +59,8 @@ def canonical(value):
 
 
 def receipt_bytes(report):
+    if operation_control.current() is not None:
+        return (operation_control.encode_report(report) + "\n").encode("ascii")
     return (json.dumps(report, sort_keys=True) + "\n").encode("ascii")
 
 
@@ -74,9 +78,32 @@ def publication(digest, manifest, read_member):
     return raw, seal, revision
 
 
+class _BlobRoster:
+    """Account once for each shared blob across the whole selected cohort."""
+
+    def __init__(self):
+        self.sizes = {}
+        self.bytes = 0
+
+    def admit(self, relative, size):
+        operation_control.check()
+        if relative in self.sizes:
+            if self.sizes[relative] != size:
+                raise ValueError("conflicting shared blob sizes")
+            return False
+        if budget := operation_control.current():
+            if self.bytes + size > budget.max_bytes:
+                raise ValueError("repository exceeds byte limit")
+            if len(self.sizes) >= budget.memory_bytes // 4096:
+                raise ValueError("repository inventory exceeds memory limit")
+        self.sizes[relative] = size
+        self.bytes += size
+        return True
+
+
 def preview(args, copies, observed, selection, *, retry=None):
     """Inventory a selection without writing or authenticating any payload."""
-    blobs = {}
+    blobs = _BlobRoster()
     generations = []
     backup_ids = set()
     for ref in args.ref:
@@ -108,8 +135,8 @@ def preview(args, copies, observed, selection, *, retry=None):
         ).hexdigest(),
         "max_input_bytes": args.max_input_bytes,
         "max_expanded_bytes": args.max_expanded_bytes,
-        "blob_count": len(blobs),
-        "blob_bytes": sum(blobs.values()),
+        "blob_count": len(blobs.sizes),
+        "blob_bytes": blobs.bytes,
         "generations": generations,
     }
 
@@ -119,6 +146,9 @@ def stage(args):
     raw = read_pinned(args.inventory, observed, MAX_REPOSITORY_MANIFEST_BYTES)
     if hashlib.sha256(raw).hexdigest() != args.inventory_sha256:
         raise ValueError("inventory changed")
+    budget = operation_control.current()
+    if budget is not None and len(args.ref) > budget.memory_bytes // 4096:
+        raise ValueError("generation selection exceeds memory limit")
     selected = set(args.ref)
     copies = {
         item["ref"]: item
@@ -223,7 +253,16 @@ def stage(args):
         return preview(args, copies, observed, selection)
 
     def check_plan(retry=None):
+        operation_control.check()
         if args.expect_plan_sha256 is None:
+            # A finite whole-repository limit must reject an oversized
+            # selection before the first write, even without a saved plan.
+            if (
+                budget is not None
+                and budget.max_bytes < operation_control.MAX_BYTES
+                and not args.verify_published
+            ):
+                preview(args, copies, observed, selection, retry=retry)
             return
         proposed = preview(args, copies, observed, selection, retry=retry)
         if (
@@ -247,7 +286,7 @@ def stage(args):
             # Complete blobs can survive donor loss before or after the
             # refs rename. Donor metadata remains mandatory on resume.
             check_plan(workspace)
-        copied = {}
+        copied = _BlobRoster()
         prepared = []
         for ref in refs:
             result = copy_generation(args, copies[ref], workspace, observed, copied)
@@ -283,7 +322,7 @@ def stage(args):
                 "version": 1,
                 "status": "staged",
                 "inventory_sha256": args.inventory_sha256,
-                "blob_count": len(copied),
+                "blob_count": len(copied.sizes),
                 "generations": results,
             }
         )
@@ -345,13 +384,10 @@ def copy_generation(args, copy, workspace, observed, copied, retry=None):
     for obj in objects:
         relative = Path("blobs/sha256") / obj["content_sha256"]
         size = obj["logical_size_bytes"]
-        if relative in copied:
-            if copied[relative] != size:
-                raise ValueError("conflicting shared blob sizes")
+        if not copied.admit(relative, size):
             continue
         if args.max_input_bytes is not None and size > args.max_input_bytes:
             raise ValueError("archive exceeds configured limit")
-        copied[relative] = size
         if workspace is not None and workspace.published:
             # Both a post-rename retry and a final receipt recheck must
             # authenticate the installed blobs in place, without recopying.
@@ -398,6 +434,7 @@ def verify_generation(args, copy, destination, verified_pins, blob_reports, prep
     backup_id, signature_path, commitment, revision = prepared
     # Reuse the retirement verifier on the destination, including the
     # trusted policy, both signatures and every authenticated AFE stream.
+    operation_control.check()
     verified = {}
     report = verify_native_repository(
         {**copy, "signature_set": str(signature_path)},
@@ -406,6 +443,7 @@ def verify_generation(args, copy, destination, verified_pins, blob_reports, prep
         verified,
         blob_reports,
     )
+    operation_control.check()
     if report["status"] != "verified":
         if report.get("reason") == "verification_timeout":
             # Keep the private bytes under the original marker. Resume must
@@ -492,13 +530,46 @@ def main(argv=None):
     )
     parser.add_argument("--max-input-bytes", type=int)
     parser.add_argument("--max-expanded-bytes", type=int)
+    lifecycle.add_timeout_argument(parser)
+    operation_control.add_limits(parser, rows=False)
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="Maximum new blobs per copy turn (1 to 256). Use --resume after exit 3",
+    )
     parser.set_defaults(retiring_keys=())
     try:
-        report = stage(parser.parse_args(argv))
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        args = parser.parse_args(argv)
+        deadline = lifecycle.operation_deadline(args)
+        parent = operation_control.current()
+        if deadline is None:
+            deadline = time.monotonic() + (args.timeout if not args.cancel else 900)
+            if parent is not None:
+                deadline = min(deadline, parent.deadline)
+        # Preserve the repository manifest cap for existing staging commands.
+        with operation_control.offline(
+            args,
+            deadline=deadline,
+            memory_bytes=parent.memory_bytes
+            if parent is not None
+            else 16 * MAX_REPOSITORY_MANIFEST_BYTES,
+        ):
+            report = stage(args)
+            receipt = receipt_bytes(report).decode("ascii")
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+        RecoveryDeadlineExceeded,
+        operation_control.ReportTooLarge,
+    ):
         print("Native recovery staging unverified", file=sys.stderr)
         return 2
-    sys.stdout.write(receipt_bytes(report).decode("ascii"))
+    sys.stdout.write(receipt)
     return 3 if report["status"] == "pending" else 0
 
 

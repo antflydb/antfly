@@ -211,6 +211,14 @@ class StorePin:
             raise ValueError("expected independent managed predecessor")
         return file_generation(info)
 
+    def generation_size(self, table_id, version):
+        """Preflight a named physical generation before it receives a writer fence."""
+        path = self.directory / "embedded/tables" / _filename(table_id, version)
+        generation = self._generation(path)
+        if generation is None:
+            raise ValueError("missing managed generation")
+        return generation[2]
+
     def _stage_generation(self, directory, final):
         try:
             info = directory.lstat()
@@ -223,8 +231,7 @@ class StorePin:
             staged = self._generation(directory / "table.aflite")
         return identity, staged, self._generation(final)
 
-    def pin_stage(self, table_id, stage_id, *, cancelled=False):
-        """Hold both possible locations of one authenticated native reservation."""
+    def _stage_paths(self, table_id, stage_id):
         if (
             not self.migration
             or not isinstance(stage_id, str)
@@ -234,6 +241,31 @@ class StorePin:
         tables = self.directory / "embedded/tables"
         directory = tables / (".antfly-protected-" + stage_id)
         final = tables / _filename(table_id, None)
+        return directory, final
+
+    def check_stage_size(self, job, maximum, *, after=0):
+        """Bound a writable reservation before another copy or cutover.
+
+        The first intent can precede file creation. A verified import can
+        also be between rename and catalog commit after an interruption.
+        Leave the immutable post-call pin to pin_stage or pin_cold_active.
+        """
+        paths = self._stage_paths(job["table_id"], job["stage_id"])
+        _, staged, installed = self._stage_generation(*paths)
+        if job["state"] == "copying":
+            if installed is not None:
+                raise ValueError("unverified migration stage at destination")
+            if after and staged is None:
+                raise ValueError("acknowledged migration stage disappeared")
+        elif job["state"] != "verified" or (staged is None) == (installed is None):
+            raise ValueError("missing or ambiguous migration stage")
+        candidate = staged or installed
+        if candidate is not None and candidate[2] > maximum:
+            raise ValueError("staged migration exceeds byte limit")
+
+    def pin_stage(self, table_id, stage_id, *, cancelled=False):
+        """Hold both possible locations of one authenticated native reservation."""
+        directory, final = self._stage_paths(table_id, stage_id)
         current = self._stage_generation(directory, final)
         identity, staged, installed = current
         if cancelled:

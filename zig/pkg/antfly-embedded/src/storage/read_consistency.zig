@@ -109,6 +109,10 @@ pub const ReadSafetyBarrier = struct {
         validate_frozen: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
         /// Revalidate a retained immutable image against its original prefix.
         validate_retained: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
+        /// A certified, storage-owned statement snapshot can survive one
+        /// ordered QuePaxa voter handoff. Never use this for live capture,
+        /// publication, ranked admission or a new operation on a prior mount.
+        validate_retained_statement: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
         /// Immutable images need a quorum-completed prefix, not a freeze of
         /// today's moving commit tip. Returns the ACTUAL completed boundary.
         certify_completed_prefix: ?*const fn (*anyopaque, u64, u64, u64, Position, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!FrozenProof = null,

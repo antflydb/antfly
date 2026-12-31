@@ -17,6 +17,7 @@
 //! The prepared ticket survives process death before/after rename. A receipt
 //! is created only after both rename parents and the unlinked intent are synced.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const contract = @import("../metadata/fk_initial_retirement_contract.zig");
 const auth = @import("../metadata/fk_initial_retirement_auth.zig");
@@ -239,7 +240,7 @@ pub const PageAuth = struct {
     fn read(a: std.mem.Allocator, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest) !std.json.Parsed(wire.PageResponse) {
         const bytes = try source.systemCatalog(a, context, .{ .fk_initial_retirement_signed_page = request });
         defer a.free(bytes);
-        const page = try std.json.parseFromSlice(wire.PageResponse, a, bytes, .{ .allocate = .alloc_always });
+        const page = try record_reader.parseFromSlice(wire.PageResponse, a, bytes, .{ .allocate = .alloc_always });
         errdefer page.deinit();
         try page.value.validate(group, request.page);
         return page;
@@ -623,7 +624,7 @@ fn loadGcFromDir(alloc: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, na
     var reader = file.reader(io, &buffer);
     const raw = try reader.interface.allocRemaining(alloc, .limited(4096));
     defer alloc.free(raw);
-    var parsed = try std.json.parseFromSlice(GcProof, alloc, raw, .{ .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromSlice(GcProof, alloc, raw, .{ .ignore_unknown_fields = false });
     defer parsed.deinit();
     try parsed.value.intent.ticket.validate();
     return parsed.value;

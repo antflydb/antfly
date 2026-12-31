@@ -365,6 +365,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "serverless aggregation errors preserve invalid and unsupported classes",
             "serverless public table query adapter preserves structured error content type",
             "serverless fallback semantic query reuses embeddings",
+            "serverless http handler serves the table public lifecycle and consistency routes",
+            "semantic query planning reuses equivalent embeddings",
             "time series public aggregation failures retain client and operational classes",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -1488,6 +1490,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_http_runtime_test_mod,
         .filters = &.{
             "api.sql.execution.managed_relation.",
+            "pgwire protected grouped keys spill",
             "SQL lake statement wrapper preserves",
             "SQL pgwire mixed prepared statements",
             "SQL pgwire warm catalog probe",
@@ -2232,6 +2235,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         stream_owner.attach(stream_mod);
         stream_owner.registerStorageIndependent(stream_mod);
         stream_mod.addImport("antfly_platform", platform_mod);
+        stream_mod.addImport("antfly-json", json_mod);
         stream_mod.addImport("antfly_credentials", antfly_imports.credentials);
         stream_mod.addImport("antfly_runtime_abi", antfly_imports.runtime_abi);
         stream_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
@@ -2242,6 +2246,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
                 "encrypted backup stream",
                 "inspection retains small authenticated frames and leaves larger bodies sparse",
                 "encrypted backup rewrap with AES local recovery key",
+                "secret record local keyring",
+                "secret record keyring erases",
             },
             .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         });
@@ -2427,7 +2433,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     };
     const provider_default_filters = &.{ "audio runtime", "bearer auth header cache provider defaults" };
     const common_secrets_filters = &.{ "common.secrets.test.", "file secret store", "bearer auth header cache", "remote content runtime", "secret contract", "secret record" };
-    const lib_common_default_filters = [_][]const u8{ "provider registry", "std http listener", "std http executor", "threaded connector", "health server", "runtime lifecycle" };
+    const lib_common_default_filters = [_][]const u8{ "provider registry", "std http listener", "std http executor", "threaded connector", "health server", "runtime lifecycle", "common.string_pointer_map.", "common.stable_sort." };
     const lib_common_runtime_filters = selectTestFilters(b, &lib_common_default_filters);
     const lib_common_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -2476,6 +2482,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureRuntimeContracts(secret_store_abi_provider_mod);
     antfly_imports.storage_boundary.configureSources(secret_store_abi_provider_mod, false, false);
     secret_store_abi_provider_mod.addImport("antfly_platform", platform_mod);
+    secret_store_abi_provider_mod.addImport("antfly-json", json_mod);
     const secret_store_abi_provider = b.addLibrary(.{
         .name = "secret-store-abi-test-provider",
         .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(target.result),
@@ -2491,6 +2498,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureRuntimeContracts(secret_store_abi_test_mod);
     antfly_imports.storage_boundary.configureSources(secret_store_abi_test_mod, false, false);
     secret_store_abi_test_mod.addImport("antfly_platform", platform_mod);
+    secret_store_abi_test_mod.addImport("antfly-json", json_mod);
     secret_store_abi_test_mod.linkLibrary(secret_store_abi_provider);
     const secret_store_abi_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -2841,6 +2849,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_client_pkg_mod,
         .filters = &.{
             "antfly client pkg compiles",
+            "empty success statuses",
             "artifact model client",
             "backup and restore client",
             "personal connections",
@@ -3256,6 +3265,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "retrieval agent generation preserves canonical chain order and retry policy",
         "retrieval agent generation requires a canonical generator when the step is present",
         "retrieval agent authenticated row filter conjoins generated filter",
+        "retrieval agent binds source authorization",
         "query builder infers graph multi hop pattern from intent",
         "query builder maps canonical graph queries",
         "retrieval root scan pushes row inclusion and exclusion predicates into one filter",
@@ -3829,7 +3839,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const statement_scale_run = addFilteredTestRunArtifact(b, statement_scale_tests);
     statement_scale_run.addArg("--require-no-skips");
-    b.step("antfly-statement-proof-scale-test", "Verify 4096 real hybrid statement proofs across checkpoint and retry")
+    b.step("antfly-statement-proof-scale-test", "Verify 4096 Raft and QuePaxa hybrid statement proofs per backend across checkpoint and retry")
         .dependOn(&statement_scale_run.step);
 
     const resolver_namespace_tests = b.addTest(.{
@@ -4210,6 +4220,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed document term binding",
             "managed copy work shares cancellation",
             "managed public candidate selection",
+            "lite encrypted snapshot rotation preserves",
+            "lite encrypted native checkpoint file",
+            "encrypted backup stream",
+            "encrypted backup rewrap",
+            "inspection retains small authenticated frames",
+            "managed directory key enrollment reopens after crash",
+            "managed directory key binds the owner and preserves store identity",
+            "db republish managed primary enrolls a one-pass plaintext checkpoint",
+            "index generation manifest",
+            "index repair state",
+            "secret record storage key envelope",
+            "external lake range cache",
+            "lake persistent encrypted ranges bind",
+            "db portable resolver activation stops partial startup",
+            "pins context hydration",
+            "filters a named context ranking",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -4593,6 +4619,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed table file initial cohort",
             "managed checkpoint proof",
             "managed checkpoint route digest",
+            "retained public envelope keeps",
+            "incomplete transfer enrollment",
+            "ranked primary filters bind",
+            "file checkpoint preserves metadata snapshot",
+            "QuePaxa learner resumes interrupted copy",
+            "QuePaxa packages protected native snapshots",
+            "file replica catalog persists records across reopen",
             "managed checkpoint activation",
             "managed replacement control",
             "managed checkpoint snapshot retention",
@@ -5234,7 +5267,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     serverless_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const serverless_runtime_tests = b.addTest(.{
         .root_module = serverless_runtime_test_mod,
-        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher", "serverless named producers", "serverless S3 client pool" }),
+        .filters = selectTestFilters(b, &.{ "managed runtime", "external lake retained closure", "background publisher", "serverless named producers", "serverless S3 client pool" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_serverless_runtime_tests = addFilteredTestRunArtifact(b, serverless_runtime_tests);
@@ -5343,7 +5376,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     });
     test_imports.configure(b, native_source_mod, true);
-    const native_source_filters = selectTestFilters(b, &.{"external lake execution"});
+    const native_source_filters = selectTestFilters(b, &.{
+        "external lake execution",
+        "external lake protected filesystem artifacts",
+        "external lake immutable native files reopen",
+    });
     const native_source_tests = b.addTest(.{
         .root_module = native_source_mod,
         .filters = native_source_filters,
@@ -6099,7 +6136,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const vector_migration_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{"source vector migration"},
+        .filters = &.{ "source vector migration", "offline migration rejects authoritative metadata" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("vector-migration-test", "Run source ownership migration and recovery tests").dependOn(&b.addRunArtifact(vector_migration_tests).step);
@@ -9303,6 +9340,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db ordered timeline merge ",
             "ordered artifact inventory authored ",
             "db ordered timeline grouped ",
+            "db ordered timeline SQL ",
+            "statement lock denials ",
             "db ordered timeline client receipts",
             "db standalone client receipt",
             "storage.hot_standby client receipt",
@@ -9330,7 +9369,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db dense algebraic doc facts feed native dense and sparse symbolic filters",
             "db sparse vector index routes knn search",
             "LEANN statement reader ",
-            "protected rebuild state binds ",
+            "rebuild state ",
+            "privacy rebuild cursor ",
             "ordered artifact inventory completion checkpoint ",
             "ordered artifact inventory sparse projection ",
             "ordered artifact inventory generated sparse projection ",
@@ -11212,6 +11252,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.hierarchy_navigation.",
             "storage.index_manager_vopr.",
             "storage.internal_keys.",
+            "storage.sort_strings.",
             "storage.kernel_owner_client.",
             "storage.kernel_wal_wire.",
             "storage.write.",

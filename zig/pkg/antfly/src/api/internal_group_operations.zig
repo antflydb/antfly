@@ -17,6 +17,7 @@
 
 const storage_descriptor_errors = @import("storage_descriptor_errors.zig");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const distributed_txn = @import("distributed_txn.zig");
@@ -404,6 +405,27 @@ test "participant resolution separates admission from ambiguous delivery across 
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, local.txnAcknowledge(a, .{}, 7, "docs", single));
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, local.txnAcknowledgeMany(a, .{}, 7, "docs", many));
     try std.testing.expectEqual(5, fixture.calls);
+}
+
+test "participant resolution separates admission from ambiguous delivery on status denial" {
+    const Fixture = struct {
+        calls: usize = 0,
+        fn denied(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64) anyerror!?db_mod.types.TxnStatus {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return error.RowPolicyDenied;
+        }
+    };
+    var fixture: Fixture = .{};
+    const local = Operations{
+        .reads = null,
+        .shard_db_adapter = null,
+        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.denied } },
+    };
+    try std.testing.expectError(error.Forbidden, local.txnStatus(std.testing.allocator, .{ .deadline_ns = std.math.maxInt(u64) }, 7, "docs", @splat(1)));
+    try std.testing.expectEqual(1, fixture.calls);
+    try std.testing.expectEqual(error.Forbidden, Operations.resolutionFailure(error.AccessDenied, true));
+    try std.testing.expectEqual(error.Forbidden, Operations.acknowledgementFailure(error.Unauthorized));
 }
 
 test "participant resolution separates admission from ambiguous delivery" {
@@ -824,7 +846,7 @@ pub const Operations = struct {
         var parsed_fence: ?std.json.Parsed(metadata_api.CatalogRouteFence) = null;
         defer if (parsed_fence) |*fence| fence.deinit();
         const authority: RoutedBatchAuthority = if (request.catalog_route_fence_json.len != 0) fence: {
-            parsed_fence = std.json.parseFromSlice(
+            parsed_fence = record_reader.parseFromSlice(
                 metadata_api.CatalogRouteFence,
                 alloc,
                 request.catalog_route_fence_json,
@@ -1194,6 +1216,7 @@ pub const Operations = struct {
     }
 
     fn resolutionFailure(err: anyerror, committed: bool) Error {
+        if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) return error.Forbidden;
         return switch (err) {
             error.OnlineSourcePinPending => error.EnrichmentRetryInProgress,
             error.RetainedEffectsFull, error.HistoryFull => if (committed) error.EnrichmentRetryInProgress else error.Unavailable,
@@ -1274,7 +1297,7 @@ pub const Operations = struct {
             error.Canceled, error.Cancelled => return error.Canceled,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            else => return error.Internal,
+            else => return if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) error.Forbidden else error.Internal,
         }) orelse error.NotFound;
     }
 
@@ -1513,7 +1536,7 @@ pub const Operations = struct {
             const max_topology_bytes = if (dag_activation.isLookupControl(input.options.relational_topology_json)) dag_activation.max_lookup_control_bytes else 4096;
             if (input.options.relational_topology_json.len > max_topology_bytes) return error.InvalidArgument;
             const Probe = struct { transition_id: ?u64 = null, mode: ?[]const u8 = null };
-            var probe = std.json.parseFromSlice(Probe, alloc, input.options.relational_topology_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidArgument;
+            var probe = record_reader.parseFromSlice(Probe, alloc, input.options.relational_topology_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidArgument;
             defer probe.deinit();
             if (probe.value.mode) |mode| {
                 if (dag_activation.isLookupMode(mode)) {
@@ -1526,7 +1549,7 @@ pub const Operations = struct {
                         input.options.relational_activation_json.len != 0 or probe.value.transition_id != null) return error.InvalidArgument;
                     if (std.mem.eql(u8, mode, "dag_upload_journal_readiness")) {
                         if (input.options.sql_lock_query_json.len != 0 or input.options.include_json_null_fields) return error.InvalidArgument;
-                        const parsed = std.json.parseFromSlice(UploadJournalReadiness, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
+                        const parsed = record_reader.parseFromSlice(UploadJournalReadiness, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
                         defer parsed.deinit();
                         const reads = try self.routedReads(alloc, request, input.group_id);
                         const fence = reads.route_fence orelse return error.InvalidArgument;
@@ -1540,7 +1563,7 @@ pub const Operations = struct {
             }
             if (probe.value.mode) |mode| if (std.mem.eql(u8, mode, "online_source_status")) {
                 const StatusRequest = struct { mode: enum { online_source_status }, scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope };
-                var scoped = std.json.parseFromSlice(StatusRequest, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
+                var scoped = record_reader.parseFromSlice(StatusRequest, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
                 defer scoped.deinit();
                 scoped.value.scope.validate() catch return error.InvalidArgument;
                 if (scoped.value.scope.fence.owner_group_id != input.group_id or input.consistency != .read_index or
@@ -1556,7 +1579,7 @@ pub const Operations = struct {
                 if (input.key.len != 0 or input.consistency != .read_index or input.options.restore_staging_scope != null or
                     input.options.include_primary_digest or input.options.include_json_null_fields or input.options.relational_integrity_catalog or input.options.relational_integrity_action or
                     input.options.relational_integrity_jobs_json.len != 0 or input.options.sql_lock_query_json.len != 0 or input.options.group_source_query_json.len != 0 or input.options.relational_index_status_json.len != 0 or input.options.relational_activation_json.len != 0 or input.options.fields.len != 0) return error.InvalidArgument;
-                var scoped = std.json.parseFromSlice(@import("../raft/shard_ops.zig").TopologyReadRequest, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
+                var scoped = record_reader.parseFromSlice(@import("../raft/shard_ops.zig").TopologyReadRequest, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
                 defer scoped.deinit();
                 const ops = self.shard_ops orelse return error.NotFound;
                 const Deadline = struct {

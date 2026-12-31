@@ -89,6 +89,7 @@ from recovery.managed_generations import (
     track_managed_member,
 )
 from recovery.key_dependency import (
+    require_no_checkpoint_pins,
     restore_spool_paths,
     valid_source_pin,
     valid_name,
@@ -539,6 +540,7 @@ def inventory(
     ):
         raise ValueError("expected inventory version 1")
     copies = manifest.get("copies")
+    require_no_checkpoint_pins(manifest, None)
     if not isinstance(copies, list) or not copies:
         raise ValueError("expected a nonempty copies array")
     seen = set()
@@ -552,6 +554,7 @@ def inventory(
         if quepaxa_siblings.FIELD in manifest or quepaxa_siblings.FIELD in copy:
             raise ValueError("QuePaxa sibling evidence belongs to directory coverage")
         fmt = copy["format"]
+        require_no_checkpoint_pins(copy, fmt)
         if "native_return" in copy:
             if fmt != "raft_snapshot":
                 raise ValueError("unexpected native Raft return binding")
@@ -930,7 +933,7 @@ def inventory(
         raise ValueError(
             "standalone workflow audit requires key descriptors and WAL coverage"
         )
-    validate_captures(copies, mount_pins)
+    validate_captures(copies, mount_pins, manifest.get("standby_roots", {}))
     validate_standalone_mounts(copies, key_descriptors, mount_pins, audit=audit)
     rosters = manifest.get("standalone_workflows", [])
     validate_workflow_inventory(rosters, copies)

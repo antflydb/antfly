@@ -28,7 +28,7 @@ from .retained_inventory import valid_raft_snapshot_name
 FIELD = "raft_transfer_coverage"
 
 
-def _root(path):
+def tree_root(path):
     parent = path.parent
     root = parent.parent if parent.name == "retained" else parent
     return root if root.name == "snapshots" else None
@@ -36,7 +36,7 @@ def _root(path):
 
 def physical_path(path):
     """Keep the reserved components visible to the physical directory checks."""
-    root = _root(path)
+    root = tree_root(path)
     if root is None:
         return path.parent.resolve(strict=True) / path.name
     return root.parent.resolve(strict=True) / path.relative_to(root.parent)
@@ -50,7 +50,7 @@ def trees(copies, base):
             continue
         source = base / item["path"]
         path = Path(os.path.abspath(source))
-        root = _root(path)
+        root = tree_root(path)
         if root is None:
             continue
         if ".." in source.parts or (
@@ -153,7 +153,7 @@ def voter_bindings(voters, payloads):
     """A complete WAL walk owns the active and retained names, even if empty."""
     trees = {root: set() for root in voters}
     for path, item in payloads.items():
-        root = _root(path)
+        root = tree_root(path)
         if root in trees:
             trees[root].add((path, item["sha256"]))
     for root, files in trees.items():
@@ -179,6 +179,6 @@ def match(copies, base, report, mounted):
         if item["format"] not in ("raft_snapshot", RAFT_TRANSFER_FORMAT):
             continue
         path = Path(os.path.abspath(base / item["path"]))
-        if (root := _root(path)) is not None:
+        if (root := tree_root(path)) is not None:
             digest = None if "disposition" in item else item["sha256"]
             yield ("raft_snapshot_member", root, path), digest

@@ -16,6 +16,7 @@
 //! Durable tenant search metadata. A generation belongs to exactly one
 //! schema and tenant stream. No posting or statistic confers read access.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const S = []const u8;
 
 pub const buckets = 32;
@@ -159,7 +160,7 @@ const PageData = struct { entries: []const S };
 fn loadDirectory(io: anytype, key: S, generation: u64) !Directory {
     const empty = Directory{ .generation = generation };
     const raw = try io.read(key) orelse return empty;
-    const dir = try std.json.parseFromSliceLeaky(Directory, io.a, raw, .{});
+    const dir = try record_reader.parseFromSliceLeaky(Directory, io.a, raw, .{});
     if (dir.generation < generation) return empty;
     if (dir.generation != generation) return error.VersionConflict;
     try dir.validate();
@@ -169,7 +170,7 @@ fn loadDirectory(io: anytype, key: S, generation: u64) !Directory {
 fn loadPage(io: anytype, key: S, page: Page) ![]const S {
     const raw = try io.read(key) orelse return error.VersionConflict;
     try page.check(raw);
-    const data = try std.json.parseFromSliceLeaky(PageData, io.a, raw, .{});
+    const data = try record_reader.parseFromSliceLeaky(PageData, io.a, raw, .{});
     if (data.entries.len != page.count) return error.VersionConflict;
     for (data.entries) |id| if (bucket(id) != page.bucket) return error.VersionConflict;
     return data.entries;

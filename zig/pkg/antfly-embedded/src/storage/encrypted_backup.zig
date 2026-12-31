@@ -163,32 +163,80 @@ fn writeKeyEnvelope(out: *std.Io.Writer, envelope: []const u8) !void {
 
 const KeyEnvelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.InvalidEncryptedBackup);
 
-const Header = struct {
-    prefix: Prefix,
+fn readKeyEnvelope(alloc: Allocator, input: *std.Io.Reader) ![]u8 {
+    const size = try input.takeInt(u32, .little);
+    if (size < record.header_bytes or size > max_key_envelope) return error.InvalidEncryptedBackup;
+    const envelope = try alloc.alloc(u8, size);
+    errdefer alloc.free(envelope);
+    try input.readSliceAll(envelope);
+    return envelope;
+}
+
+/// A coordinator can receive a portable shard without its wrapping key.
+/// These declarations belong to the transferred ciphertext only. They
+/// cannot issue a key registration or prove that the archive is recoverable.
+pub const TransferClaim = struct {
+    stream_id: [32]u8,
+    claimed_key_id: []u8,
     envelope_cipher: record.Cipher,
-    cipher: Cipher,
-    key: record.SecretBytes,
+    payload_cipher: Cipher,
 
-    fn read(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, wrapping_key_id: ?*[]u8) !Header {
-        return readScoped(alloc, provider, input, wrapping_key_id, null);
-    }
-
-    fn readScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, wrapping_key_id: ?*[]u8, expected: ?record.Identity) !Header {
+    pub fn read(alloc: Allocator, input: *std.Io.Reader) !TransferClaim {
         var prefix: Prefix = undefined;
         try input.readSliceAll(&prefix);
         const cipher = try declaredCipher(&prefix);
-        const size = try input.takeInt(u32, .little);
-        if (size < record.header_bytes or size > max_key_envelope) return error.InvalidEncryptedBackup;
-        const envelope = try alloc.alloc(u8, size);
+        const envelope = try readKeyEnvelope(alloc, input);
         defer alloc.free(envelope);
-        try input.readSliceAll(envelope);
-        const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
+        const view = try record.decode(envelope);
+        const id = std.fmt.bytesToHex(prefix[cipher_prefix_bytes..].*, .lower);
+        if (view.cipher != .aes256_gcm or view.ciphertext.len != @sizeOf(record.DataKey) or
+            !view.identity.eql(keyIdentity(&id))) return error.InvalidEncryptedBackup;
+        return .{
+            .stream_id = id,
+            .claimed_key_id = try alloc.dupe(u8, view.key_id),
+            .envelope_cipher = view.cipher,
+            .payload_cipher = cipher,
+        };
+    }
+
+    pub fn deinit(self: *TransferClaim, alloc: Allocator) void {
+        alloc.free(self.claimed_key_id);
+        self.* = undefined;
+    }
+
+    pub fn requireAuthenticated(self: *const TransferClaim, dependency: record.KeyDependency, cipher: Cipher) !void {
+        if (self.payload_cipher != cipher or self.envelope_cipher != dependency.cipher or
+            !dependency.identity.eql(keyIdentity(&self.stream_id)) or
+            !std.mem.eql(u8, self.claimed_key_id, dependency.key_id)) return error.BackupIntegrityFailure;
+    }
+};
+
+const Header = struct {
+    prefix: Prefix,
+    registration: record.KeyDependency.Registration,
+    cipher: Cipher,
+    key: record.SecretBytes,
+
+    fn deinit(self: *Header, alloc: Allocator) void {
+        self.key.deinit(alloc);
+        self.registration.deinit();
+        self.* = undefined;
+    }
+
+    /// Capture the provider's authenticated identity before freeing the
+    /// envelope. The registration alone does not certify payload completion.
+    fn read(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: ?record.Identity) !Header {
+        var prefix: Prefix = undefined;
+        try input.readSliceAll(&prefix);
+        const cipher = try declaredCipher(&prefix);
+        const envelope = try readKeyEnvelope(alloc, input);
+        defer alloc.free(envelope);
+        const id = std.fmt.bytesToHex(prefix[cipher_prefix_bytes..].*, .lower);
         const owner: KeyEnvelope = .{ .provider = provider, .identity = expected orelse keyIdentity(&id) };
         var key: record.SecretBytes = .{ .bytes = try alloc.alloc(u8, @sizeOf(record.DataKey)) };
         errdefer key.deinit(alloc);
         const dependency = try owner.unlock(envelope, key.bytes[0..@sizeOf(record.DataKey)]);
-        if (wrapping_key_id) |id_out| id_out.* = try alloc.dupe(u8, dependency.key_id);
-        return .{ .prefix = prefix, .cipher = cipher, .envelope_cipher = dependency.cipher, .key = key };
+        return .{ .prefix = prefix, .cipher = cipher, .registration = try dependency.register(alloc), .key = key };
     }
 };
 
@@ -199,6 +247,7 @@ const Header = struct {
 pub const Sealer = struct {
     interface: std.Io.Writer,
     output: *std.Io.Writer,
+    registration: record.KeyDependency.Registration,
     prefix: Prefix,
     cipher: Cipher,
     key: record.DataKey,
@@ -243,12 +292,14 @@ pub const Sealer = struct {
         defer std.crypto.secureZero(u8, &key);
         try io.randomSecure(&key);
         const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
-        const wrapped = try (KeyEnvelope{ .provider = provider, .identity = expected orelse keyIdentity(&id) }).wrap(alloc, io, &key);
-        defer alloc.free(wrapped);
+        const wrapped = try (KeyEnvelope{ .provider = provider, .identity = expected orelse keyIdentity(&id) }).wrapTracked(alloc, io, &key);
+        defer alloc.free(wrapped.encoded);
+        var registration = try wrapped.dependency.register(alloc);
+        errdefer registration.deinit();
         const buffer = try alloc.alloc(u8, chunk_bytes);
         errdefer alloc.free(buffer);
         try out.writeAll(&prefix);
-        try writeKeyEnvelope(out, wrapped);
+        try writeKeyEnvelope(out, wrapped.encoded);
         // Frame zero carries the companion manifest, including its absence. It
         // shares the archive identity and never appears beside the ciphertext.
         var first: [4 + tag_length]u8 = undefined;
@@ -265,11 +316,12 @@ pub const Sealer = struct {
         encryptFrame(cipher, &manifest_epoch, encrypted_manifest, first[4..], manifest, &prefix, 0, key);
         try out.writeAll(&first);
         try out.writeAll(encrypted_manifest);
-        return .{ .interface = .{ .buffer = buffer, .vtable = &Frames.vtable }, .output = out, .prefix = prefix, .cipher = cipher, .key = key };
+        return .{ .interface = .{ .buffer = buffer, .vtable = &Frames.vtable }, .output = out, .registration = registration, .prefix = prefix, .cipher = cipher, .key = key };
     }
 
     pub fn deinit(self: *Sealer, alloc: Allocator) void {
         std.crypto.secureZero(u8, &self.key);
+        self.registration.deinit();
         self.epoch.clear();
         std.crypto.secureZero(u8, self.interface.buffer);
         alloc.free(self.interface.buffer);
@@ -292,25 +344,35 @@ pub const Sealer = struct {
         try Frames.finish(self);
     }
 
+    /// The registration follows the writer. A publisher that retains the
+    /// artifact beyond deinit must take its own copy before linking it.
+    pub fn completedDependency(self: *const Sealer) !record.KeyDependency {
+        if (!self.closed or self.failure != null or self.interface.end != 0) return error.InvalidEncryptedBackup;
+        return self.registration.value;
+    }
+
     pub fn plaintextSize(self: *const Sealer) u64 {
         return self.framed_bytes + self.interface.end;
     }
 };
 
-pub fn seal(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
+pub fn seal(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !record.KeyDependency.Registration {
     return sealWithCipher(alloc, io, provider, null, manifest, input, out);
 }
 
-pub fn sealWithCipher(alloc: Allocator, io: std.Io, provider: record.KeyProvider, cipher: ?Cipher, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
+/// File publishers retain the returned dependency until publication or
+/// abandonment. It describes the exact envelope issued for this stream.
+pub fn sealWithCipher(alloc: Allocator, io: std.Io, provider: record.KeyProvider, cipher: ?Cipher, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !record.KeyDependency.Registration {
     var sealer = try Sealer.initWithCipher(alloc, io, provider, cipher, manifest, out);
     defer sealer.deinit(alloc);
     _ = try input.streamRemaining(&sealer.interface);
     try sealer.finish();
+    return (try sealer.completedDependency()).register(alloc);
 }
 
 pub fn open(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, staging: *std.Io.Writer, max_plaintext_bytes: u64) !record.SecretBytes {
     var header = try Header.read(alloc, provider, input, null);
-    defer header.key.deinit(alloc);
+    defer header.deinit(alloc);
     var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
     errdefer manifest.deinit(alloc);
     _ = try transferFrames(alloc, &header, input, .{ .open = staging }, max_plaintext_bytes - manifest.bytes.len);
@@ -319,31 +381,31 @@ pub fn open(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reade
 
 /// Rewrap the stream key and retain the source frame bytes verbatim. The
 /// caller publishes the new file only after the entire source authenticates.
-pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !void {
+pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !record.KeyDependency.Registration {
     var header = try Header.read(alloc, old, input, null);
-    defer header.key.deinit(alloc);
+    defer header.deinit(alloc);
     _ = try writeCipher(header.cipher);
-    const id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower);
-    const wrapped = try (KeyEnvelope{ .provider = new, .identity = keyIdentity(&id) }).wrap(alloc, io, header.key.bytes[0..@sizeOf(record.DataKey)]);
-    defer alloc.free(wrapped);
+    const wrapped = try (KeyEnvelope{ .provider = new, .identity = header.registration.value.identity }).wrapTracked(alloc, io, header.key.bytes[0..@sizeOf(record.DataKey)]);
+    defer alloc.free(wrapped.encoded);
     try staged.writeAll(&header.prefix);
-    try writeKeyEnvelope(staged, wrapped);
+    try writeKeyEnvelope(staged, wrapped.encoded);
     const manifest_len = blk: {
         var manifest = try readManifest(alloc, &header, input, staged, max_plaintext_bytes);
         defer manifest.deinit(alloc);
         break :blk manifest.bytes.len;
     };
     _ = try transferFrames(alloc, &header, input, .{ .rewrap = staged }, max_plaintext_bytes - manifest_len);
+    return wrapped.dependency.register(alloc);
 }
 
 /// Replace a data key using the retained ciphertext as the sole source.
-pub fn rekey(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !void {
+pub fn rekey(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !record.KeyDependency.Registration {
     return rekeyWithCipher(alloc, io, old, new, input, staged, max_plaintext_bytes, null);
 }
 
-pub fn rekeyWithCipher(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64, cipher: ?Cipher) !void {
+pub fn rekeyWithCipher(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64, cipher: ?Cipher) !record.KeyDependency.Registration {
     var header = try Header.read(alloc, old, input, null);
-    defer header.key.deinit(alloc);
+    defer header.deinit(alloc);
     var remaining = max_plaintext_bytes;
     var destination = blk: {
         var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
@@ -354,6 +416,7 @@ pub fn rekeyWithCipher(alloc: Allocator, io: std.Io, old: record.KeyProvider, ne
     defer destination.deinit(alloc);
     _ = try transferFrames(alloc, &header, input, .{ .rekey = &destination }, remaining);
     try destination.finish();
+    return (try destination.completedDependency()).register(alloc);
 }
 
 const embedded_prefix = "ANTFLYDBAFB\x00";
@@ -388,27 +451,41 @@ const PayloadPrefix = struct {
 
 pub const Verification = struct {
     stream_id: [32]u8,
+    registration: record.KeyDependency.Registration,
     envelope_cipher: record.Cipher,
     cipher: Cipher,
-    wrapping_key_id: []u8,
+    wrapping_key_id: []const u8,
     manifest_bytes: u64,
     payload_bytes: u64,
     payload_format: PayloadFormat,
 
-    fn fromVerified(header: *const Header, key_id: []u8, manifest_len: usize, payload_bytes: u64, payload_format: PayloadFormat) Verification {
+    fn fromVerified(alloc: Allocator, header: *const Header, manifest_len: usize, payload_bytes: u64, payload_format: PayloadFormat) !Verification {
+        const registration = try header.registration.value.register(alloc);
         return .{
             .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
             .cipher = header.cipher,
-            .envelope_cipher = header.envelope_cipher,
-            .wrapping_key_id = key_id,
+            .registration = registration,
+            .envelope_cipher = registration.value.cipher,
+            .wrapping_key_id = registration.value.key_id,
             .manifest_bytes = manifest_len,
             .payload_bytes = payload_bytes,
             .payload_format = payload_format,
         };
     }
 
-    pub fn deinit(self: Verification, alloc: Allocator) void {
-        alloc.free(self.wrapping_key_id);
+    /// Scoped streams have a random stream ID as well as the independently
+    /// declared member. Never project that ID as a different storage owner.
+    pub fn verifiedFor(self: *const Verification, expected: record.Identity) !record.KeyDependency {
+        const actual = self.registration.value;
+        if (!actual.identity.eql(expected) or actual.cipher != self.envelope_cipher or
+            !std.mem.eql(u8, actual.key_id, self.wrapping_key_id))
+            return error.InvalidEncryptedBackup;
+        return actual;
+    }
+
+    pub fn deinit(self: Verification, _: Allocator) void {
+        var registration = self.registration;
+        registration.deinit();
     }
 };
 
@@ -418,10 +495,8 @@ pub fn verify(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Rea
 }
 
 pub fn verifyScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: ?record.Identity, max_plaintext_bytes: u64) !Verification {
-    var key_id: []u8 = undefined;
-    var header = try Header.readScoped(alloc, provider, input, &key_id, expected);
-    defer header.key.deinit(alloc);
-    errdefer alloc.free(key_id);
+    var header = try Header.read(alloc, provider, input, expected);
+    defer header.deinit(alloc);
     const manifest_len = blk: {
         var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
         defer manifest.deinit(alloc);
@@ -430,7 +505,7 @@ pub fn verifyScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.
     var prefix: PayloadPrefix = .{};
     defer std.crypto.secureZero(u8, &prefix.bytes);
     const payload_bytes = try transferFrames(alloc, &header, input, .{ .inspect = &prefix }, max_plaintext_bytes - manifest_len);
-    return Verification.fromVerified(&header, key_id, manifest_len, payload_bytes, prefix.format());
+    return Verification.fromVerified(alloc, &header, manifest_len, payload_bytes, prefix.format());
 }
 
 const Output = union(enum) {
@@ -484,20 +559,12 @@ pub const Opener = struct {
     }
 
     pub fn initScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: record.Identity, max_plaintext_bytes: u64) !Opener {
-        return initHeader(alloc, input, try Header.readScoped(alloc, provider, input, null, expected), max_plaintext_bytes);
-    }
-
-    /// The caller owns the wrapping ID and must verify the final frame and
-    /// EOF before using it as evidence for the complete stream.
-    pub fn initScopedWithKeyId(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: record.Identity, max_plaintext_bytes: u64, key_id: *[]u8) !Opener {
-        const header = try Header.readScoped(alloc, provider, input, key_id, expected);
-        errdefer alloc.free(key_id.*);
-        return initHeader(alloc, input, header, max_plaintext_bytes);
+        return initHeader(alloc, input, try Header.read(alloc, provider, input, expected), max_plaintext_bytes);
     }
 
     fn initHeader(alloc: Allocator, input: *std.Io.Reader, owned_header: Header, max_plaintext_bytes: u64) !Opener {
         var header = owned_header;
-        errdefer header.key.deinit(alloc);
+        errdefer header.deinit(alloc);
         var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
         errdefer manifest.deinit(alloc);
         return .{
@@ -511,7 +578,7 @@ pub const Opener = struct {
     }
 
     pub fn deinit(self: *Opener, alloc: Allocator) void {
-        self.header.key.deinit(alloc);
+        self.header.deinit(alloc);
         self.epoch.clear();
         self.manifest.deinit(alloc);
         std.crypto.secureZero(u8, self.buffer);
@@ -522,7 +589,7 @@ pub const Opener = struct {
     /// Stream a length-delimited scoped payload through a format validator.
     /// Only issue evidence after the validator consumes all plaintext and
     /// the authenticated terminator and physical EOF have been observed.
-    fn verifyPayload(self: *Opener, alloc: Allocator, key_id: []u8, context: []const u8, validate: PayloadValidator) !Verification {
+    fn verifyPayload(self: *Opener, alloc: Allocator, context: []const u8, validate: PayloadValidator) !Verification {
         if (self.manifest.bytes.len != 8 or self.frame.index != 1 or self.frame.ended) return error.InvalidEncryptedBackup;
         const length = std.mem.readInt(u64, self.manifest.bytes[0..8], .little);
         if (length == 0 or length > self.frame.remaining) return error.InvalidEncryptedBackup;
@@ -536,14 +603,19 @@ pub const Opener = struct {
         validate(alloc, context, &payload.reader, @intCast(length)) catch |err| return self.failure orelse err;
         if (payload.reader.bufferedLen() != 0 or payload.remaining != 0 or payload.pending.len != 0 or try self.nextFrame() != null)
             return error.InvalidEncryptedBackup;
-        return self.completedVerification(key_id);
+        return self.completedVerification(alloc);
     }
 
-    /// Only a consumed authenticated terminator and physical EOF can yield
-    /// recovery evidence. Transfer the initScopedWithKeyId allocation to it.
-    pub fn completedVerification(self: *const Opener, key_id: []u8) !Verification {
+    /// Borrow the registered identity only after the authenticated
+    /// terminator and physical EOF. Replays cannot complete the owner.
+    pub fn completedDependency(self: *const Opener) !record.KeyDependency {
         if (!self.frame.ended or self.failure != null) return error.InvalidEncryptedBackup;
-        return Verification.fromVerified(&self.header, key_id, self.manifest.bytes.len, self.initial_payload_budget - self.frame.remaining, .other);
+        return self.header.registration.value;
+    }
+
+    pub fn completedVerification(self: *const Opener, alloc: Allocator) !Verification {
+        _ = try self.completedDependency();
+        return Verification.fromVerified(alloc, &self.header, self.manifest.bytes.len, self.initial_payload_budget - self.frame.remaining, .other);
     }
 
     pub fn nextFrame(self: *Opener) !?[]const u8 {
@@ -619,11 +691,9 @@ pub const Opener = struct {
 pub const PayloadValidator = *const fn (Allocator, []const u8, *std.Io.Reader, usize) anyerror!void;
 
 pub fn verifyScopedPayload(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: record.Identity, max_plaintext_bytes: u64, context: []const u8, validate: PayloadValidator) !Verification {
-    var key_id: []u8 = undefined;
-    var opener = try Opener.initScopedWithKeyId(alloc, provider, input, expected, max_plaintext_bytes, &key_id);
+    var opener = try Opener.initScoped(alloc, provider, input, expected, max_plaintext_bytes);
     defer opener.deinit(alloc);
-    errdefer alloc.free(key_id);
-    return opener.verifyPayload(alloc, key_id, context, validate);
+    return opener.verifyPayload(alloc, context, validate);
 }
 
 const PayloadReader = struct {
@@ -709,18 +779,11 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
 pub const IndexedFile = struct {
     pub const CachePolicy = enum { sparse, retain_small_body };
     pub const CiphertextIdentity = struct { size_bytes: u64, sha256: [32]u8 };
-    pub const KeyEvidence = struct {
-        ciphertext: CiphertextIdentity,
-        stream_id: [32]u8,
-        wrapping_key_id: []u8,
-        envelope_cipher: record.Cipher,
-        cipher: Cipher,
-    };
     const ScanOptions = struct {
         cache: CachePolicy = .sparse,
         digest_without_manifest: bool = true,
         expected_ciphertext: ?CiphertextIdentity = null,
-        capture_key_evidence: bool = false,
+        capture_ciphertext: bool = false,
     };
     const resident_limit = 2 * 1024 * 1024;
     const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -742,7 +805,7 @@ pub const IndexedFile = struct {
     manifest: record.SecretBytes,
     size: u64 = 0,
     sha256: ?[32]u8 = null,
-    key_evidence: ?KeyEvidence = null,
+    ciphertext_identity: ?CiphertextIdentity = null,
     groups: std.ArrayList(Group) = .empty,
     cache: []u8 = &.{},
     cached_group: ?usize = null,
@@ -799,7 +862,7 @@ pub const IndexedFile = struct {
     pub fn initForKeyInspection(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken) !IndexedFile {
         return scan(alloc, io, file, provider, max_wire, max_plain, cancellation, .{
             .cache = .retain_small_body,
-            .capture_key_evidence = true,
+            .capture_ciphertext = true,
         });
     }
 
@@ -815,11 +878,9 @@ pub const IndexedFile = struct {
         var reader = file.reader(io, &io_buf);
         var hash_buf: [64]u8 = undefined;
         var hashed = std.Io.Reader.Hashed(Sha256).init(&reader.interface, .init(.{}), &hash_buf);
-        const input = if (options.expected_ciphertext != null or options.capture_key_evidence) &hashed.reader else &reader.interface;
-        var wrapping_key_id: []u8 = undefined;
-        var header = try Header.read(alloc, provider, input, if (options.capture_key_evidence) &wrapping_key_id else null);
-        errdefer header.key.deinit(alloc);
-        errdefer if (options.capture_key_evidence) alloc.free(wrapping_key_id);
+        const input = if (options.expected_ciphertext != null or options.capture_ciphertext) &hashed.reader else &reader.interface;
+        var header = try Header.read(alloc, provider, input, null);
+        errdefer header.deinit(alloc);
         var manifest = try readManifest(alloc, &header, input, null, max_plain);
         errdefer manifest.deinit(alloc);
         const frame_buffer = try alloc.alloc(u8, chunk_bytes);
@@ -884,13 +945,7 @@ pub const IndexedFile = struct {
             if (!std.crypto.timing_safe.eql([32]u8, expected.sha256, hashed.hasher.finalResult()))
                 return error.BackupArtifactIntegrityMismatch;
         }
-        if (options.capture_key_evidence) self.key_evidence = .{
-            .ciphertext = .{ .size_bytes = stat.size, .sha256 = hashed.hasher.finalResult() },
-            .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
-            .wrapping_key_id = wrapping_key_id,
-            .cipher = header.cipher,
-            .envelope_cipher = header.envelope_cipher,
-        };
+        if (options.capture_ciphertext) self.ciphertext_identity = .{ .size_bytes = stat.size, .sha256 = hashed.hasher.finalResult() };
         if (body_hash) |*hash| self.sha256 = hash.finalResult();
         // Aligned archives need exactly one frame for a positional read.
         // Hand off the cleared scan buffer only after verifying EOF and all
@@ -904,12 +959,21 @@ pub const IndexedFile = struct {
         return self;
     }
 
+    /// Every positional reader retains its envelope, including imports
+    /// that do not request the additional full ciphertext digest.
+    pub fn dependency(self: *const IndexedFile) record.KeyDependency {
+        return self.header.registration.value;
+    }
+
+    pub fn payloadCipher(self: *const IndexedFile) Cipher {
+        return self.header.cipher;
+    }
+
     pub fn deinit(self: *IndexedFile) void {
         if (self.owns_lock) self.file.unlock(self.io);
-        self.header.key.deinit(self.alloc);
+        self.header.deinit(self.alloc);
         self.epoch.clear();
         self.manifest.deinit(self.alloc);
-        if (self.key_evidence) |evidence| self.alloc.free(evidence.wrapping_key_id);
         if (self.resident) |*body| body.deinit(self.alloc);
         std.crypto.secureZero(u8, self.cache);
         self.alloc.free(self.cache);
@@ -1024,6 +1088,8 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         for ([_]?IndexedFile.CiphertextIdentity{ null, identity }) |pin| {
             var view = try IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, pin);
             defer view.deinit();
+            try std.testing.expect(view.dependency().eql(try sealer.completedDependency()));
+            try std.testing.expect(view.ciphertext_identity == null);
             try std.testing.expectEqual(fixture.manifest.len != 0, view.sha256 != null);
             if (view.sha256) |digest| {
                 var expected: [32]u8 = undefined;
@@ -1101,6 +1167,94 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
     }
 }
 
+test "encrypted backup stream registrations follow the authenticated file through completion" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"regional-7","keys":[{"id":"regional-7","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var keys: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = path };
+    for ([_]bool{ false, true }) |scoped| {
+        var bytes: [4096]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&bytes);
+        var member = "shard-3".*;
+        const identity: ?record.Identity = if (scoped) .{ .scope = "test/checkpoint", .key = &member, .revision = 17 } else null;
+        var published = writing: {
+            var writer = try Sealer.initScoped(a, io, keys.provider(), identity, "manifest", &out);
+            defer writer.deinit(a);
+            try writer.interface.writeAll("payload");
+            try std.testing.expectError(error.InvalidEncryptedBackup, writer.completedDependency());
+            try writer.finish();
+            break :writing try (try writer.completedDependency()).register(a);
+        };
+        defer published.deinit();
+        try std.testing.expectEqualStrings("regional-7", published.value.key_id);
+        if (identity) |expected| {
+            try std.testing.expect(expected.eql(published.value.identity));
+        } else {
+            const id = std.fmt.bytesToHex(bytes[magic.len + 2 .. prefix_length].*, .lower);
+            try std.testing.expect(keyIdentity(&id).eql(published.value.identity));
+        }
+
+        const end = out.end;
+        try out.writeByte(1);
+        for ([_]bool{ true, false }) |trailing| {
+            var input: std.Io.Reader = .fixed(if (trailing) out.buffered() else bytes[0..end]);
+            var reader = if (identity) |expected|
+                try Opener.initScoped(a, keys.provider(), &input, expected, bytes.len)
+            else
+                try Opener.init(a, keys.provider(), &input, bytes.len);
+            defer reader.deinit(a);
+            try std.testing.expectError(error.InvalidEncryptedBackup, reader.completedDependency());
+            try std.testing.expectEqualStrings("payload", (try reader.nextFrame()).?);
+            try std.testing.expectError(error.InvalidEncryptedBackup, reader.completedVerification(a));
+            if (trailing) {
+                try std.testing.expectError(error.InvalidEncryptedBackup, reader.nextFrame());
+                try std.testing.expectError(error.InvalidEncryptedBackup, reader.completedDependency());
+                continue;
+            }
+            try std.testing.expect(try reader.nextFrame() == null);
+            @memset(&member, 0);
+            const dep = try reader.completedDependency();
+            try std.testing.expect(dep.eql(published.value));
+            var transferred: std.Io.Reader = .fixed(out.buffered());
+            if (scoped) {
+                try std.testing.expectError(error.InvalidEncryptedBackup, TransferClaim.read(a, &transferred));
+            } else {
+                var claim = try TransferClaim.read(a, &transferred);
+                defer claim.deinit(a);
+                try claim.requireAuthenticated(dep, .aes256_gcm);
+                claim.claimed_key_id[0] ^= 1;
+                try std.testing.expectError(error.BackupIntegrityFailure, claim.requireAuthenticated(dep, .aes256_gcm));
+            }
+            if (scoped) try std.testing.expectEqualStrings("shard-3", dep.identity.key);
+            const proof = try reader.completedVerification(a);
+            defer proof.deinit(a);
+            try std.testing.expect((try proof.verifiedFor(published.value.identity)).eql(published.value));
+            var mismatched = proof;
+            mismatched.wrapping_key_id = "unrelated";
+            try std.testing.expectError(error.InvalidEncryptedBackup, mismatched.verifiedFor(published.value.identity));
+            try std.testing.expectError(error.InvalidEncryptedBackup, proof.verifiedFor(.{ .scope = "other", .key = "foreign", .revision = 17 }));
+            if (scoped) try std.testing.expectError(error.InvalidEncryptedBackup, proof.verifiedFor(keyIdentity(&proof.stream_id)));
+            try std.testing.expectEqualStrings(dep.key_id, proof.wrapping_key_id);
+            try std.testing.expectEqual(dep.cipher, proof.envelope_cipher);
+        }
+    }
+
+    // finish marks the stream closed even when emitting its final tag fails.
+    var buf: [4096]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buf);
+    var failed = try Sealer.init(a, io, keys.provider(), "", &output);
+    defer failed.deinit(a);
+    output.buffer = output.buffer[0..output.end];
+    try std.testing.expectError(error.WriteFailed, failed.finish());
+    try std.testing.expectError(error.InvalidEncryptedBackup, failed.completedDependency());
+}
+
 test "encrypted backup rewrap with AES local recovery key preserves the archived frames" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1122,11 +1276,14 @@ test "encrypted backup rewrap with AES local recovery key preserves the archived
     var original_buffer: [4096]u8 = undefined;
     var original = std.Io.Writer.fixed(&original_buffer);
     var contents = std.Io.Reader.fixed("archived data");
-    try sealWithCipher(a, io, old.provider(), .aes256_gcm, "manifest", &contents, &original);
+    var issued = try sealWithCipher(a, io, old.provider(), .aes256_gcm, "manifest", &contents, &original);
+    defer issued.deinit();
     var rotated_buffer: [4096]u8 = undefined;
     var rotated = std.Io.Writer.fixed(&rotated_buffer);
     var source = std.Io.Reader.fixed(original.buffered());
-    try rewrap(a, io, old.provider(), new.provider(), &source, &rotated, 4096);
+    var replacement = try rewrap(a, io, old.provider(), new.provider(), &source, &rotated, 4096);
+    defer replacement.deinit();
+    try std.testing.expect(issued.value.identity.eql(replacement.value.identity));
 
     const Records = struct {
         fn split(bytes: []const u8) struct { envelope: []const u8, frames: []const u8 } {
@@ -1145,6 +1302,10 @@ test "encrypted backup rewrap with AES local recovery key preserves the archived
     try std.testing.expectEqual(old_evidence.cipher, new_evidence.cipher);
     try std.testing.expectEqual(.aes256_gcm, old_evidence.envelope_cipher);
     try std.testing.expectEqual(.aes256_gcm, new_evidence.envelope_cipher);
+    try std.testing.expectEqualStrings("old", old_evidence.wrapping_key_id);
+    try std.testing.expectEqualStrings("new", new_evidence.wrapping_key_id);
+    try std.testing.expect(issued.value.eql(try old_evidence.verifiedFor(issued.value.identity)));
+    try std.testing.expect(replacement.value.eql(try new_evidence.verifiedFor(replacement.value.identity)));
     try std.testing.expectEqualSlices(u8, &old_evidence.stream_id, &new_evidence.stream_id);
     const before = Records.split(original.buffered());
     const after = Records.split(rotated.buffered());
@@ -1248,6 +1409,7 @@ test "encrypted backup stream reads AES frames across epochs in either direction
     }
     try std.testing.expect(try preview.nextFrame() == null);
     try std.testing.expect(!forward.frame.ended);
+    try std.testing.expectError(error.InvalidEncryptedBackup, forward.completedDependency());
     try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, first[0..8], .little));
     try preview.restart(second);
     try std.testing.expectEqualSlices(u8, (try forward.nextFrame()).?, (try preview.nextFrame()).?);

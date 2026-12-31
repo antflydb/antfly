@@ -15,6 +15,7 @@
 
 //! One admission, exact read-only recovery, and terminal SQL completion.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const publication = @import("../../metadata/relational_index/publication.zig");
 const builder = @import("plan_builder.zig");
@@ -38,7 +39,7 @@ fn pending(input: catalog.DdlReceipt) catalog.DdlOutcome {
 
 fn observation(alloc: std.mem.Allocator, bytes: []const u8, identity: publication.AdmissionRequest) !?Head {
     if (bytes.len == 0 or bytes.len > publication.AdmissionStatus.max_wire_bytes) return error.InvalidCatalogRecord;
-    var parsed = try std.json.parseFromSlice(publication.AdmissionStatus, alloc, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(publication.AdmissionStatus, alloc, bytes, .{});
     defer parsed.deinit();
     if (!try parsed.value.isAdmitted(identity)) return null;
     return parsed.value.head;

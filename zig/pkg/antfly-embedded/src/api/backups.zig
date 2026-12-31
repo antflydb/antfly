@@ -14,6 +14,8 @@
 // limitations under the License.
 
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const fs_paths = @import("antfly_runtime_fs").fs_paths;
 pub const group_ids = @import("../common/group_ids.zig");
 pub const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
@@ -1226,7 +1228,7 @@ pub const RemoteBackupStore = struct {
         return self.hashObjectVersionCancellable(key, size, etag, hasher, .none);
     }
 
-    fn hashObjectVersionCancellable(
+    pub fn hashObjectVersionCancellable(
         self: *RemoteBackupStore,
         key: []const u8,
         size: u64,
@@ -2470,7 +2472,7 @@ pub fn readManifestFromLocationWithDigestAndCancellation(
 
 pub fn parsePortableCompanion(allocator: std.mem.Allocator, bytes: []const u8) !TableBackupManifest {
     const Header = struct { backup_id: []const u8 };
-    const header = try std.json.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true });
+    const header = try record_reader.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     var manifest = try parseTableBackupManifest(allocator, bytes, header.value.backup_id);
     errdefer manifest.deinit(allocator);
@@ -2511,7 +2513,7 @@ pub fn parseTableBackupManifestWithArtifactBackupId(
         else => return error.InvalidBackupRequest,
     };
     if (root.get("format_version") != null) {
-        var parsed = try std.json.parseFromSlice(TableBackupManifest, alloc, body, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(TableBackupManifest, alloc, body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         try validatePublishedTableManifest(alloc, &parsed.value, backup_id);
         var source_manifest = try cloneTableBackupManifest(alloc, parsed.value);
@@ -2533,7 +2535,7 @@ pub fn validateTableManifest(
     if (manifest.sql_column_identities_json.len != 0) {
         var identities = try @import("../system_catalog/column_identities.zig").State.decode(alloc, manifest.sql_column_identities_json);
         defer identities.deinit();
-        const header = try std.json.parseFromSlice(struct { version: u32 = 0 }, alloc, manifest.schema_json, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSlice(struct { version: u32 = 0 }, alloc, manifest.schema_json, .{ .ignore_unknown_fields = true });
         defer header.deinit();
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(manifest.schema_json, &digest, .{});
@@ -2821,7 +2823,7 @@ pub fn parseGoPortableTableManifest(
         });
     }
     if (artifacts.count() != 0) return error.InvalidBackupRequest;
-    std.mem.sort(PortableShard, shards_list.items, {}, portableShardLessThan);
+    stable_sort.sort(PortableShard, shards_list.items, {}, portableShardLessThan);
 
     const shards = try alloc.alloc(ShardSnapshot, shards_list.items.len);
     var initialized: usize = 0;
@@ -3256,6 +3258,22 @@ fn verifyCopyHash(hasher: *std.crypto.hash.sha2.Sha256, expected_sha256: []const
         return error.BackupArtifactIntegrityMismatch;
 }
 
+/// Bind a digest to the open source generation and optionally copy its
+/// bytes into a private destination in the same bounded scan. The caller
+/// publishes the destination only after verification and a final checkpoint.
+pub fn verifyOpenFileContents(
+    io: std.Io,
+    source: std.Io.File,
+    stat: std.Io.File.Stat,
+    destination: ?std.Io.File,
+    expected_sha256: []const u8,
+    cancellation: CancellationToken,
+) !void {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    try hashFileContentsStreaming(io, source, stat, &hasher, .{ .destination = destination }, cancellation);
+    try verifyCopyHash(&hasher, expected_sha256);
+}
+
 pub fn copyFileFromLocationVerifiedUsingIo(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -3283,9 +3301,7 @@ pub fn copyFileFromLocationVerifiedUsingIo(
                 return error.BackupArtifactIntegrityMismatch;
             var download = try VerifiedDownload.init(io, destination_path, cancellation);
             defer download.deinit();
-            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            try hashFileContentsStreaming(io, source, source_stat, &hasher, .{ .destination = download.staged.file }, cancellation);
-            try verifyCopyHash(&hasher, expected_sha256);
+            try verifyOpenFileContents(io, source, source_stat, download.staged.file, expected_sha256, cancellation);
             try download.publish();
         },
         .remote => |*store| try store.copyFileVerified(
@@ -3575,7 +3591,7 @@ fn directoryArtifactIntegrityCapturing(
     }
     try cancellation.check();
     if (files.items.len == 0) return error.BackupArtifactMissing;
-    std.mem.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
+    stable_sort.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
 
     var total_size: u64 = 0;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -3858,6 +3874,7 @@ pub fn writeFileToLocation(
     body: []const u8,
     content_type: []const u8,
 ) !void {
+    if (!@import("builtin").is_test) @compileError("use a backup publication context outside fixtures");
     try validateArtifactRelativePath(snapshot_path);
     switch (location.*) {
         .file => |backup_root| {
@@ -4063,7 +4080,7 @@ pub fn copyNativeDirectoryWithIntegrityUsingIo(
         }
     }
     if (files.items.len == 0) return error.BackupArtifactMissing;
-    std.mem.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
+    stable_sort.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
 
     var total_size: u64 = 0;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -4093,7 +4110,7 @@ pub fn copyNativeDirectoryWithIntegrityUsingIo(
     };
 }
 
-pub fn copyFileAndHashCancellable(
+fn copyFileAndHashCancellable(
     io: std.Io,
     source_path: []const u8,
     destination_path: []const u8,
@@ -4180,7 +4197,7 @@ pub fn copyDirectoryRecursiveWithIo(
 
 fn syncBackupDirectories(io: std.Io, directories: [][]u8, dest_path: []const u8, cancellation: CancellationToken) !void {
     try cancellation.check();
-    std.mem.sort([]u8, directories, {}, struct {
+    stable_sort.sort([]u8, directories, {}, struct {
         pub fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
             if (lhs.len != rhs.len) return lhs.len > rhs.len;
             return std.mem.order(u8, lhs, rhs) == .gt;
@@ -4194,6 +4211,7 @@ fn syncBackupDirectories(io: std.Io, directories: [][]u8, dest_path: []const u8,
 }
 
 pub fn writeFileAbsolute(path: []const u8, data: []const u8) !void {
+    if (!@import("builtin").is_test) @compileError("raw backup replacement is reserved for fixtures");
     if (std.fs.path.dirname(path)) |dir_name| try ensureDirPath(dir_name);
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();

@@ -90,7 +90,7 @@ pub const Implementation = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const owned = arena.allocator();
-        const input = opts.relational_query orelse try std.json.parseFromSliceLeaky(types.RelationalRowQuery, owned, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false, .ignore_unknown_fields = true });
+        const input = opts.relational_query orelse try Source.record_reader.parseFromSliceLeaky(types.RelationalRowQuery, owned, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false, .ignore_unknown_fields = true });
         if (input.page_bytes == 0 or input.page_bytes > 16 * 1024 * 1024) return error.InvalidRelationalRowsRequest;
         if (input.fields.len > 256 or input.conditions.len > 256 or input.index != null or input.after != null or input.lower != null or input.upper != null) return error.InvalidRelationalRowsRequest;
         if (input.text_filter) |filter| {

@@ -356,6 +356,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data server keeps upstream replication availability failures nonfatal",
         "data runtime records HA standby apply failures without stopping run round",
         "data runtime reports committed visibility when the storage owner is unavailable",
+        "statement participant protocol preflight skips busy voters inside one fenced observation",
         "remote metadata deadline ",
         "remote metadata neutral counter delivery",
         "native index claims data receiver",

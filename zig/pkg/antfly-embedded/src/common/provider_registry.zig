@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const embeddings = @import("antfly_embeddings");
 const chunking = @import("antfly_chunking");
 const generating = @import("antfly_generating");
@@ -182,7 +183,7 @@ pub const Registry = struct {
                 if (configs != .object) return error.InvalidRegistryConfig;
                 var it = configs.object.iterator();
                 while (it.next()) |entry| {
-                    const parsed = try std.json.parseFromValue(RuntimeBinding, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
+                    const parsed = try record_reader.parseFromValue(RuntimeBinding, alloc, entry.value_ptr.*, .{ .allocate = .alloc_always });
                     defer parsed.deinit();
                     if (entry.key_ptr.*.len == 0 or parsed.value.connection.len == 0 or parsed.value.instructions.len > 65536) return error.InvalidRegistryConfig;
                     if (parsed.value.generator) |name| {
@@ -206,7 +207,7 @@ pub const Registry = struct {
             if (configs != .object) return error.InvalidRegistryConfig;
             var it = configs.object.iterator();
             while (it.next()) |entry| {
-                const parsed = try std.json.parseFromValue(capabilities.Capabilities, alloc, entry.value_ptr.*, .{});
+                const parsed = try record_reader.parseFromValue(capabilities.Capabilities, alloc, entry.value_ptr.*, .{});
                 defer parsed.deinit();
                 const key = try alloc.dupe(u8, entry.key_ptr.*);
                 errdefer alloc.free(key);

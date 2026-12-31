@@ -19,6 +19,7 @@
 //! native flush, Pin or owner completion. Physical deletion uses the existing
 //! replica-retirement sidecar, under the shared producer/publication drain.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const stages = @import("../../restore_staging.zig");
 const boots = @import("boots.zig");
 const records = @import("../../schema_validation/publication.zig");
@@ -97,10 +98,10 @@ pub fn capture(a: A, reader: anytype, group: u64, scope: @import("attestation.zi
     var buffer: [320]u8 = undefined;
     const encoded = (try optional(reader, try stages.jobKey(&buffer, group, scope.plan_id))) orelse return error.RestoreStagingScopeChanged;
     if (encoded.len > stages.max_encoded_bytes) return error.InvalidRestoreStaging;
-    const job = try std.json.parseFromSliceLeaky(stages.Job, a, encoded, .{ .allocate = .alloc_always });
+    const job = try record_reader.parseFromSliceLeaky(stages.Job, a, encoded, .{ .allocate = .alloc_always });
     if (!try matchesPlan(a, job, scope)) return error.RestoreStagingScopeChanged;
     const raw_progress = (try optional(reader, try stages.progressKey(&buffer, group, scope.plan_id))) orelse return error.RestoreStagingScopeChanged;
-    const progress = try std.json.parseFromSliceLeaky(stages.Progress, a, raw_progress, .{});
+    const progress = try record_reader.parseFromSliceLeaky(stages.Progress, a, raw_progress, .{});
     if (progress.state != .canceling) return error.RestoreStagingProgressChanged;
     const target = for (job.plan.targets) |value| {
         if (value.table.table_id == target_id) break value;
@@ -161,7 +162,7 @@ pub fn read(a: A, reader: anytype, group: u64, scope: @import("attestation.zig")
     // after finish_cancel removed the live hidden directory.
     const job_raw = (try optional(reader, try stages.jobKey(&buffer, group, scope.plan_id))) orelse return error.InvalidSqlRelationPersistence;
     if (job_raw.len > stages.max_encoded_bytes) return error.InvalidRestoreStaging;
-    const job = try std.json.parseFromSliceLeaky(stages.Job, a, job_raw, .{});
+    const job = try record_reader.parseFromSliceLeaky(stages.Job, a, job_raw, .{});
     if (!try matchesPlan(a, job, scope)) return error.InvalidSqlRelationPersistence;
     const target = for (job.plan.targets) |candidate| {
         if (candidate.table.table_id == table) break candidate;
@@ -170,7 +171,7 @@ pub fn read(a: A, reader: anytype, group: u64, scope: @import("attestation.zig")
         target.ranges[0].group_id != value.group or @import("../../table_manager.zig").rangeDocIdentityShardId(target.ranges[0]) != value.namespace.shard_id or
         @import("../../table_manager.zig").rangeDocIdentityRangeId(target.ranges[0]) != value.namespace.range_id) return error.InvalidSqlRelationPersistence;
     const progress_raw = (try optional(reader, try stages.progressKey(&buffer, group, scope.plan_id))) orelse return error.InvalidSqlRelationPersistence;
-    const progress = try std.json.parseFromSliceLeaky(stages.Progress, a, progress_raw, .{});
+    const progress = try record_reader.parseFromSliceLeaky(stages.Progress, a, progress_raw, .{});
     if ((progress.state != .canceling and progress.state != .canceled) or progress.revision < value.cancellation_revision) return error.InvalidSqlRelationPersistence;
     const receipt = (try optional(reader, try stages.receiptKey(&buffer, group, scope.plan_id, .canceling, value.group))) orelse return error.InvalidSqlRelationPersistence;
     if (!std.mem.eql(u8, receipt, &try value.digest())) return error.InvalidSqlRelationPersistence;

@@ -15,6 +15,7 @@
 
 //! Outbound transport for independently managed backup manifest signers.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const attestation = @import("backup_manifest_attestation.zig");
 const archive = @import("antfly_local_sources").storage_encrypted_backup;
@@ -65,7 +66,7 @@ pub const Configuration = struct {
         const encoded = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_config_bytes + 1));
         defer alloc.free(encoded);
         if (encoded.len > max_config_bytes) return error.InvalidBackupSignerConfiguration;
-        const document = try std.json.parseFromSlice(Document, alloc, encoded, .{ .allocate = .alloc_always });
+        const document = try record_reader.parseFromSlice(Document, alloc, encoded, .{ .allocate = .alloc_always });
         errdefer document.deinit();
         const value = document.value;
         if (value.version != 1 or !std.fs.path.isAbsolute(value.policy_file) or

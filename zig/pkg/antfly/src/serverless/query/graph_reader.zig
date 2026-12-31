@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const graph_edge_type = @import("antfly_local_sources").graph_edge_type;
 const graph_segment_mod = @import("../graph_segment/mod.zig");
@@ -687,7 +688,7 @@ fn selectNeighborsAlloc(
 }
 
 fn materializeNeighborsAlloc(alloc: Allocator, selected: *NeighborQueue, limits: GraphNeighborLimits) ![]Neighbor {
-    std.mem.sort(BorrowedNeighbor, selected.items, {}, lessBorrowedNeighbor);
+    stable_sort.sort(BorrowedNeighbor, selected.items, {}, lessBorrowedNeighbor);
     var result_bytes = std.math.mul(usize, selected.items.len, @sizeOf(Neighbor)) catch
         return error.GraphNeighborQueryBudgetExceeded;
     for (selected.items) |neighbor| {

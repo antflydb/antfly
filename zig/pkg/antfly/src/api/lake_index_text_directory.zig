@@ -16,6 +16,8 @@
 //! Paged file identities and independently admitted native segment descriptors.
 //! Maintenance walks compact file state, then opens only changed manifests.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const corpus = @import("lake_index_native_text.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
@@ -74,7 +76,7 @@ pub const SegmentRecord = struct {
     }
 };
 fn parseSegment(a: A, bytes: []const u8, options: std.json.ParseOptions) !SegmentRecord {
-    var record = try std.json.parseFromSliceLeaky(SegmentRecord, a, bytes, options);
+    var record = try record_reader.parseFromSliceLeaky(SegmentRecord, a, bytes, options);
     if (record.members.len != 0) {
         if (record.sources.len != 0) return error.InvalidNativeLakeTextCorpus;
         const scope = (try stores.uploadScopeFromArtifactId(record.manifest.artifact_id)) orelse return error.InvalidNativeLakeTextCorpus;
@@ -435,7 +437,7 @@ fn selectedPlanningBytes(a: A, storage: tree.Store, root: corpus.Root, id: Id, f
 }
 
 pub fn decodeFileRecord(a: A, id: Id, bytes: []const u8, domain: Id) !FileRecord {
-    const file = try std.json.parseFromSliceLeaky(FileRecord, a, bytes, .{ .allocate = .alloc_always });
+    const file = try record_reader.parseFromSliceLeaky(FileRecord, a, bytes, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, &id, &corpus.term_directory.identity(file.file.id))) return error.InvalidNativeLakeTextCorpus;
     try validateRef(file.manifest, domain);
     try state.validate(&.{file.file}, domain);
@@ -491,7 +493,7 @@ pub fn lookupFileBudget(a: A, root: corpus.Root, store: stores.ArtifactStore, ca
     try read.check();
     const bytes = try get(a, read.pages.store(), root.directories.files, corpus.term_directory.identity(file_id));
     defer a.free(bytes);
-    const record = try std.json.parseFromSliceLeaky(FileRecord, a, bytes, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(FileRecord, a, bytes, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, record.file.id, file_id)) return error.InvalidNativeLakeTextCorpus;
     try validateRef(record.manifest, root.domain);
     try state.validate(&.{record.file}, root.domain);
@@ -728,7 +730,7 @@ fn hydrateSources(a: A, root: corpus.Root, store: stores.ArtifactStore, cached: 
     };
 }
 fn assemble(a: A, root: corpus.Root, records: []SegmentRecord, partial: bool) !corpus.Root {
-    std.mem.sort(SegmentRecord, records, {}, struct {
+    stable_sort.sort(SegmentRecord, records, {}, struct {
         fn less(_: void, l: SegmentRecord, r: SegmentRecord) bool {
             // Match the complete paged file catalog's immutable order. Subset
             // ordinals must preserve the full corpus' score-tie ordering.
@@ -1462,7 +1464,7 @@ pub const SortCursor = struct {
             if (record.bound) |bound| {
                 const fa = stream.fields_arena.allocator();
                 const encoded = try std.json.Stringify.valueAlloc(fa, bound.fields, .{});
-                stream.fields = try std.json.parseFromSliceLeaky([]const local.segment.SegmentIndexSortField, fa, encoded, .{ .allocate = .alloc_always });
+                stream.fields = try record_reader.parseFromSliceLeaky([]const local.segment.SegmentIndexSortField, fa, encoded, .{ .allocate = .alloc_always });
             }
             var reverse = false;
             if (record.bound) |bound| if (try bound.reversal(stream.arena.allocator(), self.order)) |reversal| {

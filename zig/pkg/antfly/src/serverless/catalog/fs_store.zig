@@ -14,6 +14,9 @@
 // limitations under the License.
 
 const std = @import("std");
+const FixtureDirectory = @import("../fixture_directory.zig");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -62,21 +65,15 @@ const TableBinding = struct {
 
 pub const FsStore = struct {
     alloc: Allocator,
-    root_dir: []u8,
+    directory: FixtureDirectory,
     mutex: std.atomic.Mutex = .unlocked,
 
     pub fn init(alloc: Allocator, root_dir: []const u8) !FsStore {
-        var io_impl = threadedIo();
-        defer io_impl.deinit();
-        try fs_paths.createDirPathPortable(io_impl.io(), root_dir);
-        return .{
-            .alloc = alloc,
-            .root_dir = try alloc.dupe(u8, root_dir),
-        };
+        return .{ .alloc = alloc, .directory = try FixtureDirectory.forTest(alloc, root_dir) };
     }
 
     pub fn deinit(self: *FsStore) void {
-        self.alloc.free(self.root_dir);
+        self.directory.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -219,7 +216,7 @@ pub const FsStore = struct {
         defer self.mutex.unlock();
 
         const records = try self.loadStateAlloc(alloc);
-        std.mem.sort(catalog_types.NamespaceRecord, records, {}, lessNamespaceRecord);
+        stable_sort.sort(catalog_types.NamespaceRecord, records, {}, lessNamespaceRecord);
         return records;
     }
 
@@ -252,7 +249,7 @@ pub const FsStore = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(catalog_types.TableNamespaceRecord, out, {}, lessTableRecord);
+        stable_sort.sort(catalog_types.TableNamespaceRecord, out, {}, lessTableRecord);
         return out;
     }
 
@@ -285,7 +282,7 @@ pub const FsStore = struct {
         var io_impl = threadedIo();
         defer io_impl.deinit();
         const io = io_impl.io();
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/.catalog-update.lock", .{self.root_dir});
+        const path = try std.fmt.allocPrint(self.alloc, "{s}/.catalog-update.lock", .{self.directory.path});
         defer self.alloc.free(path);
         var lock = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false });
         defer lock.close(io);
@@ -413,7 +410,7 @@ pub const FsStore = struct {
     }
 
     fn loadStateAlloc(self: *FsStore, alloc: Allocator) ![]catalog_types.NamespaceRecord {
-        const path = try statePathAlloc(alloc, self.root_dir);
+        const path = try statePathAlloc(alloc, self.directory.path);
         defer alloc.free(path);
         if (!fileExists(path)) return try alloc.alloc(catalog_types.NamespaceRecord, 0);
 
@@ -421,7 +418,7 @@ pub const FsStore = struct {
         defer alloc.free(raw);
         if (std.mem.trim(u8, raw, &std.ascii.whitespace).len == 0) return try alloc.alloc(catalog_types.NamespaceRecord, 0);
 
-        var parsed = try std.json.parseFromSlice([]PersistedNamespace, alloc, raw, .{});
+        var parsed = try record_reader.parseFromSlice([]PersistedNamespace, alloc, raw, .{});
         defer parsed.deinit();
 
         const out = try alloc.alloc(catalog_types.NamespaceRecord, parsed.value.len);
@@ -443,7 +440,7 @@ pub const FsStore = struct {
     }
 
     fn saveState(self: *FsStore, records: []const catalog_types.NamespaceRecord) !void {
-        const path = try statePathAlloc(self.alloc, self.root_dir);
+        const path = try statePathAlloc(self.alloc, self.directory.path);
         defer self.alloc.free(path);
         try ensureParentDir(path);
 
@@ -464,7 +461,7 @@ pub const FsStore = struct {
     }
 
     fn loadTableBindingsAlloc(self: *FsStore, alloc: Allocator) ![]TableBinding {
-        const path = try tableBindingsPathAlloc(alloc, self.root_dir);
+        const path = try tableBindingsPathAlloc(alloc, self.directory.path);
         defer alloc.free(path);
         if (!fileExists(path)) return try alloc.alloc(TableBinding, 0);
 
@@ -472,7 +469,7 @@ pub const FsStore = struct {
         defer alloc.free(raw);
         if (std.mem.trim(u8, raw, &std.ascii.whitespace).len == 0) return try alloc.alloc(TableBinding, 0);
 
-        var parsed = try std.json.parseFromSlice([]PersistedTableBinding, alloc, raw, .{});
+        var parsed = try record_reader.parseFromSlice([]PersistedTableBinding, alloc, raw, .{});
         defer parsed.deinit();
 
         const out = try alloc.alloc(TableBinding, parsed.value.len);
@@ -495,7 +492,7 @@ pub const FsStore = struct {
     }
 
     fn saveTableBindings(self: *FsStore, bindings: []const TableBinding) !void {
-        const path = try tableBindingsPathAlloc(self.alloc, self.root_dir);
+        const path = try tableBindingsPathAlloc(self.alloc, self.directory.path);
         defer self.alloc.free(path);
         try ensureParentDir(path);
 

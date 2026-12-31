@@ -127,36 +127,13 @@ def _require_voters(backend, clusters, recovery, roster):
         require(not pending, "missing catalog restart")
 
 
-class _Roster(audit.EvidenceRoster):
-    """Bound the verifier's control documents before it parses nested inputs."""
-
-    def __init__(self, entries, recoveries, binary, streamed, budget, check):
-        self.remaining = budget
-        self.streamed = streamed
-        self.check = check
-        super().__init__(entries, recoveries, None, antfly=binary)
-        require(
-            not self.receipt_errors and self.standby_error is None,
-            "incomplete evidence roster",
-        )
-
-    def pin(self, path):
-        if path in self.files:
-            return
-        self.check()
-        super().pin(path)
-        generation = self.observations(path)[0][1]
-        if path not in self.streamed:
-            self.remaining -= generation[2]
-            require(self.remaining >= 0, "retirement evidence exceeds memory budget")
-
-
 class _Cut:
     """Bind every control file, supplement, verifier and retained pair as one cut."""
 
     def __init__(self, adapter, deadline, current, previous, valid_until=None):
         self.adapter = adapter
         self.current = current
+        self.publication_checks = []
         self.deadline = deadline
         self.clock = adapter.clock
         self.previous = datetime.fromisoformat(previous) if previous else None
@@ -166,8 +143,10 @@ class _Cut:
         self.binary = Path(spec["antfly"]) if "antfly" in spec else None
         self.check_budget()
         self.plan_pin = pin_file(self.path)
-        budget = min(limits["memory_bytes"] // 12, limits["max_bytes"])
-        raw = read_bytes(self.plan_pin, limit=budget)
+        allowance = audit.EvidenceAllowance(
+            memory_bytes=limits["memory_bytes"], max_bytes=limits["max_bytes"]
+        )
+        raw = allowance.read_plan(self.plan_pin)
         require(
             hashlib.sha256(raw).hexdigest() == spec["plan_sha256"],
             "unapproved retirement plan",
@@ -209,7 +188,6 @@ class _Cut:
                 self.expect(entry[field], entry[field + "_sha256"])
         for recovery in recoveries.values():
             self.expect(recovery["path"], recovery["sha256"])
-        streamed = set()
         if adapter.operation == "reconcile":
             require(
                 not recoveries and not self.binary,
@@ -226,29 +204,29 @@ class _Cut:
             )
             standby = recoveries["standby_recovery"]
             require(self.binary not in self.expected, "overlapping standby verifier")
-            inventory = read_bytes(pin_file(standby["path"]), limit=budget - len(raw))
-            # Checkpoint bodies, verifier archives and the binary are hashed
-            # as streams. Only the control documents must fit in memory.
-            streamed.add(self.binary)
+            inventory = read_bytes(pin_file(standby["path"]), limit=allowance.controls)
             self.expect(self.binary, standby["antfly_sha256"])
             for row in standby_copies(standby, inventory).values():
                 for field in ("checkpoint", "archive"):
                     path = standby["path"].parent / row[field]
                     require(path not in self.expected, "overlapping standby evidence")
                     self.expect(path, row[field + "_sha256"])
-                    streamed.add(path)
         else:
             require(
                 "voter_recovery" in recoveries and "standby_recovery" not in recoveries,
                 "expected same-backend voter evidence",
             )
-        self.roster = _Roster(
+        self.roster = audit.EvidenceRoster(
             entries,
             recoveries,
-            self.binary,
-            streamed,
-            budget - len(raw),
-            self.check_budget,
+            None,
+            antfly=self.binary,
+            allowance=allowance,
+            check_budget=self.check_budget,
+        )
+        require(
+            not self.roster.receipt_errors and self.roster.standby_error is None,
+            "incomplete evidence roster",
         )
         # Stream the independently pinned files in bounded batches. The
         # native reconciler verifies nested controls and receipt chains. Pin
@@ -256,19 +234,16 @@ class _Cut:
         self.files = sorted(self.expected)
         self.pins = list(self.plan_pin)
         self.total = 0
-        total = len(raw)
         for path in sorted(self.roster.files):
             pins = self.roster.observations(path)
-            size = pins[0][1][2]
-            total += size
             if path in self.expected:
-                self.total += size
+                self.total += pins[0][1][2]
             self.pins.extend(pins)
         require(
-            total <= limits["max_bytes"]
-            and self.expected.keys() <= self.roster.files.keys(),
-            "retirement scan exceeds byte budget",
+            self.expected.keys() <= self.roster.files.keys(),
+            "incomplete evidence roster",
         )
+        self.max_archive_bytes = allowance.remaining
         self.binding = digest(
             [[str(path), list(generation)] for path, generation in self.pins]
         )
@@ -305,8 +280,18 @@ class _Cut:
         return observed
 
     def check(self):
+        # Rechecking the cut can involve a remote stat for every retained
+        # copy. Revalidate admission between batches, just as on the digest pass.
+        rows = self.adapter.limits["max_rows"]
+        for start in range(0, len(self.pins), rows):
+            self.check_budget()
+            require(
+                current_generations(self.pins[start : start + rows]),
+                "retirement evidence changed",
+            )
         self.check_budget()
-        require(current_generations(self.pins), "retirement evidence changed")
+        for check in self.publication_checks:
+            check()
         self.now()
 
     def verify(self):
@@ -320,6 +305,8 @@ class _Cut:
             expect_plan_sha256=spec["plan_sha256"],
             check_current=self.check,
             deadline=self.deadline,
+            max_archive_bytes=self.max_archive_bytes,
+            retain_check=self.publication_checks.append,
         )
         self.check()
         require(
@@ -458,6 +445,11 @@ class _EvidenceAdapter:
                 "retirement evidence replaced between turns",
             )
             yield self.cut
+            # The operation journal may already have been renamed. Treat a
+            # changed mount during the directory sync as a lost reply and
+            # require a fresh reconciliation before reporting completion.
+            if self.cut.publication_checks:
+                self.cut.check()
         finally:
             self.cut = None
 

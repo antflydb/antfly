@@ -253,6 +253,12 @@ def _transfer_inventory(profile, work, digest, retiring):
     inventory = profile.root / "bundle-audit" / "inventory.json"
     expected = profile.retained_bundle
     assert digest_pinned(pin_file(inventory)) == expected["inventory_sha256"]
+    approved = read_verified_document(
+        pin_file(inventory.with_name("fleet-plan.json")),
+        expected["fleet_plan_sha256"],
+        "retained bundle approval changed",
+    )
+    (transfer,) = approved["scopes"]
     args = [
         inventory,
         "--antfly",
@@ -278,6 +284,7 @@ def _transfer_inventory(profile, work, digest, retiring):
         id="return",
         audit=AUDIT,
         scope=dict(repository_roots=[], directory_envelope_roots=[]),
+        retained_roots=transfer["retained_roots"],
         key_dependency_version=1,
         inventory=str(inventory),
         inventory_sha256=expected["inventory_sha256"],

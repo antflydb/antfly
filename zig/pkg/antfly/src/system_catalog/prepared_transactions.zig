@@ -16,6 +16,7 @@
 //! Metadata-owned external transaction identities and monotone phase changes.
 //! Native votes and immutable postimages remain in the existing data journals.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const A = std.mem.Allocator;
 pub const Principal = local.system_catalog_privileges.Principal;
@@ -716,7 +717,7 @@ fn replicationTargetKey(a: A, group: u64, target_digest: [32]u8) ![]u8 {
 pub fn readReplicationTarget(a: A, txn: anytype, group: u64, target_digest: [32]u8) !?ReplicationTarget {
     const raw = (try optional(txn, try replicationTargetKey(a, group, target_digest))) orelse return null;
     if (raw.len > 2048) return error.InvalidCatalogRecord;
-    const target = try std.json.parseFromSliceLeaky(ReplicationTarget, a, raw, .{});
+    const target = try record_reader.parseFromSliceLeaky(ReplicationTarget, a, raw, .{});
     try target.image.validate();
     if (!std.mem.eql(u8, &target.image.target_custody_digest, &target_digest)) return error.InvalidCatalogRecord;
     if (target.marker) |marker| if (std.mem.allEqual(u8, &marker, 0)) return error.InvalidCatalogRecord;
@@ -821,7 +822,7 @@ pub fn nextReplicationRecovery(a: A, txn: anytype, group: u64, after: ?[16]u8) !
         row = (try cursor.next()) orelse return null;
     if (!std.mem.startsWith(u8, row.key, family)) return null;
     if (row.value.len > 8192) return error.InvalidCatalogRecord;
-    const reference = try std.json.parseFromSliceLeaky(ReplicationReference, a, row.value, .{});
+    const reference = try record_reader.parseFromSliceLeaky(ReplicationReference, a, row.value, .{});
     try reference.validate();
     if (reference.owner != .logical_subscription or
         !std.mem.eql(u8, row.key, try replicationPendingKey(a, group, reference.txn_id))) return error.InvalidCatalogRecord;
@@ -831,7 +832,7 @@ pub fn nextReplicationRecovery(a: A, txn: anytype, group: u64, after: ?[16]u8) !
 pub fn readReplicationProgress(a: A, txn: anytype, group: u64, owner: @FieldType(ReplicationReference, "owner")) !?ReplicationProgress {
     const bytes = (try optional(txn, try replicationProgressKey(a, group, owner))) orelse return null;
     if (bytes.len > 16 * 1024) return error.InvalidCatalogRecord;
-    const progress = try std.json.parseFromSliceLeaky(ReplicationProgress, a, bytes, .{});
+    const progress = try record_reader.parseFromSliceLeaky(ReplicationProgress, a, bytes, .{});
     if (progress.birth == 0 or std.mem.allEqual(u8, &progress.origin, 0) or
         (progress.last_acknowledged == null) != (progress.ack_roster_digest == null)) return error.InvalidCatalogRecord;
     if (progress.snapshot_boundary) |boundary| {
@@ -1615,7 +1616,7 @@ pub fn observeCatalog(a: A, txn: anytype, group: u64, identity: Identity) !Obser
     var job_key: [128]u8 = undefined;
     const encoded_job = (try optional(txn, try staging.jobKey(&job_key, group, participant.staging_id))) orelse return error.CatalogPublicationProofPending;
     if (encoded_job.len > staging.max_encoded_bytes) return error.InvalidCatalogRecord;
-    const job = try std.json.parseFromSliceLeaky(staging.Job, a, encoded_job, .{});
+    const job = try record_reader.parseFromSliceLeaky(staging.Job, a, encoded_job, .{});
     const binding = job.plan.catalog_binding orelse return error.InvalidCatalogMutation;
     if (!std.mem.eql(u8, &job.plan.id, &participant.staging_id) or
         !std.mem.eql(u8, &job.plan_digest, &participant.plan_digest) or
@@ -1625,7 +1626,7 @@ pub fn observeCatalog(a: A, txn: anytype, group: u64, identity: Identity) !Obser
     var progress_key: [128]u8 = undefined;
     const encoded_progress = (try optional(txn, try staging.progressKey(&progress_key, group, participant.staging_id))) orelse return error.CatalogPublicationProofPending;
     if (encoded_progress.len > staging.max_encoded_bytes) return error.InvalidCatalogRecord;
-    const progress = try std.json.parseFromSliceLeaky(staging.Progress, a, encoded_progress, .{});
+    const progress = try record_reader.parseFromSliceLeaky(staging.Progress, a, encoded_progress, .{});
     if (progress.revision < job.revision or progress.reservation_rejection != null) return error.InvalidCatalogRecord;
     return .{ .job = job, .progress = progress, .binding = binding };
 }
@@ -1649,11 +1650,11 @@ pub fn catalogReservationAuthority(a: A, txn: anytype, group: u64, reservation_p
         sql: ?struct { database: []const u8, catalog_generations: Pending = .{} } = null,
         external_preparation: ?[]const u8 = null,
     };
-    const header = try std.json.parseFromSliceLeaky(Header, a, raw, .{ .ignore_unknown_fields = true });
+    const header = try record_reader.parseFromSliceLeaky(Header, a, raw, .{ .ignore_unknown_fields = true });
     const session = header.sql orelse return error.InvalidTransactionSessionRecord;
     const seal_bytes = header.external_preparation orelse return error.InvalidTransactionSessionRecord;
     if (seal_bytes.len > max_bytes) return error.InvalidTransactionSessionRecord;
-    const seal = try std.json.parseFromSliceLeaky(@import("../api/transactions.zig").ExternalPreparationSeal, a, seal_bytes, .{});
+    const seal = try record_reader.parseFromSliceLeaky(@import("../api/transactions.zig").ExternalPreparationSeal, a, seal_bytes, .{});
     const participant = seal.identity.catalog_participant orelse return error.InvalidCatalogMutation;
     try binding.requireIdentity(a, group, seal.identity, participant);
     const identity_session = seal.identity.session orelse return error.InvalidTransactionSessionRecord;
@@ -1691,14 +1692,14 @@ fn catalogAdmissionReservation(a: A, txn: anytype, group: u64, request: Mutation
     defer a.free(key);
     const raw = (try optional(txn, key)) orelse return error.CatalogPublicationProofPending;
     const Header = struct { execution_plan: ?[]const u8 = null, external_preparation: ?[]const u8 = null };
-    const header = try std.json.parseFromSliceLeaky(Header, a, raw, .{ .ignore_unknown_fields = true });
+    const header = try record_reader.parseFromSliceLeaky(Header, a, raw, .{ .ignore_unknown_fields = true });
     const encoded = header.execution_plan orelse return error.CatalogPublicationProofPending;
     const retained = header.external_preparation orelse return error.CatalogPublicationProofPending;
-    const seal = try std.json.parseFromSliceLeaky(@import("../api/transactions.zig").ExternalPreparationSeal, a, retained, .{});
+    const seal = try record_reader.parseFromSliceLeaky(@import("../api/transactions.zig").ExternalPreparationSeal, a, retained, .{});
     if (!std.mem.eql(u8, &try commandDigest(a, request), &try commandDigest(a, try seal.admissionRequest())))
         return error.ExternalTransactionDecisionChanged;
     if (!std.mem.eql(u8, &try planDigest(encoded), &identity.plan_digest)) return error.ExternalTransactionDecisionChanged;
-    const input = try std.json.parseFromSliceLeaky(struct { catalog: stages.Plan }, a, encoded, .{ .ignore_unknown_fields = true });
+    const input = try record_reader.parseFromSliceLeaky(struct { catalog: stages.Plan }, a, encoded, .{ .ignore_unknown_fields = true });
     const catalog = input.catalog;
     const binding = catalog.catalog_binding orelse return error.InvalidCatalogMutation;
     try binding.requireIdentity(a, group, identity, participant);
@@ -2302,7 +2303,7 @@ pub const GraphReceipt = struct {
 
 pub fn readGraphReceipt(a: A, txn: anytype, group: u64, id: [16]u8) !?GraphReceipt {
     const bytes = (try optional(txn, try graphReceiptKey(a, group, id))) orelse return null;
-    const receipt = try std.json.parseFromSliceLeaky(GraphReceipt, a, bytes, .{ .allocate = .alloc_always });
+    const receipt = try record_reader.parseFromSliceLeaky(GraphReceipt, a, bytes, .{ .allocate = .alloc_always });
     try receipt.validate();
     if (!std.mem.eql(u8, &receipt.owner.operation_id, &id)) return error.InvalidCatalogRecord;
     return receipt;
@@ -2354,7 +2355,7 @@ pub fn tableCount(a: A, txn: anytype, group: u64, id: u64) !u64 {
 pub fn readOperation(a: A, txn: anytype, group: u64, id: [16]u8) !?Record {
     const bytes = (try optional(txn, try operationKey(a, group, id))) orelse return null;
     if (bytes.len > max_bytes) return error.InvalidCatalogRecord;
-    const record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
     try record.validate(a);
     if (!std.mem.eql(u8, &record.identity.operation_id, &id) or record.phase == .retired) return error.InvalidCatalogRecord;
     const work = try optional(txn, try workKey(a, group, id));
@@ -3016,7 +3017,7 @@ fn writeReceipt(a: A, group: u64, receipt: Receipt, initial: bool, writes: *std.
 pub fn readReceipt(a: A, txn: anytype, group: u64, id: [16]u8) !?Receipt {
     const bytes = (try optional(txn, try receiptKey(a, group, id))) orelse return null;
     if (bytes.len > 4096) return error.InvalidCatalogRecord;
-    const receipt = try std.json.parseFromSliceLeaky(Receipt, a, bytes, .{ .allocate = .alloc_always });
+    const receipt = try record_reader.parseFromSliceLeaky(Receipt, a, bytes, .{ .allocate = .alloc_always });
     try receipt.validate();
     if (!std.mem.eql(u8, &receipt.owner.operation_id, &id)) return error.InvalidCatalogRecord;
     const node = (try optional(txn, try receiptNodeKey(a, group, receipt.session.owner_node_id, id))) orelse return error.InvalidCatalogRecord;

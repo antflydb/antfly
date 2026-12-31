@@ -49,11 +49,13 @@ pub const Implementation = struct {
 
     pub fn deinit(self: *@This()) void {
         if (self.indexes) |*indexes| indexes.deinit();
-        self.read.abort();
         if (self.text) |text| text.deinit();
         for (self.graphs) |*graph| graph.deinit();
         if (self.graph_allocator) |alloc| alloc.free(self.graphs);
         if (self.row_policy_lease) |*lease| lease.release();
+        // Keep the storage mount and its key dependencies through graph
+        // owner release, which may reclaim the last retired generation.
+        self.read.abort();
         self.* = undefined;
     }
 };

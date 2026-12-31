@@ -1,0 +1,116 @@
+name: Zig JSON wire measurements
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/zig-json-wire.yml'
+      - 'zig/build_support/json_wire.build.zig'
+      - 'zig/build_support/openapi.zig'
+      - 'zig/build_support/build.zig.zon'
+      - 'zig/lib/json/bench/*.zig'
+      - 'zig/pkg/antfly-embedded/src/common/stable_sort.zig'
+      - 'zig/pkg/antfly-embedded/src/common/string_pointer_map.zig'
+      - 'zig/lib/json/src/record_layout.zig'
+      - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/*.zig'
+      - 'zig/pkg/antfly-server-api/src/openapi/generated/antfly_public_server_openapi/*.zig'
+      - 'zig/pkg/antfly-embedded/src/openapi/generated/antfly_public_openapi/*.zig'
+      - 'zig/lib/json/src/internal_wire.zig'
+      - 'zig/lib/json/src/mod.zig'
+      - 'zig/lib/json/src/simd_*.zig'
+      - 'zig/lib/json/src/wire_probe.zig'
+      - 'zig/lib/openapi/src/codegen_types.zig'
+      - 'zig/lib/openapi/src/codegen_client.zig'
+      - 'zig/lib/openapi/src/codegen_server.zig'
+      - 'zig/lib/openapi/src/client_helpers.zig.txt'
+      - 'zig/lib/openapi/src/client_record_response.zig.txt'
+      - 'zig/lib/openapi/src/object_reader.zig.txt'
+      - 'zig/lib/openapi/src/object_writer.zig.txt'
+      - 'zig/lib/openapi/src/object_value_reader.zig.txt'
+      - 'zig/tools/measure_json_wire.py'
+      - 'zig/tools/attribute_json_wire.py'
+      - 'zig/tools/test_measure_json_wire.py'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Git commit for the reference generated writers
+        required: true
+      previous:
+        description: Compatible shared reader revision for paired timing
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '64' }}
+      - uses: ./.github/actions/load-toolchain-policy
+        id: toolchain
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/${{ steps.toolchain.outputs.zig_nixpkgs_revision }}.tar.gz
+      - name: Install pinned Zig
+        env:
+          ZIG_NIX_ATTRIBUTE: ${{ steps.toolchain.outputs.zig_nix_attribute }}
+          ZIG_VERSION: ${{ steps.toolchain.outputs.zig_version }}
+        run: |
+          zig_path="$(nix-build '<nixpkgs>' -A "$ZIG_NIX_ATTRIBUTE" --no-out-link)"
+          test "$("$zig_path/bin/zig" version)" = "$ZIG_VERSION"
+          echo "$zig_path/bin" >> "$GITHUB_PATH"
+      - name: Test native JSON readers
+        working-directory: zig
+        run: python3 tools/run_bounded_zig_build.py -- build --build-file build_support/json_wire.build.zig --cache-dir "$PWD/.zig-cache" --prefix "$PWD/zig-out" test --summary all
+      - name: Test measurement budgets
+        run: python3 zig/tools/test_measure_json_wire.py
+      - name: Measure isolated JSON units
+        env:
+          PREVIOUS: ${{ inputs.previous }}
+          # Match the actual merge checkout even if main moved after the event.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || inputs.baseline }}
+        run: |
+          flags=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            flags+=(--quick)
+            # Prefer the base branch. During initial rollout the compatible
+            # endpoint probe exists only in the PR's own history.
+            probe=zig/lib/json/src/wire_probe.zig
+            if git grep -q 'pub const openApi =' "$BASE" -- "$probe"; then
+              PREVIOUS="$BASE"
+            else
+              # Last compatible reader before the generated response changes.
+              # Editing the timing harness must not advance its own reference.
+              PREVIOUS=d3144a713b85c9388deb3cb4c3c3e0a142123fc8
+              git grep -q 'pub const openApi =' "$PREVIOUS" -- "$probe"
+            fi
+          fi
+          if [[ -n "$PREVIOUS" ]]; then flags+=(--previous "$PREVIOUS"); fi
+          failed=0
+          python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --rounds 31 --budgets --summary "$GITHUB_STEP_SUMMARY" || failed=1
+          if [[ -n "$PREVIOUS" ]]; then
+            for side in client server populated; do
+              python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --operation "$side" --handlers --rounds 31 --budgets --summary "$GITHUB_STEP_SUMMARY" || failed=1
+            done
+          fi
+          exit "$failed"
+        shell: bash
+      - name: Compare internal request codecs
+        if: ${{ !cancelled() }}
+        run: python3 zig/tools/measure_json_wire.py HEAD --operation internal --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
+      - name: Compare nested collection readers
+        if: ${{ !cancelled() }}
+        run: python3 zig/tools/measure_json_wire.py HEAD --operation collections --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
+      - name: Compare placement maps and stable sorting
+        if: ${{ !cancelled() }}
+        run: python3 zig/tools/measure_json_wire.py HEAD --operation structures --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
+      - name: Compare cache maps and replication envelope writers
+        if: ${{ !cancelled() }}
+        run: python3 zig/tools/measure_json_wire.py HEAD --operation cache-wire --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
+      - name: Rank isolated Debug units and their largest symbol families
+        if: ${{ !cancelled() }}
+        run: python3 zig/tools/attribute_json_wire.py --rank-units --reader handler --top 8

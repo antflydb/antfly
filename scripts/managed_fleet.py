@@ -17,7 +17,6 @@
 
 import argparse
 import fcntl
-import json
 import os
 import stat
 from dataclasses import dataclass
@@ -25,7 +24,7 @@ from pathlib import Path
 
 from managed_lifecycle import read_secret
 from recovery.authority import digest_pinned, managed_inputs, pin_file, read_document
-from recovery import lifecycle, managed
+from recovery import lifecycle, managed, operation_control
 from recovery.evidence import canonical_json_sha256
 from recovery.generations import current_generations, recovery_generation
 
@@ -103,8 +102,21 @@ class Member:
 
 
 def roster(path, state, observed, targets, *, deadline=None):
+    # The coordinator retains every decoded plan, mount option and member
+    # receipt at the same time. A shared file can therefore occupy memory
+    # more than once, even though we hash its generation only once.
+    remaining = operation_control.metadata_limit()
+
+    def reserve_metadata(size):
+        nonlocal remaining
+        if remaining is not None:
+            if size > remaining:
+                raise ValueError("managed fleet metadata exceeds memory budget")
+            remaining -= size
+
     def plan_document(source):
         pins = pin_file(source)
+        reserve_metadata(pins[-1][1][2])
         observed.append(pins[0])
         targets.extend(pins[1:])
         return read_document(pins)
@@ -119,6 +131,7 @@ def roster(path, state, observed, targets, *, deadline=None):
         or not spec["members"]
     ):
         raise ValueError("invalid managed fleet plan")
+    reserve_metadata(len(spec["members"]) * lifecycle.MAX_CHECKPOINT_BYTES)
     members = []
     identities = set()
     roots = set()
@@ -138,6 +151,7 @@ def roster(path, state, observed, targets, *, deadline=None):
         plan_path = base / row["plan"]
         plan = plan_document(plan_path)
         kind = lifecycle._validate(plan)
+        lifecycle.check_plan_limits(plan, operation_control.current())
         store = managed.StorePin(
             base / row["directory"],
             owner,
@@ -166,6 +180,7 @@ def roster(path, state, observed, targets, *, deadline=None):
                 operator_secret=base / row["operator_secret"],
             ),
             resolved_targets=targets,
+            reserve_metadata=reserve_metadata,
         )
         read_secret(operator)
         observed.extend(inputs)
@@ -196,13 +211,22 @@ def _check_pending(progress, member, receipt=None):
     if receipt is None:
         receipt = member.progress()
     if member.plan["operation"] == "migrate":
-        valid = (
-            receipt["phase"] in ("staged", "complete")
-            and receipt["file_id"] == progress["pending_file_id"]
-            and receipt["staged_file_sha256"] == progress["pending_file_sha256"]
-            and receipt["table_id"] == progress["pending_table_id"]
-            and receipt["stage_id"] == progress["pending_stage_id"]
-            and receipt["rows"] == progress["pending_rows"]
+        if progress.get("pending_copying") is True:
+            # A lost member receipt can lead the coordinator by one page,
+            # including the exact stage or its cancellation.
+            valid = (
+                receipt["phase"] in ("copying", "staged", "cancelling", "cancelled")
+                and receipt.get("rows", 0) >= progress["pending_rows"]
+            )
+        else:
+            valid = (
+                receipt["phase"] in ("staged", "complete")
+                and receipt["staged_file_sha256"] == progress["pending_file_sha256"]
+                and receipt["rows"] == progress["pending_rows"]
+            )
+        valid = valid and all(
+            receipt[field] == progress["pending_" + field]
+            for field in ("table_id", "stage_id", "file_id")
         )
     else:
         valid = (
@@ -324,7 +348,7 @@ def _admit_members(members, progress, *, cancel):
     return pins, receipts
 
 
-def run(argv=None, *, before_reclaim=None):
+def run(argv=None, *, before_reclaim=None, encoded=False):
     """Advance a fenced offline fleet or verify its saved progress.
 
     Operators can require a live quorum or lease check by supplying
@@ -369,12 +393,21 @@ def run(argv=None, *, before_reclaim=None):
         help="cold-check existing receipts at this fleet phase without advancing any member",
     )
     lifecycle.add_timeout_argument(parser)
+    operation_control.add_limits(parser)
     args = parser.parse_args(argv)
-    deadline = lifecycle.operation_deadline(args)
     if args.verify_phase and args.dry_run:
         parser.error(
             "--verify-phase opens stores and cannot be combined with --dry-run"
         )
+    with operation_control.offline(
+        args, deadline=lifecycle.operation_deadline(args)
+    ) as budget:
+        report = _run(args, budget, before_reclaim)
+        return operation_control.encode_report(report) if encoded else report
+
+
+def _run(args, budget, before_reclaim):
+    deadline = budget.deadline
     state = args.state_dir.resolve(strict=True)
     control = state / "fleet.json"
     operator_pins = pin_file(args.operator_secret_file)
@@ -427,9 +460,13 @@ def run(argv=None, *, before_reclaim=None):
         if not current_generations(observed):
             raise ValueError("fleet authority changed during rollout")
         occupied = set()
+        cold_bytes = 0
         for member in members:
             lifecycle.check_deadline(deadline)
             member.store.check(occupied)
+            cold_bytes += lifecycle.managed_cold_bytes(member.store, member.plan) or 0
+        if cold_bytes > budget.max_bytes and not args.cancel:
+            raise ValueError("managed fleet exceeds byte limit")
         if not state_mounts.isdisjoint(occupied):
             raise ValueError("keep fleet state separate from stores")
         lifecycle.check_fleet_directory(state, state_info)
@@ -532,6 +569,7 @@ def run(argv=None, *, before_reclaim=None):
 
         def check_sources(remaining, *, retry=None):
             nonlocal deferred_source
+            total = 0
             for member in remaining:
                 try:
                     pins = pin_file(Path(member.plan["source"]))
@@ -545,6 +583,10 @@ def run(argv=None, *, before_reclaim=None):
                     deferred_source = member
                     continue
                 observed.extend(pins)
+                lifecycle.check_source_size(pins, budget)
+                total += pins[-1][1][2]
+                if total > budget.max_bytes:
+                    raise ValueError("fleet migration sources exceed byte limit")
                 digest = digest_pinned(pins, deadline=deadline)
                 if digest != member.plan["source_sha256"]:
                     raise ValueError("fleet migration source changed")
@@ -617,7 +659,7 @@ def run(argv=None, *, before_reclaim=None):
             # cancellation between members without a native copy to discard.
             # Staged copies and cancellation never need the plaintext again.
             staged = current is not None and current["phase"] in {"staged", "complete"}
-            retry = current is not None and current["phase"] == "planned"
+            retry = current is not None and current["phase"] in ("planned", "copying")
             stop = None if phase == "planned" or args.dry_run else cursor + 1
             check_sources(
                 members[cursor + int(staged) : stop],
@@ -742,7 +784,10 @@ def run(argv=None, *, before_reclaim=None):
                 updated["pending_rows"] = step["rows"]
                 updated["pending_file_id"] = step["file_id"]
                 if kind == "migrate":
-                    updated["pending_file_sha256"] = step["staged_file_sha256"]
+                    if step["phase"] == "copying":
+                        updated["pending_copying"] = True
+                    else:
+                        updated["pending_file_sha256"] = step["staged_file_sha256"]
                     updated["pending_table_id"] = step["table_id"]
                     updated["pending_stage_id"] = step["stage_id"]
             if phase == "cancelled" and kind != "retire":
@@ -790,9 +835,32 @@ def run(argv=None, *, before_reclaim=None):
             if cursor and not progress.get("pending"):
                 members[cursor - 1].verify(terminal, check_roster)
                 check_roster()
-            receipt = members[cursor].step(
-                check_current=check_roster, checkpoint_pin=active
+            if (
+                kind == "migrate"
+                and current is not None
+                and current["phase"] in ("copying", "staged")
+                and (
+                    not progress.get("pending")
+                    or progress.get("pending_copying") is True
+                    and (
+                        current["rows"] > progress["pending_rows"]
+                        or current["phase"] == "staged"
+                    )
+                )
+            ):
+                # A member can commit the next page or seal its final
+                # stage before the coordinator receives the reply. Credit
+                # only that authenticated change before another writer.
+                with lifecycle.admit_checkpoint_set(child, info, dry_run=False):
+                    return publish("running", cursor, current)
+            retained = sum(
+                lifecycle.managed_cold_bytes(peer.store, peer.plan) or 0
+                for peer in members[:cursor]
             )
+            with budget.after_reserving(retained):
+                receipt = members[cursor].step(
+                    check_current=check_roster, checkpoint_pin=active
+                )
             if receipt["phase"] == "cancelled":
                 verify_published_prefix()
                 return publish("cancelled", cursor, receipt)
@@ -889,4 +957,4 @@ def run(argv=None, *, before_reclaim=None):
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(), sort_keys=True))
+    print(run(encoded=True))

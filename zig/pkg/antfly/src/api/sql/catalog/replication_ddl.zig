@@ -15,6 +15,7 @@
 
 //! Authenticated SQL admission for native replication definitions.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const ordinary = @import("ordinary_catalog.zig");
@@ -62,7 +63,7 @@ fn members(root: *Adapter, a: std.mem.Allocator, names: []const ast.Name, cut: i
         const end = @min(offset + 128, targets.items.len);
         const query: domain.ResolveMany = .{ .relations = targets.items[offset..end], .expected_revision = cut.revision, .expected_relation_epoch = epoch };
         const bytes = try root.server.source.systemCatalog(a, root.context, .{ .resolve_many = query });
-        const found = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const found = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         try found.validateRelations(query);
         if (found.revision != cut.revision) return error.CatalogGenerationChanged;
         epoch = found.relation_epoch;
@@ -95,7 +96,7 @@ pub fn databaseId(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIden
         .table_id = 0,
     });
     const bytes = try server.source.systemCatalog(a, context, .{ .read = .{ .kind = .database, .name = database } });
-    const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{});
+    const state = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{});
     return (state.find(.database, 0, database) orelse return error.DatabaseNotFound).id;
 }
 
@@ -191,7 +192,7 @@ fn executePublication(root: *Adapter, allocators: catalog.DdlAllocators, ddl: as
     var private = root.context;
     private.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, private, .{ .sql_publication_capture_work = .{ .ddl = .{ .database = root.database, .name = ddl.name.table } } });
-    const cut = try std.json.parseFromSliceLeaky(installation.DdlView, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(installation.DdlView, a, bytes, .{ .allocate = .alloc_always });
     if (root.ddl_guard) |guard| {
         const bound = try guard.objects(a);
         if (bound.parent_id != cut.database_id) return error.CatalogGenerationChanged;

@@ -228,8 +228,15 @@ Batches stop for cold rejoin or approval. Check the exit status and JSON
 
 The CLI handles SIGINT and SIGTERM at the next safe boundary. A process
 waiting for a streamed plan checks at least every 250 ms while polling.
-An adapter already writing a batch can finish its write. If you receive
-`interrupted` or lose the response, read `status` with the same plan. Retry
+The controller can stop a read-only child during archive preflight,
+replica restore verification or stopped-voter inspection. It rechecks
+the same deadline between managed inventory calls, after syncing the
+temporary checkpoint and between batches of retained-copy checks.
+
+An adapter already writing a batch keeps its lease until the command
+finishes or reaches its hard deadline. Stopping a verification read does
+not undo an earlier write. If you receive `interrupted`, reach the
+deadline or lose the response, read `status` with the same plan. Retry
 a claimed turn under its original operation ID and use the returned
 checkpoint for `--if-match`. The adapter reacquires admission and reconciles
 any saved dispatch before advancing. A signal alone sets no persistent

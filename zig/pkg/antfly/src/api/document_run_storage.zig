@@ -16,6 +16,7 @@
 //! Document run payloads use the existing artifact backend and scoped upload
 //! inventory. A separate durable job namespace owns leases and reachability.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const runs = @import("antfly_readers").document_runs;
 const jobs = @import("research_jobs.zig");
 const artifacts = @import("../serverless/artifacts/store.zig");
@@ -93,7 +94,7 @@ pub const Context = struct {
         const self: *Context = @ptrCast(@alignCast(raw));
         try self.cancellation.check();
         const record = (try self.metadata.load(a, id, owner)) orelse return null;
-        const run = try std.json.parseFromSliceLeaky(runs.Record, a, record.request, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        const run = try record_reader.parseFromSliceLeaky(runs.Record, a, record.request, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         if (run.artifact_namespace) |identity| {
             const configured = self.artifacts.namespace_identity orelse return error.DocumentModelRevisionMismatch;
             if (!std.mem.eql(u8, &identity, &configured)) return error.DocumentModelRevisionMismatch;

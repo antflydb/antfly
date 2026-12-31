@@ -21,6 +21,8 @@
 //!   - Edge value: [weight:f64 LE][created_at:u64 LE][updated_at:u64 LE][metadata_json]
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
@@ -128,7 +130,7 @@ pub const EdgeScanCursor = struct {
             physical_resume_key: ?[]u8 = null,
             physical_resume_key_hex: ?[]const u8 = null,
         };
-        const wire = try std.json.innerParse(Wire, alloc, source, options);
+        const wire = try record_reader.innerParse(Wire, alloc, source, options);
         var result: EdgeScanCursor = .{ .edge_id = wire.edge_id, .owner_document = wire.owner_document, .direction = wire.direction, .type_index = wire.type_index, .edge_type = wire.edge_type, .adjacent_key = wire.adjacent_key, .at_phase_start = wire.at_phase_start, .physical_resume_key = wire.physical_resume_key, .read_generation = wire.read_generation, .reverse_generation = wire.reverse_generation, .owner_generation = wire.owner_generation, .ownership_fingerprint = wire.ownership_fingerprint };
         if (wire.physical_resume_key_hex) |hex| {
             if (wire.physical_resume_key != null or hex.len % 2 != 0) return error.UnexpectedToken;
@@ -913,8 +915,8 @@ pub const GraphIndexOptions = struct {
     /// Optional host-owned pool; must outlive the index. Null uses the shared
     /// process pool, not a separate allowance for each graph index.
     sealed_vector_budget: ?*@import("sealed_vector_cache.zig").Budget = null,
-    rebuild_root_path: ?[]const u8 = null,
-    rebuild_owner_generation: u64 = 0,
+    /// Durable cursor authority comes from the same mounted catalog as the edges.
+    rebuild_state: ?backfill_state_mod.RebuildState = null,
     algebraic_semiring_traversal: bool = false,
     ttl_duration_ns: u64 = 0,
 };
@@ -1231,7 +1233,6 @@ pub const GraphIndex = struct {
     borrowed_owner: ?*GraphIndex = null,
     retained_stores: ?*RetainedStores = null,
     directory_scopes: ?*DirectoryScopes = null,
-    directory_parent: ?*const lsm_backend.WalProtection = null,
     /// Explicit small-page injection for recovery fixtures; production uses
     /// byte/work-bounded checkpoints with 4096-unit scheduling ranges.
     test_partition_target_units: ?usize = null,
@@ -1259,9 +1260,7 @@ pub const GraphIndex = struct {
     reverse_owner: ReverseStoreOwner,
     edge_type_configs: []const EdgeTypeConfig,
     metric_configs: []const GraphMetricConfig,
-    rebuild_root_path: ?[]u8,
-    rebuild_storage: ?lsm_backend.Storage,
-    rebuild_owner_generation: u64,
+    rebuild_state: ?backfill_state_mod.RebuildState,
     algebraic_semiring_traversal: bool,
     ttl_duration_ns: u64,
     contributor_ordering_enabled: std.atomic.Value(bool) = .init(false),
@@ -1607,6 +1606,7 @@ pub const GraphIndex = struct {
             return self.getPageDirected(alloc, key, edge_types, self.context.direction, cursor, limits, now_ns);
         }
         pub fn getPageDirected(self: *@This(), alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: EdgeDirection, cursor: ?EdgeScanCursor, limits: EdgePageLimits, now_ns: u64) !EdgePage {
+            try self.context.requireDirection(direction);
             if (cursor) |continuation| try self.context.validateContinuation(continuation);
             var page = try getEdgesByTypesPageInRead(&self.context.definition, alloc, key, edge_types, direction, cursor, limits, now_ns, null, &self.context.reads, true);
             if (page.next_cursor) |*continuation| self.context.bindContinuation(continuation);
@@ -1773,23 +1773,27 @@ pub const GraphIndex = struct {
         pub fn scanAt(self: *@This(), key: []const u8, kinds: []const []const u8, direction: EdgeDirection, now_ns: u64) !NativeEdgeScan {
             try self.requireDirection(direction);
             const child = try self.fork();
-            var scan: NativeEdgeScan = .{
-                .definition = self.definition,
+            return .{
+                .source = .{ .captured = child.definition },
                 .key = key,
                 .kinds = kinds,
                 .direction = direction,
                 .phase = firstScanDirection(direction),
                 .now_ns = now_ns,
+                .outgoing = child.reads.outgoing,
+                .incoming = child.reads.incoming,
             };
-            scan.outgoing = child.reads.outgoing;
-            scan.incoming = child.reads.incoming;
-            scan.started = true;
-            return scan;
         }
 
         pub fn collectAt(self: *@This(), alloc: Allocator, key: []const u8, kind: []const u8, direction: EdgeDirection, now_ns: u64) ![]Edge {
             try self.requireDirection(direction);
-            return self.boundedAt(alloc, key, if (kind.len == 0) &.{} else &.{kind}, direction, std.math.maxInt(usize), std.math.maxInt(usize), now_ns);
+            var results = std.ArrayListUnmanaged(Edge).empty;
+            errdefer {
+                for (results.items) |edge| freeEdge(alloc, edge);
+                results.deinit(alloc);
+            }
+            try collectEdgesInRead(self, alloc, &results, key, kind, direction, now_ns);
+            return results.toOwnedSlice(alloc);
         }
 
         pub fn boundedAt(self: *@This(), alloc: Allocator, key: []const u8, kinds: []const []const u8, direction: EdgeDirection, count: usize, bytes: usize, now_ns: u64) ![]Edge {
@@ -1828,7 +1832,7 @@ pub const GraphIndex = struct {
     pub fn beginEdgeReadContextWithProof(self: *GraphIndex, direction: EdgeDirection) !EdgeReadContext {
         var context = try self.captureEdgeRead(direction, true);
         errdefer context.deinit();
-        const key = try outgoingReadGenerationKeyAlloc(self.alloc, self.index_name);
+        const key = try outgoingReadGenerationKeyAlloc(self.alloc, context.definition.index_name);
         defer self.alloc.free(key);
         const raw = context.reads.outgoing.?.get(key) catch |err| {
             if (err == error.NotFound) return context;
@@ -1875,7 +1879,12 @@ pub const GraphIndex = struct {
         if (proof or direction != .out or needsContributorSelection(definition)) {
             reads.incoming = if (self.ownership_handoff) |handoff| try handoff.reverse.forkRead() else try self.beginOwnershipRead(true);
         }
-        return .{ .definition = definition, .direction = direction, .reads = reads, .owner_generation = self.rebuild_owner_generation };
+        return .{
+            .definition = definition,
+            .direction = direction,
+            .reads = reads,
+            .owner_generation = if (self.rebuild_state) |state| state.owner_generation.? else 0,
+        };
     }
 
     fn startOwnershipHandoff(self: *GraphIndex, handoff: *OwnershipHandoff) !void {
@@ -2100,7 +2109,7 @@ pub const GraphIndex = struct {
         const indexed = try self.alloc.alloc(IndexedReadKey, keys.len);
         defer self.alloc.free(indexed);
         for (keys, 0..) |key, i| indexed[i] = .{ .original_index = i, .key = key };
-        std.mem.sort(IndexedReadKey, indexed, {}, IndexedReadKey.lessThan);
+        stable_sort.sort(IndexedReadKey, indexed, {}, IndexedReadKey.lessThan);
 
         const sorted_keys = try self.alloc.alloc([]const u8, keys.len);
         defer self.alloc.free(sorted_keys);
@@ -7321,6 +7330,7 @@ pub const GraphIndex = struct {
     pub fn openCatalogProjection(alloc: Allocator, outgoing_path: [*:0]const u8, reverse_path: [*:0]const u8, index_name: []const u8, opts: GraphIndexOptions) !GraphIndex {
         try validateGraphMetricEdgeFilters(opts.edge_type_configs, opts.metric_configs);
 
+        if (opts.rebuild_state) |state| try state.requireIndexOwner(opts.directory_parent, index_name, "graph");
         const scopes = try DirectoryScopes.create(alloc, index_name, opts);
         errdefer if (scopes) |keys| keys.destroy(alloc);
         var outgoing_store = try openEdgeStore(alloc, outgoing_path, opts, if (scopes) |keys| &keys.forward else null);
@@ -7345,16 +7355,17 @@ pub const GraphIndex = struct {
             .outgoing_store = outgoing_store.store,
             .outgoing_owner = outgoing_store.owner,
             .directory_scopes = scopes,
-            .directory_parent = opts.directory_parent,
             .reverse_store = reverse_store.store,
             .reverse_owner = reverse_store.owner,
             .edge_type_configs = opts.edge_type_configs,
             .metric_configs = opts.metric_configs,
             .clock = opts.clock,
             .sealed_vectors = if (opts.sealed_vector_budget) |budget| .{ .budget = budget } else .{},
-            .rebuild_root_path = if (opts.rebuild_root_path) |path| try alloc.dupe(u8, path) else null,
-            .rebuild_storage = opts.reverse_lsm_storage,
-            .rebuild_owner_generation = opts.rebuild_owner_generation,
+            .rebuild_state = if (opts.rebuild_state) |state| blk: {
+                var owned = state;
+                owned.root_path = try alloc.dupe(u8, state.root_path);
+                break :blk owned;
+            } else null,
             .algebraic_semiring_traversal = opts.algebraic_semiring_traversal,
             .ttl_duration_ns = opts.ttl_duration_ns,
             .edge_count = loaded_stats.edge_count,
@@ -7367,7 +7378,7 @@ pub const GraphIndex = struct {
             .algebraic_traversal_fallback_count = 0,
             .algebraic_traversal_result_node_count = 0,
         };
-        errdefer if (result.rebuild_root_path) |path| alloc.free(path);
+        errdefer if (result.rebuild_state) |state| alloc.free(state.root_path);
         errdefer if (result.ownership_fence) |scope| alloc.free(scope);
         {
             var read = try result.reverse_store.beginRead();
@@ -7508,7 +7519,7 @@ pub const GraphIndex = struct {
         if (self.ownership_fence) |scope| self.alloc.free(scope);
         self.sealed_vectors.deinit(self.alloc);
         self.retireBackingStores(false);
-        if (self.rebuild_root_path) |path| self.alloc.free(path);
+        if (self.rebuild_state) |state| self.alloc.free(state.root_path);
         self.* = undefined;
     }
 
@@ -7517,7 +7528,7 @@ pub const GraphIndex = struct {
         if (self.ownership_fence) |scope| self.alloc.free(scope);
         self.sealed_vectors.deinit(self.alloc);
         self.retireBackingStores(true);
-        if (self.rebuild_root_path) |path| self.alloc.free(path);
+        if (self.rebuild_state) |state| self.alloc.free(state.root_path);
         self.* = undefined;
     }
 
@@ -8894,7 +8905,7 @@ pub const GraphIndex = struct {
             updates[count] = .{ .key = try graphNodeRefKeyAlloc(self.alloc, entry.key_ptr.*), .delta = entry.value_ptr.* };
             count += 1;
         }
-        std.mem.sort(Update, updates[0..count], {}, struct {
+        stable_sort.sort(Update, updates[0..count], {}, struct {
             fn less(_: void, a: Update, b: Update) bool {
                 return std.mem.order(u8, a.key, b.key) == .lt;
             }
@@ -8941,11 +8952,7 @@ pub const GraphIndex = struct {
         defer self.alloc.free(keys);
         var iterator = mutations.keyIterator();
         for (keys) |*key| key.* = iterator.next().?.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(keys);
         var present: [256]bool = undefined;
         var offset: usize = 0;
         while (offset < keys.len) {
@@ -9080,32 +9087,32 @@ pub const GraphIndex = struct {
     }
 
     fn collectEdges(self: *GraphIndex, alloc: Allocator, key: []const u8, edge_type: []const u8, direction: EdgeDirection, now_ns: ?u64) ![]Edge {
-        var reads = try self.beginReadEdgeTxns(direction);
-        defer reads.deinit();
-        return self.collectEdgesInRead(alloc, key, edge_type, direction, now_ns, &reads);
-    }
-
-    fn collectEdgesInRead(self: *GraphIndex, alloc: Allocator, key: []const u8, edge_type: []const u8, direction: EdgeDirection, now_ns: ?u64, reads: *OwnershipReads) ![]Edge {
+        var context = try self.beginEdgeReadContext(direction);
+        defer context.deinit();
+        if (now_ns) |now| return context.collectAt(alloc, key, edge_type, direction, now);
         var results = std.ArrayListUnmanaged(Edge).empty;
         errdefer {
             for (results.items) |e| freeEdge(alloc, e);
             results.deinit(alloc);
         }
-
+        try collectEdgesInRead(&context, alloc, &results, key, edge_type, direction, null);
         if (direction == .out or direction == .both) {
-            try self.scanOutgoingEdges(alloc, &reads.outgoing.?, &results, key, edge_type, now_ns);
+            const outgoing = &context.reads.outgoing.?;
+            try self.appendPendingDocClearEdges(alloc, outgoing, &results, key, edge_type);
+            try self.appendPendingProducerClearEdges(alloc, outgoing, &results, key, edge_type);
+            // Recover deletes interrupted before durable clear intents existed.
+            try self.appendOrphanedSourceContributions(alloc, outgoing, &results, key, edge_type);
+        }
+        return try results.toOwnedSlice(alloc);
+    }
+
+    fn collectEdgesInRead(context: *EdgeReadContext, alloc: Allocator, results: *std.ArrayListUnmanaged(Edge), key: []const u8, edge_type: []const u8, direction: EdgeDirection, now_ns: ?u64) !void {
+        if (direction == .out or direction == .both) {
+            try scanOutgoingEdges(context, alloc, results, key, edge_type, now_ns);
         }
         if (direction == .in or direction == .both) {
-            try self.scanIncomingEdges(alloc, &reads.incoming.?, &results, key, edge_type, direction == .both, now_ns);
+            try scanIncomingEdges(context, alloc, results, key, edge_type, direction == .both, now_ns);
         }
-        if (now_ns == null and (direction == .out or direction == .both)) {
-            try self.appendPendingDocClearEdges(alloc, &reads.outgoing.?, &results, key, edge_type);
-            try self.appendPendingProducerClearEdges(alloc, &reads.outgoing.?, &results, key, edge_type);
-            // Recover deletes interrupted before durable clear intents existed.
-            try self.appendOrphanedSourceContributions(alloc, &reads.outgoing.?, &results, key, edge_type);
-        }
-
-        return try results.toOwnedSlice(alloc);
     }
 
     fn appendRecoveryEdgeIfMissing(self: *GraphIndex, alloc: Allocator, outgoing: *backend_erased.ReadTxn, results: *std.ArrayListUnmanaged(Edge), source: []const u8, kind: []const u8, target: []const u8, edge_id: []const u8, owner_document: []const u8) !void {
@@ -9390,8 +9397,8 @@ pub const GraphIndex = struct {
 
     pub fn getEdgesByTypesAt(self: *GraphIndex, alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: EdgeDirection, now_ns: u64) ![]Edge {
         if (edge_types.len == 0) return try self.getEdgesAt(alloc, key, "", direction, now_ns);
-        var reads = try self.beginReadEdgeTxns(direction);
-        defer reads.deinit();
+        var context = try self.beginEdgeReadContext(direction);
+        defer context.deinit();
 
         var results = std.ArrayListUnmanaged(Edge).empty;
         errdefer {
@@ -9407,12 +9414,7 @@ pub const GraphIndex = struct {
                 }
             }
             if (duplicate) continue;
-            if (direction == .out or direction == .both) {
-                try self.scanOutgoingEdges(alloc, &reads.outgoing.?, &results, key, edge_type, now_ns);
-            }
-            if (direction == .in or direction == .both) {
-                try self.scanIncomingEdges(alloc, &reads.incoming.?, &results, key, edge_type, direction == .both, now_ns);
-            }
+            try collectEdgesInRead(&context, alloc, &results, key, edge_type, direction, now_ns);
         }
         return try results.toOwnedSlice(alloc);
     }
@@ -9534,6 +9536,7 @@ pub const GraphIndex = struct {
         return self.getCypherEdgesByTypesPageInReadProjected(a, key, edge_types, direction, scan_cursor, limits, now_ns, context, IdentityMetadata{});
     }
     pub fn getCypherEdgesByTypesPageInReadProjected(self: *GraphIndex, a: Allocator, key: []const u8, edge_types: []const []const u8, direction: EdgeDirection, scan_cursor: ?CypherEdgeScanCursor, limits: EdgePageLimits, now_ns: u64, context: *EdgeReadContext, projection: anytype) !CypherEdgePage {
+        try context.requireDirection(direction);
         if (limits.max_edges == 0 or limits.max_scanned_rows == 0) return error.GraphExploredEdgesBudgetExceeded;
         if (limits.max_owned_bytes == 0) return error.GraphExploredEdgeBytesBudgetExceeded;
         if (scan_cursor) |input| if (input.physical) |cursor| if (cursor.read_generation != null) try context.validateContinuation(cursor);
@@ -9557,10 +9560,10 @@ pub const GraphIndex = struct {
         var owned_bytes: usize = 0;
         var input_metadata_bytes: usize = 0;
         var finished = false;
-        const read = &context.reads.incoming.?;
+        const read = if (context.reads.incoming) |*txn| txn else return error.ReadUnavailable;
         page: while (scanned < limits.max_scanned_rows and output.items.len < limits.max_edges and (output.items.len == 0 or input_metadata_bytes < limits.max_input_metadata_bytes)) {
             if (state.edge == null) {
-                var physical = try self.getEdgesByTypesPageInRead(temporary, key, edge_types, direction, state.physical, .{ .max_edges = 1, .max_owned_bytes = limits.max_owned_bytes, .max_scanned_rows = limits.max_scanned_rows - scanned, .peer_key = limits.peer_key }, now_ns, null, &context.reads, false);
+                var physical = try getEdgesByTypesPageInRead(&context.definition, temporary, key, edge_types, direction, state.physical, .{ .max_edges = 1, .max_owned_bytes = limits.max_owned_bytes, .max_scanned_rows = limits.max_scanned_rows - scanned, .peer_key = limits.peer_key }, now_ns, null, &context.reads, false);
                 defer physical.deinit(temporary);
                 scanned += physical.scanned_rows;
                 state.physical = if (physical.next_cursor) |cursor| try cursor.clone(temporary) else null;
@@ -9592,9 +9595,9 @@ pub const GraphIndex = struct {
                 if (config.field_name != null and std.mem.eql(u8, config.name, edge.edge_type)) break true;
             } else false;
             if (state.phase == .projected) {
-                const physical_key = try relationshipKeyAlloc(temporary, edge.target, self.index_name, edge.edge_type, edge.source, edge.edge_id, edge.owner_document);
+                const physical_key = try relationshipKeyAlloc(temporary, edge.target, context.definition.index_name, edge.edge_type, edge.source, edge.edge_id, edge.owner_document);
                 const decoded = try decodeEdgeValue(try read.get(physical_key));
-                if (!self.edgeExpiredAt(decoded, now_ns)) {
+                if (!edgeExpiredAt(&context.definition, decoded, now_ns)) {
                     const selected: Edge = .{ .field_derived = field_mapping, .source = edge.source, .target = edge.target, .edge_type = edge.edge_type, .edge_id = edge.edge_id, .owner_document = edge.owner_document, .weight = decoded.weight, .created_at = decoded.created_at, .updated_at = decoded.updated_at, .metadata = decoded.metadata };
                     appendCypherEdge(a, &output, selected, &owned_bytes, limits.max_owned_bytes, &input_metadata_bytes, projection) catch |err| {
                         if (err == error.GraphExploredEdgeBytesBudgetExceeded and output.items.len != 0) break :page;
@@ -9626,7 +9629,7 @@ pub const GraphIndex = struct {
                     scanned += 1;
                     // Legacy projections without source contenders use the unknown
                     // priority sentinel; they are not published artifact assertions.
-                    if (priority != direct_source_priority and priority != std.math.maxInt(u64) and !self.edgeExpiredAt(decoded, now_ns)) {
+                    if (priority != direct_source_priority and priority != std.math.maxInt(u64) and !edgeExpiredAt(&context.definition, decoded, now_ns)) {
                         state.has_artifacts = true;
                         state.phase = if (field_mapping) .field else .emit;
                         resume_key.clearRetainingCapacity();
@@ -9653,7 +9656,7 @@ pub const GraphIndex = struct {
                     const direct = priority == direct_source_priority or priority == std.math.maxInt(u64);
                     const source_owner = std.mem.eql(u8, component.bytes, edge.source);
                     const eligible = if (state.phase == .field) source_owner and direct else !(field_mapping and state.has_artifacts and source_owner and direct);
-                    if (eligible and !self.edgeExpiredAt(decoded, now_ns) and (winner.items.len == 0 or rank < state.winner_rank)) {
+                    if (eligible and !edgeExpiredAt(&context.definition, decoded, now_ns) and (winner.items.len == 0 or rank < state.winner_rank)) {
                         winner.clearRetainingCapacity();
                         try winner.appendSlice(temporary, entry.key);
                         state.winner_rank = rank;
@@ -9740,7 +9743,7 @@ pub const GraphIndex = struct {
         if (limits.max_scanned_rows == 0) return error.GraphExploredEdgesBudgetExceeded;
         var context = try self.beginEdgeReadContext(direction);
         defer context.deinit();
-        return self.getEdgesByTypesPageInRead(alloc, key, edge_types, direction, scan_cursor, limits, now_ns, scanned_out, &context.reads, true);
+        return context.getPage(alloc, key, edge_types, scan_cursor, limits, now_ns, scanned_out);
     }
 
     fn getEdgesByTypesPageInRead(
@@ -10027,10 +10030,7 @@ pub const GraphIndex = struct {
     /// paging. Snapshots survive batch boundaries; logical RPC cursors do not.
     /// An error terminates the scan and releases backend resources immediately.
     pub const NativeEdgeScan = struct {
-        // A live scan opens readers lazily. A fork of an admitted scan
-        // already owns its readers and must never reopen the current index.
-        index: ?*GraphIndex = null,
-        definition: ReadDefinition,
+        source: union(enum) { pending: *GraphIndex, captured: ReadDefinition },
         key: []const u8,
         kinds: []const []const u8,
         direction: EdgeDirection,
@@ -10045,7 +10045,6 @@ pub const GraphIndex = struct {
         entry: ?backend_erased.Entry = null,
         advance: bool = false,
         entry_charged: bool = false,
-        started: bool = false,
         done: bool = false,
         work_budget: ?*@import("work_budget.zig").WorkBudget = null,
         physical_rows_scanned: usize = 0,
@@ -10080,11 +10079,11 @@ pub const GraphIndex = struct {
             errdefer self.deinit(a);
             if (count == 0) return error.GraphExploredEdgesBudgetExceeded;
             if (bytes == 0) return error.GraphExploredEdgeBytesBudgetExceeded;
-            if (!self.started) {
-                const reads = try (self.index orelse return error.InvalidQueryRequest).beginReadEdgeTxns(self.direction);
-                self.outgoing = reads.outgoing;
-                self.incoming = reads.incoming;
-                self.started = true;
+            if (self.source == .pending) {
+                const context = try self.source.pending.beginEdgeReadContext(self.direction);
+                self.outgoing = context.reads.outgoing;
+                self.incoming = context.reads.incoming;
+                self.source = .{ .captured = context.definition };
             }
             var results = std.ArrayListUnmanaged(Edge).empty;
             errdefer {
@@ -10108,7 +10107,7 @@ pub const GraphIndex = struct {
                         continue;
                     }
                     const kind = if (self.kinds.len == 0) "" else self.kinds[self.type_index];
-                    self.prefix = try graphIndexEdgePrefixAlloc(a, self.key, self.definition.index_name, kind);
+                    self.prefix = try graphIndexEdgePrefixAlloc(a, self.key, self.source.captured.index_name, kind);
                     self.upper = try graphIndexEdgeUpperAlloc(a, self.prefix.?);
                     self.cursor = if (self.phase == .out) try self.outgoing.?.openCursor() else try self.incoming.?.openCursor();
                     self.cursor.?.setUpperBound(self.upper.?);
@@ -10131,7 +10130,7 @@ pub const GraphIndex = struct {
                             self.entry_charged = true;
                         }
                         var selection_budget = SelectionBudget{ .rows = &self.physical_rows_scanned, .limit = @import("work_budget.zig").default_max_explored_edges, .work = self.work_budget };
-                        if (try appendAdmittedEdge(&self.definition, a, if (self.incoming) |*reverse| reverse else null, &results, &owned_bytes, entry, self.phase, self.direction == .both and self.phase == .in, bytes, self.now_ns, &selection_budget, true) == .full) break;
+                        if (try appendAdmittedEdge(&self.source.captured, a, if (self.incoming) |*reverse| reverse else null, &results, &owned_bytes, entry, self.phase, self.direction == .both and self.phase == .in, bytes, self.now_ns, &selection_budget, true) == .full) break;
                         // Do not advance into (or decode) the unrequested tail.
                         self.advance = true;
                         continue;
@@ -10159,7 +10158,7 @@ pub const GraphIndex = struct {
     }
 
     pub fn nativeEdgeScanAt(self: *GraphIndex, key: []const u8, kinds: []const []const u8, direction: EdgeDirection, now_ns: u64) NativeEdgeScan {
-        return .{ .index = self, .definition = self.readDefinition(), .key = key, .kinds = kinds, .direction = direction, .phase = firstScanDirection(direction), .now_ns = now_ns };
+        return .{ .source = .{ .pending = self }, .key = key, .kinds = kinds, .direction = direction, .phase = firstScanDirection(direction), .now_ns = now_ns };
     }
 
     fn scanEdgePagePhase(
@@ -10370,7 +10369,7 @@ pub const GraphIndex = struct {
             };
             initialized_keys += 1;
         }
-        std.mem.sort(ProbeKey, keys, {}, ProbeKey.lessThan);
+        stable_sort.sort(ProbeKey, keys, {}, ProbeKey.lessThan);
 
         const sorted_key_refs = try alloc.alloc([]const u8, keys.len);
         defer alloc.free(sorted_key_refs);
@@ -10378,9 +10377,9 @@ pub const GraphIndex = struct {
         const values = try alloc.alloc(?[]const u8, keys.len);
         defer alloc.free(values);
 
-        var reads = try self.beginReadEdgeTxns(.out);
-        defer reads.deinit();
-        try reads.outgoing.?.getManySorted(sorted_key_refs, values);
+        var context = try self.beginEdgeReadContext(.out);
+        defer context.deinit();
+        try context.reads.outgoing.?.getManySorted(sorted_key_refs, values);
 
         errdefer {
             for (results) |maybe_edge| if (maybe_edge) |edge| freeEdge(alloc, edge);
@@ -10393,9 +10392,9 @@ pub const GraphIndex = struct {
             const probe = probes[item.result_index];
             var selection: ?LiveEdgeSelection = null;
             defer if (selection) |owned| owned.deinit(alloc);
-            const selected = if (reads.incoming != null and self.needsContributorSelection()) blk: {
+            const selected = if (needsContributorSelection(&context.definition)) blk: {
                 selection_budget.max_selection_bytes = max_owned_bytes -| owned_bytes;
-                selection = (try self.liveEdgeSelectionInTxnAlloc(alloc, &reads.incoming.?, now_ns, probe.source, probe.edge_type, probe.target, value, probe.edge_id, probe.owner_document, .borrowed_edge, &selection_budget)) orelse continue;
+                selection = (try liveEdgeSelectionInTxnAlloc(&context.definition, alloc, &context.reads.incoming.?, now_ns, probe.source, probe.edge_type, probe.target, value, probe.edge_id, probe.owner_document, .borrowed_edge, &selection_budget)) orelse continue;
                 break :blk selection.?.value;
             } else value;
             const decoded = try decodeEdgeValue(selected);
@@ -10485,12 +10484,12 @@ pub const GraphIndex = struct {
         now_ns: u64,
         max_scanned_rows: usize,
     ) !IncomingProbeResult {
-        var txn = try self.beginReadReverseTxn();
-        defer txn.abort();
-        return self.probeIncomingInRead(&txn, alloc, keys, now_ns, max_scanned_rows);
+        var context = try self.beginEdgeReadContext(.in);
+        defer context.deinit();
+        return context.hasIncomingEdgesManyAllocBoundedAt(alloc, keys, now_ns, max_scanned_rows);
     }
 
-    fn probeIncomingInRead(self: anytype, txn: *backend_erased.ReadTxn, alloc: Allocator, keys: []const []const u8, now_ns: u64, max_scanned_rows: usize) !IncomingProbeResult {
+    fn probeIncomingInRead(self: *const ReadDefinition, txn: *backend_erased.ReadTxn, alloc: Allocator, keys: []const []const u8, now_ns: u64, max_scanned_rows: usize) !IncomingProbeResult {
         var scanned_rows: usize = 0;
         var budget = SelectionBudget{ .rows = &scanned_rows, .limit = max_scanned_rows };
         const result = try alloc.alloc(bool, keys.len);
@@ -10529,66 +10528,65 @@ pub const GraphIndex = struct {
         return .{ .has_incoming = result, .has_physical_incoming = physical, .scanned_rows = scanned_rows };
     }
 
-    fn scanOutgoingEdges(self: *GraphIndex, alloc: Allocator, txn: *backend_erased.ReadTxn, results: *std.ArrayListUnmanaged(Edge), key: []const u8, edge_type: []const u8, now_ns: ?u64) !void {
-        const prefix = try edgePrefixAlloc(alloc, key, self.index_name, edge_type);
+    fn scanOutgoingEdges(context: *EdgeReadContext, alloc: Allocator, results: *std.ArrayListUnmanaged(Edge), key: []const u8, edge_type: []const u8, now_ns: ?u64) !void {
+        const prefix = try edgePrefixAlloc(alloc, key, context.definition.index_name, edge_type);
         defer alloc.free(prefix);
         const upper = try graphIndexEdgeUpperAlloc(alloc, prefix);
         defer alloc.free(upper);
 
-        var cur = try txn.openCursor();
+        var cur = try context.reads.outgoing.?.openCursor();
         defer cur.close();
         cur.setUpperBound(upper);
 
         const first = (try cur.seekAtOrAfter(prefix)) orelse return;
         if (!std.mem.startsWith(u8, first.key, prefix)) return;
-        try self.appendEdgeFromKV(alloc, results, first.key, first.value, now_ns);
+        try appendEdgeFromKV(context, alloc, results, first.key, first.value, now_ns);
         while (try cur.next()) |entry| {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-            try self.appendEdgeFromKV(alloc, results, entry.key, entry.value, now_ns);
+            try appendEdgeFromKV(context, alloc, results, entry.key, entry.value, now_ns);
         }
     }
 
     fn scanIncomingEdges(
-        self: *GraphIndex,
+        context: *EdgeReadContext,
         alloc: Allocator,
-        txn: *backend_erased.ReadTxn,
         results: *std.ArrayListUnmanaged(Edge),
         key: []const u8,
         edge_type: []const u8,
         skip_mirrored_self_loops: bool,
         now_ns: ?u64,
     ) !void {
-        const prefix = try reverseEdgePrefixAlloc(alloc, key, self.index_name, edge_type);
+        const prefix = try reverseEdgePrefixAlloc(alloc, key, context.definition.index_name, edge_type);
         defer alloc.free(prefix);
         const upper = try graphIndexEdgeUpperAlloc(alloc, prefix);
         defer alloc.free(upper);
 
-        var cur = try txn.openCursor();
+        var cur = try context.reads.incoming.?.openCursor();
         defer cur.close();
         cur.setUpperBound(upper);
 
         const first = (try cur.seekAtOrAfter(prefix)) orelse return;
 
         if (std.mem.startsWith(u8, first.key, prefix)) {
-            try self.appendReverseEdgeFromKV(alloc, results, first.key, first.value, skip_mirrored_self_loops, now_ns);
+            try appendReverseEdgeFromKV(context, alloc, results, first.key, first.value, skip_mirrored_self_loops, now_ns);
         } else {
             return;
         }
 
         while (try cur.next()) |entry| {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
-            try self.appendReverseEdgeFromKV(alloc, results, entry.key, entry.value, skip_mirrored_self_loops, now_ns);
+            try appendReverseEdgeFromKV(context, alloc, results, entry.key, entry.value, skip_mirrored_self_loops, now_ns);
         }
     }
 
-    fn appendEdgeFromKV(self: *GraphIndex, alloc: Allocator, results: *std.ArrayListUnmanaged(Edge), key: []const u8, value: []const u8, now_ns: ?u64) !void {
+    fn appendEdgeFromKV(context: *EdgeReadContext, alloc: Allocator, results: *std.ArrayListUnmanaged(Edge), key: []const u8, value: []const u8, now_ns: ?u64) !void {
         var parsed = (try parseOutgoingEdgeKeyAlloc(alloc, key)) orelse return;
         defer parsed.deinit(alloc);
-        try self.appendParsedEdge(alloc, results, parsed, value, now_ns);
+        try appendParsedEdge(context, alloc, results, parsed, value, now_ns);
     }
 
     fn appendReverseEdgeFromKV(
-        self: *GraphIndex,
+        context: *EdgeReadContext,
         alloc: Allocator,
         results: *std.ArrayListUnmanaged(Edge),
         key: []const u8,
@@ -10604,16 +10602,17 @@ pub const GraphIndex = struct {
         // reverse-index representation. Reciprocal non-self edges remain
         // distinct because their physical source/target identities differ.
         if (skip_mirrored_self_loops and std.mem.eql(u8, parsed.source, parsed.target)) return;
-        try self.appendParsedEdge(alloc, results, parsed, value, now_ns);
+        try appendParsedEdge(context, alloc, results, parsed, value, now_ns);
     }
 
-    fn appendParsedEdge(self: *GraphIndex, alloc: Allocator, results: *std.ArrayListUnmanaged(Edge), parsed: ParsedGraphEdgeKey, value: []const u8, now_ns: ?u64) !void {
+    fn appendParsedEdge(context: *EdgeReadContext, alloc: Allocator, results: *std.ArrayListUnmanaged(Edge), parsed: ParsedGraphEdgeKey, value: []const u8, now_ns: ?u64) !void {
         var selection: ?LiveEdgeSelection = null;
         defer if (selection) |owned| owned.deinit(alloc);
-        const selected = if (now_ns != null and self.needsContributorSelection()) blk: {
-            var selection_txn = try self.beginReadReverseTxn();
-            defer selection_txn.abort();
-            selection = try self.liveEdgeSelectionInTxnAlloc(alloc, &selection_txn, now_ns.?, parsed.source, parsed.edge_type, parsed.target, value, parsed.edge_id, parsed.owner_document, .edge, null);
+        const selected = if (now_ns != null and needsContributorSelection(&context.definition)) blk: {
+            // Contributor selection must use the reverse snapshot paired with
+            // this edge, even across logical drop or a newer winner.
+            const selection_txn = if (context.reads.incoming) |*read| read else return error.ReadUnavailable;
+            selection = try liveEdgeSelectionInTxnAlloc(&context.definition, alloc, selection_txn, now_ns.?, parsed.source, parsed.edge_type, parsed.target, value, parsed.edge_id, parsed.owner_document, .edge, null);
             break :blk if (selection) |owned| owned.value else return;
         } else value;
         const decoded = try decodeEdgeValue(selected);
@@ -11087,11 +11086,7 @@ pub const GraphIndex = struct {
         defer self.alloc.free(ordered);
         var keys = groups.keyIterator();
         for (ordered) |*key| key.* = keys.next().?.*;
-        std.mem.sort([]const u8, ordered, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.less);
+        @import("../storage/sort_strings.zig").sort(ordered);
         for (ordered) |prefix| {
             const target = groups.get(prefix).?;
             var entry = try cursor.seekAtOrAfter(prefix);
@@ -11215,13 +11210,6 @@ pub const GraphIndex = struct {
         var txn = try self.beginWriteReverseTxn();
         var txn_active = true;
         errdefer if (txn_active) txn.abort();
-        const rebuild_state = if (self.rebuild_root_path) |path| blk: {
-            const state = if (self.rebuild_owner_generation != 0)
-                backfill_state_mod.RebuildState.initOwned(path, self.rebuild_storage, self.rebuild_owner_generation)
-            else
-                backfill_state_mod.RebuildState.initWithStorage(path, self.rebuild_storage);
-            break :blk state.withProtection(self.directory_parent, self.index_name, "graph");
-        } else null;
 
         var entry = try cursor.seekAtOrAfter(range_lower);
         while (entry) |pair| : (entry = try cursor.next()) {
@@ -11255,7 +11243,7 @@ pub const GraphIndex = struct {
                 try bumpReverseReadGeneration(&txn);
                 try txn.commit();
                 txn_active = false;
-                if (rebuild_state) |state| try state.updateWithIo(io, pair.key);
+                if (self.rebuild_state) |state| try state.updateWithIo(io, pair.key);
                 flushed_batches += 1;
                 if (@import("builtin").is_test) {
                     if (test_abort_reverse_rebuild_after_batches) |limit| {
@@ -11274,7 +11262,7 @@ pub const GraphIndex = struct {
         txn_active = false;
         try self.rebuildCounterMetadata();
         try self.checkpointLsmWalAfterDurableBoundary();
-        if (rebuild_state) |state| try state.clearWithIo(io);
+        if (self.rebuild_state) |state| try state.clearWithIo(io);
         return rebuilt;
     }
 
@@ -14277,7 +14265,7 @@ pub const GraphIndex = struct {
         if (page.phase == .hits_hub_contributions) for (topology.edges) |*edge| {
             std.mem.swap(u64, &edge.source, &edge.target);
         };
-        std.mem.sort(ordinal_blocks.Edge, topology.edges, {}, struct {
+        stable_sort.sort(ordinal_blocks.Edge, topology.edges, {}, struct {
             fn lessThan(_: void, a: ordinal_blocks.Edge, b: ordinal_blocks.Edge) bool {
                 return a.target < b.target or (a.target == b.target and a.source < b.source);
             }
@@ -18348,9 +18336,7 @@ pub const GraphIndex = struct {
             .ttl_duration_ns = self.ttl_duration_ns,
             .contributor_ordering_enabled = .init(self.contributor_ordering_enabled.load(.acquire)),
             .metric_configs = configs,
-            .rebuild_root_path = null,
-            .rebuild_storage = null,
-            .rebuild_owner_generation = 0,
+            .rebuild_state = null,
             .algebraic_semiring_traversal = false,
             .edge_count = counters.edge_count,
             .node_count = counters.node_count,
@@ -20036,7 +20022,7 @@ pub const GraphIndex = struct {
             }
             try candidates.append(self.alloc, .{ .key = key, .score = score.score, .existed = false });
         }
-        std.mem.sort(RankIndexCandidate, candidates.items, {}, RankIndexCandidate.lessThan);
+        stable_sort.sort(RankIndexCandidate, candidates.items, {}, RankIndexCandidate.lessThan);
         const keep = @min(candidates.items.len, graph_metric_rank_entry_limit);
         for (candidates.items, 0..) |candidate, i| {
             if (i < keep) {
@@ -21500,7 +21486,7 @@ pub const GraphIndex = struct {
             removed.deinit(self.alloc);
             try scores.push(self.alloc, candidate);
         }
-        std.mem.sort(GraphMetricScore, scores.items, {}, graphMetricScoreLessThan);
+        stable_sort.sort(GraphMetricScore, scores.items, {}, graphMetricScoreLessThan);
         const out = try self.alloc.dupe(GraphMetricScore, scores.items);
         scores.items.len = 0;
         return out;
@@ -22092,7 +22078,7 @@ pub const GraphIndex = struct {
                 );
             }
         };
-        std.mem.sort(u32, order, OrderContext{ .nodes = graph_nodes.items, .scores = result.scores }, OrderContext.lessThan);
+        stable_sort.sort(u32, order, OrderContext{ .nodes = graph_nodes.items, .scores = result.scores }, OrderContext.lessThan);
 
         const take = @min(limit, graph_nodes.items.len);
         const scores = try self.alloc.alloc(GraphMetricScore, take);
@@ -39298,11 +39284,22 @@ test "graph untimed contributor order survives reopen and owner withdrawal" {
             try std.testing.expect(work <= 6);
         }
     }
+    var captured = try graph.beginEdgeReadContext(.both);
+    defer captured.deinit();
     try graph.replaceContributionSnapshots(&.{.{ .source = "a", .target = "b", .edge_type = "links", .owner = "doc:a", .contributions = &.{} }});
     const remaining = try graph.getEdges(alloc, "a", "links", .out);
     defer GraphIndex.freeEdges(alloc, remaining);
     try std.testing.expectEqual(@as(f64, 3), remaining[0].weight);
     try std.testing.expectEqual(@as(u64, 2), remaining[0].winner_rank);
+    // Unbounded adjacency must use the same contributor snapshot as the
+    // captured edge, even when a later owner withdrawal changes the winner.
+    for ([_]EdgeDirection{ .out, .in }) |direction| {
+        const previous = try captured.collectAt(alloc, if (direction == .out) "a" else "b", "links", direction, std.math.maxInt(u64));
+        defer GraphIndex.freeEdges(alloc, previous);
+        try std.testing.expectEqual(@as(usize, 1), previous.len);
+        try std.testing.expectEqual(@as(f64, 2), previous[0].weight);
+        try std.testing.expectEqualStrings(edges[0].winner_key_hex, previous[0].winner_key_hex);
+    }
     try graph.batchApply(&.{}, &.{.{ .source = "a", .target = "b", .edge_type = "links", .clear_all_private_state = true }});
     try graph.batchApply(&.{.{ .source = "a", .target = "b", .edge_type = "links", .weight = 7 }}, &.{});
     const recreated = try graph.getEdges(alloc, "a", "links", .out);
@@ -41911,6 +41908,19 @@ test "managed graph adjacency binds direction and name and outlives logical clos
         defer to.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), to.edges.len);
         try std.testing.expectEqualStrings("root", to.edges[0].source);
+        var scan = try pinned.context.scanAt("root", &.{"cites"}, .out, 0);
+        defer scan.deinit(a);
+        const batch = (try scan.nextPage(a, 8, 4096)) orelse return error.TestUnexpectedResult;
+        defer GraphIndex.freeEdges(a, batch);
+        try std.testing.expectEqual(@as(usize, 1), batch.len);
+        try std.testing.expectEqualStrings("target", batch[0].target);
+        const bounded = try pinned.context.boundedAt(a, "target", &.{"cites"}, .in, 8, 4096, 0);
+        defer GraphIndex.freeEdges(a, bounded);
+        try std.testing.expectEqual(@as(usize, 1), bounded.len);
+        try std.testing.expectEqualStrings("root", bounded[0].source);
+        const incoming_probe = try pinned.context.hasIncomingEdgesManyAllocBoundedAt(a, &.{ "target", "absent" }, 0, 8);
+        defer incoming_probe.deinit(a);
+        try std.testing.expectEqualSlices(bool, &.{ true, false }, incoming_probe.has_incoming);
     }
     try std.testing.expectError(error.AuthenticationFailed, GraphIndex.openWithPrivateStores(a, out, incoming, "other", opts));
     // Fail after opening a fresh forward store. Both derived keys and the
@@ -41938,6 +41948,7 @@ test "retained graph adjacency owns immutable stores across index close and muta
     active = false;
     const scalar = try whole.context.getBounded(a, "root", &.{"cites"}, 8, 4096, 64, 0, null);
     defer GraphIndex.freeEdges(a, scalar.edges);
+    try std.testing.expectError(error.InvalidQueryRequest, whole.getPageDirected(a, "old", &.{"cites"}, .in, null, .{ .max_edges = 8, .max_owned_bytes = 4096 }, 0));
     try std.testing.expectEqual(@as(usize, 1), scalar.edges.len);
     try std.testing.expectEqualStrings("old", scalar.edges[0].target);
     var page = try pinned.getPage(a, "root", &.{"cites"}, null, .{ .max_edges = 8, .max_owned_bytes = 4096 }, 0);

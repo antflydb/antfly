@@ -15,6 +15,8 @@
 
 //! Ordered catalog commands and reads for a dedicated metadata group.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const storage = @import("storage/mod.zig");
@@ -1561,7 +1563,7 @@ pub fn Group(comptime Peer: type) type {
         pub fn topologyActivation(self: *const Self, version: u16) topology_protocol.Activation {
             const cfg = self.peer.log.config;
             var members = cfg.members;
-            std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
+            stable_sort.sort(u64, &members, {}, comptime std.sort.asc(u64));
             return .{
                 .version = version,
                 .incarnation = cfg.incarnation.?,
@@ -2257,7 +2259,7 @@ pub fn Group(comptime Peer: type) type {
                     try self.peer.requireDecoderQuorum(version);
             }
             if (command == .activate_topology_protocol) {
-                var parsed = try std.json.parseFromSlice(topology_protocol.Activation, self.peer.alloc, command.activate_topology_protocol, .{});
+                var parsed = try record_reader.parseFromSlice(topology_protocol.Activation, self.peer.alloc, command.activate_topology_protocol, .{});
                 defer parsed.deinit();
                 const activation = parsed.value;
                 // Only mountedSuccessorActivation can certify statement support
@@ -2319,7 +2321,7 @@ pub fn Group(comptime Peer: type) type {
                 }
             }
             if (command == .apply_fk_initial_create) {
-                const header = try std.json.parseFromSlice(struct { action: []const u8 }, self.peer.alloc, command.apply_fk_initial_create, .{ .ignore_unknown_fields = true });
+                const header = try record_reader.parseFromSlice(struct { action: []const u8 }, self.peer.alloc, command.apply_fk_initial_create, .{ .ignore_unknown_fields = true });
                 defer header.deinit();
                 if (std.mem.eql(u8, header.value.action, "cancel_unpublished")) {
                     if (prefix == null) return error.WrongCatalogCut;
@@ -2390,7 +2392,7 @@ pub fn Group(comptime Peer: type) type {
             if (command == .apply_sql_policies) {
                 const policies = @import("antfly_local_sources").system_catalog_policies;
                 const Header = struct { version: u16 = 1 };
-                var header = try std.json.parseFromSlice(Header, self.peer.alloc, command.apply_sql_policies, .{ .ignore_unknown_fields = true });
+                var header = try record_reader.parseFromSlice(Header, self.peer.alloc, command.apply_sql_policies, .{ .ignore_unknown_fields = true });
                 defer header.deinit();
                 if (header.value.version >= policies.writer_barrier_version) {
                     if (header.value.version != policies.writer_barrier_version or prefix == null) return error.ApplicationDecoderUnavailable;

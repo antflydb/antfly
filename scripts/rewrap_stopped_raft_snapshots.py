@@ -29,7 +29,12 @@ from recovery.envelope_rotation import (
     storage_controls,
     authenticate_controls,
 )
-from recovery.evidence import canonical_json_sha256, file_generation, pin_inventory_file
+from recovery.evidence import (
+    canonical_json_sha256,
+    file_generation,
+    pin_inventory_file,
+    remaining_seconds,
+)
 from recovery.key_dependency import transfer_descriptors
 from recovery.native import native_report
 from recovery.raft_rotation import commitment, snapshot_receipt
@@ -37,9 +42,12 @@ from recovery.retained_bindings import match_raft_snapshot
 from recovery.retained_inventory import directory_envelope_members
 from recovery.staging import sync_directory
 from recovery.stopped_rotation import (
+    add_execution_limits,
     approved_plan,
+    check_rotation_size,
     check_rotation_inputs,
     main,
+    rotation_budget,
     run_locked,
     runtime_locks,
 )
@@ -98,7 +106,12 @@ def reconcile(args, root, fd):
                 require(
                     digest == installed["sha256"], "snapshot changed during rotation"
                 )
-            observed = directory_envelope_members(root, track_payloads=True)[2]
+            _, _, observed, snapshot_files = directory_envelope_members(
+                root, track_payloads=True
+            )
+            # Reject an oversized live/retained roster before hashing its files,
+            # including any replacement recovered after an interrupted rename.
+            check_rotation_size(observed[path] for path in snapshot_files)
             if installed is not None:
                 require(
                     observed.get(target) == generation,
@@ -192,7 +205,9 @@ def reconcile(args, root, fd):
                 generation[2],
                 successor=successor if advance else None,
             )
-            receipt = native_report(command, 300)
+            receipt = native_report(
+                command, remaining_seconds(rotation_budget().deadline)
+            )
         match_raft_snapshot(row, receipt)
         transfer_descriptors(receipt, required=True)
         ring = rings["successor" if installed or advance else "current"]
@@ -274,7 +289,7 @@ def reconcile(args, root, fd):
     )
 
 
-def run(argv=None):
+def run(argv=None, *, encoded=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", required=True)
     parser.add_argument("--root", type=Path, required=True)
@@ -292,9 +307,10 @@ def run(argv=None):
     parser.add_argument(
         "--batch-size", type=int, default=1, help="names per advance (1 to 128)"
     )
+    add_execution_limits(parser)
     args = parser.parse_args(argv)
     require(1 <= args.batch_size <= 128, "invalid snapshot batch size")
-    return run_locked(args, reconcile)
+    return run_locked(args, reconcile, encoded=encoded)
 
 
 if __name__ == "__main__":

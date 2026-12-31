@@ -17,6 +17,7 @@
 //! No API process is the quota owner. An ambiguous commit never admits a
 //! query and abandoned reservations expire after a bounded interval.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const time = @import("antfly_platform").time;
 const grants = @import("tenant_grant.zig");
@@ -111,7 +112,7 @@ pub const Lease = struct {
                 if (row.version == 0 or row.json.len > 65536) return error.TenantQuotaUnavailable;
                 version = row.version;
                 digest = row.expected_content_digest orelse return error.TenantQuotaUnavailable;
-                ledger = try std.json.parseFromSliceLeaky(Ledger, a, row.json, .{});
+                ledger = try record_reader.parseFromSliceLeaky(Ledger, a, row.json, .{});
             }
             const now: u64 = @intCast(@divFloor(self.server.internalAuthRealtimeNs(), std.time.ns_per_ms));
             if (confirm_after) |prior_version| {

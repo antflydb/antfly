@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const ant_json = @import("antfly-json");
 const routes = @import("http_routes.zig");
 const http_common = @import("../raft/transport/http_common.zig");
 const contextual_operations = @import("contextual_operations.zig");
@@ -467,7 +469,7 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
             try body.put(alloc, "num_shards", .{ .integer = (try jsonIntArg(alloc, args, "numShards")) orelse default_shards });
             if (jsonStringArg(args, "fields")) |fields_json| {
                 if (fields_json.len != 0) {
-                    const fields = std.json.parseFromSliceLeaky(std.json.Value, alloc, fields_json, .{}) catch return mcpError(alloc, "invalid fields JSON");
+                    const fields = ant_json.parseFromSliceLeaky(ant_json.Value, alloc, fields_json, .{}) catch return mcpError(alloc, "invalid fields JSON");
                     try body.put(alloc, "schema", fields);
                 }
             }
@@ -489,10 +491,10 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
             if (jsonStringArg(args, "field")) |field| if (field.len != 0) try body.put(alloc, "field", .{ .string = field });
             if (jsonStringArg(args, "template")) |template| if (template.len != 0) try body.put(alloc, "template", .{ .string = template });
             if (jsonStringArg(args, "embedder")) |embedder_json| {
-                if (embedder_json.len != 0) try body.put(alloc, "embedder", std.json.parseFromSliceLeaky(std.json.Value, alloc, embedder_json, .{}) catch return mcpError(alloc, "invalid embedder JSON"));
+                if (embedder_json.len != 0) try body.put(alloc, "embedder", ant_json.parseFromSliceLeaky(ant_json.Value, alloc, embedder_json, .{}) catch return mcpError(alloc, "invalid embedder JSON"));
             }
             if (jsonStringArg(args, "summarizer")) |summarizer_json| {
-                if (summarizer_json.len != 0) try body.put(alloc, "summarizer", std.json.parseFromSliceLeaky(std.json.Value, alloc, summarizer_json, .{}) catch return mcpError(alloc, "invalid summarizer JSON"));
+                if (summarizer_json.len != 0) try body.put(alloc, "summarizer", ant_json.parseFromSliceLeaky(ant_json.Value, alloc, summarizer_json, .{}) catch return mcpError(alloc, "invalid summarizer JSON"));
             }
             return try ctx.executeOperation(alloc, .{ .create_index = .{
                 .table_name = table_name,
@@ -607,12 +609,12 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
         }
 
         fn describeQueryRequest(_: *@This(), alloc: std.mem.Allocator) !mcp.CallToolResult {
-            const structured = try std.json.parseFromSliceLeaky(std.json.Value, alloc, query_request_description_json, .{});
+            const structured = try ant_json.parseFromSliceLeaky(ant_json.Value, alloc, query_request_description_json, .{});
             return try mcp.jsonToolResultAlloc(alloc, structured);
         }
 
         fn describeMcpCapabilities(_: *@This(), alloc: std.mem.Allocator) !mcp.CallToolResult {
-            const structured = try std.json.parseFromSliceLeaky(std.json.Value, alloc, mcp_capabilities_description_json, .{});
+            const structured = try ant_json.parseFromSliceLeaky(ant_json.Value, alloc, mcp_capabilities_description_json, .{});
             return try mcp.jsonToolResultAlloc(alloc, structured);
         }
 
@@ -883,7 +885,7 @@ pub fn executeMemoryMcpProfileRequest(server_ptr: anytype, request: McpRequest, 
                 body: std.json.Value = .{ .object = .empty },
                 idempotency_key: []const u8 = "",
             };
-            const input = std.json.parseFromSliceLeaky(Arguments, a, try @import("antfly-json").stringifyValueAlloc(a, args), .{ .ignore_unknown_fields = false, .parse_numbers = false }) catch return mcpError(a, "invalid memory tool arguments");
+            const input = record_reader.parseFromSliceLeaky(Arguments, a, try @import("antfly-json").stringifyValueAlloc(a, args), .{ .ignore_unknown_fields = false, .parse_numbers = false }) catch return mcpError(a, "invalid memory tool arguments");
             if (memory_api.memory.operations.idRequired(self.action) and input.id.len == 0) return mcpError(a, "missing memory resource id");
             const derive_key = self.agent and input.idempotency_key.len == 0 and memory_api.memory.mutates(self.action);
             const admitted_body = if (derive_key) try canonicalMemoryAgentBody(a, input.body, 0) else input.body;
@@ -1461,7 +1463,7 @@ fn identityHasPermission(
 }
 
 fn extensionMcpToolFromMemberAlloc(alloc: std.mem.Allocator, member: *const extension_domain.ExtensionMember, snapshot: anytype) !ExtensionMcpTool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, member.owner_metadata_json, .{}) catch null;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, member.owner_metadata_json, .{}) catch null;
     defer if (parsed) |*value| value.deinit();
 
     var description: ?[]u8 = null;
@@ -1599,7 +1601,7 @@ fn extensionRuntimeBindingAlloc(alloc: std.mem.Allocator, member: *const extensi
 }
 
 fn runtimeEntrypointAlloc(alloc: std.mem.Allocator, config_json: []const u8) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, config_json, .{}) catch return try alloc.dupe(u8, "call-tool");
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, config_json, .{}) catch return try alloc.dupe(u8, "call-tool");
     defer parsed.deinit();
     if (parsed.value != .object) return try alloc.dupe(u8, "call-tool");
     return try alloc.dupe(u8, jsonStringObjectField(parsed.value.object, "entrypoint") orelse "call-tool");
@@ -1905,7 +1907,7 @@ fn ExtensionHostContext(comptime Server: type, comptime Identity: type) type {
 }
 
 fn extensionBatchBodyAlloc(alloc: std.mem.Allocator, writes_json: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, writes_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, writes_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidExtensionWrite;
     const object = parsed.value.object;
@@ -1932,7 +1934,7 @@ fn extensionGeneratedKeyAlloc(alloc: std.mem.Allocator, bytes: []const u8) ![]u8
 }
 
 fn extensionQueryBodyAlloc(alloc: std.mem.Allocator, query_json: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, query_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, query_json, .{});
     defer parsed.deinit();
     const object = if (parsed.value == .object) parsed.value.object else return error.InvalidExtensionQuery;
     const limit = if (object.get("limit")) |value| switch (value) {
@@ -1948,7 +1950,7 @@ fn extensionQueryBodyAlloc(alloc: std.mem.Allocator, query_json: []const u8) ![]
 
 fn mcpResultFromExtensionJson(alloc: std.mem.Allocator, body: []u8) !mcp.CallToolResult {
     errdefer alloc.free(body);
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{});
+    const parsed = try ant_json.parseFromSliceLeaky(ant_json.Value, alloc, body, .{});
     const is_error = parsed == .object and blk: {
         const ok = parsed.object.get("ok") orelse break :blk false;
         break :blk ok == .bool and !ok.bool;
@@ -1969,7 +1971,7 @@ fn extensionRuntimeMemberVisible(installed_extensions: []const extension_domain.
 }
 
 fn cloneValidMcpInputSchemaJson(alloc: std.mem.Allocator, schema_json: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{}) catch return null;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, schema_json, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     return try alloc.dupe(u8, schema_json);
@@ -2166,7 +2168,7 @@ fn buildA2aDispatcher(
                 try queue.status(alloc, request_ctx.task_id, request_ctx.context_id, "failed", resp.body);
                 return;
             }
-            const parsed: std.json.Value = std.json.parseFromSliceLeaky(std.json.Value, alloc, resp.body, .{}) catch .{ .string = resp.body };
+            const parsed: std.json.Value = ant_json.parseFromSliceLeaky(ant_json.Value, alloc, resp.body, .{}) catch .{ .string = resp.body };
             try queue.artifact(alloc, request_ctx.task_id, request_ctx.context_id, "query", try a2a.dataPart(alloc, parsed));
             try queue.status(alloc, request_ctx.task_id, request_ctx.context_id, "completed", "query built");
         }
@@ -2307,7 +2309,7 @@ fn contextualResponseFromMcpResult(alloc: std.mem.Allocator, result: mcp.HttpRes
 }
 
 fn isJsonRpcMethod(alloc: std.mem.Allocator, body: []const u8, method_name: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return false;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return false;
     defer parsed.deinit();
     const request = parsed.value;
     if (request != .object) return false;

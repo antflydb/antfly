@@ -16,6 +16,7 @@
 //! Immutable 64-bit position membership. High bits select shared Roaring
 //! blocks; canonical fingerprint state is computed once before publication.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Bitmap = @import("../../encoding/roaring.zig").RoaringBitmap;
 const A = std.mem.Allocator;
 pub const Set = struct {
@@ -61,7 +62,7 @@ pub const Set = struct {
         self.highs = try a.alloc(u32, self.blocks.count());
         var keys = self.blocks.keyIterator();
         for (self.highs) |*high| high.* = keys.next().?.*;
-        std.mem.sort(u32, self.highs, {}, std.sort.asc(u32));
+        stable_sort.sort(u32, self.highs, {}, std.sort.asc(u32));
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("native-lake-file-deletes-v1");
         var bytes: [8]u8 = undefined;

@@ -48,9 +48,16 @@ pub const HttpRequest = struct {
     request_id: []const u8 = "",
     query_started_ns: ?u64 = null,
     principal: ?@import("antfly_local_sources").api_operation.Principal = null,
+    /// Trusted, synchronous adapter capability. The HTTP payload cannot
+    /// specify either the credential filter or its table binding.
+    query_admission: ?struct {
+        table: []const u8,
+        authority: @import("antfly_local_sources").api_operation.TableReadAuthorization,
+        row_filter_json: ?[]const u8 = null,
+    } = null,
     deadline_io: @FieldType(@import("antfly_local_sources").api_operation.RequestContext, "deadline_io") = null,
     pub fn context(self: HttpRequest) @import("antfly_local_sources").api_operation.RequestContext {
-        return .{ .cancellation = self.cancellation, .deadline_ns = self.deadline_ns, .deadline_io = self.deadline_io, .request_id = self.request_id, .query_started_ns = self.query_started_ns, .principal = self.principal };
+        return .{ .cancellation = self.cancellation, .deadline_ns = self.deadline_ns, .deadline_io = self.deadline_io, .request_id = self.request_id, .query_started_ns = self.query_started_ns, .principal = self.principal, .table_read_authorization = if (self.query_admission) |scope| scope.authority else null };
     }
     pub fn ensureActive(self: HttpRequest) !void {
         return self.context().ensureActive();

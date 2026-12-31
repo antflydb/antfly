@@ -16,6 +16,7 @@
 //! Authenticated source-copy provenance. These are inert donor proof bodies
 //! plus selected-output bitmaps, never copied receipt or authority records.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const provenance = @import("artifact_producer_provenance.zig");
 const publication = @import("artifact_publication.zig");
 const Digest = publication.Digest;
@@ -422,7 +423,7 @@ pub fn prepareReceiverCandidate(
             .source_index = donor.source_index,
         };
     }
-    if (graph_rebinding) std.mem.sort(publication.ArtifactSource, artifact_sources, {}, struct {
+    if (graph_rebinding) stable_sort.sort(publication.ArtifactSource, artifact_sources, {}, struct {
         fn before(_: void, lhs: publication.ArtifactSource, rhs: publication.ArtifactSource) bool {
             return std.mem.order(u8, lhs.key, rhs.key) == .lt;
         }

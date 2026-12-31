@@ -97,6 +97,8 @@ const document_child_range_effects = @import("document_child_range_effects.zig")
 const document_child_range_outbox = @import("document_child_range_outbox.zig");
 const replicated_mutation = @import("replicated_mutation.zig");
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const GraphTtlSha256 = @import("antfly_hash").Sha256;
 const replication_contract = @import("replication_contract.zig");
 const durable_outbox = @import("durable_outbox.zig");
@@ -2866,7 +2868,7 @@ fn readRestoreStateForPathAllocWithIo(alloc: Allocator, io: Io, path: []const u8
         else => return err,
     };
     defer alloc.free(raw);
-    var parsed = std.json.parseFromSlice(RestoreStateDisk, alloc, raw, .{ .allocate = .alloc_always }) catch
+    var parsed = record_reader.parseFromSlice(RestoreStateDisk, alloc, raw, .{ .allocate = .alloc_always }) catch
         return error.InvalidRestoreState;
     defer parsed.deinit();
     const disk = parsed.value;
@@ -2952,7 +2954,7 @@ fn readRestoreImportStateAllocWithIo(alloc: Allocator, io: Io, path: []const u8)
         else => return err,
     };
     defer alloc.free(raw);
-    var parsed = std.json.parseFromSlice(RestoreImportDisk, alloc, raw, .{ .allocate = .alloc_always }) catch
+    var parsed = record_reader.parseFromSlice(RestoreImportDisk, alloc, raw, .{ .allocate = .alloc_always }) catch
         return error.InvalidRestoreImportMarker;
     defer parsed.deinit();
     const disk = parsed.value;
@@ -5147,7 +5149,7 @@ pub const DB = struct {
                     errdefer std.log.debug("pending policy receipt validation failed table={d}", .{db.core.identity_namespace.table_id});
                     const raw = try db.core.store.get(alloc, row_policy_bundle_mod.candidate_key);
                     defer alloc.free(raw);
-                    var candidate = try std.json.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, alloc, raw, .{ .ignore_unknown_fields = false });
+                    var candidate = try record_reader.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, alloc, raw, .{ .ignore_unknown_fields = false });
                     defer candidate.deinit();
                     const pair = candidate.value.schema_pair orelse return error.RowPolicyCatalogChanged;
                     if (pending.phase != .serving_install or candidate.value.phase != .serving_install or
@@ -5621,7 +5623,7 @@ pub const DB = struct {
             else => return err,
         };
         defer alloc.free(raw);
-        var parsed = try std.json.parseFromSlice(table_storage_mod.Settings, alloc, raw, .{});
+        var parsed = try record_reader.parseFromSlice(table_storage_mod.Settings, alloc, raw, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -5743,7 +5745,7 @@ pub const DB = struct {
         if (command.action != .start and command.action != .cancel) {
             const raw = try self.vectorMigrationStatus(alloc) orelse return error.VectorMigrationNotFound;
             defer alloc.free(raw);
-            var prior = try std.json.parseFromSlice(vector_migration.contract.Job, alloc, raw, .{});
+            var prior = try record_reader.parseFromSlice(vector_migration.contract.Job, alloc, raw, .{});
             defer prior.deinit();
             if (command.action == .status) {
                 if (!std.mem.eql(u8, prior.value.job_id, command.request.job_id)) return error.VectorMigrationNotFound;
@@ -5762,7 +5764,7 @@ pub const DB = struct {
         }
         const result = try self.vectorMigrationStatus(alloc) orelse return error.VectorMigrationNotFound;
         errdefer alloc.free(result);
-        var parsed = try std.json.parseFromSlice(vector_migration.contract.Job, alloc, result, .{});
+        var parsed = try record_reader.parseFromSlice(vector_migration.contract.Job, alloc, result, .{});
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.job_id, command.request.job_id)) return error.VectorMigrationIdempotencyConflict;
         return result;
@@ -5872,7 +5874,7 @@ pub const DB = struct {
             break :zig017_failure error.VectorMigrationNotFound;
         };
         defer self.alloc.free(status);
-        var observed = (std.json.parseFromSlice(vector_migration.contract.Job, self.alloc, status, .{}) catch |zig017_err| {
+        var observed = (record_reader.parseFromSlice(vector_migration.contract.Job, self.alloc, status, .{}) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
         });
@@ -8003,9 +8005,10 @@ pub const DB = struct {
         }
         // Projection checkpoint metadata can append at the same source
         // sequence during the final drain. Publish its exact authenticated
-        // extent once, before relinquishing the mounted writer. Open failure,
+        // extent once, before relinquishing the mounted writer. Replicas
+        // that drive replay externally still own these WALs. Open failure,
         // retained readers and simulated rollback must never do this.
-        if (self.closed and self.open_mode == .writer and !self.core.discard_storage_writes) {
+        if (self.closed and self.open_mode.allowsIndexWorkers() and !self.core.discard_storage_writes) {
             self.core.index_manager.publishDrainedWalBoundaries(self.core.apply_mutex) catch |err| {
                 if (close_failure) |failure| {
                     failure.* = err;
@@ -9552,7 +9555,7 @@ pub const DB = struct {
         const a = arena.allocator();
         const work = @import("group_source_worker.zig");
         const raw = (try self.lookupGroupSource(a, "{\"action\":\"definitions\"}")) orelse return false;
-        const definitions = try std.json.parseFromSliceLeaky([]work.Definition, a, raw.json, .{});
+        const definitions = try record_reader.parseFromSliceLeaky([]work.Definition, a, raw.json, .{});
         if (definitions.len == 0) return false;
         const definition = definitions[state.next_definition % definitions.len];
         state.next_definition +%= 1;
@@ -9607,7 +9610,7 @@ pub const DB = struct {
         while (true) {
             const request = try std.json.Stringify.valueAlloc(a, query, .{});
             const response = try localGroupSourceQuery(ptr, a, definition.route.value, request);
-            const page = try std.json.parseFromSliceLeaky(reads.SourcePage, a, response, .{ .allocate = .alloc_always });
+            const page = try record_reader.parseFromSliceLeaky(reads.SourcePage, a, response, .{ .allocate = .alloc_always });
             earlier_pending = earlier_pending or page.earlier_pending;
             if (revision) |expected| {
                 if (expected != page.revision) return error.EnrichmentSourceChanged;
@@ -10028,7 +10031,7 @@ pub const DB = struct {
             defer manager.deinit();
             if (try manager.loadPreparedEnrichments(alloc, control.prepare.txn_id)) |bytes| {
                 errdefer alloc.free(bytes);
-                var packet = try std.json.parseFromSlice(execution_resources.PreparedEnrichments, alloc, bytes, .{});
+                var packet = try record_reader.parseFromSlice(execution_resources.PreparedEnrichments, alloc, bytes, .{});
                 defer packet.deinit();
                 if (packet.value.mode != .seeds or !std.mem.eql(u8, &packet.value.request_digest, &digest)) return error.VersionConflict;
                 return bytes;
@@ -10067,7 +10070,7 @@ pub const DB = struct {
             defer manager.deinit();
             if (try manager.loadPreparedEnrichments(alloc, control.prepare.txn_id)) |bytes| {
                 errdefer alloc.free(bytes);
-                var packet = try std.json.parseFromSlice(execution_resources.PreparedEnrichments, alloc, bytes, .{});
+                var packet = try record_reader.parseFromSlice(execution_resources.PreparedEnrichments, alloc, bytes, .{});
                 defer packet.deinit();
                 if (!std.mem.eql(u8, &packet.value.request_digest, &digest)) return error.VersionConflict;
                 return bytes;
@@ -11552,7 +11555,7 @@ pub const DB = struct {
         var pair_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer pair_arena.deinit();
         const pair_alloc = pair_arena.allocator();
-        const header = try std.json.parseFromSliceLeaky(@import("../../system_catalog/policies.zig").InstallSnapshot, pair_alloc, bundle_bytes, .{ .ignore_unknown_fields = false });
+        const header = try record_reader.parseFromSliceLeaky(@import("../../system_catalog/policies.zig").InstallSnapshot, pair_alloc, bundle_bytes, .{ .ignore_unknown_fields = false });
         const schema_pair = header.schema_pair;
         const pair_schemas = if (schema_pair) |pair| try pair.materialize(pair_alloc) else null;
         if (schema_pair != null and self.sql_persistence != null) return error.RowPolicyUnsupported;
@@ -13383,7 +13386,7 @@ pub const DB = struct {
         };
         if (pair_bytes) |bytes| {
             if (bytes.len > row_policy_bundle_mod.max_bytes) return error.InvalidRowPolicyBundle;
-            var candidate = try std.json.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, self.alloc, bytes, .{ .ignore_unknown_fields = false });
+            var candidate = try record_reader.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, self.alloc, bytes, .{ .ignore_unknown_fields = false });
             defer candidate.deinit();
             if (candidate.value.schema_pair) |pair| {
                 if (candidate.value.table_id != self.core.identity_namespace.table_id) return error.RowPolicyCatalogChanged;
@@ -14902,7 +14905,26 @@ pub const DB = struct {
         return .{ .snapshot = snapshot_mutation, .core = self.core };
     }
 
-    fn applySqlLockBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
+    /// A statement lock is a metadata position in the installed lineage.
+    /// Replaying an admitted denial must return the same outcome even if its
+    /// owner has since retired. Never turn a storage failure into a denial.
+    pub fn applyOrderedStatementLock(self: *DB, req: types.BatchRequest, entry: OrderedApplyReceipt, lineage: [16]u8, worker: bool) !?apply_receipts.visibility.Rejection {
+        const visibility = apply_receipts.visibility;
+        if (self.isClosed()) return error.StorageUnavailable;
+        if (self.local_execution.replication_async_batch_mirror != null) return error.UnsupportedTimelineEffect;
+        if (try self.timelineRejection(entry, lineage)) |reason| {
+            if (reason.lockFailure() == null) return error.InvalidTimelineRecord;
+            return reason;
+        }
+        self.applySqlLockBatch(req, .{ .ordered_apply_receipt = entry, .bypass_replication_write_gate = true }, lineage) catch |err| {
+            const reason = visibility.Rejection.lockDecision(err) orelse return err;
+            try self.recordTimelineRejectionWithAdmission(entry, lineage, reason, .{ .worker = worker });
+            return reason;
+        };
+        return null;
+    }
+
+    fn applySqlLockBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions, lineage: ?[16]u8) !void {
         const locks = @import("../pessimistic_lock/control.zig");
         try locks.validateBatch(req);
         if (self.sql_persistence != null and req.sql_lock.?.native_control == null) switch (req.sql_lock.?.operation) {
@@ -14940,7 +14962,12 @@ pub const DB = struct {
                 if (opts.visibility_cancellation.isCancelled()) return error.EnrichmentWaitCanceled;
             }
             if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
-            if (opts.ordered_apply_receipt) |entry| if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+            // Validate ownership before touching the lock ledger. A legacy
+            // receipt cannot advance an installed statement frontier.
+            var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+            const markers: []const docstore_mod.KVPair = if (opts.ordered_apply_receipt) |entry|
+                (try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding())) orelse return
+            else if (lineage != null) return error.MissingTimelineStamp else &.{};
             const command = req.sql_lock.?;
             if (command.checked) |checked| {
                 if (checked.participant.spec.schema_version != self.core.index_manager.activeSchemaVersion()) return error.LockOwnerChanged;
@@ -15003,11 +15030,9 @@ pub const DB = struct {
             }
             if (revision_plan) |*plan| try plan.stage(&txn);
             for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-            if (opts.ordered_apply_receipt) |entry| {
-                var buffer: [ordered_apply_receipt_value_len]u8 = undefined;
-                const marker = orderedApplyReceiptWrite(entry, &buffer);
-                try txn.put(marker.key, marker.value);
-            }
+            // The ledger, any revision reservation, ordered receipt and
+            // statement head become durable together.
+            for (markers) |marker| try txn.put(marker.key, marker.value);
             if (opts.replication_applied_lsn_marker) |lsn| {
                 var buffer: [replication_applied_lsn_value_len]u8 = undefined;
                 const marker = replicationAppliedSequenceWrite(lsn, &buffer);
@@ -15133,7 +15158,7 @@ pub const DB = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const locks = @import("../pessimistic_lock/control.zig");
-        const query = try std.json.parseFromSliceLeaky(locks.Query, arena.allocator(), raw, .{});
+        const query = try record_reader.parseFromSliceLeaky(locks.Query, arena.allocator(), raw, .{});
         try query.validate();
         if (query.document_revisions) |selection| {
             if (self.core.table_catalog.storage_mode != .document) return error.InvalidLockScope;
@@ -15176,7 +15201,7 @@ pub const DB = struct {
             if (clock.physical == 0 or clock.history_commit_ns != null) return error.InvalidTimelinePosition;
             try req.requireTimelineMerge();
         };
-        if (req.sql_lock != null) return self.applySqlLockBatch(req, opts);
+        if (req.sql_lock != null) return self.applySqlLockBatch(req, opts, null);
         // Only a committed group adapter supplies the actual group and index.
         if (req.relational_index_owner_control != null) return error.InvalidBatchRequest;
         try types.validateGraphEndpointCleanupCommand(req);
@@ -16740,7 +16765,7 @@ pub const DB = struct {
     }
 
     fn parseContextTopology(alloc: Allocator, raw: []const u8) !std.json.Parsed(ContextTopology) {
-        return std.json.parseFromSlice(ContextTopology, alloc, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        return record_reader.parseFromSlice(ContextTopology, alloc, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidContextTopology,
         };
@@ -16761,7 +16786,7 @@ pub const DB = struct {
     fn refreshContextTopology(self: *DB, source: @import("context_host_json.zig").Topology) !void {
         const fetched = try source.fetch(self.alloc);
         defer self.alloc.free(fetched);
-        const parsed = std.json.parseFromSlice(ContextTopology, self.alloc, fetched, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(ContextTopology, self.alloc, fetched, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidContextTopology,
         };
@@ -16775,7 +16800,7 @@ pub const DB = struct {
         var previous_parsed: ?std.json.Parsed(ContextTopology) = null;
         defer if (previous_parsed) |*p| p.deinit();
         if (current) |value| {
-            previous_parsed = std.json.parseFromSlice(ContextTopology, self.alloc, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            previous_parsed = record_reader.parseFromSlice(ContextTopology, self.alloc, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => null,
             };
@@ -17727,7 +17752,7 @@ pub const DB = struct {
                         doc_ref: struct { table: []const u8, key: []const u8 },
                     },
                 };
-                const record = try std.json.parseFromSlice(Record, alloc, raw, .{ .ignore_unknown_fields = true });
+                const record = try record_reader.parseFromSlice(Record, alloc, raw, .{ .ignore_unknown_fields = true });
                 defer record.deinit();
                 var value = try producedAssetManifestAlloc(alloc, doc_key, artifact_name, try std.json.Stringify.valueAlloc(alloc, record.value, .{}), null, "");
                 errdefer value.deinit(alloc);
@@ -19940,7 +19965,7 @@ pub const DB = struct {
     ) !types.ArtifactRepairListResult {
         const configs = try self.core.listIndexes(alloc);
         defer types.freeIndexConfigs(alloc, configs);
-        std.mem.sort(types.IndexConfig, configs, {}, struct {
+        stable_sort.sort(types.IndexConfig, configs, {}, struct {
             fn lessThan(_: void, lhs: types.IndexConfig, rhs: types.IndexConfig) bool {
                 return std.mem.order(u8, lhs.name, rhs.name) == .lt;
             }
@@ -28618,7 +28643,7 @@ pub const DB = struct {
         const key = try assetStateKeyAlloc(alloc, doc, name);
         defer alloc.free(key);
         const raw = try read.get(key);
-        const state = try std.json.parseFromSlice(struct {
+        const state = try record_reader.parseFromSlice(struct {
             fingerprint: []const u8,
             children_pending: bool = false,
             unit_descriptors: []const @import("execution_resources.zig").DocumentExtractionUnitDescriptor,
@@ -29071,7 +29096,7 @@ pub const DB = struct {
     fn lookupRelationalIndexStatus(self: *DB, alloc: Allocator, bytes: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         const contract = @import("relational/indexes/status_contract.zig");
         if (bytes.len > 4096) return error.InvalidArgument;
-        var request = try std.json.parseFromSlice(contract.Request, alloc, bytes, .{});
+        var request = try record_reader.parseFromSlice(contract.Request, alloc, bytes, .{});
         defer request.deinit();
         if (request.value.name) |name| if (name.len == 0 or name.len > 1024) return error.InvalidArgument;
         var arena = std.heap.ArenaAllocator.init(alloc);
@@ -29193,12 +29218,12 @@ pub const DB = struct {
     fn lookupRelationalIntegrityJobs(self: *DB, alloc: Allocator, request_json: []const u8, options: types.LookupOptions) !?types.LookupResult {
         const integrity = @import("relational/integrity/integrity.zig");
         if (request_json.len > integrity.max_preparation_bytes) return error.InvalidIntegrityBudget;
-        var kind = try std.json.parseFromSlice(struct { kind: []const u8 = "discover" }, alloc, request_json, .{ .ignore_unknown_fields = true });
+        var kind = try record_reader.parseFromSlice(struct { kind: []const u8 = "discover" }, alloc, request_json, .{ .ignore_unknown_fields = true });
         defer kind.deinit();
         if (std.mem.eql(u8, kind.value.kind, "temporal_probe")) return self.lookupTemporalIntegrityProbe(alloc, request_json, options);
         if (request_json.len > 4096) return error.InvalidIntegrityBudget;
         if (std.mem.eql(u8, kind.value.kind, "retirement")) return self.lookupRelationalRetirement(alloc, request_json);
-        var request = try std.json.parseFromSlice(struct {
+        var request = try record_reader.parseFromSlice(struct {
             kind: enum { discover, references, claims, observations } = .discover,
             typed_nulls: bool = false,
             addresses: []const integrity.Address = &.{},
@@ -29367,7 +29392,7 @@ pub const DB = struct {
             generation_set: integrity.Digest,
             batches: []const []const integrity.Command,
         };
-        var request = try std.json.parseFromSlice(Query, alloc, json, .{ .allocate = .alloc_always });
+        var request = try record_reader.parseFromSlice(Query, alloc, json, .{ .allocate = .alloc_always });
         defer request.deinit();
         const query = request.value;
         if (!std.mem.eql(u8, query.kind, "temporal_probe") or query.batches.len == 0 or query.batches.len > integrity.max_commands) return error.InvalidIntegrityCommand;
@@ -29641,7 +29666,7 @@ pub const DB = struct {
         defer arena.deinit();
         const owned = arena.allocator();
         const contract = @import("group_source_contract.zig");
-        const query = try std.json.parseFromSliceLeaky(contract.Query, owned, raw, .{ .allocate = .alloc_always });
+        const query = try record_reader.parseFromSliceLeaky(contract.Query, owned, raw, .{ .allocate = .alloc_always });
         try query.validate();
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
@@ -29878,7 +29903,7 @@ pub const DB = struct {
             // `{"origin_counts":{"from","end","limit"}}`.
             if (std.mem.startsWith(u8, opts.seed_plan_json, "{\"origin_counts\":")) {
                 const Request = struct { origin_counts: struct { from: []const u8 = "", end: []const u8 = "", limit: u32 = 1000 } };
-                const parsed = std.json.parseFromSlice(Request, alloc, opts.seed_plan_json, .{}) catch return error.InvalidArgument;
+                const parsed = record_reader.parseFromSlice(Request, alloc, opts.seed_plan_json, .{}) catch return error.InvalidArgument;
                 defer parsed.deinit();
                 const request = parsed.value.origin_counts;
                 if (request.limit == 0 or request.limit > 100_000) return error.InvalidArgument;
@@ -30121,7 +30146,7 @@ pub const DB = struct {
     fn lookupRelationalRetirement(self: *DB, alloc: Allocator, request_json: []const u8) !?types.LookupResult {
         const retirement = @import("relational/integrity/retirement.zig");
         const activation = @import("relational/integrity/activation.zig");
-        var request = try std.json.parseFromSlice(struct { kind: []const u8, mode: enum { status, page } = .status, max_rows: u32 = 128, include_catalog: bool = true }, alloc, request_json, .{});
+        var request = try record_reader.parseFromSlice(struct { kind: []const u8, mode: enum { status, page } = .status, max_rows: u32 = 128, include_catalog: bool = true }, alloc, request_json, .{});
         defer request.deinit();
         if (request.value.max_rows == 0 or request.value.max_rows > 128) return error.InvalidIntegrityBudget;
         if (request.value.mode == .page) {
@@ -30214,7 +30239,7 @@ pub const DB = struct {
         const activation = @import("relational/integrity/activation.zig");
         const catalog_mod = @import("relational/integrity/catalog.zig");
         if (request_json.len > 1024) return error.InvalidConstraintActivation;
-        var request = try std.json.parseFromSlice(struct { mode: enum { status, page, retry, validation_status, validation_page, validation_recovery_status } = .status, max_rows: u32 = 128, schema_version: ?u32 = null, validation_id: ?[16]u8 = null }, alloc, request_json, .{});
+        var request = try record_reader.parseFromSlice(struct { mode: enum { status, page, retry, validation_status, validation_page, validation_recovery_status } = .status, max_rows: u32 = 128, schema_version: ?u32 = null, validation_id: ?[16]u8 = null }, alloc, request_json, .{});
         defer request.deinit();
         if (request.value.max_rows == 0 or request.value.max_rows > 128) return error.InvalidConstraintActivation;
         const semantic = request.value.mode == .validation_page or request.value.mode == .validation_status or request.value.mode == .validation_recovery_status;
@@ -31402,25 +31427,17 @@ pub const DB = struct {
             const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &self.lease };
             const guarded = checkpoint.token();
             try guarded.check();
-            var staged = try @import("../../common/backup_files.zig").StagedOutput.create(self.alloc, self.io, destination);
-            defer staged.deinit(self.alloc, self.io);
             var buffer: [64 * 1024]u8 = undefined;
-            var file = staged.file.writer(self.io, &buffer);
-            var ciphertext = std.Io.Writer.Hashed(std.crypto.hash.sha2.Sha256).initHasher(&file.interface, .init(.{}), &.{});
             var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = self.alloc, .io = self.io, .path = keyring };
-            var archive = try @import("../encrypted_backup.zig").Sealer.initWithCipher(self.alloc, self.io, keys.provider(), cipher, "", &ciphertext.writer);
-            defer archive.deinit(self.alloc);
+            var archive: @import("../../common/backup_files.zig").ArchiveOutput = undefined;
+            const writer = try archive.begin(self.alloc, self.io, destination, .{ .sealed = .{ .provider = keys.provider(), .cipher = cipher } }, &buffer, .{ .digest = .record, .cancellation = guarded });
+            defer archive.deinit();
             const restore = @import("../lite/restore_staging.zig");
-            var limited = restore.LimitedWriter.init(&archive.interface, restore.max_afb_file_bytes);
+            var limited = restore.LimitedWriter.init(writer, restore.max_afb_file_bytes);
             portable_backup.exportPinnedPrimaryToWriter(self.alloc, &self.scan, &limited.interface, table, backup_id, guarded) catch |err|
                 return if (limited.exceeded) error.BackupExpansionLimitExceeded else err;
-            try guarded.check();
-            try archive.finish();
-            try ciphertext.writer.flush();
-            try file.end();
-            try guarded.check();
-            try staged.publish(self.io);
-            return .{ .size_bytes = file.logicalPos(), .sha256 = ciphertext.hasher.finalResult() };
+            const receipt = try archive.commit();
+            return .{ .size_bytes = receipt.bytes, .sha256 = receipt.sha256.? };
         }
     };
 
@@ -31629,7 +31646,7 @@ pub const DB = struct {
             if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(cfg) or checkpoint.applied_sequence != sequence) return null;
             entry.* = .{ .name = cfg.name, .kind = @tagName(cfg.kind), .config_hash = types.indexConfigHash(cfg), .coverage_generation = cfg.coverage_generation, .checkpoint = checkpoint };
         }
-        std.mem.sort(Entry, entries, {}, struct {
+        stable_sort.sort(Entry, entries, {}, struct {
             fn less(_: void, left: Entry, right: Entry) bool {
                 return std.mem.lessThan(u8, left.name, right.name);
             }
@@ -31914,7 +31931,7 @@ pub const DB = struct {
         const root = try cut.pathAlloc(a, self.core.path, request.id);
         errdefer cut.discardStatement(a, io, self.core.path, request.id) catch {};
         const bytes = try @import("native_backup.zig").readFileAlloc(a, io, try std.fs.path.join(a, &.{ root, "query-cut.json" }), @import("native_backup.zig").max_manifest_bytes);
-        const manifest = try std.json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
+        const manifest = try record_reader.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
         var size: u64 = 0;
         for (manifest.files) |file| size = std.math.add(u64, size, file.size) catch return error.QueryCandidateBudgetExceeded;
         const digest = try cut.validateWithSourceProof(a, io, root, request, self.core.identity_namespace, cancellation);
@@ -32701,7 +32718,7 @@ pub const DB = struct {
                 .repair_reason = "",
             };
         }
-        std.mem.sort(native_backup.Projection, projections[0..projection_count], {}, struct {
+        stable_sort.sort(native_backup.Projection, projections[0..projection_count], {}, struct {
             fn lessThan(_: void, lhs: native_backup.Projection, rhs: native_backup.Projection) bool {
                 return std.mem.order(u8, lhs.name, rhs.name) == .lt;
             }
@@ -34620,8 +34637,7 @@ pub const DB = struct {
         }
         const repair_path = try index_repair_state.checkpointPathAlloc(alloc, path);
         defer alloc.free(repair_path);
-        var repair_location = index_repair_state.Location.nativeWithIo(repair_path, io);
-        repair_location.parent = if (generation_key) |*key| key else null;
+        const repair_location = index_repair_state.Location.nativeWithIo(repair_path, io, if (generation_key) |*key| key else null);
         if (index_repair_state.loadAt(alloc, repair_location)) |repair_state_value| {
             var repair_state = repair_state_value;
             defer repair_state.deinit(alloc);
@@ -35186,7 +35202,7 @@ pub const DB = struct {
     fn captureNativeEmptyImageBinding(db: *DB, alloc: Allocator) !@import("../../common/relation_persistence.zig").NativeBinding {
         var value = (try db.lookup(alloc, "", .{ .relational_topology_json = "{\"mode\":\"sql_relation_binding\"}" })) orelse return error.InvalidSqlRelationPersistence;
         defer value.deinit(alloc);
-        var parsed = try std.json.parseFromSlice(@import("../../common/relation_persistence.zig").NativeBinding, alloc, value.json, .{});
+        var parsed = try record_reader.parseFromSlice(@import("../../common/relation_persistence.zig").NativeBinding, alloc, value.json, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -35438,7 +35454,7 @@ pub const DB = struct {
                 var catalog = self.beginIndexCatalogIncarnationGuard();
                 defer catalog.deinit();
                 try self.resetManagedIndexAppliedSequencesForRestoreRepair(alloc);
-                try self.refreshManagedIndexWorkersLocked();
+                try self.resetManagedIndexWorkersLocked(.refresh);
             }
             try self.updateRestoreRuntimeRepairPhaseWithIo(alloc, io, "rebuild_graph", false);
             return true;
@@ -39262,7 +39278,7 @@ pub const DB = struct {
         var source_arena = std.heap.ArenaAllocator.init(preparation_alloc);
         defer source_arena.deinit();
         var packet = if (req.prepared_enrichments_json) |json|
-            try std.json.parseFromSlice(execution_resources.PreparedEnrichments, preparation_alloc, json, .{ .allocate = .alloc_always })
+            try record_reader.parseFromSlice(execution_resources.PreparedEnrichments, preparation_alloc, json, .{ .allocate = .alloc_always })
         else
             null;
         defer if (packet) |*value| value.deinit();
@@ -40073,7 +40089,7 @@ pub const DB = struct {
             var index_iterator = group.indexes.valueIterator();
             for (indexes) |*index| index.* = index_iterator.next().?.*;
             // Stable order is part of the prepared intent's immutable bytes.
-            std.mem.sort(effects.Index, indexes, {}, struct {
+            stable_sort.sort(effects.Index, indexes, {}, struct {
                 fn less(_: void, x: effects.Index, y: effects.Index) bool {
                     return std.mem.lessThan(u8, x.name, y.name);
                 }
@@ -41508,7 +41524,7 @@ pub const DB = struct {
     }
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
-        var request = try std.json.parseFromSlice(struct {
+        var request = try record_reader.parseFromSlice(struct {
             mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_pending, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, alias_index_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, dag_artifact_upload_format, context_maintenance, context_read, artifact_upload_format, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             alias_target: ?struct { namespace: doc_identity.Namespace, name: []const u8 } = null,
@@ -42235,7 +42251,7 @@ pub const DB = struct {
                     error.NotFound => "null",
                     else => return err,
                 };
-                var manifest = try std.json.parseFromSlice(?@import("relational/integrity/handoff.zig").Manifest, alloc, bytes, .{});
+                var manifest = try record_reader.parseFromSlice(?@import("relational/integrity/handoff.zig").Manifest, alloc, bytes, .{});
                 defer manifest.deinit();
                 try @import("relational/integrity/json.zig").write(manifest.value, &stream);
             },
@@ -42248,7 +42264,7 @@ pub const DB = struct {
                     error.NotFound => "null",
                     else => return err,
                 };
-                var progress = try std.json.parseFromSlice(?@import("relational/integrity/handoff.zig").PruneProgress, alloc, bytes, .{});
+                var progress = try record_reader.parseFromSlice(?@import("relational/integrity/handoff.zig").PruneProgress, alloc, bytes, .{});
                 defer progress.deinit();
                 try @import("relational/integrity/json.zig").write(progress.value, &stream);
             },
@@ -45192,7 +45208,7 @@ pub const DB = struct {
                             else => return err,
                         };
                         if (previous_manifest) |bytes| {
-                            var previous = try std.json.parseFromSlice(@import("relational/integrity/handoff.zig").Manifest, self.alloc, bytes, .{});
+                            var previous = try record_reader.parseFromSlice(@import("relational/integrity/handoff.zig").Manifest, self.alloc, bytes, .{});
                             defer previous.deinit();
                             if (!previous.value.destination.eql(command.fence)) return error.IntegrityHandoffDestinationResetRequired;
                         }
@@ -45391,7 +45407,7 @@ pub const DB = struct {
                             error.NotFound => return error.IntegrityHandoffIncomplete,
                             else => return err,
                         };
-                        var progress = try std.json.parseFromSlice(handoff.PruneProgress, self.alloc, raw_progress, .{});
+                        var progress = try record_reader.parseFromSlice(handoff.PruneProgress, self.alloc, raw_progress, .{});
                         defer progress.deinit();
                         if (!progress.value.complete or !progress.value.fence.eql((try topology.current(&txn)).?)) return error.IntegrityHandoffIncomplete;
                         try txn.delete(handoff.manifest_key);
@@ -46031,9 +46047,9 @@ pub const DB = struct {
         return resolved_finalized;
     }
 
-    /// A bounded owner operation keeps shared apply until its result is
-    /// owned. No acquired graph context may outlive this primary or its
-    /// physical generation. Reopenings and continuations repeat admission.
+    /// Capture the primary and graph readers under shared apply. Retain this
+    /// primary through the last physical graph read even when the graph owner
+    /// allows early release of apply. Continuations repeat admission.
     const GraphReadCut = struct {
         primary: docstore_mod.DocStore.Txn,
         published: bool,
@@ -46072,6 +46088,11 @@ pub const DB = struct {
         }
 
         fn edges(self: *@This(), database: *DB, entry: *index_manager_mod.IndexManager.GraphIndex, direction: graph_mod.EdgeDirection, partial: bool) !graph_mod.GraphIndex.EdgeReadContext {
+            // Replay may commit base edges and contributor selections separately,
+            // even for an unpublished source. Never wait for the projection worker.
+            if (self.published) try database.failIfIndexQuarantined(entry.config.name);
+            if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
+            defer entry.apply_mutex.unlock();
             if (!self.published) {
                 // Pin both sides of replay together even before a statement
                 // baseline exists. Never wait for replay while holding apply.
@@ -46079,11 +46100,6 @@ pub const DB = struct {
                 defer entry.apply_mutex.unlock();
                 return if (partial) entry.index.beginEdgeReadContextWithProof(direction) else entry.index.beginEdgeReadContext(direction);
             }
-            // Never wait for a projection worker behind a capture. Authorize
-            // the paired read under the same ownership as its checkpoint.
-            try database.failIfIndexQuarantined(entry.config.name);
-            if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
-            defer entry.apply_mutex.unlock();
             const source = try GraphSourceCut.capture(database, &self.primary);
             _ = try source.requireProjection(&self.primary, entry);
             var context = try entry.index.beginEdgeReadContextWithProof(direction);
@@ -46096,12 +46112,14 @@ pub const DB = struct {
     /// Physical graph reads retain the same admission, identity fence, and
     /// scan budget through selection and the owned result.
     pub const GraphColumnRead = struct {
+        cut: GraphReadCut,
         owner: *index_manager_mod.IndexManager.GraphReadOwner,
         session: graph_mod.GraphIndex.GraphMetricReadSession,
 
         pub fn deinit(self: *@This()) void {
             self.session.deinit();
             self.owner.release();
+            self.cut.deinit();
         }
     };
 
@@ -46115,13 +46133,21 @@ pub const DB = struct {
         const binding = try request.metric_index_identity.fence(request.metric_index_name) orelse return error.IndexGenerationMismatch;
         try self.lockApplySharedForGraphReadControlled(request.cancellation, request.execution_deadline_ns);
         defer self.core.unlockApplyShared();
-        _ = try self.currentIdentityReadGenerationForRequest(request.identity_read_generation);
+        var cut = try GraphReadCut.open(self, request.identity_read_generation);
+        errdefer cut.deinit();
         try self.validateIndexFence(binding);
         try self.requireGraphProjectionReady(binding.name);
         const owner = try self.core.index_manager.retainGraphReadOwner(binding.name);
         errdefer owner.release();
         const entry = self.core.graphIndex(binding.name) orelse return error.IndexNotFound;
-        return .{ .owner = owner, .session = try entry.index.retainGraphMetricColumns(alloc, names, policies) };
+        if (cut.published) try self.failIfIndexQuarantined(binding.name);
+        if (!entry.apply_mutex.tryLock()) return error.ReadUnavailable;
+        defer entry.apply_mutex.unlock();
+        if (cut.published) {
+            const source = try GraphSourceCut.capture(self, &cut.primary);
+            _ = try source.requireProjection(&cut.primary, entry);
+        }
+        return .{ .cut = cut, .owner = owner, .session = try entry.index.retainGraphMetricColumns(alloc, names, policies) };
     }
 
     pub fn graphEdgesForInternalRead(
@@ -46129,14 +46155,17 @@ pub const DB = struct {
         alloc: Allocator,
         request: @import("../../api/graph.zig").GraphEdgesRequest,
     ) !@import("../../api/graph.zig").GraphEdgesResponse {
-        const check = @import("../../api/query_execution_contract.zig").checkQueryDeadline;
-        const control = types.SearchRequest{ .cancellation = request.cancellation, .execution_deadline_ns = request.execution_deadline_ns };
-        try check(control);
+        if (request.physical_scan_observation) |observed| observed.* = 0;
+        try request.checkActive();
         var row_policy_lease = try self.beginRawGraphReadLease();
         defer row_policy_lease.release();
-        // Only hold apply until the native readers own their definition and
-        // stores. The policy lease stays live until delivery.
+        // Secure raw admission before examining caller-supplied proof details.
+        // Keep the lease through delivery, but release apply after capture.
+        try @import("../../api/graph.zig").validateGraphEdgesTensorAccessPath(alloc, request);
+        try request.checkActive();
         var now_ns = request.ttl_now_ns;
+        var cut: ?GraphReadCut = null;
+        defer if (cut) |*held| held.deinit();
         var owner: ?*index_manager_mod.IndexManager.GraphReadOwner = null;
         defer if (owner) |handle| handle.release();
         var pinned = capture: {
@@ -46152,26 +46181,24 @@ pub const DB = struct {
                 if (active != scope.incarnation) return error.CatalogGenerationChanged;
                 try self.requireRecordedContextAudience(scope.audience);
             }
-            var cut = try GraphReadCut.open(self, request.identity_read_generation);
-            defer cut.deinit();
+            cut = try GraphReadCut.open(self, request.identity_read_generation);
             if (hierarchy_graph.isIndex(request.index_name)) {
                 var result = try self.hierarchyEdgesForInternalRead(alloc, request);
                 errdefer result.deinit(alloc);
-                try check(control);
+                try request.checkActive();
                 try row_policy_lease.check();
                 return result;
             }
             try self.requireGraphProjectionReady(request.index_name);
             owner = try self.core.index_manager.retainGraphReadOwner(request.index_name);
             const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
-            if (request.physical_scan_observation) |observed| observed.* = 0;
             if (now_ns == 0) now_ns = entry.index.clock.nowRealtimeNs();
-            break :capture try cut.edges(self, entry, request.direction, request.allow_partial_keys and request.keys.len != 0);
+            break :capture try cut.?.edges(self, entry, request.direction, request.allow_partial_keys and request.keys.len != 0);
         };
         defer pinned.deinit();
         var result = try @import("../../api/graph.zig").readGraphEdgesInContext(alloc, &pinned, request, now_ns);
         errdefer result.deinit(alloc);
-        try check(control);
+        try request.checkActive();
         try row_policy_lease.check();
         return result;
     }
@@ -46305,6 +46332,7 @@ pub const DB = struct {
     /// the apply-shared lock. The edges come from the published hierarchy, so
     /// a statement that sees a newer publication sees its new children.
     pub fn hierarchyCypherEdgePageLocked(self: *DB, alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits, cut: ?*CypherPinnedSnapshot) !graph_mod.CypherEdgePage {
+        if (cut) |pinned| try pinned.requireCurrent(self);
         var source = HierarchyGraphSource.init(self, alloc, .{});
         source.pinned = cut;
         defer source.deinit();
@@ -46329,6 +46357,7 @@ pub const DB = struct {
     /// The node body of an artifact the caller has already authorized.
     pub fn cypherArtifactPayload(self: *DB, alloc: Allocator, key: []const u8, cut: ?*CypherPinnedSnapshot) !?types.LookupResult {
         if (comptime storage_engine.enabled) return storage_engine.call("cypherArtifactPayload", .{ self, alloc, key, cut });
+        if (cut) |pinned| try pinned.requireCurrent(self);
         var artifact = (try self.getPublicArtifactAt(alloc, key, cut)) orelse return null;
         defer artifact.deinit(alloc);
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -46346,6 +46375,12 @@ pub const DB = struct {
     pub const CypherPinnedSnapshot = @import("cypher_pinned_read.zig").Snapshot;
     pub const CypherEdgeScanCursor = graph_mod.CypherEdgeScanCursor;
     pub const CypherEdgePage = graph_mod.CypherEdgePage;
+    pub fn requireCypherPrimaryAdmission(self: *DB, primary: *docstore_mod.DocStore.Txn) !void {
+        if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
+        try self.requireNativeRestoreServing(primary);
+        try transactions_mod.checkExternalReadAdmission(primary);
+    }
+
     pub fn captureCypherPinnedSnapshot(self: *DB, alloc: Allocator, fence: *const StatementReadFence, graph: @import("cypher").catalog.Graph, table: []const u8) !CypherPinnedSnapshot {
         if (comptime storage_engine.enabled) return storage_engine.call("captureCypherPinnedSnapshot", .{ self, alloc, (fence.handle orelse return error.InvalidArgument), graph, table });
         return @import("cypher_pinned_read.zig").capture(self, alloc, fence, graph, table);
@@ -46379,15 +46414,23 @@ pub const DB = struct {
     }
     pub fn openCypherPinnedDocumentSession(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, from: []const u8, to: []const u8, opts: types.ScanOptions) !*DocumentReadSession {
         if (comptime storage_engine.enabled) return DocumentReadSession.fromHandle(alloc, try storage_engine.call("openCypherPinnedDocumentSession", .{ self, alloc, cut, from, to, opts }));
+        try cut.requireCurrent(self);
+        var lease = try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database);
+        errdefer lease.release();
         var schema = self.core.acquireSchemaView();
         defer if (schema) |*view| view.release();
         if ((if (schema) |view| view.version() else 0) != cut.schema_version) return error.SchemaVersionChanged;
-        return DocumentReadSession.openSnapshot(alloc, self.core.store, try cut.primary.forkRead(), schema, cut.byte_range, from, to, opts, cut.now);
+        const session = try DocumentReadSession.openSnapshot(alloc, self.core.store, try cut.forkPrimary(self), schema, cut.byte_range, from, to, opts, cut.now);
+        errdefer session.deinit();
+        session.policy = try self.captureDocumentPolicy(alloc, schema, opts, cut);
+        try self.initializeDocumentReadSessionPrivacy(session, opts);
+        session.row_policy_lease = lease;
+        return session;
     }
     pub fn openCypherPinnedRelationalSession(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, from: []const u8, to: []const u8, opts: types.ScanOptions) !*RelationalReadSession {
         if (comptime storage_engine.enabled) return RelationalReadSession.fromHandle(alloc, try storage_engine.call("openCypherPinnedRelationalSession", .{ self, alloc, cut, from, to, opts }));
         var statement: RelationalStatementSnapshot = snapshot: {
-            var read = try cut.primary.forkRead();
+            var read = try cut.forkPrimary(self);
             errdefer read.abort();
             const lease = try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database);
             break :snapshot .{ .index_catalog_captured = true, .indexes = if (cut.indexes) |indexes| .{ .head = indexes.head, .plan = indexes.plan.clone() } else null, .read = read, .schema_version = cut.schema_version, .row_policy_lease = lease, .row_policy_phase = cut.row_policy_phase, .row_policy_generation = cut.row_policy_generation, .row_policy_catalog_epoch = cut.row_policy_catalog_epoch };
@@ -46467,6 +46510,7 @@ pub const DB = struct {
     }
     pub fn cypherPinnedAdjacencyRoutes(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot) ![]const @import("cypher").backend.AdjacencyRoute {
         if (comptime storage_engine.enabled) return storage_engine.call("cypherPinnedAdjacencyRoutes", .{ self, alloc, cut });
+        try cut.requireCurrent(self);
         return @import("cypher_pinned_read.zig").adjacencyRoutes(alloc, cut);
     }
     pub fn graphEdgesForCypherPinnedSnapshot(self: *DB, alloc: Allocator, cut: *CypherPinnedSnapshot, index: []const u8, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits) !graph_mod.CypherEdgePage {
@@ -46511,12 +46555,7 @@ pub const DB = struct {
     /// Called with the admission lease held. A pinned graph snapshot cannot
     /// confer its old authority to a new reader, even at the same schema.
     pub fn captureDocumentPolicy(self: *DB, a: Allocator, schema: ?schema_registry_mod.SchemaView, opts: types.ScanOptions, cut: ?*CypherPinnedSnapshot) !?*row_policy_bundle_mod.ReadEvaluation {
-        if (cut) |pinned| {
-            const gate = &self.local_execution.row_policy_gate;
-            if (gate.currentPhase() != pinned.row_policy_phase or
-                gate.generation.load(.acquire) != pinned.row_policy_generation or
-                gate.catalog_epoch.load(.acquire) != pinned.row_policy_catalog_epoch) return error.RowPolicyCatalogChanged;
-        }
+        if (cut) |pinned| try pinned.requireCurrent(self);
         if (opts.row_policy_principal_proof.len == 0) return null;
         const view = schema orelse return error.RowPolicyCatalogChanged;
         if (view.storageMode() != .document or opts.privacy_status or opts.privacy_original) return error.RowPolicyUnsupported;
@@ -46591,6 +46630,12 @@ pub const DB = struct {
         if (hierarchy_graph.isIndex(index_name)) return .{ .incarnation = 1, .config_hash = 1 };
         self.core.lockApplyShared();
         defer self.core.unlockApplyShared();
+        return self.cypherGraphIndexIdentityLocked(alloc, index_name);
+    }
+
+    /// Caller holds apply across identification and the corresponding graph
+    /// reader capture. A replacement cannot pair a new root with an old name.
+    pub fn cypherGraphIndexIdentityLocked(self: *const DB, alloc: Allocator, index_name: []const u8) !?@import("cypher").catalog.IndexIdentity {
         self.core.index_manager.catalog_mutex.lockShared();
         defer self.core.index_manager.catalog_mutex.unlockShared();
         const cfg = self.core.index_manager.get(index_name) orelse return null;
@@ -48846,7 +48891,7 @@ pub const DB = struct {
         const before = try catalog.serializeCatalog(self.alloc, entries);
         defer self.alloc.free(before);
         if (!std.mem.eql(u8, before, local.enrichments)) return;
-        const desired = try std.json.parseFromSlice([]catalog.EnrichmentConfig, self.alloc, command.catalogs.enrichments, .{});
+        const desired = try record_reader.parseFromSlice([]catalog.EnrichmentConfig, self.alloc, command.catalogs.enrichments, .{});
         defer desired.deinit();
         if (desired.value.len != entries.len) return;
         var positions = std.StringHashMap(usize).init(self.alloc);
@@ -49256,7 +49301,7 @@ pub const DB = struct {
         }
         const raw = try self.core.getStoreValue(self.alloc, intent.resolver_cursor_key);
         defer if (raw) |bytes| self.alloc.free(bytes);
-        var parsed = if (raw) |bytes| std.json.parseFromSlice(intent.ResolverCursor, self.alloc, bytes, .{}) catch |err| switch (err) {
+        var parsed = if (raw) |bytes| record_reader.parseFromSlice(intent.ResolverCursor, self.alloc, bytes, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.ArtifactCatalogCorrupt,
         } else null;
@@ -50725,7 +50770,9 @@ pub const DB = struct {
         return true;
     }
 
-    fn refreshManagedIndexWorkersLocked(self: *DB) !void {
+    /// Requires the structural guard, outside apply. removeWorker can join
+    /// an in-flight replay whose final publication needs the apply lock.
+    fn resetManagedIndexWorkersLocked(self: *DB, mode: enum { stop, refresh }) !void {
         if (!self.start_index_workers) return;
 
         const managed_indexes = try self.core.managedIndexes(self.alloc);
@@ -50737,6 +50784,7 @@ pub const DB = struct {
         for (managed_indexes) |index_ref| {
             self.executor.removeWorker(index_ref.name);
         }
+        if (mode == .stop) return;
         for (managed_indexes) |index_ref| {
             const applied = try self.core.loadAppliedSequence(self.alloc, index_ref.name);
             try self.executor.addWorker(index_ref.name, index_ref, applied);
@@ -51340,6 +51388,16 @@ pub const DB = struct {
         }
     }
 
+    /// A producer can append the vector needed to prove the source row at
+    /// a later journal sequence. A manual consumer cannot wait for itself to
+    /// visit that sequence while blocked on the earlier one. Include those
+    /// writes only for drains that already follow new targets. Keep the
+    /// original boundary for the loop's next producer pass.
+    fn derivedTargetAfterEnrichment(self: *DB, sequence: u64) u64 {
+        if (self.enrichment_runtime == null) return sequence;
+        return @max(sequence, self.core.nextDerivedSequence());
+    }
+
     fn runMaintenanceUntilWithOptions(self: *DB, sequence: u64, sync_targets: ManagedSyncTargets, options: ReplayDrainOptions) !void {
         _ = try self.drainStandaloneGraphEndpointCleanup();
         var stable_target = @max(sequence, self.currentMaintenanceTargetSequence());
@@ -51354,7 +51412,8 @@ pub const DB = struct {
             // Drain the producer boundary first, then every consumer observes
             // the complete revision and can advance from durable evidence.
             try self.runEnrichmentUntilForDrain(stable_target, options);
-            try self.runDerivedUntilWithOptions(stable_target, options);
+            const through = if (options.follow_new_targets and !options.bounded_replay) self.derivedTargetAfterEnrichment(stable_target) else stable_target;
+            try self.runDerivedUntilWithOptions(through, options);
             if (!options.follow_new_targets) return;
             if (options.no_progress_timeout_ns != 0) try self.checkTargetAdvanceNoProgress(options.no_progress_timeout_ns);
 
@@ -51438,7 +51497,8 @@ pub const DB = struct {
             }
             // Hidden import pages commit before all generated artifacts exist.
             // Only the restore seal can certify their final vector coverage.
-            try self.runDerivedUntilWithVisibilityScope(stable_target, wait, sync_targets.restore_staging and self.enrichment_runtime == null);
+            const through = if (completion == .successful_requests) self.derivedTargetAfterEnrichment(stable_target) else stable_target;
+            try self.runDerivedUntilWithVisibilityScope(through, wait, sync_targets.restore_staging and self.enrichment_runtime == null);
 
             const next_target = self.core.nextDerivedSequence();
             if (completion == .published_cut or next_target <= stable_target) {
@@ -51455,7 +51515,7 @@ pub const DB = struct {
         var stable_target = sequence;
         while (true) {
             try self.runEnrichmentUntil(stable_target);
-            try self.runDerivedUntilTargets(stable_target, index_names);
+            try self.runDerivedUntilTargets(self.derivedTargetAfterEnrichment(stable_target), index_names);
 
             const next_target = self.core.nextDerivedSequence();
             if (next_target <= stable_target) {
@@ -53333,7 +53393,7 @@ pub const DB = struct {
     pub fn runGraphMetricServiceMaintenanceJsonAlloc(self: *DB, alloc: Allocator, body: []const u8) ![]u8 {
         if (comptime storage_engine.enabled) return storage_engine.call("runGraphMetricServiceMaintenanceJsonAlloc", .{ self, alloc, body });
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        var parsed = std.json.parseFromSlice(GraphMetricServiceMaintenanceRequest, alloc, if (body.len == 0) "{}" else body, .{
+        var parsed = record_reader.parseFromSlice(GraphMetricServiceMaintenanceRequest, alloc, if (body.len == 0) "{}" else body, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch return error.InvalidGraphMetricRuntimeConfig;
@@ -54020,8 +54080,9 @@ pub const DB = struct {
 
     pub fn runVectorBlockMaintenanceForIdle(self: *DB) !usize {
         if (comptime storage_engine.enabled) return storage_engine.call("runVectorBlockMaintenanceForIdle", .{self});
+        if (!self.open_mode.allowsIndexWorkers() or self.core.discard_storage_writes) return 0;
         const result = try self.publishVectorBlockBasesOnlineReported(.{});
-        if (self.open_mode == .writer and !result.busy and self.core.index_manager.protection.protectsIndexWals()) {
+        if (!result.busy and self.core.index_manager.protection.protectsIndexWals()) {
             var lease = self.tryAcquireIndexCatalogReadLease() orelse return result.published;
             defer lease.release();
             try self.core.index_manager.publishIdleWalBoundaries(self.core.apply_mutex);
@@ -58421,11 +58482,18 @@ pub const DB = struct {
         var structural_guard = self.beginIndexStructuralMutation("portable runtime activation", "*");
         defer structural_guard.deinit();
         self.stopResolverReplayRuntimes();
+        // A pristine Lite target may already have a default text worker.
+        // Retire it (or the partial registrations from a previous attempt)
+        // before replacing the catalog. Otherwise hasWorkers() routes the
+        // first post-import barrier to an executor that has never heard of
+        // the restored indexes, and the journal can retire their writes.
+        try self.resetManagedIndexWorkersLocked(.stop);
         {
             lockApply(self);
             defer self.core.unlockApply();
             try self.loadPortableRuntimeAfterPublicationLocked();
         }
+        if (self.start_index_workers) try startAsyncWorkers(self);
         try self.startResolverReplayRuntimesIfConfigured();
     }
 
@@ -59618,11 +59686,7 @@ pub const DB = struct {
                 for (write_plan.?.plan().generated_templates) |request| {
                     if (request.context_sources_json.len != 0) try names.append(owned, requestArtifactName(request));
                 }
-                std.mem.sort([]const u8, names.items, {}, struct {
-                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.order(u8, a, b) == .lt;
-                    }
-                }.lessThan);
+                @import("../sort_strings.zig").sort(names.items);
                 var last = continuation.*[audit_prefix.len..];
                 var missing: std.ArrayList(staging.Artifact) = .empty;
                 var bytes: usize = 0;
@@ -59797,7 +59861,7 @@ pub const DB = struct {
                 examined_artifacts += 1;
             }
             if (audience_pass or emitted_fence) {
-                std.mem.sort(staging.Artifact, artifacts.items, {}, struct {
+                stable_sort.sort(staging.Artifact, artifacts.items, {}, struct {
                     fn lessThan(_: void, lhs: staging.Artifact, rhs: staging.Artifact) bool {
                         return std.mem.order(u8, lhs.key, rhs.key) == .lt;
                     }
@@ -62101,7 +62165,7 @@ pub const DB = struct {
         var parsed_query: ?std.json.Parsed(types.RelationalRowQuery) = null;
         defer if (parsed_query) |*value| value.deinit();
         const request = opts.relational_query orelse if (opts.relational_query_json.len != 0) parsed: {
-            parsed_query = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{});
+            parsed_query = try record_reader.parseFromSlice(types.RelationalRowQuery, alloc, opts.relational_query_json, .{});
             break :parsed parsed_query.?.value;
         } else null;
         const vector = if (request) |input| input.tenant_vector else null;
@@ -62397,7 +62461,7 @@ pub const DB = struct {
         session.* = .{ .alloc = alloc, .cancellation = opts.cancellation, .deadline_ns = opts.execution_deadline_ns, .preparation_runtime = if (self.backend_runtime.io()) |io| .{ .io = io } else null };
         try session.checkpoint();
         const Input = types.RelationalRowQuery;
-        var parsed_json: ?std.json.Parsed(Input) = if (opts.relational_query == null) std.json.parseFromSlice(Input, alloc, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false, .ignore_unknown_fields = true }) catch |err| switch (err) {
+        var parsed_json: ?std.json.Parsed(Input) = if (opts.relational_query == null) record_reader.parseFromSlice(Input, alloc, opts.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false, .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidRelationalRowsRequest,
         } else null;
@@ -63486,7 +63550,26 @@ pub const DB = struct {
         exec_ctx: types.ExecutionContext,
     ) !SearchWithCapturedRequestResult {
         if (comptime storage_engine.enabled) return storage_engine.call("searchWithCapturedRequestAndExecutionContext", .{ self, alloc, req, exec_ctx });
-        var accounting = QueryRecoveryAccounting{};
+        return self.searchWithCapturePolicy(alloc, req, exec_ctx, false);
+    }
+
+    /// A Lite connection can hold the gate needed by the publisher. Yield
+    /// only while selecting the first statement frontier. Never signal a
+    /// retry from evaluation, hydration, or a partially executed query.
+    pub fn searchWithLiteAdmission(self: *DB, alloc: Allocator, req: types.SearchRequest) !SearchWithCapturedRequestResult {
+        if (comptime storage_engine.enabled) return self.searchWithCapturedRequest(alloc, req);
+        std.debug.assert(req.read_mode == .published and req.minimum_revision == null);
+        return self.searchWithCapturePolicy(alloc, req, .{}, true);
+    }
+
+    fn searchWithCapturePolicy(
+        self: *DB,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        exec_ctx: types.ExecutionContext,
+        yield_publication: bool,
+    ) !SearchWithCapturedRequestResult {
+        var accounting: QueryRecoveryAccounting = .{ .yield_publication = yield_publication };
         defer accounting.elapsed.deinit(self.alloc);
         while (true) {
             if (req.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
@@ -63634,6 +63717,16 @@ pub const DB = struct {
         // Keep degraded requests out of catalog/apply lock queues. Revalidate
         // after admission below to close publication's check-to-use race.
         try self.enforcePortableRuntimeGate();
+        if (req.document_authority_mode == .lookup) {
+            // Internal exact-ID batches have no scoring relation. Take the
+            // same admission and visibility checks as a primary point read.
+            // Never ask the legacy search executor to serve a live timeline.
+            if (statement_only) return error.StatementNotApplicable;
+            try self.lockApplySharedControlled(req.cancellation, req.execution_deadline_ns);
+            defer self.core.unlockApplyShared();
+            const bound = try self.searchRequestAtCurrentIdentityGeneration(req);
+            return .{ .request = bound, .result = try self.hydratePrimaryDocuments(alloc, bound) };
+        }
         var privacy_arena = std.heap.ArenaAllocator.init(alloc);
         defer privacy_arena.deinit();
         const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
@@ -63683,6 +63776,8 @@ pub const DB = struct {
                     // never rerun a partially executed statement on a newer one.
                     var statement = self.captureRankedStatement(alloc, bounded, null) catch |err| switch (err) {
                         error.IndexRebuilding => {
+                            if (accounting.yield_publication and accounting.retries == 0 and text_read)
+                                return error.LiteRankedAdmissionPending;
                             if (req.read_mode != .at_least) return err;
                             const remaining = deadline -| platform_time.monotonicNs();
                             if (remaining == 0) return error.Timeout;
@@ -63794,14 +63889,52 @@ pub const DB = struct {
     }
 
     fn isPrimaryLookup(req: types.SearchRequest) bool {
-        return req.document_authority_mode == .lookup and req.include_stored and req.query == .match_all and req.filter_doc_ids_positive and req.filter_doc_ids.len <= 64 and
-            req.index_name == null and req.fields.len == 0 and req.include_all_fields and req.offset == 0 and req.limit >= req.filter_doc_ids.len and
-            req.full_text == null and req.full_text_queries.len == 0 and req.dense == null and req.dense_queries.len == 0 and req.sparse == null and req.sparse_queries.len == 0 and
-            req.graph_queries.len == 0 and req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and
-            req.resolved_doc_filter == null and req.exclude_doc_ids.len == 0 and req.filter_prefix.len == 0 and req.order_by.len == 0 and !req.count_only;
+        validatePrimaryHydration(req) catch return false;
+        return true;
+    }
+
+    // Only internal hydration uses this shape. Refuse extra predicates,
+    // projections and future retrieval controls instead of ignoring them.
+    fn validatePrimaryHydration(req: types.SearchRequest) !void {
+        if (req.document_authority_mode != .lookup or req.query != .match_all or
+            !req.include_stored or !req.include_all_fields or !req.filter_doc_ids_positive or
+            req.filter_doc_ids.len == 0 or req.filter_doc_ids.len > 64 or req.limit < req.filter_doc_ids.len or
+            (req.return_mode != .parent and req.return_mode != .member)) return error.InvalidQueryRequest;
+        const defaults: types.SearchRequest = .{};
+        var remaining = req;
+        inline for (.{
+            "document_authority_mode",  "document_authority_group",   "document_lookup_groups", "prepared_read_table_id",
+            "filter_doc_ids_positive",  "filter_doc_ids",             "include_stored",         "include_all_fields",
+            "limit",                    "return_mode",                "index_alias_fences",     "recorded_context_audience",
+            "identity_read_generation", "privacy_policy_version",     "response_table_name",    "response_live_read",
+            "omit_resolved_indexes",    "prefer_published_statement", "graph_owning_table",     "graph_index_complete_snapshot",
+            "graph_ttl_now_ns",         "defer_stored_projection",    "profile",                "execution_deadline_ns",
+            "public_query_started_ns",  "public_query_clock",         "cancellation",           "telemetry_statement_id",
+            "telemetry_preparation",    "parsed_filter",              "parsed_exclusion",       "parsed_filters",
+        }) |name| @field(remaining, name) = @field(defaults, name);
+        inline for (comptime std.meta.fieldNames(types.SearchRequest)) |name| {
+            const field = @field(remaining, name);
+            const info = @typeInfo(@TypeOf(field));
+            const extra = if (comptime info == .pointer and info.pointer.size == .slice)
+                field.len != 0
+            else
+                !std.meta.eql(field, @field(defaults, name));
+            if (extra) {
+                if (benchQueryProfileEnabled()) std.log.info("antfly_bench_hydration blocking_field={s}", .{name});
+                return error.InvalidQueryRequest;
+            }
+        }
     }
 
     fn hydratePrimaryDocuments(self: *DB, alloc: Allocator, req: types.SearchRequest) !types.SearchResult {
+        try validatePrimaryHydration(req);
+        _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
+        var txn = try self.core.store.beginReadTxn();
+        defer txn.abort();
+        if (!self.hasLeasedNativeQueryCut()) try self.requireDirectInstant(&txn);
+        var schema = self.core.acquireSchemaView();
+        defer if (schema) |*view| view.release();
+        const pin: PinnedSearchRead = .{ .txn = &txn, .schema = schema, .primary_filter = true };
         var keys: std.ArrayList([]const u8) = .empty;
         defer keys.deinit(alloc);
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -63809,10 +63942,22 @@ pub const DB = struct {
         for (req.filter_doc_ids) |key| {
             try db_query_search.checkSearchRequestDeadline(req);
             if (!self.core.byteRange().contains(key) or (try seen.getOrPut(alloc, key)).found_existing) continue;
-            if (try isExpiredDocumentKey(self, alloc, key)) continue;
             try keys.append(alloc, key);
         }
-        const values = try loadStoredSearchDocumentsMany(self, alloc, keys.items, null);
+        if (SearchExpiry.init(schema)) |clock| {
+            var expiry = clock;
+            defer expiry.deinit(alloc);
+            var keep: [64]bool = @splat(true);
+            try expiry.filter(self, alloc, alloc, pin, keys.items, keep[0..keys.items.len]);
+            var live: usize = 0;
+            for (keys.items, keep[0..keys.items.len]) |key, visible| {
+                if (!visible) continue;
+                keys.items[live] = key;
+                live += 1;
+            }
+            keys.shrinkRetainingCapacity(live);
+        }
+        const values = try loadStoredSearchDocumentsManyAt(self, alloc, keys.items, &req, null, pin);
         defer freeOptionalOwnedBytes(alloc, values);
         var hits: std.ArrayList(types.SearchHit) = .empty;
         errdefer {
@@ -63820,6 +63965,7 @@ pub const DB = struct {
             hits.deinit(alloc);
         }
         for (keys.items, values) |key, *value| {
+            try db_query_search.checkSearchRequestDeadline(req);
             const json = value.* orelse continue;
             const id = try alloc.dupe(u8, key);
             errdefer alloc.free(id);
@@ -63834,10 +63980,7 @@ pub const DB = struct {
         // relation. Memory/control/support rows must agree with point lookup
         // even when their ordinary search visibility differs. The outer read
         // lease and routed read barrier still own admission and consistency.
-        if (req.document_authority_mode == .lookup) {
-            if (!isPrimaryLookup(req)) return error.InvalidQueryRequest;
-            return self.hydratePrimaryDocuments(alloc, req);
-        }
+        if (req.document_authority_mode == .lookup) return self.hydratePrimaryDocuments(alloc, req);
         var request = req;
         // A caller cannot promote a mutable DB into an immutable cache scope.
         request.value_search_scope = self.retained_value_scope;
@@ -64632,7 +64775,7 @@ pub const DB = struct {
         raw: std.json.Value,
         ctx: MembershipPredicateContext,
     ) ![]const []const u8 {
-        const spec = std.json.parseFromValueLeaky(MembershipReachableSpec, alloc, raw, .{}) catch |err| {
+        const spec = record_reader.parseFromValueLeaky(MembershipReachableSpec, alloc, raw, .{}) catch |err| {
             return if (err == error.OutOfMemory) err else error.InvalidArgument;
         };
         if (spec.index.len == 0 or spec.start.keys.len == 0) return error.InvalidArgument;
@@ -64703,7 +64846,7 @@ pub const DB = struct {
         raw: std.json.Value,
         ctx: MembershipPredicateContext,
     ) ![]const []const u8 {
-        const spec = std.json.parseFromValueLeaky(MembershipSimilarSpec, alloc, raw, .{}) catch |err| {
+        const spec = record_reader.parseFromValueLeaky(MembershipSimilarSpec, alloc, raw, .{}) catch |err| {
             return if (err == error.OutOfMemory) err else error.InvalidArgument;
         };
         if (spec.index.len == 0) return error.InvalidArgument;
@@ -65168,11 +65311,7 @@ pub const DB = struct {
                 !(internal_keys.isChunkArtifactRecordKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key))) return null;
             try keys.append(a, key);
         }
-        std.mem.sort([]const u8, keys.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(keys.items);
         for (keys.items, 0..) |key, i| {
             if (i != 0 and std.mem.eql(u8, keys.items[i - 1], key)) return null;
         }
@@ -65299,7 +65438,7 @@ pub const DB = struct {
             prefixes[initialized] = .{ .parent = parent, .prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, parent, if (member_kind == .asset) "asset" else "chunk", artifact_name) };
             initialized += 1;
         }
-        std.mem.sort(Scope, prefixes, {}, struct {
+        stable_sort.sort(Scope, prefixes, {}, struct {
             fn less(_: void, a: Scope, other: Scope) bool {
                 return std.mem.order(u8, a.prefix, other.prefix) == .lt;
             }
@@ -65638,7 +65777,7 @@ pub const DB = struct {
                 .legacy_units = legacy_units,
             });
         }
-        std.mem.sort(HierarchyNavigationArtifact, artifacts.items, {}, hierarchyNavigationArtifactLessThan);
+        stable_sort.sort(HierarchyNavigationArtifact, artifacts.items, {}, hierarchyNavigationArtifactLessThan);
         if (artifacts.items.len > 1) {
             for (artifacts.items[1..], artifacts.items[0 .. artifacts.items.len - 1]) |current, previous| {
                 if (std.mem.eql(u8, current.name, previous.name)) return error.InvalidDocumentExtractionState;
@@ -67650,7 +67789,7 @@ pub const DB = struct {
             offset += page.len;
             var positions: [256]usize = undefined;
             for (positions[0..page.len], 0..) |*slot, slot_index| slot.* = slot_index;
-            std.mem.sort(usize, positions[0..page.len], page, struct {
+            stable_sort.sort(usize, positions[0..page.len], page, struct {
                 fn less(numbers: []const doc_set.DocOrdinal, lhs: usize, rhs: usize) bool {
                     return numbers[lhs] < numbers[rhs];
                 }
@@ -70292,7 +70431,7 @@ pub const DB = struct {
             const req = statement.reader.request;
             const encoded = if (candidates) |raw| blk: {
                 if (raw.len > 1024 * 1024) return error.QueryCandidateBudgetExceeded;
-                var inputs = try std.json.parseFromSlice(aggregations_mod.contract.BackgroundCandidates, a, raw, .{});
+                var inputs = try record_reader.parseFromSlice(aggregations_mod.contract.BackgroundCandidates, a, raw, .{});
                 defer inputs.deinit();
                 const result = try domain.countBackground(a, inputs.value, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns });
                 defer a.free(result.frequencies);
@@ -70369,7 +70508,7 @@ pub const DB = struct {
             // reduction over the original pinned predicate and permissions.
             if (shards) |body| {
                 if (body.len != 0 and body[0] == '{') {
-                    const input = try std.json.parseFromSlice(struct { exact_histograms: []const u8 }, a, body, .{});
+                    const input = try record_reader.parseFromSlice(struct { exact_histograms: []const u8 }, a, body, .{});
                     defer input.deinit();
                     return statement.exactHistograms(a, input.value.exact_histograms, trace) catch |err| {
                         if (err != error.StatementScanRequired) return err;
@@ -70599,8 +70738,8 @@ pub const DB = struct {
         fn predicateSource(reader: ?*TextStatement) !*db_query_search.PinnedTextSource {
             const primary = reader orelse return error.UnsupportedQueryRequest;
             if (primary.mixed_members) return error.UnsupportedQueryRequest;
-            if (primary.asset == null) return if (primary.source) |*source| source else error.UnsupportedQueryRequest;
             if (primary.parent_source) |*parent| return parent;
+            if (primary.asset == null) return if (primary.source) |*source| source else error.UnsupportedQueryRequest;
             return error.UnsupportedQueryRequest;
         }
 
@@ -70942,7 +71081,7 @@ pub const DB = struct {
                     statement.owner_range.start.len == 0 and statement.owner_range.end.len == 0 and !reader.needs_visibility)
                 {
                     if (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0) return request;
-                    if (reader.asset == null and !reader.mixed_members and !background and statement.policy == null and
+                    if (reader.asset == null and reader.parent_source == null and !reader.mixed_members and !background and statement.policy == null and
                         statement.vectors.len == 0 and reader.peers.len == 0 and try preparePostingFilters(reader, arena)) return request;
                 }
                 if (request.resolved_doc_filter != null or !try reader.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
@@ -70954,7 +71093,10 @@ pub const DB = struct {
                 const list_reader: ?*TextStatement = if (reader.peers.len == 0 or hasBackgroundAnchor(request)) reader.primaryReader() else null;
                 const source = if (reader.mixed_members) null else if (named.count() == 0) reader.primaryReader() else list_reader;
                 const shared = resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, source, statement.owner_range, statement.scope_bound, named) catch |err| switch (err) {
-                    error.UnsupportedQueryRequest => if (reader.mixed_members or
+                    // A field may be stored without exact postings (for
+                    // example an analyzed string). Evaluate on the pinned
+                    // primary before ranking, preserving every grant.
+                    error.UnsupportedQueryRequest => if (reader.mixed_members or (reader.parent_source != null and reader.asset == null) or
                         (reader.asset == null and reader.member_source == null and reader.peers.len == 0 and
                             statement.vectors.len == 0 and request.list_filters.len == 0 and PrimaryScan.canMatchRows(request)))
                         try statement.storedRowScope(arena, request)
@@ -72638,7 +72780,7 @@ pub const DB = struct {
         } else if (req.index_name) |explicit| {
             if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) {
                 // Catalog routing binds the primary for document predicates.
-                // A named artifact list ranks on its own index. The locked
+                // A named list ranks on its own index. The locked
                 // capture verifies parent coverage and a common generation.
                 if (req.full_text_queries.len != 1 or !needsStatementParent(req, background) or
                     !std.mem.eql(u8, explicit, req.primary_text_index_name orelse return error.UnsupportedQueryRequest))
@@ -73116,8 +73258,29 @@ pub const DB = struct {
         if (!try self.core.textIndexIsChunkBacked(a, name)) {
             if ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or (req.order_by.len != 0 and term == .match_all)) and
                 (!ranked.coversPrimaryDocuments() or ranked.isPrivacyProjection())) return error.UnsupportedQueryRequest;
-            if (req.primary_text_index_name) |primary| if (!std.mem.eql(u8, name, primary)) return error.UnsupportedQueryRequest;
-            return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
+            const primary = req.primary_text_index_name orelse return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
+            if (std.mem.eql(u8, name, primary)) return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
+            // A named field index can rank a title, but cannot decide an
+            // organization predicate. Resolve that predicate on the bound
+            // primary at the same cut before collecting any top-k hits.
+            if (!fenced or req.full_text_queries.len != 1 or req.dense_queries.len != 0 or
+                req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or
+                (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) or
+                ranked.isPrivacyProjection() or ranked.chunk_name != null or ranked.source_artifact_names.len != 0)
+                return error.UnsupportedQueryRequest;
+            // The admitting catalog must bind both names. Capture validates
+            // each incarnation under this same apply lease.
+            var ranked_bound = false;
+            var primary_bound = false;
+            for (req.index_alias_fences) |binding| {
+                if (std.mem.eql(u8, binding.name, name)) ranked_bound = true;
+                if (std.mem.eql(u8, binding.name, primary)) primary_bound = true;
+            }
+            if (!ranked_bound or !primary_bound) return error.UnsupportedQueryRequest;
+            var statement = try self.captureTextReaderLocked(a, arena, req, name, term, .primary);
+            errdefer statement.release();
+            try self.bindStatementParentLocked(a, arena, req, &statement, primary);
+            return statement;
         }
         const named_member = fenced and req.return_mode == .member and !req.hierarchy_grouped_matches and
             !ranked.coversPrimaryDocuments() and ranked.source_artifact_names.len == 1 and
@@ -73203,14 +73366,24 @@ pub const DB = struct {
                     primary = candidate.config.name;
                 }
             }
-            const parent_entry = self.core.textIndexEntry(primary orelse return error.UnsupportedQueryRequest) orelse return error.UnsupportedQueryRequest;
-            if (parent_entry.isPrivacyProjection() or !parent_entry.coversPrimaryDocuments() or try self.core.textIndexIsChunkBacked(a, parent_entry.config.name)) return error.UnsupportedQueryRequest;
-            var scope = try self.captureTextReaderLocked(a, arena, req, parent_entry.config.name, .match_all, .{ .parent = statement.revision });
-            defer scope.release();
-            if (scope.revision != statement.revision or scope.generation != statement.generation) return error.IndexRebuilding;
-            statement.parent_source = try scope.source.?.clone();
+            try self.bindStatementParentLocked(a, arena, req, &statement, primary orelse return error.UnsupportedQueryRequest);
         }
         return statement;
+    }
+
+    fn bindStatementParentLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, statement: *TextStatement, primary: []const u8) !void {
+        if (primary.len == 0) return error.UnsupportedQueryRequest;
+        const entry = self.core.textIndexEntry(primary) orelse return error.UnsupportedQueryRequest;
+        if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments() or try self.core.textIndexIsChunkBacked(a, entry.config.name)) return error.UnsupportedQueryRequest;
+        // Ordinary document readers can apply the identity visibility mask.
+        // Generated postings additionally require the exact enriched prefix.
+        const frontier: TextReaderFrontier = if (statement.asset == null) .primary else .{ .parent = statement.revision };
+        var scope = try self.captureTextReaderLocked(a, arena, req, entry.config.name, .match_all, frontier);
+        defer scope.release();
+        if (scope.revision != statement.revision or scope.generation != statement.generation) return error.IndexRebuilding;
+        if (!try scope.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
+        statement.needs_visibility = statement.needs_visibility or scope.needs_visibility;
+        statement.parent_source = try scope.source.?.clone();
     }
 
     const TextReaderFrontier = union(enum) {
@@ -73393,6 +73566,9 @@ pub const DB = struct {
             }
             break :blk try pin.share(a);
         };
+        if (benchQueryProfileEnabled()) std.log.info("antfly_bench_ranked phase=selected reader={s} revision={} target={} resident={?} applied={} epoch={} segments={} reused={}", .{
+            @tagName(frontier), if (previous) |cut| cut.revision else seq, seq, resident, applied, source.snapshot.epoch, source.snapshot.segments.len, previous != null,
+        });
         if (previous == null and seq != 0 and !pressured)
             entry.publishCut(self.core.index_manager.alloc, &txn, source.snapshot, seq, resolved.identity_read_generation.?, binding);
         const reservation: ?TextStatement.Reservation = reserve: {
@@ -74542,6 +74718,7 @@ pub const DB = struct {
 
     const QueryRecoveryAccounting = struct {
         retries: u8 = 0,
+        yield_publication: bool = false,
         elapsed: std.AutoHashMapUnmanaged(*hbc_mod.HBCIndex, u64) = .empty,
         // Requests without a deadline also finish under sustained writes or
         // cache churn. Completed batches remain useful to the next caller.
@@ -75140,11 +75317,7 @@ pub const DB = struct {
                     try exceptional.append(alloc, id);
                 }
             }
-            std.mem.sort([]const u8, exceptional.items, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.lessThan(u8, left, right);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(exceptional.items);
             self.reverse = options.primary_key_reverse;
             if (self.reverse) std.mem.reverse([]const u8, exceptional.items);
             self.exceptional = exceptional.items;
@@ -75225,7 +75398,7 @@ pub const DB = struct {
             for (ordinals, resolved[0..ordinals.len]) |ordinal, key| {
                 if (key) |id| try keys.append(temp, .{ .id = id, .ordinal = ordinal });
             }
-            std.mem.sort(Candidate, keys.items, options.primary_key_reverse, Candidate.less);
+            stable_sort.sort(Candidate, keys.items, options.primary_key_reverse, Candidate.less);
             const owner_range = self.db.core.byteRange();
             var last: ?[]const u8 = null;
             for (keys.items) |candidate| {
@@ -75654,7 +75827,7 @@ pub const DB = struct {
                 }
                 recovery.exhausted = len < page.len;
                 if (len == 0) break;
-                std.mem.sort(doc_set.DocOrdinal, page[0..len], {}, std.sort.asc(doc_set.DocOrdinal));
+                stable_sort.sort(doc_set.DocOrdinal, page[0..len], {}, std.sort.asc(doc_set.DocOrdinal));
                 var scope = try (try self.sourceRecoveryRead(&recovery.read)).openReadScope(self.alloc);
                 defer scope.close();
                 var encoded: [page.len]@TypeOf(internal_keys.identityOrdinalToDocKey(0)) = undefined;
@@ -75756,7 +75929,7 @@ pub const DB = struct {
                 count += 1;
             }
             if (count == 0) return;
-            std.mem.sort(Candidate, candidates[0..count], {}, Candidate.less);
+            stable_sort.sort(Candidate, candidates[0..count], {}, Candidate.less);
             var numbers: [256]doc_set.DocOrdinal = undefined;
             for (candidates[0..count], 0..) |candidate, i| numbers[i] = candidate.ordinal;
             var states: [256]bool = undefined;
@@ -77970,7 +78143,7 @@ fn hydrateVirtualPdfPageUnits(self: *DB, output: Allocator, txn: *docstore_mod.D
             var physical: [128][]const u8 = undefined;
             var headers: [128]?[]const u8 = undefined;
             for (candidates[0..count], probes[0..count]) |item, *probe| probe.* = .{ .candidate = item, .key = try internal_keys.derivedEmbeddingArtifactKeyAlloc(wave.allocator(), keys[item.index], item.outputs[0]) };
-            if (!std.sort.isSorted(Probe, probes[0..count], {}, Probe.less)) std.mem.sort(Probe, probes[0..count], {}, Probe.less);
+            if (!std.sort.isSorted(Probe, probes[0..count], {}, Probe.less)) stable_sort.sort(Probe, probes[0..count], {}, Probe.less);
             for (probes[0..count], physical[0..count]) |probe, *key| key.* = probe.key;
             var scope = if (policy != null) try txn.openReadScope(wave.allocator()) else null;
             defer if (scope) |*read| read.close();
@@ -78420,7 +78593,7 @@ fn loadStoredSearchDocumentsManyAt(
     if (bench_profile) key_ns = platform_time.monotonicNs() - key_start_ns;
 
     const sort_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-    std.mem.sort(PendingStoredSearchLoad, pending.items, {}, struct {
+    stable_sort.sort(PendingStoredSearchLoad, pending.items, {}, struct {
         fn lessThan(_: void, lhs: PendingStoredSearchLoad, rhs: PendingStoredSearchLoad) bool {
             return std.mem.order(u8, lhs.store_key, rhs.store_key) == .lt;
         }
@@ -80039,7 +80212,7 @@ fn documentArtifactManifestFromJsonAlloc(
         .unsupported_reason = unsupported_reason,
         .unit_count = try jsonObjectUsize(object, "unit_count"),
         .chunk_count = try jsonObjectUsize(object, "chunk_count"),
-        .quality_counts = if (object.get("quality_counts")) |v| try std.json.parseFromValueLeaky(types.QualitySummary, alloc, v, .{ .ignore_unknown_fields = true }) else null,
+        .quality_counts = if (object.get("quality_counts")) |v| try record_reader.parseFromValueLeaky(types.QualitySummary, alloc, v, .{ .ignore_unknown_fields = true }) else null,
         .ocr_attempted_count = (try jsonObjectOptionalUsize(object, "ocr_attempted_count")) orelse 0,
         .ocr_selected_count = (try jsonObjectOptionalUsize(object, "ocr_selected_count")) orelse 0,
         .ocr_retained_embedded_count = (try jsonObjectOptionalUsize(object, "ocr_retained_embedded_count")) orelse 0,
@@ -82003,7 +82176,7 @@ fn loadDocumentTimestampsAt(self: *DB, alloc: Allocator, keys: []const []const u
     }
     if (count == 0) return timestamps;
     const sorted = positions[0..count];
-    std.mem.sort(usize, sorted, keys, struct {
+    stable_sort.sort(usize, sorted, keys, struct {
         fn lessThan(ids: []const []const u8, lhs: usize, rhs: usize) bool {
             return std.mem.order(u8, ids[lhs], ids[rhs]) == .lt;
         }
@@ -82189,7 +82362,7 @@ const PresenceBatch = struct {
         }
         if (n == 0) return;
         try control.check();
-        std.mem.sort(ProbeKey, items[0..n], {}, ProbeKey.lessThan);
+        stable_sort.sort(ProbeKey, items[0..n], {}, ProbeKey.lessThan);
         for (items[0..n], keys[0..n]) |item, *key| key.* = item.key;
         try window.getManySorted(keys[0..n], values[0..n]);
         for (items[0..n], values[0..n]) |item, value| {
@@ -82206,7 +82379,7 @@ const PresenceBatch = struct {
         const ordinary = self.ordinary;
         std.debug.assert(pending.len <= presence_batch_limit);
         const pin = self.pin or pinned != null;
-        std.mem.sort(ProbeKey, pending[0..ordinary], {}, ProbeKey.lessThan);
+        stable_sort.sort(ProbeKey, pending[0..ordinary], {}, ProbeKey.lessThan);
         try control.check();
         var local: PresenceRead = undefined;
         const read = pinned orelse blk: {
@@ -82217,7 +82390,7 @@ const PresenceBatch = struct {
         const txn = &read.txn;
         if (self.units != 0) {
             const unit_hits = pending[pending.len - self.units ..];
-            std.mem.sort(ProbeKey, unit_hits, {}, ProbeKey.lessThan);
+            stable_sort.sort(ProbeKey, unit_hits, {}, ProbeKey.lessThan);
             try control.check();
             // Mixed batches must see the same cut for the parent and units.
             var cursor = try txn.openPhysicalKeyCursorAdapter();
@@ -82443,7 +82616,7 @@ fn probeSourceRows(db: *DB, scratch: Allocator, txn: *docstore_mod.DocStore.Txn,
         pending[i] = .{ .key = try encodeStoreLookupKeyWithPinnedSchemaAlloc(db, scratch, id, schema), .hit_index = i };
         if (expiry != null) pending[ids.len + i] = .{ .key = try internal_keys.ttlKeyAlloc(scratch, id), .hit_index = ids.len + i };
     }
-    std.mem.sort(Probe, pending, {}, Probe.lessThan);
+    stable_sort.sort(Probe, pending, {}, Probe.lessThan);
     const keys = try scratch.alloc([]const u8, n);
     const values = try scratch.alloc(?[]const u8, n);
     for (pending, keys) |probe, *key| key.* = probe.key;
@@ -82554,7 +82727,7 @@ const SourceResolver = struct {
         const temp = arena.allocator();
         const pending = try temp.alloc(Probe, producers.len);
         for (pending, producers, 0..) |*probe, producer, i| probe.* = .{ .key = try producer.stateKey(temp), .index = i };
-        std.mem.sort(Probe, pending, {}, Probe.less);
+        stable_sort.sort(Probe, pending, {}, Probe.less);
         const keys = try temp.alloc([]const u8, pending.len);
         for (pending, keys) |probe, *key| key.* = probe.key;
         const values = try temp.alloc(?[]const u8, pending.len);
@@ -87382,7 +87555,7 @@ fn appendGeneratedBatchWithProjection(
                     error.NotFound => return error.EnrichmentLeaseFenceLost,
                     else => return err,
                 };
-                var parsed = std.json.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{ .allocate = .alloc_always }) catch
+                var parsed = record_reader.parseFromSlice(lease_mod.LeaseRecord, alloc, raw, .{ .allocate = .alloc_always }) catch
                     return error.EnrichmentLeaseFenceLost;
                 defer parsed.deinit();
                 if (!std.mem.eql(u8, parsed.value.owner_id, active_fence.owner_id) or
@@ -88517,7 +88690,7 @@ fn loadCoveragePointSet(alloc: Allocator, store: *docstore_mod.DocStore, index_n
     initialized += 1;
     const unsorted = [_][]const u8{ owned_keys[0], owned_keys[1], owned_keys[2], &internal_keys.range_document_count_key, owned_keys[3], publication.authority_key };
     var order = [_]usize{ 0, 1, 2, 3, 4, 5 };
-    std.mem.sort(usize, &order, unsorted, struct {
+    stable_sort.sort(usize, &order, unsorted, struct {
         fn less(keys: [6][]const u8, lhs: usize, rhs: usize) bool {
             return std.mem.order(u8, keys[lhs], keys[rhs]) == .lt;
         }
@@ -91188,7 +91361,7 @@ fn finishGraphMergeImport(db: anytype, existing_lease: ?*index_manager_mod.Index
     };
     defer db.alloc.free(raw);
     db.local_execution.graph_merge_import_recovery_pending.store(true, .release);
-    var record = try std.json.parseFromSlice(GraphMergeImportRecovery, db.alloc, raw, .{});
+    var record = try record_reader.parseFromSlice(GraphMergeImportRecovery, db.alloc, raw, .{});
     defer record.deinit();
     if (record.value.version != 1 or record.value.indexes.len != db.core.index_manager.graph_indexes.items.len)
         return error.InvalidGraphMergeImportRecovery;
@@ -98154,7 +98327,7 @@ fn runDbSplitReplayFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -98205,7 +98378,7 @@ fn runModeledDbSplitReplayFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -103281,7 +103454,7 @@ fn testRelationalBoundScan(benchmark: bool) !void {
                 }
             };
             if (!benchmark) continue;
-            for (&elapsed) |*samples| std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            for (&elapsed) |*samples| stable_sort.sort(u64, samples, {}, std.sort.asc(u64));
             std.debug.print("\nbound scan: backend={s}, projection={s}, rows={d}, primary/column median ns={d}/{d}, allocated bytes={d}/{d}, plans={d}, hits={d}, primary rows={d}, payload bytes={d}\n", .{
                 @tagName(backend), if (fields.len == 0) "full" else fields[0], scenario.rows, elapsed[0][3], elapsed[1][3], allocated[0], allocated[1], counters.scan_plans_built, counters.scan_plan_hits, counters.primary_rows_read, counters.payload_bytes_read,
             });
@@ -103476,7 +103649,7 @@ fn productionLsmPhysicalChurnBenchmark(gc_min_percent: u8) !void {
     defer result.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 128), result.documents.len);
     try std.testing.expectEqual(@as(u64, 0), stats.primary_rows_read);
-    std.mem.sort(u64, &mutation_ns, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, &mutation_ns, {}, std.sort.asc(u64));
     const after = backend.snapshotWriteStats();
     std.debug.print("\nproduction LSM physical churn: GC minimum={d}%, SST/WAL written={d}/{d}, peak/settled tracked file bytes={d}/{d}, batch median/max ns={d}/{d}, live column payload={d}, projected payload bytes={d}\n", .{
         gc_min_percent,
@@ -103739,7 +103912,7 @@ fn testRelationalDecodedReuse(comptime benchmark: bool) !void {
                 counters[mode] = stats;
             };
             if (benchmark) {
-                for (&elapsed) |*samples| std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+                for (&elapsed) |*samples| stable_sort.sort(u64, samples, {}, std.sort.asc(u64));
                 std.debug.print("\ncolumnar decoded reuse: backend={s}, shared={}, median ns off/on={d}/{d}, allocated bytes={d}/{d}, decodes={d}/{d}, hits={d}, peak={d}\n", .{
                     @tagName(backend), shared, elapsed[0][4], elapsed[1][4], allocated[0], allocated[1], counters[0].payload_pages_read, counters[1].payload_pages_read, counters[1].decoded_cache_hits, counters[1].decoded_cache_peak_bytes,
                 });
@@ -106859,6 +107032,8 @@ test "db portable resolver activation stops partial startup before retry reload"
 
     try std.testing.expect(try target.retryPortableRuntimeActivationIfNeeded());
     try std.testing.expect(!target.pendingWorkStats().portable_runtime_activation_pending);
+    try std.testing.expect(target.executor.appliedSequence("relations_graph") != null);
+    try std.testing.expectEqual(@as(u64, 1), target.executor.snapshotStats().workers);
     try std.testing.expect(target.resolution_runtime.?.worker_started.load(.acquire));
     try std.testing.expect(target.promotion_runtime.?.worker_started.load(.acquire));
 }
@@ -111587,7 +111762,7 @@ test "db status_only open reads index catalog without loading index state" {
         const rebuild_root = try std.fmt.allocPrint(alloc, "{s}/indexes/ft_v1", .{std.mem.span(path)});
         defer alloc.free(rebuild_root);
         const stale_generation = if (full_text_generation == 1) 2 else full_text_generation - 1;
-        const stale_state = backfill_state_mod.RebuildState.initOwned(rebuild_root, null, stale_generation);
+        const stale_state = backfill_state_mod.RebuildState.initOwned(rebuild_root, null, stale_generation).forPlaintext();
         defer stale_state.clear() catch {};
         try stale_state.update("doc:stale");
 
@@ -111601,7 +111776,7 @@ test "db status_only open reads index catalog without loading index state" {
         };
         try std.testing.expect(!stale_ft.backfill_active);
 
-        const current_state = backfill_state_mod.RebuildState.initOwned(rebuild_root, null, full_text_generation);
+        const current_state = backfill_state_mod.RebuildState.initOwned(rebuild_root, null, full_text_generation).forPlaintext();
         defer current_state.clear() catch {};
         try current_state.update("doc:a");
         const rebuilding_stats = try status_db.stats(alloc);
@@ -123114,20 +123289,35 @@ test "db encrypted posting vector WAL close seals both native and imported sidec
     const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
     defer a.free(path);
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
-    try checkEncryptedPostingWalClose(&ring, true);
-    try checkEncryptedPostingWalClose(&ring, false);
+    try checkEncryptedPostingWalClose(&ring, .native);
+    try checkEncryptedPostingWalClose(&ring, .imported);
+    try checkEncryptedPostingWalClose(&ring, .external_replay);
+    try checkEncryptedPostingWalClose(&ring, .interrupted);
 }
 
-fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig").Keyring, authoritative: bool) !void {
+fn checkEncryptedPostingWalClose(
+    ring: *@import("../../common/secret_keyring.zig").Keyring,
+    scenario: enum { native, imported, external_replay, interrupted },
+) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const frames = @import("../protected_vector_wal.zig");
     const posting = @import("../posting_segment_store.zig");
+    const authoritative = scenario == .native;
     var dir = try TestDirectory.init("posting-close");
     defer dir.cleanup();
     var primary = db_config.primary_lsm_options_default;
     primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "posting-close", .index_format = .graph };
-    var db = try DB.open(a, dir.path(), .{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false });
+    const options: OpenOptions = .{
+        .primary_backend = .{ .lsm = primary },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .open_mode = switch (scenario) {
+            .native, .imported => .writer,
+            .external_replay, .interrupted => .writer_no_replay,
+        },
+    };
+    var db = try DB.open(a, dir.path(), options);
     defer db.close();
     try db.core.index_manager.addAllNoBackfill(db.core.store, &.{.{
         .name = "profiles",
@@ -123144,6 +123334,19 @@ fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig
     projection.generation += 1;
     try index.saveProjectionCheckpointMetadata(projection);
     const store = &index.experimental_posting_write_store.?;
+    if (scenario == .external_replay) {
+        const before = store.checkpoint.?.wal_committed_bytes;
+        const tip = store.wal_committed_bytes;
+        try std.testing.expect(tip > before);
+        _ = try db.runVectorBlockMaintenanceForIdle();
+        try std.testing.expectEqual(before, store.checkpoint.?.wal_committed_bytes);
+        _ = try db.runVectorBlockMaintenanceForIdle();
+        try std.testing.expectEqual(tip, store.checkpoint.?.wal_committed_bytes);
+        // Even after an idle publication, another same-sequence projection
+        // frame must be covered by the final drain.
+        projection.generation += 1;
+        try index.saveProjectionCheckpointMetadata(projection);
+    }
     var expected = store.checkpoint.?;
     try std.testing.expectEqual(@as(u64, 0), store.covered_source_sequence);
     try std.testing.expect(store.wal_committed_bytes > expected.wal_committed_bytes);
@@ -123155,6 +123358,15 @@ fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig
     const marker = try std.fs.path.join(a, &.{ store.root_dir, posting.authority_name });
     defer a.free(marker);
 
+    const Inspect = struct {
+        fn expectCurrent(path: []const u8, key: anytype, checkpoint: anytype) !void {
+            const wire = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(checkpoint.encode().len + frames.manifest_overhead + 1));
+            defer std.testing.allocator.free(wire);
+            defer std.crypto.secureZero(u8, wire);
+            const plain = try frames.openControl(key, wire, frames.posting_manifest_magic);
+            try std.testing.expectEqualSlices(u8, &checkpoint.encode(), plain);
+        }
+    };
     if (authoritative) {
         // The backup pins the complete extent without advancing the live
         // writer's CURRENT. A second writer here would stale its close fence.
@@ -123163,36 +123375,55 @@ fn checkEncryptedPostingWalClose(ring: *@import("../../common/secret_keyring.zig
         defer std.crypto.secureZero(u8, captured.current_bytes);
         const manifest = try frames.openControl(&scope, captured.current_bytes, frames.posting_manifest_magic);
         try std.testing.expectEqualSlices(u8, &expected.encode(), manifest);
-        const live = try std.Io.Dir.cwd().readFileAlloc(io, current, a, .limited(expected.encode().len + frames.manifest_overhead + 1));
-        defer a.free(live);
-        defer std.crypto.secureZero(u8, live);
-        try std.testing.expectEqualSlices(u8, &store.checkpoint.?.encode(), try frames.openControl(&scope, live, frames.posting_manifest_magic));
+        try Inspect.expectCurrent(current, &scope, store.checkpoint.?);
     }
 
-    // A busy publication is a failed close, not permission to release the
-    // writer. Retry on the same drained handle without another source write.
-    {
-        const manager = db.core.index_manager;
-        try std.testing.expect(manager.idle_wal_mu.tryLock());
-        defer if (db.close_workers_drained) manager.idle_wal_mu.unlock();
-        try std.testing.expectError(error.IndexApplyBusy, db.closeFallible());
-        try std.testing.expect(db.closed and db.close_workers_drained);
-        try std.testing.expect(store.checkpoint.?.wal_committed_bytes < expected.wal_committed_bytes);
+    if (scenario == .interrupted) {
+        const before = store.checkpoint.?;
+        // Preserve the durable frames but discard close-time publication.
+        try db.core.index_manager.syncAll(true);
+        try db.core.syncStore(true);
+        db.closeImmutableSnapshot();
+        try Inspect.expectCurrent(current, &scope, before);
+        {
+            var reader_options = options;
+            reader_options.open_mode = .query_readonly;
+            var observer = try DB.open(a, dir.path(), reader_options);
+            defer observer.close();
+            const sidecar = observer.core.index_manager.denseIndex("profiles").?.index;
+            try std.testing.expect(sidecar.experimentalPostingReadsEnabled());
+            try std.testing.expect(!sidecar.experimentalPostingWalAuthoritative());
+            try std.testing.expectEqual(0, try observer.runVectorBlockMaintenanceForIdle());
+        }
+        try Inspect.expectCurrent(current, &scope, before);
+        // No new mutation, replay, worker or idle tick on this voter.
+        var recovered = try DB.open(a, dir.path(), options);
+        defer recovered.close();
+        const sidecar = recovered.core.index_manager.denseIndex("profiles").?.index;
+        try std.testing.expect(sidecar.experimentalPostingReadsEnabled());
+        try std.testing.expect(!sidecar.experimentalPostingWalAuthoritative());
+        try Inspect.expectCurrent(current, &scope, expected);
+    } else {
+        // A busy publication is a failed close. Retry on the same drained
+        // handle without another source write.
+        {
+            const manager = db.core.index_manager;
+            try std.testing.expect(manager.idle_wal_mu.tryLock());
+            defer if (db.close_workers_drained) manager.idle_wal_mu.unlock();
+            try std.testing.expectError(error.IndexApplyBusy, db.closeFallible());
+            try std.testing.expect(db.closed and db.close_workers_drained);
+            try std.testing.expect(store.checkpoint.?.wal_committed_bytes < expected.wal_committed_bytes);
+        }
+        try db.closeFallible();
     }
 
-    // Inspect the closed generation directly. Reopening a writer here would
-    // recover and publish the old tail, hiding the missing close-time fence.
-    try db.closeFallible();
+    // Inspect the closed generation directly, without another writer open.
     if (authoritative) {
         try std.Io.Dir.cwd().access(io, marker, .{});
     } else {
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker, .{}));
     }
-    const wire = try std.Io.Dir.cwd().readFileAlloc(io, current, a, .limited(expected.encode().len + frames.manifest_overhead + 1));
-    defer a.free(wire);
-    defer std.crypto.secureZero(u8, wire);
-    const plain = try frames.openControl(&scope, wire, frames.posting_manifest_magic);
-    try std.testing.expectEqualSlices(u8, &expected.encode(), plain);
+    try Inspect.expectCurrent(current, &scope, expected);
 }
 
 test "db directory encryption splits primary data under an independent child key" {
@@ -123615,7 +123846,7 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("
             defer a.free(inventory_path);
             const raw = try native_backup.readFileAlloc(a, io, inventory_path, native_backup.max_manifest_bytes);
             defer a.free(raw);
-            const inventory = try std.json.parseFromSlice(native_backup.Manifest, a, raw, .{});
+            const inventory = try record_reader.parseFromSlice(native_backup.Manifest, a, raw, .{});
             defer inventory.deinit();
             for (inventory.value.artifacts) |artifact| {
                 if (!std.mem.endsWith(u8, artifact.path, ".seg")) continue;
@@ -153293,17 +153524,26 @@ test "db range cardinality encrypted parent retains a second cut across interrup
 
 const DenseSplitRole = enum { local, follower, assigned, assigned_issue, caught_up, reassigned, preexisting, pending_discovery, pending_admission, interrupted_activation, pending_activation, replayed_cut, all_skipped, interrupted_cleanup };
 
+fn testStorageKeyring(dir: std.Io.Dir) !@import("../../common/secret_keyring.zig").Keyring {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(key_path);
+    // Keyring.path is an ordinary slice. Release the sentinel-terminated
+    // allocation above while its full allocation length is still known.
+    return .{ .alloc = a, .io = io, .path = try a.dupe(u8, key_path) };
+}
+
 fn testEncryptedSplitParent(role: DenseSplitRole) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
-        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
-    });
-    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", a);
-    defer a.free(key_path);
-    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var ring = try testStorageKeyring(tmp.dir);
+    defer a.free(ring.path);
     try testProgressiveDenseSplitSurplus(role, .{
         .io = io,
         .provider = ring.provider(),
@@ -153977,7 +154217,7 @@ test "db dense artifact surplus uses quarantined generation replacement" {
     try injectDenseVectorForTest(&db, "dense_idx", 0xbeef_dead, &ghost_vector);
     const rebuild_state_path = try db.denseIndexRebuildStatePathAlloc(alloc, "dense_idx");
     defer alloc.free(rebuild_state_path);
-    const rebuild_state = backfill_state_mod.RebuildState.init(rebuild_state_path);
+    const rebuild_state = backfill_state_mod.RebuildState.init(rebuild_state_path).forPlaintext();
     try rebuild_state.update("stale-generation-cursor");
     try std.testing.expect(try db.hasPendingDenseArtifactRebuild(alloc));
     _ = try db.rebuildDenseIndexesFromStoredEmbeddingArtifactsIfNeeded(alloc);
@@ -157106,7 +157346,7 @@ test "db progressive managed admission serves a checkpointed partial generation"
     // authority to replay the same artifacts over a serviceable publication.
     const rebuild_state_path = try db.denseIndexRebuildStatePathAlloc(alloc, cfg.name);
     defer alloc.free(rebuild_state_path);
-    const rebuild_state = backfill_state_mod.RebuildState.init(rebuild_state_path);
+    const rebuild_state = backfill_state_mod.RebuildState.init(rebuild_state_path).forPlaintext();
     try rebuild_state.update("stale-completed-cursor");
     const partial_checkpoint = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
     try std.testing.expectEqual(apply_state.ProjectionStatus.clean, partial_checkpoint.status);
@@ -159557,7 +159797,7 @@ const StatementTemporalCoverageTest = struct {
     fn expectMaterialized(pin: *DB.RankedStatement) !void {
         const encoded = try pin.temporalReduce(a, null);
         defer a.free(encoded);
-        const shard = try std.json.parseFromSlice(wire.TemporalShard, a, encoded, .{});
+        const shard = try record_reader.parseFromSlice(wire.TemporalShard, a, encoded, .{});
         defer shard.deinit();
         try std.testing.expectEqual(3, shard.value.primary_total.?);
         try std.testing.expectEqual(1, shard.value.partials.len);
@@ -159566,7 +159806,7 @@ const StatementTemporalCoverageTest = struct {
         defer a.free(shards);
         const output = try pin.temporalReduce(a, shards);
         defer a.free(output);
-        const results = try std.json.parseFromSlice([]aggregations_mod.SearchAggregationResult, a, output, .{});
+        const results = try record_reader.parseFromSlice([]aggregations_mod.SearchAggregationResult, a, output, .{});
         defer results.deinit();
         try std.testing.expectEqual(1, results.value.len);
         const buckets = results.value[0].buckets;
@@ -159580,7 +159820,7 @@ const StatementTemporalCoverageTest = struct {
         defer a.free(body);
         const output = try pin.temporalReduce(a, body);
         defer a.free(output);
-        const result = try std.json.parseFromSlice(struct {
+        const result = try record_reader.parseFromSlice(struct {
             total: u64,
             histograms: []const []const struct { instant: i128, count: u64 },
         }, a, output, .{ .ignore_unknown_fields = true });
@@ -160531,7 +160771,7 @@ fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
     for ([_]*DB.RankedStatement{ &full, &window }, 0..) |pin, i| {
         const encoded = try pin.temporalReduce(T.a, null);
         defer T.a.free(encoded);
-        const shard = try std.json.parseFromSlice(T.wire.TemporalShard, T.a, encoded, .{});
+        const shard = try record_reader.parseFromSlice(T.wire.TemporalShard, T.a, encoded, .{});
         defer shard.deinit();
         try std.testing.expectEqual(@as(?u64, if (i == 0) 0 else null), shard.value.primary_total);
         try std.testing.expectEqual(1, shard.value.partials.len);
@@ -160539,7 +160779,7 @@ fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
 
         const exact = try pin.temporalReduce(T.a, body);
         defer T.a.free(exact);
-        const scan = try std.json.parseFromSlice(Exact, T.a, exact, .{ .ignore_unknown_fields = true });
+        const scan = try record_reader.parseFromSlice(Exact, T.a, exact, .{ .ignore_unknown_fields = true });
         defer scan.deinit();
         try std.testing.expectEqual(0, scan.value.total);
         try std.testing.expectEqual(1, scan.value.histograms.len);
@@ -160549,12 +160789,12 @@ fn checkUntouchedTemporalOwner(comptime lite: bool) !void {
     defer current.deinit();
     const latest = try current.temporalReduce(T.a, null);
     defer T.a.free(latest);
-    const now = try std.json.parseFromSlice(T.wire.TemporalShard, T.a, latest, .{});
+    const now = try record_reader.parseFromSlice(T.wire.TemporalShard, T.a, latest, .{});
     defer now.deinit();
     try std.testing.expectEqual(1, now.value.partials[0].len);
     const exact_latest = try current.temporalReduce(T.a, body);
     defer T.a.free(exact_latest);
-    const rows = try std.json.parseFromSlice(Exact, T.a, exact_latest, .{ .ignore_unknown_fields = true });
+    const rows = try record_reader.parseFromSlice(Exact, T.a, exact_latest, .{ .ignore_unknown_fields = true });
     defer rows.deinit();
     try std.testing.expectEqual(1, rows.value.total);
     try std.testing.expectEqual(1, rows.value.histograms.len);
@@ -161439,7 +161679,7 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
             const reply = try kernel.executeTemporalQuery(a, db, body, .{});
             defer a.free(reply);
             if (published) {
-                const shard = try std.json.parseFromSlice(wire.TemporalShard, a, reply, .{});
+                const shard = try record_reader.parseFromSlice(wire.TemporalShard, a, reply, .{});
                 defer shard.deinit();
                 try std.testing.expectEqual(1, shard.value.partials.len);
                 try std.testing.expectEqual(2, shard.value.partials[0].len);
@@ -161451,7 +161691,7 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
                 defer a.free(request);
                 const output = try kernel.executeTemporalQuery(a, db, request, .{});
                 defer a.free(output);
-                const results = try std.json.parseFromSlice([]aggregations_mod.SearchAggregationResult, a, output, .{});
+                const results = try record_reader.parseFromSlice([]aggregations_mod.SearchAggregationResult, a, output, .{});
                 defer results.deinit();
                 try std.testing.expectEqual(1, results.value.len);
                 const buckets = results.value[0].buckets;
@@ -161461,7 +161701,7 @@ fn checkTemporalGenerationResume(mode: enum { ordinary, replica, replica_replace
                     try std.testing.expectEqual(1, bucket.count);
                 }
             } else {
-                const decline = try std.json.parseFromSlice(wire.TemporalDecline, a, reply, .{});
+                const decline = try record_reader.parseFromSlice(wire.TemporalDecline, a, reply, .{});
                 defer decline.deinit();
                 try std.testing.expectEqual(wire.TemporalDecline.scan_temporal_index_not_ready, decline.value);
             }
@@ -165386,13 +165626,13 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
             defer retained.deinit();
             const recipe = try retained.backgroundCounts(a, null);
             defer a.free(recipe);
-            const parsed_recipe = try std.json.parseFromSlice(introducer_mod.TextAnalysisConfig, a, recipe, .{});
+            const parsed_recipe = try record_reader.parseFromSlice(introducer_mod.TextAnalysisConfig, a, recipe, .{});
             defer parsed_recipe.deinit();
             const encoded_counts = try retained.backgroundCounts(a,
                 \\{"field":"body","query":{"match_all":{}},"terms":["manual","nonexistent"]}
             );
             defer a.free(encoded_counts);
-            const decoded_counts = try std.json.parseFromSlice(aggregations_mod.contract.BackgroundCounts, a, encoded_counts, .{});
+            const decoded_counts = try record_reader.parseFromSlice(aggregations_mod.contract.BackgroundCounts, a, encoded_counts, .{});
             defer decoded_counts.deinit();
             try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, decoded_counts.value.frequencies);
             const bg_domain = try retained.backgroundDomain();
@@ -167026,7 +167266,7 @@ fn checkColdHybrid(comptime lite: bool) !void {
                 sample.* = platform_time.monotonicNs() -| before;
             }
             const elapsed = platform_time.monotonicNs() -| start;
-            std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, &samples, {}, std.sort.asc(u64));
             std.debug.print("hybrid lite={} locked={} qps={d} p99_ns={d}\n", .{ lite, locked, samples.len * std.time.ns_per_s / @max(1, elapsed), samples[1013] });
         }
     }
@@ -167801,7 +168041,7 @@ fn runScopedSplitQuality(path: []const u8) !void {
     var fixture_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(raw, &fixture_digest, .{});
     std.debug.print("split_quality_fixture sha256={s}\n", .{std.fmt.bytesToHex(fixture_digest, .lower)});
-    const parsed = try std.json.parseFromSlice(Plan, a, raw, .{});
+    const parsed = try record_reader.parseFromSlice(Plan, a, raw, .{});
     defer parsed.deinit();
     const plan = parsed.value;
     if (plan.rows.len < 1024 or plan.rows.len % 128 != 0 or plan.probes.len < 8) return error.InvalidFixture;
@@ -168231,11 +168471,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             const corpus = try recall_alloc.alloc([]const u8, writes.len);
             defer recall_alloc.free(corpus);
             for (corpus, writes) |*key, write| key.* = write.key;
-            std.mem.sort([]const u8, corpus, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.lessThan(u8, lhs, rhs);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(corpus);
             const rows = try recall_alloc.alloc([dimensions]f32, writes.len);
             defer recall_alloc.free(rows);
             for (rows, 1..) |*row, id| row.* = vectorFor(id, id == rows.len);
@@ -173136,7 +173372,7 @@ test "db dense artifact rebuild does not let resumed targets skip fresh targets"
     const dense_b_path = try std.fmt.allocPrint(alloc, "{s}/indexes/dense_b", .{std.mem.span(path)});
     defer alloc.free(dense_b_path);
     try std.Io.Dir.cwd().deleteTree(io_impl.io(), dense_b_path);
-    const rebuild_state = backfill_state_mod.RebuildState.init(dense_a_path);
+    const rebuild_state = backfill_state_mod.RebuildState.init(dense_a_path).forPlaintext();
 
     {
         var interrupted = try openLegacyDenseTestDB(alloc, std.mem.span(path), .{
@@ -173339,7 +173575,7 @@ test "db dense artifact rebuild clears stale persisted state when no valid artif
 
         const rebuild_root_path = try db.denseIndexRebuildStatePathAlloc(alloc, "dense_idx");
         defer alloc.free(rebuild_root_path);
-        const rebuild_state = backfill_state_mod.RebuildState.init(rebuild_root_path);
+        const rebuild_state = backfill_state_mod.RebuildState.init(rebuild_root_path).forPlaintext();
         try rebuild_state.update("doc:z");
     }
 
@@ -173754,11 +173990,9 @@ test "db reverse graph probe rejects a deleted or replaced index incarnation" {
     try std.testing.expectError(error.IndexGenerationMismatch, db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, previous, null));
     try db.core.index_manager.markUnscopedRepairUnavailable("graph_idx");
     try std.testing.expectError(error.IndexRebuilding, db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, current, null));
-    try std.testing.expectError(error.IndexRebuilding, db.graphEdgesForInternalRead(alloc, .{
-        .index_name = @constCast("graph_idx"),
-        .key = @constCast("absent"),
-        .direction = .in,
-    }));
+    var probe = try @import("../../api/graph.zig").GraphEdgesRequest.init(alloc, "graph_idx", "absent", .in);
+    defer probe.deinit(alloc);
+    try std.testing.expectError(error.IndexRebuilding, db.graphEdgesForInternalRead(alloc, probe));
     db.core.index_manager.clearUnscopedRepairUnavailable("graph_idx");
     const incoming = try db.graphHasIncomingEdgesForInternalRead(alloc, "graph_idx", &.{"absent"}, current, null);
     defer alloc.free(incoming);
@@ -175926,23 +176160,10 @@ fn checkGraphEdgeOwner(comptime graph: type, comptime lite: bool) !void {
         \\{"relations":[{"type":"links","target":{"document_id":"doc:b"},"weight":2},{"type":"mentions","target":{"document_id":"doc:c"},"weight":3}]}
     }}, .sync_level = .enrichments });
     try db.runUntilIdle();
-    const access = algebraic_mod.ir.graphEdgeAccessPath("relations_graph");
-    var request = graph.GraphEdgesRequest{
-        .index_name = try alloc.dupe(u8, "relations_graph"),
-        .key = try alloc.dupe(u8, "doc:a"),
-        .direction = .out,
-        .tensor_access_path = .{
-            .owner = try alloc.dupe(u8, access.owner),
-            .layout = access.layout,
-            .fragments = try alloc.dupe(algebraic_mod.ir.TensorFragment, access.fragments),
-            .output_dims = try alloc.dupe(algebraic_mod.ir.Dimension, access.output_dims),
-            .law_ids = try alloc.dupe(@typeInfo(@TypeOf(access.law_ids)).pointer.child, access.law_ids),
-        },
-        .tensor_program = try graph.graphEdgesTensorProgramEnvelopeAlloc(alloc, "relations_graph"),
-        .max_edges = 2,
-        .max_owned_bytes = 4096,
-        .max_scanned_rows = 4,
-    };
+    var request = try graph.GraphEdgesRequest.init(alloc, "relations_graph", "doc:a", .out);
+    request.max_edges = 2;
+    request.max_owned_bytes = 4096;
+    request.max_scanned_rows = 4;
     defer request.deinit(alloc);
     const local = @import("../query.zig");
     const current = (try db.cypherGraphIndexIdentity(alloc, request.index_name)).?;
@@ -186671,6 +186892,7 @@ test "statement repair no worker full index projects each inline hour once and d
         defer completion.deinit(T.a);
         try db.batchInternal(.{ .writes = &.{.{ .key = "move", .value = T.late }}, .sync_level = .full_index }, null, .{ .visibility_completion = &completion });
         try std.testing.expect(completion.targets.served_inline);
+        try std.testing.expectEqual(@as(usize, 0), completion.targets.all_indexes.len);
         const sequence = completion.sequence orelse return error.MissingVisibilityTarget;
         try db.waitForSyncLevelWithCancellation(completion.sync_level, sequence, completion.targets, .{}, completion.enrichment_fully_precomputed);
         try std.testing.expectEqual(2, probe.calls);
@@ -194684,7 +194906,7 @@ fn testNativeDenseRestore(directory: ?lsm_backend_mod.DirectoryKey) !void {
         .limited(native_backup.max_manifest_bytes),
     );
     defer alloc.free(native_manifest_raw);
-    var native_manifest = try std.json.parseFromSlice(native_backup.Manifest, alloc, native_manifest_raw, .{});
+    var native_manifest = try record_reader.parseFromSlice(native_backup.Manifest, alloc, native_manifest_raw, .{});
     defer native_manifest.deinit();
     var saw_native_dense = false;
     for (native_manifest.value.projections) |projection| {
@@ -199962,7 +200184,7 @@ const PassagePrecision = struct {
         var input = try std.Io.Dir.cwd().openDir(io, root, .{});
         defer input.close(io);
         const raw = try input.readFileAlloc(io, "scoped.json", a, .limited(128 << 20));
-        const data = try std.json.parseFromSliceLeaky(Input, a, raw, .{});
+        const data = try record_reader.parseFromSliceLeaky(Input, a, raw, .{});
         const keys = try input.readFileAlloc(io, "docids", a, .limited(64 << 20));
         if (keys.len != 64 * data.members.len or data.queries.len != 8) return error.InvalidFixture;
         var fixture = @This(){ .queries = data.queries, .bits = bits };
@@ -200221,11 +200443,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             const keys = try alloc.alloc([]const u8, raw.len / 64);
             defer alloc.free(keys);
             for (keys, 0..) |*key, n| key.* = raw[n * 64 ..][0..64];
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lt(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.order(u8, x, y) == .lt;
-                }
-            }.lt);
+            @import("../sort_strings.zig").sort(keys);
             var builder = try cold_cover.Builder.init(alloc, keys.len);
             defer builder.deinit(alloc);
             var pos: usize = 0;
@@ -210612,6 +210830,126 @@ test "grouped sources production visibility retains its publication cut across l
     try std.testing.expect(runtime.stats().retrying);
 }
 
+test "db ordered timeline SQL range activation is a durable control without row time" {
+    try testEncryptedStatementControl(.activation);
+}
+
+test "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart" {
+    try testEncryptedStatementControl(.locks);
+}
+
+fn testEncryptedStatementControl(comptime scenario: enum { activation, locks }) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const vis = apply_receipts.visibility;
+    const tracking = @import("../range_protection.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ring = try testStorageKeyring(tmp.dir);
+    defer a.free(ring.path);
+    var directory = try TestDirectory.init("statement-range-activation");
+    defer directory.cleanup();
+    var primary = db_config.primary_lsm_options_default;
+    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "statement-range-activation", .index_format = .graph };
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = primary },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
+    };
+    if (scenario == .locks) return testEncryptedStatementLocks(a, directory.path(), options);
+    const marker: types.BatchRequest = .{ .activate_range_tracking = true };
+    const position: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const initial = blk: {
+        var db = try DB.open(a, directory.path(), options);
+        defer db.close();
+        try db.setSchemaJson(a, "{}");
+        const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+        const range = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+        const base = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+        const clock: vis.RowClock = .{ .lineage = owner.lineage, .physical = 42 };
+        var held = try db.core.store.beginStatementRead(&db, .retain);
+        defer held.abort();
+        try std.testing.expect(!try tracking.isActive(&held));
+        var mixed = marker;
+        mixed.deletes = &.{"x"};
+        try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineMutation(mixed, position, clock, true));
+        try db.applyOrderedTimelineMutation(marker, position, clock, true);
+        try db.applyOrderedTimelineMutation(marker, position, clock, true);
+        try std.testing.expect(!try tracking.isActive(&held));
+        break :blk base;
+    };
+    var db = try DB.open(a, directory.path(), options);
+    defer db.close();
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try tracking.isActive(&read));
+    const current = try vis.Progress.load(&read, initial.owner);
+    try std.testing.expectEqual(position, current.position);
+    try std.testing.expectEqual(initial.last, current.last);
+    try std.testing.expectEqual(initial.closed, current.closed);
+}
+
+fn testEncryptedStatementLocks(a: Allocator, path: []const u8, options: OpenOptions) !void {
+    const vis = apply_receipts.visibility;
+    const locks = @import("../pessimistic_lock/control.zig");
+    const realm: [32]u8 = @splat('a');
+    const timeline = try @import("../../common/topology_records.zig").TableRecord.StatementTimeline.derive(realm, 1, 3);
+    const fence: @import("../../metadata/catalog_route_contract.zig").CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .table_id = 1,
+        .catalog_revision = 10,
+        .topology_epoch = 7,
+        .route = .{ .group_id = 2, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+        .statement_timeline = timeline,
+    };
+    const accepted: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const refused: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    var rows: types.BatchRequest = .{ .sync_level = .write };
+    const base = blk: {
+        var db = try DB.open(a, path, options);
+        defer db.close();
+        try db.setSchemaJson(a, "{}");
+        const owner: vis.Owner = .{ .lineage = timeline.lineage, .incarnation = db.statementBinding().domain().? };
+        const range = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+        const initial = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+        rows.sql_lock = locks.testStatementLock("docs", fence, db.core.index_manager.activeSchemaVersion());
+        try rows.sql_lock.?.admitOrdered(std.time.ns_per_s);
+        try std.testing.expectError(error.MissingTimelineStamp, db.applyOrderedCommittedMutation(rows, accepted, true));
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedStatementLock(rows, accepted, @splat(8), false));
+        try std.testing.expect(try db.applyOrderedStatementLock(rows, accepted, timeline.lineage, true) == null);
+        try std.testing.expect(try db.applyOrderedStatementLock(rows, accepted, timeline.lineage, false) == null);
+        // Reopen after the successful command. Denials must not be
+        // manufactured by losing the lock or its applied position.
+        break :blk initial;
+    };
+    {
+        var db = try DB.open(a, path, options);
+        defer db.close();
+        const reopened = (try db.probeTimeline(timeline.lineage)).?.progress;
+        try std.testing.expectEqual(accepted, reopened.position);
+        try std.testing.expectEqual(base.last, reopened.last);
+        try std.testing.expectEqual(base.closed, reopened.closed);
+        const checked = &rows.sql_lock.?.checked.?;
+        checked.participant.spec.schema_version = (checked.participant.spec.schema_version orelse 0) + 1;
+        try std.testing.expectEqual(vis.Rejection.sql_lock_owner_changed, (try db.applyOrderedStatementLock(rows, refused, timeline.lineage, false)).?);
+    }
+    var db = try DB.open(a, path, options);
+    defer db.close();
+    const current = (try db.probeTimeline(timeline.lineage)).?.progress;
+    try std.testing.expectEqual(refused, current.position);
+    try std.testing.expectEqual(base.last, current.last);
+    try std.testing.expectEqual(base.closed, current.closed);
+    try std.testing.expectEqual(vis.Rejection.sql_lock_owner_changed, (try db.applyOrderedStatementLock(rows, refused, timeline.lineage, true)).?);
+    try std.testing.expectError(error.InvalidTimelinePosition, db.applyOrderedStatementLock(rows, .{ .term = 2, .index = 3 }, timeline.lineage, false));
+}
+
 test "db ordered timeline grouped controls publish once inside the ordered prefix without assigning row time" {
     const a = std.testing.allocator;
     const vis = apply_receipts.visibility;
@@ -210862,7 +211200,7 @@ fn checkOrderedGroupRetirement(readded: bool) !void {
 
     // Read the same bounded page a distributed leader would propose.
     const reply = (try db.lookupGroupSource(tmp, "{\"action\":\"definitions\"}")).?;
-    const definitions = try std.json.parseFromSliceLeaky([]@import("group_source_worker.zig").Definition, tmp, reply.json, .{});
+    const definitions = try record_reader.parseFromSliceLeaky([]@import("group_source_worker.zig").Definition, tmp, reply.json, .{});
     try std.testing.expectEqual(@as(usize, 1), definitions.len);
     const gc = definitions[0];
     try std.testing.expect(gc.retirement);
@@ -210870,7 +211208,7 @@ fn checkOrderedGroupRetirement(readded: bool) !void {
     try std.testing.expectEqual(catalog.namespace, gc.namespace);
     const query = try std.json.Stringify.valueAlloc(tmp, contract.Query{ .action = .retirement_page, .artifact = gc.artifact, .definition = gc.definition }, .{});
     const raw = (try db.lookupGroupSource(tmp, query)).?;
-    const page = try std.json.parseFromSliceLeaky(@import("group_source_page.zig").Page, tmp, raw.json, .{});
+    const page = try record_reader.parseFromSliceLeaky(@import("group_source_page.zig").Page, tmp, raw.json, .{});
     try std.testing.expect(page.incarnation > 0);
     try std.testing.expect(page.done or page.next.len > 0);
     const control: types.BatchRequest = .{ .group_source = .{
@@ -213652,6 +213990,68 @@ const TestAudiencePublication = struct {
     }
 };
 
+test "storage.db snapshot admission pins context hydration on a live timeline without widening public reads" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = try TestDirectory.init("context-hydration");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 },
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"body\":\"original\"}" },
+        .{ .key = "b", .value = "{\"body\":\"second\"}" },
+    } });
+    const owner: apply_receipts.visibility.Owner = .{ .lineage = @splat(1), .incarnation = db.statementBinding().domain().? };
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest("", "");
+    _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds);
+    const batch: types.SearchRequest = .{
+        .document_authority_mode = .lookup,
+        .document_authority_group = 11,
+        .filter_doc_ids_positive = true,
+        .filter_doc_ids = &.{ "b", "a", "absent", "b" },
+        .include_stored = true,
+        .limit = 4,
+    };
+    const wire = try @import("../../api/query_execution_contract.zig").encodeQueryRequest(a, batch);
+    defer a.free(wire);
+    var decoded = try @import("../../api/query_contract.zig").parseQueryRequest(a, null, "docs", wire);
+    defer decoded.deinit(a);
+    // The wire carries a sorted document set. TableReadSource maps the
+    // unique hits back to every original caller slot by ID, including repeats.
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "a", "absent", "b" }), decoded.req.filter_doc_ids);
+    for ([_]types.SearchRequest{ batch, decoded.req }, 0..) |request, i| {
+        var page = try db.search(a, request);
+        defer page.deinit();
+        try t.expectEqual(2, page.hits.len);
+        const original = page.hits[1 - i];
+        const second = page.hits[i];
+        try t.expectEqualStrings("a", original.id);
+        try t.expectEqualStrings("{\"body\":\"original\"}", original.stored_data.?);
+        try t.expectEqualStrings("b", second.id);
+        try t.expectEqualStrings("{\"body\":\"second\"}", second.stored_data.?);
+    }
+    var ordinary = batch;
+    ordinary.document_authority_mode = .none;
+    ordinary.document_authority_group = 0;
+    try t.expectError(error.UnsupportedQueryRequest, db.search(a, ordinary));
+    var guarded = batch;
+    guarded.authorization_filter_query_json = "{\"match_none\":{}}";
+    try t.expectError(error.InvalidQueryRequest, db.search(a, guarded));
+    guarded = batch;
+    guarded.privacy_policy_version = @as([64]u8, @splat('x'));
+    try t.expectError(error.IndexRebuilding, db.search(a, guarded));
+    guarded = batch;
+    guarded.recorded_context_audience = .{ .artifacts = &.{"note"}, .allowed_source_ids = &.{"t:1"} };
+    try TestAudiencePublication.record(&db, "note", "t:2");
+    try t.expectError(error.Forbidden, db.search(a, guarded));
+    try db.local_execution.row_policy_gate.beginPreparing(.disabled);
+    defer db.local_execution.row_policy_gate.phase.store(@backingInt(table_catalog_mod.RowPolicyPhase.disabled), .release);
+    try t.expectError(error.RowPolicyUnsupported, db.search(a, batch));
+}
+
 test "storage.db snapshot admission pins named embedding values and rechecks their source grants" {
     const t = std.testing;
     const a = t.allocator;
@@ -213823,6 +214223,63 @@ test "storage.db snapshot admission rechecks mixed member source grants at deliv
     try db.requirePublicationAudienceAt(&pin.reader.txn, audience);
     try std.testing.expectError(error.Forbidden, db.requireRecordedContextAudience(audience));
     try std.testing.expectError(error.Forbidden, pin.validateDelivery(a));
+}
+
+test "storage.db snapshot admission filters a named context ranking on the same primary cut" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Capture = struct {
+        fn open(db: *DB, request: types.SearchRequest) !DB.RankedStatement {
+            var fence = (try db.tryRankedStatementReadFence()) orelse return error.MissingStatementFence;
+            defer fence.release();
+            return db.captureRankedStatementAtFence(std.testing.allocator, request, &fence);
+        }
+    };
+    var tmp = try TestDirectory.init("context-ranked-primary");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "primary", .kind = .full_text, .config_json = "{}", .coverage_generation = 41 });
+    try db.addIndex(.{ .name = "titles", .kind = .full_text, .config_json = "{\"field\":\"title\"}", .coverage_generation = 42 });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "hidden", .value = "{\"title\":\"horizon horizon\",\"org\":\"two\"}" },
+        .{ .key = "visible", .value = "{\"title\":\"horizon visible member\",\"org\":\"one\"}" },
+    } });
+    var parsed = try @import("../../api/query_contract.zig").parseQueryRequest(a, null, "docs",
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"horizon"},"filter_query":{"term":{"org":"one"}},"limit":1}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.include_stored = true;
+    req.include_all_fields = true;
+    req.primary_text_index_name = "primary";
+    req.index_alias_fences = &.{ .{ .name = "titles", .incarnation = 42 }, .{ .name = "primary", .incarnation = 41 } };
+    for (req.index_alias_fences) |binding| {
+        var incomplete = req;
+        incomplete.index_alias_fences = &.{binding};
+        try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, incomplete));
+    }
+    var stale = req;
+    stale.index_alias_fences = &.{ .{ .name = "titles", .incarnation = 42 }, .{ .name = "primary", .incarnation = 43 } };
+    try t.expectError(error.CatalogGenerationChanged, Capture.open(&db, stale));
+    var pin = try Capture.open(&db, req);
+    defer pin.deinit();
+    try t.expectEqualStrings("primary", pin.reader.parent_source.?.name);
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "hidden", .value = "{\"title\":\"horizon horizon\",\"org\":\"one\"}" },
+        .{ .key = "visible", .value = "{\"title\":\"replacement\",\"org\":\"two\"}" },
+    } });
+    const stats = try pin.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var page = try pin.searchShard(a, &.{stats});
+    defer page.result.deinit();
+    try t.expectEqual(1, page.result.hits.len);
+    try t.expectEqualStrings("visible", page.result.hits[0].id);
+    try t.expect(std.mem.indexOf(u8, page.result.hits[0].stored_data.?, "horizon visible member") != null);
+    try pin.validateDelivery(a);
 }
 
 test "storage.db snapshot admission orders filtered text and afterimages on the frozen reader" {
@@ -215614,7 +216071,7 @@ fn qualifyNativeEmptyTarget(schema_only: bool) !void {
         {
             var observed_final = (try target.lookup(a, "", finalization_options)).?;
             defer observed_final.deinit(a);
-            var proof = try std.json.parseFromSlice(loss.Finalization, a, observed_final.json, .{});
+            var proof = try record_reader.parseFromSlice(loss.Finalization, a, observed_final.json, .{});
             defer proof.deinit();
             try proof.value.require(scope.digest(), scope.plan_id, installed);
             try std.testing.expect(proof.value.binding.has_transaction_state);
@@ -215631,7 +216088,7 @@ fn qualifyNativeEmptyTarget(schema_only: bool) !void {
         }
         var observed = (try target.lookup(a, "", .{ .relational_topology_json = "{\"mode\":\"sql_relation_binding\"}" })) orelse return error.TestUnexpectedResult;
         defer observed.deinit(a);
-        var decoded = try std.json.parseFromSlice(persistence.NativeBinding, a, observed.json, .{});
+        var decoded = try record_reader.parseFromSlice(persistence.NativeBinding, a, observed.json, .{});
         defer decoded.deinit();
         binding = decoded.value;
         try std.testing.expect(!binding.has_user_data and binding.has_transaction_state);
@@ -215651,7 +216108,7 @@ fn qualifyNativeEmptyTarget(schema_only: bool) !void {
     {
         var observed_final = (try reopened.lookup(a, "", finalization_options)).?;
         defer observed_final.deinit(a);
-        var proof = try std.json.parseFromSlice(loss.Finalization, a, observed_final.json, .{});
+        var proof = try record_reader.parseFromSlice(loss.Finalization, a, observed_final.json, .{});
         defer proof.deinit();
         try proof.value.require(scope.digest(), scope.plan_id, installed);
         try std.testing.expect(proof.value.binding.has_transaction_state);
@@ -220790,12 +221247,9 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     // the active generation and the latest durable source membership.
     try db.addIndex(.{ .name = "derived_edges", .kind = .graph, .config_json = "{}" });
     const edge_generation = db.core.index_manager.coverageGenerationForIndex("derived_edges").?;
-    var edge_request: @import("../../api/graph.zig").GraphEdgesRequest = .{
-        .index_name = @constCast("derived_edges"),
-        .key = @constCast("doc:a"),
-        .direction = .out,
-        .artifact_scope = .{ .incarnation = edge_generation, .audience = scoped.recorded_context_audience.? },
-    };
+    var edge_request = try @import("../../api/graph.zig").GraphEdgesRequest.init(alloc, "derived_edges", "doc:a", .out);
+    defer edge_request.deinit(alloc);
+    edge_request.artifact_scope = .{ .incarnation = edge_generation, .audience = scoped.recorded_context_audience.? };
     try std.testing.expectError(error.Forbidden, db.graphEdgesForInternalRead(alloc, edge_request));
     const reverse_identity = db.core.index_manager.coverageIdentityForIndex("derived_edges").?;
     try std.testing.expectError(error.Forbidden, db.graphHasIncomingEdgesForInternalReadBoundedAt(alloc, "derived_edges", &.{"doc:a"}, reverse_identity, null, 1, 10, scoped.recorded_context_audience));
@@ -221134,7 +221588,7 @@ fn contextTestDeferredMaintenance(db: *DB, alloc: Allocator, pair: *ContextRepli
         // Planning journals nothing: rebuilds ride the proposal.
         try std.testing.expectEqual(journaled, db.core.nextDerivedSequence());
         for (collector.commands.items) |encoded| {
-            var parsed = try std.json.parseFromSlice(command_mod.Command, alloc, encoded, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromSlice(command_mod.Command, alloc, encoded, .{ .allocate = .alloc_always });
             defer parsed.deinit();
             const leader_before = pair.leader.core.nextDerivedSequence();
             const follower_before = pair.follower.core.nextDerivedSequence();
@@ -222271,7 +222725,7 @@ fn waitForProtectedBackfillWithoutDrain(a: Allocator, db: *DB, name: []const u8,
             }) |found| {
                 var manifest = found;
                 defer manifest.deinit(a);
-                const parsed = try std.json.parseFromSlice(struct { current: bool }, a, manifest.manifest_json, .{ .ignore_unknown_fields = true });
+                const parsed = try record_reader.parseFromSlice(struct { current: bool }, a, manifest.manifest_json, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
                 if (parsed.value.current) {
                     var result = try db.search(a, .{ .index_name = name, .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 1 }, .limit = 1 });
@@ -222351,7 +222805,7 @@ fn verifyProtectedBackfillOutput(a: Allocator, db: *DB, name: []const u8, embedd
         var manifest = (try db.getDocumentArtifactManifest(a, write.key, name)) orelse return error.TestUnexpectedResult;
         defer manifest.deinit(a);
         const View = struct { current: bool, document_id: []const u8, vectors: []const struct { source_text: []const u8, values: []const f32 } };
-        const parsed = try std.json.parseFromSlice(View, a, manifest.manifest_json, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(View, a, manifest.manifest_json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try std.testing.expect(parsed.value.current);
         try std.testing.expectEqualStrings(write.key, parsed.value.document_id);
@@ -222368,7 +222822,7 @@ fn verifyProtectedBackfillOutput(a: Allocator, db: *DB, name: []const u8, embedd
             }
             vector_count += 1;
         }
-        const source = try std.json.parseFromSlice(struct { body: []const u8 }, a, write.value, .{});
+        const source = try record_reader.parseFromSlice(struct { body: []const u8 }, a, write.value, .{});
         defer source.deinit();
         const protected = try std.mem.replaceOwned(u8, a, source.value.body, "a@b.co", "[EMAIL]");
         defer a.free(protected);
@@ -222662,7 +223116,7 @@ const ClientReceiptCounter = struct {
         const a = std.testing.allocator;
         const raw = (try db.get(a, "counter")) orelse return error.TestUnexpectedResult;
         defer a.free(raw);
-        var parsed = try std.json.parseFromSlice(struct { count: f64, edited: bool = false }, a, raw, .{});
+        var parsed = try record_reader.parseFromSlice(struct { count: f64, edited: bool = false }, a, raw, .{});
         defer parsed.deinit();
         try std.testing.expectEqual(count, parsed.value.count);
         try std.testing.expectEqual(edited, parsed.value.edited);
@@ -223784,16 +224238,14 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
             const manager = db.core.index_manager;
             const path = try manager.activeIndexPath(cfg.name);
             defer alloc.free(path);
-            const context = manager.generationContext();
-            var physical = try index_generation_manifest.loadReadyWithStorage(context, alloc, path, null, cfg.name, progress.config_hash);
+            var physical = try index_generation_manifest.loadReadyWithStorage(manager.generationContext(), alloc, path, null, cfg.name, progress.config_hash);
             defer physical.deinit(alloc);
-            const write = index_generation_manifest.writeReadyForPhysicalFormatWithStorage;
             // Even a valid replacement with the old definition must match
             // the physical generation opened before promotion.
             const other: u128 = if (physical.generation_id == 1) 2 else 1;
-            try write(context, alloc, path, other, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(manager.generationContext(), alloc, path, other, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
             try std.testing.expectError(error.IndexRootPointerChanged, db.admitManagedIndex(cfg));
-            try write(context, alloc, path, physical.generation_id, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(manager.generationContext(), alloc, path, physical.generation_id, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
         }
 
         // An unrelated checkpoint must roll back both the in-memory change
@@ -223907,10 +224359,9 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
             try std.testing.expect(replay.len != 0);
             const path = try manager.activeIndexPath(cfg.name);
             defer alloc.free(path);
-            const context = manager.generationContext();
-            var next = try index_generation_manifest.loadReadyWithStorage(context, alloc, path, id, cfg.name, interrupted.intent.config_hash);
+            var next = try index_generation_manifest.loadReadyWithStorage(manager.generationContext(), alloc, path, id, cfg.name, interrupted.intent.config_hash);
             defer next.deinit(alloc);
-            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(context, alloc, path, if (id == 1) 2 else 1, cfg.name, next.config_hash, next.ready_applied_sequence, next.physical_format);
+            try index_generation_manifest.writeReadyForPhysicalFormatWithStorage(manager.generationContext(), alloc, path, if (id == 1) 2 else 1, cfg.name, next.config_hash, next.ready_applied_sequence, next.physical_format);
         }
         db.close();
         open = false;

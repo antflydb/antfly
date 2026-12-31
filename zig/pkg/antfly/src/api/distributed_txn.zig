@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_time = @import("antfly_platform").time;
 const metadata_api = @import("../metadata/api.zig");
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
@@ -127,6 +128,7 @@ pub const TxnResolveRequest = contract.TxnResolveRequest;
 const StatementFence = @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence;
 pub const DecisionReceipt = StatementFence.DecisionReceipt;
 const StatementInstallAck = @import("../metadata/storage/statement_activation.zig").Ack;
+const permissionFailure = @import("antfly_local_sources").api_query_response.permissionFailure;
 
 const OwnerProof = @import("../metadata/storage/statement_activation.zig").OwnerProof;
 const StatementSuccessorAck = @import("../metadata/storage/statement_activation.zig").Split.Installed;
@@ -256,6 +258,26 @@ pub const MergePageRead = struct {
     }
 };
 
+/// A denied or malformed proof is not a placement miss. Keep the same
+/// distinction for local callbacks, HTTP delivery and metadata retries.
+/// InvalidTimelineOwner can also mean that the serving replica has moved.
+pub fn deniedStatementAuthority(failure: anyerror) bool {
+    if (permissionFailure(failure)) return true;
+    return switch (failure) {
+        error.StatementStoreRootEnrollmentRequired, error.StoreRootEnrollmentChanged, error.InvalidStoreRootEnrollment => true,
+        else => false,
+    };
+}
+
+pub fn terminalStatementDeliveryFailure(failure: anyerror) bool {
+    if (deniedStatementAuthority(failure)) return true;
+    return switch (failure) {
+        error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => true,
+        error.InvalidInstallRequest, error.InvalidTimelineBaseline, error.InvalidTimelineRecord, error.ResponseTooLarge => true,
+        else => false,
+    };
+}
+
 pub const StatementInstaller = struct {
     merge_page: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget, MergePageRead) anyerror![]const u8 = null,
     copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget) anyerror!CopyProof = null,
@@ -312,31 +334,51 @@ const StatementInstallRequest = struct {
     }
 };
 
+// Keep the owner RPC's deadline error stable on both sides of dispatch.
+// RoutingBudget also checks revocation first, including when already expired.
+fn checkInstallBudget(budget: InstallBudget) !void {
+    budget.checkpoint() catch |err| switch (err) {
+        error.CatalogRoutingSnapshotTimeout => return error.Timeout,
+        else => return err,
+    };
+    if (budget.deadline_ns == null) return error.Timeout;
+}
+
 pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, budget: table_catalog.RoutingBudget) !InstallationReply {
     if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
-    const parsed = std.json.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
+    const parsed = record_reader.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
-    try budget.cancellation.check();
-    const deadline = budget.deadline_ns orelse return error.Timeout;
-    if (budget.nowNs() >= deadline) return error.Timeout;
-    const action = parsed.value.action;
-    if (action != .merge_page and body.len > 4096) return error.InvalidInstallRequest;
+    try checkInstallBudget(budget);
+    if (parsed.value.action != .merge_page and body.len > 4096) return error.InvalidInstallRequest;
+    const reply = try dispatchStatementInstall(installer, alloc, parsed.value, budget);
+    errdefer if (reply == .merge_page) alloc.free(reply.merge_page);
+    // Owner work can outlive its authority. A compact staged receipt cannot
+    // cross the direct RPC boundary even when a local callback returns it.
+    try checkInstallBudget(budget);
+    if (reply != .merge_page) try reply.requireDirectEvidence();
+    return reply;
+}
+
+fn dispatchStatementInstall(installer: StatementInstaller, alloc: std.mem.Allocator, request: StatementInstallRequest, budget: InstallBudget) !InstallationReply {
+    const action = request.action;
+    const group_id = request.group;
+    const table_name = request.table;
     if (action == .installed or action == .barrier or action == .inspect or action == .drain) {
         if (action == .installed) {
-            return .{ .installed = try StatementInstaller.Boundary.call("install", installer.boundary_dispatch, installer.install, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget }) };
+            return .{ .installed = try StatementInstaller.Boundary.call("install", installer.boundary_dispatch, installer.install, .{ installer.ptr, alloc, group_id, table_name, request.table_id, request.digest, budget }) };
         }
         if (action == .barrier) {
             const barrier = installer.barrier orelse return error.InvalidInstallRequest;
-            return .{ .owner = try StatementInstaller.Boundary.call("barrier", installer.boundary_dispatch, barrier, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget }) };
+            return .{ .owner = try StatementInstaller.Boundary.call("barrier", installer.boundary_dispatch, barrier, .{ installer.ptr, alloc, group_id, table_name, request.table_id, request.digest, budget }) };
         }
         const inspect = installer.inspect orelse return error.InvalidInstallRequest;
-        return .{ .owner = try StatementInstaller.Boundary.call("inspect", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget, action == .drain }) };
+        return .{ .owner = try StatementInstaller.Boundary.call("inspect", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, request.table_id, request.digest, budget, action == .drain }) };
     }
     if (action == .merge_page) {
         const page = action.merge_page;
         const handle = installer.merge_page orelse return error.InvalidInstallRequest;
-        const raw = try StatementInstaller.Boundary.call("merge_page", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget, page });
+        const raw = try StatementInstaller.Boundary.call("merge_page", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, request.table_id, request.digest, budget, page });
         defer alloc.free(raw);
         const encoder = std.base64.standard.Encoder;
         const len = encoder.calcSize(raw.len);
@@ -346,11 +388,11 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     }
     if (action == .copy) {
         const inspect = installer.copy orelse return error.InvalidInstallRequest;
-        return .{ .copy = try StatementInstaller.Boundary.call("copy", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget }) };
+        return .{ .copy = try StatementInstaller.Boundary.call("copy", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, request.table_id, request.digest, budget }) };
     }
     if (action == .freeze or action == .retire) {
         const handle = installer.parent orelse return error.InvalidInstallRequest;
-        const reply = try StatementInstaller.Boundary.call("parent", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget, action == .retire });
+        const reply = try StatementInstaller.Boundary.call("parent", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, request.table_id, request.digest, budget, action == .retire });
         return switch (reply) {
             .frozen => |proof| if (action == .freeze) try InstallationReply.frozenReply(proof) else error.InvalidInstallRequest,
             .advanced => |proof| if (action == .freeze) .{ .advanced = proof } else error.InvalidInstallRequest,
@@ -361,7 +403,7 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     }
     if (action == .successor) {
         const deliver = installer.successor orelse return error.InvalidInstallRequest;
-        const ack = try StatementInstaller.Boundary.call("successor", installer.boundary_dispatch, deliver, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget });
+        const ack = try StatementInstaller.Boundary.call("successor", installer.boundary_dispatch, deliver, .{ installer.ptr, alloc, group_id, table_name, request.table_id, request.digest, budget });
         if (ack.mounted.group != group_id) return error.InvalidTimelineOwner;
         return .{ .successor = ack };
     }
@@ -411,10 +453,11 @@ pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const 
     defer a.free(body);
     if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
     const route = @import("antfly_local_sources").api_routing_budget.RouteBudget{ .clock = budget, .cancellation = budget.cancellation };
-    var response = try client.fetchStatementMergePage(base_uri, group, name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout);
+    try route.checkpoint();
+    var response = try client.fetchStatementMergePage(base_uri, group, name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout, budget.cancellation);
     defer response.deinit(a);
     if (response.body.len > contract.max_merge_page_reply_bytes) return error.InvalidInstallRequest;
-    const parsed = try std.json.parseFromSlice(InstallationReply, a, response.body, .{});
+    const parsed = try decodeInstallationReply(a, response.body);
     defer parsed.deinit();
     if (parsed.value != .merge_page) return error.InvalidInstallRequest;
     const encoded = parsed.value.merge_page;
@@ -422,13 +465,20 @@ pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const 
     const raw = try a.alloc(u8, decoder.calcSizeForSlice(encoded) catch return error.InvalidInstallRequest);
     errdefer a.free(raw);
     decoder.decode(raw, encoded) catch return error.InvalidInstallRequest;
-    try route.check();
+    try route.checkpoint();
     return raw;
 }
 
 pub fn fetchStatementParent(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget, retire: bool) !ParentReply {
     const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, budget, if (retire) .retire else .freeze);
     return reply.parentReply(retire);
+}
+
+fn decodeInstallationReply(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(InstallationReply) {
+    return record_reader.parseFromSlice(InstallationReply, a, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidInstallRequest,
+    };
 }
 
 fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget, mode: StatementInstallRequest.Action) !InstallationReply {
@@ -444,13 +494,15 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
     defer client.alloc.free(body);
     if (body.len > 4096) return error.InvalidInstallRequest;
     const route = @import("antfly_local_sources").api_routing_budget.RouteBudget{ .clock = budget, .cancellation = budget.cancellation };
-    var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout);
+    try route.checkpoint();
+    var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout, budget.cancellation);
     defer response.deinit(client.alloc);
+    // Every direct reply carries a full witness, including owner and copy receipts.
     if (response.body.len > contract.max_split_install_reply_bytes) return error.InvalidInstallRequest;
-    const parsed = try std.json.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
+    const parsed = try decodeInstallationReply(client.alloc, response.body);
     defer parsed.deinit();
     try parsed.value.requireDirectEvidence();
-    try route.check();
+    try route.checkpoint();
     return parsed.value;
 }
 
@@ -511,7 +563,7 @@ pub const StatementClockResponse = struct {
 pub fn readStatementClock(reader: StatementParticipantReader, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64, cancellation: db_mod.types.CancellationToken) !StatementClockResponse {
     try cancellation.check();
     if (body.len > 16384) return error.InvalidParticipantRequest;
-    const parsed = std.json.parseFromSlice(StatementClockRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(StatementClockRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     try parsed.value.validate(group, table);
     _ = try remainingDeadlineTimeoutMs(deadline);
@@ -535,7 +587,7 @@ pub fn fetchStatementClock(client: *http_client_mod.ApiHttpClient, uri: []const 
     defer client.alloc.free(body);
     var response = try client.fetchGroupStatementClock(uri, group, table, body, try remainingDeadlineTimeoutMs(deadline), cancellation);
     defer response.deinit(client.alloc);
-    const parsed = try std.json.parseFromSlice(StatementClockResponse, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(StatementClockResponse, client.alloc, response.body, .{});
     defer parsed.deinit();
     try cancellation.check();
     _ = try remainingDeadlineTimeoutMs(deadline);
@@ -601,7 +653,7 @@ pub const HandoffReceipt = struct {
 
 pub fn acceptDecisionHandoff(port: DecisionHandoff, alloc: std.mem.Allocator, group: u64, table: []const u8, body: []const u8, deadline: u64) !HandoffReceipt {
     if (body.len > 16384) return error.InvalidParticipantRequest;
-    const parsed = std.json.parseFromSlice(HandoffRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(HandoffRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     const input = parsed.value;
     const id = try input.validate(group, table);
@@ -735,7 +787,7 @@ pub const StatementParticipantResponse = struct {
 };
 
 pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !StatementParticipantResponse {
-    const parsed = std.json.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    const parsed = record_reader.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
     defer parsed.deinit();
     const id = try parsed.value.validate(group_id, table_name);
     if (parsed.value.external_owner != null) {
@@ -778,7 +830,7 @@ pub fn forwardDecisionHandoff(client: *http_client_mod.ApiHttpClient, uri: []con
     defer client.alloc.free(body);
     var response = try client.submitGroupStatementHandoff(uri, group, table, body, try remainingDeadlineTimeoutMs(deadline));
     defer response.deinit(client.alloc);
-    const parsed = try std.json.parseFromSlice(HandoffReceipt, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(HandoffReceipt, client.alloc, response.body, .{});
     defer parsed.deinit();
     _ = try remainingDeadlineTimeoutMs(deadline);
     return parsed.value.decode(body);
@@ -793,9 +845,10 @@ pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_ur
     var response = try client.fetchGroupStatementParticipant(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns), cancellation);
     defer response.deinit(client.alloc);
     try cancellation.check();
-    const parsed = try std.json.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
+    const parsed = try record_reader.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
     defer parsed.deinit();
     const result = try parsed.value.decode(group_id, fence.statement_timeline.?.lineage, body);
+    try cancellation.check();
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
     return result;
 }
@@ -2265,7 +2318,7 @@ pub const HostedParticipantWorker = struct {
         };
         defer response.deinit(a);
         try cancellation.check();
-        const parsed = std.json.parseFromSlice(ExternalVoteReceipt, a, response.body, .{}) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(ExternalVoteReceipt, a, response.body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidParticipantResponse,
         };
@@ -2631,6 +2684,26 @@ fn isLocalPreDecisionCandidateMiss(err: anyerror, supports_pre_decision_context:
 
 fn beginDefinitelyCreatedNoState(err: anyerror) bool {
     return err == error.UnknownGroup or err == error.PreDecisionNotProposed;
+}
+
+/// Only a transient transport or placement failure permits forwarding a
+/// read-only status probe. Keep the narrower write retry rule unchanged.
+pub fn decisionStatusRouteUnavailable(err: anyerror) bool {
+    if (HostedParticipantWorker.decisionRouteUnavailable(err)) return true;
+    return switch (err) {
+        error.CatalogGenerationChanged,
+        error.CatalogRoutingSnapshotTimeout,
+        error.CatalogRoutingUnavailable,
+        error.MetadataSnapshotUnavailable,
+        error.TopologyChanged,
+        error.ReadUnavailable,
+        error.RaftApplyWriterUnavailable,
+        error.Timeout,
+        error.ConnectionTimeout,
+        error.ConnectionTimedOut,
+        => true,
+        else => false,
+    };
 }
 
 fn retainedBeginOutcomeUnknown(err: anyerror) bool {
@@ -5983,6 +6056,10 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
     initial_resolve_error: anyerror,
     deadline_ns: u64,
 ) !DecisionRecovery {
+    // A rejected probe or delivery cannot authorize a different voter or
+    // establish that an earlier write was absent. Leave recovery to a
+    // subsequent authorized request using the original transaction ID.
+    if (permissionFailure(initial_resolve_error)) return error.CommitDecisionUnknown;
     // The retry can also lose its reply after publication. Leave time
     // for an authoritative probe within the caller's original budget.
     const remaining = deadline_ns -| platform_time.monotonicNs();
@@ -6015,6 +6092,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
             participant.statusRequest(decision.txn_id),
             probe_deadline,
         ) catch |status_err| status_failure: {
+            if (permissionFailure(status_err)) return error.CommitDecisionUnknown;
             last_status_error = status_err;
             break :status_failure null;
         };
@@ -6051,6 +6129,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
         else
             resolve_deadline;
         worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, confirmation, retry_deadline) catch |retry_err| {
+            if (permissionFailure(retry_err)) return error.CommitDecisionUnknown;
             last_resolve_error = retry_err;
             continue;
         };
@@ -7877,7 +7956,7 @@ fn appendNativeDecisionControl(a: std.mem.Allocator, out: *std.ArrayListUnmanage
 }
 fn parseNativeDecisionControl(a: std.mem.Allocator, object: std.json.ObjectMap) !?NativeDecisionControl {
     const value = object.get("_native_control") orelse return null;
-    var parsed = try std.json.parseFromValue(NativeDecisionControl, a, value, .{});
+    var parsed = try record_reader.parseFromValue(NativeDecisionControl, a, value, .{});
     defer parsed.deinit();
     try parsed.value.route_fence.validate();
     try parsed.value.owner.validate();
@@ -7947,14 +8026,14 @@ pub fn parseTxnBeginRequest(alloc: std.mem.Allocator, body: []const u8) !TxnBegi
     try requireProducerMarker(obj, envelope.producer);
     if (external != obj.contains("external_decision_owner") or revision_begin != obj.contains("document_revision_scope")) return error.InvalidTxnRequest;
     const revision_scope = if (obj.get("document_revision_scope")) |item| held: {
-        const held = try std.json.parseFromValue(@import("antfly_local_sources").storage_document_revision_reservation.Scope, alloc, item, .{ .ignore_unknown_fields = false });
+        const held = try record_reader.parseFromValue(@import("antfly_local_sources").storage_document_revision_reservation.Scope, alloc, item, .{ .ignore_unknown_fields = false });
         defer held.deinit();
         break :held held.value;
     } else null;
-    var owner = if (obj.get("external_decision_owner")) |item| try std.json.parseFromValue(@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, alloc, item, .{}) else null;
+    var owner = if (obj.get("external_decision_owner")) |item| try record_reader.parseFromValue(@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, alloc, item, .{}) else null;
     defer if (owner) |*held| held.deinit();
     if (owner) |held| try held.value.validate();
-    var route = if (obj.get("route_fence")) |item| try std.json.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, item, .{}) else null;
+    var route = if (obj.get("route_fence")) |item| try record_reader.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, item, .{}) else null;
     defer if (route) |*held| held.deinit();
     const txn_id = try parseTxnIdHex(requireString(obj, "txn_id"));
     const begin_timestamp = try requireU64(obj, "begin_timestamp");
@@ -7984,7 +8063,7 @@ pub fn parseTxnBeginRequest(alloc: std.mem.Allocator, body: []const u8) !TxnBegi
         .external_decision_owner = if (owner) |held| held.value else null,
         .sql_locks = if (obj.get("sql_locks")) |value| ref: {
             if (!external) return error.InvalidTxnRequest;
-            const parsed_ref = try std.json.parseFromValue(@import("antfly_local_sources").storage_pessimistic_lock_transaction.Ref, alloc, value, .{});
+            const parsed_ref = try record_reader.parseFromValue(@import("antfly_local_sources").storage_pessimistic_lock_transaction.Ref, alloc, value, .{});
             defer parsed_ref.deinit();
             try parsed_ref.value.validate(txn_id, owner.?.value);
             break :ref parsed_ref.value;
@@ -8078,7 +8157,7 @@ noinline fn parseWrappedNativePrepare(a: std.mem.Allocator, value: std.json.Valu
     const command = owner.req.transaction orelse return error.InvalidTxnRequest;
     if (command != .prepare) return error.InvalidTxnRequest;
     if (publication != (command.prepare.publication_capture != null)) return error.InvalidTxnRequest;
-    var route = try std.json.parseFromValue(?@import("../metadata/api.zig").CatalogRouteFence, a, value.object.get("route_fence") orelse return error.InvalidTxnRequest, .{});
+    var route = try record_reader.parseFromValue(?@import("../metadata/api.zig").CatalogRouteFence, a, value.object.get("route_fence") orelse return error.InvalidTxnRequest, .{});
     defer route.deinit();
     const request: TxnPrepareRequest = .{ .trigger_batch_owner = owner, .txn_id = command.prepare.txn_id, .topology_epoch = command.prepare.topology_epoch, .req = try db_mod.types.TransactionIntentRequest.fromBatch(owner.req), .route_fence = route.value };
     if (publication) try requirePublicationPrepare(a, request) else try requireDocumentRevisionPrepare(request);
@@ -8100,7 +8179,7 @@ noinline fn parseTriggerPrepare(a: std.mem.Allocator, value: std.json.Value) !Tx
     errdefer owner.deinit(a);
     const command = owner.req.transaction orelse return error.InvalidTxnRequest;
     if (command != .prepare or command.prepare.document_revision_handoff != null or command.prepare.publication_capture != null or owner.req.trigger_receipts.len == 0) return error.InvalidTxnRequest;
-    var route = try std.json.parseFromValue(?@import("../metadata/api.zig").CatalogRouteFence, a, value.object.get("route_fence") orelse return error.InvalidTxnRequest, .{});
+    var route = try record_reader.parseFromValue(?@import("../metadata/api.zig").CatalogRouteFence, a, value.object.get("route_fence") orelse return error.InvalidTxnRequest, .{});
     defer route.deinit();
     return .{ .trigger_batch_owner = owner, .txn_id = command.prepare.txn_id, .topology_epoch = command.prepare.topology_epoch, .req = try db_mod.types.TransactionIntentRequest.fromBatch(owner.req), .route_fence = route.value };
 }
@@ -8163,7 +8242,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     var external_activation = false;
     if (external) {
         if (envelope.producer != .unlabelled) return error.InvalidTxnRequest;
-        var wire = std.json.parseFromValue(ExternalPrepare, alloc, obj.get("_external_prepare").?, .{}) catch |err| switch (err) {
+        var wire = record_reader.parseFromValue(ExternalPrepare, alloc, obj.get("_external_prepare").?, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTxnRequest,
         };
@@ -8196,7 +8275,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     errdefer alloc.free(owned_proof);
     const owned_database = try alloc.dupe(u8, database);
     errdefer alloc.free(owned_database);
-    var extensions = try std.json.parseFromValue(PrepareExtensions, alloc, root, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    var extensions = try record_reader.parseFromValue(PrepareExtensions, alloc, root, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer extensions.deinit();
     const ext = extensions.value;
     if (!dag and gated != (ext.commit_requires == .direct_enrichments)) return error.InvalidTxnRequest;
@@ -8207,7 +8286,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     errdefer if (prepared_domain_owner) |*owner| owner.deinit();
     if (obj.get("_prepared_domain_rows")) |value| {
         const handoff = @import("antfly_local_sources").api_internal_batch.DomainHandoff;
-        var wire = try std.json.parseFromValue(handoff.Wire, alloc, value, .{});
+        var wire = try record_reader.parseFromValue(handoff.Wire, alloc, value, .{});
         defer wire.deinit();
         prepared_domain_owner = try handoff.attach(alloc, writes, wire.value);
     }
@@ -8222,14 +8301,14 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     errdefer integrity_wire.free(alloc, integrity);
     var integrity_commands_owner = if (obj.get("integrity_commands")) |value| try integrity_wire.parseCommands(alloc, value) else null;
     errdefer if (integrity_commands_owner) |*owner| owner.deinit();
-    var range_guards_owner = if (obj.get("range_guards")) |value| try std.json.parseFromValue([]const @import("antfly_local_sources").storage_range_protection.Proof, alloc, value, .{ .allocate = .alloc_always }) else null;
+    var range_guards_owner = if (obj.get("range_guards")) |value| try record_reader.parseFromValue([]const @import("antfly_local_sources").storage_range_protection.Proof, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (range_guards_owner) |*owner| owner.deinit();
     if (range_guards_owner) |owner| if (owner.value.len > @import("antfly_local_sources").api_range_read_guards.max_proofs) return error.InvalidTxnRequest;
-    var relational_activation_owner = if (obj.get("relational_activation")) |value| try std.json.parseFromValue(integrity_activation.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
+    var relational_activation_owner = if (obj.get("relational_activation")) |value| try record_reader.parseFromValue(integrity_activation.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (relational_activation_owner) |*owner| owner.deinit();
-    var relational_retirement_owner = if (obj.get("relational_retirement")) |value| try std.json.parseFromValue(integrity_retirement.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
+    var relational_retirement_owner = if (obj.get("relational_retirement")) |value| try record_reader.parseFromValue(integrity_retirement.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (relational_retirement_owner) |*owner| owner.deinit();
-    var relational_index_maintenance_owner = if (obj.get("relational_index_maintenance")) |value| try std.json.parseFromValue(@import("antfly_local_sources").storage_db_relational_index_maintenance_contract.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
+    var relational_index_maintenance_owner = if (obj.get("relational_index_maintenance")) |value| try record_reader.parseFromValue(@import("antfly_local_sources").storage_db_relational_index_maintenance_contract.Command, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (relational_index_maintenance_owner) |*owner| owner.deinit();
     const relational_schema_version: ?u32 = if (obj.get("relational_schema_version")) |_| blk: {
         const version = try optionalU64(obj, "relational_schema_version");
@@ -8246,7 +8325,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         .bool => |flag| flag,
         else => return error.InvalidTxnRequest,
     } else false;
-    var route_fence = if (obj.get("route_fence")) |value| try std.json.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, value, .{}) else null;
+    var route_fence = if (obj.get("route_fence")) |value| try record_reader.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, value, .{}) else null;
     defer if (route_fence) |*fence| fence.deinit();
     if (range_guards_owner != null and range_guards_owner.?.value.len != 0 and route_fence == null) return error.InvalidTxnRequest;
     const has_guards = range_guards_owner != null and range_guards_owner.?.value.len != 0;
@@ -8641,7 +8720,7 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
     if (external != obj.contains("_external_decision_owner")) return error.InvalidTxnRequest;
     var owner: ?@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner = null;
     if (external) {
-        var wire = std.json.parseFromValue(@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, alloc, obj.get("_external_decision_owner").?, .{}) catch |err| switch (err) {
+        var wire = record_reader.parseFromValue(@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, alloc, obj.get("_external_decision_owner").?, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTxnRequest,
         };
@@ -8651,7 +8730,7 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
     }
     var route: ?@import("../metadata/api.zig").CatalogRouteFence = null;
     if (obj.get("route_fence")) |value| {
-        const parsed_route = try std.json.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, value, .{});
+        const parsed_route = try record_reader.parseFromValue(@import("../metadata/api.zig").CatalogRouteFence, alloc, value, .{});
         defer parsed_route.deinit();
         try parsed_route.value.validate();
         if (parsed_route.value.route.execution == .native_local and owner == null) return error.InvalidTxnRequest;
@@ -9088,6 +9167,7 @@ fn confirmCoordinatorAbort(
     const group = coordinator.group_id;
     const table = coordinator.table_name;
     worker.resolveGroup(alloc, group, table, decision) catch |err| {
+        if (permissionFailure(err)) return error.AbortDecisionNotDurable;
         const probe = coordinator.statusRequest(txn_id);
         const bounded = if (probe.restore_staging_scope != null or probe.route_fence != null)
             worker.vtable.status_group_scoped != null
@@ -9112,6 +9192,7 @@ fn confirmCoordinatorAbort(
             // through placement refusals within the same absolute budget.
             if (!bounded or worker.vtable.resolve_group_until == null or !retry) return error.AbortDecisionNotDurable;
             worker.resolveGroupUntil(alloc, group, table, decision, deadline) catch |retry_err| {
+                if (permissionFailure(retry_err)) return error.AbortDecisionNotDurable;
                 retry = decisionPlacementUnavailable(retry_err) and waitForDecisionPlacement(deadline, &delay);
                 continue;
             };
@@ -9669,6 +9750,122 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!@import("builtin").is_test or @import("storage_source_options").control_only) return struct {};
     const Suite = struct {
+        test "distributed txn acknowledgement windows enforce direct proof authority through reply decoding" {
+            const Owner = struct {
+                calls: usize = 0,
+                revoke_on_read: bool = false,
+                denied: bool = false,
+                compact: bool = false,
+                oversized: bool = false,
+                status: ?u16 = null,
+                limit: usize = contract.max_split_install_reply_bytes,
+
+                fn poll(_: *const anyopaque) bool {
+                    return false;
+                }
+
+                fn check(ptr: *const anyopaque) !void {
+                    const self: *const @This() = @ptrCast(@alignCast(ptr));
+                    if (self.denied) return error.RowPolicyDenied;
+                }
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expect(request.header(@import("internal_service_auth.zig").header_name) != null);
+                    try std.testing.expect(request.cancellation != null);
+                    try std.testing.expectEqual(@as(?usize, self.limit), request.max_response_bytes);
+                    if (self.oversized) {
+                        const bytes = try alloc.alloc(u8, self.limit + 1);
+                        @memset(bytes, ' ');
+                        return .{ .status = 200, .body = bytes };
+                    }
+                    if (self.status) |status| return .{ .status = status, .body = try alloc.dupe(u8, "{}") };
+                    const proof = StatementSeal.fixture(0xff);
+                    const reply = InstallationReply{ .installed = .{ .term = 2, .index = 17, .signature = if (self.compact) proof.compact() else proof } };
+                    if (self.revoke_on_read) self.denied = true;
+                    return .{ .status = 200, .body = try @import("antfly-json").internal.valueAlloc(alloc, reply, .{}) };
+                }
+            };
+            const uri = "http://owner.invalid";
+            var owner: Owner = .{};
+            var client = http_client_mod.ApiHttpClient.init(std.testing.allocator, .{ .ptr = &owner, .vtable = &.{ .execute = Owner.execute } });
+            const budget = InstallBudget{
+                .deadline_ns = std.math.maxInt(u64),
+                .cancellation = .{ .ptr = &owner, .is_cancelled_fn = Owner.poll, .check_fn = Owner.check },
+            };
+            try std.testing.expectError(error.Unauthorized, fetchStatementInstall(&client, uri, 42, "docs", 7, @splat(1), budget));
+            try std.testing.expectEqual(0, owner.calls);
+            _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "test");
+            for ([_]u16{ 400, 200, 206, 401, 403 }) |status| {
+                owner.status = status;
+                const expected = if (status == 401 or status == 403) error.Forbidden else error.InvalidInstallRequest;
+                try std.testing.expectError(expected, fetchStatementInstall(&client, uri, 42, "docs", 7, @splat(1), budget));
+                owner.limit = contract.max_merge_page_reply_bytes;
+                try std.testing.expectError(expected, fetchMergePage(&client, uri, 42, "docs", 7, @splat(1), budget, .{ .index = 1, .copy = @splat(1) }));
+                owner.limit = contract.max_split_install_reply_bytes;
+            }
+            owner.status = null;
+            owner.oversized = true;
+            try std.testing.expectError(error.ResponseTooLarge, fetchStatementInstall(&client, uri, 42, "docs", 7, @splat(1), budget));
+            owner.oversized = false;
+            const before = owner.calls;
+            const accepted = try fetchStatementInstall(&client, uri, 42, "docs", 7, @splat(1), budget);
+            try std.testing.expectEqual(17, accepted.index);
+            _ = try accepted.signature.requireWitness();
+            owner.compact = true;
+            try std.testing.expectError(error.InvalidInstallRequest, fetchStatementInstall(&client, uri, 42, "docs", 7, @splat(1), budget));
+            owner.compact = false;
+            owner.revoke_on_read = true;
+            try std.testing.expectError(error.RowPolicyDenied, fetchStatementInstall(&client, uri, 42, "docs", 7, @splat(1), budget));
+            try std.testing.expectError(error.RowPolicyDenied, fetchStatementInstall(&client, uri, 42, "docs", 7, @splat(1), budget));
+            try std.testing.expectEqual(before + 3, owner.calls);
+        }
+
+        test "distributed txn acknowledgement windows reject compact or revoked owner replies before serialization" {
+            const Owner = struct {
+                mode: enum { compact, mismatched, revoke } = .compact,
+                stop: std.atomic.Value(bool) = .init(false),
+
+                fn install(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: u64, _: [32]u8, _: InstallBudget) !StatementInstallAck {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    var seal = StatementSeal.fixture(1);
+                    switch (self.mode) {
+                        .compact => seal = seal.compact(),
+                        .mismatched => seal.digest[0] ^= 1,
+                        .revoke => self.stop.store(true, .release),
+                    }
+                    return .{ .term = 3, .index = 17, .signature = seal };
+                }
+
+                fn page(ptr: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, _: u64, _: [32]u8, _: InstallBudget, _: MergePageRead) ![]const u8 {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.stop.store(true, .release);
+                    return a.dupe(u8, "page");
+                }
+            };
+            const a = std.testing.allocator;
+            var owner: Owner = .{};
+            const installer = StatementInstaller{ .ptr = &owner, .install = Owner.install, .merge_page = Owner.page, .boundary_dispatch = testOwnerDispatch(StatementInstaller) };
+            const budget = InstallBudget{ .deadline_ns = std.math.maxInt(u64), .cancellation = .fromAtomic(&owner.stop) };
+            var request = StatementInstallRequest{ .action = .installed, .group = 42, .table = "docs", .table_id = 7, .digest = @splat(9) };
+            const body = try std.json.Stringify.valueAlloc(a, request, .{});
+            defer a.free(body);
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", body, budget));
+            owner.mode = .mismatched;
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", body, budget));
+            owner.mode = .revoke;
+            try std.testing.expectError(error.Canceled, installStatement(installer, a, 42, "docs", body, budget));
+            var expired = budget;
+            expired.deadline_ns = 0;
+            try std.testing.expectError(error.Canceled, installStatement(installer, a, 42, "docs", body, expired));
+            owner.stop.store(false, .release);
+            request.action = .{ .merge_page = .{ .index = 1, .copy = @splat(2) } };
+            const page_body = try std.json.Stringify.valueAlloc(a, request, .{});
+            defer a.free(page_body);
+            try std.testing.expectError(error.Canceled, installStatement(installer, a, 42, "docs", page_body, budget));
+        }
+
         test "distributed txn acknowledgement windows reject misdirected and expired installations before dispatch" {
             const Receiver = struct {
                 calls: usize = 0,
@@ -9742,6 +9939,7 @@ fn implementationTests() type {
             defer a.free(body);
             try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 43, "docs", body, .init(deadline)));
             try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "other", body, .init(deadline)));
+            try std.testing.expectError(error.Timeout, installStatement(installer, a, 42, "docs", body, .init(null)));
             try std.testing.expectError(error.Timeout, installStatement(installer, a, 42, "docs", body, .init(0)));
             try std.testing.expectEqual(0, receiver.calls);
             const ack = try installStatement(installer, a, 42, "docs", body, .init(deadline));
@@ -9793,12 +9991,24 @@ fn implementationTests() type {
                 route.quepaxa = .{ .epoch = max, .application = max, .roster = @splat(255) };
                 full.successor.copy_predecessor = max - 1;
                 full.successor.ack = .{ .term = 0, .index = max, .signature = StatementSeal.fixture(255), .quepaxa = .{ .config = route.quepaxa.?, .index = max, .hash = @splat(255) } };
-                const payload = try std.json.Stringify.valueAlloc(a, full, .{});
-                defer a.free(payload);
-                try std.testing.expect(payload.len > contract.statement_witness_text_bytes and payload.len <= contract.max_split_install_reply_bytes);
-                const received = try std.json.parseFromSlice(InstallationReply, a, payload, .{});
-                defer received.deinit();
-                try std.testing.expectEqualDeep(full, received.value);
+                // Control bytes can require JSON escapes. Also exercise
+                // non-UTF8 fields, which use the numeric array encoding.
+                for ([_]u8{ 1, 255 }) |fill| {
+                    route.bounds = @splat(fill);
+                    route.quepaxa.?.roster = @splat(fill);
+                    full.successor.ack.quepaxa.?.config = route.quepaxa.?;
+                    full.successor.ack.quepaxa.?.hash = @splat(fill);
+                    const payload = try @import("antfly-json").internal.valueAlloc(a, full, .{});
+                    defer a.free(payload);
+                    const reference = try std.json.Stringify.valueAlloc(a, full, .{});
+                    defer a.free(reference);
+                    try std.testing.expectEqualStrings(reference, payload);
+                    try std.testing.expect(payload.len > contract.statement_witness_text_bytes and payload.len <= contract.max_split_install_reply_bytes);
+                    const received = try record_reader.parseFromSlice(InstallationReply, a, payload, .{});
+                    defer received.deinit();
+                    try received.value.requireDirectEvidence();
+                    try std.testing.expectEqualDeep(full, received.value);
+                }
             }
             enabled.parent = Receiver.receiveParent;
             for ([_]bool{ false, true }) |retire| {
@@ -11832,11 +12042,22 @@ fn consumerTests() type {
             try std.testing.expect(HostedParticipantWorker.decisionRouteUnavailable(error.StorageReadTemporarilyUnavailable));
             try std.testing.expect(!HostedParticipantWorker.decisionRouteUnavailable(error.RaftBatchWriteOutcomeUnknown));
             try std.testing.expect(!HostedParticipantWorker.decisionRouteUnavailable(error.DeadlineExceeded));
+            try std.testing.expect(decisionStatusRouteUnavailable(error.GroupLeaderUnavailable));
+            try std.testing.expect(decisionStatusRouteUnavailable(error.CatalogRoutingSnapshotTimeout));
+            try std.testing.expect(decisionStatusRouteUnavailable(error.HttpConnectionClosing));
+            try std.testing.expect(!HostedParticipantWorker.decisionRouteUnavailable(error.CatalogRoutingSnapshotTimeout));
+            for ([_]anyerror{ error.Forbidden, error.Unauthorized, error.RowPolicyDenied, error.AccessDenied, error.Canceled, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+                try std.testing.expect(!HostedParticipantWorker.decisionRouteUnavailable(failure));
+                try std.testing.expect(!decisionStatusRouteUnavailable(failure));
+            }
             const Fake = struct {
                 calls: usize = 0,
                 status: bool = false,
                 denied: bool = false,
-                lost_reply: bool = false,
+                reject_at: usize = 0,
+                reject_status: u16 = 403,
+                unknown_outcome: bool = false,
+                lost_reply: ?anyerror = null,
                 original: []const u8 = "",
                 timeout: u32 = 0,
                 publisher_deadline: ?u64 = null,
@@ -11874,17 +12095,21 @@ fn consumerTests() type {
                     try std.testing.expect(req.header("X-Antfly-Trusted-Principal") != null);
                     const ms = req.timeout_ms orelse return error.MissingRecoveryDeadline;
                     try std.testing.expect(ms > 0);
+                    if (self.calls == self.reject_at) {
+                        if (self.unknown_outcome) return http_route_helpers.textResponseWithHeaders(alloc, self.reject_status, "outcome unknown", &.{.{ .name = internal_batch_forwarding.outcome_header, .value = internal_batch_forwarding.outcome_unknown_v1 }});
+                        return .{ .status = self.reject_status };
+                    }
                     if (self.calls == 1) {
                         try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://node-1/"));
                         self.original = req.body;
                         self.timeout = ms;
                         if (self.denied) return error.Unauthorized;
-                        if (self.lost_reply) return error.ConnectionResetByPeer;
+                        if (self.lost_reply) |failure| return failure;
                         return error.ConnectionRefused;
                     }
                     try std.testing.expect(ms <= self.timeout);
                     try std.testing.expectEqualStrings(self.original, req.body);
-                    if (self.lost_reply) return http_route_helpers.textResponseWithHeaders(alloc, 409, "decision not proposed", &.{.{ .name = internal_batch_forwarding.outcome_header, .value = internal_batch_forwarding.outcome_not_proposed_v1 }});
+                    if (self.lost_reply != null) return http_route_helpers.textResponseWithHeaders(alloc, 409, "decision not proposed", &.{.{ .name = internal_batch_forwarding.outcome_header, .value = internal_batch_forwarding.outcome_not_proposed_v1 }});
                     if (self.calls == 2) {
                         try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://node-2/"));
                         if (self.status) return .{ .status = 503 };
@@ -11938,12 +12163,31 @@ fn consumerTests() type {
             try std.testing.expectEqual(db_mod.types.TxnStatus.committed, result);
             try std.testing.expectEqual(3, fake.calls);
             try std.testing.expectEqual(deadline, fake.discovery_deadline.?);
-            fake = .{ .lost_reply = true };
-            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, worker.worker().resolveGroupUntil(std.testing.allocator, 7, "docs", decision, deadline));
-            try std.testing.expectEqual(2, fake.calls);
+            // A broken stream permits delivery of the same decision. A
+            // refusal by the second voter cannot settle the first reply.
+            for ([_]anyerror{ error.ConnectionResetByPeer, error.HttpConnectionClosing }) |failure| {
+                fake = .{ .lost_reply = failure };
+                try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, worker.worker().resolveGroupUntil(std.testing.allocator, 7, "docs", decision, deadline));
+                try std.testing.expectEqual(2, fake.calls);
+            }
             fake = .{ .denied = true };
             try std.testing.expectError(error.Unauthorized, worker.worker().resolveGroupUntil(std.testing.allocator, 7, "docs", decision, deadline));
             try std.testing.expectEqual(1, fake.calls);
+            // A stale leader may justify one alternate. A denial at either
+            // endpoint must never become a probe of the next voter.
+            for ([_]u16{ 401, 403 }) |code| {
+                for ([_]usize{ 1, 2 }) |at| {
+                    fake = .{ .status = true, .reject_at = at, .reject_status = code };
+                    try std.testing.expectError(error.Forbidden, worker.worker().statusGroupWithRequest(std.testing.allocator, 7, "docs", .{ .txn_id = id }, deadline));
+                    try std.testing.expectEqual(at, fake.calls);
+                }
+                fake = .{ .reject_at = 1, .reject_status = code };
+                try std.testing.expectError(error.Forbidden, worker.worker().resolveGroupUntil(std.testing.allocator, 7, "docs", decision, deadline));
+                try std.testing.expectEqual(1, fake.calls);
+                fake = .{ .reject_at = 1, .reject_status = code, .unknown_outcome = true };
+                try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, worker.worker().resolveGroupUntil(std.testing.allocator, 7, "docs", decision, deadline));
+                try std.testing.expectEqual(1, fake.calls);
+            }
         }
 
         test "hosted participant rediscovery retries only pre-decision leader unavailability" {
@@ -12753,6 +12997,8 @@ fn consumerTests() type {
             const Recorder = struct {
                 resolve_calls: usize = 0,
                 status_calls: usize = 0,
+                deny_status: bool = false,
+                deny_resolution: bool = false,
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{ .ptr = self, .vtable = &.{
@@ -12770,11 +13016,13 @@ fn consumerTests() type {
                 fn resolve(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnResolveRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.resolve_calls += 1;
+                    if (self.deny_resolution) return error.Forbidden;
                     return error.InjectedResolveFailure;
                 }
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.status_calls += 1;
+                    if (self.deny_status) return error.RowPolicyDenied;
                     return error.InjectedStatusFailure;
                 }
                 fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
@@ -12800,6 +13048,26 @@ fn consumerTests() type {
             ));
             try std.testing.expect(recorder.status_calls > 0);
             try std.testing.expect(recorder.resolve_calls > 0);
+
+            // Unknown writes remain unknown. A denied status probe never
+            // permits resubmission, and a denied retry ends discovery.
+            for (0..3) |phase| {
+                recorder = .{ .deny_status = phase == 1, .deny_resolution = phase == 2 };
+                try std.testing.expectError(error.CommitDecisionUnknown, resolveCoordinatorDecisionAfterFailureUntil(
+                    std.testing.allocator,
+                    recorder.worker(),
+                    .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 9 },
+                    .{ .txn_id = txn_id, .commit_version = 10_001, .status = .committed, .topology_epoch = 42, .sync_level = .write },
+                    if (phase == 0) error.Forbidden else error.RaftBatchWriteOutcomeUnknown,
+                    platform_time.monotonicNs() +| std.time.ns_per_s,
+                ));
+                try std.testing.expectEqual(@as(usize, @intFromBool(phase != 0)), recorder.status_calls);
+                try std.testing.expectEqual(@as(usize, @intFromBool(phase == 2)), recorder.resolve_calls);
+            }
+            recorder = .{ .deny_resolution = true };
+            try std.testing.expectError(error.AbortDecisionNotDurable, confirmCoordinatorAbort(std.testing.allocator, recorder.worker(), .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 9 }, txn_id, 10_001));
+            try std.testing.expectEqual(0, recorder.status_calls);
+            try std.testing.expectEqual(1, recorder.resolve_calls);
         }
 
         test "distributed txn propagates one absolute deadline through ambiguous decision recovery" {

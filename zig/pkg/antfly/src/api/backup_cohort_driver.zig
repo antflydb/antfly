@@ -17,6 +17,8 @@
 //! remain owned by backups.zig; this adapter never holds a write fence across
 //! an upload and never substitutes a fresh snapshot for a missing durable pin.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const cohort = @import("antfly_local_sources").metadata_backup_cohort;
 const metadata = @import("../metadata/table_manager.zig");
 const metadata_api = @import("../metadata/api.zig");
@@ -195,7 +197,7 @@ pub fn Session(comptime Source: type) type {
             defer arena.deinit();
             const a = arena.allocator();
             const selected = try a.dupe(@TypeOf(marker.tables[0]), marker.tables);
-            std.mem.sort(@TypeOf(marker.tables[0]), selected, {}, struct {
+            stable_sort.sort(@TypeOf(marker.tables[0]), selected, {}, struct {
                 fn less(_: void, left: @TypeOf(marker.tables[0]), right: @TypeOf(marker.tables[0])) bool {
                     return std.mem.order(u8, left.name, right.name) == .lt;
                 }
@@ -217,7 +219,7 @@ pub fn Session(comptime Source: type) type {
                     var response = try admissionIdentity(alloc, io, read, request, table.name, range.start_key);
                     defer response.deinit(alloc);
                     const Identity = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity;
-                    const native = try std.json.parseFromSlice(Identity, a, response.json, .{ .allocate = .alloc_always });
+                    const native = try record_reader.parseFromSlice(Identity, a, response.json, .{ .allocate = .alloc_always });
                     if (!native.value.backup_seal_supported) return error.BackupSealBackendUnsupported;
                     if (native.value.namespace.table_id != table.table_id) return error.CatalogChanged;
                     var route = (try router_api.resolveGroupRoute(alloc, catalog, router, range.group_id, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
@@ -266,7 +268,7 @@ pub fn Session(comptime Source: type) type {
             };
             defer alloc.free(encoded);
             try request.ensureActive();
-            var parsed = try std.json.parseFromSlice(cohort.Job, alloc, encoded, .{ .allocate = .alloc_always });
+            var parsed = try record_reader.parseFromSlice(cohort.Job, alloc, encoded, .{ .allocate = .alloc_always });
             errdefer parsed.deinit();
             try parsed.value.validate();
             if (parsed.value.id != id) return error.InvalidBackupCohort;
@@ -438,7 +440,7 @@ pub fn Session(comptime Source: type) type {
                         return err;
                     }) orelse return error.TableNotFound;
                     defer response.deinit(self.alloc);
-                    const status = try std.json.parseFromSlice(cohort.Observation, self.alloc, response.json, .{});
+                    const status = try record_reader.parseFromSlice(cohort.Observation, self.alloc, response.json, .{});
                     defer status.deinit();
                     if (status.value.fence == null or !status.value.fence.?.eql(owner.fence)) return error.BackupCohortFenceLost;
                     if (!status.value.drained) return .waiting;
@@ -452,7 +454,7 @@ pub fn Session(comptime Source: type) type {
                         else => return err,
                     };
                     defer self.alloc.free(body);
-                    const parsed = try std.json.parseFromSlice(seal.Handle, self.alloc, body, .{});
+                    const parsed = try record_reader.parseFromSlice(seal.Handle, self.alloc, body, .{});
                     defer parsed.deinit();
                     if (!parsed.value.fence.eql(owner.fence)) return error.BackupCohortFenceLost;
                     try self.next(.releasing, .{ .handle = parsed.value, .source_node_id = owner.capture_node_id });

@@ -17,6 +17,7 @@
 //! authentication and routing authority on EVERY call. The lifetime registry
 //! and its periodic expiry task must outlive every RPC task using this owner.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const registry_mod = @import("../storage/retained_read_registry.zig");
 const reads = @import("antfly_local_sources").api_table_read_source;
 const types = @import("antfly_local_sources").storage_db_types;
@@ -710,7 +711,7 @@ pub const Owner = struct {
         var parsed: ?std.json.Parsed(types.RelationalRowQuery) = null;
         defer if (parsed) |*value| value.deinit();
         var query = input.relational_query orelse blk: {
-            parsed = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
+            parsed = try record_reader.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
             break :blk parsed.?.value;
         };
         if (query.schema_version) |version| if (version != scope.schema_version) return error.RetainedReadScopeChanged;
@@ -788,7 +789,7 @@ pub const Owner = struct {
         var parsed: ?std.json.Parsed(types.RelationalRowQuery) = null;
         defer if (parsed) |*value| value.deinit();
         var query = input.relational_query orelse blk: {
-            parsed = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
+            parsed = try record_reader.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
             break :blk parsed.?.value;
         };
         if (query.tenant_vector != null) return error.UnsupportedSqlExecution;
@@ -821,7 +822,7 @@ pub const Owner = struct {
         var parsed: ?std.json.Parsed(types.RelationalRowQuery) = null;
         defer if (parsed) |*value| value.deinit();
         var query = input.relational_query orelse blk: {
-            parsed = try std.json.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
+            parsed = try record_reader.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
             break :blk parsed.?.value;
         };
         if (query.schema_version) |version| if (version != scope.schema_version) return error.RetainedReadScopeChanged;

@@ -18,6 +18,8 @@
 //! borrows its inputs plus the supplied attempt arena; encode before releasing
 //! either. This module never treats acceptance as an index publication.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const source_contract = @This();
 pub const Digest = [32]u8;
@@ -1076,7 +1078,7 @@ pub const Mutation = union(enum) {
                     if (!std.mem.eql(u8, existing, fence.no_admission_receipt)) return error.SourcePayloadConflict;
                     return state;
                 }
-                var proof = try std.json.parseFromSlice(NativeNoAdmissionProof, a, fence.no_admission_receipt, .{
+                var proof = try record_reader.parseFromSlice(NativeNoAdmissionProof, a, fence.no_admission_receipt, .{
                     .duplicate_field_behavior = .@"error",
                 });
                 defer proof.deinit();
@@ -1251,7 +1253,7 @@ pub fn encode(a: A, state: State) ![]u8 {
 }
 pub fn parse(a: A, bytes: []const u8) !std.json.Parsed(State) {
     if (bytes.len == 0 or bytes.len > max_state_bytes) return error.SourceControlCorrupt;
-    var parsed = std.json.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.SourceControlCorrupt,
     };
@@ -1268,7 +1270,7 @@ pub fn encodeWrite(a: A, write: Write) ![]u8 {
 }
 pub fn parseWrite(a: A, bytes: []const u8) !std.json.Parsed(Write) {
     if (bytes.len == 0 or bytes.len > max_state_bytes) return error.InvalidSourceControl;
-    var parsed = std.json.parseFromSlice(Write, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Write, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSourceControl,
     };
@@ -1635,7 +1637,7 @@ fn hashJson(a: A, hash: *std.crypto.hash.sha2.Sha256, value: std.json.Value) any
         .object => |object| {
             const names = try a.dupe([]const u8, object.keys());
             defer a.free(names);
-            std.mem.sort([]const u8, names, {}, struct {
+            stable_sort.sort([]const u8, names, {}, struct {
                 fn less(_: void, left: []const u8, right: []const u8) bool {
                     return std.mem.lessThan(u8, left, right);
                 }

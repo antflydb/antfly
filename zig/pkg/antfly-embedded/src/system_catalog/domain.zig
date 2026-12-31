@@ -17,6 +17,7 @@
 //! names and IDs are immutable. No SQL, HTTP, storage engine, or control loop
 //! dependencies belong here.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub const default_database_name = "default";
 pub const default_namespace_name = "public";
@@ -847,7 +848,7 @@ pub const StateIndex = struct {
             }
             if (r.kind == .role) {
                 if (r.parent_id != 0 or r.storage_name.len != 0 or r.tablespace_id != 0 or r.native_service != null or !std.mem.eql(u8, r.location_json, "null")) return error.InvalidCatalogRecord;
-                var role = try std.json.parseFromSlice(@import("privileges.zig").Role, alloc, r.source_json, .{});
+                var role = try record_reader.parseFromSlice(@import("privileges.zig").Role, alloc, r.source_json, .{});
                 defer role.deinit();
                 try role.value.validate();
                 if (role.value.id != r.id or !std.mem.eql(u8, role.value.name, r.name) or (try role_origins.getOrPut(alloc, role.value.instance)).found_existing) return error.InvalidCatalogRecord;
@@ -1050,7 +1051,7 @@ pub const StateIndex = struct {
             }
             if (record.scope == .role) {
                 const resource = self.ids.get(.{ .kind = .role, .id = record.scope.role }).?;
-                var role = try std.json.parseFromSlice(privileges.Role, alloc, resource.source_json, .{});
+                var role = try record_reader.parseFromSlice(privileges.Role, alloc, resource.source_json, .{});
                 defer role.deinit();
                 for (record.grants) |grant| try memberships.append(alloc, .{ .role = role.value.principal(), .member = grant.grantee, .inherit = grant.inherit, .set = grant.set });
             }
@@ -1255,7 +1256,7 @@ pub const MutableState = struct {
         if (publications.len > 1024) return error.RowPolicyLimitExceeded;
         const bytes = try std.json.Stringify.valueAlloc(alloc, publications, .{});
         defer alloc.free(bytes);
-        var owned = try std.json.parseFromSlice([]const @import("policies.zig").Publication, alloc, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice([]const @import("policies.zig").Publication, alloc, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         for (owned.value, 0..) |publication, i| {
             try publication.validateShape();
@@ -1268,7 +1269,7 @@ pub const MutableState = struct {
         if (records.len > @import("policies.zig").max_stored_definitions) return error.RowPolicyLimitExceeded;
         const bytes = try std.json.Stringify.valueAlloc(alloc, records, .{});
         defer alloc.free(bytes);
-        var owned = try std.json.parseFromSlice([]const @import("policies.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice([]const @import("policies.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         for (owned.value, 0..) |policy, i| {
             try policy.validateShape();
@@ -1281,7 +1282,7 @@ pub const MutableState = struct {
         if (records.len > 1024) return error.SettingLimitExceeded;
         const bytes = try std.json.Stringify.valueAlloc(alloc, records, .{});
         defer alloc.free(bytes);
-        var owned = try std.json.parseFromSlice([]const @import("settings.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
+        var owned = try record_reader.parseFromSlice([]const @import("settings.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
         errdefer owned.deinit();
         for (owned.value, 0..) |setting, i| {
             try setting.validate();
@@ -1325,7 +1326,7 @@ pub const MutableState = struct {
         if (state.privileges.len != 0) {
             const bytes = try std.json.Stringify.valueAlloc(alloc, state.privileges, .{});
             defer alloc.free(bytes);
-            self.owned_privileges = try std.json.parseFromSlice([]const @import("privileges.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
+            self.owned_privileges = try record_reader.parseFromSlice([]const @import("privileges.zig").Record, alloc, bytes, .{ .allocate = .alloc_always });
             self.value.privileges = self.owned_privileges.?.value;
         }
         self.value.resources = self.rows.items;
@@ -2227,7 +2228,7 @@ fn relationGuardOwnershipCase(a: std.mem.Allocator) !void {
     try std.testing.expect(owned.constraint_name_admission.?.names[0].name.ptr != guard.constraint_name_admission.?.names[0].name.ptr);
     const bytes = try std.json.Stringify.valueAlloc(a, owned, .{});
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice(RelationMutationGuard, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(RelationMutationGuard, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     try std.testing.expectEqualStrings("items_id_check", parsed.value.constraint_name_admission.?.names[0].name);
@@ -2851,7 +2852,7 @@ test "system catalog mutation planning releases allocations on every failure" {
 pub fn cloneStateAlloc(alloc: std.mem.Allocator, state: State) !std.json.Parsed(State) {
     const bytes = try std.json.Stringify.valueAlloc(alloc, state, .{});
     defer alloc.free(bytes);
-    return std.json.parseFromSlice(State, alloc, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSlice(State, alloc, bytes, .{ .allocate = .alloc_always });
 }
 
 test "standalone mutable catalog owns imported setting defaults" {
@@ -3402,7 +3403,7 @@ fn relationRenameGuardOwnershipCase(a: std.mem.Allocator) !void {
     try std.testing.expect(copy.object_renames[0].from.ptr != guard.object_renames[0].from.ptr);
     const bytes = try std.json.Stringify.valueAlloc(a, copy, .{});
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice(RelationMutationGuard, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(RelationMutationGuard, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     try std.testing.expectEqualDeep(guard.object_renames, parsed.value.object_renames);

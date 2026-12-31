@@ -15,6 +15,7 @@
 
 //! Read-indexed predecessor expectations for a generation publication plan.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const metadata = @import("../metadata/table_manager.zig");
 const stages = @import("../metadata/restore_staging.zig");
@@ -49,7 +50,7 @@ pub const Routed = struct {
         var response = (try self.reads.lookup(a, table_name, old.start_key, .{ .relational_topology_json = "{\"mode\":\"identity\"}", .execution_deadline_ns = (try self.context.platformDeadline()).deadline_ns, .cancellation = self.context.cancellation }, .read_index)) orelse return error.TableNotFound;
         defer response.deinit(a);
         const Native = topology.Identity;
-        const native = try std.json.parseFromSliceLeaky(Native, a, response.json, .{ .ignore_unknown_fields = true });
+        const native = try record_reader.parseFromSliceLeaky(Native, a, response.json, .{ .ignore_unknown_fields = true });
         if (native.namespace.table_id != old.table_id or native.namespace.shard_id != metadata.rangeDocIdentityShardId(old) or native.namespace.range_id != metadata.rangeDocIdentityRangeId(old)) return error.TableGenerationChanged;
         try native.requireGenerationHandoffReceipts();
         const fence: topology.Fence = .{ .transition_id = std.mem.readInt(u64, id[0..8], .little), .attempt = std.mem.readInt(u64, id[8..16], .little), .admission_epoch = native.next_epoch, .owner_group_id = old.group_id, .peer_group_id = group, .role = .rewrite_source, .namespace = native.namespace, .catalog_digest = native.catalog_digest };
@@ -59,7 +60,7 @@ pub const Routed = struct {
         // cutover, catching any intervening FK admission or retirement.
         var summary_response = (try self.reads.lookup(a, table_name, old.start_key, .{ .relational_topology_json = "{\"mode\":\"generation_handoff_summary\"}", .execution_deadline_ns = (try self.context.platformDeadline()).deadline_ns, .cancellation = self.context.cancellation }, .read_index)) orelse return error.TableGenerationChanged;
         defer summary_response.deinit(a);
-        const summary = try std.json.parseFromSliceLeaky(local.storage_db_empty_generation_handoff.Summary, a, summary_response.json, .{ .allocate = .alloc_always });
+        const summary = try record_reader.parseFromSliceLeaky(local.storage_db_empty_generation_handoff.Summary, a, summary_response.json, .{ .allocate = .alloc_always });
         if (!summary.namespace.eql(native.namespace) or summary.intent != null or summary.seal != null) return error.TableGenerationChanged;
         return .{ .fence = fence, .handoff = .{
             .source_group_id = old.group_id,

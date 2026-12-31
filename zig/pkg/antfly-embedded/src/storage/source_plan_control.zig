@@ -17,6 +17,7 @@
 //! cannot construct these commands. Transport adapters qualify the root before
 //! invoking the native owner, and ordered apply supplies the real entry cut.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const storage = @import("source_plan_storage.zig");
 const A = std.mem.Allocator;
 pub const Digest = storage.Digest;
@@ -167,7 +168,7 @@ pub fn replay(a: A, txn: anytype, request: Request, entry: Entry) !Outcome {
     if (entry.term == 0 or entry.index == 0) return error.InvalidSourceAdmission;
     const bytes = txn.get(key) catch |err| return if (err == error.NotFound) .superseded else err;
     if (bytes.len > max_record_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Envelope, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Envelope, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     const record = parsed.value.record;
     if (!std.mem.eql(u8, &parsed.value.checksum, &valueDigest("antfly:source-plan-outcome:v1", record)) or record.entry.term == 0 or record.entry.index == 0 or record.outcome == .superseded) return error.SourceAdmissionCorrupt;

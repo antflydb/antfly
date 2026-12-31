@@ -25,6 +25,7 @@
 //! apply exactly as for any other reader of the table.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const context_resolution = @import("enrichment/context_resolution.zig");
 const context_sources = @import("enrichment/context_sources.zig");
@@ -329,6 +330,9 @@ pub fn Registry(comptime DB: type) type {
         own_table_id: []const u8,
         own_name: []const u8,
         resolve_fn: *const fn (ptr: *anyopaque, table_id: []const u8) ?Target,
+        /// A local host can record the primary row image without negotiating
+        /// a replicated protocol. Preserve the choice on every catalog bind.
+        capture_document_rows: bool = false,
         /// Host query engine for snapshot sources declaring a full public
         /// `QueryRequest` (parsing it needs the API layer).
         request_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, db: *DB, name: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page = null,
@@ -347,7 +351,7 @@ pub fn Registry(comptime DB: type) type {
         const Impl = Adapter(DB);
 
         pub fn reader(self: *Self) context_resolution.Reader {
-            return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .scan_fn = scanImpl, .row_filter = row_filter, .frontier_fn = frontierImpl, .edges_fn = edgesImpl, .search_fn = searchImpl, .artifacts_fn = artifactsImpl, .request_fn = if (self.request_fn != null) requestImpl else null };
+            return .{ .ptr = self, .own_table_id = self.own_table_id, .capture_document_rows = self.capture_document_rows, .lookup_fn = lookupImpl, .query_fn = queryImpl, .scan_fn = scanImpl, .row_filter = row_filter, .frontier_fn = frontierImpl, .edges_fn = edgesImpl, .search_fn = searchImpl, .artifacts_fn = artifactsImpl, .request_fn = if (self.request_fn != null) requestImpl else null };
         }
 
         fn requestImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, request_json: []const u8, k: u32) anyerror!context_resolution.Page {
@@ -620,7 +624,7 @@ pub const RemoteReader = struct {
         const raw = try self.source.artifactInputs(a, self.target(table_id), key, names);
         defer a.free(raw);
         const wire = @import("context_host_wire.zig");
-        const capture = try std.json.parseFromSliceLeaky(wire.CapturedArtifactInputs, a, raw, .{ .allocate = .alloc_always });
+        const capture = try record_reader.parseFromSliceLeaky(wire.CapturedArtifactInputs, a, raw, .{ .allocate = .alloc_always });
         return capture.resolved();
     }
 
@@ -634,7 +638,7 @@ pub const RemoteReader = struct {
         defer a.free(raw);
         const wire = @import("context_host_wire.zig");
         const store = @import("enrichment/context_dependency_store.zig");
-        const capture = try std.json.parseFromSliceLeaky(wire.CapturedArtifactRowEvidence, a, raw, .{ .allocate = .alloc_always });
+        const capture = try record_reader.parseFromSliceLeaky(wire.CapturedArtifactRowEvidence, a, raw, .{ .allocate = .alloc_always });
         var resolved = capture.capture.resolved();
         if (capture.rows) |rows| {
             if (!resolved.complete) return error.InvalidDependencyState;

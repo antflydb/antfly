@@ -2130,15 +2130,25 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     hourly_run.has_side_effects = true;
     b.step("antfly-api-hourly-bench", "Measure local statement acquisition and pinned histogram work").dependOn(&hourly_run.step);
 
-    const ranked_cohort_filters = &.{ "owner-local delayed statement scans", "retained read registry", "retained read snapshot renewal", "protected owner-local statement pins", "metadata.query filtered member counts", "metadata.query routing preserves explicit text", "ranked relation aggregates keep full ordered input", "distributed txn acknowledgement windows reject misdirected", "distributed txn acknowledgement windows bind cross-table", "graph admission reserves SQL", "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency", "external lake streamed column delivery", "retained page contributions", "api query contract empty fields", "api query contract ordered aggregates retain hidden inputs", "retained relation aggregates use private rows", "external lake native split cover" };
+    // Keep the reachable consumer in the table-read root. The full linked
+    // suite audits both inventories and each test must have a single owner.
+    const ranked_cohort_step = b.step("antfly-api-ranked-cohort-test", "Verify pinned statistics, aggregation and paging across resident owners");
+    const reachable_filters = &.{"distributed reachable pins owner pages"};
+    const reachable_tests = b.addTest(.{
+        .name = "api-ranked-reachable-tests",
+        .root_module = api_table_reads_docid_test_mod,
+        .filters = reachable_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    ranked_cohort_step.dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, reachable_tests, reachable_filters).step);
+    const ranked_cohort_filters = &.{ "owner-local delayed statement scans", "retained read registry", "retained read snapshot renewal", "protected owner-local statement pins", "metadata.query filtered member counts", "metadata.query routing preserves explicit text", "ranked relation aggregates keep full ordered input", "distributed txn acknowledgement windows reject misdirected", "distributed txn acknowledgement windows bind cross-table", "distributed txn acknowledgement windows enforce direct proof authority", "distributed txn acknowledgement windows reject compact", "graph admission reserves SQL", "execution separates queue", "flight recorder", "operation metrics bound series", "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency", "external lake streamed column delivery", "retained page contributions", "api query contract empty fields", "api query contract ordered aggregates retain hidden inputs", "retained relation aggregates use private rows", "external lake native split cover" };
     const ranked_cohort_tests = b.addTest(.{
         .name = "api-ranked-cohort-tests",
         .root_module = write_implementation_module,
         .filters = ranked_cohort_filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-api-ranked-cohort-test", "Verify pinned statistics, aggregation and paging across resident owners")
-        .dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, ranked_cohort_tests, ranked_cohort_filters).step);
+    ranked_cohort_step.dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, ranked_cohort_tests, ranked_cohort_filters).step);
 
     const write_implementation_tests = b.addTest(.{
         .name = "api-table-write-implementation-tests",
@@ -2184,7 +2194,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "^api.retained_read_rpc.test.retained read client search cohort",
     });
     b.step("antfly-api-table-read-test", "Run table-read routing and internal group contracts").dependOn(&run_api_table_reads_docid_tests.step);
-    const graph_scope_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "distributed reachable", "retained read client admission retries", "retained read owner owns controls" });
+    const graph_scope_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "distributed reachable", "retained read client admission retries", "retained read owner owns controls", "routed read waves stop fallback" });
     graph_scope_run.addArg("--require-no-skips");
     b.step("antfly-api-graph-scope-test", "Verify pinned graph scope admission and owner binding").dependOn(&graph_scope_run.step);
     const normalization_transport_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"retained read client"});

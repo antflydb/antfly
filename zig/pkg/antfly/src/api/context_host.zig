@@ -28,6 +28,8 @@
 //! the key; the search shorthands run as QueryRequests.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const local = @import("antfly_local_sources");
 const ctx = local.storage_db_enrichment_context_sources;
@@ -155,7 +157,7 @@ fn encodeTopology(alloc: Allocator, a: Allocator, own_identity: []const u8, inbo
     const wire = try a.alloc(notices.DeclaredConfig, inbound.len);
     for (inbound, wire) |d, *w| w.* = .{ .dependent_table_id = d.table_id, .artifact = d.name, .stored_json = d.context_sources_json };
     // Deterministic order: the replicated topology compares byte-for-byte.
-    std.mem.sort(notices.DeclaredConfig, wire, {}, struct {
+    stable_sort.sort(notices.DeclaredConfig, wire, {}, struct {
         fn lt(_: void, l: notices.DeclaredConfig, r: notices.DeclaredConfig) bool {
             return switch (std.mem.order(u8, l.dependent_table_id, r.dependent_table_id)) {
                 .lt => true,
@@ -534,7 +536,7 @@ pub const Host = struct {
         const p = self.primitives;
         switch (op) {
             .propose => {
-                const command = try std.json.parseFromSliceLeaky(command_mod.Command, a, request, .{ .allocate = .alloc_always });
+                const command = try record_reader.parseFromSliceLeaky(command_mod.Command, a, request, .{ .allocate = .alloc_always });
                 try p.propose_fn(p.ptr, alloc, group_id, table_name, command, .{ .owner_cancellation = cancellation });
                 return alloc.dupe(u8, "");
             },
@@ -565,7 +567,7 @@ pub const Host = struct {
             },
             .propose_work => {
                 const submit = p.propose_work_fn orelse return error.ContextDependencyNotOwner;
-                const body = try std.json.parseFromSliceLeaky(struct { scope: []const u8, command: command_mod.Command }, a, request, .{ .allocate = .alloc_always });
+                const body = try record_reader.parseFromSliceLeaky(struct { scope: []const u8, command: command_mod.Command }, a, request, .{ .allocate = .alloc_always });
                 try cancellation.check();
                 try submit(p.ptr, alloc, group_id, table_name, body.scope, body.command, cancellation);
                 return alloc.dupe(u8, "");
@@ -574,7 +576,7 @@ pub const Host = struct {
                 // One call carries a batch of notices for one dependent table
                 // (`notices`, at most one inbox command's worth) or a single
                 // `notice`.
-                const body = try std.json.parseFromSliceLeaky(struct { dependent: []const u8, notice: []const u8 = "", notices: []const []const u8 = &.{} }, a, request, .{ .allocate = .alloc_always });
+                const body = try record_reader.parseFromSliceLeaky(struct { dependent: []const u8, notice: []const u8 = "", notices: []const []const u8 = &.{} }, a, request, .{ .allocate = .alloc_always });
                 const batch: []const []const u8 = if (body.notices.len != 0) body.notices else if (body.notice.len != 0) &.{body.notice} else return alloc.dupe(u8, "");
                 if (batch.len > max_inbox_notices) return error.ContextBudgetExceeded;
                 const dependent = if (body.dependent.len == 0) table_name else blk: {
@@ -589,7 +591,7 @@ pub const Host = struct {
                 return alloc.dupe(u8, "");
             },
             .lookup => {
-                const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, key: []const u8 }, a, request, .{ .allocate = .alloc_always });
+                const body = try record_reader.parseFromSliceLeaky(struct { table: []const u8, key: []const u8 }, a, request, .{ .allocate = .alloc_always });
                 const read = try self.openRead(a, group_id, table_name, body.table, .none, cancellation);
                 defer read.close();
                 var response = try read.reads.lookup(alloc, read.table.name, body.key, .{
@@ -603,7 +605,7 @@ pub const Host = struct {
             .query => {
                 // Offset continuation without a cursor (rare: resolution pages
                 // sequentially and the storage reader resumes by key).
-                const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, envelope: []const u8, offset: u32, limit: u32 }, a, request, .{ .allocate = .alloc_always });
+                const body = try record_reader.parseFromSliceLeaky(struct { table: []const u8, envelope: []const u8, offset: u32, limit: u32 }, a, request, .{ .allocate = .alloc_always });
                 // Past the scan bound the page cannot be proven complete:
                 // fail explicitly rather than report a truncated membership.
                 const want = @as(u64, body.offset) + body.limit + 1;
@@ -617,7 +619,7 @@ pub const Host = struct {
                 return read.release(alloc, try host_json.encodePageAlloc(alloc, rows, keys.len <= end));
             },
             .scan => {
-                const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, envelope: []const u8, after: []const u8, limit: u32 }, a, request, .{ .allocate = .alloc_always });
+                const body = try record_reader.parseFromSliceLeaky(struct { table: []const u8, envelope: []const u8, after: []const u8, limit: u32 }, a, request, .{ .allocate = .alloc_always });
                 const read = try self.openRead(a, group_id, table_name, body.table, .none, cancellation);
                 defer read.close();
                 const limit = @min(body.limit, max_scan_rows);
@@ -627,12 +629,12 @@ pub const Host = struct {
                 return read.release(alloc, try host_json.encodePageAlloc(alloc, rows, keys.len <= limit));
             },
             .edges => {
-                const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, graph_index: []const u8, node: []const u8, edge_types: []const []const u8 = &.{}, direction: []const u8 = "out", limit: u32 = 0, include_generated: bool = false }, a, request, .{ .allocate = .alloc_always });
+                const body = try record_reader.parseFromSliceLeaky(struct { table: []const u8, graph_index: []const u8, node: []const u8, edge_types: []const []const u8 = &.{}, direction: []const u8 = "out", limit: u32 = 0, include_generated: bool = false }, a, request, .{ .allocate = .alloc_always });
                 const read = try std.json.Stringify.valueAlloc(a, .{ .mode = "context_read", .context = .{ .op = "edges", .key = body.node, .graph_index = body.graph_index, .edge_types = body.edge_types, .direction = body.direction, .limit = body.limit, .include_generated = body.include_generated } }, .{});
                 return self.groupRead(alloc, group_id, table_name, body.table, body.node, read, cancellation);
             },
             .artifacts, .artifact_inputs, .artifact_input_row_evidence => {
-                const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, key: []const u8, names: []const []const u8 }, a, request, .{ .allocate = .alloc_always });
+                const body = try record_reader.parseFromSliceLeaky(struct { table: []const u8, key: []const u8, names: []const []const u8 }, a, request, .{ .allocate = .alloc_always });
                 const read = try std.json.Stringify.valueAlloc(a, .{
                     .mode = "context_read",
                     .context = .{ .op = @tagName(op), .key = body.key, .names = body.names },
@@ -640,7 +642,7 @@ pub const Host = struct {
                 return self.groupRead(alloc, group_id, table_name, body.table, body.key, read, cancellation);
             },
             .request => {
-                const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, request: []const u8, k: u32, statement_evidence: bool = false }, a, request, .{ .allocate = .alloc_always });
+                const body = try record_reader.parseFromSliceLeaky(struct { table: []const u8, request: []const u8, k: u32, statement_evidence: bool = false }, a, request, .{ .allocate = .alloc_always });
                 const shape = try std.json.parseFromSliceLeaky(std.json.Value, a, body.request, .{});
                 if (shape != .object) return error.InvalidQueryRequest;
                 const filtered = shape.object.contains("full_text_index") and shape.object.contains("filter_query");
@@ -762,7 +764,7 @@ fn scanKeys(read: SourceRead, alloc: Allocator, a: Allocator, filter: []const u8
     var lines = std.mem.splitScalar(u8, response.ndjson, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const wire = try std.json.parseFromSliceLeaky(struct { _id: []const u8 }, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const wire = try record_reader.parseFromSliceLeaky(struct { _id: []const u8 }, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         if (after.len != 0 and std.mem.eql(u8, wire._id, after)) continue;
         try keys.append(a, wire._id);
     }
@@ -1002,7 +1004,7 @@ fn coveredSources(a: Allocator, owner: u64, ids: []const u64) ![]const []const u
         allowed[i] = try store.coveredPublicationIdentityAlloc(a, store.formatServerTableIdentity(&buf, id));
     }
     if (own) allowed[ids.len] = try store.coveredPublicationIdentityAlloc(a, "");
-    std.mem.sort([]const u8, allowed, {}, @import("context_index_access.zig").lessThan);
+    stable_sort.sort([]const u8, allowed, {}, @import("context_index_access.zig").lessThan);
     return allowed;
 }
 
@@ -1100,8 +1102,9 @@ fn bindRankedPrimary(a: Allocator, table: TableInfo, request: std.json.Value, re
     return evidence.primary;
 }
 
-/// Bind every physical index before attesting. Unsupported shapes leave
-/// the original request unchanged and cannot establish inherited access.
+/// Bind every physical index before attesting. A filtered primary search
+/// can require both indexes even when the predicate proves no audience.
+/// Returning null still requires the general producer admission checks.
 fn bindRankedText(a: Allocator, table: TableInfo, request: std.json.Value, req: *db_types.SearchRequest, collect: ?CollectEnrichments) !?RankedEvidence {
     if (req.recorded_context_audience != null) return null;
     if (req.full_text_queries.len != 1 or req.index_alias_fences.len != 0 or table.table_id == 0) return null;
@@ -1123,13 +1126,15 @@ fn bindRankedText(a: Allocator, table: TableInfo, request: std.json.Value, req: 
     const producer = if (primary_fence == null) try rankedProducer(a, table, catalog, name, field.string, collect orelse return null) orelse return null else null;
     const ranked = primary_fence orelse producer.?.fence;
     if (request.object.get("filter_query")) |predicate| {
-        if (!primaryPredicate(predicate, 0)) return null;
+        const attested = primaryPredicate(predicate, 0);
+        if (!attested and producer != null) return null;
         const primary = table.primary_text_index orelse return null;
         if (req.primary_text_index_name) |bound| if (!std.mem.eql(u8, bound, primary)) return null;
         if (req.index_name) |bound| if (!std.mem.eql(u8, bound, primary)) return null;
         const filter = physicalTextFence(catalog, primary, null) orelse return null;
         req.index_alias_fences = try a.dupe(db_types.IndexAliasFence, &.{ ranked, filter });
         req.primary_text_index_name = primary;
+        if (!attested) return null;
     } else {
         if (req.filter_query_json.len != 0 or req.filter_text != null) return null;
         req.index_alias_fences = try a.dupe(db_types.IndexAliasFence, &.{ranked});
@@ -1170,7 +1175,7 @@ fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8, proof: Ranked
 
 fn testCollect(a: Allocator, indexes_json: []const u8) anyerror![]const db_types.EnrichmentConfig {
     // Test catalogs carry `{"enrichments":[{"name","context_sources_json"}]}`.
-    const parsed = try std.json.parseFromSliceLeaky(struct { enrichments: []const struct { name: []const u8, context_sources_json: []const u8 = "", source_artifact_name: []const u8 = "" } = &.{} }, a, indexes_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    const parsed = try record_reader.parseFromSliceLeaky(struct { enrichments: []const struct { name: []const u8, context_sources_json: []const u8 = "", source_artifact_name: []const u8 = "" } = &.{} }, a, indexes_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     const out = try a.alloc(db_types.EnrichmentConfig, parsed.enrichments.len);
     for (parsed.enrichments, out) |e, *c| c.* = .{ .name = e.name, .kind = .asset, .context_sources_json = e.context_sources_json, .source_artifact_name = e.source_artifact_name };
     return out;
@@ -1838,6 +1843,15 @@ test "ranked primary filters bind the published index and reject indirect inputs
     try std.testing.expectEqual(@as(?u64, 7), try bindRankedPrimary(a, table, shape, &req));
     try std.testing.expectEqualStrings("active", req.primary_text_index_name.?);
     try std.testing.expectEqualDeep(@as([]const db_types.IndexAliasFence, &.{ .{ .name = "titles", .incarnation = 47 }, .{ .name = "active", .incarnation = 19 } }), req.index_alias_fences);
+    // An allowed search with an unproven field still uses the primary
+    // predicate index. It cannot grant access to a downstream consumer.
+    const unproven = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"filter_query":{"term":{"org-id":"one"}}}
+    , .{});
+    var guarded = base;
+    try std.testing.expect(try bindRankedPrimary(a, table, unproven, &guarded) == null);
+    try std.testing.expectEqualStrings("active", guarded.primary_text_index_name.?);
+    try std.testing.expectEqualDeep(req.index_alias_fences, guarded.index_alias_fences);
     for ([_]?[]const u8{ null, "missing", "generated", "titles" }) |index| {
         var altered = table;
         altered.primary_text_index = index;

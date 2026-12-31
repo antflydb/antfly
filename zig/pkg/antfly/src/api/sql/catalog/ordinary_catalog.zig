@@ -15,6 +15,7 @@
 
 //! Prepared ordinary DDL and authorization-bound recovery on the native journal.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const http = @import("../../http_server.zig");
@@ -89,7 +90,7 @@ pub fn newReceipt(a: A, scratch: A, request: native.Observation) !common.Receipt
 }
 pub fn decodeOutcome(a: A, bytes: []const u8, request: native.Observation) ?native.Outcome {
     request.validate() catch return null;
-    var parsed = std.json.parseFromSlice(?native.Outcome, a, bytes, .{}) catch return null;
+    var parsed = record_reader.parseFromSlice(?native.Outcome, a, bytes, .{}) catch return null;
     defer parsed.deinit();
     const outcome = parsed.value orelse return null;
     if (request.target.kind == .subscription) {
@@ -196,9 +197,9 @@ pub fn recoverIfOrdinary(server: *http.ApiHttpServer, identity: ?http.Authentica
     const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.InvalidSqlRecoveryToken;
     const bytes = try scratch.alloc(u8, size);
     base64.Decoder.decode(bytes, encoded) catch return error.InvalidSqlRecoveryToken;
-    const header = std.json.parseFromSliceLeaky(struct { version: u8 }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
+    const header = record_reader.parseFromSliceLeaky(struct { version: u8 }, scratch, bytes, .{ .ignore_unknown_fields = true }) catch return error.InvalidSqlRecoveryToken;
     if (header.version != 11) return null;
-    const token = std.json.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
+    const token = record_reader.parseFromSliceLeaky(Token, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSqlRecoveryToken;
     token.request.validate() catch return error.InvalidSqlRecoveryToken;
     if (token.kind != kind(token.request.target)) return error.InvalidSqlRecoveryToken;
     try authorizeInContext(server, identity, context, scratch, token.request.target);
@@ -281,7 +282,7 @@ fn submitIntent(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
     const command = if (security_label != null and std.mem.eql(u8, security_label.?.provider orelse "", "selinux")) kernel: {
         const signer = context.sql_selinux_ingress orelse return error.SecurityLabelProviderNotLoaded;
         const security = @import("../../../system_catalog/security_labels.zig");
-        const challenge = try std.json.parseFromSliceLeaky(security.SelinuxChallenge, scratch, bytes, .{});
+        const challenge = try record_reader.parseFromSliceLeaky(security.SelinuxChallenge, scratch, bytes, .{});
         const admission = challenge.admission.request;
         if (!std.mem.eql(u8, &admission.nonce, &nonce) or !std.meta.eql(admission.command_fence, command_fence)) return error.InvalidCatalogMutation;
         const tag = "antfly:security-label-intent:v1";
@@ -294,7 +295,7 @@ fn submitIntent(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
             else => return err,
         };
         break :kernel try challenge.finish(approval);
-    } else try std.json.parseFromSliceLeaky(Command, scratch, bytes, .{});
+    } else try record_reader.parseFromSliceLeaky(Command, scratch, bytes, .{});
     if ((command.sql_collation_ddl != null) != (request.mutation.kind == .collation)) return error.InvalidCatalogMutation;
     if ((command.sql_subscription_ddl != null) != (request.mutation.kind == .subscription)) return error.InvalidCatalogMutation;
     const observation = try native.observation(scratch, command);

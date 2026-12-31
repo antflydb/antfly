@@ -28,10 +28,13 @@ from pathlib import Path
 from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
 from recovery.managed_generations import require_idle
+from recovery import lifecycle, operation_control
 from recovery.lifecycle import check_deadline
 from recovery.replica_directories import DATA_JOBS, jobs_present
 from recovery.metadata_auth import AuthMount, collect_mount, declared_data_auth
 from recovery.stopped_rotation import (
+    add_execution_limits,
+    check_rotation_size,
     approved_plan,
     check_rotation_inputs,
     with_voter_root,
@@ -653,7 +656,8 @@ def rotate_locked(args, root, fd, pins, auth=None):
         check_deadline(deadline)
         path = paths[name]
         envelope = path / "directory.key"
-        pins[envelope] = recovery_generation(envelope)[1]
+        if after_write:
+            pins[envelope] = recovery_generation(envelope)[1]
         row, needs_rewrap = inspect_rotation(
             args.antfly,
             path,
@@ -681,6 +685,10 @@ def rotate_locked(args, root, fd, pins, auth=None):
             pending.append(name)
         return row
 
+    for path in paths.values():
+        envelope = path / "directory.key"
+        pins[envelope] = recovery_generation(envelope)[1]
+    check_rotation_size(pins[path / "directory.key"] for path in paths.values())
     check()
     for name in paths:
         row = inspect(name)
@@ -688,6 +696,10 @@ def rotate_locked(args, root, fd, pins, auth=None):
         identities.add(row["store_id"])
         entries[name] = row
     require_paired_wal_modes(controls)
+    check_rotation_size(
+        (pins[p / "directory.key"] for p in paths.values()),
+        growth=max(0, len(new["id"].encode()) - len(old["id"].encode())) * len(pending),
+    )
     check()
     if args.plan is None:
         return dict(spec, stores=entries)
@@ -726,6 +738,8 @@ def rotate_locked(args, root, fd, pins, auth=None):
             roster[path] = pin
         require(current_generations(cli), "rotation executable changed")
         entries[name] = inspect(name, after_write=True)
+    if args.max_envelopes:
+        check_rotation_size(pins[p / "directory.key"] for p in paths.values())
     remaining = pending[args.max_envelopes :]
     if snapshots is not None:
         require(not remaining, "unfinished primary rotation")
@@ -794,6 +808,7 @@ def run(
     memory_bytes=None,
     plan_limit=None,
     locked_root=None,
+    encoded=False,
 ):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", default="antfly")
@@ -837,12 +852,25 @@ def run(
         default=0,
         help="maximum writes, default 0 for inspection only",
     )
+    add_execution_limits(parser)
     args = parser.parse_args(argv)
-    args.check_current = check_current
-    args.admit_batch = admit_batch
-    args.deadline = deadline
-    args.memory_bytes = memory_bytes
-    args.plan_limit = plan_limit
+    local_deadline = lifecycle.operation_deadline(args)
+    if local_deadline is not None:
+        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
+    with operation_control.offline(
+        args, deadline=deadline, memory_bytes=memory_bytes
+    ) as budget:
+        args.check_current = check_current
+        args.admit_batch = admit_batch
+        args.deadline = deadline
+        args.memory_bytes = budget.memory_bytes
+        args.plan_limit = plan_limit
+        require(args.max_envelopes <= budget.max_rows, "rotation exceeds row limit")
+        report = _run(args, locked_root)
+        return operation_control.encode_report(report) if encoded else report
+
+
+def _run(args, locked_root):
     require(
         (args.plan is None) == (args.expect_plan_sha256 is None)
         and 0 <= args.max_envelopes <= 128
@@ -887,7 +915,7 @@ def run(
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(run(), sort_keys=True, allow_nan=False))
+        print(run(encoded=True))
     except (
         OSError,
         VerificationError,

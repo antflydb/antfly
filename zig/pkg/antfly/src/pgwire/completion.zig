@@ -15,6 +15,7 @@
 
 // Completion witnesses describe durable owners; they never authorize replay.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const max_outcomes = 64;
 pub const Outcome = struct { reference_id: ?[]const u8 = null, registration_node_id: ?u64 = null, registration_pending: bool = false, transaction_id: ?[]const u8 = null, ddl_receipt_json: ?[]const u8 = null };
 pub const Receipt = struct { version: u8 = 12, unknown: bool = false, outcomes: []const Outcome = &.{} };
@@ -45,9 +46,9 @@ pub const Completion = struct {
         if (left == null or right == null) return left == null and right == null;
         if (same(left, right)) return true;
         const Shape = struct { table_id: []const u8, schema_version: u32, restore_job_id: ?[]const u8 = null, fk_generation_publication_id: ?[]const u8 = null };
-        var a = std.json.parseFromSlice(Shape, alloc, left.?, .{ .ignore_unknown_fields = true }) catch return false;
+        var a = record_reader.parseFromSlice(Shape, alloc, left.?, .{ .ignore_unknown_fields = true }) catch return false;
         defer a.deinit();
-        var b = std.json.parseFromSlice(Shape, alloc, right.?, .{ .ignore_unknown_fields = true }) catch return false;
+        var b = record_reader.parseFromSlice(Shape, alloc, right.?, .{ .ignore_unknown_fields = true }) catch return false;
         defer b.deinit();
         if (a.value.schema_version != b.value.schema_version or !same(a.value.restore_job_id, b.value.restore_job_id) or !same(a.value.fk_generation_publication_id, b.value.fk_generation_publication_id)) return false;
         return a.value.restore_job_id != null or same(a.value.table_id, b.value.table_id);

@@ -353,7 +353,9 @@ jobs:
             .github/workflows/zig-vopr-soak.yml \
             scripts/ci/check_zig_checksum_usage.py \
             scripts/ci/test_check_zig_checksum_usage.py \
-            scripts/ci/test_zig_scratch_policy.py scripts/ci/proof_domains.json scripts/ci/zig_storage_io.json \
+            scripts/ci/test_zig_scratch_policy.py scripts/ci/test_retained_receipts.py \
+            scripts/ci/test_storage_io_adapters.py \
+            scripts/ci/proof_domains.json scripts/ci/zig_storage_io.json \
             scripts/ci/toolchain-policy.json \
             .github/actions/load-toolchain-policy/action.yml \
             scripts/test-backup-s3-integration.sh \
@@ -423,6 +425,8 @@ jobs:
             scripts/test_managed_lifecycle.py \
             scripts/encryption_operation.py \
             scripts/test_encryption_operation_schema.py \
+            scripts/test_encryption_plan_schema.py \
+            docs/operations/encryption-operation-plan-v1.schema.json \
             docs/operations/encryption-operation-report-v1.schema.json \
             ':(glob)scripts/test_operation*.py' \
             scripts/test_recovery_authority.py \
@@ -440,6 +444,7 @@ jobs:
             scripts/test_rewrap_stopped_voter.py \
             scripts/test_retained_voter_rotation.py \
             scripts/test_local_transport.py \
+            scripts/test_encryption_release.py \
             scripts/test_native_primary.py \
             scripts/test_native_report.py \
             scripts/test_sdk_packages.py \
@@ -455,6 +460,7 @@ jobs:
             scripts/bench/embedded_archive_export.py \
             scripts/bench/test_embedded_archive_export.py \
             scripts/bench/embedded_archive_restore.py \
+            scripts/bench/verify_embedded_archive_restore.py \
             scripts/bench/lite_backup_encryption.py \
             scripts/bench/test_lite_backup_encryption.py \
             scripts/bench/managed_sql_encryption.py \
@@ -462,6 +468,7 @@ jobs:
             scripts/bench/leann_storage_encryption.py \
             scripts/bench/test_leann_storage_encryption.py \
             scripts/bench/test_embedded_archive_restore.py \
+            scripts/bench/test_verify_embedded_archive_restore.py \
             scripts/bench/test_embedded_volume_recovery.py \
             scripts/bench/vector_fixture.py \
             scripts/bench/test_directory_primary_encryption.py \
@@ -886,7 +893,10 @@ jobs:
           node-version-file: ts/package.json
 
       - name: Check storage, authorization and hybrid proof boundaries
-        run: python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
+        run: |
+          python3 -m unittest discover -s scripts/ci -p test_zig_scratch_policy.py
+          python3 -m unittest discover -s scripts/ci -p test_retained_receipts.py
+          python3 -m unittest discover -s scripts/ci -p test_storage_io_adapters.py
 
       - name: Verify encrypted auth directories, user storage and API key revocation
         if: needs.changes.outputs.zig_tests == 'true'
@@ -903,6 +913,23 @@ jobs:
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
           antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
           antfly-storage-contract-bin leann-storage-bench -Dlocal-inference=false -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+
+      - name: Check bounded statement activation on Raft and QuePaxa
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/statement-proof-scale.log"
+          zig build antfly-statement-proof-scale-test -Dlocal-inference=false \
+            -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all 2>&1 | tee "$log"
+          PYTHONPATH="$PWD/../scripts" python3 -B - "$log" <<'PY'
+          import json
+          import sys
+          from recovery.encryption_release import activation_checks
+
+          with open(sys.argv[1], errors="replace") as log:
+              print(json.dumps(activation_checks(log), sort_keys=True))
+          PY
 
       - name: Check encrypted LEANN benchmark enrollment and cold rankings
         if: needs.changes.outputs.zig_tests == 'true'
@@ -947,11 +974,14 @@ jobs:
             -Dtest-filter='data raft apply store managed snapshot seals spool' \
             -Dtest-filter='data raft apply store accepts an unframed directory body' \
             -Dtest-filter='data raft apply store verifies transfer keys'
+          zig build lib-raft-test "${flags[@]}" -Dlocal-inference=false \
+            -Dtest-filter='leader defers a busy snapshot read'
           zig build antfly-raft-storage-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='raft snapshot rewrap authenticates source and retry' \
             -Dtest-filter='native Raft snapshot retargets both managed checkpoints' \
             -Dtest-filter='managed replica WAL authenticates consensus entries and applied progress' \
             -Dtest-filter='managed consensus snapshot return checks the publication again' \
+            -Dtest-filter='wal replica state async incoming snapshot owns payload' \
             -Dtest-filter='wal replica state reserves the witness' \
             -Dtest-filter='wal replica state starts Raft from bounded snapshot metadata' \
             -Dtest-filter='wal replica state authenticates directory artifacts' \
@@ -995,6 +1025,9 @@ jobs:
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_unknown_requires_original_receipt_and_row \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_transfer_restarts_only_after_confirmed_abort \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_commit_observes_only_original_decision \
+            zig/e2e/antfly/test_backup_restore.py::test_session_probe_closes_without_another_command \
+            zig/e2e/antfly/test_backup_restore.py::test_session_probe_errors_omit_query_and_client_data \
+            zig/e2e/antfly/test_post_quantum_ingress.py::test_statement_tls_evidence_covers_each_physical_group \
             zig/e2e/antfly/test_sql_restore_successor.py::test_restore_owner_requires_selected_boot_and_current_source \
             zig/e2e/antfly/test_sql_restore_successor.py::test_predecessor_gate_requires_exact_owner_and_newer_cancellation \
             zig/e2e/antfly/test_sql_restore_successor.py::test_predecessor_gate_requires_matching_fence_and_release_receipts \
@@ -2614,8 +2647,10 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Check the encryption controller report contract
-        run: uv run --locked --project scripts python scripts/test_encryption_operation_schema.py
+      - name: Check the encryption controller plan and report contracts
+        run: |
+          uv run --locked --project scripts python scripts/test_encryption_plan_schema.py
+          uv run --locked --project scripts python scripts/test_encryption_operation_schema.py
       - name: Verify encryption dependency reports and recovery with the candidate CLI
         env:
           ANTFLY_BIN: zig/zig-out/bin/antfly
@@ -2628,6 +2663,7 @@ jobs:
           scripts/bench/test_leann_storage_encryption.py
           scripts/bench/test_directory_primary_encryption.py
           scripts/bench/test_embedded_archive_restore.py
+          scripts/bench/test_verify_embedded_archive_restore.py
           scripts/bench/test_embedded_volume_recovery.py
           scripts/test_key_dependency.py
           scripts/test_managed_generations.py
@@ -2661,6 +2697,7 @@ jobs:
           scripts/test_operation_standby.py
           scripts/test_retained_voter_rotation.py
           scripts/test_local_transport.py
+          scripts/test_encryption_release.py
           scripts/test_native_primary.py
           scripts/test_native_report.py
           scripts/test_sdk_packages.py

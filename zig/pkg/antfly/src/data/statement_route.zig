@@ -17,6 +17,7 @@
 //! installation. Resolve from the apply prefix, never the incoming row.
 //! This is one control per range. It carries no read history or local mount.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Fence = local.metadata_catalog_route_contract.CatalogRouteFence;
 const Descriptor = @import("../storage/kernel_owner_descriptor.zig").Descriptor;
@@ -238,7 +239,7 @@ pub fn isDrain(bytes: []const u8) bool {
 
 pub fn decodeDrain(a: std.mem.Allocator, group: u64, bytes: []const u8) !Drain {
     if (!isDrain(bytes) or bytes.len > 1024) return error.InvalidTimelineRecord;
-    const parsed = try std.json.parseFromSlice(Drain, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Drain, a, bytes, .{});
     defer parsed.deinit();
     var result = parsed.value;
     if (!std.mem.eql(u8, result.statement_v1, "drain") or result.decoder != install_format or result.group != group or
@@ -311,7 +312,7 @@ pub fn changesRoute(bytes: []const u8) bool {
 }
 
 fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: []const u8) !Installation {
-    var parsed = try std.json.parseFromSlice(SuccessorWire, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    var parsed = try record_reader.parseFromSlice(SuccessorWire, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     const raw = parsed.value;
     if (raw.decoder != successor_format or raw.fence.route.group_id != group or !std.mem.eql(u8, raw.statement_v1, "successor")) return error.InvalidTimelineRecord;
@@ -450,7 +451,7 @@ pub const Installation = struct {
 pub fn decodeInstall(a: std.mem.Allocator, group: u64, position: Position, bytes: []const u8) !Installation {
     if (bytes.len > max_body or !changesRoute(bytes)) return error.InvalidTimelineRecord;
     if (!isInstall(bytes)) return decodeSuccessor(a, group, position, bytes);
-    var wire = try std.json.parseFromSlice(Install, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    var wire = try record_reader.parseFromSlice(Install, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer wire.deinit();
     const value = &wire.value;
     if (value.predecessor >= position.index or value.batch != null or value.decoder != install_format or value.fence.route.group_id != group)
@@ -469,7 +470,7 @@ pub fn decode(a: std.mem.Allocator, group: u64, bytes: []const u8) !std.json.Par
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(bytes[32..], &digest, .{});
     if (!std.mem.eql(u8, bytes[0..32], &digest)) return error.InvalidTimelineRecord;
-    var parsed = try std.json.parseFromSlice(Record, a, bytes[32..], .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    var parsed = try record_reader.parseFromSlice(Record, a, bytes[32..], .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     try parsed.value.validate(group);
     return parsed;

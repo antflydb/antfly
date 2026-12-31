@@ -20,6 +20,7 @@
 const server_test_adapter = if (builtin.is_test) @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter else struct {};
 const builtin = @import("builtin");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const DB = @import("antfly_source_root").antfly_sources.physical_db.DB;
 const source = @import("online_source.zig");
 const pages = @import("merge_page_contract.zig");
@@ -682,7 +683,7 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     const retained_head = head: {
         const status_raw = try online_io.executeJson(&donor, alloc, .{ .scope = scope, .operation = .{ .status = .donor } }, .none);
         defer alloc.free(status_raw);
-        var status = try std.json.parseFromSlice(io_contract.SourceStatus, alloc, status_raw, .{});
+        var status = try record_reader.parseFromSlice(io_contract.SourceStatus, alloc, status_raw, .{});
         defer status.deinit();
         break :head status.value.retained_head;
     };
@@ -721,7 +722,7 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     for (0..200) |_| {
         const status_raw = try online_io.executeJson(&receiver, alloc, .{ .scope = scope, .operation = .{ .status = .receiver } }, .none);
         defer alloc.free(status_raw);
-        var status = try std.json.parseFromSlice(io_contract.ReceiverStatus, alloc, status_raw, .{});
+        var status = try record_reader.parseFromSlice(io_contract.ReceiverStatus, alloc, status_raw, .{});
         defer status.deinit();
         const receipt = status.value.progress orelse return error.TestUnexpectedResult;
         if (receipt.phase == .complete) {
@@ -737,7 +738,7 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
         } };
         const response = try online_io.executeJson(if (receipt.phase == .cleanup or receipt.phase == .cleanup_integrity) &receiver else &donor, alloc, operation, .none);
         defer alloc.free(response);
-        var prepared = try std.json.parseFromSlice(io_contract.Prepared, alloc, response, .{});
+        var prepared = try record_reader.parseFromSlice(io_contract.Prepared, alloc, response, .{});
         defer prepared.deinit();
         var request = prepared.value.request orelse continue;
         request.sync_level = if (full_sync) .full_index else .write;

@@ -22,6 +22,7 @@ const h = @import("handles.zig");
 const write_stage_profile = @import("../storage/write_stage_profile.zig");
 const api = @import("db.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const native = h.lite_backend.native;
 const inode_lock = @import("../storage/lite/inode_lock.zig");
 const shared_lock_region = @import("../storage/lite/shared_lock_region.zig");
@@ -2548,6 +2549,9 @@ pub const Owner = struct {
     artifact_marker_sweep: @FieldType(NativeStore, "artifact_marker_sweep") = .{},
     reader_coordinator: *native.ReaderCoordinator = undefined,
     maintenance_pending: bool = false,
+    // A lane checkin can hand the runtime directly to another writer. Only
+    // the next admitted owner may inspect that runtime for the notification.
+    deferred_mutation: std.atomic.Value(bool) = .init(false),
     // Protected by the path gate. Nested work on this owner shares its turn;
     // other processes cannot open unverified index runtimes during its proof.
     maintenance_turn_lease: ?std.Io.File = null,
@@ -2566,6 +2570,9 @@ pub const Owner = struct {
     open_worker: OpenWorker = .{},
     maintenance_activity: @import("maintenance_activity.zig").Activity = .{},
     current: ?*h.Handle = null,
+    // A ticket registers before it owns the gate. Publish the opaque
+    // comparison value separately so registration never follows current.
+    serving_store: std.atomic.Value(?*anyopaque) = .init(null),
     redo_recovery_cursor: ?native.RedoRecoveryCursor = null,
     retired: std.ArrayList(*h.Handle) = .empty,
     maintenance_snapshot: ?*h.Handle = null,
@@ -3173,7 +3180,7 @@ pub const Owner = struct {
         };
         if (directory_bytes) |bytes| {
             defer alloc.free(bytes);
-            const parsed = std.json.parseFromSlice(directory.Catalog, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            const parsed = record_reader.parseFromSlice(directory.Catalog, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return false,
             };
@@ -3263,6 +3270,11 @@ pub const Owner = struct {
     /// admission. A failed partial installation retires the runtime.
     fn refreshInPlace(self: *Owner, root: *h.Handle, file: *native.NativeFile, probe: *native.NativeFile, owns_writer_cut: bool) !bool {
         if (!in_place_refresh_enabled) return false;
+        // A detached maintenance writer uses the serving store's own redo
+        // origin. Its catalog updates are intentionally absent from
+        // changedKeysBetweenAlloc below. A peer delta cannot acknowledge
+        // them, even if it also sees the new replay watermark.
+        if (root.owned_lite_backend.?.native_docstore.?.forwarded_catalog_commit.load(.acquire)) return false;
         const redo = if (file.redo) |*r| r else return false;
         // Retain the prior serving checkpoint for the duration of the delta.
         // Its reader registration also fences reclamation while reading the
@@ -3606,38 +3618,69 @@ pub const Owner = struct {
     /// in-memory registry here (outbox, repair pins, hot standby) are left
     /// for `lite/recovery_agenda.zig` per the design doc §3.6; see the
     /// final report for why that wiring isn't included in this change.
-    fn registeredDemand(self: *Owner) Demand {
-        const root = self.current orelse return .none;
+    /// Caller holds the path gate and excludes gate-free writer activity.
+    /// A lazy namespace open can also grow the map. Do not wait behind an
+    /// open that may need writer admission. Null means retry, never idle.
+    fn registeredDemand(self: *Owner) ?Demand {
+        const root = self.current orelse return null;
+        if (!root.embedded_table_open_mutex.tryLock()) return null;
+        defer root.embedded_table_open_mutex.unlock(h.handleLockIo());
         var demand = tableDemand(&root.db);
         var tables = root.embedded_tables.valueIterator();
         while (tables.next()) |table| demand = demand.merge(tableDemand(&table.*.db));
         return demand;
     }
 
-    /// `registeredDemand()` can only read the catalog off an established
-    /// `self.current`; with none yet (the opportunistic lock attempt in
-    /// `open()`'s `!create` path lost its race and deferred establishing
-    /// one -- "initialize this runtime lazily", that call site's own doc
-    /// comment), it answers `.none`. That is a true "unknown", not a true
-    /// "nothing to do": a foreground call still establishes `self.current`
-    /// the first time it needs one (`Connection.refresh()`/`Owner.refresh()`),
-    /// but does so without ever calling `notifyMutation()`/`notifyDemand()`,
-    /// so nothing wakes a maintenance loop that already decided "no demand,
-    /// park indefinitely" from this same unknown state. Both of
-    /// `maintenanceLoop`'s own scheduling decisions (the initial wait and
-    /// `maintenanceWaitMillis`'s idle-turn fallback) must treat an
-    /// unestablished `self.current` as "recheck soon", never as "nothing
-    /// registered, wait forever" -- the next bounded wait's own
-    /// `maintenanceTurn()` call establishes `self.current` via its own
-    /// `self.refresh()` and learns the real answer.
-    fn registeredDemandOrUnknown(self: *Owner) bool {
-        return self.current == null or self.registeredDemand().any();
+    // The path gate protects current, retirement and close. A writer that
+    // already passed checkout can still change its catalog outside that
+    // gate. Once the lane is idle no new checkout can use a root until it
+    // takes the gate, including on the warm path. Never wait for the lane
+    // while holding the gate.
+    fn laneIdleAssumeLocked(self: *Owner) bool {
+        const lane = &self.writer_lane;
+        if (!lane.mutex.tryLock()) return false;
+        defer lane.mutex.unlock(h.handleLockIo());
+        return !lane.checked_out and !lane.reading and !lane.peer_handoff;
     }
 
-    /// `registeredDemandOrUnknown` without clock-driven demand: what a
-    /// write or a lane checkin can make worth an immediate turn.
-    fn mutationDemandOrUnknown(self: *Owner) bool {
-        return self.current == null or mutationDemand(self.registeredDemand()).any();
+    const scheduling_retry_ms: i64 = 10;
+    const Schedule = struct {
+        demand: ?Demand,
+        pending: bool,
+
+        fn idleWait(self: Schedule) i64 {
+            // A cold open can defer its first runtime. No foreground call
+            // is required to rediscover the durable replay backlog.
+            if (self.pending) return 0;
+            const demand = self.demand orelse return 1000;
+            return if (demand.any()) 1000 else no_scheduled_wait;
+        }
+
+        fn due(self: Schedule, periodic: bool) bool {
+            const demand = self.demand orelse return true;
+            return self.pending or mutationDemand(demand).any() or (periodic and demand.ttl);
+        }
+    };
+
+    /// Copy only scheduling values across the gate. A busy path needs a
+    /// bounded retry so this thread can still release a parked writer lease.
+    fn pollSchedule(self: *Owner) ?Schedule {
+        if (!self.gate.mutex.tryLock()) return null;
+        defer self.gate.mutex.unlock(h.handleLockIo());
+        if (self.stopping.load(.acquire) or !self.laneIdleAssumeLocked()) return null;
+        const demand = self.registeredDemand();
+        if (self.current != null and demand == null) return null;
+        if (self.deferred_mutation.swap(false, .acq_rel)) {
+            self.allocator_certificate_pending = true;
+            self.maybeRaiseAllocatorCertificateBootstrapWorthwhile();
+            if (demand) |mask| {
+                if (mutationDemand(mask).any()) self.maintenance_pending = true;
+            }
+        }
+        return .{
+            .demand = demand,
+            .pending = self.maintenance_pending or self.maintenance_storage_pending or self.maintenance_table_cursor != 0,
+        };
     }
 
     /// How often clock-driven demand alone (TTL cleanup) gets a turn.
@@ -3667,7 +3710,9 @@ pub const Owner = struct {
 
     pub fn registeredDemandForTest(self: *Owner) Demand {
         std.debug.assert(h.builtin.is_test);
-        return self.registeredDemand();
+        self.gate.mutex.lockUncancelable(h.handleLockIo());
+        defer self.gate.mutex.unlock(h.handleLockIo());
+        return self.registeredDemand() orelse .none;
     }
 
     /// Wakes the maintenance worker only for a non-zero demand mask. A
@@ -3700,7 +3745,12 @@ pub const Owner = struct {
     pub fn notifyMutation(self: *Owner) void {
         self.allocator_certificate_pending = true;
         self.maybeRaiseAllocatorCertificateBootstrapWorthwhile();
-        self.notifyDemand(mutationDemand(self.registeredDemand()));
+        const demand = self.registeredDemand() orelse return self.deferMutation();
+        self.notifyDemand(mutationDemand(demand));
+    }
+
+    fn deferMutation(self: *Owner) void {
+        if (!self.deferred_mutation.swap(true, .acq_rel)) self.wake.set(h.handleLockIo());
     }
 
     /// The part of `registered` a write can make urgent. TTL cleanup is
@@ -3716,10 +3766,8 @@ pub const Owner = struct {
         return mask;
     }
 
-    /// Cheap and lock-free (reads fields already resident on the current
-    /// root's Store, no I/O), so it costs nothing close to a real demand
-    /// check, unlike certifyAllocatorOnClose's own bootstrap walk which
-    /// this exists to skip on an idle/trivial-activity close.
+    /// A staged commit may still be draining after checkin. Skip this
+    /// advisory sample if the Store is busy rather than waiting under the gate.
     fn maybeRaiseAllocatorCertificateBootstrapWorthwhile(self: *Owner) void {
         if (self.allocator_certificate_bootstrap_worthwhile) return;
         // Matches certifyAllocatorOnClose's own early return: certificates
@@ -3728,7 +3776,9 @@ pub const Owner = struct {
         const root = self.current orelse return;
         const backend = root.owned_lite_backend orelse return;
         const store = backend.native_docstore orelse return;
+        if (!store.mutex.tryLock()) return;
         const bytes = store.file.activeCheckpoint().page_count *| store.file.header.page_size;
+        store.mutex.unlock();
         const baseline = self.allocator_certificate_baseline_bytes orelse {
             self.allocator_certificate_baseline_bytes = bytes;
             return;
@@ -4521,7 +4571,7 @@ pub const Owner = struct {
         // A turn reached with no established `self.current` yet (the
         // opportunistic lock attempt in `open()`'s `!create` path lost its
         // race -- "initialize this runtime lazily", that call site's own
-        // doc comment -- and `registeredDemandOrUnknown()` now schedules a
+        // doc comment -- and `Schedule.idleWait` schedules a
         // prompt recheck instead of parking the loop forever on that
         // unknown state) must establish one before touching it: every
         // step below, starting with `acquireMaintenancePathLeaseAssumeLocked`'s
@@ -4786,6 +4836,9 @@ pub const Owner = struct {
         };
         database.borrowed_group_source_state = group_state;
         if (run_database) database.async_context.replay_publication = .{ .ptr = &publication, .publish = PreparedPublication.publishReplay };
+        // Keep the input generation's demand, never its serving catalog,
+        // across detached work. A new registration has its own wake.
+        const has_registered_consumer = if (self.registeredDemand()) |demand| demand.any() else true;
         store.setWriterAdmission(.{ .ptr = root, .enter = enterMaintenanceWriter, .leave = leaveMaintenanceWriter });
         // The detached work runs without the writer lease; release it so
         // other processes can write meanwhile (parking would hold it until
@@ -4830,7 +4883,7 @@ pub const Owner = struct {
             // as writes continue; this is what the capi "no-consumer path
             // 1037" regression (46 background turns/30 leases for 1,037
             // no-consumer writes) traced back to.
-            break :ran ran and self.registeredDemand().any();
+            break :ran ran and has_registered_consumer;
         }) else projected;
         if (run_database) database.graph_replacement_admission = null;
         if (run_database) if (database.enrichment_runtime) |runtime| {
@@ -4940,7 +4993,7 @@ pub const Owner = struct {
         // demand so a no-consumer owner's idle turn still reports "nothing
         // to do" and the loop parks via maintenanceWaitMillis's
         // no_scheduled_wait, exactly as it would if the tip had not moved.
-        const changed_matters = changed and self.registeredDemand().any();
+        const changed_matters = changed and has_registered_consumer;
         return self.maintenance_storage_pending or self.maintenance_pending or self.maintenance_table_cursor != 0 or changed_matters or ttl_pending;
     }
 
@@ -5012,14 +5065,12 @@ pub const Owner = struct {
         return self.maintenanceTurn();
     }
 
-    fn maintenanceLoop(self: *Owner) void {
+    fn maintenanceLoop(self: *Owner, initial_wait_ms: i64) void {
         // Spawned with `runtime_open_stack_size`: its turns open inline.
         on_open_stack = true;
         const io = h.handleLockIo();
-        // No durable consumer is known yet at spawn, so start parked; the
-        // first notifyMutation()/notifyDemand() with a non-zero mask (or an
-        // explicit stop) wakes this immediately.
-        var next_wait_ms: i64 = if (self.registeredDemandOrUnknown()) 1000 else no_scheduled_wait;
+        // The opener sampled the initial demand under the publication gate.
+        var next_wait_ms = initial_wait_ms;
         var earliest_turn_ns: i96 = 0;
         var next_periodic_turn_ns: i96 = 0;
         while (!self.stopping.load(.acquire)) {
@@ -5084,13 +5135,15 @@ pub const Owner = struct {
             // wake on every write would otherwise run a full turn, which
             // takes the writer lease, between consecutive writes. It gets
             // at most one turn per `periodic_turn_interval_ns` instead.
-            const periodic_due = self.registeredDemand().ttl and now >= next_periodic_turn_ns;
-            if (earliest_turn_ns == 0 and !self.mutationDemandOrUnknown() and !periodic_due and !self.maintenance_pending and
-                !self.maintenance_storage_pending and self.maintenance_table_cursor == 0)
-            {
-                next_wait_ms = self.maintenanceWaitMillis(false);
-                earliest_turn_ns = 0;
-                continue;
+            if (earliest_turn_ns == 0) {
+                const schedule = self.pollSchedule() orelse {
+                    next_wait_ms = scheduling_retry_ms;
+                    continue;
+                };
+                if (!schedule.due(now >= next_periodic_turn_ns)) {
+                    next_wait_ms = schedule.idleWait();
+                    continue;
+                }
             }
             next_periodic_turn_ns = now + periodic_turn_interval_ns;
             const pending = self.maintenanceTurn() catch |err| blk: {
@@ -5128,13 +5181,8 @@ pub const Owner = struct {
         self.allocator_proof_mutex.unlock(h.handleLockIo());
         if (self.maintenance_storage_pending or self.maintenance_table_cursor != 0) return 0;
         if (pending) return 100;
-        // Nothing left from this turn. With no durable consumer registered
-        // at all, a fixed-interval poll could only ever rediscover the same
-        // "nothing to do" answer that a future notifyDemand() wake already
-        // delivers, so idle turns stop polling instead of repeating every second.
-        // (`registeredDemandOrUnknown`'s own doc comment: an unestablished
-        // `self.current` must recheck soon, never park indefinitely.)
-        return if (self.registeredDemandOrUnknown()) 1000 else no_scheduled_wait;
+        const schedule = self.pollSchedule() orelse return scheduling_retry_ms;
+        return schedule.idleWait();
     }
 
     pub fn maintenanceWaitMillisForTest(self: *Owner, pending: bool) i64 {
@@ -5150,6 +5198,7 @@ pub const Owner = struct {
         const store = backend.native_docstore orelse return;
         store.background_write_admission = .{ .ptr = &self.writer_lane, .try_enter = Connection.backgroundWriteRefused, .leave = Connection.backgroundWriteLeave };
         store.pending_admission_hint = .{ .ptr = &self.writer_lane, .active = Connection.pendingAdmissionActive };
+        self.serving_store.store(store, .release);
     }
 
     /// Drives `WriterLane.maintainParkedLease` from `maintenanceLoop`,
@@ -5571,10 +5620,7 @@ pub const Connection = struct {
     /// unavailable (no live root attached yet) -- callers must treat that
     /// as "never match" rather than guess.
     pub fn storeIdentity(self: *const Connection) ?*anyopaque {
-        const root = self.current orelse return null;
-        const backend = root.owned_lite_backend orelse return null;
-        const store = backend.native_docstore orelse return null;
-        return store;
+        return self.owner.serving_store.load(.acquire);
     }
 
     pub fn acquire(self: *Connection) !native.PathWriterLock {
@@ -6066,26 +6112,40 @@ pub const Connection = struct {
         self.owner.notifyMutation();
     }
 
+    /// The lane may already belong to another call, even on this connection.
+    /// Only the guard's pinned root is stable. Never queue for a gate that a
+    /// staging writer may need before it can finish the same commit group.
+    pub fn notifyLaneMutation(self: *Connection, pinned: *h.Handle, entry_sequence: u64) void {
+        const store = pinned.owned_lite_backend.?.native_docstore.?;
+        if (store.mutex.tryLock()) {
+            const changed = store.file.activeCheckpoint().commit_sequence != entry_sequence;
+            store.mutex.unlock();
+            if (!changed) return;
+        }
+        if (!self.gate.mutex.tryLock()) return self.owner.deferMutation();
+        defer self.gate.mutex.unlock(h.handleLockIo());
+        if (!self.owner.laneIdleAssumeLocked()) return self.owner.deferMutation();
+        self.owner.notifyMutation();
+    }
+
     pub fn collectRetired(self: *Connection) void {
         self.owner.collectRetired();
     }
 
-    pub fn close(self: *Connection) void {
+    pub fn close(self: *Connection, wrapper: *h.Handle) void {
         const io = h.handleLockIo();
-        self.gate.mutex.lockUncancelable(io);
-        if (self.owner.current) |root| {
-            self.current = root;
-            self.attach(root);
-            @import("sql_cursor.zig").closeAll(root);
-            root.sql_cursors = .empty;
-            @import("sql_session.zig").closeAll(root);
-            root.sql_sessions = .empty;
-            for (root.table_handles.items) |id| h.closeHandleId(id);
-            root.table_handles.deinit(alloc);
-            root.table_handles = .empty;
-            self.detach();
-        }
         const owner = self.owner;
+        self.gate.mutex.lockUncancelable(io);
+        // beginClose drained this wrapper and its children. A sibling writer
+        // can still own the serving root outside the gate. Never attach over
+        // its registries, even temporarily, to close this connection.
+        std.debug.assert(!self.attached and wrapper.lite_connection == self);
+        wrapper.sql_cursors = self.sql_cursors;
+        wrapper.sql_sessions = self.sql_sessions;
+        @import("sql_cursor.zig").closeAll(wrapper);
+        @import("sql_session.zig").closeAll(wrapper);
+        for (self.table_handles.items) |id| h.closeHandleId(id);
+        self.table_handles.deinit(alloc);
         for (owner.connections.items, 0..) |connection, i| {
             if (connection == self) {
                 _ = owner.connections.swapRemove(i);
@@ -6094,6 +6154,10 @@ pub const Connection = struct {
         }
         const last = owner.connections.items.len == 0;
         if (last) {
+            if (owner.deferred_mutation.swap(false, .acq_rel)) {
+                owner.allocator_certificate_pending = true;
+                owner.maybeRaiseAllocatorCertificateBootstrapWorthwhile();
+            }
             owner.stopping.store(true, .release);
             // Retain progress from a mutating v4 owner's in-flight proof.
             // Replay/inference still observe stopping and cancel normally.
@@ -6109,7 +6173,7 @@ pub const Connection = struct {
                     break;
                 }
             }
-        } else owner.collectRetired();
+        } else if (owner.laneIdleAssumeLocked()) owner.collectRetired();
         self.gate.mutex.unlock(io);
         if (last) owner.deinit();
         releaseGate(self.gate);
@@ -6254,8 +6318,10 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
         };
         if (comptime h.builtin.os.tag != .freestanding and !h.builtin.single_threaded) {
             const worker_allowed = if (comptime h.builtin.is_test) !test_open_without_worker else true;
-            if (worker_allowed and options.profile == .native and h.liteOpenModeCanWrite(options.open_mode))
-                owner.worker = try std.Thread.spawn(.{ .stack_size = runtime_open_stack_size }, Owner.maintenanceLoop, .{owner});
+            if (worker_allowed and options.profile == .native and h.liteOpenModeCanWrite(options.open_mode)) {
+                const initial_schedule = Owner.Schedule{ .demand = owner.registeredDemand(), .pending = false };
+                owner.worker = try std.Thread.spawn(.{ .stack_size = runtime_open_stack_size }, Owner.maintenanceLoop, .{ owner, initial_schedule.idleWait() });
+            }
         }
         gate.owners.appendAssumeCapacity(owner);
     }
@@ -11587,6 +11653,150 @@ test "capi native writer authority W6 plain reads take no writer lease and run w
     // With the foreign writer gone, nothing in this process holds the lease.
     var probe = try native.lockWriterPathWithIo(a, io, path);
     probe.close();
+}
+
+test "capi native first ranked read pairs forwarded replay with its catalog before the maintenance turn ends" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = try api.TestDirectory.init("first-ranked-publication");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(h.handleLockIo(), tmp.path());
+    const path = try std.fmt.allocPrint(a, "{s}/database.aflite", .{tmp.path()});
+    defer a.free(path);
+    const wrapper = blk: {
+        test_open_without_worker = true;
+        defer test_open_without_worker = false;
+        break :blk try open(path, .{ .profile = .native, .busy_timeout_ms = 250 }, true);
+    };
+    const id = try api.publishHandle(wrapper);
+    defer api.antfly_db_close(id);
+    const owner = wrapper.lite_connection.?.owner;
+    const writes = [_]h.capi.WriteIntent{.{ .key = .fromSlice("doc:first"), .value = .fromSlice("{\"body\":\"concurrent writer\"}"), .is_delete = false }};
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch(id, &writes, writes.len, null, 0, 1, 0));
+
+    const Probe = struct {
+        id: ?*anyopaque,
+        observed: bool = false,
+        passed: bool = false,
+        fn notify(ptr: *anyopaque, snapshot: *h.Handle) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const active = snapshot.maintenance_owner.?.current.?;
+            if (!active.owned_lite_backend.?.native_docstore.?.forwarded_catalog_commit.load(.acquire)) return;
+            self.observed = true;
+            var result: h.capi.Buffer = .{};
+            defer api.antfly_buffer_free_zero(&result);
+            const query =
+                \\{"full_text_search":{"match":{"field":"body","text":"concurrent writer"}},"limit":5}
+            ;
+            if (api.antfly_db_search_json(self.id, .fromSlice(query), &result) != .ok) return;
+            const bytes = result.ptr.?[0..result.len];
+            self.passed = std.mem.indexOf(u8, bytes, "\"read_revision\":1") != null and std.mem.indexOf(u8, bytes, "\"doc:first\"") != null;
+        }
+    };
+    var probe = Probe{ .id = id };
+    owner.test_before_storage_service = .{ .ptr = &probe, .notify = Probe.notify };
+    defer owner.test_before_storage_service = null;
+    for (0..8) |_| {
+        owner.maintenance_pending = true;
+        _ = try owner.maintenanceTurn();
+        if (probe.observed) break;
+    }
+    try std.testing.expect(probe.observed);
+    try std.testing.expect(probe.passed);
+}
+
+test "capi native maintenance demand survives a writer handoff, sibling close and runtime replacement" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const tables = @import("tables.zig");
+    const io = h.handleLockIo();
+    var tmp = try api.TestDirectory.init("maintenance-demand-handoff");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(io, tmp.path());
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/database.aflite", .{tmp.path()});
+    defer std.testing.allocator.free(path);
+    const options: api.LiteResolvedOpenOptions = .{ .profile = .native, .no_sync = true };
+    // Drive the scheduler at exact ownership boundaries. In particular a
+    // poll that queues behind its own gate or lane would deadlock this test.
+    const wrapper = blk: {
+        test_open_without_worker = true;
+        defer test_open_without_worker = false;
+        break :blk try open(path, options, true);
+    };
+    const id = try api.publishHandle(wrapper);
+    defer api.antfly_db_close(id);
+    const connection = wrapper.lite_connection.?;
+    const owner = connection.owner;
+    _ = try owner.current.?.db.deleteIndex("full_text_index_v0");
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice("busy"), .fromSlice("{}")));
+    var child: ?*anyopaque = null;
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_open_table(id, .fromSlice("busy"), &child));
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(child, .fromSlice(
+        \\{"name":"busy_text","kind":"full_text","config_json":"{}"}
+    )));
+    try std.testing.expect(!owner.current.?.db.core.hasManagedIndexes());
+    try std.testing.expect(owner.pollSchedule().?.demand.?.index);
+
+    const peer = try open(path, options, false);
+    const peer_id = try api.publishHandle(peer);
+    defer api.antfly_db_close(peer_id);
+    try std.testing.expect(peer.lite_connection.?.owner == owner);
+    var peer_child: ?*anyopaque = null;
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_open_table(peer_id, .fromSlice("busy"), &peer_child));
+    {
+        const guard = api.enterHandle(child, .write).?;
+        defer guard.leave();
+        try std.testing.expect(guard.entry_error == null and guard.lane_managed);
+        const pinned = guard.lane_pinned_root.?;
+        try std.testing.expect(owner.pollSchedule() == null);
+        // Model the preceding writer returning after this checkout. The
+        // notification must survive without inspecting our live catalog.
+        connection.notifyLaneMutation(pinned, guard.entry_sequence +% 1);
+        try std.testing.expect(owner.deferred_mutation.load(.acquire));
+        api.antfly_db_close(peer_id);
+        try std.testing.expect(h.handleRegistry().enter(peer_child) == null);
+        try std.testing.expect(pinned.lite_connection_context == connection);
+        try std.testing.expectEqual(@as(usize, 1), pinned.table_handles.items.len);
+        try std.testing.expect(pinned.table_handles.items[0] == child.?);
+    }
+    const scheduled = owner.pollSchedule().?;
+    try std.testing.expect(scheduled.pending and scheduled.demand.?.index);
+    try std.testing.expect(!owner.deferred_mutation.load(.acquire));
+
+    {
+        var lease = try connection.acquire();
+        defer {
+            lease.close();
+            connection.gate.mutex.unlock(io);
+        }
+        const previous = owner.current.?;
+        const identity = connection.storeIdentity();
+        try std.testing.expect(identity != null);
+        previous.maintenance_references += 1;
+        const replacement = try owner.refresh();
+        previous.maintenance_references -= 1;
+        try std.testing.expect(previous != replacement);
+        try std.testing.expect(identity != connection.storeIdentity());
+        try std.testing.expect(connection.storeIdentity() == @as(*anyopaque, replacement.owned_lite_backend.?.native_docstore.?));
+        owner.collectRetired();
+        try std.testing.expectEqual(@as(usize, 0), owner.retired.items.len);
+        try std.testing.expect(owner.pollSchedule() == null);
+        try std.testing.expectEqual(Owner.scheduling_retry_ms, owner.maintenanceWaitMillisForTest(false));
+    }
+    {
+        const root = owner.current.?;
+        root.embedded_table_open_mutex.lockUncancelable(io);
+        defer root.embedded_table_open_mutex.unlock(io);
+        try std.testing.expect(owner.pollSchedule() == null);
+    }
+    {
+        const rebound = api.enterHandle(child, .read).?;
+        defer rebound.leave();
+        try std.testing.expect(rebound.entry_error == null);
+        try std.testing.expect(rebound.handle.parent_handle == owner.current);
+    }
+    try std.testing.expect(owner.pollSchedule().?.demand.?.index);
+    api.antfly_db_close(id);
+    try std.testing.expect(h.handleRegistry().enter(child) == null);
 }
 
 test "capi native retired roots outlive an active maintenance turn" {

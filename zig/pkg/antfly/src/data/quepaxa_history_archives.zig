@@ -15,6 +15,7 @@
 
 //! Durable read-only donors retained when a sealed table voter retires.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const qp = @import("quepaxa");
@@ -180,7 +181,7 @@ pub fn voterCount(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []co
     var buffer: [4096]u8 = undefined;
     const len = try file.readPositionalAll(io, &buffer, 0);
     if (len == buffer.len) return error.InvalidHistoryArchiveManifest;
-    const shape = try std.json.parseFromSlice(struct { config: struct { members: []const u64 } }, a, buffer[0..len], .{ .ignore_unknown_fields = true });
+    const shape = try record_reader.parseFromSlice(struct { config: struct { members: []const u64 } }, a, buffer[0..len], .{ .ignore_unknown_fields = true });
     defer shape.deinit();
     return shape.value.config.members.len;
 }
@@ -261,7 +262,7 @@ pub fn verifyRetained(a: std.mem.Allocator, io: std.Io, path: []const u8, ring: 
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
     if (!std.mem.eql(u8, &hash, &manifest_hash)) return error.InvalidHistoryArchiveManifest;
-    const shape = try std.json.parseFromSlice(struct { config: struct { members: []const u64 } }, a, bytes, .{ .ignore_unknown_fields = true });
+    const shape = try record_reader.parseFromSlice(struct { config: struct { members: []const u64 } }, a, bytes, .{ .ignore_unknown_fields = true });
     defer shape.deinit();
     const roster = @import("../metadata/initial_placement.zig").HostedRoster.fromCount(shape.value.config.members.len) orelse return error.InvalidHistoryArchiveManifest;
     const report = try switch (roster) {
@@ -427,7 +428,7 @@ pub fn Archive(comptime Replica: type) type {
             var buffer: [4096]u8 = undefined;
             const len = try manifest_file.readPositionalAll(io, &buffer, 0);
             if (len == buffer.len) return error.InvalidHistoryArchiveManifest;
-            const parsed = try std.json.parseFromSlice(Manifest, a, buffer[0..len], .{});
+            const parsed = try record_reader.parseFromSlice(Manifest, a, buffer[0..len], .{});
             defer parsed.deinit();
             const manifest = parsed.value;
             if (manifest.config.node != node or !std.meta.eql(manifest.catalog, catalog)) {
@@ -449,7 +450,15 @@ pub fn Archive(comptime Replica: type) type {
             archive.log = try recoverHistory(a, io, dir, &archive.journal, manifest, peer.key, null, archive.native_policy, null);
             errdefer archive.log.deinit();
             archive.dir = dir;
-            archive.peer = .{ .io = io, .alloc = a, .log = &archive.log, .config = peer, .transport = executor, .handoff_archive_dir = dir };
+            archive.peer = .{
+                .io = io,
+                .alloc = a,
+                .log = &archive.log,
+                .config = peer,
+                .transport = executor,
+                .handoff_archive_dir = dir,
+                .native_policy = archive.native_policy,
+            };
             archive.registration = null;
             return archive;
         }
@@ -473,7 +482,7 @@ pub fn Archive(comptime Replica: type) type {
         }
 
         fn audit(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, ring: []const u8, bytes: []const u8, hash: [32]u8, ready: ReadyCut) ![]u8 {
-            const parsed = try std.json.parseFromSlice(Manifest, a, bytes, .{});
+            const parsed = try record_reader.parseFromSlice(Manifest, a, bytes, .{});
             defer parsed.deinit();
             const manifest = parsed.value;
             const config = manifest.config;

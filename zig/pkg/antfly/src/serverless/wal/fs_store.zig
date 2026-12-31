@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const FixtureDirectory = @import("../fixture_directory.zig");
 const platform_sync = @import("antfly_platform").sync;
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -23,21 +24,15 @@ const record_codec = @import("record_codec.zig");
 
 pub const FsStore = struct {
     alloc: Allocator,
-    root_dir: []u8,
+    directory: FixtureDirectory,
     mutex: std.atomic.Mutex = .unlocked,
 
     pub fn init(alloc: Allocator, root_dir: []const u8) !FsStore {
-        var io_impl = threadedIo();
-        defer io_impl.deinit();
-        try fs_paths.createDirPathPortable(io_impl.io(), root_dir);
-        return .{
-            .alloc = alloc,
-            .root_dir = try alloc.dupe(u8, root_dir),
-        };
+        return .{ .alloc = alloc, .directory = try FixtureDirectory.forTest(alloc, root_dir) };
     }
 
     pub fn deinit(self: *FsStore) void {
-        self.alloc.free(self.root_dir);
+        self.directory.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -156,7 +151,7 @@ pub const FsStore = struct {
     }
 
     pub fn readFromAlloc(self: *FsStore, alloc: Allocator, namespace: []const u8, start_lsn: u64) ![]wal_types.Record {
-        const log_path = try logPathAlloc(alloc, self.root_dir, namespace);
+        const log_path = try logPathAlloc(alloc, self.directory.path, namespace);
         defer alloc.free(log_path);
         const raw = readFileAlloc(alloc, log_path) catch |err| switch (err) {
             error.FileNotFound => return try alloc.alloc(wal_types.Record, 0),
@@ -479,7 +474,7 @@ const LockedNamespace = struct {
     lock: std.Io.File,
 
     fn open(store: *FsStore, io: std.Io, namespace: []const u8) !LockedNamespace {
-        const path = try std.fs.path.join(store.alloc, &.{ store.root_dir, namespace });
+        const path = try std.fs.path.join(store.alloc, &.{ store.directory.path, namespace });
         defer store.alloc.free(path);
         const cwd = std.Io.Dir.cwd();
         const dir = cwd.openDir(io, if (path.len == 0) "." else path, .{}) catch |err| switch (err) {

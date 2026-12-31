@@ -143,6 +143,12 @@ def verify_bundle_inventory(profile, directory, approved):
         "audit": "retained-backup-keys",
         "scope": {"repository_roots": [], "directory_envelope_roots": []},
         "key_dependency_version": 1,
+        "retained_roots": {
+            str(directory.resolve(strict=True)): {
+                "kind": "native_return_bundle",
+                "refs": [REF],
+            }
+        },
         "inventory": inventory.name,
         "inventory_sha256": inventory_sha256,
         "report": audit.name,

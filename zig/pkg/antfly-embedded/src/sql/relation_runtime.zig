@@ -192,7 +192,7 @@ pub fn scanProtection(node: *const binding.Node, scans: []const catalog.Statemen
     const demanded = scan.demanded orelse return physical;
     physical.private_cells = 0;
     for (node.columns, demanded) |column, required| {
-        if (required and column.managed_private) physical.private_cells += 1;
+        if (required and column.private_sources != 0) physical.private_cells += 1;
     }
     return physical;
 }
@@ -344,6 +344,14 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
             state.* = .{ .a = a, .cursors = cursors };
             return .{ .ptr = state, .cursors = cursors, .close = Statement.close };
         }
+        fn expectRow(sql: []const u8, expected: []const []const u8, row: []const std.json.Value) !void {
+            errdefer std.debug.print("weighted SQL {s} expected {f}, got {f}\n", .{ sql, std.json.fmt(expected, .{}), std.json.fmt(row, .{}) });
+            try std.testing.expectEqual(expected.len, row.len);
+            for (expected, row) |text, value| {
+                try std.testing.expect(value == .string);
+                try std.testing.expectEqualStrings(text, value.string);
+            }
+        }
         fn spillRun(a: Allocator, weighted: bool) !void {
             var self: @This() = .{ .dimension_count = 4096, .weighted_dimension = weighted };
             var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &self, .checkpoint = checkpoint, .async_writes = false };
@@ -353,8 +361,7 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
             defer compiled.deinit();
             var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .retained_bytes = 2 * 1024 * 1024, .scan_rows = 5000 });
             defer result.deinit();
-            try std.testing.expectEqualStrings(if (weighted) "40960000" else "409600", result.output.rows[0][0].string);
-            try std.testing.expectEqualStrings(if (weighted) "20684800" else "206848", result.output.rows[0][1].string);
+            try expectRow("spilled full join", &.{ if (weighted) "40960000" else "409600", if (weighted) "20684800" else "206848" }, result.output.rows[0]);
             try std.testing.expect(manager.written_bytes > 0);
             try std.testing.expectEqual(@as(usize, 0), manager.files);
             try std.testing.expectEqual(self.opened, self.closed);
@@ -374,6 +381,10 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d LEFT JOIN (SELECT 3 AS k) x ON d.v=x.k", .sum = "200", .count = "100" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM (SELECT 3 AS k) x RIGHT JOIN docs d ON d.v=x.k", .sum = "200", .count = "100" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d JOIN dim x ON d.v=x.v", .sum = "200", .count = "100" },
+            // The probe's only live column is the ON key. A preflight that
+            // requests the dead output misses compression, samples x.v=2
+            // and cannot hand the advanced cursor to another iterator.
+            .{ .sql = "SELECT sum(x.v),count(*) FROM (SELECT v,1/(v-2) AS unused FROM docs ORDER BY v) d JOIN dim x ON d.v=x.v", .sum = "200", .count = "100" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM dim x JOIN docs d ON d.v=x.v", .sum = "200", .count = "100" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d FULL JOIN dim x ON d.v=x.v", .sum = "200", .count = "102" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d WHERE d.v IN(SELECT v FROM dim)", .sum = "200", .count = "100" },
@@ -393,8 +404,7 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
                 defer compiled.deinit();
                 var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1, .scan_rows = 10 });
                 defer result.deinit();
-                try std.testing.expectEqualStrings(case.sum, result.output.rows[0][0].string);
-                try std.testing.expectEqualStrings(case.count, result.output.rows[0][1].string);
+                try expectRow(case.sql, &.{ case.sum, case.count }, result.output.rows[0]);
             }
             if (only == null or only.? == cases.len) {
                 self.weighted_dimension = true;
@@ -403,17 +413,14 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
                 defer compiled.deinit();
                 var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1, .scan_rows = 10 });
                 defer result.deinit();
-                try std.testing.expectEqualStrings("20000", result.output.rows[0][0].string);
-                try std.testing.expectEqualStrings("20300", result.output.rows[0][1].string);
-                try std.testing.expectEqualStrings("10200", result.output.rows[0][2].string);
-                try std.testing.expectEqualStrings("2", result.output.rows[0][3].string);
+                try expectRow("weighted full join with distinct", &.{ "20000", "20300", "10200", "2" }, result.output.rows[0]);
             }
             if (only == null or only.? == cases.len + 1) {
                 var compiled = try @import("compiler.zig").compile(a, "SELECT count(*) FROM (SELECT 1/(v-2) AS bad FROM docs LIMIT 1 OFFSET 100) d", .{});
                 defer compiled.deinit();
                 var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1, .scan_rows = 100 });
                 defer result.deinit();
-                try std.testing.expectEqualStrings("0", result.output.rows[0][0].string);
+                try expectRow("count after offset", &.{"0"}, result.output.rows[0]);
             }
             self.saturated = true;
             if (only == null or only.? == cases.len + 2) {
@@ -422,7 +429,7 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
                 var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1, .scan_rows = 10 });
                 defer result.deinit();
                 try std.testing.expectEqual(@as(usize, 3), result.output.rows.len);
-                for (result.output.rows) |row| try std.testing.expectEqualStrings("2", row[0].string);
+                for (result.output.rows) |row| try expectRow("saturated cross join", &.{"2"}, row);
             }
             try std.testing.expectEqual(self.opened, self.closed);
         }
@@ -931,6 +938,10 @@ test "SQL set operations preserve multiplicities precedence and output ordering"
     for ([_]Case{
         .{ .sql = "SELECT 1 AS x UNION ALL SELECT 1 UNION ALL SELECT 2 ORDER BY x DESC", .expected = &.{ 2, 1, 1 } },
         .{ .sql = "SELECT 1 AS x UNION SELECT 1 UNION SELECT 2 ORDER BY x", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT x FROM (SELECT 1 AS x,2 AS unused UNION ALL SELECT 1 AS y,3 AS other) d", .expected = &.{ 1, 1 } },
+        .{ .sql = "SELECT x FROM (SELECT 1 AS x,2 AS hidden UNION SELECT 1 AS y,3 AS other) d", .expected = &.{ 1, 1 } },
+        .{ .sql = "SELECT x FROM (SELECT 1 AS x,2 AS hidden INTERSECT ALL SELECT 1 AS y,3 AS other) d", .expected = &.{} },
+        .{ .sql = "SELECT x FROM (SELECT 1 AS x,2 AS hidden EXCEPT ALL SELECT 1 AS y,3 AS other) d", .expected = &.{1} },
         .{ .sql = "SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 2 ORDER BY x", .expected = &.{ 1, 2 } },
         .{ .sql = "SELECT 1 AS x UNION ALL SELECT 1 EXCEPT ALL SELECT 1", .expected = &.{1} },
         .{ .sql = "SELECT 1 AS x UNION ALL SELECT 1 EXCEPT SELECT 1", .expected = &.{} },
@@ -1435,10 +1446,10 @@ fn Engine(comptime Context: type) type {
             };
         }
         fn publicLineage(self: *Self, node: *const binding.Node, position: usize) ?binding.ScanColumn {
-            if (position >= node.columns.len or node.columns[position].managed_private) return null;
+            if (position >= node.columns.len or node.columns[position].private_sources != 0 or node.private_rows != 0) return null;
             const lineage = binding.scanColumn(node, position) orelse return null;
-            // A derived alias can lose the output marker. Check the physical
-            // field before using source statistics or negotiating a filter.
+            // Independently check the physical field before using source
+            // statistics or negotiating a filter, including rebuilt plans.
             if (self.managed_sources) {
                 const relation = self.context.binding.relation orelse return null;
                 if (lineage.scan_index >= relation.scans.len) return null;
@@ -1464,6 +1475,8 @@ fn Engine(comptime Context: type) type {
             for (node.columns, 0..) |column, i| {
                 if (node.operation == .scan) {
                     if (node.operation.scan.demanded) |required| if (!required[i]) continue;
+                } else if (node.operation == .query) {
+                    if (node.operation.query.output_needed) |required| if (!required[i]) continue;
                 }
                 const statistics = self.columnStatistics(node, i);
                 const bytes: u64 = if (statistics != null and statistics.?.average_bytes != null) statistics.?.average_bytes.? else switch (column.type) {
@@ -1474,7 +1487,7 @@ fn Engine(comptime Context: type) type {
                     else => 64,
                 };
                 width +|= bytes;
-                if (column.managed_private) private_bytes +|= bytes;
+                if (column.private_sources != 0) private_bytes +|= bytes;
             }
             // Cost the private value and authenticated transport, using only
             // types and demand. The allocator enforces actual live bytes.
@@ -1482,7 +1495,18 @@ fn Engine(comptime Context: type) type {
             return @max(8, width);
         }
         fn protectionFor(self: *Self, node: *const binding.Node) costs.Protection {
-            if (node.operation != .scan) return .{};
+            if (node.operation != .scan) {
+                // A computed value retains private bytes but carries no
+                // additional authenticated frame after the physical scan.
+                var private_cells: u64 = 0;
+                for (node.columns, 0..) |column, i| {
+                    if (node.operation == .query) {
+                        if (node.operation.query.output_needed) |required| if (!required[i]) continue;
+                    }
+                    if (column.private_sources != 0) private_cells += 1;
+                }
+                return .{ .managed = private_cells != 0 or node.private_rows != 0, .private_cells = private_cells };
+            }
             const relation = self.context.binding.relation orelse return .{};
             return scanProtection(node, relation.scans);
         }
@@ -2850,17 +2874,13 @@ fn Engine(comptime Context: type) type {
                         return null;
                     };
                     const values = try self.setValues(scratch.allocator(), input);
-                    var emit = false;
-                    if (set.kind == .@"union" and set.all) {
-                        emit = true;
-                    } else {
+                    var emit = !set.comparesRows();
+                    if (!emit) {
                         try self.prepareSetCapacity(values, set);
                         if (self.set_external) |state| {
                             try state.add(values, false, 1);
                             continue;
                         }
-                    }
-                    if (!(set.kind == .@"union" and set.all)) {
                         if (set.kind == .@"union" or (set.kind == .except and !set.all)) {
                             const index = (try self.setSlot(values, true)).?;
                             const entry = &self.set_entries.items[index];
@@ -3026,6 +3046,12 @@ fn Engine(comptime Context: type) type {
                 return null;
             }
             pub fn sampleReduction(self: *Iterator, key_columns: []const u32) !bool {
+                // Cost sampling must not derive a distinct count from
+                // protected keys or from a privately selected population.
+                if (self.node.private_rows != 0) return false;
+                if (self.engine.managed_sources) for (key_columns) |position| {
+                    if (self.engine.publicLineage(self.node, position) == null) return false;
+                };
                 std.debug.assert(self.sampled == null and self.sample_arena == null);
                 self.sample_arena = .init(self.engine.context.alloc);
                 const a = self.sample_arena.?.allocator();
@@ -3818,6 +3844,10 @@ fn Engine(comptime Context: type) type {
                         }
                         const values = try a.alloc(Datum, query.statement.columns.len);
                         for (query.statement.columns, query.binding.columns, values, 0..) |column, definition, *value, i| {
+                            if (query.output_needed) |live| if (!live[i]) {
+                                value.* = .{};
+                                continue;
+                            };
                             const program = if (i < query.binding.scalars.projections.len) query.binding.scalars.projections[i] else null;
                             const cell = if (program) |p| try context.evaluate(a, p, cells) else try input.cell(column.field);
                             value.* = try describe.coerceDatum(a, cell, definition.type, definition.element_type);
@@ -3876,9 +3906,13 @@ fn Engine(comptime Context: type) type {
                         const rows = try a.alloc(catalog.Row, page.rows.len);
                         for (page.rows, rows) |input, *output| {
                             const values = try a.alloc(Datum, self.plan.source.columns.len);
-                            for (scan.source_columns, self.plan.source.columns, values) |name, column, *value| {
+                            for (scan.source_columns, self.plan.source.columns, values, 0..) |name, column, *value, ordinal| {
+                                if (scan.demanded) |mask| if (!mask[ordinal]) {
+                                    value.* = .{};
+                                    continue;
+                                };
                                 const cell = try @import("joined_mutation.zig").cell(a, input, name);
-                                value.* = try operators.cloneDatum(a, try describe.coerceDatum(a, cell, column.type, column.element_type));
+                                value.* = try operators.cloneDatum(a, try describe.coerceDatumTyped(a, cell, scalar.columnType(column)));
                             }
                             output.* = try row(a, self.plan.source.columns, values);
                         }
@@ -4124,10 +4158,22 @@ fn Engine(comptime Context: type) type {
                 // inspect local build/probe children only for local iterators.
                 if (self.opened or self.iterator.remote_join != null or self.iterator.apply_mode or self.iterator.recursive_id != null or outerMask(self.iterator.node) != 0) return null;
                 const plan = (try @import("join_aggregate.zig").Plan.prove(self.engine.context.arena, self.iterator.node, recipe)) orelse return null;
-                const fields = try self.engine.context.arena.alloc([]const u8, self.iterator.node.columns.len);
-                for (self.iterator.node.columns, fields) |column, *field| field.* = column.internal;
-                if (try @import("weighted_relation.zig").Plan.init(self.engine.context.arena, self.iterator.node, &.{.{ .fields = fields, .multiplicity = .exact }}, self.engine.cursors)) |weighted_plan|
-                    if (WeightedReader.hasProducer(self.engine, weighted_plan)) return null;
+                if (self.hasWeightProducer()) {
+                    // Probe with the reducer's actual demand. Requesting every
+                    // join column here includes pruned and virtual fields and
+                    // can hide a weighted producer behind an ordinary child.
+                    // The weighted planner adds ON and child dependencies.
+                    const arena = self.engine.context.arena;
+                    const fields = try arena.alloc([]const u8, recipe.keys.len + recipe.inputs.len);
+                    for (recipe.keys, 0..) |key, index| fields[index] = key.path;
+                    var used = recipe.keys.len;
+                    for (recipe.inputs) |input| if (input.column) |column| {
+                        fields[used] = column.path;
+                        used += 1;
+                    };
+                    if (try WeightedReader.Plan.initWithParameters(arena, self.iterator.node, &.{.{ .fields = fields[0..used], .multiplicity = .exact }}, self.engine.cursors, self.engine.context.parameters)) |weighted_plan|
+                        if (WeightedReader.hasProducer(self.engine, weighted_plan)) return null;
+                }
                 const build_side: u1 = if (self.iterator.flipped_join) 0 else 1;
                 if (!try self.iterator.right.?.sampleReduction(plan.keys[build_side])) return null;
                 const cursor = try @import("join_aggregate.zig").open(a, self.engine, self.iterator, plan);
@@ -4190,6 +4236,10 @@ fn Engine(comptime Context: type) type {
                 return .{ .native = .{ .values = values, .names = names }, .selection = selection, .after = if (batch.len() != 0) try std.fmt.allocPrint(a, "{d}", .{self.ordinal}) else null };
             }
             fn untouched(self: *Adapter) bool {
+                // A declined join reduction can leave a prefix on its build
+                // iterator. Only that iterator can replay it. A fresh weighted
+                // reader would resume the cursor after those sampled rows.
+                if (self.iterator.right) |build| if (build.sampled != null) return false;
                 return self.ordinal == 0 and self.pending_failure == null and self.iterator.pages == 0 and
                     !self.iterator.apply_mode and self.iterator.recursive_id == null;
             }
@@ -4743,7 +4793,11 @@ test "SQL derived mixed projections fit a bounded working memory budget" {
 test "SQL derived demand prunes unused expressions and preserves shared positional domains" {
     const cases = [_]struct { sql: []const u8, expected: []const i64 }{
         .{ .sql = "SELECT a FROM (SELECT x AS a,1/0 AS unused FROM (VALUES(1),(2)) t(x)) d", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT a FROM (SELECT x AS a,1/(x-1) AS unused FROM (VALUES(1),(2)) t(x) UNION ALL SELECT x AS b,1/(x-3) AS other FROM (VALUES(3),(4)) u(x)) d", .expected = &.{ 1, 2, 3, 4 } },
         .{ .sql = "WITH d AS MATERIALIZED (SELECT x AS a,x+2 AS b FROM (VALUES(1),(2)) t(x)) SELECT a FROM d UNION ALL SELECT b FROM d", .expected = &.{ 1, 2, 3, 4 } },
+        .{ .sql = "WITH d AS MATERIALIZED (SELECT x AS a,x+2 AS b,1/(x-1) AS unused FROM (VALUES(1),(2)) t(x)),e AS MATERIALIZED (SELECT a,b FROM d) SELECT a FROM d UNION ALL SELECT b FROM e", .expected = &.{ 1, 2, 3, 4 } },
+        .{ .sql = "WITH d AS (SELECT x AS a,x+2 AS b,1/(x-1) AS unused FROM (VALUES(1),(2)) t(x)) SELECT b FROM d UNION ALL SELECT a FROM d", .expected = &.{ 3, 4, 1, 2 } },
+        .{ .sql = "SELECT q.a FROM (SELECT x+2 AS n FROM (VALUES(1),(2)) t(x)) p CROSS JOIN LATERAL (WITH d AS MATERIALIZED (SELECT p.n AS a,p.n+2 AS b,1/(p.n-3) AS unused) SELECT a FROM d UNION ALL SELECT b FROM d) q ORDER BY q.a", .expected = &.{ 3, 4, 5, 6 } },
         .{ .sql = "SELECT a FROM (SELECT x AS a,x+2 AS b FROM (VALUES(1),(2)) t(x) UNION SELECT x AS a,x+3 AS b FROM (VALUES(1),(2)) t(x)) d ORDER BY a", .expected = &.{ 1, 1, 2, 2 } },
     };
     for (cases) |case| {
@@ -5229,7 +5283,7 @@ test "SQL managed nested build costs distinguish physical bounds from residual e
     var alias = join.left.operation.join.left.*;
     const renamed = try arena.allocator().dupe(binding.Column, alias.columns);
     renamed[0].name = "alias";
-    renamed[0].managed_private = false;
+    renamed[0].private_sources = 0;
     alias.columns = renamed;
     try std.testing.expect(owner.engine.publicLineage(&alias, 0) == null);
     try std.testing.expect(owner.engine.publicLineage(&alias, 1) != null);

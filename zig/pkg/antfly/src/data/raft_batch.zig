@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
 const descriptor_contract = @import("../storage/kernel_owner_descriptor.zig");
@@ -414,7 +415,7 @@ fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedRepli
     var storage_owner_descriptor: ?OwnedStorageOwnerDescriptor = null;
     errdefer if (storage_owner_descriptor) |*descriptor| descriptor.deinit(alloc);
     if (root.get("storage_owner")) |descriptor_value| {
-        var parsed_descriptor = try std.json.parseFromValue(
+        var parsed_descriptor = try record_reader.parseFromValue(
             descriptor_contract.Descriptor,
             alloc,
             descriptor_value,

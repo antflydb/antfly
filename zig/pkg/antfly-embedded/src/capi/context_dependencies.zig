@@ -27,6 +27,7 @@
 //!   namespaces are opened again.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const h = @import("handles.zig");
 const tables = @import("tables.zig");
 const db_mod = h.db_mod;
@@ -86,6 +87,7 @@ pub const Host = struct {
             .own_name = if (table) |t| t.name else "default",
             .own_table_id = if (table) |t| std.fmt.bufPrint(&self.identity, "lite:{d}", .{t.id}) catch unreachable else root_identity,
             .resolve_fn = resolveDb,
+            .capture_document_rows = true,
             .request_fn = executeRequest,
         };
         return &self.registry.?;
@@ -495,8 +497,7 @@ fn syncTables(root: *h.Handle, refresh: bool) !void {
 /// has not opened yet. Never write during open.
 pub fn attach(root: *h.Handle, table: ?*tables.Table) !void {
     const registry = if (table) |t| t.context_host.get(root, t) else root.context_host.get(root, null);
-    var reader = registry.reader();
-    reader.capture_document_rows = true;
+    const reader = registry.reader();
     if (try registry.own.restoreContextDependencyHost(reader, .{ .ptr = root, .deliver = deliver })) {
         _ = registry.own.pruneLocalContextDependents(&root.context_directory, .restore);
     }
@@ -629,7 +630,7 @@ const ImpactRequest = struct {
 /// `max_depth` and `limit`. `complete` is false whenever a budget was hit.
 pub fn impactJsonAlloc(alloc: std.mem.Allocator, handle: *h.Handle, request_json: []const u8) ![]u8 {
     const root = rootOf(handle);
-    var parsed = try std.json.parseFromSlice(ImpactRequest, alloc, request_json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(ImpactRequest, alloc, request_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const req = parsed.value;
     if (req.limit == 0 or req.limit > 10_000 or req.max_depth == 0 or req.max_depth > context_api.ImpactWalk.depth_limit) return error.InvalidArgument;
@@ -996,6 +997,7 @@ test "capi Lite cross-table context sources bind automatic indexes on the input 
     try orgs.addIndex(.{ .name = "voices", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}" });
     try orgs.batch(.{ .writes = &.{.{ .key = "org:1", .value = "{\"embedding\":[1,0],\"voice\":\"warm\"}" }}, .sync_level = .full_index });
     const reader = root.context_host.get(root, null).reader();
+    try std.testing.expect(reader.capture_document_rows);
     const input = try identityAlloc(a, root.embedded_table_records.get("orgs").?);
     defer a.free(input);
     const request =

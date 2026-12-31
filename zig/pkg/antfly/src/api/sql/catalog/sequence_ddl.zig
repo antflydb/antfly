@@ -16,6 +16,7 @@
 //! SQL admission to the existing catalog transaction/outcome lane. No table
 //! records are manufactured and an uncertain mutation is never re-proposed.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const sources = @import("antfly_local_sources");
 const ast = sources.sql_ast;
 const catalog = sources.sql_catalog;
@@ -35,7 +36,7 @@ fn snapshot(server: *http.ApiHttpServer, a: A, context: Context, request: seq.Sn
         error.ConcurrencyUnavailable => return error.SqlStatementReadUnavailable,
         else => return err,
     };
-    const result = std.json.parseFromSliceLeaky(seq.Snapshot, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const result = record_reader.parseFromSliceLeaky(seq.Snapshot, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSqlBackendResponse,
     };

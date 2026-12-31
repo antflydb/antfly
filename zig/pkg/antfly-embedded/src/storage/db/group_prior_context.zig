@@ -16,6 +16,7 @@
 //! Bounded, deterministic prior-artifact input. Callers read an ordered
 //! group-local index, never scan the source table or include later segments.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const groups = @import("group_sources.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -98,7 +99,7 @@ pub fn select(a: A, config: groups.PriorContext, group: []const u8, current: Pos
     const sorted = try a.dupe(Item, candidates);
     defer a.free(sorted);
     for (sorted) |item| if (!std.mem.eql(u8, item.group, group) or !Position.before(item.position, current) or std.mem.eql(u8, item.position.segment, current.segment)) return error.InvalidGroupedPriorContext;
-    std.mem.sort(Item, sorted, {}, newestFirst);
+    stable_sort.sort(Item, sorted, {}, newestFirst);
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(a);
     var items: std.ArrayList(Item) = .empty;

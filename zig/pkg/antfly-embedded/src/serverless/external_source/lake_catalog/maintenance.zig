@@ -18,6 +18,7 @@
 //! The controller owns physical deletion and must coordinate the catalog's
 //! writers, external readers, and Antfly's shared durable snapshot-pin registry.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const types = @import("types.zig");
 const rest = @import("rest.zig");
 const storage = @import("objectstore");
@@ -98,7 +99,7 @@ pub const Controller = struct {
         var capability_response = try self.transport.request(a, .GET, capability_url, null, null, self.context);
         defer capability_response.deinit(a);
         if (capability_response.status != 200 or capability_response.body.len > 16384) return error.LakeVacuumCatalogCoordinationRequired;
-        const capabilities = try std.json.parseFromSliceLeaky(Capabilities, scratch, capability_response.body, .{ .ignore_unknown_fields = true });
+        const capabilities = try record_reader.parseFromSliceLeaky(Capabilities, scratch, capability_response.body, .{ .ignore_unknown_fields = true });
         try capabilities.validate(self.config, self.catalog.uri.?);
         const policy_bytes = try std.json.Stringify.valueAlloc(scratch, .{ .config = self.config, .catalog = self.catalog, .source_uri = source_uri, .table_uuid = table_uuid, .readers = readers, .policy = policy }, .{});
         const policy_hash = types.digestHex(policy_bytes);
@@ -112,7 +113,7 @@ pub const Controller = struct {
         defer if (saved) |*value| value.deinit(a);
         var intent: Intent = undefined;
         if (saved) |value| {
-            intent = try std.json.parseFromSliceLeaky(Intent, scratch, value.body, .{ .allocate = .alloc_always });
+            intent = try record_reader.parseFromSliceLeaky(Intent, scratch, value.body, .{ .allocate = .alloc_always });
             if (intent.version != 1 or !std.mem.eql(u8, intent.policy_hash, &policy_hash) or !std.mem.eql(u8, intent.request_hash, &types.digestHex(intent.body))) return error.LakeCommitIdReused;
         } else {
             const body = try std.json.Stringify.valueAlloc(scratch, .{ .protocol = @as(u8, 1), .provider = self.config.provider, .operation_id = policy.operation_id, .catalog = .{ .uri = self.catalog.uri, .namespace = self.catalog.namespace, .name = self.catalog.name, .warehouse = self.catalog.warehouse }, .source_uri = source_uri, .table_uuid = table_uuid, .expected_metadata_location = metadata_location, .protected_snapshots = protected, .reader_registry = readers, .policy = policy }, .{});
@@ -133,7 +134,7 @@ pub const Controller = struct {
         var response = try self.transport.request(a, .POST, url, intent.body, intent.request_hash, self.context);
         defer response.deinit(a);
         if ((response.status != 200 and response.status != 202) or response.body.len > 16384) return error.LakeMaintenanceProviderUnavailable;
-        const result = try std.json.parseFromSliceLeaky(Result, scratch, response.body, .{ .ignore_unknown_fields = true });
+        const result = try record_reader.parseFromSliceLeaky(Result, scratch, response.body, .{ .ignore_unknown_fields = true });
         if (result.protocol != 1 or result.provider != self.config.provider or !std.mem.eql(u8, result.operation_id, policy.operation_id) or !std.mem.eql(u8, result.request_hash, intent.request_hash) or !std.mem.eql(u8, result.table_uuid, table_uuid) or (result.state != .complete and result.deleted_objects != 0) or (policy.dry_run and result.deleted_objects != 0)) return error.InvalidLakeMaintenanceReceipt;
         if (result.state == .rejected) return error.LakeCommitConflict;
         // Response owns its strings after the scratch arena closes.

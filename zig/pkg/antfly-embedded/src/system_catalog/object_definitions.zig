@@ -17,6 +17,7 @@
 //! SQL and REST annotations use these same declarations. No catalog lookup,
 //! native mutation, object allocation or public-name resolution occurs here.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const objects = @import("object_annotations.zig");
 const A = std.mem.Allocator;
 const Json = std.json.Value;
@@ -59,7 +60,7 @@ pub const Owned = struct {
 fn declarationDigest(a: A, declarations: []const objects.Declaration) ![32]u8 {
     const order = try a.alloc(usize, declarations.len);
     for (order, 0..) |*entry, i| entry.* = i;
-    std.mem.sort(usize, order, declarations, struct {
+    stable_sort.sort(usize, order, declarations, struct {
         fn less(entries: []const objects.Declaration, left: usize, right: usize) bool {
             const lhs = entries[left].key;
             const rhs = entries[right].key;

@@ -18,6 +18,8 @@
 //! the deterministic result of applying the command. All records live in the
 //! primary store, so native snapshots carry the complete authority together.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 pub const index_key = "\x00\x00__metadata__:indexes";
 pub const enrichment_key = "\x00\x00__metadata__:enrichments";
 pub const resolver_key = "\x00\x00__metadata__:resolvers";
@@ -478,7 +480,7 @@ pub fn planDagActivationPublication(
         const declaration = while (try entries.next()) |entry| {
             if (entry.kind == 3 and std.mem.eql(u8, entry.name, target.index_name)) break entry;
         } else return error.InvalidArtifactCatalogCommand;
-        const config = std.json.parseFromSlice(struct {
+        const config = record_reader.parseFromSlice(struct {
             edge_types: []const struct { name: []const u8, topology: ?[]const u8 = null, field: ?[]const u8 = null },
         }, alloc, declaration.config, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -829,7 +831,7 @@ fn trackDagProjections(txn: anytype, added: []const PendingProjection) !void {
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const previous: []const PendingProjection = if (raw.len == 0) &.{} else try std.json.parseFromSliceLeaky([]const PendingProjection, a, raw, .{ .allocate = .alloc_always });
+    const previous: []const PendingProjection = if (raw.len == 0) &.{} else try record_reader.parseFromSliceLeaky([]const PendingProjection, a, raw, .{ .allocate = .alloc_always });
     var missing = std.StringHashMap(PendingProjection).init(a);
     for (previous) |item| try missing.put(item.name, item);
     for (added) |item| try missing.put(item.name, item);
@@ -854,7 +856,7 @@ fn trackDagProjections(txn: anytype, added: []const PendingProjection) !void {
         const entry = items.next().?;
         item.* = entry.value_ptr.*;
     }
-    std.mem.sort(PendingProjection, pending, {}, struct {
+    stable_sort.sort(PendingProjection, pending, {}, struct {
         fn less(_: void, lhs: PendingProjection, rhs: PendingProjection) bool {
             return std.mem.lessThan(u8, lhs.name, rhs.name);
         }
@@ -885,7 +887,7 @@ pub fn refresh(txn: anytype) !void {
 pub fn load(alloc: std.mem.Allocator, txn: anytype) !?std.json.Parsed(Ordered) {
     const raw = try get(txn, ordered_key);
     if (raw.len == 0) return null;
-    const parsed = std.json.parseFromSlice(Ordered, alloc, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Ordered, alloc, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.ArtifactCatalogCorrupt,
     };
@@ -1231,7 +1233,7 @@ pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]
             try result.append(scratch, .{ .id = id, .authority_namespace = authority_namespace });
         }
     }
-    std.mem.sort(BoundDagDomain, result.items, {}, struct {
+    stable_sort.sort(BoundDagDomain, result.items, {}, struct {
         fn less(_: void, left: BoundDagDomain, right: BoundDagDomain) bool {
             return std.mem.order(u8, &left.id, &right.id) == .lt;
         }

@@ -15,6 +15,8 @@
 
 //! Shared authenticated Cypher entry point for transports and SQL hosts.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const server_mod = @import("http_server.zig");
 const local = @import("antfly_local_sources");
@@ -313,7 +315,7 @@ const GraphSelection = struct {
 
     fn read(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, context: operation.RequestContext, name: []const u8) !GraphSelection {
         const bytes = try server.source.systemCatalog(a, context, .{ .read = .{ .kind = .graph, .name = name } });
-        const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{ .allocate = .alloc_always });
+        const state = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{ .allocate = .alloc_always });
         const record = state.find(.graph, 0, name) orelse return error.CatalogNotFound;
         const graph = try domain.graphForExecution(a, record);
         var targets: std.ArrayList(domain.Target) = .empty;
@@ -352,7 +354,7 @@ const GraphSelection = struct {
     fn resolve(self: GraphSelection, a: std.mem.Allocator, server: *server_mod.ApiHttpServer, context: operation.RequestContext, definitions: bool) !domain.ResolvedMany {
         const request = domain.ResolveMany{ .targets = self.targets, .expected_revision = self.revision, .include_source_epoch = true, .include_query_definitions = definitions };
         const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = request });
-        const result = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const result = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         try result.validateAuthority(a, request);
         try context.checkCatalogIncarnation(result.source_epoch);
         if (result.revision != self.revision or result.tables.len != self.targets.len) return error.CatalogGenerationChanged;
@@ -372,7 +374,7 @@ const GraphSelection = struct {
             id.* = table.id;
             std.crypto.hash.sha2.Sha256.hash(table.schema_json, schema, .{});
         }
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
         var count: usize = 0;
         for (ids) |id| {
             if (count != 0 and ids[count - 1] == id) continue;
@@ -621,13 +623,13 @@ pub const AuthorityChannel = struct {
         if (!try server_mod.resourcePermissionsCurrentlyAllowed(a, self.identity.*, checks.items)) return error.Forbidden;
         if (self.server.source.supports(.graph_authority_probe)) {
             const bytes = try self.server.source.systemCatalog(a, self.context, .{ .graph_authority = .{ .name = self.name, .graph_id = self.record_id } });
-            const reply = try std.json.parseFromSliceLeaky(@import("../system_catalog/server_call.zig").GraphAuthorityResult, a, bytes, .{});
+            const reply = try record_reader.parseFromSliceLeaky(@import("../system_catalog/server_call.zig").GraphAuthorityResult, a, bytes, .{});
             if (!reply.present) return error.CatalogGenerationChanged;
             self.last_authority_check = @import("antfly_platform").time.monotonicNs();
             return;
         }
         const bytes = try self.server.source.systemCatalog(a, self.context, .{ .read = .{ .kind = .graph, .name = self.name } });
-        const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{});
+        const state = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{});
         const record = state.find(.graph, 0, self.name) orelse return error.CatalogGenerationChanged;
         if (record.id != self.record_id) return error.CatalogGenerationChanged;
         self.last_authority_check = @import("antfly_platform").time.monotonicNs();
@@ -646,7 +648,7 @@ pub const AuthorityChannel = struct {
     pub fn invoke(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8) ![]u8 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try self.validateAuthority(true);
-        var request = try std.json.parseFromSlice(cypher.rpc.Request, a, body, .{});
+        var request = try record_reader.parseFromSlice(cypher.rpc.Request, a, body, .{});
         defer request.deinit();
         var prepared_body: ?[]u8 = null;
         defer if (prepared_body) |encoded| a.free(encoded);

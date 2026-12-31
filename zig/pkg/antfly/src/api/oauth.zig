@@ -16,6 +16,8 @@
 //! Direct OAuth access tokens. The caller owns a bounded request arena.
 //! Never use token fields for key discovery or accept gateway capabilities.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const max_token_bytes = @import("../oauth_limits.zig").max_token_bytes;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
@@ -42,7 +44,7 @@ pub const Config = struct {
     max_lifetime_seconds: i64 = 300,
 
     pub fn parse(a: Allocator, json: []const u8) !Config {
-        const cfg = try std.json.parseFromSliceLeaky(Config, a, json, .{});
+        const cfg = try record_reader.parseFromSliceLeaky(Config, a, json, .{});
         _ = try httpsAuthority(cfg.issuer);
         if (@as(u8, @intFromBool(cfg.jwks_file != null)) + @as(u8, @intFromBool(cfg.jwks_uri != null)) + @as(u8, @intFromBool(cfg.discovery)) != 1) return error.InvalidConfig;
         if (cfg.jwks_file) |file| if (!std.fs.path.isAbsolute(file) or cfg.jwks_ca_file != null or cfg.jwks_tls_key_exchange != null) return error.InvalidConfig;
@@ -124,7 +126,7 @@ const RoleIndex = struct {
             }
         }
         if (selected.items.len == 0) return error.Unauthorized;
-        if (managed) std.mem.sort(usize, selected.items, {}, std.sort.asc(usize));
+        if (managed) stable_sort.sort(usize, selected.items, {}, std.sort.asc(usize));
         const roles = try a.alloc([]const u8, selected.items.len);
         for (roles, selected.items) |*role, i| role.* = self.mappings[i].role;
         return roles;
@@ -144,7 +146,7 @@ fn httpsAuthority(url: []const u8) ![]const u8 {
 }
 
 fn readHeader(a: Allocator, compact: []const u8) !Header {
-    const header = try std.json.parseFromSliceLeaky(Header, a, try decode(a, compact), .{});
+    const header = try record_reader.parseFromSliceLeaky(Header, a, try decode(a, compact), .{});
     if (!eq(u8, header.alg, "RS256") or !std.ascii.eqlIgnoreCase(header.typ, "at+jwt") or header.kid.len == 0 or header.kid.len > 256) return error.Unauthorized;
     return header;
 }
@@ -166,7 +168,7 @@ fn selectKey(keys: []const CachedKey, kid: []const u8) ?VerificationKey {
 }
 fn keySet(a: Allocator, bytes: []const u8) ![]const CachedKey {
     if (bytes.len > max_keys_bytes) return error.InvalidKeySet;
-    const jwks = try std.json.parseFromSliceLeaky(struct { keys: []const Key }, a, bytes, .{ .ignore_unknown_fields = true });
+    const jwks = try record_reader.parseFromSliceLeaky(struct { keys: []const Key }, a, bytes, .{ .ignore_unknown_fields = true });
     if (jwks.keys.len > 256) return error.InvalidKeySet;
     const entries = try a.alloc(CachedKey, jwks.keys.len);
     var count: usize = 0;
@@ -190,7 +192,7 @@ fn download(a: Allocator, io: std.Io, c: Config, fetch: Fetch) ![]const CachedKe
     const uri = c.jwks_uri orelse blk: {
         const endpoint = try std.fmt.allocPrint(a, "{s}/.well-known/openid-configuration", .{std.mem.trimEnd(u8, c.issuer, "/")});
         const body = try fetch(a, io, endpoint, c.jwks_ca_file, tls);
-        const meta = try std.json.parseFromSliceLeaky(struct { issuer: []const u8, jwks_uri: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
+        const meta = try record_reader.parseFromSliceLeaky(struct { issuer: []const u8, jwks_uri: []const u8 }, a, body, .{ .ignore_unknown_fields = true });
         if (!eq(u8, meta.issuer, c.issuer) or !std.ascii.eqlIgnoreCase(try httpsAuthority(c.issuer), try httpsAuthority(meta.jwks_uri))) return error.InvalidDiscovery;
         break :blk meta.jwks_uri;
     };
@@ -292,7 +294,7 @@ pub const Verifier = struct {
 
     pub fn parse(a: Allocator, io: std.Io, raw: []const u8, fetch: Fetch) !Verifier {
         const array = std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \n\r\t"), "[");
-        const entries = if (array) try std.json.parseFromSliceLeaky([]const std.json.Value, a, raw, .{}) else &[_]std.json.Value{.null};
+        const entries = if (array) try record_reader.parseFromSliceLeaky([]const std.json.Value, a, raw, .{}) else &[_]std.json.Value{.null};
         if (entries.len == 0 or entries.len > 128) return error.InvalidConfig;
         const all = try a.alloc(Verifier, entries.len);
         var seen: std.StringHashMapUnmanaged(void) = .empty;

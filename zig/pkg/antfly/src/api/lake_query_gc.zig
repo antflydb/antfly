@@ -16,6 +16,7 @@
 //! Query-artifact maintenance owns its own durable store witness. Index GC
 //! may finish independently; all categories share one admitted work budget.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Store = @import("lake_index_store.zig").Store;
 const artifacts = @import("../serverless/artifacts/store.zig");
@@ -306,7 +307,7 @@ fn collectScopes(a: A, store: *Store, table: u64, domain: [32]u8, now: u64, budg
         else => return err,
     };
     defer if (previous) |*value| value.deinit(client.allocator);
-    var progress: ScopeProgress = if (previous) |value| std.json.parseFromSliceLeaky(ScopeProgress, scratch, value.body, .{ .ignore_unknown_fields = true }) catch .{} else .{};
+    var progress: ScopeProgress = if (previous) |value| record_reader.parseFromSliceLeaky(ScopeProgress, scratch, value.body, .{ .ignore_unknown_fields = true }) catch .{} else .{};
     if (progress.version != 1 or (if (progress.after_suffix) |suffix| suffix.len != 97 else false)) progress = .{};
     // A retirement proof must cover a sweep admitted after the writer horizon.
     // Legacy progress has no admission timestamp and replays conservatively.
@@ -395,7 +396,7 @@ pub fn collectRecords(a: A, store: *Store, table: u64, kind: []const u8, now: u6
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var progress: Progress = if (previous) |v| std.json.parseFromSliceLeaky(Progress, scratch, v.body, .{ .ignore_unknown_fields = true }) catch .{} else .{};
+    var progress: Progress = if (previous) |v| record_reader.parseFromSliceLeaky(Progress, scratch, v.body, .{ .ignore_unknown_fields = true }) catch .{} else .{};
     if (progress.version != 2 or (progress.cursor != null and progress.after_key != null) or (if (progress.after_key) |key| !std.mem.startsWith(u8, key, prefix) or key.len > 4096 else false)) progress = .{};
     // A retirement proof must cover a sweep admitted after the writer horizon.
     // Legacy progress has no admission timestamp and replays conservatively.

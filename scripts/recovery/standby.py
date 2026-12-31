@@ -22,9 +22,11 @@ import subprocess
 from pathlib import Path
 from time import monotonic
 
+from . import operation_control
 from .authority import digest_pinned
 from .evidence import remaining_seconds, string_set, unique_fields
 from .generations import current_generations
+from .native import run_command
 from .snapshots import snapshot_identities
 
 
@@ -207,7 +209,10 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None, admi
         if deadline is not None:
             command_deadline = min(command_deadline, deadline)
         try:
-            result = subprocess.run(
+            # The seven-field receipt has a fixed shape. Bound its pipe
+            # independently of archive size and poll the same read lease
+            # while waiting for a potentially large cold verification.
+            result = run_command(
                 [
                     str(executable[-1][0]),
                     "storage",
@@ -216,10 +221,15 @@ def verify_standby(pin, raw, antfly, observe, *, reports=None, mounts=None, admi
                     str(archive_pins[-1][0]),
                     row["checkpoint_sha256"],
                 ],
-                capture_output=True,
-                timeout=remaining_seconds(command_deadline),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                deadline=command_deadline,
+                memory_bytes=4 << 20,
+                report_limit=4096,
+                read_check=admit or operation_control.check,
             )
-        except subprocess.TimeoutExpired as exc:
+        except TimeoutError as exc:
             raise ValueError(f"standby verification timed out for {ref}") from exc
         remaining_seconds(command_deadline)
         if admit is not None:

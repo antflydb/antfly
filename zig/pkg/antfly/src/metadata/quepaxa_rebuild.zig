@@ -17,6 +17,7 @@
 //! application runs here. The caller isolates the two enrolled disks, a
 //! new empty disk and a fresh transport generation for the entire group.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const fs = @import("antfly_runtime_fs").fs_paths;
 const wal = @import("../storage/wal_runtime.zig");
 const qp = @import("quepaxa");
@@ -120,7 +121,7 @@ fn seed(a: Allocator, io: std.Io, stage: []const u8, node: u64, donor: *Host, an
 pub fn rebuild(a: Allocator, io: std.Io, file: []const u8, profile: Profile, node: u64, peers: anytype, root: []const u8, key: [32]u8, context: ?*anyopaque) !void {
     const bytes = try Dir.cwd().readFileAlloc(io, file, a, .limited(16384));
     defer a.free(bytes);
-    const parsed = try std.json.parseFromSlice(Plan, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Plan, a, bytes, .{});
     defer parsed.deinit();
     const plan = parsed.value;
     const next = profile.voter_generation orelse return error.InvalidArguments;

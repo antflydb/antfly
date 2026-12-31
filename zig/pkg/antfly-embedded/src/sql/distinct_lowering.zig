@@ -94,16 +94,17 @@ fn boundDomain(a: A, original: ast.Select, shape: describe.BoundStatement) ![]co
     const scope = table.binding_scope orelse table.scope orelse if (name.namespace) |namespace| catalog.Table.Scope{ .database = name.database orelse "", .namespace = namespace, .name = name.table, .revision = 0 } else null;
     for (result, 0..) |*output, index| {
         const column = if (index < table.columns.len) table.columns[index] else virtual[index - table.columns.len];
-        output.* = .{ .name = column.name, .internal = try std.fmt.allocPrint(a, "$distinct_binding_{d}", .{index}), .qualifier = name.table, .scope = scope, .type = column.type, .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = column.enum_view, .nullable = column.nullable, .visible = index < table.columns.len };
+        output.* = .{ .private_sources = @intFromBool(table.isManagedPrivateColumn(column)), .name = column.name, .internal = try std.fmt.allocPrint(a, "$distinct_binding_{d}", .{index}), .qualifier = name.table, .scope = scope, .type = column.type, .element_type = column.element_type, .numeric_modifier = column.numeric_modifier, .enum_view = column.enum_view, .nullable = column.nullable, .visible = index < table.columns.len };
     }
     return result;
 }
 
 const Liveness = struct {
     domain: []const relations.Column,
+    relation: ?*const relations.Bound,
     needed: []bool,
     pub fn column(self: *@This(), name: []const u8) !void {
-        const resolved = try relations.lookupColumn(self.domain, name);
+        const resolved = if (self.relation) |bound| try bound.lookupInput(name) else try relations.lookupColumn(self.domain, name);
         for (self.domain, self.needed) |item, *needed| if (std.mem.eql(u8, item.internal, resolved.internal)) {
             needed.* = true;
             return;
@@ -144,7 +145,7 @@ fn sameKey(domain: []const relations.Column, left: *const ast.Scalar, right: *co
     };
 }
 
-fn lowerOn(a: A, original: ast.Select, columns: []const describe.Column, domain: []const relations.Column) anyerror!ast.Select {
+fn lowerOn(a: A, original: ast.Select, columns: []const describe.Column, domain: []const relations.Column, relation: ?*const relations.Bound) anyerror!ast.Select {
     // DISTINCT ON follows SQL92 target-list alias/ordinal resolution, just like
     // a complete ORDER BY key. Nested expressions retain the source domain.
     var key_statement = original;
@@ -189,7 +190,7 @@ fn lowerOn(a: A, original: ast.Select, columns: []const describe.Column, domain:
     }
     const needed = try a.alloc(bool, domain.len);
     @memset(needed, false);
-    var liveness: Liveness = .{ .domain = domain, .needed = needed };
+    var liveness: Liveness = .{ .domain = domain, .relation = relation, .needed = needed };
     const outputs = if (original.columns.len == 0) &[_]ast.Projection{.{ .wildcard = true }} else original.columns;
     for (outputs) |projection| {
         if (projection.wildcard) {
@@ -275,12 +276,12 @@ pub fn lower(a: A, backend: catalog.Backend, compiled: *const compiler.Compiled,
     inner.scalar_cardinality_limit = false;
     var inspected = compiled.*;
     inspected.statement = .{ .select = inner };
-    const shape = try describe.bindInternal(a, backend, &inspected, parameters);
+    const shape = try describe.bindProjectionInput(a, backend, &inspected, parameters);
     const width = shape.columns.len;
     if (width == 0 or width > 1024) return error.SqlProgramLimitExceeded;
     const domain = try boundDomain(a, original, shape);
     const expanded = try expandedOutputs(a, original, domain);
-    if (keys.len != 0) return lowerOn(a, expanded, shape.columns, domain);
+    if (keys.len != 0) return lowerOn(a, expanded, shape.columns, domain, shape.relation);
     const outputs = try a.alloc(ast.Projection, width);
     const groups = try a.alloc(*const ast.Scalar, if (keys.len == 0) width else 0);
     for (shape.columns, outputs, 0..) |column, *projection, index| {

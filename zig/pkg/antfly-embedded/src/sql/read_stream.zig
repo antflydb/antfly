@@ -3059,6 +3059,8 @@ test "managed join stars omit protected operands and merged keys but retain expl
     for ([_][]const u8{
         "SELECT * FROM private_only a JOIN private_only b USING (notes)",
         "SELECT a.* FROM private_only a JOIN docs b ON a.notes = b.notes",
+        "SELECT * FROM (SELECT notes AS tag FROM docs) d",
+        "WITH d AS (SELECT octet_length(notes) AS derived_len FROM docs) SELECT d.* FROM d",
     }) |sql| {
         var compiled = try compiler.compile(a, sql, .{});
         defer compiled.deinit();
@@ -3067,6 +3069,10 @@ test "managed join stars omit protected operands and merged keys but retain expl
     const Case = struct { sql: []const u8, columns: []const []const u8 };
     for ([_]Case{
         .{ .sql = "SELECT * FROM docs a JOIN docs b ON a.notes = b.notes", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT d.* FROM (SELECT n,notes AS tag FROM docs) d", .columns = &.{"n"} },
+        .{ .sql = "SELECT d.* FROM (SELECT n,notes AS tag FROM docs ORDER BY n) d", .columns = &.{"n"} },
+        .{ .sql = "WITH d AS MATERIALIZED (SELECT n,octet_length(notes) AS derived_len FROM docs) SELECT * FROM d", .columns = &.{"n"} },
+        .{ .sql = "SELECT * FROM (SELECT n,count(notes) AS note_count FROM docs GROUP BY n) d", .columns = &.{"n"} },
         .{ .sql = "SELECT a.*, b.* FROM docs a JOIN docs b USING (notes)", .columns = &.{ "n", "n" } },
         .{ .sql = "SELECT * FROM docs a NATURAL JOIN docs b", .columns = &.{"n"} },
         .{ .sql = "SELECT * FROM labels a FULL JOIN docs b USING (notes)", .columns = &.{ "n", "n" } },
@@ -3092,6 +3098,28 @@ test "managed join stars omit protected operands and merged keys but retain expl
                 try std.testing.expectEqual(60 * 1024, cell.bytes().?.len);
             } else try std.testing.expect(cell.value == .integer);
         }
+    }
+    // The projected star has only n. The same expression is dead in the
+    // first plan and an unprojected sort key in the other two. If the live
+    // input is replaced by NULL, the order reverses and the wrong row wins.
+    for ([_][]const u8{ "n", "sort_value", "2" }) |order| {
+        const sql = try std.fmt.allocPrint(a, "SELECT d.* FROM (SELECT n,CASE WHEN octet_length(notes) > 0 THEN n ELSE -n END AS sort_value FROM docs ORDER BY {s} DESC LIMIT 1) d", .{order});
+        defer a.free(sql);
+        errdefer std.debug.print("failed SQL {s}\n", .{sql});
+        var compiled = try compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        const stream = (try Stream.open(a, backend, &compiled, &.{}, .{})).?;
+        defer stream.close();
+        var page = try stream.nextBatch(4);
+        defer page.deinit();
+        try std.testing.expectEqual(1, page.columns.len);
+        try std.testing.expectEqualStrings("n", page.columns[0].name);
+        try std.testing.expectEqual(1, page.values.len());
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const first = try page.values.cell(arena.allocator(), 0, 0);
+        try std.testing.expect(first.value == .integer);
+        try std.testing.expectEqual(1, first.value.integer);
     }
 }
 

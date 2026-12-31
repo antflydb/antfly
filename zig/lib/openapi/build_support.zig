@@ -21,6 +21,7 @@ pub const GenerateOptions = struct {
     spec: std.Build.LazyPath,
     package_name: []const u8,
     generate: []const u8,
+    decoder_module: ?[]const u8 = null,
     external_types_module: ?[]const u8 = null,
     import_mappings: []const [2][]const u8 = &.{},
     zig_type_mappings: []const [2][]const u8 = &.{},
@@ -48,6 +49,7 @@ pub fn addGeneratedDirectory(b: *std.Build, options: GenerateOptions) std.Build.
     codegen.addArg("--spec");
     codegen.addFileArg2(json_spec, .{ .make_absolute = true });
     codegen.addArgs(&.{ "--package", options.package_name, "--generate", options.generate });
+    if (options.decoder_module) |name| codegen.addArgs(&.{ "--decoder-module", name });
     if (options.external_types_module) |module_name|
         codegen.addArgs(&.{ "--external-types-module", module_name });
     for (options.import_mappings) |mapping| {

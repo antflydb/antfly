@@ -16,6 +16,7 @@
 //! One hidden parent-owner transaction remaps sealed source FK admission proof
 //! to the target incarnation. Imported proof keys are evidence, not authority.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const contract = @import("restore_staging_contract.zig");
 const admission = @import("relational/integrity/generation_admission.zig");
 const portable = @import("../portable_backup.zig");
@@ -74,7 +75,7 @@ pub fn verifyImportedProofSummary(
             .source_scope_digest = digest,
         });
     }
-    std.mem.sort(portable.SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
+    stable_sort.sort(portable.SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
         fn less(_: void, lhs: portable.SourceGenerationAdmissionSummaryEntry, rhs: portable.SourceGenerationAdmissionSummaryEntry) bool {
             const order = std.mem.order(u8, lhs.child_table_name, rhs.child_table_name);
             return order == .lt or (order == .eq and std.mem.order(u8, lhs.constraint_name, rhs.constraint_name) == .lt);

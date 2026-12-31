@@ -15,6 +15,7 @@
 
 //! Fenced native artifact-publication history reads.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const metadata = @import("../metadata/api.zig");
 pub const wire = local.storage_db_artifact_publication;
@@ -35,12 +36,12 @@ pub fn execute(port: ?Port, a: A, group: u64, table: []const u8, body: []const u
     try context.ensureActive();
     if (group == 0 or body.len > max_bytes or context.catalog_route_fence_json.len == 0 or context.catalog_route_fence_json.len > 16384)
         return error.InvalidCatalogRouteFence;
-    var decoded_fence = std.json.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{}) catch |err|
+    var decoded_fence = record_reader.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{}) catch |err|
         return if (err == error.OutOfMemory) err else error.InvalidCatalogRouteFence;
     defer decoded_fence.deinit();
     const fence = decoded_fence.value;
     if (group != fence.route.group_id) return error.InvalidCatalogRouteFence;
-    var parsed = std.json.parseFromSlice(wire.HistoryRead, a, body, .{}) catch |err|
+    var parsed = record_reader.parseFromSlice(wire.HistoryRead, a, body, .{}) catch |err|
         return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
     defer parsed.deinit();
     try validate(parsed.value, fence, table);

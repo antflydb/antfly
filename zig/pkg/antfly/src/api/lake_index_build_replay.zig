@@ -91,11 +91,7 @@ pub fn columnsForFamilies(a: A, out: A, table: local.common_topology_records.Tab
     const columns = try out.alloc([]const u8, names.count());
     var iterator = names.keyIterator();
     for (columns) |*column| column.* = try out.dupe(u8, iterator.next().?.*);
-    std.mem.sort([]const u8, columns, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sort(columns);
     return columns;
 }
 /// Sparse union owned by the publication planner. No archive-sized replay mask.

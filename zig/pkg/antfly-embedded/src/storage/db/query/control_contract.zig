@@ -384,6 +384,17 @@ pub fn singleSparseStatement(req: types.SearchRequest) bool {
         req.graph_query_transport == null;
 }
 
+/// A primary ranked text lane consumes postings independently of any
+/// filter text lookup. Use the normalized request for this decision.
+/// Match-all can be the sentinel for a direct or composed vector query.
+pub fn readsRankedRootText(req: types.SearchRequest) bool {
+    if (req.full_text_queries.len != 0) return false;
+    if (req.full_text != null) return true;
+    if (!isTextQuery(req.query)) return false;
+    if (searchRequestRequiresComposedSearch(req)) return !isDefaultMatchAll(req.query);
+    return req.dense == null and req.sparse == null;
+}
+
 pub fn requestBindsRootTextIndex(req: types.SearchRequest) bool {
     return req.full_text != null or
         req.filter_query_json.len > 0 or

@@ -2096,8 +2096,8 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
     try electReturnedRaftLeader(&returned, 0);
     try expectReturnedRaftReplay(&returned[0], command, canonical);
     for (returned[1..]) |*voter| {
-        const follower_receipts: antfly.raft.Host.ReturnedHistory = .{ .host = voter.managed.?.http_host.host, .group = group_id, .id = 11 };
-        try std.testing.expectError(error.NotLeader, follower_receipts.lookup());
+        const follower_history: antfly.raft.Host.ReturnedHistory = .{ .host = voter.managed.?.http_host.host, .group = group_id, .id = 11 };
+        try std.testing.expectError(error.NotLeader, follower_history.lookup());
         try std.testing.expectError(error.ProposalDropped, voter.managed.?.http_host.host.propose(group_id, command));
         try std.testing.expectError(error.NotLeader, voter.managed.?.http_host.host.proposeIdentified(group_id, .{
             .request_id = 11,

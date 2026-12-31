@@ -18,6 +18,7 @@
 const std = @import("std");
 const checkpoint_storage = @import("replication_checkpoint");
 const Published = @import("../storage/snapshot_files.zig").Published;
+const PendingTransfer = @import("../storage/retained_receipt.zig").PendingTransfer;
 const ReceiptPrefix = @import("results.zig").Results.SnapshotPrefix;
 const ReceiptEncoding = @import("results.zig").SnapshotEncoding;
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -92,9 +93,33 @@ pub const Snapshot = struct {
             try self.requirePrefix(header[0..length]);
         }
 
+        /// Chunk donors must apply the projection policy to the same
+        /// descriptor they send. Opening a pathname again after checking
+        /// its format could pair a protected offer with a different file.
+        pub fn openTransfer(self: NativePolicy, io: std.Io, dir: std.Io.Dir, name: []const u8) !TransferFile {
+            const published = try Published.openFile(io, dir, name, null, error.InvalidApplicationSnapshot);
+            errdefer published.file.close(io);
+            const transfer = try self.inspectTransfer(io, published.file);
+            try published.requireCurrent(io, dir);
+            return transfer;
+        }
+
+        pub fn inspectTransfer(self: NativePolicy, io: std.Io, file: std.Io.File) !TransferFile {
+            var prefix: [protected_native_magic.len]u8 = undefined;
+            if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.InvalidApplicationSnapshot;
+            const protected = std.mem.eql(u8, &prefix, protected_native_magic);
+            try self.check(protected);
+            if (!protected) return .{ .file = file };
+            const length = try file.length(io);
+            var tag: [tag_len]u8 = undefined;
+            if (length <= header_len + tag.len or try file.readPositionalAll(io, &tag, length - tag.len) != tag.len)
+                return error.InvalidApplicationSnapshot;
+            return .{ .file = file, .pending = PendingTransfer.offered(tag, length) };
+        }
+
         pub fn openFile(self: NativePolicy, io: std.Io, file: std.Io.File, key: [32]u8, incarnation: ?[32]u8, limit: usize) !NativeFile {
             const verified = try Snapshot.openNativeFile(io, file, key, incarnation, limit);
-            try self.check(verified.protected_native);
+            try self.check(verified.pending != null);
             return verified;
         }
 
@@ -349,12 +374,34 @@ pub const Snapshot = struct {
         };
     }
 
+    /// File and public transfer state share the same lifetime, including
+    /// when a voter continues to serve an unlinked predecessor. The trailer
+    /// is an opaque transfer ID. Only openFile authenticates its contents.
+    pub const TransferFile = struct {
+        file: std.Io.File,
+        pending: ?PendingTransfer = null,
+
+        pub fn requireTrailer(self: TransferFile, length: u64, trailer: [tag_len]u8) !void {
+            const offered = self.pending orelse return;
+            if (offered.total != length or !std.mem.eql(u8, &offered.image_id, &trailer)) return error.InvalidApplicationSnapshot;
+        }
+
+        pub fn requireImage(self: TransferFile, bytes: []const u8) !void {
+            if (self.pending == null) return;
+            if (bytes.len < tag_len) return error.InvalidApplicationSnapshot;
+            try self.requireTrailer(bytes.len, bytes[bytes.len - tag_len ..][0..tag_len].*);
+        }
+    };
+
     pub const NativeFile = struct {
         cut: Cut,
         tag: [tag_len]u8,
         length: usize,
         native_offset: usize,
         protected_native: bool,
+        /// The outer MAC confirms which package is present. Only the
+        /// projection's transfer authority can resolve its nested keys.
+        pending: ?PendingTransfer,
         results_offset: usize,
         results_len: usize,
         results_encoding: ReceiptEncoding,
@@ -399,6 +446,7 @@ pub const Snapshot = struct {
             .length = @intCast(length),
             .native_offset = layout.native_at,
             .protected_native = layout.format == .protected_native,
+            .pending = if (layout.format == .protected_native) try PendingTransfer.contiguous(tag, length, length, length) else null,
             .results_offset = layout.results_at,
             .results_len = layout.tag_at - layout.results_at,
             .results_encoding = layout.results_encoding,
@@ -552,9 +600,26 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
         try policy.requirePrefix(bytes);
         try Snapshot.writeNativeFile(policy, io, file, cut, artifact, receipts, key, incarnation, limit);
         try policy.requireSource(io, tmp.dir, "package");
+        {
+            const offer = try policy.openTransfer(io, tmp.dir, "package");
+            defer offer.file.close(io);
+            try std.testing.expectEqual(format == .protected_native, offer.pending != null);
+            try offer.requireImage(bytes);
+            if (offer.pending) |pending| {
+                try std.testing.expect(pending.confirmed == null);
+                try std.testing.expectEqual(package.tag, pending.image_id);
+                var wrong = package.tag;
+                wrong[0] ^= 1;
+                try std.testing.expectError(error.InvalidApplicationSnapshot, offer.requireTrailer(bytes.len, wrong));
+                try std.testing.expectError(error.InvalidApplicationSnapshot, offer.requireImage(bytes[1..]));
+            } else {
+                try std.testing.expectError(error.InvalidApplicationSnapshot, required.openTransfer(io, tmp.dir, "package"));
+            }
+        }
         if (format == .protected_native and @import("builtin").os.tag != .windows) {
             try tmp.dir.symLink(io, "package", "package-alias", .{});
             try std.testing.expectError(error.InvalidApplicationSnapshot, required.requireSource(io, tmp.dir, "package-alias"));
+            try std.testing.expectError(error.InvalidApplicationSnapshot, required.openTransfer(io, tmp.dir, "package-alias"));
         }
         if (format == .native) try std.testing.expectError(error.InvalidApplicationSnapshot, required.requireSource(io, tmp.dir, "package"));
         const stored = try policy.openFile(io, file, key, incarnation, limit);
@@ -582,6 +647,12 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
         try std.testing.expectEqual(package.tag, stored.tag);
         try std.testing.expectEqual(ReceiptEncoding.outcomes, stored.results_encoding);
         try std.testing.expectEqual(package.images.protected_native, stored.protected_native);
+        try std.testing.expectEqual(stored.protected_native, stored.pending != null);
+        if (stored.pending) |pending| {
+            try std.testing.expectEqual(.quepaxa, pending.source);
+            try std.testing.expectEqual(package.tag, pending.image_id);
+            try std.testing.expectEqual(stored.length, pending.confirmed.?);
+        }
         try std.testing.expectEqualSlices(u8, receipt_bytes, bytes[stored.results_offset..][0..stored.results_len]);
         if (format == .native) continue;
         try std.testing.expect(std.mem.indexOf(u8, bytes, plaintext) == null);

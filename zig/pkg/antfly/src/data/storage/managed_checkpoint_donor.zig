@@ -17,6 +17,7 @@
 //! the replica owner lock, including all senders, retries and final cleanup.
 //! A local receipt is never evidence of membership or permission to install.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const change = @import("../../metadata/managed_checkpoint_change.zig");
 const successor = @import("../../metadata/managed_checkpoint_successor.zig");
@@ -312,7 +313,7 @@ fn readReceipt(a: A, io: std.Io, child: Dir, authority: wire.Authority, name: []
     var key: [224]u8 = undefined;
     var clear = try record.open(a, authority.provider, try receiptIdentity(authority, name, &key), receipt);
     defer clear.deinit(a);
-    const parsed = try std.json.parseFromSlice(successor.Seal, a, clear.bytes, .{});
+    const parsed = try record_reader.parseFromSlice(successor.Seal, a, clear.bytes, .{});
     defer parsed.deinit();
     return parsed.value;
 }

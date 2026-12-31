@@ -28,6 +28,15 @@ pub const witness_text_len = proof_text.Encoder.calcSize(@sizeOf(Witness));
 // pages fixed-width, and avoid encoding a decimal array per signature.
 const proof_text = std.base64.standard_no_pad;
 
+// A version-tolerant outer record must not make a proof or verifier
+// ambiguous. Preserve the caller's allocation policy and token limits.
+fn proofOptions(options: std.json.ParseOptions) std.json.ParseOptions {
+    var strict = options;
+    strict.ignore_unknown_fields = false;
+    strict.duplicate_field_behavior = .@"error";
+    return strict;
+}
+
 const JsonText = struct {
     text: []const u8,
 
@@ -62,8 +71,14 @@ pub const StatementPin = struct {
     }
 
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !StatementPin {
-        const fields = try std.json.innerParse(struct { classical: JsonText, pq_id: JsonText }, a, source, options);
-        return .{ .classical = try fields.classical.decode(32), .pq_id = try fields.pq_id.decode(32) };
+        const fields = try std.json.innerParse(struct { classical: JsonText, pq_id: JsonText }, a, source, proofOptions(options));
+        const pin = StatementPin{ .classical = try fields.classical.decode(32), .pq_id = try fields.pq_id.decode(32) };
+        if (!pin.complete()) return error.UnexpectedToken;
+        return pin;
+    }
+
+    pub fn complete(self: StatementPin) bool {
+        return !std.mem.allEqual(u8, &self.classical, 0) and !std.mem.allEqual(u8, &self.pq_id, 0);
     }
 
     pub fn write(self: StatementPin, out: *[wire_len]u8) void {
@@ -132,7 +147,7 @@ pub const Seal = struct {
             classical: JsonText,
             digest: JsonText,
             witness: ?JsonText = null,
-        }, a, source, options);
+        }, a, source, proofOptions(options));
         var result: Seal = .{ .classical = try fields.classical.decode(64), .digest = try fields.digest.decode(32) };
         if (fields.witness) |evidence| {
             const witness = try evidence.decode(@sizeOf(Witness));
@@ -183,6 +198,7 @@ pub const Seal = struct {
 
     pub fn verify(self: *const Seal, comptime family: detached.Family, key: StatementPin, payload: [32]u8) !void {
         comptime checkFamily(family);
+        if (!key.complete()) return error.InvalidTimelineOwner;
         const bytes = try self.requireWitness();
         var proof: ConsensusProof = .{
             .signature = self.classical,

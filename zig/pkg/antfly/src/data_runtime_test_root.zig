@@ -1275,6 +1275,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
     } };
     var version: ?u64 = null;
     var successor_cut: ?qp.membership.Anchor = null;
+    var retained_statement: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = null;
     // Only the test keeps this stale handle. The recovering owner must
     // derive the floor, membership and applied prefix from its own state.
     var before_restart: ?mounted.TableHost.BaselineCut = null;
@@ -1642,6 +1643,16 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 .metadata_incarnation = binding.metadata_incarnation,
             };
             defer successor_host.deinit();
+            // Keep a distinct local route for the surviving statement owner.
+            // Only the first pass witnesses the ordered handoff in process.
+            var survivor = mounted.TableHost{
+                .alloc = a,
+                .io = std.testing.io,
+                .node = cfg.node,
+                .metadata_group = successor_host.metadata_group,
+                .metadata_incarnation = successor_host.metadata_incarnation,
+            };
+            defer survivor.deinit();
             const plan: @import("metadata/quepaxa_successor_plan.zig").Plan = .{
                 .metadata_group = successor_host.metadata_group,
                 .metadata_incarnation = successor_host.metadata_incarnation,
@@ -1676,9 +1687,25 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                     .config = peer.config,
                 };
                 var rng = std.Random.DefaultPrng.init(83);
+                try dir.dir.createDir(std.testing.io, "statement-before-83", .default_dir);
+                const statement_dir = try dir.dir.openDir(std.testing.io, "statement-before-83", .{});
+                defer statement_dir.close(std.testing.io);
+                var statement_machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+                var statement_sink = try sm.QuePaxaCheckpointedApply.open(std.testing.io, statement_dir, &old_log, statement_machine.stateMachine(), .create);
+                defer statement_sink.deinit();
+                var predecessor_mount = mounted.Mount(SuccessorPeer, sm.QuePaxaCheckpointedApply){ .binding = successor_options.binding, .peer = &old, .sink = &statement_sink, .apply = &apply };
+                const mounted_before = try survivor.mount(&predecessor_mount);
+                var active_before = true;
+                defer if (active_before) mounted_before.unmount() catch unreachable;
                 try std.testing.expectEqual(1, try old.submit(983, "", rng.random(), 32));
+                try old.applyThrough(1, &statement_sink, 1);
+                const original_reads = survivor.readSafetyBarrier();
+                retained_statement = try original_reads.vtable.capture_frozen.?(original_reads.ptr, successor_group);
+                try original_reads.vtable.validate_frozen.?(original_reads.ptr, successor_group, retained_statement.?, null, .none);
                 const last = try old.reconfigurePlanned(&cfg.members, try plan.digest(), rng.random(), 32);
                 successor_cut = .{ .index = last, .hash = try old_log.prefixHash(last) };
+                try mounted_before.unmountSealed(old_config, successor_cut.?);
+                active_before = false;
                 const registered = try peer_routes.mount(&old);
                 defer registered.unmount() catch unreachable;
                 const donor: SuccessorPeer.HandoffClient = .{
@@ -1804,6 +1831,45 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             try std.testing.expect(successor_host.groups.contains(successor_group));
             try std.testing.expect(peer_routes.entries.contains(successor_route));
             try std.testing.expectError(error.ReplicaAlreadyOpen, successor.publishServing(&peer_routes));
+            const historical = retained_statement.?;
+            try std.testing.expectError(error.SqlRelationOwnerChanged, successor_host.validateRetainedStatement(successor_group, historical, null, .none));
+            {
+                const resumed = try survivor.mount(&successor.mount);
+                defer resumed.unmount() catch unreachable;
+                const reads = survivor.readSafetyBarrier();
+                try std.testing.expectError(error.SqlRelationOwnerChanged, reads.validateRetainedProof(successor_group, historical, null, .none));
+                try std.testing.expectError(error.ReadUnavailable, reads.vtable.validate_frozen.?(reads.ptr, successor_group, historical, null, .none));
+                try std.testing.expectError(error.SqlRelationOwnerChanged, reads.vtable.published_prefix.?(reads.ptr, successor_group, historical));
+                if (pass == 0) {
+                    try survivor.validateRetainedStatement(successor_group, historical, null, .none);
+                    for (0..6) |fault| {
+                        var invalid_cut = historical;
+                        switch (fault) {
+                            0 => invalid_cut.quepaxa.?.prefix[0] ^= 1,
+                            1 => invalid_cut.quepaxa.?.mount_generation +%= 2,
+                            2 => invalid_cut.quepaxa.?.configuration += 1,
+                            3 => invalid_cut.quepaxa.?.incarnation[0] ^= 1,
+                            4 => invalid_cut.applied_index = 0,
+                            else => invalid_cut.applied_index = successor_cut.?.index,
+                        }
+                        try std.testing.expectError(error.SqlRelationOwnerChanged, survivor.validateRetainedStatement(successor_group, invalid_cut, null, .none));
+                    }
+                    var bad_seal = successor_cut.?;
+                    bad_seal.hash[0] ^= 1;
+                    var check_rng = std.Random.DefaultPrng.init(84);
+                    try std.testing.expectError(error.SqlRelationOwnerChanged, successor.peer.validateRetainedPrefixAt(&successor.checkpoint, .{
+                        .index = historical.applied_index,
+                        .hash = historical.quepaxa.?.prefix,
+                    }, bad_seal, check_rng.random(), 1, 64));
+                } else try std.testing.expectError(error.SqlRelationOwnerChanged, survivor.validateRetainedStatement(successor_group, historical, null, .none));
+            }
+            {
+                // An ordinary reopen of exactly the same successor log has
+                // no authority to inherit the predecessor's reader again.
+                const reopened = try survivor.mount(&successor.mount);
+                defer reopened.unmount() catch unreachable;
+                try std.testing.expectError(error.SqlRelationOwnerChanged, survivor.validateRetainedStatement(successor_group, historical, null, .none));
+            }
             if (pass == 0) {
                 try dir.dir.access(std.testing.io, "quepaxa-data-admitted-83-epoch-2", .{});
                 const lost_root = try std.fs.path.join(a, &.{ root, "lost-successor-83" });

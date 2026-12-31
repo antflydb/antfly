@@ -136,6 +136,22 @@ MANAGED_CIPHERS = tuple(
 )
 
 
+def require_no_checkpoint_pins(row, fmt):
+    """A directory receipt describes the current envelope only.
+
+    An in-flight checkpoint may still own its predecessor after rewrap.
+    Wait for all pins to drain and collect fresh evidence. The native writer
+    omits an empty set, and an explicit empty array is also unambiguous.
+    """
+    if "pinned_checkpoints" not in row:
+        return
+    pins = row["pinned_checkpoints"]
+    if fmt != "directory_key" or not isinstance(pins, list):
+        raise ValueError("invalid pinned checkpoint inventory")
+    if pins:
+        raise ValueError("directory still has pinned checkpoints")
+
+
 def managed_suites(row, role, check_ciphers, *, flat=False):
     suites = set()
     for nested, field in PRIMARY_CIPHERS[role].items():
@@ -449,6 +465,7 @@ class EnvelopeDependency:
     @staticmethod
     def check_replica_policy(row, path, *, owner=None):
         """Match enrollment to an independently constructed replica directory."""
+        require_no_checkpoint_pins(row, "directory_key")
         if (
             row.get("index_format") not in ("primary", "graph")
             or row.get("required_wal_cipher") != "aes256-gcm"
@@ -495,6 +512,7 @@ class EnvelopeDependency:
     def retained_directory_policy(cls, row, *, path="", owner=None, required=False):
         """An older key-only audit may omit both settings, never just one."""
         if not required and not any(field in row for field in DIRECTORY_POLICY_FIELDS):
+            require_no_checkpoint_pins(row, "directory_key")
             return None
         return cls.check_directory_policy(row, path=path, owner=owner)
 
@@ -1042,6 +1060,7 @@ _DIRECTORY_RECOVERY_FIELDS = frozenset(
 
 def check_nested_dependencies(fmt, row):
     """Reject nested key claims that the selected artifact decoder would skip."""
+    require_no_checkpoint_pins(row, fmt)
     if fmt != "directory_key" and not _DIRECTORY_RECOVERY_FIELDS.isdisjoint(row):
         raise ValueError("unexpected directory recovery evidence")
     if fmt != NATIVE_RETURN_BUNDLE_FORMAT and "transfer" in row:

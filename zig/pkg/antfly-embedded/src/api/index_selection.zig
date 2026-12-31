@@ -20,6 +20,7 @@
 //! relation a request reads depending on which indexes happen to exist.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -176,7 +177,7 @@ pub fn bindRequest(alloc: A, scratch: A, indexes_json: []const u8, body: []const
 pub fn mentionsAuto(a: A, body: []const u8) !bool {
     if (std.mem.indexOf(u8, body, auto_index) == null) return false;
     const Header = struct { indexes: ?[]const []const u8 = null };
-    const parsed = std.json.parseFromSlice(Header, a, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Header, a, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };

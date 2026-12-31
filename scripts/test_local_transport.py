@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -76,6 +77,8 @@ MANAGED_SQL_GRANTS = {
         "leader-failover",
         "mixed-mapping-grants",
         "composite-mapping-grants",
+        "set-projection-grants",
+        "shared-projection-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",
@@ -342,17 +345,18 @@ def migration_evidence(name):
     if mode == "relational":
         index = "by_body"
     generation = f"restored-{mode}"
+    successor = hashlib.sha256(f"successor/{name}".encode()).hexdigest()
     steps = dict(
         backup=dict(
-            sha256="8" * 64,
+            sha256=successor,
             cipher="aes256-gcm",
             wrapping_key_id="archive" if standby else "recovery",
         ),
         archive_handoff=dict(
             operation="rotate" if mode == "relational" else "rewrap",
             data_key_rotated=mode == "relational",
-            source_sha256="9" * 64,
-            destination_sha256="8" * 64,
+            source_sha256=hashlib.sha256(f"source/{name}".encode()).hexdigest(),
+            destination_sha256=successor,
             successor_only=True,
             source_retained=True,
             key_retirement_authorized=False,
@@ -374,7 +378,7 @@ def migration_evidence(name):
                 encrypted_volume=True,
                 metadata_verified=True,
             ),
-            journals=dict(files=3, encrypted_volume=True),
+            journals=dict(files=5, encrypted_volume=True),
             checkpoints=dict(generation=generation, sha256="a" * 64, size_bytes=821),
             artifacts=dict(
                 authenticated=True,
@@ -420,10 +424,12 @@ def migration_evidence(name):
                 standby_scope_id="d" * 32,
                 wrong_keys_rejected=True,
             ),
-            retained=dict(dependencies=4, key_reference="metadata"),
+            retained=dict(dependencies=8, key_reference="metadata"),
             archives=dict(generation=generation, sha256="a" * 64, copies=2),
             retirement=dict(
                 status="retirement_dependency",
+                live_key_reference="metadata-primary-live",
+                live_key_status="verified_clear",
                 live_stores_rewrapped=2,
                 retained_seeds=2,
                 omitted_seeds_rejected=True,
@@ -490,7 +496,59 @@ def migration_evidence(name):
                 plan_blake3="d" * 64, revision=3, groups=3, assignments=9
             )
             steps["retained"]["dependencies"] = 13
-    return dict(version=2, backend=backend, mode=mode, observations=steps)
+
+    def reader(step, **observed):
+        steps[step] = dict(
+            scope=f"{backend}-{mode}/{step}",
+            backup_sha256=steps["backup"]["sha256"],
+            **observed,
+        )
+
+    if standby:
+        for step in ("reader_replay", "reader_rewrap"):
+            reader(
+                step,
+                lsn=5,
+                page_sha256="1" * 64,
+                resumed_rows=2,
+                expected_sha256="2" * 64,
+                resumed_sha256="2" * 64,
+            )
+        reader(
+            "reader_fencing",
+            page_sha256="1" * 64,
+            former_status=503,
+            promoted_status=409,
+            switch_lsn=6,
+            fence_sha256="b" * 64,
+        )
+    else:
+        reader(
+            "reader_rewrap",
+            gateway=5,
+            receiver=4,
+            before_rows=4,
+            fresh_rows=4,
+            rewritten_rows=1,
+            before_sha256="1" * 64,
+            retained_sha256="1" * 64,
+            fresh_sha256="2" * 64,
+            released_sha256="2" * 64,
+        )
+        reader(
+            "reader_rejoin",
+            gateway=4,
+            receiver=7,
+            before_rows=5,
+            fresh_rows=8,
+            rewritten_rows=1,
+            before_sha256="3" * 64,
+            retained_sha256="3" * 64,
+            fresh_sha256="4" * 64,
+            released_sha256="4" * 64,
+            baseline_sha256="2" * 64,
+        )
+    return dict(version=3, backend=backend, mode=mode, observations=steps)
 
 
 def takeover_evidence(name):
@@ -632,7 +690,9 @@ def results(path, names, *, volume=False):
             )
         if volume:
             marker = "encrypted_checkpoint_volume"
-            if name in local.ARCHIVE_REMOUNT_CASES:
+            if name in local.migration.NODES:
+                marker = "encrypted_migration_remount"
+            elif name in local.ARCHIVE_REMOUNT_CASES:
                 marker = "encrypted_archive_destination_remount"
             elif name == f"test_standby.py::{local.STANDBY_METADATA_CASE}":
                 marker = "encrypted_standby_metadata_key_remount"
@@ -1490,6 +1550,18 @@ def test_partial_inventory_requires_the_same_case_receipts(tmp_path, focus, mark
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError):
         local.verify_results(path, matrix, require_volume=mounted)
+
+
+def test_peer_matrices_require_both_strict_data_raft_trust_domains():
+    for focus in (local.PEER_FOCUS, local.PEER_DISK_FOCUS):
+        assert {
+            case
+            for case in local.expected_cases(local.FOCUSED[focus])
+            if "::test_data_raft_requires_post_quantum_tls[" in case
+        } == {
+            f"test_post_quantum_ingress.py::test_data_raft_requires_post_quantum_tls[{issuer}]"
+            for issuer in ("isolated-data-issuer", "full-cluster")
+        }
 
 
 @pytest.mark.parametrize(
@@ -3373,6 +3445,7 @@ def volume_evidence(case):
                 "encrypted_archive_destination_remount",
                 "encrypted_standby_verifier_remount",
                 "encrypted_standby_metadata_key_remount",
+                "encrypted_migration_remount",
             }:
                 return properties, marker
     raise AssertionError("missing volume fixture")
@@ -3553,6 +3626,21 @@ def test_standby_seed_needs_its_own_metadata_key_remount(tmp_path):
         local.verify_results(path, matrix, require_volume=True)
 
 
+@pytest.mark.parametrize("name", sorted(local.migration.NODES))
+def test_selected_migration_requires_a_cold_remount(tmp_path, name):
+    path = tmp_path / "migration.xml"
+    matrix = local.FOCUSED[local.migration.FOCUS]
+    suite = results(path, [name], volume=True)
+    passed, _ = local.verify_results(path, matrix, selection=[name])
+    assert set(passed) == {name}
+    _, marker = volume_evidence(suite[0])
+    assert marker.get("name") == "encrypted_migration_remount"
+    marker.set("name", "encrypted_checkpoint_volume")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, selection=[name])
+
+
 @pytest.mark.parametrize(
     "change",
     ["checkpoint-only", "unverified", "duplicate", "conflicting", "other-archive"],
@@ -3564,14 +3652,14 @@ def test_standby_seed_needs_its_own_metadata_key_remount(tmp_path):
         local.TRANSFER_UPGRADE_FOCUS,
         local.STANDBY_FOCUS,
         local.STANDBY_UPGRADE_FOCUS,
+        local.migration.FOCUS,
     ],
 )
 def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[focus]
     suite = results(path, local.expected_cases(matrix), volume=True)
-    properties = suite[0].find("properties")
-    marker = properties.find("property")
+    properties, marker = volume_evidence(suite[0])
     if change == "checkpoint-only":
         marker.set("name", "encrypted_checkpoint_volume")
     elif change == "other-archive":
@@ -4538,6 +4626,68 @@ def test_encryption_contract_matches_current_writers_and_released_backends():
 
 
 @pytest.mark.parametrize("node", sorted(local.migration.NODES))
+def test_encryption_contract_binds_every_public_reader_transition(node):
+    report = migration_evidence(node)
+    backend, _ = local.migration.NODES[node]
+    standby = backend == "hot_standby"
+    steps = {"reader_rewrap"} | (
+        {"reader_replay", "reader_fencing"} if standby else {"reader_rejoin"}
+    )
+    observations = report["observations"]
+    assert steps == {key for key in observations if key.startswith("reader_")}
+    assert local.migration.validate(node, report) == report
+    with pytest.raises(ValueError):
+        local.migration.validate(node, report | {"version": 2})
+
+    def reject(step, fields):
+        altered = report | {"observations": observations | {step: fields}}
+        with pytest.raises(ValueError):
+            local.migration.validate(node, altered)
+
+    for step in steps:
+        valid = observations[step]
+        reject(step, valid | {"remote_snapshot": "forbidden"})
+        reject(step, valid | {"backup_sha256": "f" * 64})
+        for name, value in valid.items():
+            missing = valid.copy()
+            del missing[name]
+            reject(step, missing)
+            if type(value) is int:
+                reject(step, valid | {name: True})
+                reject(step, valid | {name: float(value)})
+                reject(step, valid | {name: value + 1})
+            elif name.endswith("_sha256"):
+                reject(step, valid | {name: "0" * 64})
+                reject(step, valid | {name: "e" * 64})
+        for other in local.migration.NODES:
+            if other != node:
+                source = migration_evidence(other)["observations"]
+                if step in source:
+                    reject(step, source[step])
+    if standby:
+        # Two internally consistent page reads must still use the original
+        # token and tail, with the same token rejected after promotion.
+        resumed = observations["reader_rewrap"]
+        reject("reader_replay", resumed)
+        reject(
+            "reader_rewrap",
+            resumed | {"expected_sha256": "a" * 64, "resumed_sha256": "a" * 64},
+        )
+    else:
+        for step in steps:
+            cut = observations[step]
+            # A stale read after release cannot validate a successful switch.
+            reject(
+                step,
+                cut
+                | {
+                    "fresh_sha256": cut["before_sha256"],
+                    "released_sha256": cut["before_sha256"],
+                },
+            )
+
+
+@pytest.mark.parametrize("node", sorted(local.migration.NODES))
 def test_encryption_contract_binds_key_action_to_archive_and_mode(node):
     for field in ("operation", "data_key_rotated"):
         report = migration_evidence(node)
@@ -4548,6 +4698,35 @@ def test_encryption_contract_binds_key_action_to_archive_and_mode(node):
             handoff[field] = not handoff[field]
         with pytest.raises(ValueError, match=f"archive_handoff.{field}"):
             local.migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", sorted(local.migration.NODES))
+def test_encryption_contract_requires_an_independent_archive_successor(node):
+    report = migration_evidence(node)
+    handoff = report["observations"]["archive_handoff"]
+    handoff["source_sha256"] = handoff["destination_sha256"]
+    with pytest.raises(ValueError):
+        local.migration.validate(node, report)
+
+
+def test_focused_migration_reports_reject_reused_archive_across_selected_cases(
+    tmp_path,
+):
+    matrix = local.FOCUSED[local.migration.FOCUS]
+    path = tmp_path / "results.xml"
+    nodes = sorted(local.migration.NODES)[::2]
+    suite = results(path, nodes, volume=True)
+    local.verify_results(path, matrix, selection=nodes)
+    props = suite.findall(".//property[@name='encryption_migration']")
+    prior = json.loads(props[0].get("value"))
+    second = json.loads(props[1].get("value"))
+    second["observations"]["archive_handoff"]["source_sha256"] = prior["observations"][
+        "backup"
+    ]["sha256"]
+    props[1].set("value", json.dumps(second))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="reused migration archive"):
+        local.verify_results(path, matrix, selection=nodes)
 
 
 @pytest.mark.parametrize("node", sorted(local.migration.NODES))
@@ -4589,7 +4768,6 @@ def test_encryption_contract_requires_every_matching_capability(node, tmp_path):
         ("archive_handoff", "operation", "copy"),
         ("archive_handoff", "data_key_rotated", 1),
         ("archive_handoff", "destination_sha256", "7" * 64),
-        ("archive_handoff", "source_sha256", "8" * 64),
         ("archive_handoff", "successor_only", False),
         ("archive_handoff", "source_retained", False),
         ("archive_handoff", "key_retirement_authorized", True),
@@ -4636,6 +4814,8 @@ def test_encryption_contract_requires_every_matching_capability(node, tmp_path):
         ("promotion", "epoch", 2),
         ("archives", "sha256", "e" * 64),
         ("retirement", "omitted_seeds_rejected", False),
+        ("retirement", "live_key_reference", "metadata"),
+        ("retirement", "live_key_status", "retirement_dependency"),
         ("restart", "durable_lsn", 5),
     ],
 )
@@ -5592,13 +5772,210 @@ def test_separate_client_cannot_qualify_other_channels(tools, monkeypatch):
         local.qualify_focused(tools[0], local.PEER_FOCUS, client_binary=tools[1])
 
 
+_RAFT_SCALE = {
+    "ranges": 4096,
+    "pages": 64,
+    "largest_page_bytes": 462073,
+    "compact_bytes": 1278064,
+    "partial_snapshot_bytes": 32014455,
+    "issuers": 3,
+    "prepare_wire_bytes": 1041867,
+    "page_wire_bytes": 462083,
+    "activation_wire_bytes": 1278074,
+}
+_ACTIVATION_SCALE = {
+    "raft": _RAFT_SCALE,
+    "quepaxa": {
+        **_RAFT_SCALE,
+        "partial_snapshot_bytes": 37908503,
+        "prepare_wire_bytes": 1792801,
+    },
+}
+
+
+def _scale_line(backend):
+    return f"paged activation backend={backend} " + " ".join(
+        f"{key}={value}" for key, value in _ACTIVATION_SCALE[backend].items()
+    )
+
+
 def _engine_results():
     from recovery import encryption_qualification as gate
 
+    scales = {test: _scale_line(backend) for backend, test in gate.PROOF_TESTS.items()}
     return {
-        name: f"1/1 fixture.test.{name}...\nwarning: owner shutting down\nOK\n"
-        for name in (*gate.READER_TESTS.values(), gate.PROOF_TEST, *gate.STORAGE_TESTS)
+        name: (
+            f"1/1 fixture.test.{name}..."
+            + scales.get(name, "")
+            + "\nwarning: owner shutting down\nOK\n"
+        )
+        for name in (
+            *gate.READER_TESTS.values(),
+            *scales,
+            *gate.STORAGE_TESTS,
+            *gate.AUTHORIZATION_TESTS,
+        )
     }
+
+
+def test_encryption_release_executes_every_shared_engine_case():
+    # Keep the standalone qualification gate and the release runner in
+    # agreement, including additions outside the replication fixture.
+    ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
+    missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
+    assert not missing
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    (
+        "1/1 checks.test.another required...OK",
+        "1/1 checks.test.required alias...OK",
+        "1/1 checks.test.required...SKIP\nOK",
+        "1/1 checks.test.required...warning...FAIL\nOK",
+        "1/1 checks.test.required...FAIL (Unexpected)\nOK",
+        "1/1 checks.test.required...\nwarning...OK",
+        "1/1 checks.test.required...\n1/1 checks.test.other...OK",
+        "1/1 checks.test.required...\nBuild Summary: 1/1 steps succeeded\nOK",
+    ),
+)
+def test_release_ladder_rejects_incomplete_or_unrelated_outcomes(invalid):
+    from recovery.zig_evidence import require_passes
+
+    lines = [*invalid.splitlines(), "Build Summary: 1/1 steps succeeded"]
+    with pytest.raises(ValueError):
+        require_passes(iter(lines), ("required",))
+
+
+def test_release_ladder_matches_inline_and_delayed_outcomes_in_one_pass(tmp_path):
+    from recovery import zig_evidence
+
+    log = tmp_path / "component.log"
+    log.write_text(
+        "1/2 test.first...OK\n"
+        "2/2 a.b.test.second...warning: cleanup\nOK\n"
+        "2 passed; 0 skipped; 0 failed; 0 leaked.\n"
+        "Build Summary: 10/10 steps succeeded\n"
+        "1/1 a.b.test.first...OK\n"
+        "Build Summary: 20/20 steps succeeded\n"
+    )
+    with log.open() as lines:
+        assert zig_evidence.require_passes(lines, ("second", "first")) == [
+            "first",
+            "second",
+        ]
+    for names, valid in (
+        ("second\nfirst\n", True),
+        ("first\nmissing\n", False),
+        ("first\nfirst\n", False),
+        ("", False),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-B", zig_evidence.__file__, log],
+            input=names,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert (result.returncode == 0) is valid, result.stderr
+        if not valid:
+            assert str(log) in result.stderr
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "absent",
+        "other-test",
+        "other-backend",
+        "duplicate",
+        "stale",
+        "ranges",
+        "pages",
+        "issuers",
+        "prepare_wire_bytes",
+        "page_wire_bytes",
+        "activation_wire_bytes",
+        "compact_bytes",
+        "largest_page_bytes",
+        "undersized_page",
+        "lost_page_framing",
+        "lost_activation_framing",
+        "truncated_cover",
+        "missing_prepare_ranges",
+        "unexpected_issuer",
+        "partial_snapshot_bytes",
+        "oversized_snapshot",
+    ],
+)
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_encryption_release_requires_bounded_frames_in_the_proof_case(change, backend):
+    from recovery import encryption_release as gate
+
+    checks = _engine_results()
+    test = local.migration.PROOF_TESTS[backend]
+    original = checks[test]
+    scale_line = _scale_line(backend)
+    if change == "other-backend":
+        replacement = _scale_line("raft" if backend == "quepaxa" else "quepaxa")
+    elif change == "other-test":
+        key = local.migration.READER_TESTS["raft"]
+        checks[key] = checks[key].replace("...", "..." + scale_line)
+        replacement = ""
+    elif change == "absent":
+        replacement = ""
+    elif change == "duplicate":
+        replacement = scale_line + "\n" + scale_line
+    elif change == "stale":
+        replacement = scale_line.split(" prepare_wire_bytes=")[0]
+    elif change == "undersized_page":
+        replacement = scale_line.replace(
+            "largest_page_bytes=462073", "largest_page_bytes=462072"
+        )
+    elif change == "truncated_cover":
+        # Remove one 312-byte receipt and adjust both lengths together.
+        # The framing is still consistent but one owner is unaccounted for.
+        replacement = scale_line.replace(
+            "compact_bytes=1278064", "compact_bytes=1277752"
+        ).replace("activation_wire_bytes=1278074", "activation_wire_bytes=1277762")
+    elif change == "missing_prepare_ranges":
+        replacement = scale_line.replace(
+            f"prepare_wire_bytes={_ACTIVATION_SCALE[backend]['prepare_wire_bytes']}",
+            "prepare_wire_bytes=131081",
+        )
+    elif change == "lost_page_framing":
+        replacement = scale_line.replace(
+            "page_wire_bytes=462083", "page_wire_bytes=462082"
+        )
+    elif change == "lost_activation_framing":
+        replacement = scale_line.replace(
+            "activation_wire_bytes=1278074", "activation_wire_bytes=1278073"
+        )
+    elif change == "unexpected_issuer":
+        replacement = scale_line.replace("issuers=3", "issuers=4")
+    elif change == "oversized_snapshot":
+        replacement = scale_line.replace(
+            f"partial_snapshot_bytes={_ACTIVATION_SCALE[backend]['partial_snapshot_bytes']}",
+            f"partial_snapshot_bytes={2**64}",
+        )
+    else:
+        wrong = {
+            "partial_snapshot_bytes": 63
+            * _ACTIVATION_SCALE[backend]["largest_page_bytes"]
+            - 1,
+            "ranges": 4095,
+            "pages": 63,
+            "issuers": 1,
+            "largest_page_bytes": 524289,
+            "compact_bytes": _ACTIVATION_SCALE[backend]["activation_wire_bytes"],
+        }.get(change, (4 << 20) + 1)
+        replacement = scale_line.replace(
+            f"{change}={_ACTIVATION_SCALE[backend][change]}", f"{change}={wrong}"
+        )
+    checks[test] = original.replace(scale_line, replacement)
+    complete = "".join(checks.values()) + "Build Summary: 15/15 steps succeeded\n"
+    with pytest.raises(ValueError, match="activation scale"):
+        gate.engine_checks(iter(complete.splitlines()))
 
 
 def test_encryption_release_requires_executed_readers_and_scale():
@@ -5607,16 +5984,20 @@ def test_encryption_release_requires_executed_readers_and_scale():
     checks = _engine_results()
     clean = "Build Summary: 367/367 steps succeeded\n"
     tests = "".join(checks.values())
-    assert gate.engine_checks((tests + clean).splitlines()) == sorted(checks)
-    assert gate.engine_checks(
-        (
-            tests
-            + "failed command: ./test --suite-filter warnings\n"
-            + clean
-            + tests
-            + clean
-        ).splitlines()
-    ) == sorted(checks)
+    expected = {"engine_checks": sorted(checks), "activation_scale": _ACTIVATION_SCALE}
+    assert gate.engine_checks((tests + clean).splitlines()) == expected
+    assert (
+        gate.engine_checks(
+            (
+                tests
+                + "failed command: ./test --suite-filter warnings\n"
+                + clean
+                + tests
+                + clean
+            ).splitlines()
+        )
+        == expected
+    )
     for bad in (
         "",
         "Build Summary: 359/367 steps succeeded (1 failed)\n",
@@ -5657,6 +6038,13 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "replayed-evidence",
         "partial-enrollment",
         "skipped-volume",
+        "wrong-profile",
+        "missing-platform",
+        "float-count",
+        "takeover-kernel",
+        "float-remounts",
+        "missing-migration-remount",
+        "float-owner-status",
         "selected",
         "omitted-compaction",
         "wrong-voter",
@@ -5695,9 +6083,62 @@ def test_encryption_release_requires_executed_readers_and_scale():
 def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fault):
     from recovery import encryption_release as gate
 
+    binary, log = _release_drills(tmp_path, monkeypatch, fault)
+    if fault is not None:
+        with pytest.raises(ValueError):
+            gate.qualify(binary, log)
+        return
+    report = gate.qualify(binary, log)
+    takeover = report["controller_takeover"]
+    remote = report["remote_reads"]
+    standby = report["standby_promotion"]
+    assert (
+        report["passed"]
+        == list(local.migration.NODES)
+        + takeover["passed"]
+        + list(gate.rolling.CASES)
+        + remote["passed"]
+        + standby["passed"]
+    )
+    assert takeover["replica_takeovers"] == {
+        node: takeover_evidence(node) for node in local.migration.TAKEOVER_NODES
+    }
+    assert set(remote["passed"]) == local.REMOTE_DOCUMENT_CASES
+    assert set(standby["passed"]) == local.expected_cases(
+        local.FOCUSED[local.STANDBY_FOCUS]
+    )
+    assert set(remote["remote_document_grants"]) == {"raft", "quepaxa"}
+    assert standby["volume_recovery"]["verified_remounts"] == len(standby["passed"])
+    assert report["sha256"] == {
+        key: hashlib.sha256(path.read_bytes()).hexdigest()
+        for key, path in (
+            ("antfly", binary),
+            ("components", log),
+            ("hosted_catalog_recovery", gate.rolling.DRIVER),
+        )
+    }
+    assert set(report["engine_checks"]) == _engine_results().keys()
+    assert report["activation_scale"] == _ACTIVATION_SCALE
+
+
+def _drill_envelope():
+    """Stamp each result when its mocked runner returns, inside the real run."""
+    return dict(
+        version=1,
+        started_at=datetime.now(UTC).isoformat(),
+        finished_at=datetime.now(UTC).isoformat(),
+    )
+
+
+def _release_drills(tmp_path, monkeypatch, fault=None):
+    from recovery import encryption_release as gate
+
     binary = tmp_path / "antfly"
     binary.write_bytes(b"this candidate")
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    driver = tmp_path / gate.rolling.DRIVER.name
+    driver.write_bytes(b"offline enrollment driver")
+    monkeypatch.setattr(gate.rolling, "DRIVER", driver)
     log = tmp_path / "components.log"
     checks = list(_engine_results().values())
     log.write_text(
@@ -5710,14 +6151,21 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         scope=f"local-loopback/{local.migration.FOCUS}",
         passed=cases.copy(),
         sha256={"antfly": digest},
-        volume_recovery={"verified_cases": len(cases)},
+        volume_recovery={
+            **local.volume_environment(),
+            "verified_cases": len(cases),
+            "verified_remounts": len(cases),
+        },
         encryption_migrations={case: migration_evidence(case) for case in cases},
     )
     enrollment = dict(
         scope=gate.rolling.FOCUS,
         complete=True,
         passed=auxiliary.copy(),
-        sha256={"antfly": digest},
+        sha256={
+            "antfly": digest,
+            "hosted_catalog_recovery": hashlib.sha256(driver.read_bytes()).hexdigest(),
+        },
         quepaxa_enrollment={
             case: gate.rolling._observations(*gate.rolling.CASES[case], "b" * 64)
             for case in auxiliary
@@ -5735,6 +6183,14 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         enrollment["complete"] = False
     elif fault == "skipped-volume":
         migration["volume_recovery"]["verified_cases"] -= 1
+    elif fault == "wrong-profile":
+        migration["volume_recovery"]["profile"] = "other"
+    elif fault == "missing-platform":
+        del migration["volume_recovery"]["architecture"]
+    elif fault == "float-count":
+        migration["volume_recovery"]["verified_cases"] = float(len(cases))
+    elif fault == "missing-migration-remount":
+        del migration["volume_recovery"]["verified_remounts"]
     elif fault == "selected":
         migration["selection"] = {"requested": cases}
     elif fault == "omitted-compaction":
@@ -5777,12 +6233,14 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
         if suite == "takeover":
             records = package["replica_takeovers"]
             first, last = passed[0], passed[-1]
-            package["volume_recovery"] = dict(
-                profile="other"
-                if fault == "takeover-profile"
-                else local.volume_profile(),
-                verified_cases=len(passed) - int(fault == "takeover-volume"),
-            )
+            package["volume_recovery"] = {
+                **local.volume_environment(),
+                "verified_cases": len(passed) - int(fault == "takeover-volume"),
+            }
+            if fault == "takeover-profile":
+                package["volume_recovery"]["profile"] = "other"
+            elif fault == "takeover-kernel":
+                package["volume_recovery"]["kernel"] += "-other"
             if fault == "takeover-absent":
                 del records[first]
             elif fault == "takeover-extra":
@@ -5800,11 +6258,13 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
             return package
         revocations = package["query_revocation"]
         if suite == "standby":
-            package["volume_recovery"] = dict(
-                profile=local.volume_profile(),
-                verified_cases=len(passed),
-                verified_remounts=len(passed) - int(fault == "missing-remount"),
-            )
+            package["volume_recovery"] = {
+                **local.volume_environment(),
+                "verified_cases": len(passed),
+                "verified_remounts": len(passed) - int(fault == "missing-remount"),
+            }
+            if fault == "float-remounts":
+                package["volume_recovery"]["verified_remounts"] = float(len(passed))
             statement = (
                 "test_standby.py::test_standby_promotion_preserves_statement_grants"
             )
@@ -5832,6 +6292,9 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
                 grants["quepaxa"]["graph_reply"]["key_retry_status"] = 200
             elif fault == "malformed-withdrawal":
                 grants["raft"]["graph_reply"]["key_withdrawal_status"] = 403.0
+            elif fault == "float-owner-status":
+                row = grants["raft"]["graph_reply"]
+                row["owner_status"] = float(row["owner_status"])
             elif fault == "missing-held-document":
                 del revocations[raft]["remote-sql-same-key-document"]
             elif fault == "missing-held-relational":
@@ -5847,36 +6310,13 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
                 revocations[quepaxa]["remote-sql-document"][-2] = 200
         return package
 
+    def focused(candidate, focus):
+        return process(candidate, focus) | _drill_envelope()
+
     def enroll(candidate, pin):
         assert candidate == binary and pin == digest
-        return enrollment
+        return enrollment | _drill_envelope()
 
-    monkeypatch.setattr(local, "qualify_focused", process)
+    monkeypatch.setattr(local, "qualify_focused", focused)
     monkeypatch.setattr(gate.rolling, "qualify", enroll)
-    if fault is not None:
-        with pytest.raises(ValueError):
-            gate.qualify(binary, log)
-    else:
-        report = gate.qualify(binary, log)
-        takeover = report["controller_takeover"]
-        remote = report["remote_reads"]
-        standby = report["standby_promotion"]
-        assert (
-            report["passed"]
-            == cases
-            + takeover["passed"]
-            + auxiliary
-            + remote["passed"]
-            + standby["passed"]
-        )
-        assert takeover["replica_takeovers"] == {
-            node: takeover_evidence(node) for node in local.migration.TAKEOVER_NODES
-        }
-        assert set(remote["passed"]) == local.REMOTE_DOCUMENT_CASES
-        assert set(standby["passed"]) == local.expected_cases(
-            local.FOCUSED[local.STANDBY_FOCUS]
-        )
-        assert set(remote["remote_document_grants"]) == {"raft", "quepaxa"}
-        assert standby["volume_recovery"]["verified_remounts"] == len(standby["passed"])
-        assert report["sha256"]["antfly"] == digest
-        assert set(report["engine_checks"]) == _engine_results().keys()
+    return binary, log

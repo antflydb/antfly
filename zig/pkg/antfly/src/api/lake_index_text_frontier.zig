@@ -18,6 +18,7 @@
 //! until a singleton wins. Under frontier pressure, a bounded DFS completes
 //! the overflow subtree without dropping or repeating candidates.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const corpus = @import("lake_index_native_text.zig");
 const artifacts = @import("lake_index_aggregate_artifact.zig");
@@ -134,7 +135,7 @@ pub fn restrictProof(self: *Self, proof: *@import("lake_index_pack_proof.zig")) 
 pub fn restrict(self: *Self, identities: []const Id) !void {
     std.debug.assert(self.admitted == 0 and self.pending == null);
     const owned = try self.syntax.allocator().dupe(Id, identities);
-    std.mem.sort(Id, owned, {}, struct {
+    stable_sort.sort(Id, owned, {}, struct {
         fn less(_: void, l: Id, r: Id) bool {
             return std.mem.lessThan(u8, &l, &r);
         }

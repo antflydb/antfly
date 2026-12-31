@@ -23,6 +23,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from urllib.parse import quote
 
 import pytest
 import requests
+from blake3 import blake3
 
 import test_backup_restore as backup
 from encryption_qualification import (
@@ -41,9 +43,10 @@ from encryption_qualification import (
     assert_index_rows,
     range_rows,
 )
-from recovery_files import file_sha256
+from recovery_files import contains_marker, file_sha256
 from replica_operation import ReplicaOperation
 from retained_root import qualify_directory_inventory
+from retained_statement_qualification import voter_statement
 from detached_operation import operate_detached
 from test_encrypted_volume_recovery import keyring
 
@@ -55,6 +58,137 @@ with pytest.MonkeyPatch.context() as patch:
         serve_voter_observer,
         verify_rejoin,
     )
+
+
+class _InterruptedLearner:
+    """Interrupt publication after the learner syncs a real encrypted spool.
+
+    The replacement is small enough that killing a process mid-transfer is
+    racy. Block just the final rename for one group and let the metadata
+    reconciler retry the failed copy. Never edit the spool, confirmation
+    marker, request or reply.
+    """
+
+    def __init__(self, replicas, node, group, markers):
+        # The internal route uses the catalog's physical table name.
+        self.route = f"/internal/v1/groups/{group}/tables/"
+        self.group = group
+        self.node = node
+        self.markers = tuple(markers)
+        self.prefix = replicas / f"group-{group}" / f"node-{node}-learner"
+        self.partial = self.prefix.with_suffix(".partial")
+        self.progress = self.prefix.with_suffix(".progress")
+        self.request = threading.local()
+        self.lock = threading.Lock()
+        self.failure = self.blocker = self.saved = None
+        self.installed = False
+
+    def attach(self, stack, target):
+        from test_managed_raft_upgrade import record_traffic
+
+        original = target._data_node_command
+        proxy = None
+
+        def command(node, api_port, peer_port):
+            nonlocal proxy
+            base = original(node, api_port, peer_port)
+            if node != self.node:
+                return base
+            if proxy is None:
+                proxy, _ = record_traffic(
+                    stack,
+                    api_port,
+                    None,
+                    deny=self.before_copy,
+                    before_reply=self.after_copy,
+                    record=False,
+                )
+            return [*base, "--api-advertise-url", proxy]
+
+        stack.callback(self.unblock)
+        patch = stack.enter_context(pytest.MonkeyPatch.context())
+        patch.setattr(target, "_data_node_command", command)
+
+    def unblock(self):
+        if self.blocker is not None:
+            self.blocker.rmdir()
+            self.blocker = None
+
+    def before_copy(self, path, body):
+        self.request.index = None
+        if not path.startswith(self.route) or not path.endswith("/quepaxa-successor"):
+            return False
+        with self.lock:
+            try:
+                command = json.loads(body)
+                action = command["action"]
+                if self.installed or self.failure or "copy_learner" not in action:
+                    return False
+                assert command["group"] == self.group
+                value = command["plan_digest"]
+                digest = value.encode() if isinstance(value, str) else bytes(value)
+                assert len(digest) == 32 and any(digest)
+                destination = self.prefix.with_name(
+                    f"{self.prefix.name}-{digest.hex()}.snapshot"
+                )
+                if self.blocker is None and self.saved is None:
+                    destination.mkdir(parents=True)
+                    self.blocker = self.destination = destination
+                    self.digest = digest
+                assert self.destination == destination
+                self.request.index = action["copy_learner"]["index"]
+            except Exception as exc:
+                # Callbacks run in the recorder's worker thread.
+                self.failure = exc
+        return False
+
+    @staticmethod
+    def identity(path):
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, file_sha256(path)
+
+    def after_copy(self, _path, status, payload):
+        index = self.request.index
+        if index is None or status not in (200, 500):
+            return
+        with self.lock:
+            if self.installed or self.failure:
+                return
+            try:
+                if self.saved is None:
+                    assert status == 500 and self.blocker.is_dir()
+                    size = self.partial.stat().st_size
+                    assert size > 88 + 32
+                    with self.partial.open("rb") as spool:
+                        header = spool.read(88)
+                        assert header[:8] == b"AFQASNP4"
+                        assert int.from_bytes(header[8:16], "big") == self.group
+                        assert int.from_bytes(header[24:32], "big") == index
+                        spool.seek(-32, os.SEEK_END)
+                        tag = spool.read(32)
+                    # Require the engine's synced marker for this exact cut.
+                    scope = blake3(self.digest + struct.pack("<Q", index)).digest()
+                    prefix = b"QPSPOOL1" + scope + tag + struct.pack("<QQ", size, size)
+                    marker = prefix + blake3(prefix).digest()
+                    assert self.progress.read_bytes() == marker
+                    assert not contains_marker(self.partial, self.markers)
+                    self.saved = index, self.identity(self.partial)
+                    self.unblock()
+                else:
+                    assert status == 200 and json.loads(payload)["index"] == index
+                    assert self.saved == (index, self.identity(self.destination))
+                    assert not self.partial.exists() and not self.progress.exists()
+                    self.installed = True
+            except Exception as exc:
+                self.failure = exc
+
+    def require_activation(self, ready):
+        if self.failure:
+            raise self.failure
+        assert self.installed, ("learner did not resume this cut", self.group)
+        assert ready["group"] == self.group
+        assert ready["cut"]["index"] >= self.saved[0]
+        assert bytes(ready["plan_digest"]) == self.digest
 
 
 @contextmanager
@@ -560,6 +694,25 @@ class Migration:
         # Staging is immutable. Never reuse the cancelled destination prefix.
         assert restore[-2] == "--idempotency-key"
 
+        # The connection-owned repeatable-read cohort activates range
+        # tracking on the restored tables. Give the cold roster and its
+        # replacement a shared SQL preparation authority, independent of
+        # the encryption keyrings, as in the snapshot renewal fixture.
+        if not any(
+            key in target.process_env
+            for key in (
+                "ANTFLY_SQL_PREPARATION_SECRET",
+                "ANTFLY_SQL_PREPARATION_ISSUER",
+                "ANTFLY_SQL_PREPARATION_AUTHORITY",
+                "ANTFLY_TRUSTED_PRINCIPAL_SECRET",
+                "ANTFLY_TRUSTED_PRINCIPAL_ISSUER",
+            )
+        ):
+            target.process_env.update(
+                ANTFLY_SQL_PREPARATION_SECRET=secrets.token_hex(32),
+                ANTFLY_SQL_PREPARATION_ISSUER="encryption-qualification",
+            )
+
         def submit(key):
             args = list(restore[:-1])
             args[args.index("--location") + 1] += "/" + key
@@ -645,8 +798,19 @@ class Migration:
         self.evidence.record("cancellation", job_id=cancelled_id, published_tables=0)
         self._cancelled_receipts(target, session)
 
-        with _hold_data_voters(target):
-            admitted = self.operation.submit()
+        # The restore controller must see fresh, matching root heartbeats.
+        # Pause only once it has durably claimed the verified CLI request.
+        with ExitStack() as interruption:
+            held = False
+
+            def hold_for_restore():
+                nonlocal held
+                if not held:
+                    interruption.enter_context(_hold_data_voters(target))
+                    held = True
+
+            admitted = self.operation.submit(before_submit=hold_for_restore)
+            assert held, "migration did not reach the qualified restore dispatch"
             job_id = admitted["job_id"]
             assert job_id != cancelled_id
             running = _pending(session, target, job_id)
@@ -937,10 +1101,41 @@ class Migration:
                 history_manifest = copies
             controller.during = controller.observe(offline=node)
             target.voter_primary_keyrings[node] = successor
-            target.restart_crashed_node(metadata=False, index=index)
-            backup._assert_group_local_rows(
-                target, topology, rows, consistency="read_index"
-            )
+            with ExitStack() as reads:
+                if index == 0:
+                    # The stopped process cannot own a reader. Pin the
+                    # serving predecessor on a survivor while its peer
+                    # cold-opens the replacement envelopes and catches up.
+                    gateway = target.data_api_urls[1]
+                    row = {"body": "rewrapped" + secrets.token_hex(24)}
+                    compare = reads.enter_context(
+                        voter_statement(
+                            session,
+                            (target.data_node_ids[1], gateway),
+                            self.workload,
+                            rows.copy(),
+                            rows | {"new": row},
+                            evidence=self.evidence,
+                            step="reader_rewrap",
+                            logs=target.data_log_paths,
+                        )
+                    )
+                    backup._batch_cluster_docs_when_writable(
+                        target,
+                        session,
+                        self.workload.table,
+                        inserts={"new": row},
+                        api_url=gateway,
+                        offline_data=(index,),
+                    )
+                    rows["new"] = row
+                    markers.extend(backup._retained_row_markers(row))
+                target.restart_crashed_node(metadata=False, index=index)
+                backup._assert_group_local_rows(
+                    target, topology, rows, consistency="read_index"
+                )
+                if index == 0:
+                    compare(node, target.data_api_urls[index])
             controller.observe(rejoin=True)
             controller.finish()
 
@@ -1102,7 +1297,40 @@ class Migration:
     ):
         drain = backup._VoterDrain(target, topology[1])
         incoming = target.data_node_ids.stop
+        # Pin a checkpoint sentinel before the replacement starts. The
+        # same connection must still read that cut after the learner has
+        # installed it, stopped, missed writes on each range and rejoined.
+        baseline = set(self.workload.rows) | {"new"}
+        sentinel = min(rows.keys() - baseline)
+        retired = rows[sentinel]["body"]
+        missed = range_rows("offline")
+        assert missed.keys().isdisjoint(rows)
+        updates = missed | {sentinel: {"body": "rewritten" + secrets.token_hex(24)}}
+        stable = min(set(target.data_node_ids) - {departing})
+        gateway = target.data_api_urls[target.data_node_ids.index(stable)]
+        original_cut = {k: rows[k] for k in baseline | {sentinel}}
         with ExitStack() as stack:
+            reads = stack.enter_context(ExitStack())
+            compare = reads.enter_context(
+                voter_statement(
+                    session,
+                    (stable, gateway),
+                    self.workload,
+                    original_cut,
+                    original_cut | updates,
+                    evidence=self.evidence,
+                    step="reader_rejoin",
+                    logs=(*target.data_log_paths, target.root / f"data-{incoming}.log"),
+                )
+            )
+            if target.backend == "quepaxa":
+                learner = _InterruptedLearner(
+                    target._data_volume(incoming) / f"data-{incoming}-replicas",
+                    incoming,
+                    min(topology[1]),
+                    markers,
+                )
+                learner.attach(stack, target)
             url, _, proc = drain.replace_voter(stack, 0, departing)
             assert drain.survivors == set(target.data_node_ids) - {departing} | {
                 incoming
@@ -1112,9 +1340,11 @@ class Migration:
                     set(target.data_node_ids) | {incoming}
                 )
                 for group in topology[1]:
-                    target._assert_activation(
+                    ready = target._assert_activation(
                         group, set(target.data_node_ids), drain.survivors, roots
                     )
+                    if group == learner.group:
+                        learner.require_activation(ready)
             stopped = target.data_procs[target.data_node_ids.index(departing)]
             stopped.kill()
             stopped.wait(timeout=10)
@@ -1122,9 +1352,6 @@ class Migration:
             # Probe the same four restored rows and one checkpoint sentinel.
             # Rewriting only the sentinel leaves the graph and vector controls
             # unchanged, regardless of how many priming batches were required.
-            baseline = set(self.workload.rows) | {"new"}
-            sentinel = min(rows.keys() - baseline)
-            retired = rows[sentinel]["body"]
             index_name = VOTER_TEXT_INDEX if indexes else "by_body"
 
             def verify(endpoint, *, changed=()):
@@ -1219,9 +1446,6 @@ class Migration:
             )
             # Each range must advance while the new voter is down. A local
             # read of only the pre-restart rows cannot demonstrate rejoin.
-            missed = range_rows("offline")
-            assert missed.keys().isdisjoint(rows)
-            updates = missed | {sentinel: {"body": "rewritten" + secrets.token_hex(24)}}
             index = target.data_node_ids.index(departing)
             for key, row in updates.items():
                 backup._batch_cluster_docs_when_writable(
@@ -1241,6 +1465,8 @@ class Migration:
             rows = rows | updates
             cold, _, rejoined = stack.enter_context(target.additional_data_frontend())
             indexed, rejoined_local_groups = verify(cold, changed=missed)
+            compare(incoming, cold)
+            reads.close()
             rejoined.kill()
             rejoined.wait(timeout=10)
             probes = [

@@ -1453,10 +1453,10 @@ def test_protected_sql_sparse_and_public_ranking_across_native_batches(require_n
         )
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
-        for i, (key, visits, value) in enumerate(rows):
-            if i % 16 == 0:
-                write = _proof(secret, policy, [writer], "write", relational=True)
-            table.put(write, key, {"visits": visits}, private_bytes=value)
+        for start in range(0, len(rows), 16):
+            write = _proof(secret, policy, [writer], "write", relational=True)
+            for key, visits, value in rows[start : start + 16]:
+                table.put(write, key, {"visits": visits}, private_bytes=value)
         read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
         keys = [key for key, _, _ in rows if key not in {"r002", "r069", "r138"}]
         alternatives = ", ".join(f"'{k}'" for k in ["absent", *reversed(keys), "r003", "zz"])
@@ -1601,11 +1601,11 @@ def test_protected_sql_owner_limits_and_encrypted_spill(require_native, tmp_path
         )
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
-        for i in range(count):
-            if i % 16 == 0:
-                write = _proof(secret, policy, [writer], "write", relational=True)
-            value = i.to_bytes(4, "big") + secrets.token_bytes(width - 4)
-            table.put(write, f"r{i:03d}", {"visits": i}, private_bytes=value)
+        for start in range(0, count, 16):
+            write = _proof(secret, policy, [writer], "write", relational=True)
+            for i in range(start, min(start + 16, count)):
+                value = i.to_bytes(4, "big") + secrets.token_bytes(width - 4)
+                table.put(write, f"r{i:03d}", {"visits": i}, private_bytes=value)
         read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
         with pytest.raises(af.errors.InvalidArgumentError, match="SqlResultTooLarge"):
             table.select(read, "SELECT _id FROM reports")

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const protected = @import("protected_file.zig");
@@ -60,7 +61,7 @@ pub const FsStore = struct {
 
     retention: @import("retained_closure.zig") = .{},
     alloc: Allocator,
-    mount: ?*protected.Mount = null,
+    mount: ?*protected.Mount,
     spool_pin: ?*spool_mount.Pin = null,
     root_dir: []u8,
     inventory_root: []u8,
@@ -73,24 +74,70 @@ pub const FsStore = struct {
     journal_attempt_scans: std.atomic.Value(u64) = .init(0),
     verified_files: std.StringHashMapUnmanaged(VerifiedFile) = .empty,
 
-    pub fn init(alloc: Allocator, root_dir: []const u8) !FsStore {
-        var io_impl = threadedIo();
-        defer io_impl.deinit();
-        var durable_dirs: @import("objectstore").durable_directory.Cache = .{};
-        errdefer durable_dirs.deinit(alloc);
-        try durable_dirs.ensure(alloc, io_impl.io(), root_dir);
-        var store = try initExisting(alloc, root_dir);
-        store.durable_dirs = durable_dirs;
-        return store;
+    /// The owner chooses protection before any directory is provisioned.
+    /// A managed root that already exists must authenticate its marker,
+    /// including when the directory is empty or creation was interrupted.
+    pub const DirectoryPolicy = union(enum) {
+        managed: struct { io: std.Io, config: Protection },
+        plaintext,
+        // A filesystem object provider supplies its own separate namespace
+        // for upload records. It alone provisions those directories.
+        provider_inventory: []const u8,
+    };
+    pub const OpenMode = enum { existing, open_or_create };
+
+    pub fn openDirectory(alloc: Allocator, root_dir: []const u8, policy: DirectoryPolicy, mode: OpenMode) !FsStore {
+        switch (policy) {
+            .managed => |key| {
+                const cwd = std.Io.Dir.cwd();
+                const directory = cwd.statFile(key.io, root_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        if (mode == .existing) return err;
+                        if (std.fs.path.dirname(root_dir)) |parent| try cwd.createDirPath(key.io, parent);
+                        return createProtected(alloc, root_dir, key.config);
+                    },
+                    else => return err,
+                };
+                if (directory.kind != .directory) return error.InvalidArtifactKey;
+                return openProtected(alloc, root_dir, key.config);
+            },
+            .provider_inventory => |inventory| {
+                if (mode != .existing) return error.InvalidArtifactStoreOptions;
+                return openWithoutKey(alloc, root_dir, inventory);
+            },
+            .plaintext => {
+                var durable_dirs: @import("objectstore").durable_directory.Cache = .{};
+                errdefer durable_dirs.deinit(alloc);
+                if (mode == .open_or_create) {
+                    var io_impl = threadedIo();
+                    defer io_impl.deinit();
+                    try durable_dirs.ensure(alloc, io_impl.io(), root_dir);
+                }
+                const inventory = try std.fs.path.join(alloc, &.{ root_dir, ".upload-inventory" });
+                defer alloc.free(inventory);
+                var store = try openWithoutKey(alloc, root_dir, inventory);
+                store.durable_dirs = durable_dirs;
+                return store;
+            },
+        }
     }
 
-    /// Borrow the exact payload directory without provisioning it.
-    pub fn initExisting(alloc: Allocator, root_dir: []const u8) !FsStore {
-        const inventory = try std.fs.path.join(alloc, &.{ root_dir, ".upload-inventory" });
-        defer alloc.free(inventory);
-        return initExistingWithInventory(alloc, root_dir, inventory);
+    pub fn init(alloc: Allocator, root_dir: []const u8) !FsStore {
+        if (!@import("builtin").is_test) @compileError("pass the artifact owner's policy to openDirectory");
+        return openDirectory(alloc, root_dir, .plaintext, .open_or_create);
     }
+
+    pub fn initExisting(alloc: Allocator, root_dir: []const u8) !FsStore {
+        if (!@import("builtin").is_test) @compileError("pass the artifact owner's policy to openDirectory");
+        return openDirectory(alloc, root_dir, .plaintext, .existing);
+    }
+
     pub fn initExistingWithInventory(alloc: Allocator, root_dir: []const u8, inventory_root: []const u8) !FsStore {
+        if (!@import("builtin").is_test) @compileError("pass the provider's inventory to openDirectory");
+        return openDirectory(alloc, root_dir, .{ .provider_inventory = inventory_root }, .existing);
+    }
+
+    fn openWithoutKey(alloc: Allocator, root_dir: []const u8, inventory_root: []const u8) !FsStore {
         var impl = threadedIo();
         defer impl.deinit();
         for ([_][]const u8{ protected.marker, protected.lock_name }) |name| {
@@ -100,7 +147,7 @@ pub const FsStore = struct {
                 return error.ArtifactKeyRequired;
             } else |err| if (err != error.FileNotFound) return err;
         }
-        return initPaths(alloc, root_dir, inventory_root);
+        return initPaths(alloc, root_dir, inventory_root, null);
     }
 
     pub const Protection = protected.Config;
@@ -115,8 +162,8 @@ pub const FsStore = struct {
         var key: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &key);
         try io.randomSecure(&key);
-        const encoded = try config.envelope().wrap(alloc, io, &key);
-        defer alloc.free(encoded);
+        const issued = try config.envelope().wrapTracked(alloc, io, &key);
+        defer alloc.free(issued.encoded);
         try std.Io.Dir.cwd().createDir(io, root_dir, .default_dir);
         // Keep a stable lock inode across envelope replacements. Its presence
         // also blocks an unprotected mount if the envelope is missing.
@@ -125,9 +172,15 @@ pub const FsStore = struct {
         const lock = try std.Io.Dir.cwd().createFile(io, lock_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         defer lock.close(io);
         try lock.sync(io);
-        try writeFileAtomically(path, encoded);
+        try writeFileAtomically(path, issued.encoded);
         try fs_paths.syncDirPortable(io, std.fs.path.dirname(root_dir) orelse ".");
-        return openProtected(alloc, root_dir, config);
+        var store = try openProtected(alloc, root_dir, config);
+        errdefer store.deinit();
+        const mounted = store.mount.?;
+        if (!issued.dependency.eql(mounted.dependency) or
+            !std.mem.eql(u8, issued.encoded, mounted.encoded) or
+            !std.crypto.timing_safe.eql([32]u8, key, mounted.key)) return error.StaleArtifactEnvelope;
+        return store;
     }
 
     pub fn openProtected(alloc: Allocator, root_dir: []const u8, config: Protection) !FsStore {
@@ -137,13 +190,11 @@ pub const FsStore = struct {
         defer alloc.free(inventory);
         const path = try std.fs.path.join(alloc, &.{ root_dir, protected.marker });
         defer alloc.free(path);
-        var store = try initPaths(alloc, root_dir, inventory);
-        errdefer store.deinit();
         const mount = try alloc.create(protected.Mount);
         errdefer alloc.destroy(mount);
         mount.* = try protected.Mount.open(alloc, impl.io(), path, config);
-        store.mount = mount;
-        return store;
+        errdefer mount.deinit(alloc);
+        return initPaths(alloc, root_dir, inventory, mount);
     }
 
     /// Borrows the authenticated envelope until rewrap or deinit.
@@ -160,12 +211,9 @@ pub const FsStore = struct {
         var impl = threadedIo();
         defer impl.deinit();
         const io = impl.io();
-        const encoded = try envelope.wrap(self.alloc, io, &mount.key);
-        errdefer self.alloc.free(encoded);
-        var recovered: [32]u8 = undefined;
-        defer std.crypto.secureZero(u8, &recovered);
-        const dependency = try envelope.unlock(encoded, &recovered);
-        if (!std.crypto.timing_safe.eql([32]u8, mount.key, recovered)) return error.InvalidArtifactKey;
+        const issued = try envelope.wrapTracked(self.alloc, io, &mount.key);
+        errdefer self.alloc.free(issued.encoded);
+        try envelope.verifyIssued(issued, &mount.key);
         const lock_path = try std.fs.path.join(self.alloc, &.{ self.root_dir, protected.lock_name });
         defer self.alloc.free(lock_path);
         const lock_target = try self.liveMember(io, lock_path);
@@ -179,16 +227,16 @@ pub const FsStore = struct {
         const current = try target.dir.readFileAlloc(io, target.path, self.alloc, .limited(protected.max_envelope));
         defer self.alloc.free(current);
         if (!std.mem.eql(u8, current, mount.encoded)) return error.StaleArtifactEnvelope;
-        try writeAtomicMember(target, encoded, .none);
+        try writeAtomicMember(target, issued.encoded, .none, .control);
         self.alloc.free(mount.encoded);
-        mount.encoded = encoded;
-        mount.dependency = dependency;
+        mount.encoded = issued.encoded;
+        mount.dependency = issued.dependency;
     }
 
-    fn initPaths(alloc: Allocator, root_dir: []const u8, inventory_root: []const u8) !FsStore {
+    fn initPaths(alloc: Allocator, root_dir: []const u8, inventory_root: []const u8, mount: ?*protected.Mount) !FsStore {
         const root = try alloc.dupe(u8, root_dir);
         errdefer alloc.free(root);
-        return .{ .alloc = alloc, .root_dir = root, .inventory_root = try alloc.dupe(u8, inventory_root) };
+        return .{ .alloc = alloc, .mount = mount, .root_dir = root, .inventory_root = try alloc.dupe(u8, inventory_root) };
     }
     pub fn registerScopedUpload(self: *FsStore, scope: artifact_store.UploadScope, checksum: []const u8, cancellation: CancellationToken) !void {
         try scope.validate();
@@ -259,8 +307,15 @@ pub const FsStore = struct {
         return self.member(path);
     }
 
-    pub fn writeMember(self: *const FsStore, path: []const u8, contents: []const u8, cancellation: CancellationToken) !void {
-        return writeAtomicMember(try self.member(path), contents, cancellation);
+    pub fn writeRetention(self: *FsStore, io: std.Io, record: @import("retained_closure.zig").Record, contents: []const u8, cancellation: CancellationToken) !void {
+        try cancellation.check();
+        try record.checkSize(contents.len);
+        var buf: @import("retained_closure.zig").Record.Name = undefined;
+        const id = try record.name(&buf);
+        const path = try std.fs.path.join(self.alloc, &.{ self.inventory_root, id });
+        defer self.alloc.free(path);
+        try self.ensurePath(io, std.fs.path.dirname(path).?);
+        try writeAtomicMember(try self.liveMember(io, path), contents, cancellation, .{ .mounted = .{ .store = self, .id = id } });
     }
 
     pub fn ensurePath(self: *FsStore, io: std.Io, path: []const u8) !void {
@@ -281,7 +336,7 @@ pub const FsStore = struct {
 
     fn lockFile(self: *const FsStore, io: std.Io, path: []const u8) !std.Io.File {
         const target = try self.member(path);
-        return target.dir.createFile(io, target.path, .{ .truncate = false });
+        return target.dir.createFile(io, target.path, .{ .truncate = false, .permissions = .fromMode(0o600) });
     }
 
     /// All three barriers use the same admission and wait rules. The
@@ -358,7 +413,7 @@ pub const FsStore = struct {
     /// The node-local provider only lives through envelope resolution. The
     /// shared namespace is checked separately after the handle is in place.
     pub fn openReplicationSpool(a: Allocator, directory: []const u8, keyring_path: ?[]const u8) !FsStore {
-        const path = keyring_path orelse return initExisting(a, directory);
+        const path = keyring_path orelse return openDirectory(a, directory, .plaintext, .existing);
         var impl = threadedIo();
         defer impl.deinit();
         var ring = LocalKeyring{ .alloc = a, .io = impl.io(), .path = path };
@@ -377,7 +432,7 @@ pub const FsStore = struct {
         var files = if (keyring_path) |path| try createProtectedSpool(a, io, directory, path) else plain: {
             const volume = try std.Io.Dir.cwd().openDir(io, directory, .{ .follow_symlinks = false });
             volume.close(io);
-            break :plain try initExisting(a, directory);
+            break :plain try openDirectory(a, directory, .plaintext, .existing);
         };
         defer files.deinit();
         return (try files.spoolArtifactStore(.none)).namespace_identity.?;
@@ -551,7 +606,7 @@ pub const FsStore = struct {
                 encoded[0..4].* = magic.*;
                 encoded[4..36].* = id;
                 std.crypto.hash.sha2.Sha256.hash(encoded[0..36], encoded[36..68], .{});
-                try writeFileAtomicallyWithCancellation(path, &encoded, cancellation);
+                try writeControlWithCancellation(path, &encoded, cancellation);
             },
             else => return err,
         }
@@ -646,12 +701,12 @@ pub const FsStore = struct {
                 defer lock.close(directory_io.io());
                 try lock.lock(directory_io.io(), .exclusive);
                 defer lock.unlock(directory_io.io());
-                try publishFile(target, contents, cancellation, "pending-v2", self.alloc, self.mount, artifact_id);
+                try publishFile(target, contents, cancellation, "pending-v2", .{ .mounted = .{ .store = self, .id = artifact_id } });
             } else {
                 var random: [16]u8 = undefined;
                 write_io.io().random(&random);
                 const suffix = "tmp-" ++ std.fmt.bytesToHex(&random, .lower);
-                try publishFile(target, contents, cancellation, suffix, self.alloc, self.mount, artifact_id);
+                try publishFile(target, contents, cancellation, suffix, .{ .mounted = .{ .store = self, .id = artifact_id } });
             }
         }
 
@@ -1026,7 +1081,7 @@ pub const FsStore = struct {
         std.crypto.hash.sha2.Sha256.hash(bytes[0..44], bytes[44..76], .{});
         // One deterministic staging path under the cross-process barrier.
         // A crash leaves at most one staging record per domain.
-        try writeFileAtomicallyAt(try self.member(path), &bytes, cancellation, "pending-v2");
+        try publishFile(try self.member(path), &bytes, cancellation, "pending-v2", .control);
     }
     pub fn scopedUploadsReclaimed(self: *FsStore, scope: artifact_store.UploadScope, cancellation: CancellationToken) !bool {
         try scope.validate();
@@ -1136,7 +1191,7 @@ pub const FsStore = struct {
             error.FileNotFound => {},
             else => return err,
         }
-        const lock = try attempt.createFile(io, ".uploads-lock", .{ .truncate = false });
+        const lock = try attempt.createFile(io, ".uploads-lock", .{ .truncate = false, .permissions = .fromMode(0o600) });
         defer lock.close(io);
         while (!try lock.tryLock(io, .exclusive)) {
             try cancellation.check();
@@ -1160,7 +1215,7 @@ pub const FsStore = struct {
             try @import("fs_inventory_scan.zig").build(self, io, payloads, attempt, rebuild, visitor, cancellation);
             var identity: [16]u8 = undefined;
             if (rediscover) |value| identity = value else io.random(&identity);
-            const pending = try attempt.createFile(io, ".uploads-id-building", .{});
+            const pending = try attempt.createFile(io, ".uploads-id-building", .{ .permissions = .fromMode(0o600) });
             defer pending.close(io);
             try pending.writePositionalAll(io, &identity, 0);
             try pending.sync(io);
@@ -1268,7 +1323,7 @@ pub const FsStore = struct {
             }
             try candidates.push(self.alloc, name);
         }
-        std.mem.sort(Candidate, candidates.items, {}, Order.less);
+        stable_sort.sort(Candidate, candidates.items, {}, Order.less);
         for (candidates.items[0..@min(maximum, candidates.items.len)]) |name| {
             var scope: artifact_store.UploadScope = .{ .domain = domain, .attempt = undefined };
             _ = try std.fmt.hexToBytes(&scope.attempt, &name);
@@ -1458,7 +1513,7 @@ pub const FsStore = struct {
             }
         }
         if (visitor.max_entries) |maximum| {
-            std.mem.sort(Candidate, candidates.items, {}, Order.less);
+            stable_sort.sort(Candidate, candidates.items, {}, Order.less);
             for (candidates.items[0..@min(maximum, candidates.items.len)]) |suffix| try artifact_store.visitScopedSuffix(domain, &suffix, visitor);
             if (candidates.items.len > maximum) return error.ArtifactEnumerationPaused;
         }
@@ -1602,7 +1657,7 @@ pub const FsStore = struct {
             // initialization even after some inventory files are removed.
             if (!try self.retirementPending(io, scope)) {
                 try admitMaintenance(visitor, .inspect);
-                const marker = try dir.createFile(io, ".retiring-v1", .{ .truncate = false });
+                const marker = try dir.createFile(io, ".retiring-v1", .{ .truncate = false, .permissions = .fromMode(0o600) });
                 marker.close(io);
                 try fs_paths.syncDirectoryHandlePortable(io, dir);
             }
@@ -1917,27 +1972,35 @@ fn deleteFile(target: Member) !void {
 }
 
 fn writeFileAtomically(path: []const u8, contents: []const u8) !void {
-    return writeFileAtomicallyWithCancellation(path, contents, .none);
+    return writeControlWithCancellation(path, contents, .none);
 }
 
 pub fn writeFileAtomicallyWithCancellation(path: []const u8, contents: []const u8, cancellation: CancellationToken) !void {
-    return writeAtomicMember(.{ .dir = .cwd(), .path = path }, contents, cancellation);
+    if (!@import("builtin").is_test) @compileError("publish artifacts through the mounted store");
+    return writeControlWithCancellation(path, contents, cancellation);
 }
 
-fn writeAtomicMember(target: Member, contents: []const u8, cancellation: CancellationToken) !void {
+fn writeControlWithCancellation(path: []const u8, contents: []const u8, cancellation: CancellationToken) !void {
+    return writeAtomicMember(.{ .dir = .cwd(), .path = path }, contents, cancellation, .control);
+}
+
+/// Only root key envelopes, public incarnation markers and upload fences
+/// are independent of the mounted object key.
+const FilePolicy = union(enum) {
+    control,
+    mounted: struct { store: *const FsStore, id: []const u8 },
+};
+
+fn writeAtomicMember(target: Member, contents: []const u8, cancellation: CancellationToken, policy: FilePolicy) !void {
     var io_impl = threadedIo();
     defer io_impl.deinit();
     var nonce: [16]u8 = undefined;
     io_impl.io().random(&nonce);
-    const suffix = try std.fmt.allocPrint(std.heap.page_allocator, "tmp-{s}", .{std.fmt.bytesToHex(&nonce, .lower)});
-    defer std.heap.page_allocator.free(suffix);
-    return writeFileAtomicallyAt(target, contents, cancellation, suffix);
-}
-fn writeFileAtomicallyAt(target: Member, contents: []const u8, cancellation: CancellationToken, suffix: []const u8) !void {
-    return publishFile(target, contents, cancellation, suffix, std.heap.page_allocator, null, "");
+    const suffix = "tmp-" ++ std.fmt.bytesToHex(nonce, .lower);
+    return publishFile(target, contents, cancellation, suffix, policy);
 }
 
-fn publishFile(target: Member, contents: []const u8, cancellation: CancellationToken, suffix: []const u8, alloc: Allocator, mount: ?*const protected.Mount, id: []const u8) !void {
+fn publishFile(target: Member, contents: []const u8, cancellation: CancellationToken, suffix: []const u8, policy: FilePolicy) !void {
     try cancellation.check();
     var io_impl = threadedIo();
     defer io_impl.deinit();
@@ -1955,14 +2018,15 @@ fn publishFile(target: Member, contents: []const u8, cancellation: CancellationT
     };
 
     {
-        var file = try target.dir.createFile(io, tmp_path, .{ .exclusive = true });
+        var file = try target.dir.createFile(io, tmp_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         owns_temp = true;
         defer file.close(io);
 
         var buf: [4096]u8 = undefined;
         var writer = file.writer(io, &buf);
-        if (mount) |owner| {
-            try owner.write(alloc, io, id, contents, &writer.interface, cancellation);
+        if (policy == .mounted and policy.mounted.store.mount != null) {
+            const binding = policy.mounted;
+            try binding.store.mount.?.write(binding.store.alloc, io, binding.id, contents, &writer.interface, cancellation);
         } else {
             const cancellation_chunk_bytes = 1024 * 1024;
             var offset: usize = 0;

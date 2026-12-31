@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const platform = @import("antfly_platform");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -1298,7 +1299,7 @@ fn readPublicationMarker(alloc: Allocator, io: std.Io, root: []const u8) !?Owned
 }
 
 fn parsePublicationMarker(alloc: Allocator, encoded: []const u8) !OwnedPublicationMarker {
-    var parsed = std.json.parseFromSlice(PublicationMarker, alloc, encoded, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(PublicationMarker, alloc, encoded, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidGenerationPublicationMarker,
     };
@@ -1399,7 +1400,7 @@ fn parseCleanupIntentRetainedName(
     alloc: Allocator,
     encoded: []const u8,
 ) ![]u8 {
-    var parsed = std.json.parseFromSlice(CleanupIntent, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(CleanupIntent, alloc, encoded, .{
         .allocate = .alloc_always,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

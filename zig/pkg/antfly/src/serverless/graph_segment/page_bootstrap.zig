@@ -18,6 +18,7 @@
 //! are discoverable by ordinary upload inventory GC. No graph-wide key or node
 //! hash map is retained; source documents may arrive in any order.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const tree = @import("page_tree.zig");
 const graph = @import("page_graph.zig");
@@ -62,7 +63,7 @@ pub fn buildFromSource(alloc: Allocator, store: tree.Store, source: anytype, opt
             normalized.occurrence = 0;
             canonical.appendAssumeCapacity(try keys.Key.edge(alloc, normalized, .outgoing));
         }
-        std.mem.sort(keys.Key, canonical.items, {}, lessKey);
+        stable_sort.sort(keys.Key, canonical.items, {}, lessKey);
         var scratch = std.ArrayListUnmanaged(u8).empty;
         defer scratch.deinit(alloc);
         var occurrence: u32 = 0;
@@ -124,7 +125,7 @@ const Sorter = struct {
     }
     fn flush(self: *@This()) !void {
         if (self.buffered.items.len == 0) return;
-        std.mem.sort(keys.Key, self.buffered.items, {}, lessKey);
+        stable_sort.sort(keys.Key, self.buffered.items, {}, lessKey);
         for (self.buffered.items[1..], 1..) |key, i| {
             if (std.mem.eql(u8, key.bytes.items, self.buffered.items[i - 1].bytes.items)) return duplicateError(key.bytes.items);
         }

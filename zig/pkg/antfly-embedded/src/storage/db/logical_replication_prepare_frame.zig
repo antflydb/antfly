@@ -18,6 +18,7 @@
 //! Receipt issuance still requires the real native publisher to flush its
 //! existing durable outbox. This codec grants no user mutation authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const wire = @import("../../system_catalog/logical_replication_publisher.zig");
 const changes = @import("../publication_prepare_sink.zig");
@@ -156,7 +157,7 @@ pub const Frame = struct {
         const metadata_len: usize = std.mem.readInt(u32, bytes[8..12], .little);
         const count: usize = std.mem.readInt(u32, bytes[12..16], .little);
         if (metadata_len > max_metadata_bytes or metadata_len > end - 16 or count == 0 or count > (end - 16 - metadata_len) / 14) return error.InvalidLogicalOutbox;
-        const metadata = try std.json.parseFromSliceLeaky(Metadata, a, bytes[16..][0..metadata_len], .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        const metadata = try record_reader.parseFromSliceLeaky(Metadata, a, bytes[16..][0..metadata_len], .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         try metadata.validate();
         const entries = try a.alloc(changes.Change, count);
         var offset: usize = 16 + metadata_len;

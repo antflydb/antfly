@@ -18,6 +18,7 @@
 //! owner verifies it against the exact table and policy epoch before admitting
 //! a bounded statement; wire-supplied role lists have no authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub const ttl_seconds: i64 = 30;
 pub const maximum_token_bytes: usize = 16 * 1024;
@@ -508,7 +509,7 @@ fn decodeAuthenticated(alloc: std.mem.Allocator, secret: []const u8, issuer: []c
     const payload = try alloc.alloc(u8, payload_size);
     defer alloc.free(payload);
     std.base64.url_safe_no_pad.Decoder.decode(payload, encoded) catch return error.Forbidden;
-    return std.json.parseFromSlice(Payload, alloc, payload, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
+    return record_reader.parseFromSlice(Payload, alloc, payload, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| {
         if (err == error.OutOfMemory) return err;
         return error.Forbidden;
     };

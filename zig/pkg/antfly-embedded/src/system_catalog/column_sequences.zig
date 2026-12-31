@@ -16,6 +16,7 @@
 //! Owned sequence defaults are preparation effects, never scalar bytecode.
 //! Names are diagnostic; immutable catalog/attribute identities grant binding.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const sequence = @import("sequences.zig");
 const domain = @import("domain.zig");
 const A = std.mem.Allocator;
@@ -84,7 +85,7 @@ pub const Binding = struct {
         for (value.object.values()) |cell| {
             if (cell != .string or cell.string.len > 1024) return error.InvalidSequenceDefinition;
         }
-        const wire = try std.json.parseFromValueLeaky(Wire, a, value, .{ .allocate = .alloc_always });
+        const wire = try record_reader.parseFromValueLeaky(Wire, a, value, .{ .allocate = .alloc_always });
         if (wire.incarnation.len != 32) return error.InvalidSequenceDefinition;
         var incarnation: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&incarnation, wire.incarnation) catch return error.InvalidSequenceDefinition;
@@ -450,12 +451,12 @@ fn bindingJsonRoundTrip(a: A) !void {
     const original: Binding = .{ .generation = .always, .incarnation = @splat(0xab), .sequence_id = std.math.maxInt(u64), .namespace_id = 2, .owner = .{ .table_id = std.math.maxInt(u64) - 1, .column_id = 3 }, .target = .{ .table = "quoted_Ω_seq" } };
     const bytes = try std.json.Stringify.valueAlloc(a, original, .{});
     defer a.free(bytes);
-    var parsed = try std.json.parseFromSlice(Binding, a, bytes, .{});
+    var parsed = try record_reader.parseFromSlice(Binding, a, bytes, .{});
     defer parsed.deinit();
     try std.testing.expectEqualDeep(original, parsed.value);
     var tree = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
     defer tree.deinit();
-    var from_value = try std.json.parseFromValue(Binding, a, tree.value, .{});
+    var from_value = try record_reader.parseFromValue(Binding, a, tree.value, .{});
     defer from_value.deinit();
     try std.testing.expectEqualDeep(original, from_value.value);
 }

@@ -217,16 +217,12 @@ pub fn replicaStorageAvailabilityError(err: anyerror) anyerror {
 
 pub fn beforeMountedProposal(err: anyerror) anyerror {
     return switch (replicaStorageAvailabilityError(err)) {
-        error.QuorumUnavailable,
-        error.ReadUnavailable,
-        error.StorageReadTemporarilyUnavailable,
-        error.StorageOwnerAdmissionPending,
-        error.UnknownGroup,
-        error.TableNotMounted,
-        error.ReadSlotUnavailable,
-        error.PayloadUnavailable,
-        error.ReadApplyBudgetExhausted,
-        => error.MountedOwnerPending,
+        // A failed quorum read cannot admit the command. Let the caller
+        // look for a reachable owner instead of polling a partitioned
+        // voter as if it were a warming mount. Never classify a proposal
+        // or a lost reply by its underlying transport error.
+        error.QuorumUnavailable => error.StorageReadTemporarilyUnavailable,
+        error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.UnknownGroup, error.TableNotMounted, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ReadApplyBudgetExhausted => error.MountedOwnerPending,
         else => err,
     };
 }
@@ -280,6 +276,11 @@ test "retained read client search cohort preserves uncertainty at the mounted de
         try std.testing.expectEqual(error.MountedOwnerPending, beforeMountedProposal(failure));
         try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, mountedDelivery(failure));
     }
+    const isolated = beforeMountedProposal(error.QuorumUnavailable);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, mountedDelivery(isolated));
+    try std.testing.expectEqual(error.GroupLeaderUnavailable, mountedAdmissionFailure(true, isolated));
+    // A raw error after dispatch is not proof of non-delivery.
+    try std.testing.expectError(error.QuorumUnavailable, mountedDelivery(error.QuorumUnavailable));
     try mountedDelivery({});
 }
 

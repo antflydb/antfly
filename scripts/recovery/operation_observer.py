@@ -36,15 +36,27 @@ from pathlib import Path
 
 from managed_lifecycle import read_secret
 
+from . import operation_control
 from .authority import pin_file, read_bytes
 from .evidence import (
+    RecoveryDeadlineExceeded,
     canonical_json_sha256 as digest,
+    file_generation,
     publish_checkpoint_bytes,
     unique_fields,
 )
 from .operations import ObservationUnavailable, require
 
 SAMPLE_NS = 10_000_000_000
+
+
+def _limits(ctx):
+    return dict(
+        max_rows=ctx.max_rows,
+        memory_bytes=ctx.memory_bytes,
+        max_bytes=ctx.max_bytes,
+        concurrency=1,
+    )
 
 
 def plan_digest(adapter, ctx):
@@ -55,12 +67,7 @@ def plan_digest(adapter, ctx):
             operation_id=ctx.operation_id,
             backend=adapter.backend,
             spec=adapter.spec,
-            limits=dict(
-                max_rows=ctx.max_rows,
-                memory_bytes=ctx.memory_bytes,
-                max_bytes=ctx.max_bytes,
-                concurrency=1,
-            ),
+            limits=_limits(ctx),
         )
     )
 
@@ -87,43 +94,31 @@ def mailbox(spec):
         os.close(fd)
 
 
+def _publish(fd, path, data, check):
+    """A transient request or reply must not survive a rejected directory sync."""
+    check()
+    try:
+        publish_checkpoint_bytes(fd, path, data, check_current=check)
+    except FileExistsError:
+        raise
+    except BaseException:
+        # A nonce is private to this observation. Unlike a durable progress
+        # cursor, an ambiguous publication must be withdrawn, never resumed.
+        with suppress(FileNotFoundError):
+            os.unlink(path.name, dir_fd=fd)
+        raise
+
+
 def _check_response(body, limit):
     """Charge the exact JSON envelope, including the fixed-width MAC."""
-
-    # iterencode can produce a whole string as one token. Bound input
-    # scalars first so a single value cannot allocate an oversized copy
-    # before the exact escaped byte count is checked. Count keys, too.
-    def preflight(item, remaining):
-        if isinstance(item, str):
-            remaining -= len(item) + 2
-        elif isinstance(item, (list, tuple, dict)):
-            # Even an empty container takes two bytes. Reserve separators
-            # before walking its children, without copying the container.
-            remaining -= 2 + max(0, len(item) - 1)
-            if isinstance(item, dict):
-                remaining -= len(item)
-                for key, value in item.items():
-                    remaining = preflight(key, remaining)
-                    remaining = preflight(value, remaining)
-            else:
-                for child in item:
-                    remaining = preflight(child, remaining)
-        else:
-            remaining -= 1
-        if remaining < 0:
-            raise ObservationUnavailable("observation exceeds response budget")
-        return remaining
-
     envelope = [body, "0" * 64]
     try:
-        preflight(envelope, limit)
-    except RecursionError as exc:
-        raise ObservationUnavailable("invalid observation nesting") from exc
-    encoder = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
-    for token in encoder.iterencode(envelope):
-        limit -= len(token)
-        if limit < 0:
-            raise ObservationUnavailable("observation exceeds response budget")
+        for _ in operation_control.report_chunks(
+            envelope, limit, separators=(",", ":")
+        ):
+            pass
+    except operation_control.ReportTooLarge as exc:
+        raise ObservationUnavailable("observation exceeds response budget") from exc
 
 
 @dataclass(frozen=True)
@@ -164,23 +159,26 @@ class Observer:
         with mailbox(spec) as (path, fd, secret):
             request = path / ("request-" + challenge["nonce"])
             response = path / ("reply-" + challenge["nonce"])
-            publish_checkpoint_bytes(
-                fd, request, self.seal(secret, b"request", challenge)
-            )
+
+            def active():
+                check()
+                if time.monotonic_ns() >= challenge["deadline"]:
+                    raise TimeoutError("operation observer unavailable")
+                require(
+                    os.path.samestat(path.lstat(), os.fstat(fd)),
+                    "observer directory changed",
+                )
+
+            _publish(fd, request, self.seal(secret, b"request", challenge), active)
             try:
                 while True:
-                    check()
-                    if time.monotonic_ns() >= challenge["deadline"]:
-                        raise TimeoutError("operation observer unavailable")
+                    active()
                     try:
                         received = self.open(secret, b"response", response, limit)
                     except FileNotFoundError:
                         time.sleep(0.01)
                     else:
-                        require(
-                            os.path.samestat(path.lstat(), os.fstat(fd)),
-                            "observer directory changed",
-                        )
+                        active()
                         return received
             finally:
                 for item in (request, response):
@@ -221,9 +219,12 @@ class Observer:
         if observe is None:
             response = self.receive(adapter.spec, challenge, budget, ctx.check)
         else:
-            response = observe(deepcopy(challenge))
-            _check_response(response, budget)
-            response = deepcopy(response)
+            with operation_control.admitted(
+                min(ctx.deadline, cutoff / 1e9), _limits(ctx), disposable_readers=True
+            ):
+                response = observe(deepcopy(challenge))
+                _check_response(response, budget)
+                response = deepcopy(response)
         require(
             type(response) is list
             and len(response) == 2
@@ -241,9 +242,61 @@ class Observer:
         """Only accept challenges scoped to the immutable approved plan."""
         seal = seal or self.seal
         spec = deepcopy(plan["spec"])
+        limits = deepcopy(plan["limits"])
+        operation_control.validate_limits(limits)
         approved = digest(plan)
-        budget = self.response_limit(plan["limits"]["memory_bytes"])
+        budget = self.response_limit(limits["memory_bytes"])
         stop = threading.Event()
+
+        def respond(path, fd, key, request, response):
+            def generation():
+                return file_generation(
+                    os.stat(request.name, dir_fd=fd, follow_symlinks=False)
+                )
+
+            claim = generation()
+            challenge = self.open(key, b"request", request, 2048)
+            if (
+                challenge["plan"] != approved
+                or challenge["nonce"] != request.name[8:]
+                or type(challenge["deadline"]) is not int
+                or not 0 < challenge["deadline"] - time.monotonic_ns() <= SAMPLE_NS
+            ):
+                return
+
+            def withdrawn():
+                try:
+                    return (
+                        stop.is_set()
+                        or not os.path.samestat(path.lstat(), os.fstat(fd))
+                        or claim != generation()
+                    )
+                except FileNotFoundError:
+                    return True
+
+            # The operator thread has no caller context. Rebind the approved
+            # limits and make withdrawal observable inside chunked reads.
+            with operation_control.admitted(
+                challenge["deadline"] / 1e9,
+                limits,
+                disposable_readers=True,
+                cancelled=withdrawn,
+            ) as turn:
+                binding = digest(challenge)
+                try:
+                    sample = capture(deepcopy(challenge))
+                    _check_response([binding, sample], budget)
+                except Exception as exc:
+                    turn.check()
+                    # Diagnostics stay inside the operator process.
+                    if observation_error is not None:
+                        with suppress(Exception):
+                            observation_error(exc)
+                    sample = None
+                turn.check()
+                data = seal(key, b"response", [binding, sample])
+                if len(data) <= budget:
+                    _publish(fd, response, data, turn.check)
 
         def serve(path, fd, key):
             while not stop.wait(0.01):
@@ -254,37 +307,10 @@ class Observer:
                     if response.exists():
                         continue
                     try:
-                        challenge = self.open(key, b"request", request, 2048)
-                        remaining = challenge["deadline"] - time.monotonic_ns()
-                        if (
-                            challenge["plan"] != approved
-                            or challenge["nonce"] != request.name[8:]
-                            or not 0 < remaining <= SAMPLE_NS
-                        ):
-                            continue
-                        binding = digest(challenge)
-                        try:
-                            sample = capture(deepcopy(challenge))
-                            _check_response([binding, sample], budget)
-                        except Exception as exc:
-                            # Diagnostics stay inside the operator process. No
-                            # service response, credentials or raw errors reach disk.
-                            if observation_error is not None:
-                                with suppress(Exception):
-                                    observation_error(exc)
-                            sample = None
-                        if (
-                            not request.exists()
-                            or time.monotonic_ns() >= challenge["deadline"]
-                        ):
-                            continue
-                        data = seal(key, b"response", [binding, sample])
-                        if (
-                            len(data) <= budget
-                            and time.monotonic_ns() < challenge["deadline"]
-                        ):
-                            publish_checkpoint_bytes(fd, response, data)
+                        respond(path, fd, key, request, response)
                     except (
+                        InterruptedError,
+                        RecoveryDeadlineExceeded,
                         FileNotFoundError,
                         FileExistsError,
                         ValueError,

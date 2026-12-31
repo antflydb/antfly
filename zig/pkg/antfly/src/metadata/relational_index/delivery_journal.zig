@@ -18,6 +18,7 @@
 //! never commits transactions or enables source deletion. Metadata acceptance
 //! and data-owner consumption are separate durable decisions.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const jobs = local.storage_db_relational_index_owner_job;
 const Source = jobs.private_claims.SourceStream;
@@ -341,7 +342,7 @@ pub const SourceRecord = struct {
             head.source_sequence != orderedValue(try header.orderedPosition()) or @backingInt(head.state) != header.bytes[184]) return error.InvalidCatalogRecord;
         var complete: ?Consumed = null;
         if (parts.completion.len != 0) {
-            var parsed = try std.json.parseFromSlice(Consumed, alloc, parts.completion, .{ .ignore_unknown_fields = false, .max_value_len = @import("../hybrid_proof.zig").encoded_len });
+            var parsed = try record_reader.parseFromSlice(Consumed, alloc, parts.completion, .{ .ignore_unknown_fields = false, .max_value_len = @import("../hybrid_proof.zig").encoded_len });
             defer parsed.deinit();
             complete = parsed.value;
             try complete.?.verify();
@@ -377,7 +378,7 @@ pub const SourceRecord = struct {
     pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !SourceRecord {
         const prefix_ = try peek(alloc, bytes);
         const head = prefix_.head;
-        var signed = try std.json.parseFromSlice(delivery.Signed, alloc, prefix_.signed_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = publication.SignedClaimDelivery.signature_bytes });
+        var signed = try record_reader.parseFromSlice(delivery.Signed, alloc, prefix_.signed_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = publication.SignedClaimDelivery.signature_bytes });
         errdefer signed.deinit();
         try signed.value.verify();
         for (signed.value.data.parts.items) |part| try part.target.verifyRecorded(part.rows);
@@ -773,7 +774,7 @@ pub fn frozenTargetForRecovery(alloc: std.mem.Allocator, reader: anytype, group:
 fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proof: publication.RootProof, incarnation: Digest, encoded: ?[]const u8) !void {
     if (!equal(proof.identity.metadata_incarnation, incarnation)) return error.InvalidCatalogRecord;
     const hybrid_proof = @import("../hybrid_proof.zig");
-    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, proof.identity, encoded != null);
+    const public = try hybrid_proof.ReleasedRecord.indexDeliveryVerifier(alloc, reader, group, proof.identity, encoded);
     hybrid_proof.requireVerifier(encoded, public) catch return error.InvalidCatalogRecord;
 }
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };

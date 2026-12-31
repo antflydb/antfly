@@ -398,6 +398,41 @@ def test_no_write_on_untrusted_observation(operation, fault):
     assert op.run()["progress"]["files"] == 2
 
 
+@pytest.mark.parametrize("action", ["advance", "cancel"])
+@pytest.mark.parametrize("authorized_rows", [0, 1])
+def test_only_dispatched_envelopes_can_be_reconciled(
+    operation, monkeypatch, action, authorized_rows
+):
+    op = operation
+    execute_ready(op)
+    save = operations.Cursor.save
+
+    def interrupted(cursor, **fields):
+        if operations._DISPATCH in fields.get("data", {}):
+            if authorized_rows:
+                save(cursor, **fields)
+            raise SystemExit
+        return save(cursor, **fields)
+
+    # A survivor budget can be smaller than the nominal plan limit. Simulate
+    # stopping immediately before or after that exact authorization is synced.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            controller._RecoveryBudget, "batch", lambda _, size, cut: min(1, size)
+        )
+        patch.setattr(operations.Cursor, "save", interrupted)
+        with pytest.raises(SystemExit):
+            op.run()
+    assert op.run("status")["claimed"] and not op.voter.writes
+    for path in op.voter.paths[: authorized_rows + 1]:
+        key = path / "directory.key"
+        key.write_bytes(key.read_bytes()[:1] + bytes([1]))
+    with pytest.raises(operations.OperationFailed) as failed:
+        op.run(action)
+    assert "outside claimed batch" in str(failed.value.__cause__)
+    assert not op.voter.writes and not failed.value.report["evidence"]
+
+
 def test_reconfirm_before_each_write_and_resume_after_lost_reply(operation):
     op = operation
     execute_ready(op)
@@ -417,6 +452,47 @@ def test_reconfirm_before_each_write_and_resume_after_lost_reply(operation):
     assert op.run()["progress"]["files"] == 1
     assert len(op.voter.writes) == 1
     assert op.run()["progress"]["files"] == 3
+
+
+@pytest.mark.parametrize("writer", [False, True])
+def test_rewrap_withdrawal_only_interrupts_disposable_reports(
+    operation, monkeypatch, writer
+):
+    from recovery import operation_control
+
+    execute_ready(operation)
+    native = subprocess.run
+    stopped = False
+
+    def withdraw(command, **options):
+        nonlocal stopped
+        if (command[2] == "rewrap-directory-primary") == writer:
+            stopped = True
+            if writer:
+                assert "read_check" not in options
+            else:
+                options["read_check"]()
+                pytest.fail("stopped voter verifier ignored cancellation")
+        return native(command, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", withdraw)
+        with (
+            pytest.raises(operations.OperationFailed) as failed,
+            operation_control.admitted(
+                time.monotonic() + 120,
+                operation.plan["limits"],
+                cancelled=lambda: stopped,
+            ),
+        ):
+            operation.run()
+    report = failed.value.report
+    assert report["phase"] == "execute" and report["error"] == "interrupted"
+    assert len(operation.voter.writes) == int(writer)
+    resumed = operation.run(expected=report["checkpoint_sha256"])
+    size = 1 if writer else 2
+    assert resumed["progress"]["files"] == size
+    assert operation.voter.writes == operation.voter.paths[:size]
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -471,7 +547,20 @@ def test_crash_pause_resume_and_cancel_partial_batch(operation, monkeypatch):
     with pytest.raises(ValueError, match="paused"):
         op.run()
     assert not op.run("resume")["paused"]
-    result = op.run("cancel")
+
+    def lose_cancellation():
+        raise KeyboardInterrupt
+
+    # The controller must keep the original batch authorization through
+    # a second crash while acknowledging the reconciled cancellation.
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "cancelled", lose_cancellation)
+        with pytest.raises(KeyboardInterrupt):
+            op.run("cancel")
+    pending = op.run("status")
+    assert pending["phase"] == "cancel" and pending["claimed"]
+    assert not pending["evidence"] and len(op.voter.writes) == 1
+    result = op.run("cancel", expected=pending["checkpoint_sha256"])
     assert result["phase"] == "cancelled" and result["progress"]["files"] == 1
     assert result["evidence"]["cancel"]["retain_both_keyrings"]
     assert all(p.exists() for p in op.voter.rings)
@@ -540,9 +629,24 @@ def test_cli_bounds_stopped_plan_before_decoding(operation, limit):
     assert not op.voter.writes
 
 
-def test_stopped_voter_reports_inherit_the_turn_budget(operation):
+def test_stopped_voter_reports_inherit_the_turn_budget(operation, monkeypatch):
+    from recovery import native, operation_control
+
+    report = native._bounded_report
+
+    def reader(command, **kwargs):
+        assert kwargs["deadline"] == operation_control.current().deadline
+        kwargs["read_check"]()
+        return report(command, **kwargs)
+
+    monkeypatch.setattr(native, "_bounded_report", reader)
     operation.plan["limits"]["memory_bytes"] = budget = 5 << 20
-    assert not operation.voter.reports
+    # The standalone plan capture also uses a bounded reader.
+    assert operation.voter.reports == {
+        ("verify-directory-key", 512 << 20, subprocess.DEVNULL),
+        ("verify-directory-manifest", 512 << 20, subprocess.DEVNULL),
+    }
+    operation.voter.reports.clear()
     for _ in range(3):
         operation.run()
     assert operation.voter.writes

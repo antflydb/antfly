@@ -5,15 +5,16 @@ const std = @import("std");
 const httpx = @import("httpx");
 const types = @import("types.zig");
 
+const request_json = @import("antfly-json").openApi;
 /// --- Extractors (framework-agnostic) ---
 /// Parse the JSON request body for accessInternalChangefeedState.
 pub fn parseAccessInternalChangefeedStateBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.InternalChangefeedStateRequest) {
-    return std.json.parseFromSlice(types.InternalChangefeedStateRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.InternalChangefeedStateRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for captureNativeSourceMetadataScope.
 pub fn parseCaptureNativeSourceMetadataScopeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceMetadataCaptureRequest) {
-    return std.json.parseFromSlice(types.NativeSourceMetadataCaptureRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceMetadataCaptureRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit a native retention control or recover its exact result
@@ -24,7 +25,7 @@ pub const ControlNativeRetainedHistoryPathParams = struct {
 
 /// Parse the JSON request body for controlNativeRetainedHistory.
 pub fn parseControlNativeRetainedHistoryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryControlRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read the retained coordinator decision and original participant admission
@@ -35,7 +36,7 @@ pub const ReadNativeHistoryCoordinatorDecisionPathParams = struct {
 
 /// Parse the JSON request body for readNativeHistoryCoordinatorDecision.
 pub fn parseReadNativeHistoryCoordinatorDecisionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryDecisionRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Observe retained consumer admission without proposing a command
@@ -46,7 +47,7 @@ pub const ObserveNativeRetainedHistoryGrantPathParams = struct {
 
 /// Parse the JSON request body for observeNativeRetainedHistoryGrant.
 pub fn parseObserveNativeRetainedHistoryGrantBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryGrantRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryGrantRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryGrantRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Qualify the current native history participant owner
@@ -57,7 +58,7 @@ pub const CaptureNativeHistoryOwnerPathParams = struct {
 
 /// Parse the JSON request body for captureNativeHistoryOwner.
 pub fn parseCaptureNativeHistoryOwnerBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryOwnerRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryOwnerRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryOwnerRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read one bounded retained native frame page
@@ -68,7 +69,7 @@ pub const ReadNativeRetainedHistoryPagePathParams = struct {
 
 /// Parse the JSON request body for readNativeRetainedHistoryPage.
 pub fn parseReadNativeRetainedHistoryPageBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryPageRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryPageRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryPageRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read retained complete-certificate publication at its original owner
@@ -79,7 +80,7 @@ pub const ReadNativeTransactionCompletionPublicationPathParams = struct {
 
 /// Parse the JSON request body for readNativeTransactionCompletionPublication.
 pub fn parseReadNativeTransactionCompletionPublicationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryPublicationRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryPublicationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryPublicationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read an immutable participant completion receipt at a qualified cut
@@ -90,7 +91,7 @@ pub const ReadNativeTransactionCompletionResolutionPathParams = struct {
 
 /// Parse the JSON request body for readNativeTransactionCompletionResolution.
 pub fn parseReadNativeTransactionCompletionResolutionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryResolutionRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryResolutionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryResolutionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read bounded retained source checkpoint receipts at a qualified native cut
@@ -101,7 +102,7 @@ pub const ObserveNativeSourceCheckpointPathParams = struct {
 
 /// Parse the JSON request body for observeNativeSourceCheckpoint.
 pub fn parseObserveNativeSourceCheckpointBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceCheckpointReadRequest) {
-    return std.json.parseFromSlice(types.NativeSourceCheckpointReadRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceCheckpointReadRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read one authenticated sealed source-plan chunk
@@ -112,7 +113,7 @@ pub const ReadNativeSourcePlanChunkPathParams = struct {
 
 /// Parse the JSON request body for readNativeSourcePlanChunk.
 pub fn parseReadNativeSourcePlanChunkBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourcePlanChunkRequest) {
-    return std.json.parseFromSlice(types.NativeSourcePlanChunkRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourcePlanChunkRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Stage or retire a frozen source plan
@@ -123,7 +124,7 @@ pub const ControlNativeSourcePlanPathParams = struct {
 
 /// Parse the JSON request body for controlNativeSourcePlan.
 pub fn parseControlNativeSourcePlanBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourcePlanControlRequest) {
-    return std.json.parseFromSlice(types.NativeSourcePlanControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourcePlanControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Observe root quota and frozen upload status
@@ -134,7 +135,7 @@ pub const ObserveNativeSourcePlanPathParams = struct {
 
 /// Parse the JSON request body for observeNativeSourcePlan.
 pub fn parseObserveNativeSourcePlanBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourcePlanObserveRequest) {
-    return std.json.parseFromSlice(types.NativeSourcePlanObserveRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourcePlanObserveRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit one owner-fenced cumulative producer intake closure
@@ -145,7 +146,7 @@ pub const CloseNativeSourceProducersPathParams = struct {
 
 /// Parse the JSON request body for closeNativeSourceProducers.
 pub fn parseCloseNativeSourceProducersBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceProducerCloseRequest) {
-    return std.json.parseFromSlice(types.NativeSourceProducerCloseRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceProducerCloseRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read bounded original legacy work at a qualified physical cut
@@ -156,7 +157,7 @@ pub const ReadNativeLegacyInventoryPathParams = struct {
 
 /// Parse the JSON request body for readNativeLegacyInventory.
 pub fn parseReadNativeLegacyInventoryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeLegacyInventoryRequest) {
-    return std.json.parseFromSlice(types.NativeLegacyInventoryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeLegacyInventoryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit original terminal legacy recovery or read its exact outcome
@@ -167,7 +168,7 @@ pub const ControlNativeLegacyTerminalPathParams = struct {
 
 /// Parse the JSON request body for controlNativeLegacyTerminal.
 pub fn parseControlNativeLegacyTerminalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeLegacyTerminalRequest) {
-    return std.json.parseFromSlice(types.NativeLegacyTerminalRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeLegacyTerminalRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read physical producer intake closure at a qualified native cut
@@ -178,7 +179,7 @@ pub const ObserveNativeSourceProducerClosurePathParams = struct {
 
 /// Parse the JSON request body for observeNativeSourceProducerClosure.
 pub fn parseObserveNativeSourceProducerClosureBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceProducerClosureQuery) {
-    return std.json.parseFromSlice(types.NativeSourceProducerClosureQuery, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceProducerClosureQuery, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit coordinator-authorized source retirement intent or recover its exact receipt
@@ -189,7 +190,7 @@ pub const ControlNativeSourceRetirementPathParams = struct {
 
 /// Parse the JSON request body for controlNativeSourceRetirement.
 pub fn parseControlNativeSourceRetirementBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceRetirementRequest) {
-    return std.json.parseFromSlice(types.NativeSourceRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit a metadata-authorized lifecycle intent or recover its exact receipt
@@ -200,7 +201,7 @@ pub const ControlNativeSourceScopePathParams = struct {
 
 /// Parse the JSON request body for controlNativeSourceScope.
 pub fn parseControlNativeSourceScopeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceScopeControlRequest) {
-    return std.json.parseFromSlice(types.NativeSourceScopeControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceScopeControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read bounded source scope state at a qualified native cut
@@ -211,22 +212,22 @@ pub const ObserveNativeSourceScopePathParams = struct {
 
 /// Parse the JSON request body for observeNativeSourceScope.
 pub fn parseObserveNativeSourceScopeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceScopeQuery) {
-    return std.json.parseFromSlice(types.NativeSourceScopeQuery, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceScopeQuery, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for createHAReplicationStreamingSlot.
 pub fn parseCreateHAReplicationStreamingSlotBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StandbyCreateReplicationSlotRequest) {
-    return std.json.parseFromSlice(types.StandbyCreateReplicationSlotRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StandbyCreateReplicationSlotRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for startHAReplication.
 pub fn parseStartHAReplicationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StandbyStartReplicationRequest) {
-    return std.json.parseFromSlice(types.StandbyStartReplicationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StandbyStartReplicationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for updateHAStandbyStatus.
 pub fn parseUpdateHAStandbyStatusBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StandbyStatusUpdateRequest) {
-    return std.json.parseFromSlice(types.StandbyStatusUpdateRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StandbyStatusUpdateRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Route metadata for all operations.
@@ -313,8 +314,8 @@ pub fn ServerRouter(comptime Impl: type) type {
 
         /// Register all routes on the server with explicit instance context.
         pub fn register(self: *const @This(), server: anytype) !void {
-            try server.post("/catalog/changefeed-state-v1", httpx.Handler.bind(self.impl, accessInternalChangefeedState));
-            try server.post("/catalog/source-scope-capture-v1", httpx.Handler.bind(self.impl, captureNativeSourceMetadataScope));
+            try server.post("/catalog/changefeed-state-v1", httpx.Handler.bind(self.impl, Impl.accessInternalChangefeedState));
+            try server.post("/catalog/source-scope-capture-v1", httpx.Handler.bind(self.impl, Impl.captureNativeSourceMetadataScope));
             try server.post("/groups/:group_id/tables/:table_name/history/control-v1", httpx.Handler.bind(self.impl, controlNativeRetainedHistory));
             try server.post("/groups/:group_id/tables/:table_name/history/decision-v1", httpx.Handler.bind(self.impl, readNativeHistoryCoordinatorDecision));
             try server.post("/groups/:group_id/tables/:table_name/history/grant-v1", httpx.Handler.bind(self.impl, observeNativeRetainedHistoryGrant));
@@ -333,190 +334,158 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/groups/:group_id/tables/:table_name/source-retirement/control-v1", httpx.Handler.bind(self.impl, controlNativeSourceRetirement));
             try server.post("/groups/:group_id/tables/:table_name/source-scope/control-v1", httpx.Handler.bind(self.impl, controlNativeSourceScope));
             try server.post("/groups/:group_id/tables/:table_name/source-scope/observe-v1", httpx.Handler.bind(self.impl, observeNativeSourceScope));
-            try server.get("/standby/replication/identify", httpx.Handler.bind(self.impl, identifyHAReplicationSystem));
-            try server.post("/standby/replication/slots", httpx.Handler.bind(self.impl, createHAReplicationStreamingSlot));
-            try server.post("/standby/replication/start", httpx.Handler.bind(self.impl, startHAReplication));
-            try server.post("/standby/replication/status", httpx.Handler.bind(self.impl, updateHAStandbyStatus));
+            try server.get("/standby/replication/identify", httpx.Handler.bind(self.impl, Impl.identifyHAReplicationSystem));
+            try server.post("/standby/replication/slots", httpx.Handler.bind(self.impl, Impl.createHAReplicationStreamingSlot));
+            try server.post("/standby/replication/start", httpx.Handler.bind(self.impl, Impl.startHAReplication));
+            try server.post("/standby/replication/status", httpx.Handler.bind(self.impl, Impl.updateHAStandbyStatus));
         }
 
-        /// Read or mutate durable private changefeed ownership state
-        /// POST /catalog/changefeed-state-v1
-        fn accessInternalChangefeedState(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.accessInternalChangefeedState(ctx);
-        }
-
-        /// Capture a native source lifecycle through metadata ReadIndex
-        /// POST /catalog/source-scope-capture-v1
-        fn captureNativeSourceMetadataScope(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.captureNativeSourceMetadataScope(ctx);
+        fn openApiMissingParameter(ctx: *httpx.Context, code: []const u8, message: []const u8) !httpx.Response {
+            return ctx.status(400).json(.{ .@"error" = code, .message = message });
         }
 
         /// Submit a native retention control or recover its exact result
         /// POST /groups/{group_id}/tables/{table_name}/history/control-v1
         fn controlNativeRetainedHistory(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeRetainedHistory(ctx, group_id, table_name);
         }
 
         /// Read the retained coordinator decision and original participant admission
         /// POST /groups/{group_id}/tables/{table_name}/history/decision-v1
         fn readNativeHistoryCoordinatorDecision(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeHistoryCoordinatorDecision(ctx, group_id, table_name);
         }
 
         /// Observe retained consumer admission without proposing a command
         /// POST /groups/{group_id}/tables/{table_name}/history/grant-v1
         fn observeNativeRetainedHistoryGrant(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeRetainedHistoryGrant(ctx, group_id, table_name);
         }
 
         /// Qualify the current native history participant owner
         /// POST /groups/{group_id}/tables/{table_name}/history/owner-v1
         fn captureNativeHistoryOwner(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.captureNativeHistoryOwner(ctx, group_id, table_name);
         }
 
         /// Read one bounded retained native frame page
         /// POST /groups/{group_id}/tables/{table_name}/history/page-v1
         fn readNativeRetainedHistoryPage(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeRetainedHistoryPage(ctx, group_id, table_name);
         }
 
         /// Read retained complete-certificate publication at its original owner
         /// POST /groups/{group_id}/tables/{table_name}/history/publication-v1
         fn readNativeTransactionCompletionPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeTransactionCompletionPublication(ctx, group_id, table_name);
         }
 
         /// Read an immutable participant completion receipt at a qualified cut
         /// POST /groups/{group_id}/tables/{table_name}/history/resolution-v1
         fn readNativeTransactionCompletionResolution(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeTransactionCompletionResolution(ctx, group_id, table_name);
         }
 
         /// Read bounded retained source checkpoint receipts at a qualified native cut
         /// POST /groups/{group_id}/tables/{table_name}/source-checkpoint/observe-v1
         fn observeNativeSourceCheckpoint(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeSourceCheckpoint(ctx, group_id, table_name);
         }
 
         /// Read one authenticated sealed source-plan chunk
         /// POST /groups/{group_id}/tables/{table_name}/source-plan/chunk-v1
         fn readNativeSourcePlanChunk(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeSourcePlanChunk(ctx, group_id, table_name);
         }
 
         /// Stage or retire a frozen source plan
         /// POST /groups/{group_id}/tables/{table_name}/source-plan/control-v1
         fn controlNativeSourcePlan(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeSourcePlan(ctx, group_id, table_name);
         }
 
         /// Observe root quota and frozen upload status
         /// POST /groups/{group_id}/tables/{table_name}/source-plan/observe-v1
         fn observeNativeSourcePlan(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeSourcePlan(ctx, group_id, table_name);
         }
 
         /// Submit one owner-fenced cumulative producer intake closure
         /// POST /groups/{group_id}/tables/{table_name}/source-producers/close-v1
         fn closeNativeSourceProducers(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.closeNativeSourceProducers(ctx, group_id, table_name);
         }
 
         /// Read bounded original legacy work at a qualified physical cut
         /// POST /groups/{group_id}/tables/{table_name}/source-producers/legacy-inventory-v1
         fn readNativeLegacyInventory(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.readNativeLegacyInventory(ctx, group_id, table_name);
         }
 
         /// Submit original terminal legacy recovery or read its exact outcome
         /// POST /groups/{group_id}/tables/{table_name}/source-producers/legacy-terminal-v1
         fn controlNativeLegacyTerminal(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeLegacyTerminal(ctx, group_id, table_name);
         }
 
         /// Read physical producer intake closure at a qualified native cut
         /// POST /groups/{group_id}/tables/{table_name}/source-producers/observe-v1
         fn observeNativeSourceProducerClosure(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeSourceProducerClosure(ctx, group_id, table_name);
         }
 
         /// Submit coordinator-authorized source retirement intent or recover its exact receipt
         /// POST /groups/{group_id}/tables/{table_name}/source-retirement/control-v1
         fn controlNativeSourceRetirement(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeSourceRetirement(ctx, group_id, table_name);
         }
 
         /// Submit a metadata-authorized lifecycle intent or recover its exact receipt
         /// POST /groups/{group_id}/tables/{table_name}/source-scope/control-v1
         fn controlNativeSourceScope(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.controlNativeSourceScope(ctx, group_id, table_name);
         }
 
         /// Read bounded source scope state at a qualified native cut
         /// POST /groups/{group_id}/tables/{table_name}/source-scope/observe-v1
         fn observeNativeSourceScope(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const group_id = ctx.param("group_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: group_id" });
-            const table_name = ctx.param("table_name") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: table_name" });
+            const group_id = ctx.param("group_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: group_id");
+            const table_name = ctx.param("table_name") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: table_name");
             return impl.observeNativeSourceScope(ctx, group_id, table_name);
-        }
-
-        /// Identify this primary replication system
-        /// GET /standby/replication/identify
-        fn identifyHAReplicationSystem(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.identifyHAReplicationSystem(ctx);
-        }
-
-        /// Create or reserve a runtime replication slot
-        /// POST /standby/replication/slots
-        fn createHAReplicationStreamingSlot(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.createHAReplicationStreamingSlot(ctx);
-        }
-
-        /// Pull ordered hot-standby replication records from a slot
-        /// POST /standby/replication/start
-        fn startHAReplication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.startHAReplication(ctx);
-        }
-
-        /// Report durable receive and apply progress for a standby slot
-        /// POST /standby/replication/status
-        fn updateHAStandbyStatus(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.updateHAStandbyStatus(ctx);
         }
     };
 }

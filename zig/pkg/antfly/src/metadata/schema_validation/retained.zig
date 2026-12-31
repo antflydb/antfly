@@ -78,7 +78,7 @@ pub fn verifyRecord(a: std.mem.Allocator, reader: anytype, group: u64, kind: led
 /// including exact retries. Authenticate every countersignature against the
 /// original enrollment, independently of today's reporter and activation.
 pub fn verifyRootEpoch(reader: anytype, group: u64, request: *const roots.Request) !void {
-    // Enrollment JSON is bounded to 4 KiB by retainedRootVerifier.
+    // Enrollment JSON is bounded to 4 KiB by retainedEnrollment.
     var scratch: [16 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     _ = try verifyProposal(fixed.allocator(), reader, group, request, .point_read);
@@ -120,7 +120,7 @@ fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: any
     // Every schema proof was admitted under an administrative enrollment.
     // An old Ed25519 receipt can predate PQ promotion, but the embedded
     // public key alone is never evidence of that enrollment.
-    const public = try hybrid.retainedRootVerifier(a, reader, group, receipt.proof.identity, receipt.schema_validation_mldsa87 != null);
+    const public = try hybrid.ReleasedRecord.schemaVerifier(a, reader, group, receipt);
     if (public == null) return false;
     receipt.verifyCountersignature(a, public) catch return error.InvalidCatalogRecord;
     if (destination) |image| image.verifyCountersignature(public.?) catch return error.InvalidCatalogRecord;

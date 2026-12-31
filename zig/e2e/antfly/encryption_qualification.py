@@ -203,7 +203,7 @@ class StandbyAdapter:
 
         _isolate_owner_workspace(monkeypatch, work)
         with migrated_primary(work, monkeypatch, workload, evidence) as (cluster, ring):
-            qualify_standby(cluster, ring, monkeypatch, workload, evidence)
+            qualify_standby(cluster, ring, monkeypatch, workload, evidence, offline)
 
 
 def qualify(work, offline, monkeypatch, backend, mode):

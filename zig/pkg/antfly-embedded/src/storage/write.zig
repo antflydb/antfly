@@ -17,6 +17,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const storage_engine = @import("engine_dispatch.zig").implementation;
 pub const scraping = if (builtin.os.tag == .freestanding) @import("db/scraping_stub.zig") else @import("antfly_scraping");
 pub const InferenceConnections = @import("../common/config.zig").Config.ConnectionsConfig;
@@ -247,7 +248,7 @@ pub fn reclaimStaleNativeSnapshotAttempts(
             defer alloc.free(marker_path);
             if (std.Io.Dir.cwd().readFileAlloc(io, marker_path, alloc, .limited(4096)) catch null) |raw| {
                 defer alloc.free(raw);
-                if (std.json.parseFromSlice(NativeSnapshotAttemptMarker, alloc, raw, .{})) |parsed_value| {
+                if (record_reader.parseFromSlice(NativeSnapshotAttemptMarker, alloc, raw, .{})) |parsed_value| {
                     var parsed = parsed_value;
                     defer parsed.deinit();
                     if (std.mem.eql(u8, parsed.value.snapshot_token, token))
@@ -2648,7 +2649,7 @@ pub fn runGraphMetricMaintenanceOrActionJsonAlloc(
     body: []const u8,
 ) ![]u8 {
     if (comptime storage_engine.enabled) return storage_engine.call("writeRunGraphMetricMaintenanceOrActionJsonAlloc", .{ alloc, db, body });
-    var parsed = std.json.parseFromSlice(GraphMetricGroupActionRequest, alloc, body, .{ .ignore_unknown_fields = true }) catch
+    var parsed = record_reader.parseFromSlice(GraphMetricGroupActionRequest, alloc, body, .{ .ignore_unknown_fields = true }) catch
         return try db.runGraphMetricServiceMaintenanceJsonAlloc(alloc, body);
     defer parsed.deinit();
     const operation = parsed.value.operation orelse return try db.runGraphMetricServiceMaintenanceJsonAlloc(alloc, body);
@@ -2719,31 +2720,19 @@ pub fn exportPortableBackupFileWithSource(alloc: std.mem.Allocator, store: *db_m
         portable_backup.freeSourceGenerationAdmissionSummary(alloc, entries);
         output.* = null;
     };
-    if (std.fs.path.dirname(path)) |parent| try fs_paths.createDirPathPortable(io, parent);
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{d}", .{ path, platform_time.monotonicNs() });
-    defer alloc.free(tmp_path);
-    errdefer if (std.fs.path.isAbsolute(tmp_path))
-        std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {}
-    else
-        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-    var file = try fs_paths.createFilePortable(io, tmp_path, .{ .truncate = true });
-    var file_open = true;
-    defer if (file_open) file.close(io);
     var buf: [64 * 1024]u8 = undefined;
-    var writer = file.writer(io, &buf);
+    var archive: @import("../common/backup_files.zig").ArchiveOutput = undefined;
+    const writer = try archive.begin(alloc, io, path, .{ .replace_plaintext = .{
+        .inputs = &.{},
+        .make_path = true,
+    } }, &buf, .{ .cancellation = if (sealed) |source| source.cancellation else .none });
+    defer archive.deinit();
     const options: portable_backup.ExportOptions = .{ .spool = .{ .io = io, .directory = std.fs.path.dirname(path) orelse "." }, .source_generation_summary_output = if (summary_output) |output| .{ .alloc = alloc, .output = output } else null };
     if (sealed) |source|
-        try source.db.exportBackupCohortPortable(source.handle, &writer.interface, options, source.cancellation)
+        try source.db.exportBackupCohortPortable(source.handle, writer, options, source.cancellation)
     else
-        try portable_backup.exportPortableToWriterWithOptions(alloc, store, &writer.interface, options);
-    try writer.end();
-    try file.sync(io);
-    file.close(io);
-    file_open = false;
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.renameAbsolute(tmp_path, path, io)
-    else
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io);
+        try portable_backup.exportPortableToWriterWithOptions(alloc, store, writer, options);
+    _ = try archive.commit();
 }
 
 test "owner configuration preserves the prior excluded source epoch bytes" {

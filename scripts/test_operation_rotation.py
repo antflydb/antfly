@@ -461,7 +461,7 @@ def test_observer_override_is_bounded_by_turn_and_wire_size(case):
     ctx = SimpleNamespace(
         phase="validate",
         deadline=time.monotonic() + 3,
-        memory_bytes=case.plan["limits"]["memory_bytes"],
+        **case.plan["limits"],
         check=lambda: None,
     )
     observer = rotation._OBSERVER

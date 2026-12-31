@@ -16,6 +16,7 @@
 //! Native index DDL uses the existing metadata transaction, native index
 //! workers and shared catalog outcome journal. SQL adds namespace ownership.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 pub const outcomes = @import("sequence_outcomes.zig");
@@ -80,7 +81,7 @@ pub fn command(request: Mutation) @import("../metadata/storage/raft_apply_contra
 /// SQL has a typed native intent; private callers cannot use it to bypass the
 /// artifact/resource validators of the general /indexes mutation API.
 pub fn validateSqlConfig(a: A, encoded: []const u8) !void {
-    var header = std.json.parseFromSlice(struct { type: enum { full_text, algebraic } }, a, encoded, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
+    var header = record_reader.parseFromSlice(struct { type: enum { full_text, algebraic } }, a, encoded, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
     defer header.deinit();
     if (header.value.type == .algebraic) {
         const Config = struct {
@@ -90,7 +91,7 @@ pub fn validateSqlConfig(a: A, encoded: []const u8) !void {
             operator_class: local.sql_ast.NativeIndex.OperatorClass,
             _index_incarnation: u64,
         };
-        var parsed = std.json.parseFromSlice(Config, a, encoded, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
+        var parsed = record_reader.parseFromSlice(Config, a, encoded, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
         defer parsed.deinit();
         if (!parsed.value.derive_from_schema or !validField(parsed.value.field) or parsed.value._index_incarnation == 0 or parsed.value._index_incarnation > std.math.maxInt(i64)) return error.InvalidCatalogMutation;
         return;
@@ -101,7 +102,7 @@ pub fn validateSqlConfig(a: A, encoded: []const u8) !void {
         analysis_config: struct { field_analyzers: std.json.ArrayHashMap([]const u8) },
         _index_incarnation: u64,
     };
-    var parsed = std.json.parseFromSlice(Config, a, encoded, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
+    var parsed = record_reader.parseFromSlice(Config, a, encoded, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogMutation;
     defer parsed.deinit();
     const config = parsed.value;
     if (config.field.len == 0 or config.field.len > 256 or !std.unicode.utf8ValidateSlice(config.field) or std.mem.indexOfScalar(u8, config.field, 0) != null or config._index_incarnation == 0 or config._index_incarnation > std.math.maxInt(i64)) return error.InvalidCatalogMutation;

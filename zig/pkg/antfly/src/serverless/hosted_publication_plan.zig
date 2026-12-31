@@ -17,6 +17,7 @@
 //! collector-visible job, never public HEAD. Each new owner uses a fresh upload
 //! scope and validates the original generation before advancing durable work.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objects = @import("objectstore");
 const A = std.mem.Allocator;
 const manifest = @import("manifest/mod.zig");
@@ -85,7 +86,7 @@ pub const Registry = struct {
         defer value.deinit(a);
         const etag = try a.dupe(u8, value.metadata.etag orelse return error.ConditionalReadUnsupported);
         if (value.body.len == 0) return .{ .etag = etag };
-        const pointer = (try std.json.parseFromSlice(Pointer, a, value.body, .{ .allocate = .alloc_always })).value;
+        const pointer = (try record_reader.parseFromSlice(Pointer, a, value.body, .{ .allocate = .alloc_always })).value;
         if (pointer.format != 1 or pointer.artifact.byte_len > max_state_bytes) return error.InvalidPublicationCheckpoint;
         if (pointer.expires <= now) return .{ .etag = etag };
         return .{ .etag = etag, .pointer = pointer, .state = try self.readState(a, pointer.artifact) };
@@ -94,7 +95,7 @@ pub const Registry = struct {
         if (ref.kind != .stored_fields or ref.byte_len > max_state_bytes) return error.InvalidPublicationCheckpoint;
         const bytes = try self.store.getVerifiedAllocWithCancellationUsingAllocator(a, ref.artifact_id, ref.byte_len, ref.checksum, .none);
         defer a.free(bytes);
-        const state = (try std.json.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always })).value;
+        const state = (try record_reader.parseFromSlice(State, a, bytes, .{ .allocate = .alloc_always })).value;
         if (state.format != 1 or state.id.len != 32 or state.lsn <= state.source_lsn or !std.mem.eql(u8, state.staged.namespace, self.namespace)) return error.InvalidPublicationCheckpoint;
         if (state.postings) |job| try job.validate(PageStore.namespaceDomain(self.namespace));
         if (state.posting_quantum) |units| if (units == 0 or units > 4096) return error.InvalidPublicationCheckpoint;
@@ -137,7 +138,7 @@ pub const Registry = struct {
             else => return err,
         };
         defer result.deinit(a);
-        const value = (try std.json.parseFromSlice(Receipt, a, result.body, .{ .allocate = .alloc_always })).value;
+        const value = (try record_reader.parseFromSlice(Receipt, a, result.body, .{ .allocate = .alloc_always })).value;
         if (value.format != 1 or !std.mem.eql(u8, value.id, id)) return error.InvalidPublicationReceipt;
         return value;
     }

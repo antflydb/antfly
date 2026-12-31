@@ -72,6 +72,7 @@ const row_policy_bundle_mod = @import("row_policy_bundle.zig");
 const runtime_failure_abi = @import("runtime_failure_abi");
 const schema_registry_mod = @import("schema_registry.zig");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 /// Fails the next primary batch just after it became durable, then disarms.
 /// Exercises every caller's committed-but-failed classification.
 pub var test_fail_after_primary_commit: if (@import("builtin").is_test) ?anyerror else void = if (@import("builtin").is_test) null else {};
@@ -265,6 +266,29 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         fn workerPrecedes(self: *S.PreparedBatchOwner, index_name: []const u8, sequence: u64) bool {
             const previous = S.ownerField(self, "executor").*.appliedSequence(index_name) orelse return false;
             return sequence != 0 and previous == sequence - 1;
+        }
+
+        /// Zero can mean either a new, empty projection or a pending
+        /// admission. Only the former permits inline sequence one. Prove
+        /// that distinction while apply is held, before taking index guards.
+        fn mayPublishFirstAlgebraic(self: *S.PreparedBatchOwner, names: []const []const u8) !bool {
+            const core = S.ownerField(self, "core").*;
+            if (core.index_manager.algebraic_indexes.items.len == 0) return false;
+            var cut = try core.store.beginReadTxn();
+            defer cut.abort();
+            if (try core.store.lastReplaySequenceFromTxn(&cut, 0) != 0) return false;
+            const stats = try doc_identity.fastStatsFromTxn(&cut);
+            if (stats.next_ordinal != 1 or stats.live_ordinals != 0) return false;
+            for (names) |name| {
+                if (core.index_manager.algebraicIndex(name) == null) continue;
+                if (!core.index_manager.indexLoadComplete(name)) return false;
+                const checkpoint = @import("core.zig").DBCore.callerReplayCheckpoint(core.index_manager, core.store, name, .{ .publish_inline = &cut }) catch |err| switch (err) {
+                    error.ArtifactRepairRequired => return false,
+                    else => return err,
+                };
+                if (checkpoint.applied_sequence != 0) return false;
+            }
+            return true;
         }
 
         /// Leave the entire batch on the journal if any synchronous consumer
@@ -547,6 +571,48 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
         }
 
+        // Debug emits deferred work at every fallible exit. Keep the ordered
+        // unwind in one place, including failures before admission completes.
+        const BatchExit = struct {
+            maintenance_attempted: bool = false,
+            sync_targets: ManagedSyncTargets = .{},
+            replay_sequence: u64 = 0,
+            replay_level: types.SyncLevel = .write,
+            replay_durable: bool = false,
+            target_delivered: bool = false,
+            executor_delivered: bool = false,
+            replication_mutation: ?MutationBarrier.SharedLease = null,
+            total_start_ns: ?u64 = null,
+            schedule_replication_recovery_on_exit: bool = false,
+            foreground_write: resource_manager_mod.ResourceManager.ForegroundWriteLease = .{},
+            failed: bool = false,
+
+            noinline fn finish(state: *BatchExit, self: *S.PreparedBatchOwner, profile: ?*BatchProfile) void {
+                state.foreground_write.release();
+                if (state.schedule_replication_recovery_on_exit) self.scheduleDurableReplicationOutboxRecovery();
+                if (state.total_start_ns) |start| {
+                    if (profile) |active| active.total_ns += monotonicTimeNs() - start;
+                }
+                if (state.replication_mutation) |*lease| lease.release();
+
+                // Notify after releasing the guards, while scoped targets live.
+                const sequence = state.replay_sequence;
+                if (state.failed and state.replay_durable and sequence != 0) {
+                    const targets = state.sync_targets;
+                    if (!state.target_delivered) notifyQueryVisibilityTargetAdvancedScoped(S.ownerField(self, "async_context").*, sequence, targets.target_identities, targets.target_scope_known);
+                    if (!state.executor_delivered and S.ownerField(self, "executor").*.hasWorkers()) notifyExecutorForSyncLevelWithDenseBulkDeferral(S.ownerField(self, "async_context").*, S.ownerField(self, "executor").*, state.replay_level, sequence, targets);
+                    if (S.ownerField(self, "enrichment_runtime").*) |runtime| runtime.notifySequence(sequence);
+                    self.notifyResolverReplayRuntimes(sequence);
+                }
+                state.sync_targets.deinit(S.ownerField(self, "alloc").*);
+                if (state.maintenance_attempted) {
+                    // Wake even on an ambiguous commit. The worker re-reads durable state.
+                    S.ownerField(self, "local_execution").*.relational_index_maintenance_sweep.request();
+                    S.ownerField(self, "local_execution").*.relational_index_retry_after_ns.store(0, .release);
+                }
+            }
+        };
+
         noinline fn batchInternalPreparedOwned(
             self: *S.PreparedBatchOwner,
             incoming_req: types.BatchRequest,
@@ -572,6 +638,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (timeline_cleanup) {
                 try @import("../statement_range.zig").ArtifactEffect.requireGraphCleanup(incoming_req);
             }
+            const timeline_activation = opts.timeline_clock != null and incoming_req.activate_range_tracking;
+            if (timeline_activation) {
+                // Carry the marker and ordered receipt in one primary commit.
+                // An activation cannot advance the logical row frontier.
+                if (opts.source_producer != .unlabelled or opts.group_source_command != null or
+                    opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or
+                    opts.outcome_marker_writes.len != 0 or opts.client_receipt != null)
+                    return error.InvalidBatchRequest;
+                try @import("../range_protection.zig").requireStatementActivation(incoming_req);
+            }
             const timeline_group = opts.timeline_clock != null and opts.group_source_command != null;
             if (timeline_group) {
                 // DB extracts the isolated command into the execution options.
@@ -592,7 +668,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try incoming_req.requireTimelineMerge();
             }
             var decoded_prepared = if (incoming_req.prepared_enrichments_json) |json|
-                try std.json.parseFromSlice(execution_resources.PreparedEnrichments, S.ownerField(self, "alloc").*, json, .{ .allocate = .alloc_always })
+                try record_reader.parseFromSlice(execution_resources.PreparedEnrichments, S.ownerField(self, "alloc").*, json, .{ .allocate = .alloc_always })
             else
                 null;
             defer if (decoded_prepared) |*packet| packet.deinit();
@@ -617,13 +693,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             @setEvalBranchQuota(100_000);
             const maintenance_contract = @import("relational/indexes/maintenance_contract.zig");
-            var maintenance_attempted = false;
-            defer if (maintenance_attempted) {
-                // Only a scheduling hint: the worker re-reads durable desired state.
-                // Also wake on an ambiguous result after the store committed.
-                S.ownerField(self, "local_execution").*.relational_index_maintenance_sweep.request();
-                S.ownerField(self, "local_execution").*.relational_index_retry_after_ns.store(0, .release);
-            };
+            var exit: BatchExit = .{};
+            const sync_targets = &exit.sync_targets;
+            defer exit.finish(self, profile);
+            errdefer exit.failed = true;
             for (req.writes) |write| if (relational_index_catalog.Controller.isReservedMetadataKey(write.key)) {
                 const trusted = opts.transaction_resolution != null or opts.replication_applied_lsn_marker != null;
                 const validation = @import("relational/integrity/activation_contract.zig");
@@ -637,7 +710,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 if (!trusted or !maintenance_contract.isControlKey(write.key)) return error.ReservedRelationalIndexMetadataKey;
                 _ = try maintenance_contract.Control.decode(write.value);
-                maintenance_attempted = true;
+                exit.maintenance_attempted = true;
             };
             for (req.deletes) |key| if (relational_index_catalog.Controller.isReservedMetadataKey(key)) return error.ReservedRelationalIndexMetadataKey;
             for (req.transforms) |transform| if (relational_index_catalog.Controller.isReservedMetadataKey(transform.key)) return error.ReservedRelationalIndexMetadataKey;
@@ -658,21 +731,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         S.ownerField(self, "local_execution").*.row_policy_replication_outbox_pending.load(.acquire)) return error.PreparedReadSetChanged;
                 } else try self.ensureDurableReplicationStartupBarrier();
             }
-            var sync_targets: ManagedSyncTargets = .{};
-            defer sync_targets.deinit(S.ownerField(self, "alloc").*);
-            // Error delivery runs after mutation/apply guards and the foreground
-            // lease unwind, while the scoped target identities are still alive.
-            var replay_sequence: u64 = 0;
-            var replay_level: types.SyncLevel = .write;
-            var replay_durable = false;
-            var target_delivered = false;
-            var executor_delivered = false;
-            errdefer if (replay_durable and replay_sequence != 0) {
-                if (!target_delivered) notifyQueryVisibilityTargetAdvancedScoped(S.ownerField(self, "async_context").*, replay_sequence, sync_targets.target_identities, sync_targets.target_scope_known);
-                if (!executor_delivered and S.ownerField(self, "executor").*.hasWorkers()) notifyExecutorForSyncLevelWithDenseBulkDeferral(S.ownerField(self, "async_context").*, S.ownerField(self, "executor").*, replay_level, replay_sequence, sync_targets);
-                if (S.ownerField(self, "enrichment_runtime").*) |runtime| runtime.notifySequence(replay_sequence);
-                self.notifyResolverReplayRuntimes(replay_sequence);
-            };
             if (S.ownerField(self, "core").*.index_manager.resource_manager) |manager| {
                 // Soft delay before apply admission only. Never wait for a
                 // replay frontier after committing the caller's primary WAL.
@@ -684,12 +742,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (opts.preparation_context) |context| try context.check();
                 }
             }
-            var replication_mutation = if (opts.checked_native_atomic) |checked| moved: {
+            exit.replication_mutation = if (opts.checked_native_atomic) |checked| moved: {
                 const owned = checked.replication_owner.*;
                 checked.replication_owner.* = null;
                 break :moved owned;
             } else if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
-            defer if (replication_mutation) |*lease| lease.release();
             if (!opts.bypass_replication_write_gate) try self.enforceReplicationWriteGate();
             // Checked native admission ran the real synchronous policy preflight
             // before RLS/preparation/apply admission. Its moved shared lease
@@ -697,19 +754,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // while the native planner already owns apply. Normal commit still
             // performs the configured durable append and acknowledgement checks.
             if (!opts.bypass_replication_write_gate and opts.checked_native_atomic == null) try self.preflightReplicationBatchSyncCommit();
-            const total_start_ns = monotonicTimeNs();
-            var schedule_replication_recovery_on_exit = false;
-            defer {
-                if (schedule_replication_recovery_on_exit) self.scheduleDurableReplicationOutboxRecovery();
-                if (profile) |active_profile| {
-                    active_profile.total_ns += monotonicTimeNs() - total_start_ns;
-                }
-            }
-
+            exit.total_start_ns = monotonicTimeNs();
             try S.ownerField(self, "executor").*.checkSyncLevelHealth(req.sync_level);
-
-            var foreground_write = resource_manager_mod.ResourceManager.ForegroundWriteLease{};
-            defer foreground_write.release();
 
             // Admit projected LSM pressure before spending CPU, memory, or provider
             // calls on a PreparedRow that cannot yet commit. Maintenance workers
@@ -1526,7 +1572,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Probe duplicate disposition here. The transaction
                     // manager owns the actual receipt for a stamped decision.
                     if (resolution.timeline_decision != null) .metadata else .legacy_resolution
-                else if (timeline_group or timeline_review)
+                else if (timeline_merge or timeline_group or timeline_review or timeline_activation)
                     .{ .control = opts.timeline_clock.?.lineage }
                 else
                     .mutation(&incoming_req, opts.timeline_clock);
@@ -1939,7 +1985,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // own primary mutation so nested `.full_index` work cannot be hidden
             // behind an outer maintenance-deferral lease.
             if (S.ownerField(self, "core").*.index_manager.resource_manager) |manager|
-                foreground_write = manager.beginForegroundWrite();
+                exit.foreground_write = manager.beginForegroundWrite();
 
             if (!try self.shouldApplySplitReplicationLocked(req)) {
                 unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
@@ -3968,7 +4014,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     sequence,
                     include_generated_enrichment_hint,
                     S.ownerField(self, "core").*.index_manager,
-                    &sync_targets,
+                    sync_targets,
                     S.ownerField(self, "local_execution").*.row_policy_table_name,
                 )
             else blk: {
@@ -4009,7 +4055,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try attachPreparedUpsertDocumentProjections(preparation_alloc, &materialized_derived_batch.?, effective_req, extracted[0..workspace.extracted_initialized]);
 
                 const collect_sync_targets_start_ns = monotonicTimeNs();
-                sync_targets = try collectManagedSyncTargetsForRecordWithBatch(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.index_manager, record, materialized_derived_batch.?);
+                sync_targets.* = try collectManagedSyncTargetsForRecordWithBatch(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.index_manager, record, materialized_derived_batch.?);
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.collect_sync_targets_ns, collect_sync_targets_start_ns);
                 break :blk payload;
             };
@@ -4642,6 +4688,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     sync_targets.target_identities,
                 );
             }
+            const first_inline_algebraic = inline_executor_has_workers and sequence == 1 and append_derived_replay and
+                effective_req.sync_level == .full_index and try mayPublishFirstAlgebraic(self, sync_targets.all_indexes);
             const replay_synchronous_prefix = append_derived_replay and !inline_executor_has_workers and
                 syncLevelRequiresDerivedVisibility(effective_req.sync_level) and try needsSynchronousReplay(
                 self,
@@ -5284,12 +5332,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = target_name, .kind = .algebraic };
                     // Inline staging contributes only this batch's facts but
                     // advances the durable checkpoint through the entire prefix.
-                    // Leave gaps and initial admission to ordered replay before
-                    // suppressing any hints or enlisting a commit participant.
-                    if (inline_executor_has_workers) {
-                        const prior = S.ownerField(self, "executor").*.appliedSequence(target_name) orelse continue;
-                        if (prior == 0 or prior != sequence -| 1) continue;
-                    }
+                    // Leave gaps and unproven initial admission to ordered
+                    // replay before suppressing hints or staging any facts.
+                    if (inline_executor_has_workers and
+                        (!workerPrecedes(self, target_name, sequence) or (sequence == 1 and !first_inline_algebraic))) continue;
                     const prepared = prepareInlineAlgebraicPublication(
                         S.ownerField(self, "alloc").*,
                         S.ownerField(self, "core").*.store,
@@ -5326,10 +5372,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // what's left in those lists at this point is already the
                 // REMAINING, non-inline-serviced set for those four kinds
                 // -- "fully serviced" is exactly "nothing of that kind is
-                // left". Algebraic's own block does NOT strip (its targets
-                // stay in `all_indexes` whether handled or not), so its
-                // remaining count needs the handled ones subtracted back
-                // out explicitly.
+                // left". Algebraic publications still borrow these names
+                // until installation, so count their pending targets here
+                // by subtracting those staged in this transaction.
                 sync_targets.served_inline = inline_text_publication_count != 0 or inline_graph_publication != null or
                     inline_sparse_publication != null or inline_dense_publication != null or inline_algebraic_publication_count != 0;
                 const suppress_full_text = inline_text_publication_count != 0 and
@@ -5619,7 +5664,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return err;
                 };
                 stage_span.end();
-                schedule_replication_recovery_on_exit = durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null;
+                exit.schedule_replication_recovery_on_exit = durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null;
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
             };
             types.write_stall_trace.phase(stall_batch, "primary_submitted");
@@ -5638,18 +5683,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // the ticket's heap state is freed and the apply order this
             // write was assigned is honored, surfacing the later error above it.
             if (transaction_applied.applied and append_derived_replay) {
-                replay_sequence = sequence;
-                replay_level = effective_req.sync_level;
-                replay_durable = primary_ticket == null and txn_ticket == null;
+                exit.replay_sequence = sequence;
+                exit.replay_level = effective_req.sync_level;
+                exit.replay_durable = primary_ticket == null and txn_ticket == null;
             }
             errdefer if (primary_ticket) |*ticket| {
                 if (ticket.wait()) |_| {
-                    replay_durable = true;
+                    exit.replay_durable = true;
                 } else |_| {}
             };
             errdefer if (txn_ticket) |*ticket| {
                 if (ticket.wait()) |_| {
-                    replay_durable = true;
+                    exit.replay_durable = true;
                 } else |_| {}
             };
             if (inline_graph_publication) |prepared| prepared.markEnqueued();
@@ -5669,7 +5714,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // Recovery may have committed this participant before the
                 // requesting owner retries it. Its visibility wait must yield
                 // the foreground maintenance deferral just like a fresh commit.
-                foreground_write.release();
+                exit.foreground_write.release();
                 unlockProfiledApply(self, profile, &apply_mutex_held, apply_lock_acquired_ns);
                 try self.waitForResolvedTransactionSync(effective_req.sync_level, transaction_applied.replay_sequence);
                 return;
@@ -5690,7 +5735,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // No later mutation may overtake this durable afterimage. Once
                 // both appends succeed, a slow acknowledgement alone does not
                 // hold subsequent writers behind the remote wait.
-                errdefer if (schedule_replication_recovery_on_exit)
+                errdefer if (exit.schedule_replication_recovery_on_exit)
                     S.ownerField(self, "async_context").*.primary_replication_append_pending.store(true, .release);
                 if (transaction_replication_batch_payload) |payload| {
                     deferred_replication_gates.append(try appendReplicationEncodedBatchMutationCommitLockedContext(&replication_ctx, payload));
@@ -5829,7 +5874,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return err;
                 };
             }
-            replay_durable = true;
+            exit.replay_durable = true;
             types.write_stall_trace.phase(stall_batch, "replay_durable");
             if (opts.row_commit_out) |out| {
                 if (timeline_receipt.row_time) |at| {
@@ -5911,6 +5956,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
             }
+            // Algebraic participants borrow their names through install.
+            // Once every remaining target has installed its facts and cursor
+            // with the primary, the visibility barrier owes no suffix replay.
+            // A partial set still takes the ordered, prefix-checked path.
+            if (inline_algebraic_publication_count != 0 and
+                inline_algebraic_publication_count == sync_targets.all_indexes.len)
+            {
+                const filter_alloc = S.ownerField(self, "alloc").*;
+                for (sync_targets.all_indexes) |name| filter_alloc.free(@constCast(name));
+                filter_alloc.free(sync_targets.all_indexes);
+                sync_targets.all_indexes = &.{};
+            }
             snapshot_mutation.release();
             // The inline publications retain shared catalog guards until
             // cleanup. DDL may already own the lane and be waiting for them.
@@ -5952,7 +6009,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .sync_level = if (opts.wait_for_sync_level) effective_req.sync_level else .write,
                     .enrichment_fully_precomputed = enrichment_fully_precomputed,
                     .refresh_identity_visibility = queued_index_publication and pending_identity_visibility_summary != null,
-                    .targets = sync_targets,
+                    .targets = sync_targets.*,
                     .obligation_digest = admitted_obligation_digest,
                 };
                 const continuation = if (execution_resources.replacementContinuationEligible(replacement_shape)) &replacement_continuation else null;
@@ -5960,7 +6017,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     test_hook.run(test_hook.ptr, continuation, committed_primary_sequence);
                 if (!finish_without_lane) _ = hook.resume_after_indexed_wait.?(hook.ptr, false, continuation) catch |err| {
                     // Completion on a replacement belongs to the new runtime.
-                    if (err == error.EnrichmentSourceChanged) replay_durable = false;
+                    if (err == error.EnrichmentSourceChanged) exit.replay_durable = false;
                     return err;
                 };
             }
@@ -5982,7 +6039,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Explicit derived-visibility waits are not part of foreground write
             // admission. Releasing here lets optional maintenance make progress
             // while `.full_index` deliberately waits below.
-            foreground_write.release();
+            exit.foreground_write.release();
             if (append_derived_replay)
                 notifyQueryVisibilityTargetAdvancedScoped(
                     S.ownerField(self, "async_context").*,
@@ -5990,8 +6047,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     sync_targets.target_identities,
                     sync_targets.target_scope_known,
                 );
-            target_delivered = true;
-            releaseReplicationMutationShared(&replication_mutation);
+            exit.target_delivered = true;
+            releaseReplicationMutationShared(&exit.replication_mutation);
             if (builtin.is_test and opts.restore_staging != null and D.test_fail_restore_projection_apply.*) {
                 D.test_fail_restore_projection_apply.* = false;
                 return error.InjectedRestoreProjectionApplyFailure;
@@ -6002,10 +6059,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // waits still occur only after the hot-standby gate below.
             if (append_derived_replay and S.ownerField(self, "executor").*.hasWorkers()) {
                 const notify_executor_start_ns = monotonicTimeNs();
-                notifyExecutorForSyncLevelWithDenseBulkDeferral(S.ownerField(self, "async_context").*, S.ownerField(self, "executor").*, effective_req.sync_level, sequence, sync_targets);
+                notifyExecutorForSyncLevelWithDenseBulkDeferral(S.ownerField(self, "async_context").*, S.ownerField(self, "executor").*, effective_req.sync_level, sequence, sync_targets.*);
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.executor_notify_ns, notify_executor_start_ns);
             }
-            executor_delivered = true;
+            exit.executor_delivered = true;
             if (!opts.bypass_replication_write_gate) {
                 const replication_ctx = self.batchContext();
                 try deferred_replication_gates.waitForDurabilityAndAuthority(replication_ctx.replication_write_gate);
@@ -6049,7 +6106,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var pressure_ctx = self.batchContext();
                 const backlog_pressure_start_ns = monotonicTimeNs();
                 try self.markPrecomputedEnrichmentAppliedForSync(effective_req.sync_level, sequence);
-                try applyDerivedBacklogPressureContext(&pressure_ctx, sequence, effective_req.sync_level, sync_targets);
+                try applyDerivedBacklogPressureContext(&pressure_ctx, sequence, effective_req.sync_level, sync_targets.*);
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.backlog_pressure_ns, backlog_pressure_start_ns);
             }
             const wait_sync_start_ns = monotonicTimeNs();
@@ -6064,12 +6121,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     completion.sequence = sequence;
                     completion.sync_level = effective_req.sync_level;
                     completion.enrichment_fully_precomputed = enrichment_fully_precomputed;
-                    completion.targets = sync_targets;
-                    sync_targets = .{};
+                    completion.targets = sync_targets.*;
+                    sync_targets.* = .{};
                 } else {
                     const sync_span = write_stage_profile.begin(.wait_sync_level);
                     defer sync_span.end();
-                    try self.waitForSyncLevelWithCancellation(effective_req.sync_level, sequence, sync_targets, opts.visibility_cancellation, enrichment_fully_precomputed);
+                    try self.waitForSyncLevelWithCancellation(effective_req.sync_level, sequence, sync_targets.*, opts.visibility_cancellation, enrichment_fully_precomputed);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.sync_wait_ns, sync_wait_start_ns);
             }
@@ -6476,7 +6533,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 else => return err,
             };
             defer alloc.free(raw);
-            var parsed = try std.json.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, alloc, raw, .{ .ignore_unknown_fields = false });
+            var parsed = try record_reader.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, alloc, raw, .{ .ignore_unknown_fields = false });
             defer parsed.deinit();
             const pair = parsed.value.schema_pair orelse return null;
             if (expected.phase != .serving_install or parsed.value.phase != .serving_install or
@@ -6780,11 +6837,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (!std.mem.eql(u8, parsed.doc_key, doc)) return false;
                     keys[idx] = write.key;
                 }
-                std.mem.sort([]const u8, keys[0..n], {}, struct {
-                    fn less(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.lessThan(u8, a, b);
-                    }
-                }.less);
+                @import("../sort_strings.zig").sort(keys[0..n]);
                 try probe.getManySortedPhysical(keys[0..n], values[0..n]);
                 for (values[0..n]) |value| if (value != null) return false;
                 start += n;
@@ -7455,7 +7508,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try graph_deletes.appendSlice(graph_alloc, graph_batch.graph_deletes);
                 var graph_indexes: std.StringHashMapUnmanaged(@import("prepared_graph_effects.zig").Index) = .empty;
                 for (intents.prepared_graph_effects, 0..) |maybe_effects, row_index| if (maybe_effects) |bytes| {
-                    const effects = try std.json.parseFromSliceLeaky(@import("prepared_graph_effects.zig").Effects, graph_alloc, bytes, .{ .allocate = .alloc_always });
+                    const effects = try record_reader.parseFromSliceLeaky(@import("prepared_graph_effects.zig").Effects, graph_alloc, bytes, .{ .allocate = .alloc_always });
                     try effects.validate(intents.writes[row_index].key);
                     try graph_writes.appendSlice(graph_alloc, effects.writes);
                     try graph_deletes.appendSlice(graph_alloc, effects.deletes);

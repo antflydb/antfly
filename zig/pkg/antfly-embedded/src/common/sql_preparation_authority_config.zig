@@ -16,6 +16,7 @@
 //! Private SQL authority neither admits public principals nor authenticates
 //! node transport. One versioned keystore record atomically publishes the pair.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const secrets = @import("secrets.zig");
 const A = std.mem.Allocator;
 pub const bundle_key = "antfly.sql_preparation.authority";
@@ -37,7 +38,7 @@ fn validate(secret: []const u8, issuer: []const u8) !void {
 }
 fn decode(a: A, json: []const u8) !Owned {
     if (json.len > 8192) return error.InvalidSqlPreparationAuthority;
-    var parsed = std.json.parseFromSlice(Bundle, a, json, .{}) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlPreparationAuthority;
+    var parsed = record_reader.parseFromSlice(Bundle, a, json, .{}) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlPreparationAuthority;
     defer parsed.deinit();
     if (parsed.value.version != 1) return error.InvalidSqlPreparationAuthority;
     try validate(parsed.value.secret, parsed.value.issuer);

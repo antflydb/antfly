@@ -20,6 +20,7 @@
 //! section bytes copied verbatim, only renumbering doc IDs in bitmaps.
 
 const std = @import("std");
+const stable_sort = @import("common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const index_mod = @import("index.zig");
 const persistent_mod = @import("storage/persistent.zig");
@@ -67,7 +68,7 @@ pub const MergePolicy = struct {
         const candidates = try alloc.dupe(SegmentInfo, segments);
         defer alloc.free(candidates);
 
-        std.mem.sort(SegmentInfo, candidates, {}, struct {
+        stable_sort.sort(SegmentInfo, candidates, {}, struct {
             fn lessThan(_: void, a: SegmentInfo, b: SegmentInfo) bool {
                 if (a.size != b.size) return a.size < b.size;
                 if (a.has_deletions != b.has_deletions) return a.has_deletions;

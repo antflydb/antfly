@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const birth = @import("../metadata/native_primary_birth.zig");
 const http = @import("../raft/transport/http_common.zig");
@@ -102,6 +103,19 @@ pub fn removeScratch(io: std.Io, directory: []const u8) void {
 
 pub const Port = local.runtime_callback_abi.RequestPort(Request, local.api_operation.RequestContext, Capture);
 
+/// Read only the bounded AFE prefix of a staged shard. Its exact bytes
+/// travel under the receipt's ciphertext digest. Recovery must independently
+/// verify the frames and wrapper before treating this claim as a dependency.
+pub fn readShardClaim(a: std.mem.Allocator, io: std.Io, file: std.Io.File) !codec.TransferClaim {
+    var prefix: [1024]u8 = undefined;
+    var reader = file.reader(io, &prefix);
+    return codec.TransferClaim.read(a, &reader.interface) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.ReadFailed => return reader.err orelse err,
+        else => return error.BackupIntegrityFailure,
+    };
+}
+
 pub fn validateReceipt(request: Request, receipt: birth.BackupReceipt) !void {
     var attempt: [32]u8 = undefined;
     Sha256.hash(request.backup_id, &attempt, .{});
@@ -133,7 +147,7 @@ pub const Client = struct {
             std.crypto.secureZero(u8, token);
             a.free(token);
         }
-        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        const cancellation = http.RequestCancellation.fromToken(context.deadlineCancellation());
         var receiver: Receiver = .{ .request = wire, .context = context, .sink = sink, .max_bytes = max_bytes, .required_cipher = required_cipher };
         const streamed = self.executor.executeStream(a, .{
             .method = .POST,
@@ -146,7 +160,10 @@ pub const Client = struct {
             .cancellation = &cancellation,
         }, .{ .ptr = &receiver, .vtable = &.{ .start = Receiver.start, .write_all = Receiver.write, .flush = Receiver.flush } });
         if (receiver.mismatched_cipher) return error.BackupWriteCipherPolicyMismatch;
-        const consumed = try streamed;
+        const consumed = streamed catch |err| {
+            try context.ensureActive();
+            return err;
+        };
         if (consumed != true) return error.UnsupportedOperation;
         const receipt = receiver.receipt orelse return error.BackupIntegrityFailure;
         if (receiver.bytes != receipt.artifact_size_bytes or !std.mem.eql(u8, &receiver.hasher.finalResult(), &receipt.artifact_sha256))
@@ -222,7 +239,7 @@ const Receiver = struct {
             if (encoded != null or header.value.len > max_receipt_bytes) return error.BackupIntegrityFailure;
             encoded = header.value;
         }
-        const parsed = try std.json.parseFromSlice(birth.BackupReceipt, a, encoded orelse return error.BackupIntegrityFailure, .{});
+        const parsed = try record_reader.parseFromSlice(birth.BackupReceipt, a, encoded orelse return error.BackupIntegrityFailure, .{});
         defer parsed.deinit();
         try validateReceipt(self.request, parsed.value);
         if (parsed.value.artifact_size_bytes > self.max_bytes) return error.BackupExpansionLimitExceeded;

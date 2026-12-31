@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const write_stage_profile = @import("../../write_stage_profile.zig");
 const ordinal_core = @import("storage_ordinals");
 const builtin = @import("builtin");
@@ -1711,8 +1713,9 @@ pub const IndexManager = struct {
     retired_lsm_owner_labels_collapsed: [2]u64 = .{ 0, 0 },
     sparse_indexes: std.ArrayListUnmanaged(SparseIndex),
     graph_indexes: std.ArrayListUnmanaged(GraphIndex),
-    graph_read_owners_mutex: std.atomic.Mutex = .unlocked,
-    retired_graph_read_owners: ?*GraphReadOwner = null,
+    graph_read_owners_mutex: std.Io.Mutex = .init,
+    graph_read_owners_drained: std.Io.Condition = .init,
+    graph_read_owners: ?*GraphReadOwner = null,
     /// The DB-owned lazy metric runtime is notified only after a graph metric
     /// configuration is installed. The callback must not take catalog_mutex.
     graph_metric_notify: ?GraphMetricNotify = null,
@@ -4161,19 +4164,21 @@ pub const IndexManager = struct {
             if (self.retired) |*entry| manager.deinitGraphIndexEntry(entry, self.abandon);
             // Keep the namespace fenced through physical close, including its
             // deferred flushes. Cleanup/recreation can proceed only afterward.
-            manager.lockAtomicWithBackoff(&manager.graph_read_owners_mutex);
-            var link = &manager.retired_graph_read_owners;
+            const io = manager.checkpointIo();
+            manager.graph_read_owners_mutex.lockUncancelable(io);
+            defer manager.graph_read_owners_mutex.unlock(io);
+            var link = &manager.graph_read_owners;
             while (link.*) |owner| {
                 if (owner == self) {
                     link.* = owner.next;
                     break;
                 }
                 link = &owner.next;
-            }
-            manager.graph_read_owners_mutex.unlock();
+            } else unreachable;
             manager.alloc.free(self.path);
             manager.alloc.free(self.name);
             manager.alloc.destroy(self);
+            if (manager.graph_read_owners == null) manager.graph_read_owners_drained.broadcast(io);
         }
     };
 
@@ -4187,6 +4192,14 @@ pub const IndexManager = struct {
                 const owned_name = try self.alloc.dupe(u8, name);
                 errdefer self.alloc.free(owned_name);
                 owner.* = .{ .manager = self, .name = owned_name, .path = try self.alloc.dupe(u8, entry.rebuild_root_path) };
+                // Register before exposing the first reader. Pointer publication
+                // can detach this entry and release the catalog long before the
+                // predecessor reaches deinitGraphIndexEntry.
+                const io = self.checkpointIo();
+                self.graph_read_owners_mutex.lockUncancelable(io);
+                defer self.graph_read_owners_mutex.unlock(io);
+                owner.next = self.graph_read_owners;
+                self.graph_read_owners = owner;
                 entry.read_owner = owner;
             }
             const owner = entry.read_owner.?;
@@ -4198,9 +4211,10 @@ pub const IndexManager = struct {
 
     fn graphRootRetained(self: *const IndexManager, path: []const u8) bool {
         const manager = @constCast(self);
-        manager.lockAtomicWithBackoff(&manager.graph_read_owners_mutex);
-        defer manager.graph_read_owners_mutex.unlock();
-        var owner = manager.retired_graph_read_owners;
+        const io = manager.checkpointIo();
+        manager.graph_read_owners_mutex.lockUncancelable(io);
+        defer manager.graph_read_owners_mutex.unlock(io);
+        var owner = manager.graph_read_owners;
         while (owner) |retained| : (owner = retained.next) {
             if (std.mem.eql(u8, retained.path, path) or
                 (retained.path.len > path.len and std.mem.startsWith(u8, retained.path, path) and retained.path[path.len] == '/')) return true;
@@ -4418,7 +4432,20 @@ pub const IndexManager = struct {
         return self.analysis_contributions;
     }
 
+    /// Standalone fixtures have no primary. Production opens must derive the
+    /// protection requirement from the mounted primary before allocating any
+    /// cache, scratch directory, or physical index backend.
     pub fn initWithOptions(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions) !IndexManager {
+        if (!builtin.is_test) @compileError("open indexes through the primary storage mount");
+        return initBound(alloc, base_path, opts, opts.protection);
+    }
+
+    pub fn initMounted(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions, mount: @import("../protection.zig").Mount) !IndexManager {
+        return initBound(alloc, base_path, opts, mount.indexes());
+    }
+
+    fn initBound(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions, inherited: db_config.IndexProtection) !IndexManager {
+        const protection = opts.resolveProtection(inherited);
         var owned_resource_manager: ?*resource_manager_mod.ResourceManager = null;
         const resource_manager = opts.resource_manager orelse blk: {
             const manager = try alloc.create(resource_manager_mod.ResourceManager);
@@ -4499,7 +4526,7 @@ pub const IndexManager = struct {
             .alloc = alloc,
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
-            .protection = opts.resolveProtection(opts.protection),
+            .protection = protection,
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -5940,7 +5967,7 @@ pub const IndexManager = struct {
         for (records, 0..) |record, position| {
             if (record.kind == .upsert) try reads.append(alloc, .{ .key = record.key, .position = position });
         }
-        std.mem.sort(Read, reads.items, {}, Read.lessThan);
+        stable_sort.sort(Read, reads.items, {}, Read.lessThan);
         if (references) {
             // Probe multi-get captures mutable hits and the immutable layout
             // under one backend lock. One batch selects a coherent tip without
@@ -7614,7 +7641,7 @@ pub const IndexManager = struct {
             const new_config_json = try algebraic_mod.schema_capability.configJsonFromSchemaJsonAlloc(self.alloc, cur.table, schema_json);
             defer self.alloc.free(new_config_json);
 
-            var new_parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, self.alloc, new_config_json, .{ .allocate = .alloc_always });
+            var new_parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, self.alloc, new_config_json, .{ .allocate = .alloc_always });
             defer new_parsed.deinit();
 
             // Skip when the schema-derived capability is unchanged. Compare the
@@ -7796,7 +7823,7 @@ pub const IndexManager = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
+        stable_sort.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
             fn lessThan(_: void, lhs: AssetContentTypeSnapshot.Entry, rhs: AssetContentTypeSnapshot.Entry) bool {
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
             }
@@ -8591,11 +8618,7 @@ pub const IndexManager = struct {
             } else try names.value_ptr.append(alloc, name);
         }
         var page_outputs = pdf_page_outputs.valueIterator();
-        while (page_outputs.next()) |names| std.mem.sort([]const u8, names.items, {}, struct {
-            fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                return std.mem.lessThan(u8, lhs, rhs);
-            }
-        }.less);
+        while (page_outputs.next()) |names| @import("../../sort_strings.zig").sort(names.items);
         var seed_catalog = try enrichment_catalog.SeedCatalog.init(alloc, self.enrichments.items);
         errdefer seed_catalog.deinit(alloc);
         const arena = completion_plan.arena.allocator();
@@ -9271,12 +9294,11 @@ pub const IndexManager = struct {
     fn deinitGraphIndexEntry(self: *IndexManager, entry: *GraphIndex, abandon_after_crash: bool) void {
         if (entry.read_owner) |owner| {
             entry.read_owner = null;
-            self.lockAtomicWithBackoff(&self.graph_read_owners_mutex);
+            std.debug.assert(owner.manager == self);
+            // The catalog reference keeps the owner alive until both fields
+            // are published by the release below.
             owner.retired = entry.*;
             owner.abandon = abandon_after_crash;
-            owner.next = self.retired_graph_read_owners;
-            self.retired_graph_read_owners = owner;
-            self.graph_read_owners_mutex.unlock();
             owner.release();
             return;
         }
@@ -9297,6 +9319,26 @@ pub const IndexManager = struct {
         if (entry.artifact_sources.len > 0) self.alloc.free(entry.artifact_sources);
         self.alloc.free(entry.rebuild_root_path);
         entry.config.deinit(self.alloc);
+    }
+
+    /// Only final manager shutdown waits for retired roots. A normal logical
+    /// drop or repair never waits under the catalog or apply lock. The last
+    /// reader may still need the manager to close stores and clear their keys.
+    fn waitForGraphReadOwners(self: *IndexManager) void {
+        const io = self.checkpointIo();
+        self.graph_read_owners_mutex.lockUncancelable(io);
+        defer self.graph_read_owners_mutex.unlock(io);
+        while (self.graph_read_owners != null) {
+            if (comptime builtin.os.tag == .freestanding or builtin.single_threaded)
+                @panic("cannot close index manager with outstanding graph readers");
+            if (self.io != null) {
+                self.graph_read_owners_drained.waitUncancelable(io, &self.graph_read_owners_mutex);
+            } else {
+                self.graph_read_owners_mutex.unlock(io);
+                @import("antfly_platform").time.yieldNow();
+                self.graph_read_owners_mutex.lockUncancelable(io);
+            }
+        }
     }
 
     fn waitForGraphMetricSchedulePins(self: *IndexManager) void {
@@ -9386,6 +9428,7 @@ pub const IndexManager = struct {
         for (self.graph_indexes.items) |*entry| {
             if (abandon_after_crash) self.abandonGraphIndexEntryAfterCrash(entry) else self.freeGraphIndexEntry(entry);
         }
+        self.waitForGraphReadOwners();
         for (self.algebraic_indexes.items) |*entry| {
             self.freeAlgebraicIndexEntry(entry);
         }
@@ -13983,8 +14026,9 @@ pub const IndexManager = struct {
         const index = entry.index;
         // A portable import can rebuild a managed posting sidecar while its
         // LSM retains mutation authority. The installed sidecar writer still
-        // owns its encrypted WAL extent. Closing it must never mint AUTHORITY.
-        if (!denseIndexUsesVectorBlocks(entry) or (boundary == .idle and !index.experimentalPostingWalAuthoritative())) return null;
+        // owns its encrypted WAL extent, including during idle publication.
+        // Store.captureWalBoundary excludes serving and backup handles.
+        if (!denseIndexUsesVectorBlocks(entry)) return null;
         if (!index.experimental_posting_checkpoint_build_mu.tryLock()) return busy;
         defer if (!claimed) index.experimental_posting_checkpoint_build_mu.unlock();
         if (!index.experimental_posting_sidecar_managed) return null;
@@ -14176,7 +14220,7 @@ pub const IndexManager = struct {
                         missing_count += 1;
                     }
                 }
-                std.mem.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
+                stable_sort.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
                 for (misses[0..missing_count], 0..) |miss, i| missing_ids[i] = miss.id;
                 var selected: hbc_mod.HBCIndex.MetadataRows = .{};
                 defer self.metadata.releaseRows(&selected);
@@ -15482,7 +15526,7 @@ pub const IndexManager = struct {
         var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
         while (row) |kv| : (row = try cursor.next()) {
             if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-            try jobs.append(arena.allocator(), try std.json.parseFromSliceLeaky(GraphReplacementBuild, arena.allocator(), kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }));
+            try jobs.append(arena.allocator(), try record_reader.parseFromSliceLeaky(GraphReplacementBuild, arena.allocator(), kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }));
         }
         const owner = try alloc.create(std.heap.ArenaAllocator);
         owner.* = arena;
@@ -15609,7 +15653,7 @@ pub const IndexManager = struct {
             var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
             while (row) |kv| : (row = try cursor.next()) {
                 if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-                try builds.append(a, .{ .key = try a.dupe(u8, kv.key), .build = try std.json.parseFromSliceLeaky(GraphReplacementBuild, a, kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) });
+                try builds.append(a, .{ .key = try a.dupe(u8, kv.key), .build = try record_reader.parseFromSliceLeaky(GraphReplacementBuild, a, kv.value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) });
             }
         }
         for (builds.items) |item| {
@@ -17698,16 +17742,17 @@ pub const IndexManager = struct {
             self.catalog_mutex.unlockExclusive();
             return error.IndexGenerationStillActive;
         }
-        self.lockAtomicWithBackoff(&self.graph_read_owners_mutex);
-        var owner = self.retired_graph_read_owners;
+        const graph_io = self.checkpointIo();
+        self.graph_read_owners_mutex.lockUncancelable(graph_io);
+        var owner = self.graph_read_owners;
         while (owner) |retained| : (owner = retained.next) {
             if (std.mem.eql(u8, retained.name, name)) {
-                self.graph_read_owners_mutex.unlock();
+                self.graph_read_owners_mutex.unlock(graph_io);
                 self.catalog_mutex.unlockExclusive();
                 return error.IndexGenerationStillActive;
             }
         }
-        self.graph_read_owners_mutex.unlock();
+        self.graph_read_owners_mutex.unlock(graph_io);
         if (active_path) |path| self.invalidateIndexPathCaches(path);
         self.invalidateIndexPathCaches(canonical_path);
         self.catalog_mutex.unlockExclusive();
@@ -17935,6 +17980,15 @@ pub const IndexManager = struct {
     pub fn detachReplacementIndex(self: *IndexManager, name: []const u8) !DetachedIndex {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
+        // A private replacement can be adopted by a different manager. Never
+        // move its old manager's registration, or any reader that borrows it.
+        if (self.graphIndex(name)) |entry| {
+            if (entry.read_owner) |owner| {
+                if (owner.references.load(.acquire) != 1) return error.IndexGenerationStillActive;
+                entry.read_owner = null;
+                owner.release();
+            }
+        }
         const detached = self.detachInMemoryNoLock(name) orelse return error.IndexNotFound;
         self.invalidateWritePlanSnapshot();
         return detached;
@@ -18060,9 +18114,8 @@ pub const IndexManager = struct {
         protection: db_config.IndexProtection,
     ) !void {
         if (is_hostless) return error.Unsupported;
-        var manager = try IndexManager.init(alloc, db_root);
+        var manager = try initBound(alloc, db_root, .{}, protection);
         defer manager.deinit();
-        manager.protection = protection;
 
         const canonical_path = try manager.indexPath(index_name);
         defer alloc.free(canonical_path);
@@ -19774,7 +19827,7 @@ pub const IndexManager = struct {
             if (root.len == 0 and request.embedding_name.len > 0) root = self.assetGroupRoot(request.embedding_name);
             if (root.len == 0) continue;
             const cfg = self.getEnrichment(.asset, root).?;
-            const source = try std.json.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
+            const source = try record_reader.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
             defer source.deinit();
             request.group_artifact_name = try alloc.dupe(u8, root);
             request.group_configuration = @import("../group_sources.zig").definitionDigest(root, source.value);
@@ -26409,7 +26462,7 @@ pub const IndexManager = struct {
         }
         if (pending_artifact_loads.items.len == 0) return;
 
-        std.mem.sort(PendingSparseArtifactValidationLoad, pending_artifact_loads.items, {}, struct {
+        stable_sort.sort(PendingSparseArtifactValidationLoad, pending_artifact_loads.items, {}, struct {
             fn lessThan(_: void, a: PendingSparseArtifactValidationLoad, b: PendingSparseArtifactValidationLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -27841,6 +27894,9 @@ pub const IndexManager = struct {
 
     fn repairCleanupState(self: *IndexManager) !?index_repair_state.State {
         const location = self.repair_cleanup_checkpoint orelse return null;
+        // An absent or foreign binding cannot certify that an old generation
+        // is reclaimable, even if no checkpoint exists at that location.
+        if (location.parent != self.protection.directoryParent()) return error.LsmDirectoryIndexProtectionRequired;
         return index_repair_state.loadAt(self.alloc, location) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
@@ -28748,7 +28804,7 @@ pub const IndexManager = struct {
                             cfg.name,
                         );
                         posting_sequence = applied_sequence;
-                        index.activateExperimentalPostingReads(applied_sequence) catch |err| switch (err) {
+                        index.activateMountedPostingSidecar(applied_sequence, read_only) catch |err| switch (err) {
                             error.MissingPostingCheckpoint, error.PostingCheckpointSequenceMismatch => {
                                 if (!read_only) index.invalidateExperimentalPostingSidecar() catch |invalidate_err| {
                                     std.log.warn("dense posting sidecar startup invalidation failed index={s} err={s}", .{ cfg.name, @errorName(invalidate_err) });
@@ -29064,8 +29120,7 @@ pub const IndexManager = struct {
                     .reverse_lsm_root_generation = self.lsm_root_generation,
                     .edge_type_configs = graph_cfg.edge_type_configs,
                     .metric_configs = graph_cfg.metric_configs,
-                    .rebuild_root_path = path,
-                    .rebuild_owner_generation = coverageGenerationForConfig(cfg),
+                    .rebuild_state = self.rebuildState(.graph, path, cfg),
                     .algebraic_semiring_traversal = graph_cfg.algebraic_semiring_traversal,
                     .ttl_duration_ns = graph_cfg.ttl_duration_ns,
                 });
@@ -29919,7 +29974,7 @@ pub const IndexManager = struct {
         }
         var removed_sources: u64 = 0;
         if (txn.get(enrichment_catalog_key)) |previous| {
-            const old = try std.json.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
+            const old = try record_reader.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
             for (old) |cfg| {
                 if (cfg.group_source_json.len == 0) continue;
                 const retained = for (self.enrichments.items) |current| {
@@ -29929,7 +29984,7 @@ pub const IndexManager = struct {
                 removed_sources += 1;
                 if (table == 0) continue;
                 const groups = @import("../group_sources.zig");
-                const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+                const source = try record_reader.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
                 try @import("../group_source_baseline.zig").invalidate(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
             }
         } else |err| if (err != error.NotFound) return err;
@@ -29937,7 +29992,7 @@ pub const IndexManager = struct {
         if (table != 0) for (self.enrichments.items) |cfg| {
             if (cfg.group_source_json.len == 0) continue;
             const groups = @import("../group_sources.zig");
-            const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+            const source = try record_reader.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
             try @import("../group_source_baseline.zig").pinIncarnation(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
         };
         try txn.put(enrichment_catalog_key, data);
@@ -30089,7 +30144,7 @@ pub const IndexManager = struct {
             var row = try cursor.seekAtOrAfter(graph_replacement_build_prefix);
             while (row) |kv| : (row = try cursor.next()) {
                 if (!std.mem.startsWith(u8, kv.key, graph_replacement_build_prefix)) break;
-                var job = try std.json.parseFromSlice(GraphReplacementBuild, self.alloc, kv.value, .{ .ignore_unknown_fields = true });
+                var job = try record_reader.parseFromSlice(GraphReplacementBuild, self.alloc, kv.value, .{ .ignore_unknown_fields = true });
                 defer job.deinit();
                 pending_version = @max(pending_version, if (replacementNeedsProducerReader(job.value)) @as(u32, 3) else 2);
                 if (job.value.config) |config| {
@@ -30324,11 +30379,7 @@ pub const IndexManager = struct {
                 !std.mem.eql(u8, sibling.source_artifact, cfg.source_artifact)) continue;
             try labels.appendSlice(a, sibling.labels);
         }
-        std.mem.sort([]const u8, labels.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(labels.items);
         return try std.json.Stringify.valueAlloc(a, labels.items, .{});
     }
 
@@ -30347,11 +30398,7 @@ pub const IndexManager = struct {
         var result: std.StringHashMapUnmanaged([]const u8) = .empty;
         var it = buckets.iterator();
         while (it.next()) |entry| {
-            std.mem.sort([]const u8, entry.value_ptr.items, {}, struct {
-                fn less(_: void, l: []const u8, rhs: []const u8) bool {
-                    return std.mem.lessThan(u8, l, rhs);
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(entry.value_ptr.items);
             try result.put(a, entry.key_ptr.*, try std.json.Stringify.valueAlloc(a, entry.value_ptr.items, .{}));
         }
         return result;
@@ -30713,7 +30760,7 @@ pub const IndexManager = struct {
             }
             try validateEnrichmentConfig(self, cfg);
             if (cfg.prior_context_json.len > 0) {
-                const context = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, self.alloc, cfg.prior_context_json, .{});
+                const context = try record_reader.parseFromSlice(@import("../group_sources.zig").PriorContext, self.alloc, cfg.prior_context_json, .{});
                 defer context.deinit();
                 if (!enrichment_config_validation.priorSharesGroup(self.enrichments.items, cfg.name, context.value.artifact)) return error.InvalidEnrichmentConfig;
             }
@@ -33357,7 +33404,7 @@ pub const IndexManager = struct {
             }
         }
 
-        std.mem.sort(Candidate, candidates[0..filled], {}, Candidate.less);
+        stable_sort.sort(Candidate, candidates[0..filled], {}, Candidate.less);
         var unique_count: usize = 0;
         for (candidates[0..filled]) |candidate| {
             if (unique_count != 0 and candidates[unique_count - 1].id == candidate.id) {
@@ -34555,7 +34602,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return docs;
 
-        std.mem.sort(PendingOrdinalLookup, pending.items, {}, struct {
+        stable_sort.sort(PendingOrdinalLookup, pending.items, {}, struct {
             fn lessThan(_: void, lhs: PendingOrdinalLookup, rhs: PendingOrdinalLookup) bool {
                 return std.mem.order(u8, lhs.store_key, rhs.store_key) == .lt;
             }
@@ -36422,7 +36469,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return false;
 
-        std.mem.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
+        stable_sort.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
             fn lessThan(_: void, a: PendingDenseArtifactLoad, b: PendingDenseArtifactLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -36552,7 +36599,7 @@ pub const IndexManager = struct {
         }
         if (pending.items.len == 0) return false;
 
-        std.mem.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
+        stable_sort.sort(PendingDenseArtifactLoad, pending.items, {}, struct {
             fn lessThan(_: void, a: PendingDenseArtifactLoad, b: PendingDenseArtifactLoad) bool {
                 return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
             }
@@ -37271,7 +37318,7 @@ pub const IndexManager = struct {
         }
 
         if (leaf_sizes.items.len > 0) {
-            std.mem.sort(usize, leaf_sizes.items, {}, struct {
+            stable_sort.sort(usize, leaf_sizes.items, {}, struct {
                 fn lessThan(_: void, a: usize, b: usize) bool {
                     return a < b;
                 }
@@ -37895,7 +37942,7 @@ pub const IndexManager = struct {
         }
         if (key_count == 0) return;
 
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = try manager.alloc.alloc([]const u8, key_count);
         defer manager.alloc.free(artifact_keys);
@@ -38020,7 +38067,7 @@ pub const IndexManager = struct {
                 reads[i] = DenseArtifactReadKey.init(key, slot);
                 owned += 1;
             }
-            std.mem.sort(DenseArtifactReadKey, reads[0..wave_count], {}, DenseArtifactReadKey.lessThan);
+            stable_sort.sort(DenseArtifactReadKey, reads[0..wave_count], {}, DenseArtifactReadKey.lessThan);
             for (reads[0..wave_count], 0..) |read, i| keys[i] = read.key;
             try session.getManySorted(store, keys[0..wave_count], values[0..wave_count]);
             var artifacts: [wave_size]DenseArtifactReadKey = undefined;
@@ -38045,7 +38092,7 @@ pub const IndexManager = struct {
             // may recycle the session's raw read storage.
             if (artifact_count != 0) {
                 const artifact_reads = artifacts[0..artifact_count];
-                std.mem.sort(DenseArtifactReadKey, artifact_reads, {}, DenseArtifactReadKey.lessThan);
+                stable_sort.sort(DenseArtifactReadKey, artifact_reads, {}, DenseArtifactReadKey.lessThan);
                 for (artifact_reads, 0..) |artifact, i| keys[i] = artifact.key;
                 try session.getManySorted(store, keys[0..artifact_count], values[0..artifact_count]);
                 for (artifact_reads, values[0..artifact_count]) |artifact, maybe_raw| {
@@ -38203,7 +38250,7 @@ pub const IndexManager = struct {
         }
         if (vector_block_generation) |generation| {
             const shard_count = generation.opened.store.manifest.?.shard_count;
-            std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
+            stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
             var read_buffer: vector_block_store_mod.ExactReadBuffer = .{};
             defer read_buffer.deinit(manager.alloc);
@@ -38362,7 +38409,7 @@ pub const IndexManager = struct {
             return loadDenseInlinePrimaryMatrix(loader, entry, session, metadata, artifact_reads[0..key_count], matrix_positions, matrix, scratch, dims, index, transform);
         }
 
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = try manager.alloc.alloc([]const u8, key_count);
         defer manager.alloc.free(artifact_keys);
@@ -38623,7 +38670,7 @@ pub const IndexManager = struct {
             key_count += 1;
         }
         const shard_count = generation.opened.store.manifest.?.shard_count;
-        std.mem.sort(DenseArtifactReadKey, reads, shard_count, DenseArtifactReadKey.blockLessThan);
+        stable_sort.sort(DenseArtifactReadKey, reads, shard_count, DenseArtifactReadKey.blockLessThan);
         const requests = try read_alloc.alloc(vector_block_store_mod.ProjectionReadRequest, reads.len);
         defer read_alloc.free(requests);
         for (reads, 0..) |read, i| {
@@ -39510,7 +39557,7 @@ pub const IndexManager = struct {
         }
         if (vector_block_generation) |generation| {
             const shard_count = generation.opened.store.manifest.?.shard_count;
-            std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
+            stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             const block_read_start = platform_time.monotonicNs();
             const locations = try key_alloc.alloc(?vector_block_store_mod.LocatedValue, key_count);
             @memset(locations, null);
@@ -39705,7 +39752,7 @@ pub const IndexManager = struct {
         // The primary LSM multi-get contract requires lexical ordering. This
         // is also the only sort paid when no matching native generation is
         // installed.
-        std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
 
         const artifact_keys = scratch.artifact_keys[0..key_count];
         for (artifact_reads[0..key_count], 0..) |artifact_read, i| artifact_keys[i] = artifact_read.key;
@@ -39920,7 +39967,7 @@ pub const IndexManager = struct {
             read_count += 1;
         }
         if (read_count == 0) return;
-        std.mem.sort(DenseArtifactReadKey, reads[0..read_count], {}, DenseArtifactReadKey.lessThan);
+        stable_sort.sort(DenseArtifactReadKey, reads[0..read_count], {}, DenseArtifactReadKey.lessThan);
         const keys = scratch.artifact_keys[0..read_count];
         for (reads[0..read_count], 0..) |read, i| keys[i] = read.key;
         const values = scratch.raw_values[0..read_count];
@@ -40128,7 +40175,7 @@ pub const IndexManager = struct {
                 if (meta.len == 0) continue;
                 try reads.append(scratch, .{ .key = try denseVectorArtifactKeyForMetadataAlloc(scratch, entry, meta), .slot = slot });
             }
-            std.mem.sort(Read, reads.items, {}, Read.less);
+            stable_sort.sort(Read, reads.items, {}, Read.less);
             const keys = try scratch.alloc([]const u8, reads.items.len);
             const values = try scratch.alloc(?[]const u8, reads.items.len);
             for (reads.items, keys) |item, *key| key.* = item.key;
@@ -40520,7 +40567,7 @@ pub const IndexManager = struct {
 
         if (pending_artifact_loads.items.len > 0) {
             const sort_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
-            std.mem.sort(PendingSparseArtifactLoad, pending_artifact_loads.items, {}, struct {
+            stable_sort.sort(PendingSparseArtifactLoad, pending_artifact_loads.items, {}, struct {
                 fn lessThan(_: void, a: PendingSparseArtifactLoad, b: PendingSparseArtifactLoad) bool {
                     return std.mem.order(u8, a.artifact_key, b.artifact_key) == .lt;
                 }
@@ -40945,7 +40992,7 @@ pub const IndexManager = struct {
             if (i % 256 == 0) try control.check();
             id.* = iter.next().?.*;
         }
-        std.mem.sort(u64, result, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, result, {}, std.sort.asc(u64));
         try control.check();
         return result;
     }
@@ -43258,12 +43305,12 @@ pub fn enrichmentToPublic(alloc: Allocator, cfg: enrichment_catalog.EnrichmentCo
         };
     }
     if (cfg.group_source_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
+        const parsed = try record_reader.parseFromSlice(@import("../group_sources.zig").Config, alloc, cfg.group_source_json, .{});
         defer parsed.deinit();
         out.source = try parsed.value.clone(alloc);
     }
     if (cfg.prior_context_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(@import("../group_sources.zig").PriorContext, alloc, cfg.prior_context_json, .{});
+        const parsed = try record_reader.parseFromSlice(@import("../group_sources.zig").PriorContext, alloc, cfg.prior_context_json, .{});
         defer parsed.deinit();
         out.prior_context = try parsed.value.clone(alloc);
     }
@@ -43778,7 +43825,7 @@ pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
             break :blk text.source_artifact_name == null and text.source_artifact_names.len == 0;
         },
         .algebraic => blk: {
-            var parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const algebraic = parsed.value;
             if (algebraic.version != 2 or algebraic.table.len == 0 or algebraic.capability_fingerprint.len == 0 or
@@ -45837,7 +45884,7 @@ test "repair shadow cleanup rechecks the rollback inventory before collecting an
     try fs_paths.createDirPathPortable(std.testing.io, orphan);
     var manager = try IndexManager.init(alloc, base);
     defer manager.deinit();
-    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io);
+    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io, manager.protection.directoryParent());
     const Restart = struct {
         location: index_repair_state.Location,
 
@@ -49197,7 +49244,7 @@ fn runIndexManagerReplayFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -49251,7 +49298,7 @@ fn runModeledIndexManagerReplayFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -49358,7 +49405,7 @@ fn runModeledIndexManagerCrashFixtures(alloc: Allocator) !void {
         try fixture_paths.append(alloc, try alloc.dupe(u8, entry.path));
     }
 
-    std.mem.sort([]u8, fixture_paths.items, {}, struct {
+    stable_sort.sort([]u8, fixture_paths.items, {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.order(u8, lhs, rhs) == .lt;
         }
@@ -56895,7 +56942,7 @@ pub fn testHourlyConfigAlloc(alloc: Allocator, schema: []const u8) ![]u8 {
         \\{"type":"algebraic","derive_from_schema":true,"aggregates":[{"name":"h","op":"count","time":"at","bucket":"hour"}]}
     , schema);
     defer alloc.free(public);
-    const parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, public, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(algebraic_mod.index.Config, alloc, public, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return std.json.Stringify.valueAlloc(alloc, parsed.value, .{ .emit_null_optional_fields = false });
 }
@@ -64844,6 +64891,70 @@ test "detached posting input pins native references across source replacement an
     try std.testing.expect(prepared.input == null);
     const result = try manager.publishPreparedDensePostingRefresh(prepared);
     try std.testing.expectEqual(@as(usize, 0), result.repaired);
+}
+
+test "graph read ownership fences detached encrypted roots through final storage close" {
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-retained-repair-root");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var protection = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(73), @splat(5));
+    defer protection.deinit();
+    protection.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(a, std.mem.span(path), .{ .protection = .{ .directory = &protection } });
+    defer manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "g", .kind = .graph, .config_json = "{}" }});
+    const root = try a.dupe(u8, manager.graphIndex("g").?.rebuild_root_path);
+    defer a.free(root);
+    {
+        const owner = try manager.retainGraphReadOwner("g");
+        defer owner.release();
+        var cut = try manager.graphIndex("g").?.index.beginEdgeReadContext(.both);
+        defer cut.deinit();
+        // A private candidate cannot transfer an outstanding reader to
+        // another manager. A serving predecessor can still be displaced.
+        try std.testing.expectError(error.IndexGenerationStillActive, manager.detachReplacementIndex("g"));
+        {
+            var predecessor = manager.detachInMemoryNoLock("g") orelse return error.TestUnexpectedResult;
+            defer manager.destroyDetachedReplacementIndex(&predecessor);
+            try std.testing.expect(manager.graphRootRetained(root));
+        }
+        try std.testing.expect(manager.graphRootRetained(root));
+        const rows = try cut.boundedAt(a, "absent", &.{}, .out, 8, 4096, 1);
+        defer graph_mod.GraphIndex.freeEdges(a, rows);
+        try std.testing.expectEqual(0, rows.len);
+    }
+    try std.testing.expect(!manager.graphRootRetained(root));
+}
+
+test "graph read ownership drains before the manager and its resource budget disappear" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-retained-manager-close");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(a, std.mem.span(path));
+    var local_close = true;
+    defer if (local_close) manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "g", .kind = .graph, .config_json = "{}" }});
+    const owner = try manager.retainGraphReadOwner("g");
+    defer if (local_close) owner.release();
+    const thread = try std.Thread.spawn(.{}, IndexManager.deinit, .{&manager});
+    local_close = false;
+    defer thread.join();
+    defer owner.release();
+    // The manager has relinquished its catalog reference. Only this reader
+    // can now close the index and signal the teardown waiter.
+    while (owner.references.load(.acquire) != 1) @import("antfly_platform").time.yieldNow();
+    try std.testing.expect(manager.graphRootRetained(owner.path));
 }
 
 test "graph artifact rebuild lease drains scheduler pins and excludes new snapshots" {

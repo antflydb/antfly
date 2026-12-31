@@ -18,6 +18,7 @@
 //! The namespace retirement and reset protocols retain exclusive custody of
 //! physical loss, participant drainage and the Boot recovery cursor.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const boots = @import("boots.zig");
 const binding = @import("attestation.zig");
@@ -174,7 +175,7 @@ pub const Cut = struct {
         try req.validate();
         if (req.before.metadata_group_id != group or !std.mem.eql(u8, &req.cut_digest, &self.fingerprint())) return error.InvalidCatalogRecord;
         try req.before.verifyRetainedPq(reader, group);
-        const view = try std.json.parseFromSliceLeaky(Image, a, self.image, .{});
+        const view = try record_reader.parseFromSliceLeaky(Image, a, self.image, .{});
         const table = view.table;
         const range = view.range;
         const physical = req.before.binding;
@@ -309,7 +310,7 @@ fn read(a: A, reader: anytype, group: u64, subject: Digest) !?Observation {
         !std.mem.eql(u8, bytes, try std.json.Stringify.valueAlloc(a, signed.*, .{}))) return error.InvalidCatalogRecord;
     const request = signed.command.settle_lost_native;
     if (!std.mem.eql(u8, &subject, &try request.before.digest())) return error.InvalidCatalogRecord;
-    const verifier = (try @import("../../hybrid_proof.zig").retainedRootVerifier(a, reader, group, signed.identity, true)) orelse return error.InvalidCatalogRecord;
+    const verifier = try @import("../../hybrid_proof.zig").retainedRootVerifier(a, reader, group, signed.identity);
     try signed.verifyBootPq(verifier);
     var cut: Cut = .{
         .request = request,
@@ -350,7 +351,7 @@ pub fn pendingDrop(backing: A, reader: anytype, group: u64, before: binding.Sign
     var expected = prior.before;
     expected.relational_retirement_json = "";
     if (!std.meta.eql(before, prior.request.before) or !tables.tableDefinitionsEqual(expected, table)) return error.SqlRelationOwnerChanged;
-    const job = try std.json.parseFromSliceLeaky(retirement.Job, a, prior.before.relational_retirement_json, .{});
+    const job = try record_reader.parseFromSliceLeaky(retirement.Job, a, prior.before.relational_retirement_json, .{});
     return .{ .settlement = prior.digest, .target_schema_json = try backing.dupe(u8, job.target_schema_json) };
 }
 

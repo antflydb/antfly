@@ -59,6 +59,21 @@ def remaining_seconds(deadline):
     return remaining
 
 
+def _read_guard(deadline):
+    """Inherit cancellation and the earliest deadline even in nested inventory scans."""
+    from . import operation_control
+
+    if budget := operation_control.current():
+        deadline = budget.limit("deadline", deadline)
+
+    def check():
+        operation_control.check_interrupted()
+        if deadline is not None:
+            remaining_seconds(deadline)
+
+    return check
+
+
 def bounded_recovery_chunks(reader, size, deadline, *, block_size=1024 * 1024):
     """Consume exactly one pinned payload, including the final EOF check."""
     if (
@@ -68,21 +83,22 @@ def bounded_recovery_chunks(reader, size, deadline, *, block_size=1024 * 1024):
         or block_size <= 0
     ):
         raise VerificationError("invalid recovery stream bounds")
+    check = _read_guard(deadline)
     remaining = size
     while remaining:
         limit = min(remaining, block_size)
         # read1 makes at most one raw read. Reject late data before handing
         # it to the archive writer, hash function or encrypted ZIP spool.
-        remaining_seconds(deadline)
+        check()
         chunk = reader.read1(limit)
-        remaining_seconds(deadline)
+        check()
         if not chunk or len(chunk) > limit:
             raise VerificationError("recovery stream differs from pinned size")
         remaining -= len(chunk)
         yield chunk
-    remaining_seconds(deadline)
+    check()
     trailing = reader.read(1)
-    remaining_seconds(deadline)
+    check()
     if trailing != b"":
         raise VerificationError("recovery stream exceeds pinned size")
 
@@ -501,26 +517,23 @@ def hash_generation(stream, size, *, prefix=b"", deadline=None):
     """Hash a file of exactly the observed size, including any header already read."""
     if len(prefix) > size:
         raise ValueError("pinned recovery file grew")
+    check = _read_guard(deadline)
     digest = hashlib.sha256(prefix)
     remaining = size - len(prefix)
     buffer = memoryview(bytearray(min(remaining, 256 * 1024)))
     while remaining:
-        if deadline is not None:
-            remaining_seconds(deadline)
+        check()
         window = buffer[:remaining]
         count = stream.readinto1(window)
-        if deadline is not None:
-            remaining_seconds(deadline)
+        check()
         if not count or not 0 < count <= len(window):
             raise ValueError("short pinned recovery file")
         digest.update(window[:count])
         remaining -= count
-    if deadline is not None:
-        remaining_seconds(deadline)
+    check()
     if stream.read(1) != b"":
         raise ValueError("pinned recovery file grew")
-    if deadline is not None:
-        remaining_seconds(deadline)
+    check()
     return digest
 
 

@@ -28,6 +28,16 @@ plan to combine their recovery with backup drills.
 For local inventories with destroyed copies, include destruction_records and
 destruction_records_sha256 on the version 3 scope. Preserve each receipt at
 the location specified in the independently pinned destruction registry.
+For each version 9 local inventory and when using native key descriptors,
+Raft snapshot transfers or standby generations, declare retained_roots next
+to scope. Map each absolute path to {"kind": "...", "refs": ["..."]} using
+independently approved references. Omit copies already covered by approved
+directory envelopes, voter snapshot ownership or native repositories.
+Use the inventory format as kind for a detached file or tree. Use archives
+for a dedicated mounted backup directory, raft_transfers for snapshots/,
+and capture or activation for a standby root with its seed references.
+The archive walk checks every file and rejects unlisted versions. A
+seedless activation must still declare its root with an empty refs array.
 To reconcile individual disk images on a version 3 or later local scope, pin
 replica_envelopes and replica_envelopes_sha256. Include every surviving
 directory.key in the independent register, including historical copies.
@@ -81,10 +91,11 @@ snapshot scopes with mounted verification. Versions 6 through 8 can opt in.
 
 import argparse
 import json
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from recovery import lifecycle, operation_control
+from recovery.evidence import VerificationError
 from recovery.retirement import CLEAR, DEPENDENCY, PROGRESS, UNVERIFIED, reconcile
 
 # Keep the historical Python entry points used by inventory and recovery
@@ -160,23 +171,41 @@ def main(argv=None):
         action="store_true",
         help="retry --checkpoint-out after an interrupted sync, accepting only identical verified private output",
     )
+    lifecycle.add_timeout_argument(parser)
+    operation_control.add_limits(parser, rows=False)
     args = parser.parse_args(argv)
     try:
-        report = reconcile(
-            args.plan,
-            lambda: datetime.now(UTC),
-            antfly=args.antfly,
-            dependency_manifest=args.dependency_manifest,
-            rotation_progress=args.rotation_progress,
-            resume_from=args.resume_from,
-            checkpoint_out=args.checkpoint_out,
-            retry_checkpoint=args.retry_checkpoint,
-            expect_plan_sha256=args.expect_plan_sha256,
-        )
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        with operation_control.offline(
+            args, deadline=lifecycle.operation_deadline(args), disposable_readers=True
+        ) as budget:
+            publication_checks = []
+            report = reconcile(
+                args.plan,
+                lambda: datetime.now(UTC),
+                antfly=args.antfly,
+                dependency_manifest=args.dependency_manifest,
+                rotation_progress=args.rotation_progress,
+                resume_from=args.resume_from,
+                checkpoint_out=args.checkpoint_out,
+                retry_checkpoint=args.retry_checkpoint,
+                expect_plan_sha256=args.expect_plan_sha256,
+                deadline=budget.deadline,
+                retain_check=publication_checks.append,
+            )
+            encoded = operation_control.encode_report(report)
+            for check in publication_checks:
+                check()
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        VerificationError,
+    ) as error:
         report = {"status": UNVERIFIED, "reason": str(error)}
-    json.dump(report, sys.stdout, sort_keys=True)
-    print()
+        encoded = json.dumps(report, sort_keys=True)
+    print(encoded)
     return {CLEAR: 0, DEPENDENCY: 1, UNVERIFIED: 2, PROGRESS: 3}[report["status"]]
 
 

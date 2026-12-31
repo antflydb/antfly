@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const index_metadata = @import("../api/index_metadata.zig");
 const ant_json = @import("antfly-json");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -1639,7 +1640,7 @@ pub const ManagedEmbedder = struct {
         request_id: []const u8,
         retry_not_before_ns: ?*u64,
     ) !PreparedQueryEmbedding {
-        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, .generic);
+        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, .generic, null);
     }
 
     pub fn prepareQueryEmbeddingForInvocation(
@@ -1652,7 +1653,23 @@ pub const ManagedEmbedder = struct {
         retry_not_before_ns: ?*u64,
         uses_template: bool,
     ) !PreparedQueryEmbedding {
-        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, if (uses_template) .after_render else .text);
+        return self.prepareAdmittedQueryEmbedding(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, uses_template, null);
+    }
+
+    /// Shared provider configurations outlive individual callers. Install
+    /// their read grant only on the overlay, before capability discovery.
+    pub fn prepareAdmittedQueryEmbedding(
+        self: *const ManagedEmbedder,
+        alloc: std.mem.Allocator,
+        index_name: []const u8,
+        deadline_ns: u64,
+        cancellation: ?CancellationToken,
+        request_id: []const u8,
+        retry_not_before_ns: ?*u64,
+        uses_template: bool,
+        admission: ?provider_limits.AdmissionGuard,
+    ) !PreparedQueryEmbedding {
+        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, if (uses_template) .after_render else .text, admission);
     }
 
     fn prepareQueryEmbeddingWithPlacement(
@@ -1664,11 +1681,20 @@ pub const ManagedEmbedder = struct {
         request_id: []const u8,
         retry_not_before_ns: ?*u64,
         placement: enum { generic, text, after_render },
+        admission: ?provider_limits.AdmissionGuard,
     ) !PreparedQueryEmbedding {
         const configured = self.findQueryEntry(index_name) orelse return error.EmbeddingIndexNotFound;
         if (configured.attribution_denied) return error.InferenceAttributionDenied;
         var entry = configured.requestOverlay(alloc);
         errdefer entry.auth_header_cache.deinit(alloc);
+        if (admission) |grant| {
+            if (entry.guarded_attempt) |bound| {
+                if (bound.guard.ptr != grant.ptr or bound.guard.check != grant.check) return error.Forbidden;
+            } else {
+                entry.guarded_attempt = .{ .guard = grant, .quota = if (entry.quota) |quota| quota.limiter() else null };
+            }
+            try grant.revalidate();
+        }
         entry.deadline_ns = deadline_ns;
         if (cancellation) |token| entry.cancellation = token;
         entry.request_id = request_id;
@@ -6488,7 +6514,7 @@ fn parseEmbeddingsIndexConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
 ) !std.json.Parsed(EmbeddingRecipe) {
-    return try std.json.parseFromValue(EmbeddingRecipe, alloc, value, .{
+    return try record_reader.parseFromValue(EmbeddingRecipe, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -8928,7 +8954,7 @@ fn embedBatchWithCohereRequest(
     });
     defer response.deinit();
     if (!response.ok()) return mapEmbedStatus(response.status.code);
-    var parsed = try std.json.parseFromSlice(Response, alloc, response.body orelse return error.EmptyEmbeddingResponse, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, response.body orelse return error.EmptyEmbeddingResponse, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try validateDenseBatch(parsed.value.embeddings.float, texts.len, dims);
     const vectors = try alloc.alloc([]const f32, texts.len);
@@ -9107,7 +9133,7 @@ fn embedBatchWithOpenAiCompatible(
     if (!response.ok()) return mapEmbedStatus(response.status.code);
     const response_body = response.body orelse return error.EmptyEmbeddingResponse;
 
-    var parsed = std.json.parseFromSlice(Response, alloc, response_body, .{ .ignore_unknown_fields = true }) catch |err| return err;
+    var parsed = record_reader.parseFromSlice(Response, alloc, response_body, .{ .ignore_unknown_fields = true }) catch |err| return err;
     defer parsed.deinit();
 
     if (parsed.value.data.len == 0) return error.EmptyEmbeddingResponse;
@@ -9327,7 +9353,7 @@ fn appendExecutionObjectIfPresent(
     // Reject unsupported namespaces and policy fields with the public domain
     // error before the generated parser can expose an incidental JSON error.
     try validateIndexExecutionObjectForCreateTable(execution);
-    var parsed = try std.json.parseFromValue(indexes_openapi.IndexExecutionConfig, alloc, execution, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromValue(indexes_openapi.IndexExecutionConfig, alloc, execution, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     const encoded = try std.json.Stringify.valueAlloc(alloc, execution, .{});
     defer alloc.free(encoded);

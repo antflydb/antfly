@@ -16,6 +16,7 @@
 //! Lake-native graph sidecar builders over RowSource batches.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const artifact_ref = @import("antfly_local_sources").serverless_manifest_artifact_ref;
@@ -368,7 +369,7 @@ test "serverless lake graph parser propagates allocation failure without losing 
 }
 
 fn sortParsedGraphEdges(edges: []ParsedGraphEdge) void {
-    std.mem.sort(ParsedGraphEdge, edges, {}, lessParsedGraphEdge);
+    stable_sort.sort(ParsedGraphEdge, edges, {}, lessParsedGraphEdge);
 }
 
 fn lessParsedGraphEdge(_: void, lhs: ParsedGraphEdge, rhs: ParsedGraphEdge) bool {

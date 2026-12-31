@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const ant_json = @import("antfly-json");
 const join_planning = @import("join_planning.zig");
 const RouteBudget = @import("table_router.zig").RouteBudget;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -558,7 +560,7 @@ fn supportedBoundJoinFromWire(alloc: std.mem.Allocator, wire: BoundJoinClause) !
     if (wire.nested_join.valueOrNull()) |value| {
         const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
         defer alloc.free(encoded);
-        const parsed = try std.json.parseFromSlice(BoundJoinClause, alloc, encoded, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(BoundJoinClause, alloc, encoded, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const nested = try alloc.create(SupportedJoinRequest);
         errdefer alloc.destroy(nested);
@@ -569,7 +571,7 @@ fn supportedBoundJoinFromWire(alloc: std.mem.Allocator, wire: BoundJoinClause) !
 }
 
 pub fn parseBoundJoinRequestWithSecrets(alloc: std.mem.Allocator, body: []const u8, secrets: ?*@import("antfly_local_sources").common_secrets.FileStore) !?ParsedSupportedJoinRequest {
-    const parsed = try std.json.parseFromSlice(struct { join: ?BoundJoinClause = null }, alloc, body, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(struct { join: ?BoundJoinClause = null }, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const wire = parsed.value.join orelse return null;
     var bound = try supportedBoundJoinFromWire(alloc, wire);
@@ -632,7 +634,7 @@ pub fn combineFilterQueryWithRowFilterJson(
     existing_filter_query: anytype,
     row_filter_json: []const u8,
 ) !std.json.Value {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, row_filter_json, .{}) catch return error.InvalidQueryRequest;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, row_filter_json, .{}) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
     const Optional = @TypeOf(existing_filter_query);
     const Child = @typeInfo(Optional).optional.child;
@@ -641,7 +643,7 @@ pub fn combineFilterQueryWithRowFilterJson(
     }
     if (existing_filter_query) |raw| {
         if (comptime @hasField(Child, "bytes")) {
-            const existing = std.json.parseFromSlice(std.json.Value, alloc, raw.bytes, .{}) catch return error.InvalidQueryRequest;
+            const existing = ant_json.parseFromSlice(ant_json.Value, alloc, raw.bytes, .{}) catch return error.InvalidQueryRequest;
             defer existing.deinit();
             return try combineFilterQueryValues(alloc, existing.value, parsed.value);
         }
@@ -1641,7 +1643,7 @@ pub const JoinJobStore = struct {
         body: []const u8,
     ) !JoinPartitionExecutionResult {
         _ = self;
-        var parsed = try std.json.parseFromSlice(EncodedJoinPartitionResponse, alloc, body, .{
+        var parsed = try record_reader.parseFromSlice(EncodedJoinPartitionResponse, alloc, body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
@@ -4308,7 +4310,7 @@ fn collectJoinPartitionRightRows(
         if (response_opt) |response_value| {
             var response = response_value;
             defer response.deinit(alloc);
-            var parsed = try std.json.parseFromSlice(EncodedJoinRowsResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(EncodedJoinRowsResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             try ctx.appendWorkerHits(alloc, &out, parsed.value.hits);
         } else {
@@ -4545,7 +4547,7 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
         var response = response_value;
         defer response.deinit(alloc);
         try ctx.ensureExecutionDeadline();
-        var parsed = try std.json.parseFromSlice(EncodedJoinUnmatchedResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(EncodedJoinUnmatchedResponse, alloc, response.json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         try ctx.appendWorkerHits(alloc, &appended_hits, parsed.value.hits);
         groups_queried += 1;
@@ -4767,7 +4769,7 @@ fn executeRightJoinLookupQuery(
         defer lookup.deinit(alloc);
         try ctx.ensureExecutionDeadline();
 
-        var stored = std.json.parseFromSlice(std.json.Value, alloc, lookup.json, .{}) catch return error.InternalFailure;
+        var stored = ant_json.parseFromSlice(ant_json.Value, alloc, lookup.json, .{}) catch return error.InternalFailure;
         defer stored.deinit();
 
         var hit_obj = std.json.ObjectMap.empty;
@@ -5255,7 +5257,7 @@ fn executeRightJoinQueryParsedAlloc(
     defer alloc.free(right_json);
 
     try ctx.ensureExecutionDeadline();
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, right_json, .{}) catch return error.InternalFailure;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, right_json, .{}) catch return error.InternalFailure;
     errdefer parsed.deinit();
     try ctx.ensureExecutionDeadline();
     return parsed;
@@ -5378,7 +5380,7 @@ pub fn parseSupportedJoinClauseObject(
 ) anyerror!SupportedJoinRequest {
     const encoded = try stringifyJsonValueAlloc(alloc, .{ .object = join_value.map });
     defer alloc.free(encoded);
-    var parsed = std.json.parseFromSlice(metadata_openapi.JoinClause, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(metadata_openapi.JoinClause, alloc, encoded, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
@@ -5457,7 +5459,7 @@ fn supportedJoinFiltersFromOpenApi(
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const legacy = if (value.filter_query) |query| try std.json.parseFromSliceLeaky(std.json.Value, a, query.bytes, .{}) else null;
+    const legacy = if (value.filter_query) |query| try ant_json.parseFromSliceLeaky(ant_json.Value, a, query.bytes, .{}) else null;
     const structured = if (value.query) |query| try query_contract.joinMembershipFilter(a, query) else null;
     var filter_query: ?std.json.Value = if (structured) |filter|
         try combineFilterQueryValues(alloc, legacy, filter)
@@ -5484,7 +5486,7 @@ pub fn rewriteJoinedBaseQueryBodyAlloc(
     // intentionally distinguishes those states (notably for graph_queries).
     // Mutate the admitted JSON envelope so every unrelated presence bit is
     // preserved exactly.
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
 
@@ -5598,7 +5600,7 @@ pub fn parseJoinPartitionRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinPartitionRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinPartitionRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinPartitionRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5725,7 +5727,7 @@ pub fn parseJoinRowsRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinRowsRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinRowsRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinRowsRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5752,7 +5754,7 @@ pub fn parseJoinUnmatchedRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinUnmatchedRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinUnmatchedRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinUnmatchedRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5774,7 +5776,7 @@ pub fn parseJoinFinalizeRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !JoinFinalizeRequest {
-    var parsed = try std.json.parseFromSlice(EncodedJoinFinalizeRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinFinalizeRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
@@ -5801,7 +5803,7 @@ fn parseJoinJobStateRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !u64 {
-    var parsed = try std.json.parseFromSlice(EncodedJoinJobStateRequest, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinJobStateRequest, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -5861,7 +5863,7 @@ pub fn encodeJoinJobState(alloc: std.mem.Allocator, job_id: u64, state: JoinShuf
 }
 
 fn parseJoinJobState(alloc: std.mem.Allocator, body: []const u8) !JoinShuffleJobState {
-    var parsed = try std.json.parseFromSlice(EncodedJoinJobState, alloc, body, .{
+    var parsed = try record_reader.parseFromSlice(EncodedJoinJobState, alloc, body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
@@ -6671,7 +6673,7 @@ fn buildSupportedJoinClauseValue(
         try read.validate(join.right_table);
         const encoded = try std.json.Stringify.valueAlloc(alloc, read, .{});
         defer alloc.free(encoded);
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, encoded, .{});
         defer parsed.deinit();
         try putOwnedJsonField(alloc, &join_obj, "worker_read", try cloneJsonValue(alloc, parsed.value));
     } else {
@@ -7347,7 +7349,7 @@ fn readGroupJson(ctx: JoinContext, alloc: std.mem.Allocator, source: table_reads
     var response = (try ctx.checkedWorkerReply(alloc, source.queryGroupLocal(alloc, group_id, table, req.*, .read_index))) orelse return null;
     defer response.deinit(alloc);
     if (req.identity_read_generation == null) req.identity_read_generation = response.identity_read_generation;
-    return std.json.parseFromSlice(std.json.Value, alloc, response.json, .{}) catch error.InternalFailure;
+    return ant_json.parseFromSlice(ant_json.Value, alloc, response.json, .{}) catch error.InternalFailure;
 }
 
 fn appendGroupLocalJoinHits(

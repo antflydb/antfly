@@ -17,6 +17,7 @@
 //! statement. Routing plans are built before read-index/capture work begins.
 const CursorCleanup = @import("retained_read_client.zig").Client.SnapshotCleanup;
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const local = @import("antfly_local_sources");
 const reads = local.api_table_read_source;
@@ -49,8 +50,8 @@ pub const Statement = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const owned = arena.allocator();
-        const record = try std.json.parseFromSliceLeaky(local.system_catalog_domain.Resource, owned, input.catalog_json, .{ .allocate = .alloc_always });
-        const records = if (input.catalogs_json.len == 0) try owned.dupe(local.system_catalog_domain.Resource, &.{record}) else try std.json.parseFromSliceLeaky([]const local.system_catalog_domain.Resource, owned, input.catalogs_json, .{ .allocate = .alloc_always });
+        const record = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.Resource, owned, input.catalog_json, .{ .allocate = .alloc_always });
+        const records = if (input.catalogs_json.len == 0) try owned.dupe(local.system_catalog_domain.Resource, &.{record}) else try record_reader.parseFromSliceLeaky([]const local.system_catalog_domain.Resource, owned, input.catalogs_json, .{ .allocate = .alloc_always });
         if (records.len == 0 or records.len > 64) return error.CypherOwnerBudgetExceeded;
         const graphs = try owned.alloc(cypher.catalog.Graph, records.len);
         const versions = try owned.alloc(cypher.rpc.Version, records.len);
@@ -62,11 +63,11 @@ pub const Statement = struct {
         const copied = try owned.alloc(Plan, plans.len);
         for (plans, copied) |plan, *out| {
             out.* = plan;
-            out.table = try std.json.parseFromSliceLeaky(port.GraphTable, owned, try std.json.Stringify.valueAlloc(owned, plan.table, .{}), .{ .allocate = .alloc_always });
+            out.table = try record_reader.parseFromSliceLeaky(port.GraphTable, owned, try std.json.Stringify.valueAlloc(owned, plan.table, .{}), .{ .allocate = .alloc_always });
             const ranges = try owned.alloc(cypher.distributed.KeyRange, plan.ranges.len);
             for (plan.ranges, ranges) |range, *copy| copy.* = .{ .start = try owned.dupe(u8, range.start), .end = if (range.end) |end| try owned.dupe(u8, end) else null };
             out.ranges = ranges;
-            out.fence.route = try std.json.parseFromSliceLeaky(@TypeOf(plan.fence.route), owned, try std.json.Stringify.valueAlloc(owned, plan.fence.route, .{}), .{ .allocate = .alloc_always });
+            out.fence.route = try record_reader.parseFromSliceLeaky(@TypeOf(plan.fence.route), owned, try std.json.Stringify.valueAlloc(owned, plan.fence.route, .{}), .{ .allocate = .alloc_always });
             out.fence.admission_deadline_ns = input.deadline_ns;
             out.fence.admission_deadline_io = null;
             out.fence.admission_cancellation = input.cancellation;
@@ -220,7 +221,7 @@ pub const Statement = struct {
                 const response = try self.invoke(a, body);
                 defer a.free(response);
                 if (response.len > 32 << 20) return error.CypherResponseTooLarge;
-                return std.json.parseFromSliceLeaky(cypher.rpc.Reply, a, response, .{ .allocate = .alloc_always });
+                return record_reader.parseFromSliceLeaky(cypher.rpc.Reply, a, response, .{ .allocate = .alloc_always });
             }
             return self.read.invokeTyped(a, request);
         }
@@ -253,12 +254,12 @@ pub const Statement = struct {
         try checkpoint(ptr);
         var arena = std.heap.ArenaAllocator.init(cypher.backend.reclaimingAllocator(a));
         defer arena.deinit();
-        const header = try std.json.parseFromSliceLeaky(struct { graph_incarnation: u64, graph_revision: u64, operation: []const u8 }, arena.allocator(), body, .{ .ignore_unknown_fields = true });
+        const header = try record_reader.parseFromSliceLeaky(struct { graph_incarnation: u64, graph_revision: u64, operation: []const u8 }, arena.allocator(), body, .{ .ignore_unknown_fields = true });
         const graph = for (self.graphs) |entry| {
             if (entry.incarnation == header.graph_incarnation and entry.revision == header.graph_revision) break entry;
         } else return error.CatalogGenerationChanged;
         if (std.mem.eql(u8, header.operation, "normalize") or std.mem.eql(u8, header.operation, "project")) {
-            const request = try std.json.parseFromSliceLeaky(cypher.rpc.Request, arena.allocator(), body, .{});
+            const request = try record_reader.parseFromSliceLeaky(cypher.rpc.Request, arena.allocator(), body, .{});
             const permitted = for (graph.labels) |label| {
                 if (std.mem.eql(u8, label.table, request.table)) break true;
             } else false;
@@ -276,7 +277,7 @@ pub const Statement = struct {
             for (self.set.targets, self.set.snapshots) |target, snapshot| {
                 const owner: *Owner = @ptrCast(@alignCast(snapshot.ptr));
                 const bytes = try owner.invoke(arena.allocator(), body);
-                const cut = try std.json.parseFromSliceLeaky(observation.Cut, arena.allocator(), bytes, .{});
+                const cut = try record_reader.parseFromSliceLeaky(observation.Cut, arena.allocator(), bytes, .{});
                 const plan = try self.planFor(target);
                 try owners.append(arena.allocator(), .{ .table = target.table, .fence = plan.fence, .predicates = cut.predicates, .proofs = cut.proofs });
             }

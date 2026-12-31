@@ -159,6 +159,11 @@ def voter(tmp_path, monkeypatch):
             )
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(result).encode())
 
+    # Verification reports use the same bounded reader as the shared controller.
+    monkeypatch.setattr(
+        "recovery.native._bounded_report",
+        lambda command, **options: subprocess.run(command, **options),
+    )
     monkeypatch.setattr(subprocess, "run", native)
     plan = tmp_path / "plan.json"
     state.plan = rotate.run(command)
@@ -383,6 +388,30 @@ def compacted_plan(voter, tmp_path, monkeypatch):
     voter.plan = document
     voter.approved = approved
     return name, generation
+
+
+def test_compaction_and_envelopes_share_a_stopped_turn(voter, tmp_path, monkeypatch):
+    _, generation = compacted_plan(voter, tmp_path, monkeypatch)
+    envelope_bytes = sum(
+        (voter.root / name / "directory.key").stat().st_size for name in voter.active
+    )
+    package = generation / "quepaxa-compaction-snapshot.v1"
+    native = rotate.native_report
+    seen = []
+
+    def verify(command, timeout):
+        assert 0 < timeout <= 10
+        assert command[-2:] == ["--max-input-bytes", str(1 << 20)]
+        seen.append(command[2])
+        return native(command, timeout)
+
+    monkeypatch.setattr(rotate, "native_report", verify)
+    command = [*voter.approved, "--advance", "--timeout-seconds", "10", "--max-bytes"]
+    with pytest.raises(ValueError, match="rotation exceeds byte limit"):
+        rotate.run([*command, str(envelope_bytes + package.stat().st_size - 1)])
+    assert not voter.writes and not seen
+    rotate.run([*command, str(1 << 20)])
+    assert len(voter.writes) == 1 and seen == ["verify-quepaxa-compaction"]
 
 
 def test_compacted_rotation_pins_transfer_across_steps(voter, tmp_path, monkeypatch):
@@ -620,3 +649,9 @@ def test_logged_rotation_rechecks_approval_after_mount_scan(voter, monkeypatch, 
     assert set(rotate.run(voter.approved)["pending"]) == voter.active.keys() - completed
     rotate.run(command)
     assert len(set(voter.writes)) == len(voter.writes) == len(completed) + 1
+
+
+def test_stopped_consensus_rejects_budget_before_the_first_writer(voter):
+    with pytest.raises(ValueError, match="rotation exceeds byte limit"):
+        rotate.run([*voter.approved, "--advance", "--max-bytes", "1"])
+    assert not voter.writes

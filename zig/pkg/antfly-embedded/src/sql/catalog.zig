@@ -570,6 +570,15 @@ pub const Table = struct {
     requires_join_equality: bool = false,
     managed_private_projections: []const []const u8 = &.{},
     managed_private_columns: []const []const u8 = &.{},
+    /// A single managed column may be encoded directly, while a named
+    /// policy uses a field bundle even at width one.
+    managed_raw_value: bool = false,
+    /// Discovery exposes a complete typed schema to lexical binding only.
+    /// Both transient masks are indexed by policy ordinal and cleared when
+    /// the owner accepts this alias's exact private projection.
+    managed_read_pending: bool = false,
+    managed_read_grants: u64 = 0,
+    managed_read_selection: ?u64 = null,
     private_generation: ?struct { transaction: [16]u8, nonce: [16]u8 } = null,
     required_indexes: []const @import("../common/sql_view_index_requirement.zig").Requirement = &.{},
     logical_relation_id: ?u64 = null,
@@ -736,13 +745,60 @@ pub const Table = struct {
         return names.toOwnedSlice(alloc);
     }
 
+    pub fn requireManagedAdmission(self: *const Table) !void {
+        if (self.managed_read_pending or self.managed_read_selection != null or self.managed_read_grants != 0)
+            return error.Forbidden;
+    }
+
+    /// Resolve by the physical path. SQL aliases and column order can
+    /// differ from the authenticated policy's ordinal order.
+    pub fn managedReadBit(self: *const Table, field: Column) !u64 {
+        for (self.managed_private_columns, 0..) |path, i| {
+            if (!std.mem.eql(u8, path, field.path)) continue;
+            if (i >= @bitSizeOf(u64)) return error.InvalidSqlBackendResponse;
+            return @as(u64, 1) << @intCast(i);
+        }
+        return error.InvalidSqlBackendResponse;
+    }
+
+    /// Validate the whole policy layout before picking any grants. A
+    /// missing field could otherwise change a NATURAL join's equality set.
+    pub fn selectManagedRead(self: *Table, names: *const std.StringHashMapUnmanaged(void)) !void {
+        if (!self.managed_read_pending) return;
+        const maximum = @import("../storage/lite/protected_table_definition.zig").max_protected_fields;
+        comptime std.debug.assert(maximum <= @bitSizeOf(u64));
+        const paths = self.managed_private_columns;
+        if (self.managed_relational == null or paths.len == 0 or (self.managed_raw_value and paths.len != 1) or paths.len > maximum or paths.len > self.columns.len or
+            self.managed_private_projections.len != 0) return error.InvalidSqlBackendResponse;
+        for (paths, 0..) |path, i| {
+            if (path.len == 0) return error.InvalidSqlBackendResponse;
+            for (paths[0..i]) |earlier| if (std.mem.eql(u8, path, earlier)) return error.InvalidSqlBackendResponse;
+        }
+        var present: u64 = 0;
+        var selected: u64 = 0;
+        for (self.columns) |field| {
+            if (!self.isManagedPrivateColumn(field)) continue;
+            const bit = try self.managedReadBit(field);
+            if (present & bit != 0) return error.InvalidSqlBackendResponse;
+            present |= bit;
+            if (names.contains(field.name)) selected |= bit;
+        }
+        if (@popCount(present) != paths.len or self.managed_read_grants & ~present != 0)
+            return error.InvalidSqlBackendResponse;
+        // Check every alias during proposal, before the first prepared
+        // binding is recorded. Admission checks again after frame merging.
+        if (selected & ~self.managed_read_grants != 0) return error.Forbidden;
+        self.managed_read_selection = selected;
+    }
+
     /// Managed filters sent to storage run on the public row. Check both
     /// the physical field and SQL name before exporting a predicate. The
     /// full policy can outlive an alias's narrowed projection.
     pub fn isManagedPrivateColumn(self: Table, field: Column) bool {
-        if (self.managed_relational == null) return false;
-        // Managed blobs are protected even on an owner without a name list.
-        if (field.type == .bytea) return true;
+        // Managed blobs are protected even on an owner without a name
+        // list. Some execution-only sources supply the projection list
+        // without a persistent managed table descriptor.
+        if (self.managed_relational != null and field.type == .bytea) return true;
         for ([_][]const []const u8{ self.managed_private_columns, self.managed_private_projections }) |names| {
             for (names) |name| {
                 if (std.mem.eql(u8, field.path, name) or std.mem.eql(u8, field.name, name)) return true;
@@ -2335,6 +2391,28 @@ pub const Backend = struct {
         finish: *const fn (*anyopaque) anyerror!void,
         abort: *const fn (*anyopaque) void,
     };
+    pub fn authorizeManagedRead(self: *const Backend, a: std.mem.Allocator, table: *Table) !void {
+        if (!table.managed_read_pending) return;
+        const owner = self.managed_read_authorizer orelse return error.Forbidden;
+        var selected = table.managed_read_selection orelse return error.Forbidden;
+        if (selected & ~table.managed_read_grants != 0) return error.Forbidden;
+        const fields = try a.alloc([]const u8, @popCount(selected));
+        errdefer a.free(fields);
+        for (fields) |*field| {
+            const ordinal = @ctz(selected);
+            if (ordinal >= table.managed_private_columns.len) return error.InvalidSqlBackendResponse;
+            field.* = table.managed_private_columns[ordinal];
+            selected &= selected - 1;
+        }
+        var admitted = table.*;
+        admitted.managed_private_projections = fields;
+        admitted.managed_read_pending = false;
+        admitted.managed_read_grants = 0;
+        admitted.managed_read_selection = null;
+        try owner.authorize(owner.ptr, a, &admitted);
+        table.* = admitted;
+    }
+
     pub const PreparedRead = struct { name: ast.Name, relation: ReadRelation };
     index_attribution: ?struct { ptr: *anyopaque, bind: *const fn (*anyopaque, ?@import("cypher").backend.IndexObserver) void } = null,
     distributed_join: ?DistributedJoin = null,
@@ -2360,6 +2438,12 @@ pub const Backend = struct {
     copy_filter: ?CopyFilter = null,
     binding_scope: usize = 0,
     prepared_read: ?*const PreparedRead = null,
+    /// Execution-owned callback. The receiver survives resolver wrappers
+    /// which replace backend.ptr, never a persisted or cached plan.
+    managed_read_authorizer: ?struct {
+        ptr: *anyopaque,
+        authorize: *const fn (*anyopaque, std.mem.Allocator, *const Table) anyerror!void,
+    } = null,
     /// Trusted execution source and authorized durable transaction start.
     /// Neither is populated from SQL parameters, request JSON or cached plans.
     clock_source: ?Clock.Source = null,

@@ -19,6 +19,7 @@
 //! mutation escape hatch or signature is provided. Terminal fence release
 //! requires the outer owner's independently authenticated publication decision.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const job = @import("nullability_job.zig");
 const positions = @import("../../receipt_position.zig");
@@ -110,7 +111,7 @@ pub const Frame = struct {
             metadata_len + payload_len != bytes.len - 81) return error.InvalidSchemaOwnerControl;
         var buffer: [64 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-        const descriptor = std.json.parseFromSliceLeaky(Descriptor, fixed.allocator(), bytes[16..][0..metadata_len], .{}) catch return error.InvalidSchemaOwnerControl;
+        const descriptor = record_reader.parseFromSliceLeaky(Descriptor, fixed.allocator(), bytes[16..][0..metadata_len], .{}) catch return error.InvalidSchemaOwnerControl;
         var canonical: [max_metadata]u8 = undefined;
         var writer = std.Io.Writer.fixed(&canonical);
         try std.json.Stringify.value(descriptor, .{}, &writer);

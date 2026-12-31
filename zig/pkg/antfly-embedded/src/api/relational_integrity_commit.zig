@@ -17,6 +17,8 @@
 //! semantic claim/reference commands execute on their independently routed
 //! owners. No preflight-only parent lookup can authorize a child write.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const contract = @import("distributed_txn_contract.zig");
 const reads = @import("table_read_source.zig");
 const schema_api = @import("../schema/mod.zig");
@@ -551,7 +553,7 @@ const Builder = struct {
             try self.control.ensureActive();
             scanned += 1;
             if (scanned >= 4096) return error.TransactionTooLarge;
-            const entry = try std.json.parseFromSlice(struct { _id: []const u8, row: std.json.Value }, self.alloc, line, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+            const entry = try record_reader.parseFromSlice(struct { _id: []const u8, row: std.json.Value }, self.alloc, line, .{ .ignore_unknown_fields = true, .parse_numbers = false });
             defer entry.deinit();
             const identity = try self.rowIdentity(parent.name, entry.value._id);
             if (try self.previousRow(parent.name, entry.value._id) != null) continue;
@@ -652,7 +654,7 @@ const Builder = struct {
             json_null_fields: []const []const u8,
         };
         const Item = struct { key: []const u8, row: ?Observation };
-        const result = try std.json.parseFromSliceLeaky(struct { observations: []const Item }, self.alloc, response.json, .{ .allocate = .alloc_always });
+        const result = try record_reader.parseFromSliceLeaky(struct { observations: []const Item }, self.alloc, response.json, .{ .allocate = .alloc_always });
         if (result.observations.len != keys.len) return error.InvalidIntegrityRecord;
         for (result.observations, keys) |item, key| {
             if (!std.mem.eql(u8, item.key, key)) return error.InvalidIntegrityRecord;
@@ -1084,7 +1086,7 @@ const Builder = struct {
         const child_table = try self.load(reference.child_table);
         const binding = child_table.catalog.findGeneration(reference.constraint_generation) orelse return error.PreparedGenerationChanged;
         if (binding.definition.kind != .foreign_key or !std.mem.eql(u8, binding.definition.name, reference.constraint_name)) return error.InvalidIntegrityRecord;
-        var parsed = try std.json.parseFromSlice(native.ForeignKey, self.alloc, binding.definition.payload, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(native.ForeignKey, self.alloc, binding.definition.payload, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const definition = parsed.value;
         if (!std.mem.eql(u8, definition.parent_table, parent.table.name)) return error.InvalidIntegrityRecord;
@@ -1097,7 +1099,7 @@ const Builder = struct {
             if (!try self.partialMatches(child_table, child_value, parent.table, parent_value, definition)) return;
             if (self.partial_rechecks.items.len >= 4096) return error.TransactionTooLarge;
             const copied = try std.json.Stringify.valueAlloc(self.alloc, definition, .{});
-            const owned_definition = try std.json.parseFromSliceLeaky(native.ForeignKey, self.alloc, copied, .{ .allocate = .alloc_always });
+            const owned_definition = try record_reader.parseFromSliceLeaky(native.ForeignKey, self.alloc, copied, .{ .allocate = .alloc_always });
             const dependency: planner.PartialDependency = .{
                 .definition = owned_definition,
                 .parent_generation = transition.address.generation,
@@ -1123,7 +1125,7 @@ const Builder = struct {
             // is released; the final commands are retained by participant 2PC.
             if (self.final_references.items.len >= 4096) return error.TransactionTooLarge;
             const copied = try std.json.Stringify.valueAlloc(self.alloc, definition, .{});
-            const owned_definition = try std.json.parseFromSliceLeaky(native.ForeignKey, self.alloc, copied, .{ .allocate = .alloc_always });
+            const owned_definition = try record_reader.parseFromSliceLeaky(native.ForeignKey, self.alloc, copied, .{ .allocate = .alloc_always });
             try self.final_references.append(self.alloc, .{ .child = child, .definition = owned_definition, .address = transition.address, .reference = .{
                 .child_table = child.table.name,
                 .child_key = child.key,
@@ -1185,7 +1187,7 @@ const Builder = struct {
         const child = try self.load(reference.child_table);
         const binding = child.catalog.findGeneration(reference.constraint_generation) orelse return error.PreparedGenerationChanged;
         if (binding.definition.kind != .foreign_key) return error.InvalidIntegrityRecord;
-        const definition = try std.json.parseFromSliceLeaky(native.ForeignKey, self.alloc, binding.definition.payload, .{ .ignore_unknown_fields = true });
+        const definition = try record_reader.parseFromSliceLeaky(native.ForeignKey, self.alloc, binding.definition.payload, .{ .ignore_unknown_fields = true });
         return native.ConstraintTiming.isDeferred(self.constraint_timing, reference.constraint_generation, definition.deferrable, definition.timing);
     }
 
@@ -1262,7 +1264,7 @@ const Builder = struct {
             var response = (try self.lookup(table, &address.routing, .{ .relational_integrity_jobs_json = query })) orelse break;
             defer response.deinit(self.alloc);
             try self.charge(response.json.len);
-            const page = try std.json.parseFromSliceLeaky(struct { address: planner.storage.Address, claim: planner.storage.Claim, references: []const planner.storage.Reference, next: ?[]const u8 = null }, self.alloc, response.json, .{ .allocate = .alloc_always });
+            const page = try record_reader.parseFromSliceLeaky(struct { address: planner.storage.Address, claim: planner.storage.Claim, references: []const planner.storage.Reference, next: ?[]const u8 = null }, self.alloc, response.json, .{ .allocate = .alloc_always });
             if (!std.meta.eql(page.address, address)) return error.InvalidIntegrityRecord;
             state.claim = page.claim;
             count += page.references.len + 1;
@@ -1297,7 +1299,7 @@ const Builder = struct {
         var response = (try self.lookup(table, &address.routing, .{ .relational_integrity_jobs_json = query })) orelse return error.IntegrityCatalogUnavailable;
         defer response.deinit(self.alloc);
         try self.charge(response.json.len);
-        const result = try std.json.parseFromSliceLeaky(struct { validated: bool, address: planner.storage.Address }, self.alloc, response.json, .{});
+        const result = try record_reader.parseFromSliceLeaky(struct { validated: bool, address: planner.storage.Address }, self.alloc, response.json, .{});
         if (!result.validated or !std.meta.eql(result.address, address)) return error.InvalidIntegrityRecord;
     }
 
@@ -1372,7 +1374,7 @@ const Builder = struct {
             };
             defer response.deinit(self.alloc);
             try self.charge(response.json.len);
-            var page = try std.json.parseFromSlice(struct { address: planner.storage.Address, claim: planner.storage.Claim, references: []const planner.storage.Reference, next: ?[]const u8 = null }, self.alloc, response.json, .{ .allocate = .alloc_always });
+            var page = try record_reader.parseFromSlice(struct { address: planner.storage.Address, claim: planner.storage.Claim, references: []const planner.storage.Reference, next: ?[]const u8 = null }, self.alloc, response.json, .{ .allocate = .alloc_always });
             // References copied into work own their selected bytes; continuation
             // is copied below before releasing this independently bounded page.
             defer page.deinit();
@@ -1465,7 +1467,7 @@ const Builder = struct {
         // document key that can select a different owner or transport path.
         var response = (try self.lookup(record.name, "", .{ .relational_integrity_catalog = true })) orelse return error.IntegrityCatalogUnavailable;
         defer response.deinit(self.alloc);
-        var envelope = try std.json.parseFromSlice(struct { catalog: []const u8, schema_version: u32, table_id: []const u8 }, self.alloc, response.json, .{});
+        var envelope = try record_reader.parseFromSlice(struct { catalog: []const u8, schema_version: u32, table_id: []const u8 }, self.alloc, response.json, .{});
         defer envelope.deinit();
         if (envelope.value.schema_version != version or (std.fmt.parseInt(u64, envelope.value.table_id, 10) catch return error.InvalidIntegrityCatalog) != record.table_id) return error.PreparedGenerationChanged;
         const size = std.base64.standard.Decoder.calcSizeForSlice(envelope.value.catalog) catch return error.InvalidIntegrityCatalog;
@@ -2105,7 +2107,7 @@ pub fn resolveConflictTargetOwnersWithScratch(alloc: Allocator, scratch_alloc: A
             var actual: ?planner.storage.Claim = null;
             if (observation) |value| {
                 try builder.charge(value.json.len);
-                const result = try std.json.parseFromSliceLeaky(struct { address: planner.storage.Address, claim: planner.storage.Claim }, alloc, value.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+                const result = try record_reader.parseFromSliceLeaky(struct { address: planner.storage.Address, claim: planner.storage.Claim }, alloc, value.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
                 if (!std.meta.eql(result.address, item.address) or !std.mem.eql(u8, result.claim.tuple, item.tuple) or !std.mem.eql(u8, result.claim.parent_table, name)) return error.InvalidIntegrityRecord;
                 actual = result.claim;
             }
@@ -2236,7 +2238,7 @@ pub const UniqueAdmission = struct {
         var base: ?planner.storage.Claim = null;
         if (response) |value| {
             try self.builder.charge(value.json.len);
-            const parsed = try std.json.parseFromSliceLeaky(struct { address: planner.storage.Address, claim: planner.storage.Claim }, self.builder.alloc, value.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+            const parsed = try record_reader.parseFromSliceLeaky(struct { address: planner.storage.Address, claim: planner.storage.Claim }, self.builder.alloc, value.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
             if (!std.meta.eql(parsed.address, address) or !std.mem.eql(u8, parsed.claim.parent_table, name)) return error.InvalidIntegrityRecord;
             try address.verifyTuple(parsed.claim.tuple);
             base = parsed.claim;
@@ -2250,7 +2252,7 @@ pub const UniqueAdmission = struct {
     fn ownCommands(self: *UniqueAdmission, commands: []const planner.storage.Command) ![]const planner.storage.Command {
         const bytes = try std.json.Stringify.valueAlloc(self.row_arena.allocator(), commands, .{});
         try self.builder.charge(bytes.len);
-        return std.json.parseFromSliceLeaky([]const planner.storage.Command, self.builder.alloc, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky([]const planner.storage.Command, self.builder.alloc, bytes, .{ .allocate = .alloc_always });
     }
     fn applyCommands(self: *UniqueAdmission, name: []const u8, input: []const planner.storage.Command, validate: bool) !void {
         const a = self.row_arena.allocator();
@@ -2274,7 +2276,7 @@ pub const UniqueAdmission = struct {
                     const query = try temporalProbeQuery(a, group.key_ptr.*, loaded.view.version(), @import("../storage/db/relational/integrity/activation_contract.zig").generationSet(loaded.catalog), batches);
                     var response = (try self.builder.lookup(name, &group.key_ptr.routing, .{ .relational_integrity_jobs_json = query })) orelse return error.IntegrityCatalogUnavailable;
                     defer response.deinit(self.builder.alloc);
-                    const result = try std.json.parseFromSliceLeaky(struct { validated: bool, address: planner.storage.Address }, a, response.json, .{});
+                    const result = try record_reader.parseFromSliceLeaky(struct { validated: bool, address: planner.storage.Address }, a, response.json, .{});
                     if (!result.validated or !std.meta.eql(result.address, group.key_ptr.*)) return error.InvalidIntegrityRecord;
                 }
                 try entry.value_ptr.append(self.builder.alloc, batch);
@@ -2491,7 +2493,7 @@ fn requireUniqueCoverageFor(builder: *Builder, ranges: []const RangeRecord, tabl
         var owners = std.ArrayList(*const RangeRecord).empty;
         for (ranges) |*range| if (range.table_id == record.table_id) try owners.append(builder.alloc, range);
         if (owners.items.len == 0 or owners.items.len > 4096) return error.ConstraintActivationPending;
-        std.mem.sort(*const RangeRecord, owners.items, {}, struct {
+        stable_sort.sort(*const RangeRecord, owners.items, {}, struct {
             fn less(_: void, a: *const RangeRecord, b: *const RangeRecord) bool {
                 return std.mem.order(u8, a.start_key, b.start_key) == .lt;
             }
@@ -2516,7 +2518,7 @@ fn requireUniqueCoverageFor(builder: *Builder, ranges: []const RangeRecord, tabl
                 rows_scanned: u64,
                 failure: []const u8,
             };
-            var status = try std.json.parseFromSlice(Status, builder.alloc, response.json, .{});
+            var status = try record_reader.parseFromSlice(Status, builder.alloc, response.json, .{});
             defer status.deinit();
             if (status.value.schema_version != table.view.version() or !std.mem.eql(u8, &status.value.schema_digest, &table.catalog.schema_digest) or
                 !std.mem.eql(u8, &status.value.generation_set, &activation.generationSet(table.catalog)) or
@@ -2678,7 +2680,7 @@ pub fn rejectDefiniteConflicts(alloc: Allocator, source: reads.TableReadSource, 
                 defer response.deinit(builder.alloc);
                 try builder.charge(response.json.len);
                 const Item = struct { address: planner.storage.Address, claim: ?planner.storage.Claim };
-                const result = try std.json.parseFromSliceLeaky(struct { claims: []const Item }, builder.alloc, response.json, .{ .allocate = .alloc_always });
+                const result = try record_reader.parseFromSliceLeaky(struct { claims: []const Item }, builder.alloc, response.json, .{ .allocate = .alloc_always });
                 if (result.claims.len != addresses.len) return error.InvalidIntegrityRecord;
                 for (result.claims, addresses) |item, address| {
                     if (!std.meta.eql(item.address, address)) return error.InvalidIntegrityRecord;
@@ -2830,7 +2832,7 @@ pub fn guardBackfillFailure(prepared: *Prepared, source: reads.TableReadSource, 
             if (response) |value| {
                 if (value.json.len > 4 * 1024 * 1024 - observed_bytes) return error.TransactionTooLarge;
                 observed_bytes += value.json.len;
-                const observed = try std.json.parseFromSliceLeaky(struct { address: planner.storage.Address, claim: planner.storage.Claim }, owned, value.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+                const observed = try record_reader.parseFromSliceLeaky(struct { address: planner.storage.Address, claim: planner.storage.Claim }, owned, value.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
                 if (!std.meta.eql(observed.address, command.address)) return error.InvalidIntegrityAddress;
                 if (missing) continue;
                 const wanted = command.operation.establish;
@@ -4256,7 +4258,7 @@ fn testNativeCascade(generated: bool, with_domain: bool) !void {
             try std.testing.expectEqual(gate.ReadConsistency.read_index, consistency);
             if (self.lookup_failure) |err| return err;
             if (options.relational_integrity_jobs_json.len != 0) {
-                var kind = try std.json.parseFromSlice(struct { kind: []const u8 }, allocator, options.relational_integrity_jobs_json, .{ .ignore_unknown_fields = true });
+                var kind = try record_reader.parseFromSlice(struct { kind: []const u8 }, allocator, options.relational_integrity_jobs_json, .{ .ignore_unknown_fields = true });
                 defer kind.deinit();
                 if (std.mem.eql(u8, kind.value.kind, "references")) self.reference_pages += 1;
                 if (std.mem.eql(u8, kind.value.kind, "observations")) self.observation_batches += 1;
@@ -4692,7 +4694,7 @@ const UniqueAdmissionTest = struct {
     fn init(a: Allocator, input_schema: []const u8) !@This() {
         const envelope = try testCatalogEnvelope(a, 1, input_schema);
         errdefer a.free(envelope);
-        var parsed = try std.json.parseFromSlice(struct { catalog: []const u8 }, a, envelope, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(struct { catalog: []const u8 }, a, envelope, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const bytes = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(parsed.value.catalog));
         defer a.free(bytes);
@@ -4719,7 +4721,7 @@ const UniqueAdmissionTest = struct {
         }
         if (options.relational_integrity_jobs_json.len != 0) {
             self.claim_reads += 1;
-            const query = try std.json.parseFromSliceLeaky(struct { address: planner.storage.Address }, a, options.relational_integrity_jobs_json, .{ .ignore_unknown_fields = true });
+            const query = try record_reader.parseFromSliceLeaky(struct { address: planner.storage.Address }, a, options.relational_integrity_jobs_json, .{ .ignore_unknown_fields = true });
             for (self.base_claims) |command| if (std.meta.eql(command.address, query.address) and command.operation == .establish)
                 return .{ .json = try std.json.Stringify.valueAlloc(a, .{ .address = query.address, .claim = command.operation.establish, .references = @as([]const planner.storage.Reference, &.{}) }, .{}), .version = 1 };
             return null;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const metadata_api = @import("../metadata/api.zig");
 const metadata_table_manager = @import("../metadata/table_manager.zig");
@@ -49,7 +50,7 @@ pub fn encodeGraphMetricStatusResponse(
 
 pub fn parseCreateIndexRequest(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
     if (body.len == 0) return error.InvalidCreateIndexRequest;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer parsed.deinit();
     switch (parsed.value) {
         .object => {},
@@ -89,10 +90,10 @@ pub fn addIndexToTableIndexesJsonWithIo(
     try privacy.validateUserConfiguration(alloc, index_json);
     if (@import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name) or
         !@import("antfly_local_sources").api_index_metadata.isValidIndexName(index_name)) return error.InvalidCreateIndexRequest;
-    var current = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
+    var current = try ant_json.parseFromSlice(ant_json.Value, alloc, current_indexes_json, .{});
     defer current.deinit();
     if (current.value != .object) return error.InvalidTableIndexMetadata;
-    var config = try std.json.parseFromSlice(std.json.Value, alloc, index_json, .{});
+    var config = try ant_json.parseFromSlice(ant_json.Value, alloc, index_json, .{});
     defer config.deinit();
     if (config.value != .object) return error.InvalidCreateIndexRequest;
     if (try privacy.current(alloc, current.value)) |owned| {
@@ -102,7 +103,7 @@ pub fn addIndexToTableIndexesJsonWithIo(
             if (std.mem.startsWith(u8, index_name, "_privacy_") or
                 @import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name)) return error.PrivacyManagedGraph;
             if (current.value.object.contains(index_name)) {
-                var logical_root = try std.json.parseFromSlice(std.json.Value, alloc, resource.value.unprotected_indexes_json, .{});
+                var logical_root = try ant_json.parseFromSlice(ant_json.Value, alloc, resource.value.unprotected_indexes_json, .{});
                 defer logical_root.deinit();
                 const existing = logical_root.value.object.get(index_name) orelse return error.PrivacyManagedGraph;
                 if (!try equivalentIndexConfigValues(alloc, index_name, existing, config.value)) return error.PrivacyManagedGraph;
@@ -179,7 +180,7 @@ pub fn prepareGraphMetricControl(
     metric_name: []const u8,
     paused: bool,
 ) !struct { indexes_json: []u8, decision: db_mod.types.GraphMetricControl } {
-    var root = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
+    var root = try ant_json.parseFromSliceLeaky(ant_json.Value, a, indexes_json, .{});
     if (root != .object) return error.InvalidTableIndexMetadata;
     const index = root.object.getPtr(index_name) orelse return error.IndexNotFound;
     if (index.* != .object) return error.IndexNotFound;
@@ -196,12 +197,12 @@ pub fn prepareGraphMetricControl(
     if (controls != .object) return error.InvalidTableIndexMetadata;
     var latest: u64 = 0;
     for (controls.object.values()) |value| {
-        const previous = try std.json.parseFromValueLeaky(db_mod.types.GraphMetricControl, a, value, .{});
+        const previous = try record_reader.parseFromValueLeaky(db_mod.types.GraphMetricControl, a, value, .{});
         latest = @max(latest, previous.revision);
     }
     const decision: db_mod.types.GraphMetricControl = .{ .incarnation = generation, .revision = try std.math.add(u64, latest, 1), .paused = paused };
     const encoded = try std.json.Stringify.valueAlloc(a, decision, .{});
-    try controls.object.put(a, metric_name, try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{}));
+    try controls.object.put(a, metric_name, try ant_json.parseFromSliceLeaky(ant_json.Value, a, encoded, .{}));
     try index.object.put(a, field, controls);
     return .{ .indexes_json = try std.json.Stringify.valueAlloc(a, root, .{}), .decision = decision };
 }
@@ -216,7 +217,7 @@ fn reuseIndexIncarnation(alloc: std.mem.Allocator, current: std.json.Value, requ
     const a = arena.allocator();
     // Validate the caller's public fields before attaching trusted state.
     const encoded = try coverage_policy_mod.withIncarnationAlloc(a, requested, generation);
-    var retained = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{});
+    var retained = try ant_json.parseFromSliceLeaky(ant_json.Value, a, encoded, .{});
     try retained.object.put(a, field, controls);
     return std.json.Stringify.valueAlloc(alloc, retained, .{});
 }
@@ -278,9 +279,9 @@ fn equivalentIndexConfigValues(
     defer alloc.free(lhs_json);
     const rhs_json = try canonicalIndexConfigJson(alloc, index_name, rhs);
     defer alloc.free(rhs_json);
-    var lhs_parsed = try std.json.parseFromSlice(std.json.Value, alloc, lhs_json, .{});
+    var lhs_parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, lhs_json, .{});
     defer lhs_parsed.deinit();
-    var rhs_parsed = try std.json.parseFromSlice(std.json.Value, alloc, rhs_json, .{});
+    var rhs_parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, rhs_json, .{});
     defer rhs_parsed.deinit();
     return json_helpers.jsonValuesEqual(lhs_parsed.value, rhs_parsed.value);
 }
@@ -302,7 +303,7 @@ pub fn removeIndexFromTableIndexesJson(
 ) !?[]u8 {
     try @import("antfly_local_sources").api_index_metadata.aliases.ensureUnreferenced(alloc, current_indexes_json, index_name);
     const privacy = @import("antfly_local_sources").privacy_catalog;
-    var live = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
+    var live = try ant_json.parseFromSlice(ant_json.Value, alloc, current_indexes_json, .{});
     defer live.deinit();
     if (try privacy.current(alloc, live.value)) |owned| {
         var resource = owned;
@@ -311,7 +312,7 @@ pub fn removeIndexFromTableIndexesJson(
             if (std.mem.startsWith(u8, index_name, "_privacy_") or
                 @import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name)) return error.PrivacyManagedGraph;
             if (!live.value.object.contains(index_name)) return null;
-            var declarations = try std.json.parseFromSlice(std.json.Value, alloc, resource.value.unprotected_indexes_json, .{});
+            var declarations = try ant_json.parseFromSlice(ant_json.Value, alloc, resource.value.unprotected_indexes_json, .{});
             defer declarations.deinit();
             // Synthesized serving guards are owned by privacy, not by index DDL.
             if (!declarations.value.object.contains(index_name)) return error.PrivacyManagedGraph;
@@ -321,7 +322,7 @@ pub fn removeIndexFromTableIndexesJson(
             replacement.unprotected_indexes_json = logical;
             const updated = try privacy.install(alloc, current_indexes_json, replacement);
             errdefer alloc.free(updated);
-            var result = try std.json.parseFromSlice(std.json.Value, alloc, updated, .{});
+            var result = try ant_json.parseFromSlice(ant_json.Value, alloc, updated, .{});
             defer result.deinit();
             if (result.value.object.contains(index_name)) return error.PrivacyManagedGraph;
             try validateArtifactEnrichmentsForTableIndexesJson(alloc, updated);
@@ -331,7 +332,7 @@ pub fn removeIndexFromTableIndexesJson(
     }
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, index_name);
     if (@import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name)) return error.ExtensionOwnedObject;
-    var current = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
+    var current = try ant_json.parseFromSlice(ant_json.Value, alloc, current_indexes_json, .{});
     defer current.deinit();
 
     const root = switch (current.value) {
@@ -452,9 +453,9 @@ pub fn addEnrichmentWithProviderBinding(
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
     try validateEnrichmentConfigName(alloc, enrichment_name, enrichment_json);
-    var current = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
+    var current = try ant_json.parseFromSlice(ant_json.Value, alloc, current_indexes_json, .{});
     defer current.deinit();
-    var config = std.json.parseFromSlice(std.json.Value, alloc, enrichment_json, .{}) catch return error.InvalidExtensionEnrichment;
+    var config = ant_json.parseFromSlice(ant_json.Value, alloc, enrichment_json, .{}) catch return error.InvalidExtensionEnrichment;
     defer config.deinit();
 
     const root = switch (current.value) {
@@ -528,7 +529,7 @@ pub fn removeEnrichmentFromTableIndexesJson(
     enrichment_name: []const u8,
 ) !?[]u8 {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
-    var current = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
+    var current = try ant_json.parseFromSlice(ant_json.Value, alloc, current_indexes_json, .{});
     defer current.deinit();
 
     const root = switch (current.value) {
@@ -628,12 +629,12 @@ pub fn encodeArtifactEnrichmentList(
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const parsed = try std.json.parseFromSlice(std.json.Value, scratch, encoded, .{});
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, scratch, encoded, .{});
     const artifacts = parsed.value.object.getPtr("artifacts").?;
     for (artifacts.array.items, enrichments[0..unique_len]) |*artifact, config| {
         if (artifact.object.get("chunker_json")) |legacy| {
             if (legacy == .string and legacy.string.len > 0) {
-                const chunker = std.json.parseFromSlice(std.json.Value, scratch, legacy.string, .{}) catch null;
+                const chunker = ant_json.parseFromSlice(ant_json.Value, scratch, legacy.string, .{}) catch null;
                 if (chunker) |parsed_chunker| {
                     if (parsed_chunker.value == .object) try artifact.object.put(scratch, "chunker", parsed_chunker.value);
                 }
@@ -643,7 +644,7 @@ pub fn encodeArtifactEnrichmentList(
         // every list item through the same positive contract as index reads.
         var public = std.ArrayListUnmanaged(u8).empty;
         try appendPublicConfigValue(scratch, &public, artifact.*, null, .enrichment);
-        var projected = try std.json.parseFromSlice(std.json.Value, scratch, public.items, .{});
+        var projected = try ant_json.parseFromSlice(ant_json.Value, scratch, public.items, .{});
         _ = projected.value.object.orderedRemove("chunker_json");
         if (try @import("ocr_policy.zig").describe(scratch, config.producer_json)) |policy|
             try projected.value.object.put(scratch, "ocr_policy", policy);
@@ -668,7 +669,7 @@ pub fn validateArtifactEnrichmentsForTableIndexesJsonWithOptions(
     defer db_mod.types.freeEnrichmentConfigs(alloc, enrichments);
     try validateArtifactEnrichmentConfigs(alloc, enrichments);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexesJsonSource(indexes_json), .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, indexesJsonSource(indexes_json), .{});
     defer parsed.deinit();
     try validateArtifactIndexReferences(alloc, parsed.value, enrichments);
     try @import("antfly_local_sources").api_index_metadata.aliases.validateReferences(parsed.value);
@@ -970,7 +971,7 @@ pub fn encodeIndexListWithDagStatus(
     dag: ?*DagStatusQueries,
 ) !?[]u8 {
     const table = tables_api.findTableByName(snapshot, table_name) orelse return null;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexesJsonSource(table.indexes_json), .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, indexesJsonSource(table.indexes_json), .{});
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |object| object,
@@ -1078,7 +1079,7 @@ pub fn encodeLakeIndexListWithProof(alloc: std.mem.Allocator, table: metadata_ta
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var configs = try std.json.parseFromSliceLeaky(std.json.Value, a, indexesJsonSource(table.indexes_json), .{});
+    var configs = try ant_json.parseFromSliceLeaky(ant_json.Value, a, indexesJsonSource(table.indexes_json), .{});
     if (configs != .object) return error.InvalidTableIndexMetadata;
     if (table.schema_json.len != 0) {
         var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(a, table.schema_json);
@@ -1088,7 +1089,7 @@ pub fn encodeLakeIndexListWithProof(alloc: std.mem.Allocator, table: metadata_ta
         if (schema.relational_indexes) |definitions| for (definitions.value) |definition| {
             if (configs.object.contains(definition.name)) return error.InvalidTableIndexMetadata;
             const json = try @import("relational_index/mutation.zig").configForDefinition(a, definition, &columns);
-            try configs.object.put(a, definition.name, try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}));
+            try configs.object.put(a, definition.name, try ant_json.parseFromSliceLeaky(ant_json.Value, a, json, .{}));
         };
     }
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -1219,7 +1220,7 @@ pub fn encodeIndexConfigMap(
     alloc: std.mem.Allocator,
     indexes_json: []const u8,
 ) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexesJsonSource(indexes_json), .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, indexesJsonSource(indexes_json), .{});
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |object| object,
@@ -1265,7 +1266,7 @@ pub fn encodeCreatedIndexConfig(
     index_name: []const u8,
     index_json: []const u8,
 ) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, index_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, index_json, .{});
     defer parsed.deinit();
 
     var out = std.ArrayListUnmanaged(u8).empty;
@@ -1299,7 +1300,7 @@ pub fn lookupSingleIndexConfig(
     indexes_json: []const u8,
     index_name: []const u8,
 ) !?SingleIndexConfigLookup {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexesJsonSource(indexes_json), .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, indexesJsonSource(indexes_json), .{});
     errdefer parsed.deinit();
 
     const object = switch (parsed.value) {
@@ -1323,9 +1324,9 @@ pub fn equivalentIndexConfigJson(
 ) !bool {
     if (std.mem.eql(u8, lhs_json, rhs_json)) return true;
 
-    var lhs = try std.json.parseFromSlice(std.json.Value, alloc, lhs_json, .{});
+    var lhs = try ant_json.parseFromSlice(ant_json.Value, alloc, lhs_json, .{});
     defer lhs.deinit();
-    var rhs = try std.json.parseFromSlice(std.json.Value, alloc, rhs_json, .{});
+    var rhs = try ant_json.parseFromSlice(ant_json.Value, alloc, rhs_json, .{});
     defer rhs.deinit();
 
     const lhs_object = switch (lhs.value) {
@@ -1547,7 +1548,7 @@ pub fn configuredArtifactSourceNames(index_name: []const u8, config: std.json.Va
 /// stream. Admission uses this syntax-only check before the catalog mutation;
 /// producer resolution and semantic validation remain authoritative elsewhere.
 pub fn indexConfigUsesArtifactSources(alloc: std.mem.Allocator, config_json: []const u8) !bool {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, config_json, .{});
     defer parsed.deinit();
     return indexConfigValueUsesArtifactSources(parsed.value);
 }
@@ -1568,7 +1569,7 @@ fn indexConfigValueUsesArtifactSources(value: std.json.Value) !bool {
 /// Detects artifact consumers in a normalized create-table index map so every
 /// catalog mutation path can share the same rolling-upgrade admission rule.
 pub fn indexesConfigUsesArtifactSources(alloc: std.mem.Allocator, indexes_json: []const u8) !bool {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidCreateTableRequest;
     var it = parsed.value.object.iterator();
@@ -1766,7 +1767,7 @@ fn appendPublicConfigValue(
 ) !void {
     if (field_name) |name| {
         if (std.ascii.endsWithIgnoreCase(name, "_json") and value == .string) {
-            var parsed = std.json.parseFromSlice(std.json.Value, alloc, value.string, .{}) catch {
+            var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, value.string, .{}) catch {
                 // Opaque producer documents can contain provider credentials.
                 // An invalid document should already have failed validation;
                 // fail closed here instead of reflecting it to a client.
@@ -1789,7 +1790,7 @@ fn appendPublicConfigValue(
                 if (object_shape == .graph_resolver and std.mem.eql(u8, entry.key_ptr.*, "scorer_json")) {
                     if (object.get("scorer") != null) continue;
                     if (entry.value_ptr.* != .string or entry.value_ptr.string.len == 0) continue;
-                    var scorer = std.json.parseFromSlice(std.json.Value, alloc, entry.value_ptr.string, .{}) catch continue;
+                    var scorer = ant_json.parseFromSlice(ant_json.Value, alloc, entry.value_ptr.string, .{}) catch continue;
                     defer scorer.deinit();
                     if (!public_index_contract.createdValueMatchesShape(.graph_scorer, scorer.value)) continue;
                     if (!first) try out.append(alloc, ',');
@@ -1946,7 +1947,7 @@ fn appendJsonValue(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v
 }
 
 fn validateEnrichmentConfigName(alloc: std.mem.Allocator, enrichment_name: []const u8, enrichment_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
+    var parsed = record_reader.parseFromSlice(db_mod.types.EnrichmentConfig, alloc, enrichment_json, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch return error.InvalidExtensionEnrichment;
@@ -6336,7 +6337,7 @@ fn consumerTests() type {
                 null,
                 true,
             );
-            var parsed_admission = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded.items, .{});
+            var parsed_admission = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, encoded.items, .{});
             defer parsed_admission.deinit();
             try std.testing.expect(parsed_admission.value.object.get("repair") == null);
             try ant_json.testing.expectSubsetJsonText(
@@ -8366,7 +8367,7 @@ fn consumerTests() type {
 
         test "api index status preserves inline embedding source publication debt" {
             const a = std.testing.allocator;
-            var config = try std.json.parseFromSlice(std.json.Value, a,
+            var config = try ant_json.parseFromSlice(ant_json.Value, a,
                 \\{"type":"embeddings","field":"body","dimension":3,"embedder":{"provider":"openai","model":"test"}}
             , .{});
             defer config.deinit();
@@ -8396,7 +8397,7 @@ fn consumerTests() type {
                 var out: std.ArrayListUnmanaged(u8) = .empty;
                 defer out.deinit(a);
                 try appendIndexStatusWithIdentity(a, &out, "semantic_idx", config.value, .{ .incarnation = 42, .config_hash = 99 }, &.{ 1, 2 }, &statuses, &lookup);
-                var parsed = try std.json.parseFromSlice(std.json.Value, a, out.items, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, a, out.items, .{});
                 defer parsed.deinit();
                 const aggregate = parsed.value.object.get("status").?.object;
                 try std.testing.expect(aggregate.get("readiness") == null);
@@ -8568,7 +8569,7 @@ fn consumerTests() type {
             ;
             const created = try encodeCreatedIndexConfig(std.testing.allocator, "media", config);
             defer std.testing.allocator.free(created);
-            var decoded = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, created, .{});
+            var decoded = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, created, .{});
             defer decoded.deinit();
             const chunker = decoded.value.object.get("chunker").?.object;
             const embedding = chunker.get("embedding").?.object;
@@ -8595,7 +8596,7 @@ fn consumerTests() type {
             ;
             const encoded = try encodeCreatedIndexConfig(a, "media", config);
             defer a.free(encoded);
-            var decoded = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+            var decoded = try ant_json.parseFromSlice(ant_json.Value, a, encoded, .{});
             defer decoded.deinit();
             const outputs = decoded.value.object.get("chunker").?.object.get("outputs").?;
             const actual = try std.json.Stringify.valueAlloc(a, outputs, .{});
@@ -8626,7 +8627,7 @@ fn consumerTests() type {
                 defer a.free(bad);
                 const response = try encodeCreatedIndexConfig(a, "media", bad);
                 defer a.free(response);
-                var parsed = try std.json.parseFromSlice(std.json.Value, a, response, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, a, response, .{});
                 defer parsed.deinit();
                 try std.testing.expect(!parsed.value.object.get("chunker").?.object.contains("outputs"));
             }
@@ -8814,7 +8815,7 @@ fn consumerTests() type {
             for (listed.value) |listed_index| {
                 const expected = try std.json.Stringify.valueAlloc(std.testing.allocator, listed_index.config, .{ .emit_null_optional_fields = false });
                 defer std.testing.allocator.free(expected);
-                var value = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, expected, .{});
+                var value = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, expected, .{});
                 defer value.deinit();
                 const name = value.value.object.get("name").?.string;
 
@@ -8955,10 +8956,10 @@ fn consumerTests() type {
             const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"), false);
             defer a.free(result.indexes_json);
             defer a.free(result.enrichment_json);
-            var local = try std.json.parseFromSlice(std.json.Value, a, result.enrichment_json, .{});
+            var local = try ant_json.parseFromSlice(ant_json.Value, a, result.enrichment_json, .{});
             defer local.deinit();
             try std.testing.expectEqualStrings(old, local.value.object.get("producer_json").?.string);
-            var reopened = try std.json.parseFromSlice(std.json.Value, a, result.indexes_json, .{});
+            var reopened = try ant_json.parseFromSlice(ant_json.Value, a, result.indexes_json, .{});
             defer reopened.deinit();
             const inline_defs = reopened.value.object.get("text").?.object.get("enrichments").?;
             for ([_]std.json.Value{ inline_defs, reopened.value.object.get("enrichments").? }) |defs| {
@@ -8979,7 +8980,7 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, repaired, "ocr_fallback") == null);
             try std.testing.expect(std.mem.indexOf(u8, repaired, "chunks") != null);
             try std.testing.expect(std.mem.indexOf(u8, repaired, "document_text") != null);
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, repaired, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, repaired, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("enrichments").?.array.items.len);
             const policy_only = try addEnrichmentToTableIndexesJson(alloc, repaired, "units",
@@ -8987,7 +8988,7 @@ fn consumerTests() type {
             );
             defer alloc.free(policy_only);
             try validateArtifactEnrichmentsForTableIndexesJson(alloc, policy_only);
-            var policy_parsed = try std.json.parseFromSlice(std.json.Value, alloc, policy_only, .{});
+            var policy_parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, policy_only, .{});
             defer policy_parsed.deinit();
             const declaration = policy_parsed.value.object.get("enrichments").?.array.items[0];
             try std.testing.expectEqualStrings("{\"type\":\"document_extraction\",\"config\":{}}", declaration.object.get("producer_json").?.string);
@@ -9020,7 +9021,7 @@ fn consumerTests() type {
                 const updated = try addEnrichmentToTableIndexesJson(alloc, original, "vectors", replacement);
                 defer alloc.free(updated);
                 try validateArtifactEnrichmentsForTableIndexesJson(alloc, updated);
-                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, updated, .{});
                 defer parsed.deinit();
                 const producer = parsed.value.object.get("enrichments").?.array.items[0].object.get("producer_json").?;
                 try std.testing.expect(producer == .string and producer.string.len > 0);
@@ -9209,7 +9210,7 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("effective", config.producer_json);
                 }
             };
-            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator,
                 \\{"name":"vectors","kind":"embedding","producer_json":"stored"}
             , .{});
             defer parsed.deinit();
@@ -9315,13 +9316,13 @@ fn consumerTests() type {
             var out = std.ArrayListUnmanaged(u8).empty;
             defer out.deinit(alloc);
             try appendEnrichmentRuntimeStatus(alloc, &out, aggregate);
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, out.items, .{});
             defer parsed.deinit();
             try std.testing.expect(parsed.value.object.contains("output_counts"));
             aggregateEnrichmentStats(&aggregate, .{ .output_counts_available = false }, false);
             out.clearRetainingCapacity();
             try appendEnrichmentRuntimeStatus(alloc, &out, aggregate);
-            var unavailable = try std.json.parseFromSlice(std.json.Value, alloc, out.items, .{});
+            var unavailable = try ant_json.parseFromSlice(ant_json.Value, alloc, out.items, .{});
             defer unavailable.deinit();
             try std.testing.expect(!unavailable.value.object.contains("output_counts"));
         }
@@ -9757,7 +9758,7 @@ fn consumerTests() type {
 
         test "index encoders preserve sibling replay debt during serviceable repair" {
             const config_json = "{\"type\":\"full_text\"}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(std.testing.allocator, "search_idx", parsed_config.value)).?;
 
@@ -9862,7 +9863,7 @@ fn consumerTests() type {
         test "full text status rejects a stale same-name runtime incarnation" {
             const alloc = std.testing.allocator;
             const config_json = "{\"type\":\"full_text\",\"_index_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, alloc, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(alloc, "search_idx", parsed_config.value)).?;
 
@@ -9958,7 +9959,7 @@ fn consumerTests() type {
                     var out = std.ArrayListUnmanaged(u8).empty;
                     defer out.deinit(alloc);
                     try appendSingleIndexRuntimeStatus(alloc, &out, kind, item, 2, .strict, false, 42, 99, .{}, null, null, null, .{}, .{ .source = .live_writer_publish, .freshness = .fresh }, true);
-                    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items, .{});
+                    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, out.items, .{});
                     defer parsed.deinit();
                     try std.testing.expect(parsed.value.object.get("coverage") == null);
                     if (scenario != 2) {
@@ -9973,7 +9974,7 @@ fn consumerTests() type {
         test "derived coverage ready full text status reports complete progress" {
             const alloc = std.testing.allocator;
             const config_json = "{\"type\":\"full_text\"}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, alloc, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(alloc, "search_idx", parsed_config.value)).?;
 
@@ -10024,7 +10025,7 @@ fn consumerTests() type {
 
         test "index status keeps generic catch-up lag pending when replay sequence is equal" {
             const config_json = "{\"type\":\"full_text\"}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(std.testing.allocator, "search_idx", parsed_config.value)).?;
 
@@ -10270,7 +10271,7 @@ fn consumerTests() type {
 
         test "single embeddings index encoder exposes replay and enrichment runtime state" {
             const config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
 
@@ -10397,7 +10398,7 @@ fn consumerTests() type {
 
         test "single embeddings index encoder synthesizes replay state from enrichment runtime" {
             const config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
 
@@ -10483,11 +10484,11 @@ fn consumerTests() type {
         test "single embeddings index encoder scopes isolated enrichment failure to one index" {
             const alloc = std.testing.allocator;
             const visual_config_json = "{\"type\":\"embeddings\",\"field\":\"image\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_visual_config = try std.json.parseFromSlice(std.json.Value, alloc, visual_config_json, .{});
+            var parsed_visual_config = try ant_json.parseFromSlice(ant_json.Value, alloc, visual_config_json, .{});
             defer parsed_visual_config.deinit();
             const visual_config_hash = try expectedCoverageConfigHash(alloc, "visual_idx", parsed_visual_config.value);
             const semantic_config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_semantic_config = try std.json.parseFromSlice(std.json.Value, alloc, semantic_config_json, .{});
+            var parsed_semantic_config = try ant_json.parseFromSlice(ant_json.Value, alloc, semantic_config_json, .{});
             defer parsed_semantic_config.deinit();
             const semantic_config_hash = try expectedCoverageConfigHash(alloc, "semantic_idx", parsed_semantic_config.value);
 
@@ -10624,7 +10625,7 @@ fn consumerTests() type {
 
         test "single embeddings index encoder keeps published visibility separate from replay debt" {
             const config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
 
@@ -10688,7 +10689,7 @@ fn consumerTests() type {
 
         test "single embeddings index encoder keeps backfill active while enrichment replay lags" {
             const config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
 
@@ -10758,7 +10759,7 @@ fn consumerTests() type {
 
         test "single embeddings index encoder keeps retrying coverage gaps catch-up coherent" {
             const config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
 
@@ -10827,7 +10828,7 @@ fn consumerTests() type {
 
         test "managed embeddings skipped terminal sources complete backfill without fabricating replay debt" {
             const config_json = "{\"type\":\"embeddings\",\"coverage_policy\":\"strict\",\"field\":\"semantic_content\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
 
@@ -10900,7 +10901,7 @@ fn consumerTests() type {
 
         test "external embeddings index readiness does not require table doc coverage" {
             const config_json = "{\"type\":\"embeddings\",\"dimension\":1536,\"external\":true,\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "vec", parsed_config.value);
             const indexes = try std.testing.allocator.alloc(db_mod.types.DBIndexStats, 1);
@@ -10969,7 +10970,7 @@ fn consumerTests() type {
 
         test "embeddings index status reports dense catch-up phase separately from published visibility" {
             const config_json = "{\"type\":\"embeddings\",\"dimension\":384,\"external\":true}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(std.testing.allocator, "dense_idx", parsed_config.value)).?;
 
@@ -11044,7 +11045,7 @@ fn consumerTests() type {
 
         test "embeddings index status ignores inactive stale catch-up progress once dense coverage is visible" {
             const config_json = "{\"type\":\"embeddings\",\"dimension\":512,\"external\":true}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(std.testing.allocator, "dense_idx", parsed_config.value)).?;
             const indexes = try std.testing.allocator.alloc(db_mod.types.DBIndexStats, 1);
@@ -11111,7 +11112,7 @@ fn consumerTests() type {
 
         test "managed embeddings readiness ignores finalizing catch-up after rate-limit recovery" {
             const config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
             const indexes = try std.testing.allocator.alloc(db_mod.types.DBIndexStats, 1);
@@ -11191,7 +11192,7 @@ fn consumerTests() type {
 
         test "partial coverage embeddings readiness counts skipped source units" {
             const config_json = "{\"type\":\"embeddings\",\"coverage_policy\":\"partial\",\"template\":\"{{#if image_url}}{{remoteMedia url=image_url}}{{/if}}\",\"dimension\":512,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "visual_idx", parsed_config.value);
             const indexes = try std.testing.allocator.alloc(db_mod.types.DBIndexStats, 1);
@@ -11266,7 +11267,7 @@ fn consumerTests() type {
 
         test "partial coverage embeddings readiness does not mask pending enrichment" {
             const config_json = "{\"type\":\"embeddings\",\"coverage_policy\":\"partial\",\"template\":\"{{#if image_url}}{{remoteMedia url=image_url}}{{/if}}\",\"dimension\":512,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "visual_idx", parsed_config.value);
             const indexes = try std.testing.allocator.alloc(db_mod.types.DBIndexStats, 1);
@@ -11337,7 +11338,7 @@ fn consumerTests() type {
 
         test "managed embeddings readiness prefers replay completion once docs are indexed" {
             const config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"}}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(std.testing.allocator, "semantic_idx", parsed_config.value)).?;
             const indexes = try std.testing.allocator.alloc(db_mod.types.DBIndexStats, 1);
@@ -11403,7 +11404,7 @@ fn consumerTests() type {
 
         test "managed embeddings readiness does not require table doc count once replay is complete" {
             const config_json = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"}}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(std.testing.allocator, "semantic_idx", parsed_config.value)).?;
             const indexes = try std.testing.allocator.alloc(db_mod.types.DBIndexStats, 1);
@@ -11468,7 +11469,7 @@ fn consumerTests() type {
 
         test "embeddings index replay completion without artifact visibility is not ready" {
             const config_json = "{\"type\":\"embeddings\",\"dimension\":512,\"external\":true}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(std.testing.allocator, "vec", parsed_config.value)).?;
             const indexes = try std.testing.allocator.alloc(db_mod.types.DBIndexStats, 1);
@@ -11533,7 +11534,7 @@ fn consumerTests() type {
 
         test "empty embeddings index status is ready without dense artifact visibility" {
             const config_json = "{\"type\":\"embeddings\",\"dimension\":3,\"external\":true}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const identity = (try indexRuntimeIdentity(std.testing.allocator, "semantic_idx", parsed_config.value)).?;
 
@@ -11606,7 +11607,7 @@ fn consumerTests() type {
 
         test "single embeddings index encoder keeps partial backfill active while indexed docs lag table docs" {
             const config_json = "{\"type\":\"embeddings\",\"coverage_policy\":\"partial\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
-            var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
+            var parsed_config = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
 
@@ -11791,7 +11792,7 @@ fn consumerTests() type {
 
         test "index encoders expose mixed graph metric runtime roles without aggregate role" {
             const alloc = std.testing.allocator;
-            var config = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"graph\"}", .{});
+            var config = try ant_json.parseFromSlice(ant_json.Value, alloc, "{\"type\":\"graph\"}", .{});
             defer config.deinit();
             const identity = (try indexRuntimeIdentity(alloc, "graph_idx", config.value)).?;
             const shard_a_indexes = try alloc.alloc(db_mod.types.DBIndexStats, 1);
@@ -11879,7 +11880,7 @@ fn consumerTests() type {
 
             const encoded = (try encodeSingleIndex(alloc, &snapshot, "docs", "graph_idx", &local_status)).?;
             defer alloc.free(encoded);
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, encoded, .{});
             defer parsed.deinit();
 
             const aggregate_runtime = parsed.value.object.get("status").?.object.get("graph_metric_runtime").?.object;
@@ -11912,8 +11913,8 @@ fn consumerTests() type {
             const paused = try prepareGraphMetricControl(a, original, "g", "rank", true);
             try std.testing.expectEqual(@as(u64, 17), paused.decision.incarnation);
             try std.testing.expectEqual(@as(u64, 1), paused.decision.revision);
-            const previous = try std.json.parseFromSliceLeaky(std.json.Value, a, paused.indexes_json, .{});
-            var requested = (try std.json.parseFromSliceLeaky(std.json.Value, a, original, .{})).object.get("g").?;
+            const previous = try ant_json.parseFromSliceLeaky(ant_json.Value, a, paused.indexes_json, .{});
+            var requested = (try ant_json.parseFromSliceLeaky(ant_json.Value, a, original, .{})).object.get("g").?;
             _ = requested.object.orderedRemove(coverage_policy_mod.incarnation_field);
             const current = previous.object.get("g").?;
             const retried = try reuseIndexIncarnation(a, current, requested, 17);
@@ -11980,7 +11981,7 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"total_units\":11") != null);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"last_error\":\"boom\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"build_pages_truncated\":true") != null);
-            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, encoded, .{});
             defer parsed.deinit();
             const status_object = parsed.value.object.get("status").?.object;
             try std.testing.expectEqualStrings("ffffffffffffffff", status_object.get("config_fingerprint").?.string);

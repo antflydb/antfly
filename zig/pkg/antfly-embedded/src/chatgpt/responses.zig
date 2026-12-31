@@ -15,6 +15,7 @@
 
 //! ChatGPT Responses transport. Shared generation types remain provider-neutral.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const gen = @import("antfly_generating");
 const manager = @import("manager.zig");
@@ -297,7 +298,7 @@ pub const Decoder = struct {
     }
     fn finishEvent(self: *Decoder) !void {
         const Event = struct { type: []const u8, response: ?std.json.Value = null, code: ?[]const u8 = null };
-        var event = std.json.parseFromSlice(Event, self.alloc, self.event.items, .{ .ignore_unknown_fields = true }) catch return error.ChatGPTInvalidStream;
+        var event = record_reader.parseFromSlice(Event, self.alloc, self.event.items, .{ .ignore_unknown_fields = true }) catch return error.ChatGPTInvalidStream;
         defer event.deinit();
         if (self.completed != null or self.failure != null) return error.ChatGPTInvalidStream;
         if (std.mem.eql(u8, event.value.type, "response.completed")) {
@@ -323,7 +324,7 @@ pub const Decoder = struct {
         if (self.line.items.len != 0 or self.event.items.len != 0) return error.ChatGPTInvalidStream;
         const Item = struct { type: []const u8, call_id: ?[]const u8 = null, name: ?[]const u8 = null, namespace: ?[]const u8 = null, arguments: ?[]const u8 = null, content: ?[]const struct { type: []const u8, text: ?[]const u8 = null, refusal: ?[]const u8 = null } = null };
         const Response = struct { status: []const u8, output: []const Item, usage: ?struct { input_tokens: u64 = 0, output_tokens: u64 = 0 } = null };
-        var parsed = try std.json.parseFromSlice(Response, self.alloc, raw, .{ .ignore_unknown_fields = true });
+        var parsed = try record_reader.parseFromSlice(Response, self.alloc, raw, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.status, "completed")) return error.ChatGPTInvalidStream;
         var content: std.Io.Writer.Allocating = .init(self.alloc);

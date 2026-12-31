@@ -18,6 +18,7 @@
 //! Each call makes one mutation attempt. Unknown outcomes require coordinator
 //! recovery; neither an error nor an absent observation authorizes resubmission.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const batch = local.api_internal_batch;
 const types = local.storage_db_selected_root.db.types;
@@ -346,7 +347,7 @@ pub const HttpWriter = struct {
             transformed: u64,
             decision_receipt: ?metadata.CatalogRouteFence.DecisionReceipt = null,
         };
-        var counts = std.json.parseFromSlice(Counts, a, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.RaftBatchWriteOutcomeUnknown;
+        var counts = record_reader.parseFromSlice(Counts, a, response.body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch return error.RaftBatchWriteOutcomeUnknown;
         defer counts.deinit();
         if (counts.value.inserted != request.writes.len or counts.value.deleted != request.deletes.len or counts.value.transformed != request.transforms.len) return error.RaftBatchWriteOutcomeUnknown;
         if (authority.catalog.admission_decision) |out| if (counts.value.decision_receipt) |receipt| {

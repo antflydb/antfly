@@ -701,6 +701,10 @@ antfly_error_code antfly_db_scan_hashes(
     antfly_scan_hash_result *out_result
 );
 antfly_error_code antfly_db_stats_json(antfly_db *db, antfly_buffer *out);
+/* An implicit public full-text read on a native Lite writer can wait up
+ * to one second for its initial publication, subject to a shorter positive
+ * busy timeout. ANTFLY_BUSY indicates that no compatible snapshot was
+ * available. Hosted writers must drive maintenance themselves. */
 antfly_error_code antfly_db_search_json(antfly_db *db, antfly_slice request_json, antfly_buffer *out);
 /* Database SQL; uses statement/parameters/limit and optional session_id.
  * Logical tables are resolved from the durable database catalog.

@@ -15,6 +15,7 @@
 
 //! Data API transaction sessions stored in the replicated metadata catalog.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const erased = local.storage_backend_erased;
 const Context = local.api_operation.RequestContext;
@@ -72,7 +73,7 @@ pub const Runtime = struct {
         defer a.free(encoded);
         const response = try self.call(a, context, .{ .transaction_session_read = .{ .selection = .{ .get = encoded } } });
         defer a.free(response);
-        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{});
+        const value = try record_reader.parseFromSlice(wire.ReadResult, a, response, .{});
         defer value.deinit();
         const identity = value.value.cut.identity;
         if (identity.group == 0 or std.mem.allEqual(u8, &identity.incarnation, 0))
@@ -91,7 +92,7 @@ pub const Runtime = struct {
             .selection = if (keys.len == 0) .epoch else .{ .open_keys = encoded },
         } });
         defer a.free(response);
-        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{});
+        const value = try record_reader.parseFromSlice(wire.ReadResult, a, response, .{});
         defer value.deinit();
         const cut = value.value.cut;
         if (cut.identity.group == 0 or std.mem.allEqual(u8, &cut.identity.incarnation, 0) or value.value.entry != null or value.value.count != null or value.value.page != null)
@@ -209,7 +210,7 @@ const Read = struct {
     fn fetch(self: *const Read, a: A, input: wire.Read) !std.json.Parsed(wire.ReadResult) {
         const response = try self.runtime.call(a, self.context, .{ .transaction_session_read = input });
         defer a.free(response);
-        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{ .allocate = .alloc_always });
+        const value = try record_reader.parseFromSlice(wire.ReadResult, a, response, .{ .allocate = .alloc_always });
         errdefer value.deinit();
         if (!std.meta.eql(value.value.cut.identity, self.cut.identity)) return error.CatalogGenerationChanged;
         if (value.value.points != null) return error.InvalidTransactionSessionRecord;

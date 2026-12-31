@@ -16,6 +16,7 @@
 //! In-memory pgwire portal fences. The zero scan count distinguishes these
 //! envelopes from query bindings. No pointer into a catalog snapshot escapes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 
 const prefix = "ddl-bind" ++ "\x00\x00";
@@ -84,7 +85,7 @@ pub const Guard = struct {
     };
 
     pub fn objects(self: Guard, a: std.mem.Allocator) !Objects {
-        return std.json.parseFromSliceLeaky(Objects, a, self.bytes[prefix.len..], .{});
+        return record_reader.parseFromSliceLeaky(Objects, a, self.bytes[prefix.len..], .{});
     }
 
     pub fn encode(a: std.mem.Allocator, value: Objects) !Guard {

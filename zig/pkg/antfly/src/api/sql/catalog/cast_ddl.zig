@@ -16,6 +16,7 @@
 //! Database-owned cast producer. Only the support function uses search_path;
 //! publication and exact outcome observation use the immutable database ID.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const casts = @import("../../../system_catalog/casts.zig");
 const catalog = local.sql_catalog;
@@ -41,7 +42,7 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
     var private = root.context;
     private.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, private, .{ .sql_cast_snapshot = snapshot_request });
-    const cut = try std.json.parseFromSliceLeaky(casts.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(casts.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     try cut.validate(snapshot_request);
     const database_id = cut.database_id orelse return error.DatabaseNotFound;
     const creating = ddl.action == .create;

@@ -30,6 +30,7 @@
 //! operators that read another retriever's set and feed fusion.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const db_mod = @import("../storage/db/selected_root.zig").db;
 const types = db_mod.types;
 const search_exec = @import("../storage/db/query/search_exec.zig");
@@ -193,7 +194,7 @@ fn planFor(arena: std.mem.Allocator, body: []const u8) !SearchPlan {
     // The plan borrows request strings; copy them through the encoding.
     const plan = try fromRequest(arena, "docs", parsed.req);
     const json = try encodeAlloc(arena, plan);
-    return .{ .operators = try std.json.parseFromSliceLeaky([]const Operator, arena, json, .{ .allocate = .alloc_always }) };
+    return .{ .operators = try record_reader.parseFromSliceLeaky([]const Operator, arena, json, .{ .allocate = .alloc_always }) };
 }
 
 test "api query contract plan is the same whichever front end wrote the request" {

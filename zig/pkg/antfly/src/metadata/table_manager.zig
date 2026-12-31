@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 // Version 2 additionally enforces managed privacy sources and read fences.
 /// v1: artifact sources; v2: privacy serving; v3: opaque index alias catalog state;
@@ -1942,7 +1943,7 @@ pub const TableManager = struct {
             defer parsed.deinit();
             try @import("antfly_local_sources").api_index_metadata.aliases.validateReferences(parsed.value);
             if (record.schema_json.len != 0) {
-                var schema = try std.json.parseFromSlice(struct { relational_indexes: []const struct { name: []const u8 } = &.{} }, self.alloc, record.schema_json, .{ .ignore_unknown_fields = true });
+                var schema = try record_reader.parseFromSlice(struct { relational_indexes: []const struct { name: []const u8 } = &.{} }, self.alloc, record.schema_json, .{ .ignore_unknown_fields = true });
                 defer schema.deinit();
                 if (parsed.value.object.get(@import("antfly_local_sources").api_index_metadata.aliases.key)) |aliases| {
                     for (schema.value.relational_indexes) |index| if (aliases.object.contains(index.name)) return error.IndexAliasNameConflict;

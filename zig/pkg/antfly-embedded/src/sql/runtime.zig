@@ -397,6 +397,7 @@ pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits
 /// access. Planning and execution share the same protected memory, join
 /// restrictions and grant snapshot, including both phases of ANALYZE.
 fn admitBinding(alloc: std.mem.Allocator, backend: catalog.Backend, binding: describe.BoundStatement, limits: Limits) !catalog.Backend {
+    try binding.requireManagedAdmission();
     var admitted = backend;
     if (binding.projectsManagedPlaintext()) {
         const budget = limits.memory_accounting orelse return error.UnsupportedSqlExecution;

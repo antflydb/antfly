@@ -23,8 +23,9 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import operation_control
 from .authority import open_pinned
-from .evidence import file_generation
+from .evidence import RecoveryDeadlineExceeded, file_generation
 from .generations import path_absent
 
 TRANSFER_BYTES = 1024 * 1024
@@ -49,6 +50,7 @@ class NativeStage:
             raise ValueError("expected positive copy budget")
         self.limit = limit
         self.copied = 0
+        self._new_blobs = 0
         self._copy_started = False
         self.root = root
         self.marker = root / (".antfly-stage-v1-" + plan)
@@ -80,6 +82,7 @@ class NativeStage:
         return self._locked(cancelling=False)
 
     def _check_unpublished(self, validate):
+        operation_control.check()
         if not validate() or not path_absent(self.root / "refs"):
             raise ValueError("recovery inputs changed or refs already published")
         for path, inode in self.directories.items():
@@ -116,6 +119,7 @@ class NativeStage:
 
                 check_members()
                 self._check_unpublished(validate)
+                operation_control.check()
                 try:
                     os.mkdir("cancelled", mode=0o700, dir_fd=fd)
                 except FileExistsError:
@@ -132,6 +136,7 @@ class NativeStage:
 
     @contextmanager
     def _locked(self, *, cancelling):
+        operation_control.check()
         creating = not self.resume and not self.verify_published
         if creating:
             self.root.mkdir(mode=0o700)
@@ -174,10 +179,11 @@ class NativeStage:
                 # Preserve a private partial copy on I/O interruption just
                 # as on process exit. Resume uses the actual on-disk length
                 # and authenticates every object before publishing refs.
-                interrupted = (
-                    self._copy_started
-                    and isinstance(exc, OSError)
-                    and exc.errno in INTERRUPTED_IO
+                interrupted = self._copy_started and (
+                    isinstance(
+                        exc, (InterruptedError, TimeoutError, RecoveryDeadlineExceeded)
+                    )
+                    or (isinstance(exc, OSError) and exc.errno in INTERRUPTED_IO)
                 )
                 if (
                     creating
@@ -202,6 +208,7 @@ class NativeStage:
 
     @contextmanager
     def output(self, relative, size):
+        operation_control.check()
         path = self.root / relative
         self.directory(path.parent)
         if path in self.files:
@@ -231,7 +238,7 @@ class NativeStage:
             yield stream
             if not self.published:
                 stream.flush()
-            if self.limit is not None and self.copied > before:
+            if self.copied > before:
                 # Only blobs appended by this budget contribute to the
                 # pending byte count. Pin the flushed descriptor before sync.
                 flushed = os.fstat(fd)
@@ -252,7 +259,7 @@ class NativeStage:
         path = self.root / relative
         self.directory(path.parent)
         size = self.check(path, stat.S_ISREG).st_size
-        if size > limit:
+        if size > operation_control.metadata_limit(limit):
             raise ValueError("oversized published metadata")
         with self.output(relative, size) as stream:
             generation = file_generation(os.fstat(stream.fileno()))
@@ -267,9 +274,12 @@ class NativeStage:
     def _write(self, stream, data):
         # Buffered I/O can persist a prefix even when the first call raises.
         # Never advance the copy receipt past an incomplete chunk.
-        self._copy_started = True
-        if stream.write(data) != len(data):
-            raise OSError(errno.EIO, "partial write")
+        for start in range(0, len(data), TRANSFER_BYTES):
+            operation_control.check()
+            block = data[start : start + TRANSFER_BYTES]
+            self._copy_started = True
+            if stream.write(block) != len(block):
+                raise OSError(errno.EIO, "partial write")
 
     def metadata(self, relative, data):
         with self.output(relative, len(data)) as stream:
@@ -283,6 +293,7 @@ class NativeStage:
                 buffer = self.transfer_buffer()
                 offset = 0
                 while offset < prefix:
+                    operation_control.check()
                     count = stream.readinto(buffer[: prefix - offset])
                     if not count or buffer[:count] != view[offset : offset + count]:
                         raise ValueError("staged metadata differs")
@@ -319,6 +330,11 @@ class NativeStage:
     def blob(self, relative, pins, size):
         # The repository verifier authenticates the whole file, including
         # the reused prefix, before any reference becomes visible.
+        operation_control.check()
+        if budget := operation_control.current():
+            if self._new_blobs >= budget.max_rows:
+                return False
+        self._new_blobs += 1
         with self.output(relative, size) as stream:
             offset = stream.seek(0, os.SEEK_END)
             end = size
@@ -329,6 +345,7 @@ class NativeStage:
                     reader.seek(offset)
                     buffer = self.transfer_buffer()
                     while offset < end:
+                        operation_control.check()
                         count = reader.readinto(buffer[: end - offset])
                         if not count:
                             raise ValueError("short object")
@@ -349,6 +366,7 @@ class NativeStage:
         # Sync and source validation can both block. Recheck the current
         # paths, including completed blobs from the same bounded transfer.
         for path, expected in self._written_blobs:
+            operation_control.check()
             info = self.check(path, stat.S_ISREG)
             if info.st_nlink != 1 or file_generation(info) != expected:
                 raise ValueError("staged blob changed before progress receipt")
@@ -360,6 +378,7 @@ class NativeStage:
     def check_references(self):
         refs = self.root / self.refs
         for name, generation in self.references.items():
+            operation_control.check()
             try:
                 info = self.check(refs / name, stat.S_ISREG)
             except FileNotFoundError as exc:
@@ -384,6 +403,7 @@ class NativeStage:
             raise ValueError("missing staged entries")
 
     def publish(self, validate):
+        operation_control.check()
         # Compare actual names, including their spelling on case-folding
         # volumes. Never publish extra refs from an interrupted workspace.
         if not self.verify_published:
@@ -400,6 +420,7 @@ class NativeStage:
             scanned[path] = file_generation(info)
             with os.scandir(path) as entries:
                 for entry in entries:
+                    operation_control.check()
                     child = path / entry.name
                     if child in directories:
                         directories.remove(child)
@@ -415,6 +436,7 @@ class NativeStage:
             raise ValueError("missing staged entries")
 
         def confirm():
+            operation_control.check()
             if not validate():
                 raise ValueError("recovery inputs changed")
             self.check_references()
@@ -422,6 +444,9 @@ class NativeStage:
             for path, generation in scanned.items():
                 if file_generation(self.check(path, stat.S_ISDIR)) != generation:
                     raise ValueError("staging directory changed")
+            # A final blocking authority or roster scan cannot extend the
+            # lease. Once a rename begins, finish its sync before stopping.
+            operation_control.check()
 
         confirm()
         if self.verify_published:

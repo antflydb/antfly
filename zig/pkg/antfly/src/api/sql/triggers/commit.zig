@@ -16,6 +16,8 @@
 //! Statement-owned trigger preparation shared by SQL, document mutations and
 //! FK action expansion. This owner performs metadata reads before native apply.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const preparation = catalog.trigger_preparation;
@@ -368,7 +370,7 @@ pub const Broker = struct {
                     if (!stage.selected or stage.row.skipped or stage.row.after_executed) continue;
                     stage.after_started = true;
                     try self.validateAfterRow(stage);
-                    std.mem.sort(NamedReferentialAction, stage.actions.items, {}, struct {
+                    stable_sort.sort(NamedReferentialAction, stage.actions.items, {}, struct {
                         fn less(_: void, left: NamedReferentialAction, right: NamedReferentialAction) bool {
                             return std.mem.order(u8, left.name, right.name) == .lt;
                         }
@@ -438,7 +440,7 @@ pub const Broker = struct {
             if (waves.items.len == 0) try waves.append(a, .empty);
             const program = execution_owner.captured;
             for (waves.items, 0..) |*rows, wave| {
-                std.mem.sort(handoff.Row, rows.items, {}, struct {
+                stable_sort.sort(handoff.Row, rows.items, {}, struct {
                     fn less(_: void, x: handoff.Row, y: handoff.Row) bool {
                         return std.mem.order(u8, x.key, y.key) == .lt;
                     }
@@ -448,7 +450,7 @@ pub const Broker = struct {
                 try result.append(a, receipt);
             }
         }
-        std.mem.sort(handoff.Receipt, result.items, {}, struct {
+        stable_sort.sort(handoff.Receipt, result.items, {}, struct {
             fn less(_: void, x: handoff.Receipt, y: handoff.Receipt) bool {
                 return x.program.table.id < y.program.table.id or (x.program.table.id == y.program.table.id and x.processed.header.sequence < y.processed.header.sequence);
             }
@@ -497,7 +499,7 @@ pub const Broker = struct {
         for (names, ids) |name, *id| id.* = for (registry.columns) |column| {
             if (std.mem.eql(u8, name, column.name)) break column.id;
         } else return error.UndefinedColumn;
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
         for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] == id) return error.DuplicateSqlColumn;
         return ids;
     }
@@ -519,7 +521,7 @@ pub const Broker = struct {
         defer self.root.server.alloc.free(bytes);
         if (bytes.len > 16 * 1024 * 1024 -| self.snapshot_bytes) return error.SqlWorkingMemoryLimitExceeded;
         self.snapshot_bytes += bytes.len;
-        const snapshot = try std.json.parseFromSliceLeaky(contract.Snapshot, self.a, bytes, .{ .allocate = .alloc_always });
+        const snapshot = try record_reader.parseFromSliceLeaky(contract.Snapshot, self.a, bytes, .{ .allocate = .alloc_always });
         const source = snapshot.source;
         if (source.value != .table) return error.CatalogGenerationChanged;
         const resolved = source.value.table;
@@ -583,14 +585,14 @@ pub const Broker = struct {
             if (err != error.MetadataMutationOutcomeUnknown and !std.mem.eql(u8, execution.diagnostic(err).code, "40003")) return err;
             const known = try self.root.server.source.systemCatalog(self.a, context, .{ .sql_graph_preparation_outcome = observation });
             if (known.len > graph.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-            const result = try std.json.parseFromSliceLeaky(?graph.outcomes.Outcome, self.a, known, .{ .allocate = .alloc_always });
+            const result = try record_reader.parseFromSliceLeaky(?graph.outcomes.Outcome, self.a, known, .{ .allocate = .alloc_always });
             const outcome = result orelse return error.SqlReadRetryRequired;
             _ = try outcome.result();
             entry.snapshot.graph_intent_protocol = 7;
             return self.enableGraphProof(entry, try source.admitted(entry.snapshot.metadata_group_id));
         };
         if (raw.len > graph.outcomes.max_record_bytes) return error.InvalidSqlBackendResponse;
-        const outcome = try std.json.parseFromSliceLeaky(graph.outcomes.Outcome, self.a, raw, .{ .allocate = .alloc_always });
+        const outcome = try record_reader.parseFromSliceLeaky(graph.outcomes.Outcome, self.a, raw, .{ .allocate = .alloc_always });
         _ = try outcome.result();
         entry.snapshot.graph_intent_protocol = 7;
         return self.enableGraphProof(entry, try source.admitted(entry.snapshot.metadata_group_id));

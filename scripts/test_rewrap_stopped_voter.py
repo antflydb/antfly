@@ -2506,3 +2506,16 @@ def test_data_auth_ring_must_agree_with_retained_identities(voter, monkeypatch):
     with pytest.raises(ValueError, match="inconsistent retained key identity"):
         rotate.run([*common, *options, "--retained-keyring", str(conflicting)])
     assert not voter.writes
+
+
+@pytest.mark.parametrize(
+    "flags,reason",
+    [
+        (["--max-envelopes", "2", "--max-rows", "1"], "row limit"),
+        (["--max-envelopes", "1", "--max-bytes", "1"], "byte limit"),
+    ],
+)
+def test_stopped_primary_enforces_shared_budgets(voter, flags, reason):
+    with pytest.raises(ValueError, match=reason):
+        rotate.run([*voter.command, *flags])
+    assert not voter.writes

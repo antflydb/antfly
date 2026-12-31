@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 const builtin = @import("builtin");
 
@@ -192,16 +193,12 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         stores.options.staging_dir = options.staging_dir orelse ".";
         try inspectAfb(allocator, input_path, backup_codec.FileReader.initEncrypted(&opened), digest, stores.options, &stores, report);
         try opened.checkUnchanged();
-        const evidence = opened.key_evidence orelse return error.InvalidEncryptedBackup;
+        const ciphertext = opened.ciphertext_identity orelse return error.InvalidEncryptedBackup;
         report.archive_protection = .{
-            .ciphertext_sha256 = std.fmt.bytesToHex(evidence.ciphertext.sha256, .lower),
-            .ciphertext_size_bytes = evidence.ciphertext.size_bytes,
-            .dependency = try (@import("../../common/secret_record.zig").KeyDependency{
-                .identity = encryption.keyIdentity(&evidence.stream_id),
-                .key_id = evidence.wrapping_key_id,
-                .cipher = evidence.envelope_cipher,
-            }).dupe(allocator),
-            .cipher = evidence.cipher.name(),
+            .ciphertext_sha256 = std.fmt.bytesToHex(ciphertext.sha256, .lower),
+            .ciphertext_size_bytes = ciphertext.size_bytes,
+            .dependency = try opened.dependency().dupe(allocator),
+            .cipher = opened.payloadCipher().name(),
         };
         try finishInspection(io, input_path, initial, digest, report);
         return;
@@ -286,7 +283,7 @@ const NativePrimaryOwners = struct {
     remaining: Map,
 
     fn init(a: Allocator, json: []const u8) !NativePrimaryOwners {
-        var parsed = std.json.parseFromSlice(Wire, a, json, .{}) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Wire, a, json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidNativePrimaryOwners,
         };
@@ -734,7 +731,7 @@ pub fn inspectEmbeddedLite(allocator: Allocator, io: std.Io, backend: *lite_back
     defer if (catalog) |*value| value.deinit();
     if (raw) |bytes| {
         if (bytes.len > stores.options.max_metadata_bytes) return error.PreflightLimitExceeded;
-        catalog = try std.json.parseFromSlice(embedded_catalog.Catalog, allocator, bytes, .{});
+        catalog = try record_reader.parseFromSlice(embedded_catalog.Catalog, allocator, bytes, .{});
         if (catalog.?.value.tables.len >= stores.options.max_definitions) return error.PreflightLimitExceeded;
         try embedded_catalog.validate(allocator, catalog.?.value);
     }
@@ -1262,23 +1259,24 @@ fn publishDirectPortableShard(a: Allocator, io: std.Io, location: *backups_api.B
         .file => |root| {
             const dest = try std.fs.path.join(a, &.{ root, snapshot_path });
             defer a.free(dest);
-            var staged = try @import("../../common/backup_files.zig").StagedOutput.create(a, io, dest);
-            defer staged.deinit(a, io);
+            var output: @import("../../common/backup_files.zig").ArchiveOutput = undefined;
+            const writer = try output.begin(a, io, dest, .plaintext, &.{}, .{ .digest = .{ .verify = .{
+                .bytes = shard.artifact_size_bytes,
+                .sha256 = if (archive.encrypted == null) shard.artifact_sha256 else null,
+            } } });
+            defer output.deinit();
             var buffer: [64 * 1024]u8 = undefined;
             defer std.crypto.secureZero(u8, &buffer);
             var offset: u64 = 0;
-            var hash = std.crypto.hash.sha2.Sha256.init(.{});
             while (offset < src.size) {
                 const n = try src.readAt(&buffer, offset);
                 if (n == 0) return error.SourceFileChanged;
-                if (archive.encrypted == null) hash.update(buffer[0..n]);
-                try staged.file.writePositionalAll(io, buffer[0..n], offset);
+                try writer.writeAll(buffer[0..n]);
                 offset += n;
             }
-            if (archive.encrypted == null and !std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), shard.artifact_sha256)) return error.BackupArtifactIntegrityMismatch;
             try checkRestoreArchive(archive, initial_stat);
-            staged.publish(io) catch |err| switch (err) {
-                error.PathAlreadyExists => try backups_api.verifyShardArtifactIntegrity(a, io, .portable, dest, shard),
+            _ = output.commit() catch |err| switch (err) {
+                error.PathAlreadyExists => return backups_api.verifyShardArtifactIntegrity(a, io, .portable, dest, shard),
                 else => return err,
             };
         },
@@ -1742,7 +1740,7 @@ pub fn embeddedTableDefinition(
         else => return err,
     };
     if (embedded_tables) |raw| {
-        var catalog = try std.json.parseFromSlice(embedded_catalog.Catalog, alloc, raw, .{ .ignore_unknown_fields = true });
+        var catalog = try record_reader.parseFromSlice(embedded_catalog.Catalog, alloc, raw, .{ .ignore_unknown_fields = true });
         defer catalog.deinit();
         if (catalog.value.tables.len != 0) {
             std.log.err("embedded Lite adoption supports only the default root table; transfer additional embedded tables through a supported explicit restore", .{});

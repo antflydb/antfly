@@ -18,6 +18,7 @@
 import json
 import os
 import secrets
+import time
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ import pytest
 
 import encryption_operation
 import test_operation_restore as restored
-from recovery import operation_replica as replica, operations
+from recovery import operation_control, operation_replica as replica, operations
 from recovery.evidence import canonical_json_sha256 as digest
 from test_operation_managed import LostReply, advance_to
 from test_operations import after_receipt_sync
@@ -137,10 +138,15 @@ def staged_case(tmp_path, monkeypatch, harness, backend, destination=None):
         inventory=dict(shards=1),
     )
 
-    def native(argv, timeout, *, scratch, memory_bytes):
+    def native(argv, timeout, *, scratch, memory_bytes, deadline, read_check):
         assert memory_bytes == plan["limits"]["memory_bytes"]
         assert timeout > 0 and scratch == repository
+        assert deadline == operation_control.current().deadline
         args = argv[4:]
+        if args[0] == "backup":
+            read_check()
+        else:
+            assert read_check is None
 
         def option(flag):
             return args[args.index(flag) + 1]
@@ -261,6 +267,48 @@ def _success(case):
         completed_table_count=1,
         durability_pending_table_count=0,
     )
+
+
+@pytest.mark.parametrize(
+    "phase,next_phase",
+    [("validate", "prepare"), ("prepare", "execute"), ("execute", "verify")],
+)
+def test_archive_reader_interruption_preserves_replica_turn(
+    case, monkeypatch, phase, next_phase
+):
+    if phase != "validate":
+        advance_to(case.turn, phase)
+    stopped = False
+
+    def reader(argv, timeout, *, read_check, **kwargs):
+        nonlocal stopped
+        assert argv[4] == "backup"
+        stopped = True
+        read_check()
+        pytest.fail("archive reader ignored cancellation")
+
+    def walk(*args, check_member, **kwargs):
+        nonlocal stopped
+        stopped = True
+        check_member(case.stage, case.stage.stat())
+        pytest.fail("staging walk ignored cancellation")
+
+    with monkeypatch.context() as patch:
+        if phase == "execute":
+            patch.setattr(replica, "root_generation", walk)
+        else:
+            patch.setattr(replica, "native_report", reader)
+        with (
+            pytest.raises(operations.OperationFailed) as failure,
+            operation_control.admitted(
+                time.monotonic() + 120, case.plan["limits"], cancelled=lambda: stopped
+            ),
+        ):
+            case.turn()
+    assert failure.value.report["error"] == "interrupted"
+    assert failure.value.report["phase"] == phase
+    assert not case.jobs and case.stage.exists() == (phase == "execute")
+    assert case.turn()["phase"] == next_phase
 
 
 def test_single_job_lost_submission_poll_and_cold_rejoin(case):

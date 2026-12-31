@@ -19,6 +19,7 @@
 //! the serving protocol. It grants neither public authorization nor a coherent
 //! snapshot/distributed-completion guarantee.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const catalog_api = @import("table_catalog.zig");
 const metadata = @import("../metadata/api.zig");
 const tables = @import("../metadata/table_manager.zig");
@@ -536,7 +537,7 @@ pub const Source = struct {
                 };
             }
         }.less;
-        std.mem.sort(Root, roots, {}, order);
+        stable_sort.sort(Root, roots, {}, order);
         if (mode != .physical) {
             var previous: ?control.Namespace = null;
             for (roots) |*root| {
@@ -548,7 +549,7 @@ pub const Source = struct {
                 }
                 previous = namespace;
             }
-            if (mode == .admission) std.mem.sort(Root, roots, {}, order);
+            if (mode == .admission) stable_sort.sort(Root, roots, {}, order);
         }
         try budget.checkpoint();
         try context.ensureActive();

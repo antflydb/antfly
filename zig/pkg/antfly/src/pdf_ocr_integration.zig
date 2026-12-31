@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const readers = @import("antfly_readers");
 const asset_producer_runtime = @import("antfly_local_sources").asset_producer_runtime;
@@ -219,7 +220,7 @@ fn verifyReviewFixtures(alloc: std.mem.Allocator, io: std.Io) !void {
     const input = try std.Io.Dir.cwd().readFileAlloc(io, std.mem.span(path), alloc, .limited(16 * 1024 * 1024));
     defer alloc.free(input);
     const Row = struct { pdf: []const u8, unit: document_extraction.Unit, primary: []const u8, alternate: []const u8 };
-    var rows = try std.json.parseFromSlice([]const Row, alloc, input, .{});
+    var rows = try record_reader.parseFromSlice([]const Row, alloc, input, .{});
     defer rows.deinit();
     if (rows.value.len == 0) return error.MissingReviewFixtures;
     for (rows.value) |row| {

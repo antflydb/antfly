@@ -18,6 +18,7 @@
 //! identifies data; the existing private mutation receiver must separately
 //! authenticate the statement authority and match its real immutable schema.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const attachments = @import("../system_catalog/triggers.zig");
 const routines = @import("../system_catalog/routines.zig");
 const A = std.mem.Allocator;
@@ -227,7 +228,7 @@ pub const Manifest = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(Manifest) {
         if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidSqlTriggerManifest;
-        var parsed = std.json.parseFromSlice(Manifest, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerManifest;
+        var parsed = record_reader.parseFromSlice(Manifest, a, bytes, .{ .allocate = .alloc_always }) catch |failure| return if (failure == error.OutOfMemory) failure else error.InvalidSqlTriggerManifest;
         errdefer parsed.deinit();
         try parsed.value.validate(a);
         const canonical = try std.json.Stringify.valueAlloc(a, parsed.value, .{});

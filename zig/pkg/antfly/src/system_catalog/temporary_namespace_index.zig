@@ -16,6 +16,7 @@
 //! Secondary ownership keys for ordinary namespace catalog rows, including
 //! empty TEMP namespaces. The primary resource and these keys share one writer.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const Owner = local.common_topology_records.RelationPersistence.Owner;
@@ -102,7 +103,7 @@ pub fn list(a: A, txn: anytype, group: u64, selection: Selection, after: ?u64, l
             const next = entries.items[entries.items.len - 1].namespace_id;
             return .{ .entries = try entries.toOwnedSlice(a), .next = next };
         }
-        var parsed = try std.json.parseFromSlice(Reference, a, item.value, .{});
+        var parsed = try record_reader.parseFromSlice(Reference, a, item.value, .{});
         defer parsed.deinit();
         const value = parsed.value;
         try value.validate();
@@ -144,7 +145,7 @@ pub fn validate(a: A, reader: anytype, group: u64, view: anytype) !void {
         var saved: [288]u8 = undefined;
         @memcpy(saved[0..item.key.len], item.key);
         const stored_key = saved[0..item.key.len];
-        var parsed = try std.json.parseFromSlice(Reference, a, item.value, .{});
+        var parsed = try record_reader.parseFromSlice(Reference, a, item.value, .{});
         defer parsed.deinit();
         const value = parsed.value;
         try value.validate();

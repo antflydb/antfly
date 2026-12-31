@@ -16,10 +16,28 @@
 //! Streaming decoding for large, single-operation catalog envelopes.
 const std = @import("std");
 
+/// Mirror the single-key tagged union representation. Switch once and
+/// borrow the active payload so large operations stay off the writer stack.
+pub fn write(request: anytype, writer: anytype) !void {
+    try writer.beginObject();
+    switch (request.*) {
+        inline else => |*payload, tag| {
+            try writer.objectField(@tagName(tag));
+            if (@TypeOf(payload.*) == void) {
+                try writer.beginObject();
+                try writer.endObject();
+            } else if (@TypeOf(writer) == *std.json.Stringify) {
+                try @import("antfly-json").internal.write(writer, payload);
+            } else try writer.write(payload.*);
+        },
+    }
+    try writer.endObject();
+}
+
 pub fn parse(comptime T: type, allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !T {
     if (try source.next() != .object_begin) return error.UnexpectedToken;
     const tag = selected: {
-        const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+        const token = try @import("antfly-json").internal.nextKey(source, allocator, options.max_value_len.?);
         const name = switch (token) {
             inline .string, .allocated_string => |name| name,
             else => return error.UnexpectedToken,
@@ -42,7 +60,7 @@ noinline fn parsePayload(comptime T: type, out: *T, comptime tag: std.meta.Tag(T
     const value: Payload = if (Payload == void) empty: {
         if (try source.next() != .object_begin or try source.next() != .object_end) return error.UnexpectedToken;
         break :empty {};
-    } else try std.json.innerParse(Payload, allocator, source, options);
+    } else try @import("antfly-json").internal.innerParse(Payload, allocator, source, options);
     out.* = @unionInit(T, @tagName(tag), value);
 }
 
@@ -50,6 +68,10 @@ test "catalog request decoder consumes exactly one typed operation" {
     const Call = union(enum) {
         refresh: void,
         fetch: struct { table_id: u64 },
+
+        pub fn jsonStringify(self: *const @This(), writer: anytype) !void {
+            return write(self, writer);
+        }
 
         pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
             return parse(@This(), a, source, options);
@@ -62,6 +84,12 @@ test "catalog request decoder consumes exactly one typed operation" {
     var empty = try std.json.parseFromSlice(Call, alloc, "{\"refresh\":{}}", .{});
     defer empty.deinit();
     try std.testing.expect(empty.value == .refresh);
+    const encoded = try std.json.Stringify.valueAlloc(alloc, decoded.value, .{});
+    defer alloc.free(encoded);
+    try std.testing.expectEqualStrings("{\"fetch\":{\"table_id\":23}}", encoded);
+    const encoded_empty = try std.json.Stringify.valueAlloc(alloc, empty.value, .{});
+    defer alloc.free(encoded_empty);
+    try std.testing.expectEqualStrings("{\"refresh\":{}}", encoded_empty);
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(Call, alloc, "{\"unknown\":{}}", .{}));
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(Call, alloc, "{\"refresh\":{},\"fetch\":{\"table_id\":23}}", .{}));
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(Call, alloc, "{\"refresh\":null}", .{}));

@@ -17,6 +17,7 @@
 //! A publication copies only changed search paths. Readers pin a root in O(1)
 //! and materialize their shared read/planning projection outside the writer lock.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const repository = @import("repository.zig");
 const state = @import("state.zig");
 const Account = @import("memory_account.zig").Account;
@@ -1101,7 +1102,7 @@ pub const Directory = struct {
             if (state.compareNamespace(.{ .name = entries[0].run.smallest_namespace_name }, .{ .name = entry.run.smallest_namespace_name }) != .eq or !std.mem.eql(u8, entries[0].domain, entry.domain)) one_domain = false;
             domain[i] = i;
         }
-        if (!one_domain) std.mem.sort(usize, domain, entries, struct {
+        if (!one_domain) stable_sort.sort(usize, domain, entries, struct {
             fn less(all: []Entry, a: usize, b: usize) bool {
                 return compareDomain(all[a], all[b]) == .lt;
             }

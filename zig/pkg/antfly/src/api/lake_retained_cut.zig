@@ -19,6 +19,7 @@
 //! every use. Index reader leases and lake snapshot pins protect the archive;
 //! copying only the bounded WAL suffix makes WAL retirement independent of it.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const stores = @import("../serverless/artifacts/store.zig");
 const ingestion = @import("../serverless/lake_ingestion.zig");
@@ -518,7 +519,7 @@ const GroupOwner = struct { item: *local.serverless_query_lake_decoded_cache.Ite
 fn decodeState(a: A, store: *stores.ArtifactStore, ref: StateRef, expected_domain: [32]u8, expiry: u64, cancellation: Token, groups: ?GroupOwner, cached: ?CachedRead) !Decoded {
     const body = try readRetainedCached(store, ref, cancellation, cached);
     defer store.allocator.free(body);
-    var state = try std.json.parseFromSliceLeaky(State, a, body, .{ .allocate = .alloc_always });
+    var state = try record_reader.parseFromSliceLeaky(State, a, body, .{ .allocate = .alloc_always });
     if (state.version != 2) return error.InvalidQueryRequest;
     var retained_bytes: usize = body.len;
     for (state.change_parts) |part| {
@@ -607,7 +608,7 @@ fn loadImpl(a: A, store: *stores.ArtifactStore, store_identity: catalog.Digest, 
     if (!std.mem.eql(u8, &scope.domain, &expected_domain) or scope.fencingToken() <= now) return error.CatalogGenerationChanged;
     const bytes = try readRetained(store, envelope, cancellation);
     defer store.allocator.free(bytes);
-    const lease = std.json.parseFromSliceLeaky(LeaseEnvelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const lease = record_reader.parseFromSliceLeaky(LeaseEnvelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidQueryRequest,
     };
@@ -696,7 +697,7 @@ pub fn loadCursor(a: A, store: *stores.ArtifactStore, identity: catalog.Digest, 
     if (scope.fencingToken() <= now or !std.mem.eql(u8, &scope.domain, &domain(0, identity))) return error.CatalogGenerationChanged;
     const bytes = try @import("lake_generation_envelope.zig").read(store, selector, cancellation);
     defer store.allocator.free(bytes);
-    const envelope = try std.json.parseFromSliceLeaky(CursorEnvelope, a, bytes, .{ .allocate = .alloc_always });
+    const envelope = try record_reader.parseFromSliceLeaky(CursorEnvelope, a, bytes, .{ .allocate = .alloc_always });
     if (envelope.version != 1 or envelope.expires_ms != scope.fencingToken() or envelope.expires_ms <= now or envelope.expires_ms > now +| max_ttl_ms or envelope.payload.len > 1024 * 1024) return error.CatalogGenerationChanged;
     return envelope.payload;
 }

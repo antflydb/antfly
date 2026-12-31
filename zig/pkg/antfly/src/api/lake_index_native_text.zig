@@ -17,6 +17,8 @@
 //! projection, analyzers, positions, typed values and WAND blocks as local text
 //! indexes; the root authenticates every segment in one global scoring corpus.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const state = @import("lake_index_native_state.zig");
 const mapper = local.storage_db_document_mapper;
@@ -324,7 +326,7 @@ const CollectionBuilder = struct {
             const entry = it.next().?;
             f.* = .{ .name = try out.dupe(u8, entry.key_ptr.*), .total_length = entry.value_ptr.* };
         }
-        std.mem.sort(Collection.Field, fields, {}, struct {
+        stable_sort.sort(Collection.Field, fields, {}, struct {
             fn less(_: void, l: Collection.Field, r: Collection.Field) bool {
                 return std.mem.order(u8, l.name, r.name) == .lt;
             }
@@ -512,7 +514,7 @@ fn loadRootDirectoryInner(a: A, store: stores.ArtifactStore, ref: Ref, cancellat
     return decodeRootDirectory(a, ref, bytes);
 }
 fn decodeRootDirectory(a: A, ref: Ref, bytes: []const u8) !Root {
-    var root = try std.json.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
+    var root = try record_reader.parseFromSliceLeaky(Root, a, bytes, .{ .allocate = .alloc_always });
     if (root.version != ref.metadata_version) return error.InvalidNativeLakeTextCorpus;
     // File records are single-page GC units; authenticate their population
     // before a paged mark traversal can authorize any deletion.
@@ -779,7 +781,7 @@ pub const ManifestReplay = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         if (!std.mem.eql(u8, &digest, header[40..72])) return error.InvalidNativeLakeTextCorpus;
-        const group = try std.json.parseFromSliceLeaky(FileGroup, a, bytes, .{ .allocate = .alloc_always });
+        const group = try record_reader.parseFromSliceLeaky(FileGroup, a, bytes, .{ .allocate = .alloc_always });
         try group.validate(domain);
         return .{ .group = group, .bytes = length };
     }
@@ -818,7 +820,7 @@ fn loadFileManifestInner(a: A, store: stores.ArtifactStore, ref: artifacts.Chunk
 }
 fn decodeFileManifest(a: A, store: stores.ArtifactStore, ref: artifacts.ChunkRef, domain: [32]u8, cancellation: Cancellation, cache: ?artifacts.CachedRead, remaining: ?*u64, publication: bool, bytes: []const u8) !FileGroup {
     _ = ref;
-    var group = try std.json.parseFromSliceLeaky(FileGroup, a, bytes, .{ .allocate = .alloc_always });
+    var group = try record_reader.parseFromSliceLeaky(FileGroup, a, bytes, .{ .allocate = .alloc_always });
     if (group.selected.len != 0) return error.InvalidNativeLakeTextCorpus;
     if (group.members.len != 0) {
         if (group.sources.len != 0 or group.segments.len != 1) return error.InvalidNativeLakeTextCorpus;
@@ -854,7 +856,7 @@ pub fn loadCachedAdmissions(a: A, store: stores.ArtifactStore, ref: Ref, cancell
     const scope = (try stores.uploadScopeFromArtifactId(ref.artifact_id)) orelse return error.InvalidNativeLakeTextCorpus;
     const bytes = try artifacts.readArtifact(a, store, .{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, cancellation, cache);
     defer a.free(bytes);
-    const group = try std.json.parseFromSliceLeaky(SegmentAdmissions, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+    const group = try record_reader.parseFromSliceLeaky(SegmentAdmissions, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     if (group.selected.len != 0 or group.segments.len == 0 or group.segments.len > max_segments or group.admissions.len != group.segments.len) return error.InvalidNativeLakeTextCorpus;
     for (group.segments, group.admissions) |segment, admission| {
         try text_directory.validateRef(segment, scope.domain);
@@ -1025,7 +1027,7 @@ fn appendServingGroup(a: A, directory: Root, bytes: []const u8, groups: *std.Arr
     if (manifest.byte_len != bytes.len) return error.InvalidNativeLakeTextCorpus;
     // Serving and maintenance/GC must describe exactly the same children.
     try stores.validatePayloadSha256WithCancellation(bytes, manifest.checksum, cancellation);
-    const group = try std.json.parseFromSliceLeaky(FileGroup, a, bytes, .{ .allocate = .alloc_always });
+    const group = try record_reader.parseFromSliceLeaky(FileGroup, a, bytes, .{ .allocate = .alloc_always });
     if (group.segments.len > max_segments -| segments.items.len) return error.InvalidNativeLakeTextCorpus;
     try groups.append(a, group);
     try segments.appendSlice(a, group.segments);
@@ -1730,7 +1732,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             try cancellation.check();
         };
         const owned = try std.json.Stringify.valueAlloc(ca, Declared{ .name = want.name, .binding = binding, .artifact = .{ .name = want.name, .kind = .text_segment, .metadata_version = metadata_version, .artifact_id = uploaded.artifact_id, .checksum = uploaded.checksum, .byte_len = uploaded.byte_len } }, .{});
-        try declarations.append(out, try std.json.parseFromSliceLeaky(Declared, out, owned, .{ .allocate = .alloc_always }));
+        try declarations.append(out, try record_reader.parseFromSliceLeaky(Declared, out, owned, .{ .allocate = .alloc_always }));
     }
     return declarations.toOwnedSlice(out);
 }
@@ -2131,7 +2133,7 @@ fn publishRoot(a: A, out: A, store: *stores.ArtifactStore, name: []const u8, roo
     const declaration: Declared = .{ .name = name, .binding = root.binding, .artifact = .{ .name = name, .kind = .text_segment, .metadata_version = metadata_version, .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len } };
     const encoded = try std.json.Stringify.valueAlloc(a, declaration, .{});
     defer a.free(encoded);
-    return std.json.parseFromSliceLeaky(Declared, out, encoded, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(Declared, out, encoded, .{ .allocate = .alloc_always });
 }
 /// Consolidate only adjacent fresh runs from one immutable file. Eight-run
 /// pressure triggers one bounded merge; small files and inherited historical
@@ -2319,7 +2321,7 @@ const Compactor = struct {
             }
         }
         if (coordinates.items.len == 0) return null;
-        std.mem.sort(Coordinate, coordinates.items, {}, struct {
+        stable_sort.sort(Coordinate, coordinates.items, {}, struct {
             fn less(_: void, l: Coordinate, r: Coordinate) bool {
                 return l.row < r.row;
             }

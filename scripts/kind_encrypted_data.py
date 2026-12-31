@@ -18,7 +18,9 @@
 
 import base64
 import errno
+import hashlib
 import json
+import re
 import secrets
 import sys
 import time
@@ -50,6 +52,72 @@ from recovery.quepaxa import (
 
 DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
+
+
+def _proof_hex(value, size):
+    return (
+        isinstance(value, str)
+        and len(value) == 2 * size
+        and re.fullmatch("[0-9a-f]+", value) is not None
+    )
+
+
+def _matches_root(observed, expected):
+    # JSON floats compare equal to integer IDs in Python.
+    return (
+        observed == expected
+        and type(observed["node_id"]) is int
+        and type(observed["store_id"]) is int
+    )
+
+
+def _owned_root_proof(proof, node, store, incarnation):
+    """Check the CLI's public binding before POST. The server verifies both signatures."""
+    if not isinstance(proof, dict) or proof.keys() != {
+        "identity",
+        "signature",
+        "mldsa87",
+    }:
+        return False
+    binding = proof["mldsa87"]
+    if (
+        not isinstance(binding, dict)
+        or binding.keys() != {"public_key", "signature"}
+        or not _proof_hex(binding["public_key"], 2592)
+        or not _proof_hex(binding["signature"], 4627)
+        or not _proof_hex(proof["signature"], 64)
+    ):
+        return False
+    # Match root_signing_identity.pqKeyId over the decoded verifier bytes.
+    pin = hashlib.sha256(
+        b"antfly/root-key/v2/ml-dsa-87" + bytes.fromhex(binding["public_key"])
+    ).hexdigest()
+    root = store["replica_root_incarnation"]
+    key = store["replica_root_public_key"]
+    # Fixed byte arrays in the native catalog can be UTF-8 strings or octets.
+    if isinstance(key, str):
+        key = key.encode()
+    elif isinstance(key, list) and all(type(n) is int and 0 <= n <= 255 for n in key):
+        key = bytes(key)
+    else:
+        return False
+    return (
+        type(root) is int
+        and 0 < root < 2**128
+        and len(key) == 32
+        and any(key)
+        and _matches_root(
+            proof["identity"],
+            dict(
+                metadata_incarnation=incarnation,
+                node_id=node,
+                store_id=node,
+                root_incarnation=str(root),
+                public_key=key.hex(),
+                pq_key_id=pin,
+            ),
+        )
+    )
 
 
 class DataDrill(Drill):
@@ -287,24 +355,14 @@ class DataDrill(Drill):
                 str(node),
             ]
         )
-        proof = json.loads(raw, object_pairs_hook=unique_fields)
-        identity = proof["identity"]
-        key = store["replica_root_public_key"]
-        key = key.encode() if isinstance(key, str) else bytes(key)
-        if (
-            identity["metadata_incarnation"] != self.incarnation
-            or identity["node_id"] != node
-            or identity["store_id"] != node
-            or identity["root_incarnation"] != str(store["replica_root_incarnation"])
-            or len(key) != 32
-            or not any(key)
-            or identity["public_key"] != key.hex()
-            or not identity.get("pq_key_id")
-            or not proof.get("mldsa87")
-            or not proof.get("signature")
-            or proof.get("replaces_root") is not None
-        ):
-            raise RuntimeError(f"unexpected store-root proof for voter {node}")
+        try:
+            proof = json.loads(raw, object_pairs_hook=unique_fields)
+            if not _owned_root_proof(proof, node, store, self.incarnation):
+                raise ValueError
+        except (KeyError, ValueError, RecursionError):
+            raise RuntimeError(
+                f"unexpected store-root proof for voter {node}"
+            ) from None
         return proof
 
     def enroll_store_roots(self, stores):
@@ -315,8 +373,9 @@ class DataDrill(Drill):
             identity = proof["identity"]
             root = int(identity["root_incarnation"])
             roots[identity["node_id"]] = root.to_bytes(16, "little").hex()
-        if len(set(roots.values())) != len(DATA):
-            raise RuntimeError("duplicate voter root")
+        for field in ("root_incarnation", "public_key", "pq_key_id"):
+            if len({p["identity"][field] for p in proofs}) != len(DATA):
+                raise RuntimeError(f"duplicate voter root {field}")
         routes = cycle(DATA)
 
         def post(action, payload, deadline):
@@ -337,7 +396,9 @@ class DataDrill(Drill):
             # uncertain reply permits only observation from another gateway.
             status, raw = post("enroll", proof, deadline)
             if status == 200:
-                if json.loads(raw, object_pairs_hook=unique_fields) != identity:
+                if not _matches_root(
+                    json.loads(raw, object_pairs_hook=unique_fields), identity
+                ):
                     raise RuntimeError("store-root enrollment identity mismatch")
             elif status is not None:
                 try:
@@ -356,7 +417,9 @@ class DataDrill(Drill):
             while time.monotonic() < deadline:
                 status, raw = post("enrollment-status", identity, deadline)
                 if status == 200:
-                    if json.loads(raw, object_pairs_hook=unique_fields) != identity:
+                    if not _matches_root(
+                        json.loads(raw, object_pairs_hook=unique_fields), identity
+                    ):
                         raise RuntimeError("store-root status identity mismatch")
                     if time.monotonic() > deadline:
                         raise TimeoutError("store-root confirmation exceeded deadline")

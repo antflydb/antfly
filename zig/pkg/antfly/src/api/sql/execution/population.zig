@@ -15,6 +15,7 @@
 
 //! Public query-produced tables use the shared hidden-generation job lane.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.sql_catalog;
 const domain = local.system_catalog_domain;
@@ -43,7 +44,7 @@ fn diagnoseNativeFailure(stage: NativeFailureStage, err: anyerror, trace: ?*std.
 fn namespaceId(server: *http.ApiHttpServer, a: A, context: operation.RequestContext, target: domain.Target) !u64 {
     if (target.isDefault()) return domain.default_namespace_id;
     const bytes = try server.source.systemCatalog(a, context, .{ .read = .{ .kind = .namespace, .database = target.database, .name = target.namespace } });
-    const value = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{});
+    const value = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{});
     for (value.resources) |resource| if (resource.kind == .namespace and std.mem.eql(u8, resource.name, target.namespace)) return resource.id;
     return error.NamespaceNotFound;
 }
@@ -254,7 +255,7 @@ fn executeInner(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
                 return err;
             },
         };
-        prepared = try std.json.parseFromSliceLeaky(create.Prepared, a, bytes, .{ .allocate = .alloc_always });
+        prepared = try record_reader.parseFromSliceLeaky(create.Prepared, a, bytes, .{ .allocate = .alloc_always });
         break;
     }
     try context.checkMetadataIncarnation(prepared.metadata_incarnation);
@@ -333,7 +334,7 @@ fn executeInner(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
         transferred = true;
         return unresolved(receipt);
     }
-    const admitted = std.json.parseFromSlice(jobs.JobState, a, admission_bytes, .{}) catch {
+    const admitted = record_reader.parseFromSlice(jobs.JobState, a, admission_bytes, .{}) catch {
         transferred = true;
         return unresolved(receipt);
     };
@@ -397,7 +398,7 @@ fn completeAdmitted(server: *http.ApiHttpServer, a: A, allocators: catalog.DdlAl
         const bytes = observeJob(server, allocators.scratch, trusted, reference) catch break;
         if (bytes) |encoded| {
             defer allocators.scratch.free(encoded);
-            const state = std.json.parseFromSlice(jobs.JobState, allocators.scratch, encoded, .{}) catch break;
+            const state = record_reader.parseFromSlice(jobs.JobState, allocators.scratch, encoded, .{}) catch break;
             defer state.deinit();
             reference.requireState(a, state.value) catch break;
             if (state.value.phase == .succeeded) {
@@ -424,7 +425,7 @@ fn replacementFences(server: *http.ApiHttpServer, a: A, context: operation.Reque
         try context.ensureActive();
         var response = (try reads.lookup(a, prior.table.name, range.start_key, .{ .relational_topology_json = "{\"mode\":\"identity\"}", .execution_deadline_ns = (try context.platformDeadline()).deadline_ns, .cancellation = context.cancellation }, .read_index)) orelse return error.TableNotFound;
         defer response.deinit(a);
-        const native = try std.json.parseFromSliceLeaky(topology.Identity, a, response.json, .{ .ignore_unknown_fields = true });
+        const native = try record_reader.parseFromSliceLeaky(topology.Identity, a, response.json, .{ .ignore_unknown_fields = true });
         if (native.namespace.table_id != prior.table.table_id or native.namespace.shard_id != @import("../../../metadata/table_manager.zig").rangeDocIdentityShardId(range) or native.namespace.range_id != @import("../../../metadata/table_manager.zig").rangeDocIdentityRangeId(range)) return error.TableGenerationChanged;
         fence.* = .{ .transition_id = @max(1, std.mem.readInt(u64, id[0..8], .little)), .attempt = 1, .admission_epoch = native.next_epoch, .owner_group_id = range.group_id, .peer_group_id = destinations[i % destinations.len].group_id, .role = .rewrite_source, .namespace = native.namespace, .catalog_digest = native.catalog_digest };
     }

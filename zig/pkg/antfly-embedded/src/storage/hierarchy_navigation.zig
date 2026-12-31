@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const ant_json = @import("antfly-json");
 const span_writer = @import("db/query/json_span_writer.zig");
 
@@ -149,7 +150,7 @@ pub fn indexMetadataMatches(
         navigation_block_count: std.json.Value = .null,
         navigation_block_size: std.json.Value = .null,
     };
-    const state = std.json.parseFromSlice(Header, alloc, state_raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const state = record_reader.parseFromSlice(Header, alloc, state_raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };

@@ -18,6 +18,7 @@
 //! assertion. The trusted proposal boundary supplies that provenance; structural
 //! validation here cannot manufacture it from a digest or absent record.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scope = @import("source_scope.zig");
 const completion = @import("transaction_completion.zig");
 const decision = @import("history_decision_wire.zig");
@@ -116,14 +117,14 @@ pub fn applyUnenlisted(a: A, txn: anytype, command: Command, applied: scope.Cut)
 }
 pub fn decodeIntent(a: A, bytes: []const u8) !Intent {
     if (bytes.len == 0 or bytes.len > max_intent_bytes) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromSlice(Intent, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromSlice(Intent, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
 }
 pub fn decodeCommand(a: A, bytes: []const u8) !std.json.Parsed(Command) {
     if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromSlice(Command, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromSlice(Command, a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     errdefer parsed.deinit();
     _ = try parsed.value.proof();
     return parsed;
@@ -145,7 +146,7 @@ pub fn encodeCommand(a: A, command: Command) ![]u8 {
 }
 pub fn decodeReply(a: A, bytes: []const u8, intent: Intent, coordinator_record_digest: scope.Digest) !Reply {
     if (bytes.len == 0 or bytes.len > max_reply_bytes) return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, bytes, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(intent);
     if (!same(parsed.value.coordinator_record_digest, coordinator_record_digest)) return error.SourceAdmissionCorrupt;

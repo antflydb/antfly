@@ -367,7 +367,7 @@ def test_rotation_copy_verification_and_publication_share_one_deadline(
         lambda: None,
         {},
         False,
-        save_dispatch=lambda _: None,
+        save_dispatch=lambda member, rows: None,
     )
     stage = adapter.execute(ctx, dict(source=digest(active)))
     verified = adapter.verify(replace(ctx, phase="verify"), stage.data)
@@ -463,7 +463,6 @@ class RewrapStore:
             self.calls.append("cancel")
             if self.candidate.exists():
                 cancel_installed_rewrap(self.catalog, self.files)
-                self.retained["rewrap_operation_id"] = job["operation_id"]
             else:
                 self.files.pop()
                 del self.catalog["file_rewrap"]
@@ -490,10 +489,15 @@ class RewrapStore:
                 if job is None:
                     return False  # The previous reply was lost after cutover.
                 if not job["published"]:
-                    self.files.pop()
-                    publish_rewrap(self.table)
-                    self.retained["rewrap_operation_id"] = job["operation_id"]
-                    job["published"] = True
+                    publish_rewrap(
+                        self.table,
+                        dict(
+                            operation_id=operation_id,
+                            verified_successor=verified_successor,
+                            stage_only=stage_only,
+                        ),
+                        retain_fence=True,
+                    )
                     self.after("fenced")
                 self.candidate.write_bytes(b"active")
                 del self.catalog["file_rewrap"]
@@ -767,7 +771,7 @@ def test_field_rewrap_spends_only_remaining_publication_deadline(
         lambda: None,
         {"verify": {"source": source}},
         False,
-        save_dispatch=lambda _: None,
+        save_dispatch=lambda member, rows: None,
     )
     with pytest.raises(TimeoutError, match="interrupted native rewrap"):
         adapter.publish(ctx, dict(source=source))
@@ -811,6 +815,35 @@ def test_migration_can_retain_an_oversized_stage_without_replaying(staged_copy):
     assert h.calls == [1]
     receipt = h.turn("cancel")["evidence"]["cancel"]["retained_stage"]
     assert receipt["file_id"] == h.jobs[0]["file_id"]
+
+
+@pytest.mark.parametrize("phase", ["copying", "publish"])
+def test_migration_rechecks_candidate_size_before_next_writer(
+    staged_copy, monkeypatch, phase
+):
+    h = staged_copy
+    if phase == "copying":
+        advance_to(h.turn, "execute")
+        h.payload = b"oversized"
+        with pytest.raises(operations.OperationFailed):
+            h.turn()
+        # An interrupted page may only have left a private copy reservation.
+        h.jobs[0].update(state="copying", rows=0, file_sha256=None)
+    else:
+        advance_to(h.turn, "publish")
+        tables = Path(h.plan["spec"]["directory"]) / "embedded/tables"
+        stage = tables / (".antfly-protected-" + h.jobs[0]["stage_id"])
+        (stage / "table.aflite").write_bytes(b"oversized")
+    before = list(h.calls)
+    monkeypatch.setattr(
+        operations.Context,
+        "before_dispatch",
+        lambda self: pytest.fail("recorded a writer intent for an oversized copy"),
+    )
+    with pytest.raises(operations.OperationFailed) as failed:
+        h.turn()
+    assert "staged migration exceeds byte limit" in str(failed.value.__cause__)
+    assert h.calls == before
 
 
 def test_migration_reconciles_a_lost_final_window_once(staged_copy, monkeypatch):

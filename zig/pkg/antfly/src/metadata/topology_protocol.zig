@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 /// Wire capability required to decode atomic table-topology transitions.
 /// Version 2 replaces the unbounded explicit range-id list in table drops
@@ -1008,7 +1009,7 @@ test "metadata raft apply store statement frontier mounted split requires statem
 
 pub fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
     if (raw.len > max_activation_bytes) return error.InvalidProofActivation;
-    const parsed = std.json.parseFromSlice(Activation, alloc, raw, .{}) catch |err| switch (err) {
+    const parsed = record_reader.parseFromSlice(Activation, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidProofActivation,
     };

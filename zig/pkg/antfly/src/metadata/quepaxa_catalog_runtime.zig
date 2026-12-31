@@ -15,6 +15,7 @@
 
 //! Metadata process runtime for an explicitly provisioned QuePaxa catalog.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const maintenance = @import("catalog_maintenance.zig");
 const httpx = @import("httpx");
 const admission = @import("catalog_admission.zig");
@@ -567,7 +568,7 @@ pub fn Server(comptime voters: usize) type {
                 generation: []const u8,
                 index: ?u64 = null,
             };
-            const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid recovery request");
+            const parsed = record_reader.parseFromSlice(Request, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid recovery request");
             defer parsed.deinit();
             const input = parsed.value;
             if (input.index == 0) return ctx.status(400).text("invalid recovery index");
@@ -638,7 +639,7 @@ pub fn Server(comptime voters: usize) type {
                 action: ranked.Action,
                 expected_epoch: ?u64 = null,
             };
-            const parsed = std.json.parseFromSlice(Control, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid control");
+            const parsed = record_reader.parseFromSlice(Control, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid control");
             defer parsed.deinit();
             const input = parsed.value;
             const profile = self.host.profile;

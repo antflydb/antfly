@@ -20,6 +20,11 @@ recorded library digest. The controller building a release is responsible
 for verifying ReleaseFast, stripping and the source manifest. Use --check
 for a correctness run without timings. No result values, plans, keyring
 paths or credentials are included in the report.
+
+Each UNION ALL query scans the table twice. The public projection sums
+the fixture's declared width and the private projection sums octet_length(notes).
+Both return the same per-visit counts and byte totals. Work counters sum
+both arms. Timings include fetching the grouped result without raw notes.
 """
 
 import argparse
@@ -45,6 +50,8 @@ class Case:
     opened: int
     parameters: tuple = ()
     indexed: bool = False
+    rows_per_arm: int | None = None
+    shared_input: bool = False
 
 
 def cases(count, width):
@@ -107,6 +114,67 @@ def cases(count, width):
         [[str(width), str(count)]],
         count,
     )
+    # Both arms require the same grant even when the outer projection
+    # discards the protected expression. Demand follows positions across
+    # the set, so the second arm deliberately uses different names.
+    union = (
+        " FROM (SELECT a.visits AS bucket, CAST($1 AS INTEGER) AS declared_bytes, "
+        "octet_length(a.notes) AS note_bytes FROM reports a UNION ALL "
+        "SELECT b.visits AS other_bucket, CAST($1 AS INTEGER) AS other_declared, "
+        "octet_length(b.notes) AS other_size FROM reports b) q "
+        "GROUP BY q.bucket ORDER BY q.bucket"
+    )
+    # Preserve UNION ALL multiplicity and the last partial cycle. Aggregating
+    # on the server bounds both SDK responses to at most 128 small rows.
+    totals = []
+    for bucket in range(min(count, 128)):
+        rows = 2 * len(range(bucket, count, 128))
+        totals.append([str(bucket), str(rows), str(rows * width)])
+    for name, column, opened in (
+        ("union_all_public", "declared_bytes", 0),
+        ("union_all_private", "note_bytes", 2 * count),
+    ):
+        yield Case(
+            name,
+            f"SELECT q.bucket, COUNT(*), SUM(q.{column})" + union,
+            totals,
+            opened,
+            (width,),
+            rows_per_arm=count,
+        )
+    # Both references read one materialized producer. Only the second
+    # reference can require the private input. The first reference must
+    # neither suppress its sibling's demand nor force unused decryption.
+    for name, column, opened in (
+        ("shared_private", "note_bytes", count),
+        ("shared_public", "declared_bytes", 0),
+    ):
+        yield Case(
+            name,
+            "WITH cached AS MATERIALIZED (SELECT visits AS bucket, "
+            "CAST($1 AS INTEGER) AS declared_bytes, octet_length(notes) AS note_bytes "
+            "FROM reports) SELECT q.bucket, COUNT(*), SUM(q.n) "
+            "FROM (SELECT bucket,declared_bytes AS n FROM cached UNION ALL "
+            f"SELECT bucket,{column} AS bytes FROM cached) q "
+            "GROUP BY q.bucket ORDER BY q.bucket",
+            totals,
+            opened,
+            (width,),
+            rows_per_arm=count,
+            shared_input=True,
+        )
+
+    # Correlation is per outer row. Both references need the computed
+    # public value. The producer's private column stays out of the scan.
+    yield Case(
+        "lateral_public",
+        "SELECT d.v FROM (VALUES(1),(2)) p(n) CROSS JOIN LATERAL "
+        "(WITH q AS MATERIALIZED (SELECT visits+p.n AS v,notes FROM reports "
+        "WHERE visits=p.n) SELECT v FROM q UNION ALL SELECT v FROM q) d "
+        "ORDER BY d.v",
+        [[str(2 * i)] for i in (1, 2) for _ in range(2 * len(range(i, count, 128)))],
+        0,
+    )
 
 
 def counters(plan, case):
@@ -117,20 +185,44 @@ def counters(plan, case):
     paths = [node["managed_access"]["path"] for node in scans]
     if not scans or ("public_index" in paths) != case.indexed:
         raise ValueError(f"{case.name} chose unexpected paths {paths}")
-    work = {
-        name: sum(node["managed_work"][name] for node in scans)
-        for name in (
+    work = dict.fromkeys(
+        (
             "records_examined",
             "owner_pages",
             "primary_lookups",
             "projected_bytes",
             "decrypted_cells",
-        )
-    }
+        ),
+        0,
+    )
+    for node in scans:
+        for name in work:
+            value = node["managed_work"][name]
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{case.name} did not report {name}")
+            work[name] += value
     if work["decrypted_cells"] != case.opened:
         raise ValueError(
             f"{case.name} decrypted {work['decrypted_cells']} cells, expected {case.opened}"
         )
+    if case.rows_per_arm is not None:
+        # Use delivered scan rows to detect missing or duplicated arms. A
+        # byte-limited native page can examine one row that does not fit,
+        # then re-examine it on the next page without opening its cells.
+        inputs = 1 if case.shared_input else 2
+        if len(scans) != inputs:
+            raise ValueError(f"{case.name} has unexpected per-arm work {len(scans)}")
+        for node in scans:
+            arm = node["managed_work"]
+            rows = node.get("rows")
+            if (
+                type(rows) is not int
+                or rows != case.rows_per_arm
+                or not rows <= arm["records_examined"] < rows + arm["owner_pages"]
+                or inputs * arm["decrypted_cells"] != case.opened
+            ):
+                raise ValueError(f"{case.name} has unexpected per-arm work")
+        work["rows_per_arm"] = case.rows_per_arm
     for name in ("retained_peak_bytes", "spill_written_bytes"):
         value = profile[name]
         if type(value) is not int or value < 0:

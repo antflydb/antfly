@@ -15,6 +15,7 @@
 
 //! Authorized SQL catalog mutations use the same durable authority as REST.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const server_mod = @import("../../http_server.zig");
 const catalog = @import("antfly_local_sources").sql_catalog;
 const domain = @import("antfly_local_sources").system_catalog_domain;
@@ -53,7 +54,7 @@ fn waitPriorSchemaFinalization(server: *server_mod.ApiHttpServer, context: opera
         defer scratch.deinit();
         const a = scratch.allocator();
         const bytes = try server.source.systemCatalog(a, bounded, .{ .resolve_many = lookup });
-        const observed = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        const observed = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         try observed.validateRelations(lookup);
         const current = observed.relations[0] orelse return error.CatalogGenerationChanged;
         if (!std.mem.eql(u8, &observed.relation_epoch.?.incarnation, &initial.guard.incarnation) or
@@ -88,7 +89,7 @@ fn prepareGeneratedAddition(server: *server_mod.ApiHttpServer, context: operatio
         .generated_name = candidate.generated_name,
     } });
     defer alloc.free(bytes);
-    const prepared = std.json.parseFromSliceLeaky(domain.ConstraintNamePrepared, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| {
+    const prepared = record_reader.parseFromSliceLeaky(domain.ConstraintNamePrepared, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| {
         if (err == error.OutOfMemory) return err;
         return error.InvalidSqlBackendResponse;
     };
@@ -351,7 +352,7 @@ pub fn captureTableAdmission(server: *server_mod.ApiHttpServer, identity: ?serve
     };
     const lookup: domain.ResolveMany = .{ .relations = candidates[0..namespaces], .include_query_definitions = true };
     const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = lookup });
-    const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try snapshot.validateRelations(lookup);
     // A bound statement must still see the catalog incarnation it was
     // prepared against; relation claims share that source epoch.
@@ -397,7 +398,7 @@ fn captureTableNameMutation(server: *server_mod.ApiHttpServer, identity: ?server
     if (count == 0) return null;
     const lookup: domain.ResolveMany = .{ .relations = candidates[0..count] };
     const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = lookup });
-    const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try snapshot.validateRelations(lookup);
     // A bound statement must still see the catalog incarnation it was
     // prepared against; relation claims share that source epoch.
@@ -429,7 +430,7 @@ fn commentIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
     for (0..count) |i| candidates[i] = .{ .database = ddl.name.database orelse database, .namespace = if (use_path) path.?.entries[i].slice() else ddl.name.namespace orelse namespace, .name = ddl.name.table };
     const lookup: domain.ResolveMany = .{ .relations = candidates[0..count] };
     const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = lookup });
-    const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try resolved.validateRelations(lookup);
     for (resolved.relations, lookup.relations) |entry, target| {
         const owner = entry orelse continue;
@@ -447,7 +448,7 @@ fn commentIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
         defer reply.deinit(allocators.result);
         if (reply.unknown) return .{ .mutation_outcome = null, .catalog_receipt = reply.takeReceipt() };
         if (reply.legacy) |reply_bytes| {
-            const receipt = std.json.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, a, reply_bytes, .{}) catch return error.SqlMutationOutcomeUnknown;
+            const receipt = record_reader.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, a, reply_bytes, .{}) catch return error.SqlMutationOutcomeUnknown;
             if (receipt.schema_version != owner.owner.schema_version) return error.SqlMutationOutcomeUnknown;
         }
         return .{ .mutation_outcome = .committed, .catalog_receipt = reply.takeReceipt() };
@@ -484,7 +485,7 @@ fn commentResource(server: *server_mod.ApiHttpServer, identity: ?server_mod.Auth
     defer reply.deinit(allocators.result);
     if (reply.unknown) return .{ .mutation_outcome = null, .catalog_receipt = reply.takeReceipt() };
     if (reply.legacy) |response| {
-        var result = std.json.parseFromSlice(domain.MutationResult, a, response, .{}) catch return error.SqlMutationOutcomeUnknown;
+        var result = record_reader.parseFromSlice(domain.MutationResult, a, response, .{}) catch return error.SqlMutationOutcomeUnknown;
         defer result.deinit();
         const committed = result.value.resource orelse return error.SqlMutationOutcomeUnknown;
         if (result.value.revision == 0 or committed.kind != kind or !std.mem.eql(u8, committed.name, ddl.name.table)) return error.SqlMutationOutcomeUnknown;
@@ -514,7 +515,7 @@ fn commentTable(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
     defer reply.deinit(allocators.result);
     if (reply.unknown) return .{ .mutation_outcome = null, .catalog_receipt = reply.takeReceipt() };
     if (reply.legacy) |response| {
-        const receipt = std.json.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, a, response, .{}) catch return error.SqlMutationOutcomeUnknown;
+        const receipt = record_reader.parseFromSliceLeaky(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, a, response, .{}) catch return error.SqlMutationOutcomeUnknown;
         if (receipt.schema_version != captured.guard.owner.schema_version) return error.SqlMutationOutcomeUnknown;
     }
     return .{ .mutation_outcome = .committed, .catalog_receipt = reply.takeReceipt() };
@@ -861,7 +862,7 @@ fn rewriteResponse(alloc: std.mem.Allocator, status: u16, body_bytes: []const u8
         // recovery handle and forbid replay.
         else => return unknownRewriteOutcome(receipt),
     };
-    var body = std.json.parseFromSlice(struct {
+    var body = record_reader.parseFromSlice(struct {
         job_id: ?[]const u8 = null,
         idempotency_key: ?[]const u8 = null,
         admission_outcome: ?[]const u8 = null,
@@ -1024,7 +1025,7 @@ fn submitSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
         var reply = try @import("ordinary_catalog.zig").submitRelation(server, identity, private, allocators, .{ .schema = .{ .guard = guard, .schema_json = body } });
         defer reply.deinit(alloc);
         if (reply.legacy) |bytes| {
-            var result = std.json.parseFromSlice(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+            var result = record_reader.parseFromSlice(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
             defer result.deinit();
             if (result.value.schema_version != next_version) return error.MetadataMutationOutcomeUnknown;
         }
@@ -1067,7 +1068,7 @@ fn submitSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
     if (context.sql_completion_submission) |observed| observed.* = true;
     const bytes = try server.source.systemCatalog(alloc, private, .{ .relation_replace = .{ .guard = guard, .expected = table.*, .replacement = replacement.table } });
     defer alloc.free(bytes);
-    var result = std.json.parseFromSlice(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+    var result = record_reader.parseFromSlice(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
     defer result.deinit();
     // The retirement reservation still serves the predecessor schema.
     // Await the target epoch, not the currently active predecessor epoch.
@@ -1111,7 +1112,7 @@ fn executeNativeIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.A
     const a = region.allocator();
     var private = context;
     private.setting_admin = true;
-    const prepared = try std.json.parseFromSliceLeaky(indexes.Prepared, a, try server.source.systemCatalog(a, private, .{ .sql_native_index_prepare = .{ .guard = guard } }), .{});
+    const prepared = try record_reader.parseFromSliceLeaky(indexes.Prepared, a, try server.source.systemCatalog(a, private, .{ .sql_native_index_prepare = .{ .guard = guard } }), .{});
     const io = server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
     var config_json: ?[]const u8 = null;
     if (ddl.native_index) |intent| {
@@ -1176,7 +1177,7 @@ fn resolveIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
     if (namespaces == 0) return .{};
     const lookup: domain.ResolveMany = .{ .relations = candidates[0 .. namespaces * stride], .include_query_definitions = definitions };
     const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = lookup });
-    const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try resolved.validateRelations(lookup);
     try context.checkCatalogIncarnation(resolved.relation_epoch);
     var selected: usize = 0;
@@ -1257,7 +1258,7 @@ fn createConflict(server: *server_mod.ApiHttpServer, context: operation.RequestC
     if (err != error.CatalogAlreadyExists and err != error.TableAlreadyExists) return err;
     const lookup: domain.ResolveMany = .{ .targets = &.{target} };
     const bytes = try server.source.systemCatalog(alloc, context, .{ .resolve_many = lookup });
-    const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
+    const resolved = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, alloc, bytes, .{ .allocate = .alloc_always });
     try resolved.validateRelations(lookup);
     if (resolved.tables.len != 1) return error.InvalidCatalogRecord;
     if (resolved.tables[0] != null) return if (conditional) .{} else err;
@@ -1276,7 +1277,7 @@ fn createConflict(server: *server_mod.ApiHttpServer, context: operation.RequestC
         for (relations, names[offset..][0..count]) |*relation, name| relation.* = .{ .database = target.database, .namespace = target.namespace, .name = name };
         const batch: domain.ResolveMany = .{ .relations = relations, .name_allocation = true, .expected_relation_epoch = epoch };
         const reply = try server.source.systemCatalog(a, context, .{ .resolve_many = batch });
-        const cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, reply, .{ .allocate = .alloc_always });
+        const cut = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, reply, .{ .allocate = .alloc_always });
         try cut.validateRelations(batch);
         epoch = cut.relation_epoch;
         for (cut.relations) |relation| if (relation != null) {
@@ -1415,7 +1416,7 @@ fn resolveRelationTables(server: *server_mod.ApiHttpServer, identity: ?server_mo
         }
         if (count == 0) break;
         const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = targets[0..count], .include_query_definitions = definitions, .include_source_epoch = context.bound_catalog_incarnation != null, .expected_revision = revision } });
-        const cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
+        const cut = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
         try context.checkCatalogIncarnation(cut.source_epoch);
         if (cut.tables.len != count) return error.InvalidSqlBackendResponse;
         if (revision) |r| if (cut.revision != r) return error.CatalogGenerationChanged;
@@ -1441,7 +1442,7 @@ fn tablespaceId(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
         error.CatalogNotFound => return 0,
         else => return err,
     };
-    const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{});
+    const state = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{});
     return (state.find(.tablespace, 0, name) orelse return error.InvalidSqlBackendResponse).id;
 }
 
@@ -1518,7 +1519,7 @@ pub fn describeGuard(server: *server_mod.ApiHttpServer, identity: ?server_mod.Au
                         error.CatalogNotFound => break :parent 0,
                         else => return err,
                     };
-                    const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{});
+                    const state = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{});
                     break :parent (state.find(.database, 0, db) orelse return error.InvalidSqlBackendResponse).id;
                 };
             }
@@ -1550,7 +1551,7 @@ pub fn describeGuard(server: *server_mod.ApiHttpServer, identity: ?server_mod.Au
                 error.CatalogNotFound => return DdlGuard.encode(alloc, .{ .resource_id = 0, .tablespace_id = try tablespaceId(server, identity, context, a, ddl.tablespace) }),
                 else => return err,
             };
-            const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{});
+            const state = try record_reader.parseFromSliceLeaky(domain.State, a, bytes, .{});
             const parent = if (kind == .namespace) (state.find(.database, 0, db) orelse return error.InvalidSqlBackendResponse).id else 0;
             const record = state.find(kind, parent, ddl.name.table) orelse return error.InvalidSqlBackendResponse;
             return DdlGuard.encode(alloc, .{ .resource_id = record.id, .tablespace_id = try tablespaceId(server, identity, context, a, ddl.tablespace) });
@@ -1938,7 +1939,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     }
     if (creation_receipt) |*receipt| {
         const committed_id = if (reply.legacy) |response| blk: {
-            const result = std.json.parseFromSliceLeaky(domain.MutationResult, a, response, .{}) catch return error.SqlMutationOutcomeUnknown;
+            const result = record_reader.parseFromSliceLeaky(domain.MutationResult, a, response, .{}) catch return error.SqlMutationOutcomeUnknown;
             break :blk (result.resource orelse return error.SqlMutationOutcomeUnknown).id;
         } else reply.table_id;
         if (committed_id == 0) return error.SqlMutationOutcomeUnknown;
@@ -2003,7 +2004,7 @@ fn observeIndexActivation(server: *server_mod.ApiHttpServer, reader: @import("an
     if (table.table_id != table_id or try tables.schemaVersion(table.schema_json) != version) return error.SchemaVersionChanged;
     const bytes = try @import("../../relational_index/status.zig").collect(alloc, server.source, reader, physical, name, table.schema_json, context);
     defer alloc.free(bytes);
-    var result = try std.json.parseFromSlice(@import("antfly_indexes_openapi").types.RelationalIndexStatus, alloc, bytes, .{});
+    var result = try record_reader.parseFromSlice(@import("antfly_indexes_openapi").types.RelationalIndexStatus, alloc, bytes, .{});
     defer result.deinit();
     if ((std.fmt.parseInt(u64, result.value.table_id, 10) catch return error.InvalidSqlBackendResponse) != table_id or result.value.schema_version != version or !std.mem.eql(u8, result.value.index_name, name)) return error.InvalidSqlBackendResponse;
     return result.value.state;
@@ -2045,7 +2046,7 @@ fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.Request
             continue;
         };
         defer alloc.free(bytes);
-        var status = try std.json.parseFromSlice(struct { schema_version: u32, state: enum { enforced, validating, invalid }, retirement: ?struct { failure: ?[]const u8 = null } = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
+        var status = try record_reader.parseFromSlice(struct { schema_version: u32, state: enum { enforced, validating, invalid }, retirement: ?struct { failure: ?[]const u8 = null } = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer status.deinit();
         if (status.value.retirement) |job| {
             if (job.failure != null) {
@@ -2301,7 +2302,7 @@ fn prepareRelationTestCommand(a: std.mem.Allocator, input: @import("../../../sys
     return std.json.Stringify.valueAlloc(a, command, .{});
 }
 fn relationTestReply(a: std.mem.Allocator, command: @import("../../../metadata/storage/raft_apply_contract.zig").SystemCatalogCommand, bytes: []const u8) ![]u8 {
-    const version = std.json.parseFromSlice(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, a, bytes, .{}) catch return a.dupe(u8, "null");
+    const version = record_reader.parseFromSlice(@import("../../../system_catalog/server_call.zig").RelationReplacementResult, a, bytes, .{}) catch return a.dupe(u8, "null");
     defer version.deinit();
     if (version.value.schema_version != command.sql_relation.?.guard().owner.schema_version + 1) return a.dupe(u8, "null");
     return std.json.Stringify.valueAlloc(a, @import("../../../system_catalog/catalog_mutations.zig").Outcome{ .success = .{ .revision = command.expected_revision + 1, .identity = null, .removed = 0 } }, .{});
@@ -4236,7 +4237,7 @@ fn awaitTableDrop(server: *server_mod.ApiHttpServer, context: operation.RequestC
         private.setting_admin = true;
         private.fk_generation_publication_authority = true;
         const bytes = try server.source.systemCatalog(a, private, .{ .fk_generation_publication_status = table_id });
-        const observed = try std.json.parseFromSliceLeaky(@import("../../../metadata/fk_generation_publication.zig").Publication, a, bytes, .{});
+        const observed = try record_reader.parseFromSliceLeaky(@import("../../../metadata/fk_generation_publication.zig").Publication, a, bytes, .{});
         if (!std.mem.eql(u8, &observed.plan.id, &id) or observed.plan.sql_drop == null or observed.plan.child_before.table_id != table_id) return error.GenerationPublicationChanged;
         if (observed.phase == .published) {
             receipt.state = .ready;

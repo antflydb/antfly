@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const data_raft_protocol = @import("../../common/data_raft_protocol.zig");
 const backend_erased = @import("antfly_local_sources").storage_backend_erased;
 const docstore = @import("antfly_local_sources").storage_docstore;
@@ -4394,7 +4395,7 @@ pub fn appendOperationEffects(
             .require_batch_protocol => |minimum| if (minimum == 0 or (minimum > data_raft_protocol.batch_protocol_version and !data_raft_protocol.isMountedStatementFloor(minimum)) or raft_batch_protocol_version < minimum) return error.UnsupportedBatchProtocolVersion,
             .merge_page_fence => |encoded| {
                 scoped_merge_copy = true;
-                var parsed = try std.json.parseFromSlice(db_types.BatchRequest, alloc, encoded, .{});
+                var parsed = try record_reader.parseFromSlice(db_types.BatchRequest, alloc, encoded, .{});
                 defer parsed.deinit();
                 const request = parsed.value;
                 try pages.validateRequest(request);

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const context_host = @import("context_host.zig");
 const indexes = @import("indexes.zig");
 const tables_api = @import("tables.zig");
@@ -40,14 +41,16 @@ pub fn hasRootVector(request: db.SearchRequest) bool {
         request.query == .dense_knn or request.query == .sparse_knn;
 }
 
-fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value) bool {
+fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value, ranked_text: bool) bool {
     return switch (indexes.inferIndexType(name, config) orelse return false) {
         .full_text => blk: {
             if (request.hierarchy_children) |children| {
                 if (children.literal_hint) |hint| if (same(name, hint.index)) break :blk true;
             }
             for (request.full_text_queries) |search| if (same(name, search.index_name)) break :blk true;
-            if (!tables_api.queryNeedsPrimaryTextIndex(request) and request.filter_text == null and request.exclusion_text == null and request.doc_filter_bindings.len == 0) break :blk false;
+            // The filter resolver already selected its own text producer.
+            // A named vector or graph lane supplies no additional text read.
+            if (!ranked_text) break :blk false;
             const requested = request.index_name orelse request.primary_text_index_name orelse break :blk true;
             break :blk same(name, requested) or same(name, request.primary_text_index_name orelse requested);
         },
@@ -353,12 +356,11 @@ const IndexInputs = struct {
 pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchRequest) !Selection {
     var roots: std.StringArrayHashMapUnmanaged(void) = .empty;
     var scans_all_children = false;
-    if (request.hierarchy_children) |children| {
-        // Scoped member and unit scans both name the physical producer
-        // after alias resolution. Retain its audience even after removal.
-        if (children.artifact_name orelse children.unit_artifact_name) |name| {
+    if (try local.api_table_read_source.HierarchyInputs.select(request)) |inputs| {
+        if (inputs.primary) |name| {
             try roots.put(a, name, {});
         } else scans_all_children = true;
+        if (inputs.companion) |name| try roots.put(a, name, {});
     }
     const generated = try collectGeneratedDocuments(a, &roots, request);
     const all_artifacts = scans_all_children or generated.wildcard;
@@ -367,6 +369,9 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     if (catalog != .object) return error.InvalidTableIndexMetadata;
     var membership: FilterIndexes = .empty;
     try collectFilterTextIndex(a, &membership, request, catalog);
+    const control = local.storage_db_query_control_contract;
+    const ranked_text = request.hierarchy_children == null and
+        control.readsRankedRootText(control.directSingleVectorRequest(request) orelse request);
     try collectMembershipIndexes(a, &membership, request.filter_query_json);
     try collectMembershipIndexes(a, &membership, request.exclusion_query_json);
     for (request.doc_filter_bindings) |binding| try collectMembershipIndexes(a, &membership, binding.filter_query_json);
@@ -380,7 +385,7 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
         const config = entry.value_ptr.*;
-        if (!membership.contains(name) and !usesIndex(request, name, config)) continue;
+        if (!membership.contains(name) and !usesIndex(request, name, config, ranked_text)) continue;
         try selected_inputs.collect(a, name, config);
     }
     if (!all_artifacts and roots.count() == 0) return .{};
@@ -394,7 +399,7 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     while (configs.next()) |entry| {
         const name = entry.key_ptr.*;
         const config = entry.value_ptr.*;
-        if (!membership.contains(name) and !usesIndex(request, name, config)) continue;
+        if (!membership.contains(name) and !usesIndex(request, name, config, ranked_text)) continue;
         const incarnation = local.api_coverage_policy.incarnation(config) orelse continue;
         for (request.index_alias_fences) |existing| {
             if (!same(existing.name, name)) continue;
@@ -566,7 +571,7 @@ pub fn producerScopeAlloc(
         const artifacts = try a.alloc([]const u8, visited.count());
         var keys = visited.keyIterator();
         for (artifacts) |*name| name.* = keys.next().?.*;
-        std.mem.sort([]const u8, artifacts, {}, lessThan);
+        stable_sort.sort([]const u8, artifacts, {}, lessThan);
         if (table.table_id == owner.table_id) {
             owner_artifacts = artifacts;
         } else try upstream.append(a, .{ .table = table, .artifacts = artifacts });
@@ -945,6 +950,26 @@ test "auth row filter search scopes pin implicit text producers for vector lists
     explicit.primary_text_index_name = "";
     explicit.index_name = "chosen";
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"fallback"}), (try selectAlloc(a, multiple, explicit)).roots);
+    // The filter selected the default. A vector sentinel must not acquire
+    // the unrelated named producer. An actual root text read needs both.
+    const bound =
+        \\{"full_text_index_v0":{"type":"full_text","artifact_name":"fallback","_index_incarnation":3},"chosen":{"type":"full_text","artifact_name":"preferred","_index_incarnation":5}}
+    ;
+    var normalized = explicit;
+    normalized.dense = explicit.query.dense_knn;
+    normalized.query = .{ .match_all = {} };
+    for ([_]db.SearchRequest{ explicit, normalized }) |shape| {
+        const scoped = try selectAlloc(a, bound, shape);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"fallback"}), scoped.roots);
+        try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{.{ .name = "full_text_index_v0", .incarnation = 3 }}), scoped.index_fences);
+    }
+    normalized.full_text = .{ .match = .{ .field = "body", .text = "rank" } };
+    const both = try selectAlloc(a, bound, normalized);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "fallback", "preferred" }), both.roots);
+    try std.testing.expectEqualDeep(@as([]const db.IndexAliasFence, &.{
+        .{ .name = "full_text_index_v0", .incarnation = 3 },
+        .{ .name = "chosen", .incarnation = 5 },
+    }), both.index_fences);
     const no_default =
         \\{"alternative":{"type":"full_text","artifact_name":"other"},"chosen":{"type":"full_text","artifact_name":"preferred"}}
     ;
@@ -1137,6 +1162,25 @@ test "auth row filter search scopes isolate ordered units by their bound produce
     const all = try selectAlloc(a, catalog, request);
     try std.testing.expect(all.all_artifacts);
     try std.testing.expectEqual(@as(usize, 2), all.roots.len);
+}
+
+test "auth row filter search scopes retain separate visual companion producers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var request: db.SearchRequest = .{
+        .hierarchy_children = .{ .parent_id = "parent", .unit_artifact_name = "pages" },
+        .fields = &.{ "text", "visuals:pictures" },
+    };
+    for ([_][]const u8{ "{}", "" }) |catalog| {
+        const selected = try selectAlloc(a, catalog, request);
+        try std.testing.expect(!selected.all_artifacts);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "pages", "pictures" }), selected.roots);
+    }
+    request.fields = &.{"visuals:pages"};
+    try std.testing.expectError(error.InvalidQueryRequest, selectAlloc(a, "{}", request));
+    request.fields = &.{ "visuals:pictures", "visuals:other" };
+    try std.testing.expectError(error.InvalidQueryRequest, selectAlloc(a, "{}", request));
 }
 
 test "auth row filter wildcard reads cover historical producers without declarations" {

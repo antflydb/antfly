@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const filter_predicate = @import("../query/predicate.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -3041,7 +3043,7 @@ pub const Index = struct {
         config_json: []const u8,
         counters: ?*PartialCounters,
     ) !Index {
-        var parsed = try std.json.parseFromSlice(Config, alloc, config_json, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Config, alloc, config_json, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try validateConfig(parsed.value);
         const owned_name = try alloc.dupe(u8, name);
@@ -3411,7 +3413,7 @@ pub const Index = struct {
     };
 
     pub fn prepareConfig(self: *Index, config_json: []const u8) !PreparedConfig {
-        var parsed = try std.json.parseFromSlice(Config, self.alloc, config_json, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(Config, self.alloc, config_json, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try validateConfig(parsed.value);
         return .{
@@ -16692,7 +16694,7 @@ pub const Index = struct {
     }
 
     fn sortMinMaxCandidates(_: *Index, candidates: []MinMaxCandidate, op: algebra.Op) void {
-        std.mem.sort(MinMaxCandidate, candidates, op, struct {
+        stable_sort.sort(MinMaxCandidate, candidates, op, struct {
             fn lessThan(ctx: algebra.Op, lhs: MinMaxCandidate, rhs: MinMaxCandidate) bool {
                 if (lhs.value == rhs.value) return std.mem.order(u8, lhs.support_token, rhs.support_token) == .lt;
                 return if (ctx == .min) lhs.value < rhs.value else lhs.value > rhs.value;

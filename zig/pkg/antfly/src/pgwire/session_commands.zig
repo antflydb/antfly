@@ -16,6 +16,7 @@
 //! Connection-owned SQL commands. Values are decoded into typed parameters,
 //! never interpolated into the prepared statement's SQL text.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Type = @import("backend.zig").Type;
 pub const Direction = enum { forward, backward, absolute, relative };
 pub const Fetch = struct { name: []const u8, count: u32 = 1, direction: Direction = .forward, offset: i64 = 0, move: bool = false };
@@ -1032,7 +1033,7 @@ pub fn readRequirementsSetting(alloc: std.mem.Allocator, input: []const u8) !?Re
     const value = if (quoted) try p.quoted('\'') else try p.word();
     defer if (quoted) alloc.free(value);
     try p.finish();
-    const selected: ReadRequirements = if (!quoted and std.ascii.eqlIgnoreCase(value, "default")) .{} else std.json.parseFromSliceLeaky(ReadRequirements, alloc, value, .{}) catch return error.InvalidParameter;
+    const selected: ReadRequirements = if (!quoted and std.ascii.eqlIgnoreCase(value, "default")) .{} else record_reader.parseFromSliceLeaky(ReadRequirements, alloc, value, .{}) catch return error.InvalidParameter;
     try selected.validate(.sql);
     return .{ .set = .{ .local = local, .value = selected } };
 }

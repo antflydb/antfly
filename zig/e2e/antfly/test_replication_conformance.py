@@ -983,7 +983,15 @@ def _rotate_standby_metadata(backend, monkeypatch):
 
 
 def _restart_promoted_receipt(
-    backend, monkeypatch, lsn, key, batch, receipt, *, primary_ring=None
+    backend,
+    monkeypatch,
+    lsn,
+    key,
+    batch,
+    receipt,
+    *,
+    primary_ring=None,
+    volume_offline=None,
 ):
     """Recover the promotion with no upstream and neither role's in-memory state."""
     cluster = backend.owner
@@ -1046,6 +1054,8 @@ def _restart_promoted_receipt(
         node.proc.wait(timeout=10)
         node.stop()  # Reserve the ports, keeping the upstream offline.
 
+    if volume_offline is not None:
+        cluster.remount_stopped_volume(volume_offline)
     standby.start()
     decision = ha._wait_for_promoted_write_check(
         cluster, {"role": "standby", "expected_identity": promoted}

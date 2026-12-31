@@ -63,7 +63,7 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-runtime-serverless", .darwin_debug = 4_351_655_936, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
         .{ .name = "antfly-runtime-cli", .darwin_debug = 2_443_919_360, .linux_debug = 3 * GB, .darwin_fast = 3_580_870_656 },
         .{ .name = "antfly-runtime-local_query", .darwin_debug = 174 * MB, .linux_debug = 187 * MB, .darwin_fast = 145 * MB },
-        .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_068_515_328, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
+        .{ .name = "antfly-runtime-enrichment_compute", .darwin_debug = 1_322_975_232, .linux_debug = 2 * GB, .darwin_fast = 1_461_878_784, .linux_fast = 707 * MB },
         .{ .name = "antfly-storage-ordinals", .darwin_debug = 140 * MB, .linux_debug = 160 * MB, .darwin_fast = 121 * MB, .linux_fast = 137 * MB },
         .{ .name = "antfly-pdf-font-assets", .darwin_debug = 170 * MB, .linux_debug = 182 * MB, .darwin_fast = 146 * MB, .linux_fast = 157 * MB },
         .{ .name = "antfly-build-info", .darwin_debug = 98 * MB, .linux_debug = 94 * MB, .darwin_fast = 103 * MB, .linux_fast = 123 * MB },

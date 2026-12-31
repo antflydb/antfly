@@ -357,11 +357,27 @@ class ReplacementTests(unittest.TestCase):
             image, approvals, digest, 7, profile.scope, "transfer"
         )
         (item,) = manifest["copies"]
+        approved_root = {
+            str(image): dict(kind="native_return_bundle", refs=["transfer"])
+        }
         profile.retained_bundle = dict(
             inventory_sha256=fleet._write(group / "inventory.json", manifest),
+            fleet_plan_sha256=fleet._write(
+                group / "fleet-plan.json",
+                dict(scopes=[dict(retained_roots=approved_root)]),
+            ),
             sha256=item["sha256"],
             source_seals_sha256="bd" * 32,
         )
+
+    def test_prior_transfer_root_approval_cannot_change_across_audits(self):
+        self.provision_return()
+        plan = self.root / "bundle-audit/fleet-plan.json"
+        plan.write_text(json.dumps(dict(scopes=[dict(retained_roots={})])))
+        with self.assertRaisesRegex(ValueError, "retained bundle approval changed"):
+            fleet._transfer_inventory(
+                self.fixture.profile, self.root, self.fixture.approved["authorized"], []
+            )
 
     def native(self, command, *args, **kwargs):
         t = self.fixture

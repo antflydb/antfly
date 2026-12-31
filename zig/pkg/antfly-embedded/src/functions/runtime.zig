@@ -15,6 +15,7 @@
 
 //! Request-owned provider execution and budgets; no retries or fallback.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const decisions = @import("decisions.zig");
 const generated = @import("generated.zig");
@@ -52,7 +53,7 @@ fn operationalError(err: anyerror) anyerror {
 }
 fn parseResponse(a: std.mem.Allocator, bytes: []const u8) !decisions.Json {
     if (bytes.len > max_response_bytes) return error.DecisionLimitExceeded;
-    return std.json.parseFromSliceLeaky(decisions.Json, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidDecisionOutput;
+    return record_reader.parseFromSliceLeaky(decisions.Json, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidDecisionOutput;
 }
 
 fn requestPayload(a: std.mem.Allocator, io: std.Io, cfg: decisions.DeciderConfig, request: decisions.Request) !decisions.WirePayload {

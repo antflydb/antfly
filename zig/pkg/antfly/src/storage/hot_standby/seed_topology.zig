@@ -107,6 +107,8 @@ pub const ExtensionArtifact = struct {
 const auth_archive = @import("antfly_local_sources").storage_encrypted_backup;
 const Keyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
 const backup_files = @import("antfly_local_sources").common_backup_files;
+const metadata_checkpoint = @import("metadata_checkpoint.zig");
+const AuthReceipt = @import("../retained_receipt.zig").Seed(backup_files.auth_seed_scope);
 const plain_auth_path = "auth/auth-seed.json";
 const encrypted_auth_path = "auth/auth-seed.afe";
 
@@ -171,27 +173,21 @@ pub fn writeAuthArtifact(alloc: Allocator, io: std.Io, output: *std.Io.Writer, k
     const binding = backup_files.authSeedMember(generation);
     var size: [8]u8 = undefined;
     std.mem.writeInt(u64, &size, body.len, .little);
-    var sealer = try auth_archive.Sealer.initScoped(alloc, io, keys.provider(), .{
-        .scope = backup_files.auth_seed_scope,
-        .key = &binding,
-        .revision = 1,
-    }, &size, output);
+    var sealer = try auth_archive.Sealer.initScoped(alloc, io, keys.provider(), AuthReceipt.identity(&binding), &size, output);
     defer sealer.deinit(alloc);
     try sealer.interface.writeAll(body);
     try sealer.finish();
 }
 
-fn openAuthArtifact(alloc: Allocator, keyring: []const u8, generation: []const u8, body: []u8) ![]u8 {
+const OpenedAuth = struct { clear: []u8, receipt: AuthReceipt };
+
+fn openAuthArtifact(alloc: Allocator, keyring: []const u8, generation: []const u8, body: []u8, digest: [32]u8) !OpenedAuth {
     var executor = std.Io.Threaded.init(alloc, .{});
     defer executor.deinit();
     var keys = Keyring{ .alloc = alloc, .io = executor.io(), .path = keyring };
     const binding = backup_files.authSeedMember(generation);
     var input = std.Io.Reader.fixed(body);
-    var opener = try auth_archive.Opener.initScoped(alloc, keys.provider(), &input, .{
-        .scope = backup_files.auth_seed_scope,
-        .key = &binding,
-        .revision = 1,
-    }, body.len);
+    var opener = try auth_archive.Opener.initScoped(alloc, keys.provider(), &input, AuthReceipt.identity(&binding), body.len);
     defer opener.deinit(alloc);
     if (opener.manifest.bytes.len != 8) return error.InvalidAuthSeedArtifact;
     const length = std.mem.readInt(u64, opener.manifest.bytes[0..8], .little);
@@ -207,7 +203,9 @@ fn openAuthArtifact(alloc: Allocator, keyring: []const u8, generation: []const u
         pos += frame.len;
     }
     if (pos != clear.len) return error.InvalidAuthSeedArtifact;
-    return clear;
+    const archive = try opener.completedVerification(alloc);
+    defer archive.deinit(alloc);
+    return .{ .clear = clear, .receipt = try AuthReceipt.verified(&binding, digest, archive) };
 }
 
 pub const AuthArtifact = struct {
@@ -252,6 +250,17 @@ pub fn validateWithMetadataKeyring(
     topology: Topology,
     metadata_keys: ?[]const u8,
 ) !void {
+    _ = try validateRetained(alloc, io, raw_root, expected_generation, topology, metadata_keys);
+}
+
+pub fn validateRetained(
+    alloc: Allocator,
+    io: std.Io,
+    raw_root: []const u8,
+    expected_generation: []const u8,
+    topology: Topology,
+    metadata_keys: ?[]const u8,
+) !RetainedSeeds {
     try requireMetadataCheckpoint(topology, metadata_keys);
     var proof_arena = std.heap.ArenaAllocator.init(alloc);
     defer proof_arena.deinit();
@@ -270,12 +279,6 @@ pub fn validateWithMetadataKeyring(
         const path = try std.fs.path.join(proof_alloc, &.{ raw_root, artifact.path });
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file or stat.size != artifact.size_bytes) return error.InvalidRestoreTerminal;
-        try expectFileSha256(io, alloc, path, artifact.sha256);
-    }
-    if (topology.standalone_metadata) |artifact| {
-        const path = try std.fs.path.join(proof_alloc, &.{ raw_root, artifact.path });
-        const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
-        if (stat.kind != .file or stat.size != artifact.size_bytes) return error.InvalidStandaloneMetadataCheckpoint;
         try expectFileSha256(io, alloc, path, artifact.sha256);
     }
     // Released v3 seeds may contain a truly empty public catalog without a
@@ -381,6 +384,29 @@ pub fn validateWithMetadataKeyring(
         try expectFileSha256(io, alloc, path, artifact.sha256);
     }
 
+    return openRetainedSeeds(alloc, io, raw_root, expected_generation, topology, metadata_keys);
+}
+
+/// Local generation ownership only. Reconstruct on restart from the same
+/// authenticated streams, never from JSON claiming a particular key ID.
+pub const RetainedSeeds = struct {
+    metadata: ?metadata_checkpoint.Receipt = null,
+    auth: ?AuthReceipt = null,
+};
+
+pub fn openRetainedSeeds(alloc: Allocator, io: std.Io, raw_root: []const u8, expected_generation: []const u8, topology: Topology, metadata_keys: ?[]const u8) !RetainedSeeds {
+    try requireMetadataCheckpoint(topology, metadata_keys);
+    if (!std.mem.eql(u8, topology.generation, expected_generation)) return error.InvalidSeedGeneration;
+    var retained: RetainedSeeds = .{};
+    if (topology.standalone_metadata) |artifact| {
+        const path = try std.fs.path.join(alloc, &.{ raw_root, artifact.path });
+        defer alloc.free(path);
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file or stat.size != artifact.size_bytes) return error.InvalidStandaloneMetadataCheckpoint;
+        if (metadata_keys) |ring| {
+            retained.metadata = try metadata_checkpoint.openRetained(alloc, io, path, expected_generation, ring, artifact.size_bytes, artifact.sha256);
+        } else try expectFileSha256(io, alloc, path, artifact.sha256);
+    }
     if (topology.auth_enabled != (topology.auth_artifact != null)) return error.AuthSeedTopologyMismatch;
     if (topology.auth_artifact) |artifact| {
         if (!std.mem.eql(u8, artifact.path, authPath(authKeyring())) or
@@ -396,31 +422,53 @@ pub fn validateWithMetadataKeyring(
             alloc.free(body);
         }
         const seed = try parseAuthArtifact(alloc, expected_generation, artifact, body);
-        seed.deinit();
+        defer seed.deinit();
+        retained.auth = seed.receipt;
     }
+    return retained;
 }
+
+/// A credential import owns the authenticated wrapper until its last use.
+/// The portable credential format and the replicated topology stay unchanged.
+pub const ValidatedAuth = struct {
+    validated: auth_seed.Validated,
+    receipt: ?AuthReceipt,
+
+    pub fn deinit(self: *const ValidatedAuth) void {
+        self.validated.deinit();
+    }
+
+    pub fn install(self: *const ValidatedAuth, alloc: Allocator, comptime Backend: type, target: []const u8) !void {
+        try self.validated.install(alloc, Backend, target);
+    }
+
+    pub fn installWithKeyring(self: *const ValidatedAuth, alloc: Allocator, comptime Backend: type, target: []const u8, fallback: ?[]const u8) !void {
+        try self.validated.installWithKeyring(alloc, Backend, target, fallback);
+    }
+};
 
 /// Consumes the mutable file contents in place. Keep the allocation alive
 /// and unchanged until seed.deinit(). Each read, including installation,
 /// must match the descriptor before any encrypted frames are opened.
-pub fn parseAuthArtifact(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []u8) !auth_seed.Validated {
+pub fn parseAuthArtifact(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []u8) !ValidatedAuth {
     return parseAuthWithKeyring(alloc, generation, artifact, body, authKeyring());
 }
 
-pub fn parseAuthWithKeyring(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []u8, keyring: ?[]const u8) !auth_seed.Validated {
+pub fn parseAuthWithKeyring(alloc: Allocator, generation: []const u8, artifact: AuthArtifact, body: []u8, keyring: ?[]const u8) !ValidatedAuth {
     if (!std.mem.eql(u8, artifact.path, authPath(keyring)) or body.len != artifact.size_bytes) return error.AuthSeedArtifactMismatch;
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(body, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
     if (!std.mem.eql(u8, &hex, artifact.sha256)) return error.SeedLogicalDigestMismatch;
-    const clear = if (keyring) |path| try openAuthArtifact(alloc, path, generation, body) else null;
+    const opened = if (keyring) |path| try openAuthArtifact(alloc, path, generation, body, digest) else null;
+    const clear = if (opened) |value| value.clear else null;
     errdefer if (clear) |bytes| std.crypto.secureZero(u8, bytes);
     var result = auth_seed.parse(alloc, generation, clear orelse body) catch |err| switch (err) {
         error.AuthSeedGenerationMismatch => return err,
         else => return error.InvalidAuthSeedArtifact,
     };
     result.decrypted = clear;
-    return result;
+    return .{ .validated = result, .receipt = if (opened) |value| value.receipt else null };
 }
 
 pub fn validatePortableAuthSeedBody(alloc: Allocator, expected_generation: []const u8, artifact_json: []const u8) !void {

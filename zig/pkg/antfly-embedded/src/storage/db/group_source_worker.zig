@@ -17,6 +17,7 @@
 //! Every stage is reconstructed from durable owner state after a lost reply or
 //! restart. No provider, network read or enrichment wait runs under apply.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const groups = @import("group_sources.zig");
 const index = @import("group_source_index.zig");
 const state = @import("group_source_state.zig");
@@ -104,7 +105,7 @@ pub const Worker = struct {
     fn query(comptime T: type, a: A, ports: Ports, route: []const u8, value: anytype) !T {
         const request = try std.json.Stringify.valueAlloc(a, value, .{});
         const raw = try ports.query_fn(ports.ptr, a, route, request);
-        return try std.json.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+        return try record_reader.parseFromSliceLeaky(T, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     }
     /// One bounded activation or delivery slice. Callers yield between slices
     /// and back off transient route/readiness/provider failures.
@@ -172,7 +173,7 @@ pub const Worker = struct {
         for (page.rows) |pointer| {
             try self.advance(&cursor_state.group, pointer.key_base64);
             const descriptor = try reads.decode(a, pointer.value_base64);
-            const group = try std.json.parseFromSliceLeaky(state.Group, a, descriptor, .{ .allocate = .alloc_always });
+            const group = try record_reader.parseFromSliceLeaky(state.Group, a, descriptor, .{ .allocate = .alloc_always });
             if (!std.meta.eql(group.definition, definition.definition)) continue;
             const route = try group.anchor(a);
             const pending = (try query(?state.Pending, a, ports, route, contract.Query{ .action = .pending, .artifact = definition.artifact, .definition = definition.definition, .group = group.key })) orelse continue;

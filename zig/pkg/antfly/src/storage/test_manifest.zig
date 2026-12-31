@@ -494,6 +494,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_leann_replicated;
     _ = @import("antfly_local_sources").storage_hierarchy_navigation;
     _ = @import("antfly_local_sources").storage_internal_keys;
+    _ = @import("antfly_local_sources").storage_sort_strings;
     _ = @import("kernel_owner_client.zig");
     _ = @import("kernel_wal_wire.zig");
     _ = @import("index_manager_vopr.zig");

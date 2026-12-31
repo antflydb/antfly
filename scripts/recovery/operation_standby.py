@@ -30,7 +30,7 @@ import subprocess
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory
 
 from .authority import digest_pinned, open_pinned, pin_file, read_bytes
 from .evidence import (
@@ -90,25 +90,23 @@ def _native(ctx, spec, scratch, *args):
     # No remote defaults or admin tokens are allowed in a local WAL read.
     env = dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(scratch))
     remaining_seconds(ctx.deadline)
-    # A seed receipt can enumerate every archive chunk. Bound the
-    # controller allocation before decoding any native output.
-    limit = min(16 * 1024**2 + 1, ctx.memory_bytes // 16)
-    with TemporaryFile(dir=scratch) as output:
-        ctx.check()
-        run_command(
-            [spec[_BINARY], *args],
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.DEVNULL,
-            check=True,
-            cwd=scratch,
-            env=env,
-            deadline=ctx.deadline,
-        )
-        ctx.check()
-        require(os.fstat(output.fileno()).st_size <= limit, "oversized standby receipt")
-        output.seek(0)
-        return json.loads(output.read(limit), object_pairs_hook=unique_fields)
+    # All recovery writes are private disposable attempts. Bound the
+    # receipt while reading it and poll cancellation even on a quiet pipe.
+    ctx.check()
+    result = run_command(
+        [spec[_BINARY], *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=True,
+        cwd=scratch,
+        env=env,
+        deadline=ctx.deadline,
+        memory_bytes=ctx.memory_bytes,
+        read_check=ctx.check,
+    )
+    ctx.check()
+    return json.loads(result.stdout, object_pairs_hook=unique_fields)
 
 
 def _check_fence(spec, result):
@@ -318,7 +316,7 @@ class _Admission:
         self.spec = spec
         _require_limits(spec, ctx.memory_bytes, ctx.max_bytes)
         scratch_pin = scratch_identity(spec["scratch"], private=True)
-        self.observed.append(scratch_pin)
+        self.observed.extend((scratch_pin, scratch_identity(scratch, private=True)))
         private_device = scratch_pin[1].device
         keys = pin_file(spec["metadata_keyring"])
         require(

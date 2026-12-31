@@ -1592,7 +1592,13 @@ pub const Raft = struct {
         if (self.progress[idx].probe_sent) return;
         if (!self.progress[idx].recent_active) return;
 
-        var snapshot = try self.storage.snapshot(self.alloc);
+        // A WAL publication can temporarily pin the previous cut. Leave
+        // the peer eligible for the next heartbeat, without recording a
+        // send, reserving a generation or replaying a persistence request.
+        var snapshot = self.storage.snapshot(self.alloc) catch |err| switch (err) {
+            error.SnapshotTemporarilyUnavailable => return,
+            else => return err,
+        };
         errdefer snapshot.deinit(self.alloc);
         // Snapshot transport is permitted to outlive this Ready turn. Promote
         // the immutable payload before the message is cloned so asynchronous

@@ -35,6 +35,7 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
+from . import operation_control
 from .authority import digest_pinned, pin_executable, pin_file, read_bytes
 from .envelope_rotation import audit_envelope, check_store_controls
 from .evidence import (
@@ -279,6 +280,7 @@ def _audit(
                     str(ctx.max_bytes),
                     "--timeout",
                     str(max(1, int(remaining_seconds(ctx.deadline)))),
+                    *operation_control.worker_arguments(ctx),
                     *(
                         part
                         for root in sorted(roots)

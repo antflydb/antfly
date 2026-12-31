@@ -17,6 +17,7 @@
 //! records, and rotation captures without materializing plaintext files.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const snapshot = @import("snapshot_payload_encryption.zig");
 const store = @import("snapshot_payload_store.zig");
@@ -105,7 +106,7 @@ fn verifyInto(a: A, io: std.Io, input: Input, comptime output: enum { json, inve
 
     var verified = Snapshot{
         .sha256 = audit.hasher.finalResult(),
-        .snapshot = stream(.raft_snapshot, audit.dependency(), opened.cipher.suite.name()),
+        .snapshot = stream(.raft_snapshot, body.opened.envelope.dependency(), body.opened.cipher.suite.name()),
         .manifest = single(.raft_manifest, manifest_record),
         .projection = stream(.raft_projection, .{ .identity = projection_identity, .key_id = projection.wrapping_key_id, .cipher = projection.envelope_cipher }, cipherName(projection.cipher)),
         .primary = stream(.raft_primary, .{ .identity = primary_identity, .key_id = primary.wrapping_key_id, .cipher = primary.envelope_cipher }, cipherName(primary.cipher)),
@@ -198,7 +199,7 @@ pub fn verifyCapture(a: A, io: std.Io, input: CaptureInput) ![]u8 {
     const keys = try KeyringPin.capture(io, input.keyring);
     const intent_bytes = try Artifact.read(intent_file, a, io, managed_file.max_command_bytes);
     defer a.free(intent_bytes);
-    const parsed = try std.json.parseFromSlice(managed_file.Rotation, a, intent_bytes, .{});
+    const parsed = try record_reader.parseFromSlice(managed_file.Rotation, a, intent_bytes, .{});
     defer parsed.deinit();
     const intent = parsed.value;
     const manifest_limit = store.max_application_manifest_bytes;

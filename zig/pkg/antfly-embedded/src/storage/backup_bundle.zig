@@ -21,6 +21,7 @@
 //! in backup_repository.zig and address complete manifests by SHA-256.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Crc32 = @import("antfly_hash").Crc32;
 
 pub const manifest_schema_version: u32 = 1;
@@ -155,7 +156,7 @@ pub const ParsedManifest = std.json.Parsed(Manifest);
 
 pub fn parseManifest(alloc: std.mem.Allocator, encoded: []const u8) !ParsedManifest {
     if (encoded.len == 0 or encoded.len > max_manifest_bytes) return error.BackupManifestTooLarge;
-    var parsed = std.json.parseFromSlice(Manifest, alloc, encoded, .{
+    var parsed = record_reader.parseFromSlice(Manifest, alloc, encoded, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = false,
     }) catch |err| switch (err) {

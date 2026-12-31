@@ -3686,6 +3686,7 @@ test "db graph ttl HA retirement preserves different replay progress" {
             // must wait for a fresh candidate before it can emit a record.
             try std.testing.expect(try primary.core.loadAppliedSequence(alloc, "g") < source_sequence);
             const before_lsn = last_lsn.load(.acquire);
+            // Probe one admission separately to assert it cannot retire before source replay.
             var pending: u64 = 0;
             try std.testing.expectEqual(false, try engine.test_support.attemptGraphTtlExpiry(&ttl, candidate, &pending));
             try std.testing.expectEqual(source_sequence, pending);

@@ -1953,6 +1953,44 @@ fn testVerifiedDecoder(comptime portable: bool) !void {
     return testVerifiedDecoderOrigin(portable, false, false, .bounded);
 }
 
+test "restore owner verified decoder keeps the spool dependency after its parent closes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const local = @import("antfly_local_sources");
+    const spool = @import("../api/restore_spool.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cipher":"aes256-gcm"}]}
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const key_path = try std.fs.path.join(a, &.{ root, "ring.json" });
+    defer a.free(key_path);
+    const segment = try std.fs.path.join(a, &.{ root, "segment.enc" });
+    defer a.free(segment);
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    const key = local.common_directory_key.Managed{ .io = io, .provider = ring.provider(), .owner = "restore-1" };
+    const child = struct {
+        fn open(alloc: std.mem.Allocator, tree_path: []const u8, file: []const u8, managed: local.common_directory_key.Managed, read_only: bool) !spool.Spool {
+            var tree = try spool.openCipher(alloc, managed.io, tree_path, file, managed);
+            defer tree.deinit();
+            return spool.Spool.openTreeFile(alloc, managed.io, file, 0, &tree, "same-member", read_only);
+        }
+    };
+    var writer = try child.open(a, root, segment, key, false);
+    defer writer.deinit();
+    const receipt = writer.cipher.?.registration.value;
+    try std.testing.expectEqualStrings(key.owner, receipt.identity.key);
+    try std.testing.expectEqualStrings("a", receipt.key_id);
+    var reader = try child.open(a, root, segment, key, true);
+    defer reader.deinit();
+    try std.testing.expect(receipt.eql(reader.cipher.?.registration.value));
+    var tag: [spool.overhead]u8 = undefined;
+    try writer.cipher.?.sealAt(io, "spool-child-test", 0, &[0]u8{}, &.{}, &tag);
+    try reader.cipher.?.openAt("spool-child-test", 0, &[0]u8{}, &tag, &.{});
+}
+
 test "restore owner verified decoder protects a legacy portable archive and rejects a damaged spool before publication" {
     try testVerifiedDecoderOrigin(true, false, true, .single_pass);
 }

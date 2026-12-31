@@ -43,7 +43,8 @@ fi
 # the certificate compatibility owner used for scoped chain/bundle cleanup.
 # The client enforces the configured RFC 10024 groups and uses constant-time
 # multiplication for private ECDHE scalars.
-expected_compat=174cb9d6d7b37b9d7cbfd58b66d4ba4b197092ad3b5ac9e9487768235540cfbb
+# ClientHello writes public key shares directly into the record buffer.
+expected_compat=569049abfacf96dcbab675282f5b10387405c232362659da2149e9c76a713e10
 actual_compat=$(hash_file "$compat")
 if [ "$actual_compat" != "$expected_compat" ]; then
     echo "Zig TLS compatibility patch drift: expected compatibility source $expected_compat, found $actual_compat" >&2

@@ -114,18 +114,18 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // exact probed progress or ordered command.
 // Version 169 binds local document receipts to the provider commit.
 // Publication uses the pinned replication contract and the storage outbox.
-// Version 172 adds authenticated native return preparation, the
+// Version 172 lets a synchronous catalog projection release the caller's
+// admission guard as soon as the storage transaction owns the catalog cut.
+// Version 173 adds authenticated native return preparation, the
 // checkpoint receipt verifier and explicit snapshot history reclamation.
 // It also binds pending standby acknowledgements to their exact publisher
 // and exposes the managed WAL directory ID independently of wrapping keys.
-// Version 173 carries bounded public key alternatives on retained managed reads.
-// Version 174 carries an optional bounded public ordering on managed range open.
-// Version 175 distinguishes an explicit empty public projection and
+// Version 174 carries bounded public key alternatives on retained managed reads.
+// Version 175 carries an optional bounded public ordering on managed range open.
+// Version 176 distinguishes an explicit empty public projection and
 // reports physical work even on an empty or scoring-only page.
-// Version 176 carries the same point-read deadline and cancellation
+// Version 177 carries the same point-read deadline and cancellation
 // through the synchronous owner call as the caller's read barrier.
-// Version 177 lets a synchronous catalog projection release the caller's
-// admission guard as soon as the storage transaction owns the catalog cut.
 // Version 178 carries the donor and receiver identities to surviving
 // statement producers during ordered merge installation.
 pub const abi_version: u32 = 178;

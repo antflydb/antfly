@@ -18,6 +18,7 @@
 //! Only a trusted internal maintenance principal may invoke this capability.
 //! Public authorization and ownership checks precede creation of that context.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const control = @import("../metadata/changefeed_control.zig");
 const local = @import("antfly_local_sources");
 const Context = local.api_operation.RequestContext;
@@ -129,7 +130,7 @@ pub const Reply = struct {
 };
 pub fn parseRequest(a: A, bytes: []const u8) !std.json.Parsed(Request) {
     if (bytes.len == 0 or bytes.len > max_wire_bytes) return error.InvalidChangefeed;
-    var parsed = try std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return parsed;

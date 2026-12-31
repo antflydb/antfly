@@ -19,6 +19,7 @@
 //! Deterministic replay checks signed ciphertext commitments without KMS I/O.
 //! The data owner authenticates and opens the sealed manifests at recovery.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const signing = local.storage_db_root_signing_identity;
 const secret = local.common_secret_record;
@@ -535,7 +536,7 @@ fn retainedKeys(owner: A, scratch: A, reader: anytype, group: u64, members: coho
     const keys = try owner.alloc(signing.PqPublicKey, members.replicas.len);
     errdefer owner.free(keys);
     for (members.replicas, keys) |*member, *key| {
-        const public = (try hybrid.retainedRootVerifier(scratch, reader, group, member.identity, true)) orelse return error.InvalidCheckpointVerifier;
+        const public = try hybrid.retainedRootVerifier(scratch, reader, group, member.identity);
         key.* = public.*;
     }
     return keys;
@@ -1335,7 +1336,7 @@ pub fn requireArchivedFile(a: A, values: anytype, group: u64, floor: policy.Acti
     const where: Location = .{ .group = group, .data = floor.scope.data_group, .revision = index.published.revision };
     const slot = try Slot.decode(try reader.get(try where.at(&buf, first_slot + @as(u16, @intCast(plan.replica_id - 1)))));
     const next = try table_file.validateStored(a, group, try plan.key(&buf), slot.previous);
-    const public = (try hybrid.retainedRootVerifier(a, reader, group, plan.identity, true)) orelse return error.InvalidCheckpointVerifier;
+    const public = try hybrid.retainedRootVerifier(a, reader, group, plan.identity);
     try next.requireRetainedInstallation(&old, public);
 }
 
@@ -1474,7 +1475,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         while (it.next()) |key| {
             if (try decodeKey(terminal.metadata_group, key.*) != null) try keys.append(a, key.*);
         }
-        std.mem.sort([]const u8, keys.items, {}, lessKey);
+        stable_sort.sort([]const u8, keys.items, {}, lessKey);
         var sequence: AddressSequence = .{};
         for (keys.items) |key| {
             const address = (try decodeKey(terminal.metadata_group, key)).?;
