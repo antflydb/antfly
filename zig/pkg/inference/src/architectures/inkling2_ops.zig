@@ -100,6 +100,9 @@ fn uploadF32(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: []c
 }
 
 fn zerosBf16(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: usize, cols: usize) !CT {
+    // A device fill where the backend has one: a request makes hundreds of
+    // these, and each upload of zeros synchronizes the stream.
+    if (try cb.zerosBf16(@intCast(rows), @intCast(cols))) |zeros| return zeros;
     const bytes = try allocator.alloc(u8, rows * cols * 2);
     defer allocator.free(bytes);
     @memset(bytes, 0);

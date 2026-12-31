@@ -4740,6 +4740,9 @@ pub const ComputeBackend = struct {
         denseQ8FromBlocks: ?*const fn (ctx: *anyopaque, request: *const DenseQ8FromBlocksRequest) anyerror!?CT = null,
         /// A packed BF16 projection weight (`DenseBf16PackRequest`).
         denseBf16Pack: ?*const fn (ctx: *anyopaque, request: *const DenseBf16PackRequest) anyerror!?CT = null,
+        /// A zeroed BF16 `[rows, cols]` tensor filled on the device, with no
+        /// host copy or synchronization (`zerosBf16`).
+        zerosBf16: ?*const fn (ctx: *anyopaque, rows: u32, cols: u32) anyerror!?CT = null,
         /// Head preparation and greedy choice (`GreedyHeadRequest`).
         prepareGreedyHead: ?*const fn (ctx: *anyopaque, request: *const PrepareGreedyHeadRequest) anyerror!bool = null,
         greedyHead: ?*const fn (ctx: *anyopaque, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) anyerror!?[]u32 = null,
@@ -9384,6 +9387,13 @@ pub const ComputeBackend = struct {
     pub fn denseBf16Pack(self: *const ComputeBackend, request: *const DenseBf16PackRequest) !?CT {
         const op = self.vtable.denseBf16Pack orelse return null;
         return op(self.ptr, request);
+    }
+
+    /// A zeroed BF16 `[rows, cols]` tensor made on the device; null where
+    /// the backend has no device fill (the caller uploads zeros).
+    pub fn zerosBf16(self: *const ComputeBackend, rows: u32, cols: u32) !?CT {
+        const op = self.vtable.zerosBf16 orelse return null;
+        return op(self.ptr, rows, cols);
     }
 
     pub fn prepareBlockScaledExperts(self: *const ComputeBackend, request: *const PrepareBlockScaledExpertsRequest) !bool {
