@@ -42706,17 +42706,9 @@ pub fn injectRowFilterIntoSearchRequest(
         alloc.free(req.authorization_filter_query_json);
         req.authorization_filter_query_json = "";
     }
-    if (req.filter_query_json.len == 0) {
-        req.filter_query_json = try alloc.dupe(u8, row_filter_json);
-        return;
-    }
-    const conjunction = try std.fmt.allocPrint(
-        alloc,
-        "{{\"conjuncts\":[{s},{s}]}}",
-        .{ req.filter_query_json, row_filter_json },
-    );
-    alloc.free(req.filter_query_json);
-    req.filter_query_json = conjunction;
+    const effective = try @import("query_authorization.zig").filterWithRowGrantAlloc(alloc, req.filter_query_json, row_filter_json);
+    if (req.filter_query_json.len > 0) alloc.free(req.filter_query_json);
+    req.filter_query_json = effective;
 }
 
 test "retrieval agent authenticated row filter conjoins generated filter" {
@@ -42882,14 +42874,7 @@ pub fn injectRowFilterIntoScanRequest(
     req: *http_route_helpers.OwnedScanKeysRequest,
     row_filter_json: []const u8,
 ) !void {
-    const effective = if (req.filter_query_json.len == 0)
-        try alloc.dupe(u8, row_filter_json)
-    else
-        try std.fmt.allocPrint(
-            alloc,
-            "{{\"conjuncts\":[{s},{s}]}}",
-            .{ req.filter_query_json, row_filter_json },
-        );
+    const effective = try @import("query_authorization.zig").filterWithRowGrantAlloc(alloc, req.filter_query_json, row_filter_json);
     if (req.filter_query_json.len > 0) alloc.free(@constCast(req.filter_query_json));
     req.filter_query_json = effective;
     req.opts.filter_query_json = effective;
