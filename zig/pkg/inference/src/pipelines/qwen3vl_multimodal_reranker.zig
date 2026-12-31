@@ -30,6 +30,11 @@ const plan_mod = @import("../plan/root.zig");
 const platform = @import("antfly_platform");
 const CT = ops.CT;
 
+/// Documents whose prompts are prepared together (`scoreDocuments`): their
+/// expanded embeddings and DeepStack features stay alive until the window's
+/// batches are scored.
+pub const prepare_window: usize = 32;
+
 pub const Config = struct {
     max_length: usize = qwen3vl_reranker.default_max_length,
     max_prompt_bytes: usize = qwen3vl_reranker.default_max_prompt_bytes,
@@ -184,7 +189,7 @@ pub const Pipeline = struct {
         // owner must retain the hard-cancellation guard through our cleanup.
         try self.cb.checkExecutionControl();
         if (results.len != documents.len) return error.InvalidRerankerInputShape;
-        const window_size = 32;
+        const window_size = prepare_window;
         var start: usize = 0;
         while (start < documents.len) {
             const end = @min(documents.len, start + window_size);
