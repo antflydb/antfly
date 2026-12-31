@@ -531,13 +531,8 @@ fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2se
     // planned encoder's recorded frames; cuDNN refuses a capture, so the
     // encoder could not replay (planned flash 156.5/158.2 against cuDNN
     // 157.5/159.0 ms on large-v3-turbo, plan-execution.md "Whisper encoder
-    // replay on CUDA"). `ANTFLY_CUDA_WHISPER_CUDNN=1` restores cuDNN.
+    // replay on CUDA").
     policy.vendor_attention = false;
-    if (platform.env.getenv("ANTFLY_CUDA_WHISPER_CUDNN") != null) {
-        policy.vendor_attention = platform.env.getenvBool("ANTFLY_CUDA_WHISPER_CUDNN");
-        if (policy.vendor_attention)
-            policy.encoder_attention = .f16;
-    }
     return policy;
 }
 
@@ -1683,8 +1678,7 @@ test "A4B decode attention is partitioned by key range on the GB10 unless it is 
 
 test "CUDA Whisper takes the reduced seq2seq route with flash encoder attention unless a switch says otherwise" {
     try built.skipUnlessPayload(.whisper);
-    if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
-        platform.env.getenv("ANTFLY_CUDA_WHISPER_CUDNN") != null) return error.SkipZigTest;
+    if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null) return error.SkipZigTest;
     const Config = @import("whisper.zig").Config;
     const cfg = Config{ .d_model = 384, .encoder_layers = 4, .decoder_layers = 4, .encoder_attention_heads = 6, .decoder_attention_heads = 6, .encoder_ffn_dim = 1536, .decoder_ffn_dim = 1536 };
     const policy = resolveSeq2seqPolicy(.{ .whisper = cfg }, .{});

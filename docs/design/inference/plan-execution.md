@@ -23544,9 +23544,9 @@ turbo is 61 MB.
   Q/K/V and the slot-routed unfolded convolutions. Test "CUDA optional
   convolution preflight ... composes the unfolded dense linear" no longer
   counts slots.
-- Flash is CUDA Whisper's default encoder attention
-  (`ANTFLY_CUDA_WHISPER_CUDNN=1` restores cuDNN, which refuses a capture, so
-  the planned encoder would not replay).
+- Flash is CUDA Whisper's only encoder attention. cuDNN refuses a capture,
+  so a cuDNN encoder could not replay, and it was no faster; no switch
+  restores it.
 
 Metal and Native, base (plan-2106) against head, two rounds, ms (total /
 encoder), transcripts identical:
