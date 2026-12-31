@@ -26,6 +26,9 @@ const gpt_arch = @import("../architectures/gpt.zig");
 const gpt_config_mod = @import("../models/gpt.zig");
 const qwen3vl_projector = @import("../architectures/qwen3vl_projector.zig");
 const qwen3vl_reranker = @import("../architectures/qwen3vl_reranker.zig");
+const plan_mod = @import("../plan/root.zig");
+const platform = @import("antfly_platform");
+const CT = ops.CT;
 
 pub const Config = struct {
     max_length: usize = qwen3vl_reranker.default_max_length,
@@ -36,6 +39,20 @@ pub const Config = struct {
     /// generation processor's 64-token training-grid floor.
     min_merged_tokens_per_image: usize = 4,
     max_merged_tokens_per_image: usize = 576,
+    /// Documents scored in one forward (`scoreDocuments`), as the text
+    /// pipeline batches pairs.
+    batch_size: usize = 8,
+    /// Score through a plan (true) or on the backend directly (false).
+    /// Unset, Metal plans (one image 463 against 571 ms on an M4 Max) and
+    /// CUDA does not until its planned forward is no slower: on the GB10 it
+    /// was 3-5% behind (157 against 149 ms for one image, 1,289 against
+    /// 1,246 for eight). `gpt rerank` times both arms.
+    planned: ?bool = null,
+};
+
+pub const Document = struct {
+    content: []const u8,
+    images: []const []const u8,
 };
 
 pub const ScoreResult = struct {
@@ -148,6 +165,210 @@ pub const Pipeline = struct {
         document_content: []const u8,
         images: []const []const u8,
     ) !ScoreResult {
+        var result: [1]ScoreResult = undefined;
+        try self.scoreDocuments(query, &.{.{ .content = document_content, .images = images }}, &result);
+        return result[0];
+    }
+
+    /// Score `documents` against `query` into `results` (caller order). The
+    /// documents' prompts are prepared (tower, expanded embeddings) a window
+    /// at a time, ordered by prompt length, and scored `batch_size` to a
+    /// forward, each batch right-padded to its longest prompt.
+    pub fn scoreDocuments(
+        self: *Pipeline,
+        query: []const u8,
+        documents: []const Document,
+        results: []ScoreResult,
+    ) !void {
+        // The borrowed backend is the single execution-control source. Its
+        // owner must retain the hard-cancellation guard through our cleanup.
+        try self.cb.checkExecutionControl();
+        if (results.len != documents.len) return error.InvalidRerankerInputShape;
+        const window_size = 32;
+        var start: usize = 0;
+        while (start < documents.len) {
+            const end = @min(documents.len, start + window_size);
+            try self.scoreWindow(query, documents[start..end], results[start..end]);
+            start = end;
+        }
+    }
+
+    fn scoreWindow(self: *Pipeline, query: []const u8, documents: []const Document, results: []ScoreResult) !void {
+        const prepared = try self.allocator.alloc(PreparedDocument, documents.len);
+        defer self.allocator.free(prepared);
+        var ready: usize = 0;
+        defer for (prepared[0..ready]) |*document| document.deinit(self.cb);
+        for (documents, prepared) |document, *out| {
+            out.* = try self.prepareDocument(query, document.content, document.images);
+            ready += 1;
+        }
+        const order = try self.allocator.alloc(usize, documents.len);
+        defer self.allocator.free(order);
+        for (order, 0..) |*index, i| index.* = i;
+        const ByLength = struct {
+            fn less(items: []const PreparedDocument, a: usize, b: usize) bool {
+                return items[a].prompt_tokens < items[b].prompt_tokens;
+            }
+        };
+        std.mem.sort(usize, order, @as([]const PreparedDocument, prepared), ByLength.less);
+        const batch_size = @max(@as(usize, 1), self.config.batch_size);
+        var first: usize = 0;
+        while (first < order.len) {
+            const last = @min(order.len, first + batch_size);
+            const logits = try self.scoreBatch(prepared, order[first..last]);
+            defer self.allocator.free(logits);
+            for (order[first..last], logits) |index, raw_logit| {
+                const score = try qwen3vl_reranker.stableSigmoid(raw_logit);
+                results[index] = .{
+                    .score = score,
+                    .raw_logit = raw_logit,
+                    .prompt_tokens = prepared[index].prompt_tokens,
+                    .visual_tokens = prepared[index].visual_tokens,
+                };
+                if (self.qualification_trace) |trace| {
+                    try trace.capture(prepared[index].prompt, prepared[index].placeholder_ids, &prepared[index].prepared, raw_logit, score);
+                }
+            }
+            first = last;
+        }
+        try self.cb.checkExecutionControl();
+    }
+
+    /// One right-padded forward over `members` (indices into `prepared`,
+    /// shortest first): raw logits in `members` order.
+    fn scoreBatch(self: *Pipeline, prepared: []PreparedDocument, members: []const usize) ![]f32 {
+        try self.cb.checkExecutionControl();
+        const cb = self.cb;
+        const hidden: usize = @intCast(self.gpt_config.hidden_size);
+        const batch = members.len;
+        var seq_len: usize = 0;
+        var visual_total: usize = 0;
+        for (members) |index| {
+            seq_len = @max(seq_len, prepared[index].prompt_tokens);
+            visual_total += prepared[index].visual_tokens;
+        }
+        const layer_count = prepared[members[0]].prepared.deepstack_layer_count;
+        const total_rows = try std.math.mul(usize, batch, seq_len);
+        const positions = try self.allocator.alloc(u32, try std.math.mul(usize, total_rows, 3));
+        defer self.allocator.free(positions);
+        @memset(positions, 0);
+        const mask = try self.allocator.alloc(bool, total_rows);
+        defer self.allocator.free(mask);
+        @memset(mask, false);
+        const deepstack = try self.allocator.alloc(f32, try std.math.mul(usize, try std.math.mul(usize, visual_total, hidden), layer_count));
+        defer self.allocator.free(deepstack);
+        const final_rows = try self.allocator.alloc(i64, batch);
+        defer self.allocator.free(final_rows);
+        var visual_offset: usize = 0;
+        for (members, 0..) |index, slot| {
+            const document = &prepared[index];
+            const tokens = document.prompt_tokens;
+            if (document.prepared.deepstack_layer_count != layer_count) return error.InvalidDeepstackContext;
+            const row_base = slot * seq_len;
+            for (0..3) |axis| @memcpy(
+                positions[axis * total_rows + row_base ..][0..tokens],
+                document.prepared.plan.mrope_positions[axis * tokens ..][0..tokens],
+            );
+            @memcpy(mask[row_base..][0..tokens], document.prepared.plan.visual_token_mask);
+            final_rows[slot] = @intCast(row_base + tokens - 1);
+            const stride = document.visual_tokens * hidden;
+            for (0..layer_count) |tap| @memcpy(
+                deepstack[tap * visual_total * hidden + visual_offset * hidden ..][0..stride],
+                document.prepared.deepstack_embeddings[tap * stride ..][0..stride],
+            );
+            visual_offset += document.visual_tokens;
+        }
+
+        // The batch's rows: each prompt's embeddings, then zero rows up to
+        // the longest prompt.
+        const embeddings = blk: {
+            if (batch == 1) break :blk prepared[members[0]].prepared.input_embeddings.?;
+            if (cb.supportsCopyRows2D()) copied: {
+                const zeros = try self.allocator.alloc(f32, try std.math.mul(usize, total_rows, hidden));
+                defer self.allocator.free(zeros);
+                @memset(zeros, 0);
+                const rows = try cb.fromFloat32Shape(zeros, &.{ @intCast(total_rows), @intCast(hidden) });
+                errdefer cb.free(rows);
+                for (members, 0..) |index, slot| {
+                    if (!try cb.copyRows2D(self.allocator, rows, slot * seq_len, prepared[index].prepared.input_embeddings.?, 0, prepared[index].prompt_tokens, hidden)) {
+                        cb.free(rows);
+                        break :copied;
+                    }
+                }
+                break :blk rows;
+            }
+            // A backend without the row copy, or one that declined these
+            // tensors (Metal), joins the prompts and their zero padding row
+            // blocks in order.
+            const zeros = try self.allocator.alloc(f32, try std.math.mul(usize, seq_len, hidden));
+            defer self.allocator.free(zeros);
+            @memset(zeros, 0);
+            var rows: ?CT = null;
+            var filled: usize = 0;
+            errdefer if (rows) |tensor| cb.free(tensor);
+            for (members) |index| {
+                const tokens = prepared[index].prompt_tokens;
+                const document = prepared[index].prepared.input_embeddings.?;
+                const pad = seq_len - tokens;
+                const padded = if (pad == 0) document else padded: {
+                    const block = try cb.fromFloat32Shape(zeros[0 .. pad * hidden], &.{ @intCast(pad), @intCast(hidden) });
+                    defer cb.free(block);
+                    break :padded try cb.concatRows2D(self.allocator, document, block, tokens, pad, hidden);
+                };
+                defer if (pad != 0) cb.free(padded);
+                if (rows) |joined| {
+                    const next = try cb.concatRows2D(self.allocator, joined, padded, filled, seq_len, hidden);
+                    cb.free(joined);
+                    rows = next;
+                } else {
+                    rows = try cb.sliceRows2D(self.allocator, padded, 0, seq_len, hidden);
+                }
+                filled += seq_len;
+            }
+            break :blk rows.?;
+        };
+        defer if (batch != 1) cb.free(embeddings);
+
+        const Forward = struct {
+            pipeline: *Pipeline,
+            embeddings: CT,
+            batch: usize,
+            seq_len: usize,
+            positions: []const u32,
+            mask: []const bool,
+            deepstack: []const f32,
+            layer_count: usize,
+            final_rows: []const i64,
+
+            pub fn run(f: @This(), backend: *ops.ComputeBackend) ![]f32 {
+                const rows = f.batch * f.seq_len;
+                const width: usize = @intCast(f.pipeline.gpt_config.hidden_size);
+                // The forward consumes its input rows; the caller keeps
+                // its own (a rerun reads them again).
+                const input = try backend.sliceRows2D(f.pipeline.allocator, f.embeddings, 0, rows, width);
+                return gpt_arch.qwen3VlRerankerLogitsFromMultimodalBatch(backend, f.pipeline.allocator, f.pipeline.gpt_config, input, f.batch, f.seq_len, f.positions, f.mask, f.deepstack, f.layer_count, f.final_rows);
+            }
+
+            pub fn discard(f: @This(), result: []f32) void {
+                f.pipeline.allocator.free(result);
+            }
+        };
+        const forward = Forward{ .pipeline = self, .embeddings = embeddings, .batch = batch, .seq_len = seq_len, .positions = positions, .mask = mask, .deepstack = deepstack, .layer_count = layer_count, .final_rows = final_rows };
+        if ((self.config.planned orelse (cb.kind() == .metal)) and plan_mod.requested() and (cb.kind() == .cuda or cb.kind() == .metal)) {
+            var hasher = std.hash.Wyhash.init(0x71336d72);
+            hasher.update(std.mem.asBytes(&[_]usize{ batch, seq_len, hidden, self.gpt_config.num_hidden_layers, layer_count, @backingInt(cb.kind()) }));
+            if (try plan_mod.runOnceStreamedAdopting(self.allocator, cb.*, multimodalPlans(), hasher.final(), .hidden, Forward, forward)) |logits| return logits;
+        }
+        var direct = cb.*;
+        return forward.run(&direct);
+    }
+
+    fn prepareDocument(
+        self: *Pipeline,
+        query: []const u8,
+        document_content: []const u8,
+        images: []const []const u8,
+    ) !PreparedDocument {
         // The borrowed backend is the single execution-control source. Its
         // owner must retain the hard-cancellation guard through our cleanup.
         try self.cb.checkExecutionControl();
@@ -163,7 +384,7 @@ pub const Pipeline = struct {
             images.len,
             self.config.max_prompt_bytes,
         );
-        defer self.allocator.free(prompt);
+        errdefer self.allocator.free(prompt);
 
         const raw_ids = try self.tokenizer.encode(self.allocator, prompt);
         defer self.allocator.free(raw_ids);
@@ -222,7 +443,7 @@ pub const Pipeline = struct {
         defer self.allocator.free(bounded_ids);
 
         const placeholder_ids = try self.allocator.alloc(i32, bounded_ids.len);
-        defer self.allocator.free(placeholder_ids);
+        errdefer self.allocator.free(placeholder_ids);
         for (bounded_ids, placeholder_ids) |id, *out| out.* = @intCast(id);
         try validateTokenIdsAndPlaceholders(
             placeholder_ids,
@@ -239,40 +460,55 @@ pub const Pipeline = struct {
             projected,
             self.config.max_length,
         );
-        defer prepared.deinit(self.cb);
+        errdefer prepared.deinit(self.cb);
         try self.cb.checkExecutionControl();
         const prompt_tokens = prepared.token_ids.len;
-        if (prompt_tokens == 0 or prepared.plan.tokenCount() != prompt_tokens) {
+        if (prompt_tokens == 0 or prepared.plan.tokenCount() != prompt_tokens or prepared.input_embeddings == null) {
             return error.InvalidPreparedPrompt;
         }
-        const input_embeddings = prepared.input_embeddings orelse
-            return error.InvalidPreparedPrompt;
-        prepared.input_embeddings = null;
-        const raw_logit = try gpt_arch.qwen3VlRerankerLogitFromMultimodalEmbeddings(
-            self.cb,
-            self.allocator,
-            self.gpt_config,
-            input_embeddings,
-            prompt_tokens,
-            prepared.plan.mrope_positions,
-            prepared.plan.visual_token_mask,
-            prepared.deepstack_embeddings,
-            prepared.deepstack_layer_count,
-        );
-        const score = try qwen3vl_reranker.stableSigmoid(raw_logit);
-        try self.cb.checkExecutionControl();
-        if (self.qualification_trace) |trace| {
-            try trace.capture(prompt, placeholder_ids, &prepared, raw_logit, score);
-        }
-        try self.cb.checkExecutionControl();
+        const hidden: usize = @intCast(self.gpt_config.hidden_size);
+        if (prepared.deepstack_layer_count == 0 or
+            prepared.deepstack_embeddings.len != visual_tokens * hidden * prepared.deepstack_layer_count)
+            return error.InvalidDeepstackContext;
         return .{
-            .score = score,
-            .raw_logit = raw_logit,
+            .prompt = prompt,
+            .placeholder_ids = placeholder_ids,
+            .prepared = prepared,
             .prompt_tokens = prompt_tokens,
             .visual_tokens = visual_tokens,
         };
     }
 };
+
+/// One document's prompt, ready for a batched forward.
+const PreparedDocument = struct {
+    prompt: []u8,
+    placeholder_ids: []i32,
+    prepared: qwen3vl_projector.PreparedPrompt,
+    prompt_tokens: usize,
+    visual_tokens: usize,
+
+    fn deinit(self: *PreparedDocument, cb: *const ops.ComputeBackend) void {
+        const allocator = self.prepared.allocator;
+        allocator.free(self.prompt);
+        allocator.free(self.placeholder_ids);
+        self.prepared.deinit(cb);
+    }
+};
+
+/// Plans of the multimodal scoring forward, one per batch shape. A plan
+/// keeps only its recorded schedules between forwards, never a request's
+/// tensors, so one cache serves every loaded checkpoint.
+var multimodal_plans: ?plan_mod.Cache = null;
+var multimodal_plans_lock: std.atomic.Mutex = .unlocked;
+
+fn multimodalPlans() *plan_mod.Cache {
+    platform.sync.lockYielding(&multimodal_plans_lock);
+    defer multimodal_plans_lock.unlock();
+    const allocator = if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+    if (multimodal_plans == null) multimodal_plans = .init(allocator, .fromEnv());
+    return &multimodal_plans.?;
+}
 
 fn validateTokenIdsAndPlaceholders(
     ids: []const i32,

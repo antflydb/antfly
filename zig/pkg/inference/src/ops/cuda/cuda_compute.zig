@@ -31206,6 +31206,21 @@ fn sdpaUnmaskedVisionTensorCore(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, b
         if (try tryReducedVisionCudnn(self, q_tensor, k_tensor, v_tensor, batch, seq_len, num_heads, head_dim)) |result| return result;
     }
 
+    // Pages of one geometry take the flash tiles (F16 operands, F32 online
+    // softmax and accumulation, one pass over the keys; the long schedule
+    // from 2,048 keys). The BF16 m32n16 kernel took 4.75 ms a layer for a
+    // Qwen3-VL image of 2,204 patches and 120 ms a tower at 1,672; it stays
+    // for shapes the tiles decline.
+    {
+        var output = try OwnedF32Output.alloc(self, q_tensor.shape, count);
+        defer output.deinit();
+        if (try self.kernels.launchAttentionTilesF16(&self.ctx, output.buffer, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, .{}, batch, seq_len, num_heads, head_dim, false, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))))) {
+            self.stats.attention_tiles_f16_launches += 1;
+            self.stats.launch_attention += 1;
+            return output.intoTensor();
+        }
+    }
+
     const shape = try dupeShape(self.allocator, q_tensor.shape);
     var shape_owned = true;
     errdefer if (shape_owned) self.allocator.free(shape);

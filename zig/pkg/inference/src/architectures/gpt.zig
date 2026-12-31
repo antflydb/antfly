@@ -5699,18 +5699,32 @@ pub fn qwen3VlRerankerLogits(
 /// consumed on every return path, matching the resident decoder forward
 /// ownership contract. The caller must clear its owning optional before the
 /// call so later cleanup cannot free the same backend tensor twice.
-pub fn qwen3VlRerankerLogitFromMultimodalEmbeddings(
+/// Raw yes-minus-no logits of `final_rows.len` Qwen3-VL multimodal prompts
+/// scored as one causal prefill: `input_embeddings` holds `batch` prompts of
+/// `seq_len` rows each, right-padded (`[batch * seq_len, hidden]`); M-RoPE
+/// positions are axis-major over all rows, `visual_mask` marks every image
+/// row, the DeepStack features list the visual rows in row order per tap, and
+/// `final_rows` are the flat indices of each prompt's last real row. Padding
+/// rows follow each prompt's real rows, so causal attention never reads them.
+/// Consumes `input_embeddings`.
+pub fn qwen3VlRerankerLogitsFromMultimodalBatch(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     config: Config,
     input_embeddings: CT,
+    batch: usize,
     seq_len: usize,
     mrope_positions: []const u32,
     visual_mask: []const bool,
     deepstack_embeddings: []const f32,
     deepstack_layer_count: usize,
-) !f32 {
-    const position_count = std.math.mul(usize, seq_len, 3) catch {
+    final_rows: []const i64,
+) ![]f32 {
+    const total_rows = std.math.mul(usize, batch, seq_len) catch {
+        cb.free(input_embeddings);
+        return error.InvalidRerankerInputShape;
+    };
+    const position_count = std.math.mul(usize, total_rows, 3) catch {
         cb.free(input_embeddings);
         return error.InvalidRerankerInputShape;
     };
@@ -5729,8 +5743,12 @@ pub fn qwen3VlRerankerLogitFromMultimodalEmbeddings(
         cb.free(input_embeddings);
         return error.InvalidDeepstackContext;
     };
-    if (config.family != .qwen3_vl or seq_len == 0 or
-        mrope_positions.len != position_count or visual_mask.len != seq_len or
+    var rows_valid = final_rows.len == batch;
+    for (final_rows, 0..) |row, index| {
+        if (row < 0 or @as(usize, @intCast(row)) / seq_len != index) rows_valid = false;
+    }
+    if (config.family != .qwen3_vl or batch == 0 or seq_len == 0 or !rows_valid or
+        mrope_positions.len != position_count or visual_mask.len != total_rows or
         visual_tokens == 0 or deepstack_layer_count == 0 or
         deepstack_embeddings.len != expected_deepstack)
     {
@@ -5753,23 +5771,16 @@ pub fn qwen3VlRerankerLogitFromMultimodalEmbeddings(
         allocator,
         config,
         input_embeddings,
-        1,
+        batch,
         seq_len,
         &decode_context,
         null,
     );
     defer cb.free(hidden);
-    const final_row = [_]i64{@intCast(seq_len - 1)};
-    const result = try qwen3RerankerLogitsFromHiddenRows(
-        cb,
-        allocator,
-        config,
-        hidden,
-        &final_row,
-    );
-    defer allocator.free(result);
-    if (result.len != 1) return error.InvalidRerankerScoreShape;
-    return result[0];
+    const result = try qwen3RerankerLogitsFromHiddenRows(cb, allocator, config, hidden, final_rows);
+    errdefer allocator.free(result);
+    if (result.len != batch) return error.InvalidRerankerScoreShape;
+    return result;
 }
 
 fn gatherRerankerHiddenRows(

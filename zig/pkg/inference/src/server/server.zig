@@ -17909,6 +17909,10 @@ pub const Node = struct {
                     };
                 }
             }
+            var image_docs: std.ArrayListUnmanaged(qwen3vl_multimodal_reranker.Document) = .empty;
+            defer image_docs.deinit(ctx.allocator);
+            var image_indices: std.ArrayListUnmanaged(usize) = .empty;
+            defer image_indices.deinit(ctx.allocator);
             for (parsed_docs.items, 0..) |doc, idx| {
                 model_path_selection_control.check() catch |err| return inferenceFailureResponse(ctx, err);
                 if (doc.images.len == 0) {
@@ -17919,12 +17923,15 @@ pub const Node = struct {
                         return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "rerank token accounting overflow" });
                     continue;
                 }
-
-                const result = qwen_pipeline.scoreDocument(
-                    query,
-                    doc.qwen_content,
-                    doc.images,
-                ) catch |err| switch (err) {
+                try image_docs.append(ctx.allocator, .{ .content = doc.qwen_content, .images = doc.images });
+                try image_indices.append(ctx.allocator, idx);
+            }
+            // The image documents score together: batched forwards over
+            // prompts ordered by length.
+            if (image_docs.items.len != 0) {
+                const results = try ctx.allocator.alloc(qwen3vl_multimodal_reranker.ScoreResult, image_docs.items.len);
+                defer ctx.allocator.free(results);
+                qwen_pipeline.scoreDocuments(query, image_docs.items, results) catch |err| switch (err) {
                     error.InvalidRerankerImageCount,
                     error.ImageLimitExceeded,
                     error.InputTokenLimitExceeded,
@@ -17947,9 +17954,11 @@ pub const Node = struct {
                     => return ctx.status(400).json(.{ .@"error" = "MODEL_NOT_SUPPORTED", .message = @errorName(err) }),
                     else => return inferenceFailureResponse(ctx, err),
                 };
-                scores[idx] = result.score;
-                prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch
-                    return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "rerank token accounting overflow" });
+                for (results, image_indices.items) |result, idx| {
+                    scores[idx] = result.score;
+                    prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch
+                        return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "rerank token accounting overflow" });
+                }
             }
             return writeRerankScoresResponse(ctx, requested_model, scores, prompt_tokens);
         }

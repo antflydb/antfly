@@ -1545,7 +1545,7 @@ pub fn shouldKeepResidentGptEmbeddingQuantizedOnly(
     return switch (config.family) {
         .gemma => isCudaResidentEmbeddingQuantType(tensor_type),
         .qwen3_5 => config.hasQwen35VisionArchitectureContract() and tensor_type.eql(.{ .known = .Q6_K }),
-        .llama, .mistral, .qwen2, .qwen3, .bitnet => std.meta.eql(tensor_type, gguf_mod.tensor_types.TensorType{ .known = .Q8_0 }),
+        .llama, .mistral, .qwen2, .qwen3, .qwen3_vl, .bitnet => std.meta.eql(tensor_type, gguf_mod.tensor_types.TensorType{ .known = .Q8_0 }),
         else => false,
     };
 }
@@ -1569,10 +1569,13 @@ pub fn shouldKeepResidentGptWeightQuantizedOnly(
         return (tt.eql(.{ .known = .Q4_K }) or tt.eql(.{ .known = .Q6_K })) and
             std.mem.startsWith(u8, key, "model.layers.") and std.mem.endsWith(u8, key, ".weight");
     }
-    // Qwen3's resident CPU/GPU paths can consume these Q8 matrices directly.
-    // Keep other formats and auxiliary tensors on their existing load policy
-    // until their quantized-only execution paths have been qualified.
-    if (config.family == .qwen3) {
+    // Qwen3's resident CPU/GPU paths can consume these Q8 matrices directly,
+    // and Qwen3-VL's decoder is the same forward (a Q8_0 Qwen3-VL reranker
+    // otherwise kept a widened F32 copy of every matrix on the host, 9 GB of
+    // RSS for a 1.8 GB checkpoint). Keep other formats and auxiliary tensors
+    // on their existing load policy until their quantized-only execution
+    // paths have been qualified.
+    if (config.family == .qwen3 or config.family == .qwen3_vl) {
         const tt = tensor_type orelse return false;
         if (!std.meta.eql(tt, gguf_mod.tensor_types.TensorType{ .known = .Q8_0 })) return false;
         if (std.mem.eql(u8, key, "model.embed_tokens.weight") or

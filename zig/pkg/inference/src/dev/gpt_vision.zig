@@ -18,7 +18,8 @@
 //! vision tower (LightOnOCR-3) on one image. Without `--mmproj` the tower
 //! reads the checkpoint's resident weights; with it, the GGUF projector.
 //! `--max-tokens` caps the image's merged tokens (default: the model's
-//! preprocessor limit); `--evidence` runs the qualification encode.
+//! preprocessor limit); `--evidence` runs the qualification encode;
+//! `--dump PATH` writes the first pass's projected and DeepStack rows (F32).
 //! Prints each pass's time and the SHA-256 of the projected and DeepStack
 //! rows, then the process's peak RSS.
 
@@ -32,6 +33,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     var mmproj: ?[]const u8 = null;
     var evidence = false;
     var max_tokens: ?usize = null;
+    var dump: ?[]const u8 = null;
     var rest: std.ArrayListUnmanaged([]const u8) = .empty;
     defer rest.deinit(allocator);
     var i: usize = 0;
@@ -39,11 +41,11 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         const arg = args.rest[i];
         if (std.mem.eql(u8, arg, "--evidence")) {
             evidence = true;
-        } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--mmproj") or std.mem.eql(u8, arg, "--max-tokens")) {
+        } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--mmproj") or std.mem.eql(u8, arg, "--max-tokens") or std.mem.eql(u8, arg, "--dump")) {
             i += 1;
             if (i >= args.rest.len) return error.MissingArgument;
             const value = args.rest[i];
-            if (std.mem.eql(u8, arg, "--image")) image_path = value else if (std.mem.eql(u8, arg, "--mmproj")) mmproj = value else max_tokens = try std.fmt.parseInt(usize, value, 10);
+            if (std.mem.eql(u8, arg, "--image")) image_path = value else if (std.mem.eql(u8, arg, "--mmproj")) mmproj = value else if (std.mem.eql(u8, arg, "--dump")) dump = value else max_tokens = try std.fmt.parseInt(usize, value, 10);
         } else try rest.append(allocator, arg);
     }
     const common = try direct.Common.parse(rest.items);
@@ -80,6 +82,14 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         defer if (projected.embeddings.len == 0) allocator.free(embeddings);
         const digest = projector.sha256F32LeHex(embeddings);
         const deepstack = projector.sha256F32LeHex(projected.deepstack_embeddings);
+        // `--dump PATH`: the first pass's projected rows, then its DeepStack
+        // rows, as little-endian F32, for comparing two runs numerically.
+        if (pass == 0) if (dump) |out| {
+            const file = try std.Io.Dir.cwd().createFile(io, out, .{});
+            defer file.close(io);
+            try file.writeStreamingAll(io, std.mem.sliceAsBytes(embeddings));
+            try file.writeStreamingAll(io, std.mem.sliceAsBytes(projected.deepstack_embeddings));
+        };
         std.debug.print("gpt vision: pass={d} encode_ms={d:.3} tokens={d} rows_sha256={s} deepstack_layers={d} deepstack_sha256={s}\n", .{ pass, ms, projected.tokens_per_image[0], &digest, projected.deepstack_layer_count, &deepstack });
         if (evidence) for (projected.preprocess_evidence) |item| {
             std.debug.print("gpt vision: evidence positioned_sha256={s} trace_layer={?d} trace_sha256={s}\n", .{ &item.positioned_embedding_f32le_sha256, item.vision_trace_layer, if (item.vision_trace_f32le_sha256) |*d| d[0..] else "none" });
