@@ -953,11 +953,34 @@ authorize delivery under an earlier revision. The [architecture tests](../script
 check that operators do not own encryption pins and that storage releases
 its reference after closing the physical reader.
 
+The [retained read owner](pkg/antfly/src/api/retained_read_owner.zig)
+holds the borrow through response encoding. It checks the lease again
+before returning the bytes or advancing a cursor. A disconnect, expiry
+or revocation during encoding discards the encoded page. Ranked reads
+also validate the physical reader. [Derived query evaluation](pkg/antfly-embedded/src/functions/query_eval.zig)
+checks cancellation and the execution deadline on both sides of a grant
+check. A provider waiting for quota must pass this check again before
+dispatch. A cancelled finalizer leaves the previous result intact.
+
+A [vector refresh](pkg/antfly-embedded/src/storage/vector_block_store.zig)
+takes the previous opened generation. Its storage, path, directory
+protection, scratch policy and read-only role travel together. A reader
+whose mount disappears cannot recreate the directory or repair a journal.
+Opening another mount requires its own storage binding.
+
 At shutdown the database releases its cached text and hybrid cuts while
 the index manager is live. The primary closes admission and drains active
 reads, including forks, replay scans and row-heap probes. Each cursor
 releases its private decoded payloads before the last reference to the
 underlying key. A cancelled caller cannot skip this drain.
+
+A [Raft learner checkpoint](lib/raft/src/runtime/multi_raft.zig) can
+include a more recent applied position than the last entry discarded
+from the replication log. A refresh waits for the membership entry to
+apply and compares the candidate with durable snapshot metadata at
+dispatch. A repeated request for the same cut reuses the published
+image. A different roster needs a later applied cut. Retaining a longer
+log suffix never authorizes a second payload for the same position.
 
 A [QuePaxa reader](pkg/antfly/src/data/quepaxa_table.zig) on a surviving
 host may keep an immutable statement across one ordered voter handoff.

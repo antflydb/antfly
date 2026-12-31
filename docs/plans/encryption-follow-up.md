@@ -22,7 +22,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-56 engine regressions. They include separate 4,096-range proof recovery
+67 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -66,6 +66,32 @@ must all appear in the cold inventory. Both voter profiles must account
 for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
+
+### December 31 UTC release checks after #2336
+
+The branch includes main through `ab85cadee4`. The candidate must
+pass these additional checks before its package can issue a release
+receipt.
+
+- A learner request must preserve the unacknowledged suffix and
+  avoid a second encrypted image at the same applied position, including
+  during publication or a change in leader.
+- A lagging released Raft voter must recover the same committed,
+  sealed restore reservation as the other voters.
+- A read-only vector refresh keeps its original storage owner. A rejected
+  delta or base must release the new generation.
+- The storage owner must keep its borrow through final reply encoding.
+  Evaluated pages and provider calls must respect cancellation during
+  revalidation. Nested DISTINCT keys need their original relation's grant.
+
+The earlier package from `533380703c` passed both remote revocation cases
+together in 167.86 s, five encrypted peer recovery cases in 431.86 s,
+seven loopback peer TLS cases in 401.60 s and six volume cases in 883.65 s.
+The two document migration cases and both v0.3.12 Raft restore jobs
+failed in other runs. A QuePaxa retry completed checkpoint verification,
+replacement and rejoin comparisons, then returned SQLSTATE 57014 after
+rollback. Its original connection must still complete the fresh read.
+Separate checks on those builds cannot clear the combined release gate.
 
 ### December 31 UTC ordered proof recovery and standby upgrades
 
