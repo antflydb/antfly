@@ -24465,14 +24465,20 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
         .upsert_restore_job = .{ .key = retained_key, .value = "retained" },
     });
     defer std.testing.allocator.free(retained_command);
+    // This image is installed on a different voter. Keep the transition
+    // contract identical to the portable table recorded in the log.
+    var table = testTransitionTableRecord();
+    table.schema_json = catalog_snapshot_row_schema;
+    var contract = test_transition_table_contract;
+    contract.schema_json = table.schema_json;
     const table_command = try encodeTransitionCommand(std.testing.allocator, .{
-        .upsert_table = testTransitionTableRecord(),
+        .upsert_table = table,
     });
     defer std.testing.allocator.free(table_command);
     const source_range_command = try encodeTransitionCommand(std.testing.allocator, .{
         .upsert_range = testTransitionRangeRecord(
             101,
-            test_transition_table_contract.source_identity,
+            contract.source_identity,
             "a",
             "z",
         ),
@@ -24489,7 +24495,7 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
                 .phase = .prepare,
                 .split_key = "m",
                 .source_range_end = "z",
-                .table_contract = test_transition_table_contract,
+                .table_contract = contract,
             },
         },
     });
@@ -24504,7 +24510,6 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
 
     var source = try ApplyStore.init(std.testing.allocator, .{ .root_dir = source_root });
     defer source.deinit();
-    try seedLegacySplitTable(&source, group_id);
     try source.snapshotBuilder().applyBatch(.{
         .group_id = group_id,
         .commit_index = 4,
@@ -24556,6 +24561,10 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
     defer target.freeSplitTransitions(std.testing.allocator, splits);
     try std.testing.expectEqual(@as(usize, 1), splits.len);
     try std.testing.expectEqual(@as(u64, 71), splits[0].transition_id);
+    const restored = (try target.getTable(std.testing.allocator, group_id, table.table_id)).?;
+    defer metadata_table_manager.freeTable(std.testing.allocator, restored);
+    try std.testing.expectEqualStrings(table.schema_json, restored.schema_json);
+    try std.testing.expectEqualStrings(restored.schema_json, splits[0].table_contract.schema_json);
     const batch = (try target.latestCheckpoint(group_id)).?;
     try std.testing.expectEqualDeep(AppliedMetadataCheckpoint.fromInput(4, .snapshot, snapshot), batch);
     const installed_snapshot = try target.snapshotBuilder().buildSnapshot(std.testing.allocator, group_id);
@@ -75378,7 +75387,7 @@ test "metadata raft apply store schema reader floor is transactional monotonic a
     other.node_id = 2;
     other.reporter_incarnation = 22;
     other.schema_reader.semantic_ceiling = 29;
-    const table: metadata.TableRecord = .{ .table_id = 7, .name = "reader_floor_rows", .schema_json = "{}" };
+    const table: metadata.TableRecord = .{ .table_id = 7, .name = "reader_floor_rows", .schema_json = catalog_snapshot_row_schema };
     const snapshot = snapshot: {
         var store = try ApplyStore.init(a, .{ .root_dir = root });
         defer store.deinit();
@@ -75492,6 +75501,7 @@ test "metadata raft apply store schema reader floor is transactional monotonic a
     const visible = (try reopened.getTableByNameTxn(a, &txn, 21, table.name)).?;
     defer metadata_table_manager.freeTable(a, visible);
     try std.testing.expectEqual(table.table_id, visible.table_id);
+    try std.testing.expectEqualStrings(table.schema_json, visible.schema_json);
 }
 
 test "system catalog schema reader floor advancement fences an uploaded baseline before activation" {

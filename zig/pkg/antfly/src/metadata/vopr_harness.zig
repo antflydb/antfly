@@ -3706,6 +3706,18 @@ const StatementOwner = struct {
         try self.requireDecoder(request);
     }
 
+    pub fn prepareOnlineMergeSourceCheckpoints(
+        _: *StatementOwner,
+        _: std.mem.Allocator,
+        _: transition_state.MergeTransitionRecord,
+        _: StatementRequest,
+    ) !bool {
+        // The shared parent driver calls this only for a donor with an
+        // external source actor. This fixture never enrolls one. Fail the
+        // simulation if it would require an unmodelled checkpoint transfer.
+        return error.UnexpectedSourceCheckpointActor;
+    }
+
     pub fn ensureMountedSuccessorActivation(_: *StatementOwner, _: StatementRequest) !void {
         // This fixture has only Raft voters and never enrolls a mounted group.
         return error.TableTopologyProtocolUpgradeRequired;
