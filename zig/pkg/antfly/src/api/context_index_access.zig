@@ -394,6 +394,12 @@ const IndexInputs = struct {
 /// request's active text index and resolved physical alias names are used
 /// instead of interpreting public index selectors a second time.
 pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchRequest) !Selection {
+    // A private producer or legacy reader has no catalog proof of an
+    // active timeline. Keep every possible default text input.
+    return selectForStatementAlloc(a, indexes_json, request, false);
+}
+
+pub fn selectForStatementAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchRequest, active: bool) !Selection {
     var roots: std.StringArrayHashMapUnmanaged(void) = .empty;
     var scans_all_children = false;
     if (try local.api_table_read_source.HierarchyInputs.select(request)) |inputs| {
@@ -408,9 +414,15 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
     const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
     if (catalog != .object) return error.InvalidTableIndexMetadata;
     var membership: FilterIndexes = .empty;
-    try collectFilterTextIndex(a, &membership, request, catalog);
+    // A reachable primary page resolves its membership on the captured graph
+    // and primary rows. Neither the empty reservation nor the resolved IDs
+    // use a default text index. A graph-only identity stamp also has no text
+    // ranking, though a real node filter can still require a text producer.
+    const primary_graph = tables_api.liveDocumentStatement(active, request) and
+        try tables_api.primaryReachablePage(a, request);
+    if (!primary_graph) try collectFilterTextIndex(a, &membership, request, catalog);
     const control = local.storage_db_query_control_contract;
-    const ranked_text = request.hierarchy_children == null and
+    const ranked_text = request.hierarchy_children == null and !primary_graph and !(active and tables_api.graphIdentityOnly(request)) and
         control.readsRankedRootText(control.directSingleVectorRequest(request) orelse request);
     try collectMembershipIndexes(a, &membership, request.filter_query_json);
     try collectMembershipIndexes(a, &membership, request.exclusion_query_json);

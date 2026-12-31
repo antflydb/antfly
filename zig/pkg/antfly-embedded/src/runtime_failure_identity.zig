@@ -1254,17 +1254,34 @@ pub fn statusFromError(err: anyerror) abi.Status {
     return .internal;
 }
 
+// Status ordinals are stable on the wire. Build the reverse lookup in each
+// archive so the values use that archive's own Zig error identities.
+const errors_by_status = blk: {
+    @setEvalBranchQuota(100_000);
+    var last: usize = 0;
+    for (mappings) |entry| last = @max(last, @backingInt(entry.status));
+    if (last >= mappings.len * 2) @compileError("use a sparse status lookup");
+    var table: [last + 1]?anyerror = @splat(null);
+    for (mappings) |entry| {
+        const slot = &table[@backingInt(entry.status)];
+        if (slot.* != null) @compileError("duplicate runtime status");
+        slot.* = entry.err;
+    }
+    break :blk table;
+};
+
+fn registeredError(status: abi.Status) ?anyerror {
+    const id = @backingInt(status);
+    return if (id < errors_by_status.len) errors_by_status[id] else null;
+}
+
 pub fn statusToError(status: abi.Status) !void {
-    @setEvalBranchQuota(100000);
     if (status == .ok) return;
     // ABI 27 used this broad status for all backup-integrity failures. Keep it
     // readable for mixed-version diagnostics; ABI 28 providers emit the exact
     // identities above.
     if (status == .backup_integrity) return error.BackupArtifactIntegrityMismatch;
-    inline for (mappings) |mapping| {
-        if (status == mapping.status) return mapping.err;
-    }
-    return error.StorageKernelFailure;
+    return registeredError(status) orelse error.StorageKernelFailure;
 }
 
 /// Build the wire identity for a provider error. Declared errors retain their
@@ -1367,11 +1384,7 @@ pub const CallbackErrorRelay = struct {
 };
 
 fn hasRegisteredIdentity(status: abi.Status) bool {
-    @setEvalBranchQuota(100000);
-    inline for (mappings) |mapping| {
-        if (status == mapping.status) return true;
-    }
-    return false;
+    return registeredError(status) != null;
 }
 
 pub fn validateForTest() !void {
@@ -1385,6 +1398,11 @@ pub fn validateForTest() !void {
     }
     try std.testing.expectEqual(abi.Status.internal, statusFromError(error.UnregisteredKernelError));
     try std.testing.expectError(error.StorageKernelFailure, statusToError(.internal));
+    try statusToError(.ok);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, statusToError(.backup_integrity));
+    for ([_]abi.Status{ .ok, .internal, .backup_integrity }) |sentinel| {
+        try std.testing.expect(!hasRegisteredIdentity(sentinel));
+    }
 
     // Adding a Status without adding its inverse mapping must break this test.
     // The three exceptions are protocol sentinels rather than domain-error

@@ -9293,17 +9293,36 @@ def test_reader_grant_reconciles_only_the_original_transition(monkeypatch, case)
     )
 
 
-def _managed_read_after_election(cluster, connection, query, *args):
-    """Retry one complete buffered read on an idle precommit refusal only."""
+def _managed_select(connection, statement, *args, **kwargs):
+    # A guard against accidentally routing a write through the fixture's
+    # read path. These are fixed SQL templates with separately bound values.
+    if not statement.startswith(
+        ("SELECT ", "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT ")
+    ) or re.search(r";|\b(?:INTO|UPDATE|DELETE|INSERT|MERGE|CALL)\b", statement, re.I):
+        raise ValueError("expected one buffered SELECT or its plan")
+    return connection.execute(statement, *args, **kwargs)
+
+
+def _managed_buffered_read(
+    cluster, connection, query, *args, after_election=False, **kwargs
+):
+    """Run a single positive buffered read, never a sequence of assertions."""
     psycopg = pytest.importorskip("psycopg")
+    idle = psycopg.pq.TransactionStatus.IDLE
+    # A command can leave a transaction idle. Check both sides of the call.
+    if not connection.autocommit or connection.info.transaction_status != idle:
+        return query(*args, **kwargs)
     offsets = _managed_log_offsets(cluster)
     started = time.monotonic()
-    deadline = started + 30
+    # Independent owners can still be electing after the first route is
+    # available. Outside that drill, allow only two short retries.
+    deadline = started + (30 if after_election else 20)
+    limit = 30 if after_election else 3
     attempts = 0
     while True:
         attempts += 1
         try:
-            result = query(*args)
+            result = query(*args, **kwargs)
         except psycopg.errors.QueryCanceled as exc:
             # Preserve bounded diagnostics before teardown detaches the volume.
             exc.add_note(
@@ -9314,9 +9333,14 @@ def _managed_read_after_election(cluster, connection, query, *args):
         except psycopg.errors.TooManyConnections as exc:
             if not _idle_managed_read_refusal(connection, exc):
                 raise
-            if time.monotonic() + 1 < deadline:
-                time.sleep(1)
-                if time.monotonic() < deadline:
+            delay = 1 if after_election else 0.25 * attempts
+            if attempts < limit and time.monotonic() + delay < deadline:
+                time.sleep(delay)
+                if (
+                    time.monotonic() < deadline
+                    and connection.autocommit
+                    and connection.info.transaction_status == idle
+                ):
                     continue
             exc.add_note(
                 f"{query.__name__} failed after {attempts} attempts in "
@@ -9324,11 +9348,17 @@ def _managed_read_after_election(cluster, connection, query, *args):
             )
             raise
         if attempts > 1:
-            print(f"Post-election read {query.__name__} took {attempts} attempts")
+            print(
+                f"Managed read {query.__name__} took {attempts} attempts "
+                f"({after_election=}), diagnostics={_managed_error_classes(offsets)}"
+            )
         return result
 
 
-def test_managed_post_election_retries_only_one_idle_refused_read(monkeypatch):
+@pytest.mark.parametrize("after_election", [False, True])
+def test_managed_buffered_read_retries_only_one_idle_refused_statement(
+    monkeypatch, after_election
+):
     psycopg = pytest.importorskip("psycopg")
     cluster = Mock(metadata_log_paths=(), data_log_paths=())
     conn = Mock(autocommit=True)
@@ -9356,14 +9386,23 @@ def test_managed_post_election_retries_only_one_idle_refused_read(monkeypatch):
     monkeypatch.setattr(time, "monotonic", lambda: now)
     monkeypatch.setattr(time, "sleep", advance)
 
-    def read(param):
-        return conn.execute(param)
+    def read(param, *, prepare=True):
+        return conn.execute("SELECT %s", (param,), prepare=prepare)
+
+    def run(query, *args, **kwargs):
+        return _managed_buffered_read(
+            cluster, conn, query, *args, after_election=after_election, **kwargs
+        )
 
     conn.execute.side_effect = [None, Refused(), []]
-    assert _managed_read_after_election(cluster, conn, read, 1) is None
-    assert _managed_read_after_election(cluster, conn, read, 2) == []
-    assert conn.execute.call_args_list == [call(1), call(2), call(2)]
-    assert now == 1
+    assert run(read, 1) is None
+    assert run(read, 2, prepare=False) == []
+    assert conn.execute.call_args_list == [
+        call("SELECT %s", (1,), prepare=True),
+        call("SELECT %s", (2,), prepare=False),
+        call("SELECT %s", (2,), prepare=False),
+    ]
+    assert now == (1 if after_election else 0.25)
 
     for error in (
         Refused(primary="SQL execution capacity is temporarily exhausted."),
@@ -9381,9 +9420,16 @@ def test_managed_post_election_retries_only_one_idle_refused_read(monkeypatch):
         conn.execute.reset_mock()
         conn.execute.side_effect = [error, []]
         with pytest.raises(type(error)) as caught:
-            _managed_read_after_election(cluster, conn, read, 3)
+            run(read, 3)
         assert caught.value is error
-        conn.execute.assert_called_once_with(3)
+        conn.execute.assert_called_once_with("SELECT %s", (3,), prepare=True)
+
+    # A grant can disappear during the wait. The new denial must surface.
+    conn.execute.reset_mock()
+    conn.execute.side_effect = [Refused(), psycopg.errors.InsufficientPrivilege(), []]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        run(read, 3)
+    assert conn.execute.call_count == 2
 
     for autocommit, status in (
         (False, psycopg.pq.TransactionStatus.IDLE),
@@ -9394,10 +9440,35 @@ def test_managed_post_election_retries_only_one_idle_refused_read(monkeypatch):
         conn.execute.reset_mock()
         conn.execute.side_effect = [Refused(), []]
         with pytest.raises(Refused):
-            _managed_read_after_election(cluster, conn, read, 4)
-        conn.execute.assert_called_once_with(4)
+            run(read, 4)
+        conn.execute.assert_called_once_with("SELECT %s", (4,), prepare=True)
+
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
+
+    def leaves_transaction():
+        conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+        raise Refused()
+
+    closed = Mock(__name__="leaves_transaction", side_effect=leaves_transaction)
+    with pytest.raises(Refused):
+        run(closed)
+    closed.assert_called_once_with()
+
+    def enters_transaction():
+        conn.info.transaction_status = psycopg.pq.TransactionStatus.INERROR
+        raise Refused()
+
+    aborted = Mock(__name__="enters_transaction", side_effect=enters_transaction)
+    with pytest.raises(Refused):
+        run(aborted)
+    aborted.assert_called_once_with()
 
     conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+    conn.execute.reset_mock()
+    conn.execute.side_effect = Refused()
+    with pytest.raises(Refused, match="failed after"):
+        run(read, 5)
+    assert conn.execute.call_count == (30 if after_election else 3)
 
     def slow_read():
         advance(15)
@@ -9405,8 +9476,74 @@ def test_managed_post_election_retries_only_one_idle_refused_read(monkeypatch):
 
     delayed = Mock(__name__="slow_read", side_effect=slow_read)
     with pytest.raises(Refused):
-        _managed_read_after_election(cluster, conn, delayed)
+        run(delayed)
     assert delayed.call_count == 2
+
+    # A process pause during backoff does not renew the retry budget.
+    monkeypatch.setattr(time, "sleep", lambda delay: advance(31))
+    conn.execute.reset_mock()
+    conn.execute.side_effect = [Refused(), []]
+    with pytest.raises(Refused):
+        run(read, 6)
+    conn.execute.assert_called_once_with("SELECT %s", (6,), prepare=True)
+
+
+def test_managed_buffered_select_preserves_plans_and_rejects_mutations(
+    monkeypatch, tmp_path, capsys
+):
+    psycopg = pytest.importorskip("psycopg")
+    monkeypatch.setattr(time, "sleep", Mock())
+    log = tmp_path / "managed.log"
+    log.write_text("managed_read_failure stage=owner class=OldError\n")
+    cluster = Mock(metadata_log_paths=(), data_log_paths=(log,))
+    conn = Mock(autocommit=True)
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+
+    class Refused(psycopg.errors.TooManyConnections):
+        diag = Mock(
+            message_primary="A consistent SQL statement read is temporarily unavailable.",
+            message_detail='{"retryable":true}',
+        )
+
+    sql = (
+        "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT r.notes "
+        "FROM range_records r JOIN range_counts c ON r.visits = c.visits WHERE c.id = %s"
+    )
+    params = ("private-query-parameter",)
+    result = Mock()
+
+    def execute(*args, **kwargs):
+        if conn.execute.call_count == 1:
+            with log.open("a") as trace:
+                trace.write(
+                    "managed_read_failure stage=owner class=NotLeader private-field\n"
+                )
+            raise Refused()
+        return result
+
+    conn.execute.side_effect = execute
+    assert (
+        _managed_buffered_read(
+            cluster, conn, _managed_select, conn, sql, params, prepare=True
+        )
+        is result
+    )
+    assert conn.execute.call_args_list == [call(sql, params, prepare=True)] * 2
+    trace = capsys.readouterr().out
+    assert "managed_read_failure stage=owner class=NotLeader" in trace
+    assert "OldError" not in trace and "private" not in trace and sql not in trace
+    conn.execute.reset_mock()
+    for statement in (
+        "BEGIN",
+        "SELECT 1; DELETE FROM range_records",
+        "SELECT * INTO copied FROM range_records",
+        "SELECT * FROM range_records FOR UPDATE",
+        "WITH d AS (DELETE FROM range_records RETURNING *) SELECT * FROM d",
+        "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) DELETE FROM range_records",
+    ):
+        with pytest.raises(ValueError, match="expected one buffered SELECT"):
+            _managed_select(conn, statement)
+    conn.execute.assert_not_called()
 
 
 def test_clustered_managed_relational_range_reads(
@@ -9749,6 +9886,20 @@ def test_clustered_managed_relational_range_reads(
         )
 
     with connect(reader) as reads, ExitStack() as refreshed:
+        # Opt in at the positive assertion, so the same prepared function
+        # remains single-shot when used to prove a denial or measure latency.
+        # Resolve reads on every call: the load drill refreshes the session.
+        after_election = False
+
+        def read_mixed(query, *args, **kwargs):
+            return _managed_buffered_read(
+                cluster, reads, query, *args, after_election=after_election, **kwargs
+            )
+
+        def read_select(statement, *args, **kwargs):
+            # Only the fixture's single buffered SELECTs and their plans.
+            # Never route cursors, updates or grant changes through this path.
+            return read_mixed(_managed_select, reads, statement, *args, **kwargs)
 
         def joined_rows():
             return reads.execute(
@@ -9761,7 +9912,7 @@ def test_clustered_managed_relational_range_reads(
             joined_rows()
         change_grant(3, grant=True)
         expected_join = [("0-lower", 13), ("z-upper", 15)]
-        assert joined_rows() == expected_join
+        assert read_mixed(joined_rows) == expected_join
         change_grant(3, grant=False)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_rows()
@@ -9873,10 +10024,7 @@ def test_clustered_managed_relational_range_reads(
             assert work["projected_bytes"] > 0 and work["owner_pages"] >= 2
             return True
 
-        def read_once(query, *args):
-            return query(*args)
-
-        def check_private_keys(read_mixed=read_once):
+        def check_private_keys():
             for query in (private_in, private_or, private_guarded_or):
                 assert read_mixed(query, rows[0][0], rows[-1][0]) == [
                     (rows[0][0], rows[0][2]),
@@ -10071,7 +10219,7 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
-        def check_nested_reads(read_mixed=read_once):
+        def check_nested_reads():
             assert read_mixed(conditional_private_count, 3) == [(1,)]
             assert read_mixed(conditional_private_count, 100) == [(0,)]
             assert read_mixed(filtered_private_count, 3) == [(1,)]
@@ -10125,14 +10273,14 @@ def test_clustered_managed_relational_range_reads(
                     query()
 
         check_bare_denied()
-        assert public_rows() == [("z-upper", 5)]
+        assert read_mixed(public_rows) == [("z-upper", 5)]
         # A nonshared protected column is never a NATURAL key. The reader
         # has neither decrypt role at this point.
-        assert reads.execute(
+        assert read_select(
             "SELECT c.id, r._id FROM range_counts c NATURAL JOIN range_records r",
             prepare=True,
         ).fetchall() == [("three", "0-lower")]
-        assert reads.execute(
+        assert read_select(
             "SELECT visits AS notes FROM range_records ORDER BY notes DESC LIMIT 1",
             prepare=True,
         ).fetchall() == [(5,)]
@@ -10146,15 +10294,15 @@ def test_clustered_managed_relational_range_reads(
         change_grant(2, grant=True)
         check_nested_reads()
         for key, visits, notes in rows:
-            assert private_point(key, visits) == [(notes,)]
-            assert private_point(key, visits + 1) == []
-        assert private_rows() == rows
+            assert read_mixed(private_point, key, visits) == [(notes,)]
+            assert read_mixed(private_point, key, visits + 1) == []
+        assert read_mixed(private_rows) == rows
         check_private_keys()
         grouped = sorted((row[2].hex(), 1) for row in (rows[0], rows[-1]))
-        assert protected_cast_group() == grouped
-        assert protected_cast_group(5) == [(rows[-1][2].hex(), 1)]
-        assert explain_sparse()
-        (raw,) = reads.execute(
+        assert read_mixed(protected_cast_group) == grouped
+        assert read_mixed(protected_cast_group, 5) == [(rows[-1][2].hex(), 1)]
+        assert read_mixed(explain_sparse)
+        (raw,) = read_select(
             "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT notes FROM range_records "
             "WHERE _id IN (%s, %s, %s)",
             (rows[0][0], rows[-1][0], rows[-1][0]),
@@ -10169,7 +10317,7 @@ def test_clustered_managed_relational_range_reads(
         # An exact key fixes its cut during capture. Hits and misses both
         # spend one owner request, but only a hit opens a private cell.
         for key, hits in ((rows[0][0], 1), ("0-absent", 0)):
-            (raw,) = reads.execute(
+            (raw,) = read_select(
                 "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) "
                 "SELECT notes FROM range_records WHERE _id = %s",
                 (key,),
@@ -10186,12 +10334,12 @@ def test_clustered_managed_relational_range_reads(
             assert work["decrypted_cells"] == hits
             assert (work["projected_bytes"] > 0) == bool(hits)
 
-        assert bare_projection() == [("three", rows[0][2])]
+        assert read_mixed(bare_projection) == [("three", rows[0][2])]
         # This native filter is unrelated to the join key. An empty
         # public build needs no remote data page after cut confirmation.
         # Reusing the syntax with a real build must still open the probe.
         for identifier in ("absent", "three", "absent"):
-            hits, work = explain_public_build(identifier)
+            hits, work = read_mixed(explain_public_build, identifier)
             if identifier == "absent":
                 assert hits == 0
                 assert work["owner_pages"] == work["records_examined"] == 0
@@ -10203,7 +10351,7 @@ def test_clustered_managed_relational_range_reads(
         # Its equality class also limits the protected input before any
         # values are revealed. Reusing the plan must rebind this operand.
         for visits, hits in ((3, 1), (97, 0), (3, 1)):
-            (raw,) = reads.execute(
+            (raw,) = read_select(
                 "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT r.notes "
                 "FROM range_counts c JOIN range_records r ON c.visits = r.visits "
                 "WHERE c.visits = %s",
@@ -10215,25 +10363,25 @@ def test_clustered_managed_relational_range_reads(
             (managed,) = [n for n in runtime["nodes"] if n.get("managed_access")]
             assert managed["managed_access"]["public_conditions"] == 1
             assert managed["managed_work"]["decrypted_cells"] == hits
-        assert bare_residual(rows[0][2]) == [("three", "0-lower")]
-        assert bare_residual(b"miss") == [("three", None)]
-        assert bare_filter() == (1,)
+        assert read_mixed(bare_residual, rows[0][2]) == [("three", "0-lower")]
+        assert read_mixed(bare_residual, b"miss") == [("three", None)]
+        assert read_mixed(bare_filter) == (1,)
 
         joined = "FROM range_records r JOIN range_labels l ON r._id = l._id"
         for key, expected in (("0-lower", [(13,)]), (split_key, [])):
             assert (
-                reads.execute(
+                read_select(
                     f"SELECT l.visits {joined} WHERE r._id = %s", (key,), prepare=True
                 ).fetchall()
                 == expected
             )
 
-        assert reads.execute(
+        assert read_select(
             "SELECT visits FROM range_records ORDER BY notes DESC", prepare=True
         ).fetchall() == [
             (v,) for _, v, _ in sorted(rows, key=lambda r: r[2], reverse=True)
         ]
-        assert reads.execute(
+        assert read_select(
             "SELECT notes FROM range_records ORDER BY visits DESC LIMIT 1 OFFSET 1",
             binary=True,
             prepare=True,
@@ -10363,22 +10511,24 @@ def test_clustered_managed_relational_range_reads(
             ).fetchall()
 
         def check_public_candidates():
-            assert aliased_rank(3) == [(rows[-1][2],)]
-            assert aliased_rank(6) == []
+            assert read_mixed(aliased_rank, 3) == [(rows[-1][2],)]
+            assert read_mixed(aliased_rank, 6) == []
             size = len(rows[-1][2])
-            assert read_length(ranked_lengths, 3) == [(size, size, 8 * size)]
-            assert read_length(qualified_length, 3) == [(size,)]
-            assert read_length(qualified_length, 6) == []
-            assert reads.execute(
+            assert read_mixed(read_length, ranked_lengths, 3) == [
+                (size, size, 8 * size)
+            ]
+            assert read_mixed(read_length, qualified_length, 3) == [(size,)]
+            assert read_mixed(read_length, qualified_length, 6) == []
+            assert read_select(
                 "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.notes <> %s "
                 "ORDER BY r.visits DESC LIMIT 1",
                 (3, rows[-1][2]),
                 binary=True,
                 prepare=True,
             ).fetchall() == [(rows[1][2],)]
-            assert late_rank(0) == expected_private[-1:]
-            assert late_rank(6) == []
-            assert reads.execute(
+            assert read_mixed(late_rank, 0) == expected_private[-1:]
+            assert read_mixed(late_rank, 6) == []
+            assert read_select(
                 "SELECT _id, notes FROM range_records WHERE visits >= %s "
                 "ORDER BY visits DESC LIMIT 1 OFFSET 1",
                 (3,),
@@ -10470,7 +10620,7 @@ def test_clustered_managed_relational_range_reads(
                 ),
             ):
                 try:
-                    (raw,) = reads.execute(
+                    (raw,) = read_select(
                         "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + query,
                         arguments,
                         prepare=True,
@@ -10497,7 +10647,7 @@ def test_clustered_managed_relational_range_reads(
                     assert work["owner_pages"] > 1, query
                 else:
                     assert work["public_scores"] == 0, query
-            assert reads.execute(
+            assert read_select(
                 "SELECT _id, notes FROM range_records WHERE visits >= %s "
                 "AND notes <> %s ORDER BY visits DESC LIMIT 1",
                 (3, rows[-1][2]),
@@ -10657,7 +10807,7 @@ def test_clustered_managed_relational_range_reads(
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     mapped_label(key, link_rows[0][2])
 
-        def check_links(read_mixed):
+        def check_links():
             assert read_mixed(lambda: composite_link(rows[0][0], link_rows[0][2])) == []
             assert read_mixed(lambda: composite_link(split_key, identity_link[2])) == [
                 (split_key, rows[1][2])
@@ -10704,13 +10854,13 @@ def test_clustered_managed_relational_range_reads(
             optional_mixed_chain(split_key)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             shared_native_key(split_key)
-        assert mixed_rows() == expected_mixed
+        assert read_mixed(mixed_rows) == expected_mixed
         check_public_candidates()
-        assert wrapped_mixed_sum(rows[0][2], 0) == (10,)
-        assert wrapped_mixed_sum(rows[-1][2], 0) == (12,)
-        assert wrapped_mixed_sum(rows[-1][2], 12) == (1,)
+        assert read_mixed(wrapped_mixed_sum, rows[0][2], 0) == (10,)
+        assert read_mixed(wrapped_mixed_sum, rows[-1][2], 0) == (12,)
+        assert read_mixed(wrapped_mixed_sum, rows[-1][2], 12) == (1,)
         for (key, _, notes), score in zip((rows[0], rows[-1]), (9, 11), strict=True):
-            assert reads.execute(
+            assert read_select(
                 "SELECT n.score, r.notes FROM range_native n "
                 "LEFT JOIN range_records r ON n.id = r._id WHERE n.id = %s",
                 (key,),
@@ -10719,10 +10869,10 @@ def test_clustered_managed_relational_range_reads(
             ).fetchall() == [(score, notes)]
         # Rebind the managed range on each shard without filtering away
         # the preserved native rows when no private cell qualifies.
-        assert mixed_point(rows[0][0], 3) == [(9, rows[0][2]), (11, None)]
-        assert mixed_point(rows[-1][0], 5) == [(9, None), (11, rows[-1][2])]
-        assert mixed_point(rows[-1][0], 6) == [(9, None), (11, None)]
-        assert joined_private() == expected_private
+        assert read_mixed(mixed_point, rows[0][0], 3) == [(9, rows[0][2]), (11, None)]
+        assert read_mixed(mixed_point, rows[-1][0], 5) == [(9, None), (11, rows[-1][2])]
+        assert read_mixed(mixed_point, rows[-1][0], 6) == [(9, None), (11, None)]
+        assert read_mixed(joined_private) == expected_private
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
 
@@ -11613,17 +11763,17 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchone()
 
-        def check_distinct(read_mixed=read_once):
+        def check_distinct():
             offsets = _managed_log_offsets(cluster)
             try:
-                check_distinct_results(read_mixed)
+                check_distinct_results()
             except psycopg.InternalError as exc:
                 exc.add_note(
                     f"managed SQL diagnostics={_managed_error_classes(offsets)}"
                 )
                 raise
 
-        def check_distinct_results(read_mixed):
+        def check_distinct_results():
             # With decryption authorized, both the native and managed
             # columns participate in standard SQL ambiguity checks.
             for query in (ambiguous_key, ambiguous_private):
@@ -11932,7 +12082,7 @@ def test_clustered_managed_relational_range_reads(
                 ).fetchall()
             )
 
-        def check_computed_keys(read_mixed=read_once):
+        def check_computed_keys():
             assert read_mixed(computed_matches) == expected_matches
             assert read_mixed(computed_outer_pairs) == [
                 (left, None if left == "label-only" else right)
@@ -12025,7 +12175,7 @@ def test_clustered_managed_relational_range_reads(
                 ).fetchall()
             )
 
-        def check_mixed_outer(extra_keys=(), read_mixed=read_once):
+        def check_mixed_outer(extra_keys=()):
             unmatched = [("0-lower", None), ("y-duplicate", None), ("z-upper", None)]
             unmatched.extend((key, None) for key in extra_keys)
             assert read_mixed(mixed_outer) == sorted([*unmatched, ("label-only", 9)])
@@ -12063,7 +12213,7 @@ def test_clustered_managed_relational_range_reads(
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
-        assert public_star() == [(13,), (15,)]
+        assert read_mixed(public_star) == [(13,), (15,)]
         for query in (
             matched_ids,
             computed_matches,
@@ -12177,56 +12327,64 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[-1][0], rows[0][0])
         change_grant(4, grant=True)
-        assert bounded_labels(rows[0][0]) == [(*expected_private[0], label_marker)]
-        assert bounded_labels(split_key) == [(split_key, rows[1][2], None)]
-        assert bounded_labels(rows[-1][0]) == [(*expected_private[1], rows[0][2])]
-        assert label_interval(rows[0][0], rows[-1][0]) == [
+        assert read_mixed(bounded_labels, rows[0][0]) == [
+            (*expected_private[0], label_marker)
+        ]
+        assert read_mixed(bounded_labels, split_key) == [(split_key, rows[1][2], None)]
+        assert read_mixed(bounded_labels, rows[-1][0]) == [
+            (*expected_private[1], rows[0][2])
+        ]
+        assert read_mixed(label_interval, rows[0][0], rows[-1][0]) == [
             (rows[0][0], rows[0][2], None),
             (split_key, rows[1][2], None),
             (*expected_private[1], rows[0][2]),
         ]
         # An empty right-hand interval may still have a preserved left row.
-        assert label_interval(split_key, split_key) == [(split_key, rows[1][2], None)]
-        assert native_interval(rows[0][0], split_key) == [(9, label_marker)]
-        assert native_interval(split_key, "zz") == [(11, rows[0][2])]
-        assert native_prefix("0", "0!-%") == [(9, label_marker)]
-        assert native_prefix("z", "z-__per") == [(11, rows[0][2])]
-        assert native_prefix("", "z-!%") == [(9, None), (11, None)]
-        assert native_prefix("", "0%") == [(9, label_marker), (11, None)]
-        assert native_prefix("missing", "%") == []
-        assert native_slice() == [(9, 13)]
-        assert native_slice("z-", "z") == [(11, 15)]
-        assert native_slice("0-", "0-") == [(9, None)]
-        assert native_slice("0", "0") == []
-        assert native_slice(None, "0") == []
-        assert native_guarded(rows[-1][0], rows[0][0]) == [(9,), (11,)]
+        assert read_mixed(label_interval, split_key, split_key) == [
+            (split_key, rows[1][2], None)
+        ]
+        assert read_mixed(native_interval, rows[0][0], split_key) == [(9, label_marker)]
+        assert read_mixed(native_interval, split_key, "zz") == [(11, rows[0][2])]
+        assert read_mixed(native_prefix, "0", "0!-%") == [(9, label_marker)]
+        assert read_mixed(native_prefix, "z", "z-__per") == [(11, rows[0][2])]
+        assert read_mixed(native_prefix, "", "z-!%") == [(9, None), (11, None)]
+        assert read_mixed(native_prefix, "", "0%") == [(9, label_marker), (11, None)]
+        assert read_mixed(native_prefix, "missing", "%") == []
+        assert read_mixed(native_slice) == [(9, 13)]
+        assert read_mixed(native_slice, "z-", "z") == [(11, 15)]
+        assert read_mixed(native_slice, "0-", "0-") == [(9, None)]
+        assert read_mixed(native_slice, "0", "0") == []
+        assert read_mixed(native_slice, None, "0") == []
+        assert read_mixed(native_guarded, rows[-1][0], rows[0][0]) == [(9,), (11,)]
         # Reversing the keys leaves the span unchanged but rejects both rows.
-        assert native_guarded(rows[0][0], rows[-1][0]) == []
-        assert native_guarded(rows[-1][0], rows[-1][0]) == [(11,)]
-        assert native_guarded(None, rows[0][0]) == [(9,)]
-        assert native_guarded("!", "zz") == []
+        assert read_mixed(native_guarded, rows[0][0], rows[-1][0]) == []
+        assert read_mixed(native_guarded, rows[-1][0], rows[-1][0]) == [(11,)]
+        assert read_mixed(native_guarded, None, rows[0][0]) == [(9,)]
+        assert read_mixed(native_guarded, "!", "zz") == []
         expected_digests = [
             (9, hashlib.sha256(label_marker).digest()),
             (11, hashlib.sha256(rows[0][2]).digest()),
         ]
         for lookup in digest_reads:
-            assert lookup(rows[-1][0], rows[0][0]) == expected_digests
-            assert lookup(rows[-1][0], rows[-1][0]) == expected_digests[1:]
+            assert read_mixed(lookup, rows[-1][0], rows[0][0]) == expected_digests
+            assert read_mixed(lookup, rows[-1][0], rows[-1][0]) == expected_digests[1:]
             # The bounding interval spans both rows, but neither key is listed.
-            assert lookup("!", "zz") == []
-        assert joined_private(both=True) == [
+            assert read_mixed(lookup, "!", "zz") == []
+        assert read_mixed(joined_private, both=True) == [
             (*expected_private[0], label_marker),
             (*expected_private[1], rows[0][2]),
         ]
-        assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
-        assert mixed_chain(split_key) == []
-        assert mixed_chain(rows[-1][0]) == [(11, rows[-1][2], rows[0][2])]
-        assert optional_mixed_chain(rows[0][0]) == [(9, rows[0][2], 13)]
-        assert optional_mixed_chain(split_key) == []
-        assert optional_mixed_chain(rows[-1][0]) == [(11, rows[-1][2], None)]
-        assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
-        assert shared_native_key(split_key) == []
-        assert shared_native_key(rows[-1][0]) == [(11, rows[-1][2])]
+        assert read_mixed(mixed_chain, rows[0][0]) == [(9, rows[0][2], label_marker)]
+        assert read_mixed(mixed_chain, split_key) == []
+        assert read_mixed(mixed_chain, rows[-1][0]) == [(11, rows[-1][2], rows[0][2])]
+        assert read_mixed(optional_mixed_chain, rows[0][0]) == [(9, rows[0][2], 13)]
+        assert read_mixed(optional_mixed_chain, split_key) == []
+        assert read_mixed(optional_mixed_chain, rows[-1][0]) == [
+            (11, rows[-1][2], None)
+        ]
+        assert read_mixed(shared_native_key, rows[0][0]) == [(9, rows[0][2])]
+        assert read_mixed(shared_native_key, split_key) == []
+        assert read_mixed(shared_native_key, rows[-1][0]) == [(11, rows[-1][2])]
 
         # A decrypt grant does not authorize a read on the mapping table.
         change_grant(6, grant=True)
@@ -12235,34 +12393,37 @@ def test_clustered_managed_relational_range_reads(
         check_link_denied()
         check_composite_denied()
         change_grant(5, grant=True)
-        check_links(read_once)
+        check_links()
         # Both inputs exceed the sparse-key estimate. JSON escaping alone
         # pushes the second one over the owner request limit. Falling back
         # to a private point read would incorrectly return an empty result.
         filter_bytes = 384 * 1024
         large_reference = "x" * filter_bytes
-        assert filtered_link(identity_link[1]) == [(identity_link[2],)]
-        assert filtered_link(large_reference) == []
+        assert read_mixed(filtered_link, identity_link[1]) == [(identity_link[2],)]
+        assert read_mixed(filtered_link, large_reference) == []
         with pytest.raises(psycopg.errors.ProgramLimitExceeded):
             filtered_link("\x01" * filter_bytes)
-        assert filtered_link(identity_link[1]) == [(identity_link[2],)]
+        assert read_mixed(filtered_link, identity_link[1]) == [(identity_link[2],)]
         change_grant(6, grant=False)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             filtered_link(large_reference)
         _managed_sql_check(record_property, "bounded-filtered-point")
         check_link_denied()
         check_composite_denied()
-        assert public_links() == expected_links
-        assert optional_links(rows[0][0]) == [expected_links[0], (11, "0-link", None)]
+        assert read_mixed(public_links) == expected_links
+        assert read_mixed(optional_links, rows[0][0]) == [
+            expected_links[0],
+            (11, "0-link", None),
+        ]
         change_grant(6, grant=True)
-        check_links(read_once)
-        assert hidden_order() == (
+        check_links()
+        assert read_mixed(hidden_order) == (
             expected_private if label_marker > rows[0][2] else expected_private[::-1]
         )
-        assert matched_ids() == expected_matches
+        assert read_mixed(matched_ids) == expected_matches
         # A column grant cannot replace the source table's reader role.
         # Keep the prepared statement open across both catalog changes.
-        assert computed_mixed_outer() == [(9, "label-only"), (11, None)]
+        assert read_mixed(computed_mixed_outer) == [(9, "label-only"), (11, None)]
         change_grant(3, grant=False)
         try:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -12279,31 +12440,33 @@ def test_clustered_managed_relational_range_reads(
         finally:
             change_grant(3, grant=True)
         check_computed_keys()
-        assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
-        assert optional_mixed_chain(rows[-1][0]) == [(11, rows[-1][2], None)]
-        assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
-        assert label_pairs() == expected_pairs
+        assert read_mixed(mixed_chain, rows[0][0]) == [(9, rows[0][2], label_marker)]
+        assert read_mixed(optional_mixed_chain, rows[-1][0]) == [
+            (11, rows[-1][2], None)
+        ]
+        assert read_mixed(shared_native_key, rows[0][0]) == [(9, rows[0][2])]
+        assert read_mixed(label_pairs) == expected_pairs
         check_distinct()
-        assert using_rows() == [(rows[0][2], "0-lower", "z-upper")]
-        assert mixed_using() == [(9, "label-only")]
-        assert public_star() == [(13,), (15,)]
-        assert natural_star() == [(9, "0-lower", 9)]
-        assert qualified_star() == [(9, 9)]
-        assert star_with_explicit_key() == [(9, b"public-code")]
-        assert natural_count() == [(0,)]
-        assert mixed_natural() == [(9, "label-only", b"public-code")]
-        assert sorted(mixed_natural_hidden()) == [
+        assert read_mixed(using_rows) == [(rows[0][2], "0-lower", "z-upper")]
+        assert read_mixed(mixed_using) == [(9, "label-only")]
+        assert read_mixed(public_star) == [(13,), (15,)]
+        assert read_mixed(natural_star) == [(9, "0-lower", 9)]
+        assert read_mixed(qualified_star) == [(9, 9)]
+        assert read_mixed(star_with_explicit_key) == [(9, b"public-code")]
+        assert read_mixed(natural_count) == [(0,)]
+        assert read_mixed(mixed_natural) == [(9, "label-only", b"public-code")]
+        assert sorted(read_mixed(mixed_natural_hidden)) == [
             ("0-lower", None),
             ("label-only", 9),
             ("y-duplicate", None),
             ("z-upper", None),
         ]
         check_mixed_outer()
-        assert mixed_key_rows() == [(9, "label-only")]
-        assert mixed_key_rows(composite=True) == [(9, "label-only")]
+        assert read_mixed(mixed_key_rows) == [(9, "label-only")]
+        assert read_mixed(mixed_key_rows, composite=True) == [(9, "label-only")]
         # The only equal protected pair has different public IDs.
         assert (
-            reads.execute(hidden_keys + " AND l._id = r._id", prepare=True).fetchall()
+            read_select(hidden_keys + " AND l._id = r._id", prepare=True).fetchall()
             == []
         )
         with (
@@ -12320,9 +12483,9 @@ def test_clustered_managed_relational_range_reads(
                 "SELECT DISTINCT ON (notes) visits FROM range_labels ORDER BY notes"
             )
         for analyze in (False, True):
-            explain_mixed(analyze)
+            read_mixed(explain_mixed, analyze)
         change_grant(4, grant=False)
-        assert public_links() == expected_links
+        assert read_mixed(public_links) == expected_links
         check_link_denied()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             optional_links(split_key)
@@ -12345,7 +12508,7 @@ def test_clustered_managed_relational_range_reads(
             mixed_key_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_key_rows(composite=True)
-        assert public_star() == [(13,), (15,)]
+        assert read_mixed(public_star) == [(13,), (15,)]
         for query in (
             matched_ids,
             computed_matches,
@@ -12441,15 +12604,15 @@ def test_clustered_managed_relational_range_reads(
             hidden_order()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private(both=True)
-        assert joined_private() == expected_private
-        assert payload_only() == [(data,) for _, _, data in rows]
+        assert read_mixed(joined_private) == expected_private
+        assert read_mixed(payload_only) == [(data,) for _, _, data in rows]
         wrong_password = secrets.token_hex(24)
         with pytest.raises(psycopg.Error) as rejected:
             packet_only(wrong_password)
         assert rejected.value.sqlstate == "39000"
         assert wrong_password not in str(rejected.value)
-        assert packet_only() == [(pgp_bytes,)]
-        assert open_packet(encrypt_packet()) == rows[0][2]
+        assert read_mixed(packet_only) == [(pgp_bytes,)]
+        assert open_packet(read_mixed(encrypt_packet)) == rows[0][2]
 
         # A decrypt grant permits streaming, but does not make protected
         # cells eligible for a held cursor's materialized result.
@@ -12474,24 +12637,24 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 cursor.execute("FETCH ALL FROM held_public")
             change_grant(0, grant=True)
-        assert private_rows() == rows
+        assert read_mixed(private_rows) == rows
 
         # The exclusive bound at the start of the upper shard skips it.
         bounded = (
             "SELECT _id, visits, notes FROM range_records "
             "WHERE _id >= %s AND _id <= %s AND _id < %s"
         )
-        assert reads.execute(
+        assert read_select(
             bounded, ("0-lower", split_key, split_key), prepare=True
         ).fetchall() == [rows[0]]
         assert (
-            reads.execute(
+            read_select(
                 bounded, (split_key, "z-upper", "z-upperx"), prepare=True
             ).fetchall()
             == rows[1:]
         )
         assert (
-            reads.execute(
+            read_select(
                 bounded, (split_key, "z-upper", split_key), prepare=True
             ).fetchall()
             == []
@@ -12507,12 +12670,12 @@ def test_clustered_managed_relational_range_reads(
             (split_key, split_key, []),
         ):
             assert (
-                reads.execute(reversed_bounds, (lower, upper), prepare=True).fetchall()
+                read_select(reversed_bounds, (lower, upper), prepare=True).fetchall()
                 == expected
             )
 
         for key in ("0-lower", split_key, "z-upper", "missing", None):
-            assert reads.execute(
+            assert read_select(
                 "SELECT _id, visits, notes FROM range_records "
                 "WHERE _id IS NOT DISTINCT FROM %s",
                 (key,),
@@ -12530,7 +12693,7 @@ def test_clustered_managed_relational_range_reads(
                 f"WHERE {predicate} ORDER BY _id"
             )
             for prefix in ("0-", split_key, "z-", "missing", ""):
-                assert reads.execute(
+                assert read_select(
                     prefix_query, (prefix,), prepare=True
                 ).fetchall() == [row for row in rows if row[0].startswith(prefix)]
 
@@ -12550,7 +12713,7 @@ def test_clustered_managed_relational_range_reads(
                 )
 
             for prefix in ("", "0", "0-", part(split_key), "z-", "missing"):
-                assert reads.execute(query, (prefix,), prepare=True).fetchall() == [
+                assert read_select(query, (prefix,), prepare=True).fetchall() == [
                     row for row in rows if part(row[0]) == prefix
                 ]
 
@@ -12566,7 +12729,7 @@ def test_clustered_managed_relational_range_reads(
                     ("0-lower", "z-upper"),
                     ("z-", "z-"),
                 ):
-                    assert reads.execute(
+                    assert read_select(
                         window, (lower, upper), prepare=True
                     ).fetchall() == [
                         row for row in rows if lower < part(row[0]) <= upper
@@ -12581,7 +12744,7 @@ def test_clustered_managed_relational_range_reads(
                 (part(split_key), part(split_key)),
                 ("missing", "other"),
             ):
-                assert reads.execute(alternatives, parts, prepare=True).fetchall() == [
+                assert read_select(alternatives, parts, prepare=True).fetchall() == [
                     row for row in rows if part(row[0]) in parts
                 ]
 
@@ -12597,7 +12760,7 @@ def test_clustered_managed_relational_range_reads(
             ("ILIKE", "Z-%", rows[-1:]),
         ):
             assert (
-                reads.execute(
+                read_select(
                     f"SELECT _id, visits, notes FROM range_records WHERE _id {operator} %s ORDER BY _id",
                     (pattern,),
                     prepare=True,
@@ -12614,7 +12777,7 @@ def test_clustered_managed_relational_range_reads(
             ("missing!", None, []),
         ):
             assert (
-                reads.execute(
+                read_select(
                     "SELECT _id, visits, notes FROM range_records "
                     "WHERE _id LIKE %s ESCAPE %s ORDER BY _id",
                     (pattern, escape),
@@ -12967,9 +13130,9 @@ def test_clustered_managed_relational_range_reads(
                 with reads.cursor(binary=True) as cursor:
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         next(cursor.stream(load_query, binary=True))
-                assert public_rows() == [("z-upper", 5)]
+                assert read_mixed(public_rows) == [("z-upper", 5)]
                 change_grant(2, grant=True)
-                assert private_rows() == rows
+                assert read_mixed(private_rows) == rows
             if wide_join:
                 change_grant(4, grant=True)
 
@@ -12993,10 +13156,10 @@ def test_clustered_managed_relational_range_reads(
                 # own row can match it, including after leader replacement.
                 expected_pairs.extend((key, key) for key in extra_keys)
                 expected_pairs.sort()
-                assert label_pairs() == expected_pairs
+                assert read_mixed(label_pairs) == expected_pairs
                 check_mixed_outer(extra_keys)
-                assert full_residual() == expected_full
-                assert wide_outer() == expected_outer
+                assert read_mixed(full_residual) == expected_full
+                assert read_mixed(wide_outer) == expected_outer
 
                 def wide_ordered():
                     return reads.execute(
@@ -13021,7 +13184,7 @@ def test_clustered_managed_relational_range_reads(
                         (load_key(1), None),
                     ]
                 )
-                assert wide_ordered() == expected_top
+                assert read_mixed(wide_ordered) == expected_top
                 # Observe the private query directory while the server owns
                 # the unlinked files. A clean directory afterward is also
                 # possible when execution stays entirely in memory.
@@ -13071,11 +13234,11 @@ def test_clustered_managed_relational_range_reads(
                     if dense_join
                     else [(1, -load_rows), (load_rows - 1, -1)]
                 )
-                assert wide_partition() == expected_partition
-                assert wide_conditional() == expected_conditional
+                assert read_mixed(wide_partition) == expected_partition
+                assert read_mixed(wide_conditional) == expected_conditional
                 assert not list(spill_root.iterdir())
                 expected_groups = [(1, -i) for i in range(load_rows, 0, -1)]
-                assert sorted(wide_groups()) == expected_groups
+                assert sorted(read_mixed(wide_groups)) == expected_groups
                 assert not list(spill_root.iterdir())
                 if repetitions:
                     # The observed run warms the prepared statement. Time only
@@ -13147,7 +13310,7 @@ def test_clustered_managed_relational_range_reads(
             assert expired_page.status_code == 409, expired_page.text
             expired = retained({"close": abandoned})
             assert expired.status_code == 409, expired.text
-            assert private_rows() == rows
+            assert read_mixed(private_rows) == rows
 
             # The cancellation and revocation drills advanced the publication
             # revision. Sign the election probes against the current routes,
@@ -13180,43 +13343,40 @@ def test_clustered_managed_relational_range_reads(
         # Records, labels and native scores have independent elections. Each
         # positive query opens a new read, even on a warmed prepared plan.
         # Never repeat the surrounding assertions, grants or denial probes.
-        def read_after_election(query, *args):
-            return _managed_read_after_election(cluster, reads, query, *args)
+        after_election = True
 
-        assert read_after_election(public_rows) == [("z-upper", 5)]
-        assert read_after_election(private_rows) == rows
-        assert read_after_election(mixed_rows) == expected_mixed
-        assert read_after_election(lambda: late_rank(0)) == expected_private[-1:]
-        assert read_after_election(lambda: aliased_rank(3)) == [(rows[-1][2],)]
-        assert read_after_election(joined_private) == expected_private
-        assert read_after_election(joined_rows) == expected_join
-        check_private_keys(read_mixed=read_after_election)
-        check_nested_reads(read_mixed=read_after_election)
-        assert read_after_election(protected_cast_group) == grouped
-        assert read_after_election(explain_sparse)
+        assert read_mixed(public_rows) == [("z-upper", 5)]
+        assert read_mixed(private_rows) == rows
+        assert read_mixed(mixed_rows) == expected_mixed
+        assert read_mixed(late_rank, 0) == expected_private[-1:]
+        assert read_mixed(aliased_rank, 3) == [(rows[-1][2],)]
+        assert read_mixed(joined_private) == expected_private
+        assert read_mixed(joined_rows) == expected_join
+        check_private_keys()
+        check_nested_reads()
+        assert read_mixed(protected_cast_group) == grouped
+        assert read_mixed(explain_sparse)
         change_grant(4, grant=True)
-        check_links(read_after_election)
-        assert read_after_election(native_slice) == [(9, 13)]
-        assert read_after_election(matched_ids) == expected_matches
-        check_computed_keys(read_mixed=read_after_election)
-        assert read_after_election(label_pairs) == expected_pairs
-        check_distinct(read_mixed=read_after_election)
-        check_mixed_outer(
-            extra_keys if wide_join else (), read_mixed=read_after_election
-        )
+        check_links()
+        assert read_mixed(native_slice) == [(9, 13)]
+        assert read_mixed(matched_ids) == expected_matches
+        check_computed_keys()
+        assert read_mixed(label_pairs) == expected_pairs
+        check_distinct()
+        check_mixed_outer(extra_keys if wide_join else ())
         if wide_join:
             # Each aggregate opens its own consistent read, even when a
             # preceding prepared query succeeded on the same connection.
-            assert read_after_election(wide_outer) == expected_outer
-            assert read_after_election(wide_ordered) == expected_top
-            assert sorted(read_after_election(wide_groups)) == expected_groups
-            assert read_after_election(wide_partition) == expected_partition
-            assert read_after_election(wide_conditional) == expected_conditional
+            assert read_mixed(wide_outer) == expected_outer
+            assert read_mixed(wide_ordered) == expected_top
+            assert sorted(read_mixed(wide_groups)) == expected_groups
+            assert read_mixed(wide_partition) == expected_partition
+            assert read_mixed(wide_conditional) == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
         change_grant(2, grant=False)
         check_link_denied()
         check_composite_denied()
-        assert read_after_election(public_links) == expected_links
+        assert read_mixed(public_links) == expected_links
         _managed_sql_check(record_property, "mixed-mapping-grants")
         _managed_sql_check(record_property, "composite-mapping-grants")
         check_bare_denied()
@@ -13225,7 +13385,7 @@ def test_clustered_managed_relational_range_reads(
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 explain_mixed(analyze)
-        assert read_after_election(label_pairs) == expected_pairs
+        assert read_mixed(label_pairs) == expected_pairs
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             ambiguous_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -13284,12 +13444,12 @@ def test_clustered_managed_relational_range_reads(
         ):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
-        assert read_after_election(mixed_conditional) == [(11, None), (9, 13)]
+        assert read_mixed(mixed_conditional) == [(11, None), (9, 13)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_truth_tests()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             projected_branch()
-        assert read_after_election(projected_label) == [
+        assert read_mixed(projected_label) == [
             (9, False),
             (13, True),
             (15, False),
@@ -13313,13 +13473,13 @@ def test_clustered_managed_relational_range_reads(
         for query in (grouped_predicate, distinct_predicate, ordered_predicate):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
-        assert read_after_election(mixed_predicate_order) == [(11,), (9,)]
-        assert read_after_election(mixed_ordered_scores) == ([11, 9],)
-        assert read_after_election(mixed_percentiles) == expected_percentiles
-        assert read_after_election(shadowed_order) == [(9,), (15,), (13,), (42,)]
-        assert read_after_election(mixed_boolean_filter) == [(9,)]
-        assert read_after_election(branch_residual) == [("0-lower",), ("z-upper",)]
-        assert read_after_election(mixed_residual) == [(11,)]
+        assert read_mixed(mixed_predicate_order) == [(11,), (9,)]
+        assert read_mixed(mixed_ordered_scores) == ([11, 9],)
+        assert read_mixed(mixed_percentiles) == expected_percentiles
+        assert read_mixed(shadowed_order) == [(9,), (15,), (13,), (42,)]
+        assert read_mixed(mixed_boolean_filter) == [(9,)]
+        assert read_mixed(branch_residual) == [("0-lower",), ("z-upper",)]
+        assert read_mixed(mixed_residual) == [(11,)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_rows()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -13337,7 +13497,7 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 query()
         _managed_sql_check(record_property, "decrypt-revoked")
-        assert read_after_election(public_rows) == [("z-upper", 5)]
+        assert read_mixed(public_rows) == [("z-upper", 5)]
         _managed_sql_check(record_property, "public-retained")
 
     markers = (

@@ -487,14 +487,7 @@ pub const Standby = struct {
             .applied_lsn = lsn,
             .safe_read_lsn = lsn,
         };
-        self.persistProgressForIdentity(next_identity, next_progress) catch |err| {
-            // The receive log already durably owns the timeline switch. Keep
-            // in-memory identity aligned with that authoritative log so a
-            // caller cannot append another record on the retired timeline.
-            self.publishState(next_identity, next_progress);
-            return err;
-        };
-        self.publishState(next_identity, next_progress);
+        try self.publishSwitchProgress(next_identity, next_progress);
         return lsn;
     }
 
@@ -669,12 +662,7 @@ pub const Standby = struct {
             .applied_lsn = switch_lsn,
             .safe_read_lsn = switch_lsn,
         };
-        self.persistProgressForIdentity(new_identity, promoted_progress) catch |err| {
-            // The timeline-switch record is authoritative once appended.
-            self.publishState(new_identity, promoted_progress);
-            return err;
-        };
-        self.publishState(new_identity, promoted_progress);
+        try self.publishSwitchProgress(new_identity, promoted_progress);
 
         return .{
             .switch_lsn = switch_lsn,
@@ -710,11 +698,7 @@ pub const Standby = struct {
                 .applied_lsn = switch_lsn,
                 .safe_read_lsn = switch_lsn,
             };
-            self.persistProgressForIdentity(self.identity_state, truncated_progress) catch |err| {
-                self.publishState(self.identity_state, truncated_progress);
-                return err;
-            };
-            self.publishState(self.identity_state, truncated_progress);
+            try self.publishSwitchProgress(self.identity_state, truncated_progress);
         } else if (self.progress_state.received_lsn != switch_lsn) {
             return error.PromotionNotApplied;
         }
@@ -984,6 +968,16 @@ pub const Standby = struct {
             entry.record.table_id == decoded.identity.table_id and
             entry.record.timeline_id == decoded.identity.timeline_id and
             entry.record.epoch == decoded.identity.epoch;
+    }
+
+    // The receive WAL already owns the switch or truncation. Publish its
+    // identity even if the progress write fails, so the old timeline stays
+    // fenced. Require cold reconciliation before any further write or a
+    // terminal record that depends on this exact progress receipt.
+    fn publishSwitchProgress(self: *Standby, identity: Identity, progress: Progress) !void {
+        defer self.publishState(identity, progress);
+        errdefer self.adoption_uncertain = true;
+        try self.persistProgressForIdentity(identity, progress);
     }
 
     fn persistProgressForIdentity(self: *Standby, identity: Identity, progress: Progress) !void {
@@ -1777,6 +1771,50 @@ test "storage.hot_standby standby promotion requires fencing and appends timelin
     try std.testing.expectEqual(@as(u64, 2), switch_payload.value.required_lsn);
     try std.testing.expect(!switch_payload.value.forced);
     try std.testing.expect(!switch_payload.value.data_loss_possible);
+}
+
+test "storage.hot_standby lost switch receipt fences adoption until progress recovers" {
+    const t = std.testing;
+    const a = t.allocator;
+    const identity = Identity{ .cluster_id = 10, .timeline_id = 1, .epoch = 1 };
+    const paths = try testPaths(a, "lost-switch-receipt");
+    defer paths.deinit(a);
+    const request: PromotionRequest = .{ .new_timeline_id = 2, .new_epoch = 2, .required_lsn = 1, .fencing_confirmed = true };
+    {
+        var standby = try Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{});
+        defer standby.close();
+        try standby.bootstrapCheckpoint(1, "anchor");
+    }
+    {
+        // Only the receive WAL can write. The switch succeeds but its
+        // progress cannot be recorded. The two histories now disagree.
+        var standby = try Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{
+            .progress_wal_options = .{ .read_only = true },
+        });
+        defer standby.close();
+        const before = standby.progress_wal.lastLsn();
+        try t.expectError(error.ReadOnly, standby.promote(request));
+        try t.expectEqual(2, standby.receive_log.lastLsn());
+        try t.expectEqual(before, standby.progress_wal.lastLsn());
+        try t.expectEqual(2, standby.identitySnapshot().timeline_id);
+        try t.expectError(error.PromotionRecoveryRequired, standby.promotedPrimaryHandoff());
+        try t.expectError(error.PromotionRecoveryRequired, standby.receive(baseRecord(standby.identitySnapshot(), 3, "later")));
+        try t.expectError(error.PromotionRecoveryRequired, standby.promote(request));
+    }
+    {
+        var standby = try Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{});
+        defer standby.close();
+        const handoff = try standby.promotedPrimaryHandoff();
+        try t.expectEqual(2, handoff.switch_lsn);
+        try t.expectEqual(2, handoff.identity.epoch);
+        try standby.lockExclusive();
+        defer standby.unlockExclusive();
+        try standby.sealAdoptionLocked(handoff, null);
+    }
+    var reopened = try Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{});
+    defer reopened.close();
+    try t.expectEqual(2, (try reopened.promotedPrimaryHandoff()).switch_lsn);
+    try t.expectError(error.StandbyAlreadyPromoted, reopened.promote(request));
 }
 
 test "storage.hot_standby adopted primary rejects an unbound or nonterminal transfer" {

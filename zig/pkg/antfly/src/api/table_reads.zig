@@ -12531,6 +12531,21 @@ fn executeGraphFusion(
 }
 
 fn graphStatementRows(active: bool, req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    // A protected traversal with no retrieval lane only needs an identity
+    // stamp. An explicitly empty key set survives the owner wire and avoids
+    // both a primary scan and a synthetic, independently opened text reader.
+    // Keep the admission predicates, audience and aliases on the owner.
+    if (active and req.recorded_context_audience != null and tables_api.graphIdentityOnly(req)) {
+        var stamp = query_authorization.derive(req, .authorized_rows, .{
+            .filter_doc_ids_positive = true,
+            .include_stored = false,
+            .include_all_fields = false,
+            .limit = 1,
+        });
+        stamp.graph_ttl_now_ns = 0;
+        stamp.graph_table_read_authorizer = null;
+        return stamp;
+    }
     if (tables_api.graphPrimaryPage(active, req)) |page| return page;
     if (!active or (!req.fusion_union and req.graph_queries.len == 0)) return null;
     var rows = distributed_graph_retrievers.statementRankedPage(req) orelse return null;
@@ -13811,6 +13826,70 @@ test "retained read client search cohort keeps scoped member count authority on 
     try std.testing.expectError(error.UnsupportedQueryRequest, textCountShardRequest(scratch, parent));
     req.filter_query_json = "";
     try std.testing.expectError(error.Forbidden, directRankedShardRequest(scratch, true, req));
+}
+
+test "retained read client search cohort binds graph identity and reachability to the primary owner without incidental text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const access = @import("context_index_access.zig");
+    const catalog =
+        \\{"full_text_index_v0":{"type":"full_text","_index_incarnation":11,"sources":[{"artifact":"unrelated"}]},
+        \\ "relations":{"type":"graph","_index_incarnation":42,"source":{"artifact":"brief"}}}
+    ;
+    var walk = try query_api.parsePublicQueryRequest(a, null, "docs",
+        \\{"fields":["body"],"graph_queries":{"g":{"index":"relations","traverse":{"start":{"keys":["origin"]},"max_depth":1}}}}
+    );
+    defer walk.deinit(a);
+    var reachable = try query_api.parsePublicQueryRequest(a, null, "docs",
+        \\{"query":{"bool":{"filter":[{"reachable":{"index":"relations","start":{"keys":["origin"]}}}]}},"limit":10}
+    );
+    defer reachable.deinit(a);
+    for ([_]db_mod.types.SearchRequest{ walk.req, reachable.req }) |input| {
+        const selected = try access.selectForStatementAlloc(scratch, catalog, input, true);
+        try t.expectEqualDeep(@as([]const []const u8, &.{"brief"}), selected.roots);
+        try t.expectEqualDeep(@as([]const db_mod.types.IndexAliasFence, &.{.{ .name = "relations", .incarnation = 42 }}), selected.index_fences);
+        const legacy = try access.selectForStatementAlloc(scratch, catalog, input, false);
+        try t.expectEqualDeep(@as([]const []const u8, &.{ "unrelated", "brief" }), legacy.roots);
+        try t.expectEqual(2, legacy.index_fences.len);
+        try t.expectEqualDeep(legacy, try access.selectAlloc(scratch, catalog, input));
+    }
+    var req = walk.req;
+    req.index_name = "full_text_index_v0";
+    req.primary_text_index_name = req.index_name;
+    const bound = try access.selectForStatementAlloc(scratch, catalog, req, true);
+    req.index_alias_fences = bound.index_fences;
+    req.recorded_context_audience = .{ .artifacts = bound.roots, .allowed_source_ids = &.{"t:1"} };
+    req.authorization_filter_query_json = "{\"doc_id\":[\"allowed\"]}";
+    req.graph_ttl_now_ns = 4321;
+    const rows = graphStatementRows(true, req) orelse return error.TestUnexpectedResult;
+    try t.expect(graphStatementRows(false, req) == null);
+    try t.expect(graphStatementRows(true, reachable.req) == null);
+    try t.expectEqual(0, rows.graph_ttl_now_ns);
+    try t.expectEqualStrings(req.authorization_filter_query_json, rows.authorization_filter_query_json);
+    var owner = (try scopedRankedShardRequest(scratch, rows, true)) orelse return error.TestUnexpectedResult;
+    try prepareInlineAuthority(scratch, &owner);
+    const wire = try local_query_contract.encodeQueryRequestWithOptions(a, owner, true, true);
+    defer a.free(wire);
+    var parsed = try query_api.parseQueryRequest(a, null, "docs", wire);
+    defer parsed.deinit(a);
+    for ([_]db_mod.types.SearchRequest{ owner, parsed.req }) |page| {
+        try t.expect(local_query_contract.primaryMembershipPage(page));
+        try t.expect(!page.include_stored and page.graph_queries.len == 0);
+        try t.expectEqualDeep(req.index_alias_fences, page.index_alias_fences);
+        try t.expectEqualDeep(req.recorded_context_audience, page.recorded_context_audience);
+        try t.expect(page.filter_doc_ids_positive and page.filter_doc_ids.len == 0);
+        try t.expectEqualStrings(req.authorization_filter_query_json, page.filter_query_json);
+    }
+    req.full_text = .{ .match = .{ .field = "body", .text = "seed" } };
+    req.index_alias_fences = &.{};
+    const ranked_rows = graphStatementRows(true, req) orelse return error.TestUnexpectedResult;
+    try t.expect(!ranked_rows.filter_doc_ids_positive and ranked_rows.full_text != null);
+    const ranked = try access.selectForStatementAlloc(scratch, catalog, req, true);
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "unrelated", "brief" }), ranked.roots);
+    try t.expectEqual(2, ranked.index_fences.len);
 }
 
 test "retained read client search cohort keeps the row and artifact grants on remote MATCH anchors" {

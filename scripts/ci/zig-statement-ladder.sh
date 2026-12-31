@@ -101,6 +101,7 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort counts the same bounded sparse and dense member union as ranking"
         "retained read client search cohort keeps the authorized grouped reranker projection private"
         "retained read client search cohort keeps the row and artifact grants on remote MATCH anchors"
+        "retained read client search cohort binds graph identity and reachability to the primary owner without incidental text"
         "retained read client search cohort only certifies exhausted single vector windows"
         "retained read client search cohort reserves one unambiguous text source beside a sparse list"
         "storage.db snapshot admission binds dense members and aggregation inputs to source grants"
@@ -147,6 +148,9 @@ if [[ "$stage" == release ]]; then
         "storage.hot_standby adopted primary preserves its WAL suffix across receiver restarts"
         "storage.hot_standby adopted primary rejects a substituted slot store and restarts after rewrap"
         "storage.hot_standby adopted primary rejects an unbound or nonterminal transfer"
+        "storage.hot_standby lost switch receipt fences adoption until progress recovers"
+        "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion"
+        "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain"
         "storage.hot_standby unmarked writer suffix survives ambiguous recovery without progress repair"
         "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt"
         "relational index publication hybrid proof policy follows the accepted delivery through completion"
@@ -643,6 +647,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="remote metadata source statement discovery" \
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
+    -Dtest-filter="raft model encrypted statement replacement" \
     -Dtest-filter="statement proof decoder cannot be inferred" \
     -Dtest-filter="QuePaxa policy installs reject" \
     -Dtest-filter="QuePaxa inherited statement replay" \

@@ -51,7 +51,7 @@ test "retained graph statement cut binds protected membership to graph aliases a
     defer database.close();
     try database.addIndex(.{ .name = "g", .kind = .graph, .coverage_generation = 42, .config_json = "{}" });
     try database.addIndex(.{ .name = "text", .kind = .full_text, .coverage_generation = 43, .config_json = "{}" });
-    try seed(&database, "before", "old", .full_index);
+    try seed(&database, "topaz", "old", .full_index);
 
     const prefix = try dependencies.publicationAudiencePrefixAlloc(a, "brief");
     defer a.free(prefix);
@@ -93,6 +93,71 @@ test "retained graph statement cut binds protected membership to graph aliases a
     };
     defer match.deinit();
     try match.validateDelivery(a);
+    var empty = anchors;
+    empty.order_by = &.{};
+    empty.filter_doc_ids_positive = true;
+    var stamp = blk: {
+        var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        break :blk try database.captureRankedStatementAtFence(a, empty, &fence);
+    };
+    defer stamp.deinit();
+    {
+        var page = try stamp.searchShard(a, &.{});
+        defer page.result.deinit();
+        try std.testing.expect(page.result.identity_read_generation != null);
+        try std.testing.expectEqual(0, page.result.total_hits);
+        try std.testing.expectEqual(0, page.result.hits.len);
+        try stamp.validateDelivery(a);
+    }
+    // A plain text seed and its subsequent graph lookups must keep both
+    // incarnations. A lone text fence cannot stand in for a graph.
+    var ranked = empty;
+    ranked.filter_doc_ids_positive = false;
+    ranked.index_alias_fences = &.{ .{ .name = "text", .incarnation = 43 }, .{ .name = "g", .incarnation = 42 } };
+    ranked.index_name = "text";
+    ranked.return_mode = .member;
+    // All three documents match "topaz". Only the graph root can be
+    // exposed as a scored seed under this row grant.
+    ranked.authorization_filter_query_json = "{\"doc_id\":[\"root\"]}";
+    ranked.full_text = .{ .match = .{ .field = "phase", .text = "topaz" } };
+    var seed_page = blk: {
+        var fence = (try database.tryRankedStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        var partial = ranked;
+        partial.index_alias_fences = ranked.index_alias_fences[0..1];
+        try std.testing.expectError(error.UnsupportedQueryRequest, database.captureRankedStatementAtFence(a, partial, &fence));
+        partial.index_alias_fences = ranked.index_alias_fences[1..];
+        try std.testing.expectError(error.UnsupportedQueryRequest, database.captureRankedStatementAtFence(a, partial, &fence));
+        break :blk try database.captureRankedStatementAtFence(a, ranked, &fence);
+    };
+    defer seed_page.deinit();
+    {
+        var page = try seed_page.searchShard(a, &.{&.{}});
+        defer page.result.deinit();
+        try std.testing.expectEqual(1, page.result.hits.len);
+        try std.testing.expectEqualStrings("root", page.result.hits[0].id);
+        try seed_page.validateDelivery(a);
+    }
+    var selected = empty;
+    selected.filter_doc_ids = &.{"old"};
+    selected.index_alias_fences = ranked.index_alias_fences;
+    var lookup = blk: {
+        var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        var partial = selected;
+        partial.index_alias_fences = selected.index_alias_fences[0..1];
+        try std.testing.expectError(error.UnsupportedQueryRequest, database.captureRankedStatementAtFence(a, partial, &fence));
+        break :blk try database.captureRankedStatementAtFence(a, selected, &fence);
+    };
+    defer lookup.deinit();
+    {
+        var page = try lookup.searchShard(a, &.{});
+        defer page.result.deinit();
+        try std.testing.expectEqual(1, page.result.hits.len);
+        try std.testing.expectEqualStrings("old", page.result.hits[0].id);
+        try lookup.validateDelivery(a);
+    }
     const visible = try statement.authorizeGraphKeys(a, &.{ "root", "old", "new" });
     defer a.free(visible);
     try std.testing.expectEqualSlices(bool, &.{ true, true, false }, visible);
@@ -106,6 +171,9 @@ test "retained graph statement cut binds protected membership to graph aliases a
     try database.core.store.put(added_source, "");
     try std.testing.expectError(error.Forbidden, statement.validateDelivery(a));
     try std.testing.expectError(error.Forbidden, match.validateDelivery(a));
+    try std.testing.expectError(error.Forbidden, stamp.validateDelivery(a));
+    try std.testing.expectError(error.Forbidden, seed_page.validateDelivery(a));
+    try std.testing.expectError(error.Forbidden, lookup.validateDelivery(a));
 }
 
 test "retained graph statement cut preserves primary row and graph generation across mutation and index drop" {

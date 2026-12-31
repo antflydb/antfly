@@ -123,6 +123,51 @@ blocks retirement. All 3,525 retirement and retained backup tests passed
 in 123.31 seconds with the `590fc3c017` CLI and library. Offline receipt
 validation alone cannot establish that a mounted copy stayed absent.
 
+### Cold promotion, statement grants and replacement
+
+The first broad replica run at `590fc3c017` finished with 52 passes,
+29 failures and two setup errors. Results from subsequent repairs are
+listed separately so they cannot be counted as a passing run of that
+build. The [replica cases](../../zig/e2e/antfly/test_backup_restore.py)
+exercise each consensus engine in place.
+
+- The stripped Debug CLI `019786416dbd` passed chained replacement on
+  both Raft and QuePaxa in 205.44 seconds. The isolated Raft directory
+  checkpoint case passed in 31.18 seconds. Five of six grouped merge
+  and split cases passed. The split grant test exceeded the read
+  deadline in two runs. It then passed twice in 96.11 and 143.69
+  seconds. These two passes do not settle the intermittent timeout.
+- The same CLI served the authorized artifact vector request on QuePaxa.
+  Two authorized graph reads returned HTTP 422. Recheck the graph
+  identities and the publication audience on the updated query path.
+- All 610 targeted native standby tests passed at `0d879e9a7b`.
+  A promoted primary must preserve its own suffix beyond the original
+  switch and retain the receive and slot directory identities on rewrap.
+  See [recovering a promoted writer](../../zig/ENCRYPTION.md#recovering-a-promoted-writer)
+  before upgrading recovery tools.
+- The stripped Debug CLI `811f56952294` and library `fc2e245db0f6`
+  from that revision passed 9,229 architecture and recovery tests
+  in 707.29 seconds. Both live standby cases passed in 130.57 seconds.
+  The promoted primary reopened at its exact last writer position.
+  The cold server rejected a revoked reader, served the saved document
+  and relational pages to an authorized sibling and rejected the revoked
+  reader again. The later interruption test for a lost switch receipt
+  passed at `98b8d08d59`. That combined run had 1,745 passes with no
+  skips or leaks and one failure. Its graph fixture expected just one
+  text match after inserting three identical terms. The next revision
+  applies the intended row grant before checking the winner.
+
+The subsequent Raft change applies only to a replacement on an already
+mounted statement floor. The outgoing voter's committed catalog report
+must cover the installed route. Verify the original roster, term, stable
+suffix and the exact learner append under the Raft owner lock. An
+outgoing voter that refuses a connection cannot authorize a new floor.
+A timeout, decoder denial, missing report, or failure to reach a survivor
+or the incoming learner always blocks the operation.
+The QuePaxa learner and standby promotion paths retain their separate
+admission rules. Recheck the lost-volume and outage scenarios with a
+binary containing this change and the runtime changes from #2337.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -147,20 +192,26 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-201 engine regressions. They include separate 4,096-range proof recovery
+205 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
 publication, owner rediscovery, voter fallback, cancellation evidence,
 scoped public filters before managed aggregation, journal proof floors
 for split delivery and QuePaxa, interrupted QuePaxa learner
-transfers, graph filters with row grants and active table replacement
+transfers, graph filters with row grants, primary graph membership without
+an unrelated text producer and active table replacement
 fences. The gates also cover voter journal and checkpoint publication,
 rewrap cleanup, graph denials at cutover, canceled point reads and
-native restore evidence across cold reopen. Four hot standby checks
+native restore evidence across cold reopen. Five hot standby checks
 require the promoted primary to preserve its log through two restarts and
 a key rewrap, refuse a substituted slot store, reject malformed ownership
-records and preserve any suffix whose ownership is uncertain.
+records and preserve any suffix whose ownership is uncertain. A switch
+without a progress receipt must prevent adoption until a cold reopen
+reconciles the two logs. Two Raft tests cover a draining voter whose
+last reported applied position can still be checked against the mounted
+statement, compacted boundary and exact learner entry. Every surviving
+peer and the learner must still answer a fresh decoder probe.
 
 The sixth packaged drill
 requires both rolling catalog rotation and encrypted voter replacement.

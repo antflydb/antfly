@@ -19963,7 +19963,7 @@ pub const ApiHttpServer = struct {
             .cancellation = query.cancellation orelse .none,
         };
         const table = (try self.queryTableDefinition(a, resolver, table_name, request)) orelse return null;
-        const selected = try scope.selectAlloc(a, table.indexes_json, query.*);
+        const selected = try scope.selectForStatementAlloc(a, table.indexes_json, query.*, tables_api.hasDocumentStatementOwner(&table));
         if (selected.roots.len == 0 and !selected.all_artifacts) return null;
         try distributed_graph.requireArtifactGraphFilters(a, query.*);
         if (selected.index_fences.len != 0) {

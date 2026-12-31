@@ -925,7 +925,22 @@ pub const Function = enum {
     }
 
     pub fn volatility(self: Function) Volatility {
-        if (self.advisoryEffect() != null) return .@"volatile";
+        // Function is dense. Fold effect classification once, including
+        // advisory functions, without adding metadata to each instruction.
+        const classes = comptime blk: {
+            @setEvalBranchQuota(20_000);
+            var entries: [std.meta.tags(Function).len]Volatility = undefined;
+            for (std.meta.tags(Function)) |id| entries[@backingInt(id)] = id.classifyVolatility();
+            for (std.meta.tags(@import("advisory_effects.zig").Function)) |tag| {
+                const id = @field(Function, @tagName(tag));
+                entries[@backingInt(id)] = .@"volatile";
+            }
+            break :blk entries;
+        };
+        return classes[@backingInt(self)];
+    }
+
+    fn classifyVolatility(self: Function) Volatility {
         return switch (self) {
             .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .pgp_sym_encrypt, .pgp_sym_encrypt_bytea, .pgp_pub_encrypt, .pgp_pub_encrypt_bytea, .gen_random_bytes, .gen_salt, .fips_mode, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
             .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .auth_attribute, .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
@@ -6566,7 +6581,7 @@ const Evaluator = struct {
     }
 
     fn runOutput(self: *Evaluator, index: u32, depth: usize) anyerror!Output {
-        const instruction = self.program.instructions[index];
+        const instruction = &self.program.instructions[index];
         // Typed coercions and modifiers must always use the regular VM.
         if (instruction.type.kind == .json) switch (instruction.operation) {
             .column => |ordinal| if (self.limits.output_column_loader) |loader| {
@@ -6602,13 +6617,14 @@ const Evaluator = struct {
         if (depth >= self.limits.depth) return self.workOwner().limit();
         try self.workOwner().charge(1);
         if (self.folded_values) |values| if (index < values.len) if (values[index]) |value| return value;
-        const instruction = self.program.instructions[index];
-        if (instruction.operation == .call and instruction.operation.call.function.volatility() == .@"volatile") {
-            if (self.limits.volatile_values) |values| {
-                if (index >= values.len) return error.InvalidSqlProgram;
-                if (values[index]) |value| return value;
-            }
-        }
+        const instruction = &self.program.instructions[index];
+        // Resolve the frame slot once. Publish only after all result checks.
+        const volatile_slot: ?*?Datum = if (self.limits.volatile_values) |values| blk: {
+            if (instruction.operation != .call or instruction.operation.call.function.volatility() != .@"volatile") break :blk null;
+            if (index >= values.len) return error.InvalidSqlProgram;
+            if (values[index]) |value| return value;
+            break :blk &values[index];
+        } else null;
         if (self.program.constant_numerics.get(index)) |number| return Datum.typedNumeric(number);
         var result: Datum = switch (instruction.operation) {
             .parameter => |slot| blk: {
@@ -7967,10 +7983,7 @@ const Evaluator = struct {
         // already-domain provenance. Qualify it only after fresh validation.
         if (instruction.operation == .parameter) if (instruction.type.domainView()) |view|
             try self.validateDomainDatum(view, result, null);
-        if (instruction.operation == .call and instruction.operation.call.function.volatility() == .@"volatile")
-            if (self.limits.volatile_values) |values| {
-                values[index] = result;
-            };
+        if (volatile_slot) |slot| slot.* = result;
         return result;
     }
 
@@ -7981,7 +7994,7 @@ const Evaluator = struct {
     }
 
     fn runLegacy(self: *Evaluator, index: u32, depth: usize) anyerror!Json {
-        const instruction = self.program.instructions[index];
+        const instruction = &self.program.instructions[index];
         return switch (instruction.operation) {
             .literal => |value| value,
             .column => |ordinal| (try (try self.loadColumn(ordinal)).demand()).value,
@@ -8273,7 +8286,7 @@ const Evaluator = struct {
     // composes these lossless conversions; fallible/modifier/constant-owner
     // boundaries still execute before later operands in the original tree.
     fn concatNode(self: *const Evaluator, index: u32, kind: arrays.ElementType) ?u32 {
-        const instruction = self.program.instructions[index];
+        const instruction = &self.program.instructions[index];
         if (instruction.type.kind != .array or instruction.type.element_type == null) return null;
         const node_kind = instruction.type.element_type.?;
         if (node_kind != kind and !totalArrayWidening(node_kind, kind)) return null;
@@ -8390,7 +8403,7 @@ const Evaluator = struct {
         return .{ .sql_null = false, .shape = try arrays.ConcatLayout.from(array.*) };
     }
     fn planAppend(self: *Evaluator, index: u32, kind: arrays.ElementType, depth: usize, plan: *ConcatPlan) anyerror!ConcatNode {
-        const instruction = self.program.instructions[index];
+        const instruction = &self.program.instructions[index];
         const call = instruction.operation.call;
         const prepend = call.function == .array_prepend;
         const first = plan.count;

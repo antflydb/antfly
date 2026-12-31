@@ -5879,6 +5879,15 @@ const DataRaftProtocolProbePlan = struct {
     routes_complete: bool = false,
     peers: []const DataRaftProtocolPeer = &.{},
 
+    /// Replacement, backup and ordinary installation require the same
+    /// carrier, named statement decoder and minimum artifact reader.
+    fn supportsStatementPeer(self: @This(), caps: antfly.public_api.ApiHttpClient.DataRaftCapabilities) bool {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        return caps.data_raft_batch_protocol_version == self.statement_carrier and
+            protocol.supportsStatementDecoder(caps.statement_v1) and
+            caps.artifact_effect_protocol >= protocol.statement_audience_protocol;
+    }
+
     pub fn deinit(self: *DataRaftProtocolProbePlan, alloc: std.mem.Allocator) void {
         for (self.peers) |peer| alloc.free(peer.raft_url);
         if (self.peers.len != 0) alloc.free(self.peers);
@@ -38347,6 +38356,7 @@ pub const DataServer = struct {
         raft_url: []const u8,
         deadline_ns: u64,
         cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+        attempts: enum { once, retry_timeout },
     ) !antfly.public_api.ApiHttpClient.DataRaftCapabilities {
         const limits_ms = [_]u32{ dataRaftProtocolProbeTimeoutMs(raft_url, std.math.maxInt(u32)), 400 };
         for (limits_ms, 0..) |limit_ms, attempt| {
@@ -38355,7 +38365,7 @@ pub const DataServer = struct {
             const caps = client.fetchDataRaftCapabilities(raft_url, @min(limit_ms, remaining_ms), cancellation) catch |err| {
                 // Neither a decoder rejection nor another transport error is
                 // a signal to repeat the request. No mutation has run here.
-                if (err == error.Timeout and attempt == 0 and remaining_ms > limit_ms) continue;
+                if (attempts == .retry_timeout and err == error.Timeout and attempt == 0 and remaining_ms > limit_ms) continue;
                 return err;
             };
             if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return error.Timeout;
@@ -38394,7 +38404,7 @@ pub const DataServer = struct {
             self.api_server_cfg.internal_service_secret,
             self.api_server_cfg.internal_service_issuer,
         );
-        const capabilities = self.readDataRaftCapabilities(&client, raft_url, deadline_ns, cancellation) catch |err| failed: {
+        const capabilities = self.readDataRaftCapabilities(&client, raft_url, deadline_ns, cancellation, .retry_timeout) catch |err| failed: {
             // A canceled caller or exhausted request budget is not evidence
             // about the endpoint. Do not suppress an independent fresh probe.
             if (!self.dataRaftProtocolProbeActive(deadline_ns, cancellation)) return .{};
@@ -38509,6 +38519,133 @@ pub const DataServer = struct {
         _ = try self.directorySnapshotPins(a, node, group, conf, plan, deadline, cancellation, null);
     }
 
+    /// The source's own last applied report, read from the same linearizable
+    /// catalog as the drain. Neither a placement nor a liveness bit says
+    /// whether a voter actually applied the installed statement language.
+    const DrainingVoter = struct {
+        reporter: u64,
+        generation: u64,
+        root: u128,
+        key: [32]u8,
+        term: u64,
+        applied: u64,
+        leader: bool,
+
+        fn capture(stores: []const antfly.metadata.table_manager.StoreRecord, group: u64, voters: []const u64, change: ManagedPeer.Replacement, plan: DataRaftProtocolProbePlan) ?DrainingVoter {
+            if (voters.len < 3 or std.mem.indexOfScalar(u64, voters, change.outgoing) == null) return null;
+            const address = for (plan.peers) |peer| {
+                if (peer.node_id == change.outgoing) break peer.raft_url;
+            } else return null;
+            const expected = antfly.metadata.table_manager.voterSetFingerprint(voters, null);
+            var result: ?DrainingVoter = null;
+            for (stores) |store| {
+                if (store.node_id != change.outgoing) continue;
+                if (store.store_id != change.outgoing_store or !store.drain_requested or
+                    address.len == 0 or !std.mem.eql(u8, address, store.raft_url) or
+                    store.reporter_incarnation == 0 or store.status_generation == 0 or
+                    store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0)) return null;
+                for (store.group_statuses) |report| {
+                    if (report.group_id != group) continue;
+                    if (result != null or !report.local_voter or !report.voter_set_known or
+                        report.voter_count != voters.len or !std.meta.eql(report.voter_set_fingerprint, expected) or
+                        report.joint_consensus or report.transition_pending or (report.replay_required and !report.replay_caught_up) or report.raft_term == 0 or
+                        report.raft_applied_index == 0 or report.raft_membership_index != report.raft_applied_index) return null;
+                    result = .{
+                        .reporter = store.reporter_incarnation,
+                        .generation = store.status_generation,
+                        .root = store.replica_root_incarnation,
+                        .key = store.replica_root_public_key,
+                        .term = report.raft_term,
+                        .applied = report.raft_applied_index,
+                        .leader = report.local_leader,
+                    };
+                }
+            }
+            const source = result orelse return null;
+            for (stores) |store| {
+                if (std.mem.indexOfScalar(u64, voters, store.node_id) == null) continue;
+                for (store.group_statuses) |report| {
+                    if (report.group_id != group or report.raft_membership_index < source.applied) continue;
+                    if (report.joint_consensus or !report.local_voter or !report.voter_set_known or
+                        report.voter_count != voters.len or !std.meta.eql(report.voter_set_fingerprint, expected)) return null;
+                }
+            }
+            return source;
+        }
+
+        /// The current route and its ordered head must already have been
+        /// applied by the source. A later install, write or successor cannot
+        /// be justified by an earlier observation of the same voter IDs.
+        fn covers(self: DrainingVoter, observed: @import("merge_membership_admission.zig").Observation) bool {
+            const head = observed.statement_head orelse return false;
+            return head.seal == null and observed.statement_drain == null and observed.source_scope == null and
+                observed.receiver == null and observed.statement_target != null and
+                head.position.index != 0 and head.position.index <= self.applied and self.applied <= observed.applied_index and
+                head.position.term != 0 and head.position.term <= self.term;
+        }
+
+        fn requireInstalled(self: DrainingVoter, a: std.mem.Allocator, projection: *DataRaftApplyStore, group: u64, incarnation: [32]u8, observed: @import("merge_membership_admission.zig").Observation) !Confirmed {
+            if (comptime !linked_storage) return error.ReadUnavailable;
+            const protocol = @import("../common/data_raft_protocol.zig");
+            if (!self.covers(observed) or !protocol.isMountedStatementFloor(try projection.raftBatchProtocolVersionForRequest(group)))
+                return error.MembershipChangeFenced;
+            const projected = try projection.installedStatementRoute(a, group);
+            defer projected.deinit();
+            const head = observed.statement_head.?.position;
+            const route = &projected.value;
+            if (route.installed.index > head.index or route.installed.term > head.term or
+                !std.meta.eql(route.fence.metadata_incarnation orelse return error.TopologyChanged, incarnation) or
+                !std.meta.eql(try route.target().admissionDigest(a), observed.statement_target.?)) return error.TopologyChanged;
+            return .{ .receipt = self, .head_index = head.index, .head_term = head.term };
+        }
+
+        /// Only the mounted projection can turn the catalog's report into
+        /// evidence for the current statement head. Retain no borrowed bytes.
+        const Confirmed = struct {
+            receipt: DrainingVoter,
+            head_index: u64,
+            head_term: u64,
+
+            /// Recheck the stable prefix under the owner lock. The log can be
+            /// compacted through the confirmed cut. After that cut only election
+            /// no-ops and, for replay or promotion, this exact learner may follow.
+            fn current(self: Confirmed, group: anytype, applied: u64, learner: ?u64) bool {
+                const core = &group.raw_node.raft;
+                const status = group.status();
+                if (status.applied_index != applied or status.last_index != applied or status.hard.commit_index != applied or
+                    core.pending_conf_index > applied or core.log.stable_index < applied or
+                    self.receipt.term > status.hard.current_term or (self.receipt.leader and self.receipt.term == status.hard.current_term)) return false;
+                return self.matches(core.log.snapshot_index, core.log.snapshot_term, core.log.entries.items, applied, status.hard.current_term, learner);
+            }
+
+            fn matches(self: Confirmed, base: u64, base_term: u64, entries: []const raft_engine.core.Entry, applied: u64, term: u64, learner: ?u64) bool {
+                if (self.receipt.applied < base or self.receipt.applied > applied or applied - base != entries.len) return false;
+                const offset: usize = @intCast(self.receipt.applied - base);
+                if (offset != 0 and entries[offset - 1].index != self.receipt.applied) return false;
+                var previous = if (offset == 0) base_term else entries[offset - 1].term;
+                if (self.head_index == 0 or self.head_index > self.receipt.applied or
+                    self.head_term == 0 or self.head_term > previous or previous > self.receipt.term) return false;
+                // Check the exact term wherever the head is still addressable.
+                // A compaction through the head retains its term in the boundary.
+                if (self.head_index <= base) {
+                    if (self.head_term > base_term or (self.head_index == base and self.head_term != base_term)) return false;
+                } else {
+                    const head = entries[@intCast(self.head_index - base - 1)];
+                    if (head.index != self.head_index or head.term != self.head_term) return false;
+                }
+                var added = false;
+                for (entries[offset..], 0..) |entry, i| {
+                    if (entry.index != self.receipt.applied + i + 1 or entry.term < previous or entry.term > term) return false;
+                    previous = entry.term;
+                    if (entry.entry_type == .normal and entry.data.len == 0) continue;
+                    if (added or !@import("merge_membership_admission.zig").Addition.canonicalEntry(entry, learner orelse return false, false)) return false;
+                    added = true;
+                }
+                return added == (learner != null);
+            }
+        };
+    };
+
     /// These identities come from a fresh, quorum-fenced placement and
     /// authenticated directory credentials. Preserve the exact verifier IDs
     /// and the live process behind the incoming route across decoder probes.
@@ -38517,11 +38654,17 @@ pub const DataServer = struct {
         donor: Retention.Enrollment,
         recipient: Retention.Enrollment,
         reporter: u64,
+        draining: ?DrainingVoter = null,
 
         fn current(self: *const DirectoryHandoff, other: *const DirectoryHandoff) bool {
             return self.reporter != 0 and self.change.generation != 0 and self.donor.pq_key_id != null and self.recipient.pq_key_id != null and
                 self.change.incoming == self.recipient.node_id and self.change.incoming_store == self.recipient.store_id and
-                std.meta.eql(self.*, other.*);
+                self.reporter == other.reporter and std.meta.eql(self.change, other.change) and
+                std.meta.eql(self.donor, other.donor) and std.meta.eql(self.recipient, other.recipient);
+        }
+
+        fn confirms(self: *const DirectoryHandoff, retained: ?DrainingVoter) bool {
+            return retained == null or std.meta.eql(retained, self.draining);
         }
     };
 
@@ -38529,6 +38672,7 @@ pub const DataServer = struct {
         permit: @import("merge_membership_admission.zig").Addition,
         handoff: DirectoryHandoff,
         deadline: u64,
+        retained: ?DrainingVoter.Confirmed = null,
 
         // Called synchronously from the local leader append, under the Raft
         // owner lock. The remote checks are complete and no result is cached.
@@ -38540,9 +38684,49 @@ pub const DataServer = struct {
             const group = host.runtime_host.group(self.permit.group) orelse return false;
             const incarnation = host.runtime_host.group_incarnations.get(self.permit.group) orelse return false;
             if (self.permit.promotion and !group.learnerReadyForPromotion(self.permit.incoming, self.permit.applied)) return false;
+            if (self.retained) |source| {
+                if (!source.current(group, self.permit.applied, if (self.permit.promotion) self.permit.incoming else null)) return false;
+            }
             return self.permit.current(group.status(), incarnation);
         }
     };
+
+    /// Replacement alone can use a retained acknowledgement, never floor
+    /// activation, route installation or a grant to the departing voter.
+    /// Probe every route afresh, including the source. A cached negative,
+    /// timeout or a reachable reader's refusal cannot stand in for a loss.
+    fn probeStatementReplacement(
+        self: *DataServer,
+        a: std.mem.Allocator,
+        raft: *antfly.raft.ManagedHttpHostService,
+        conf: raft_engine.core.ConfState,
+        plan: DataRaftProtocolProbePlan,
+        handoff: *const DirectoryHandoff,
+        deadline: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+    ) !?DrainingVoter {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (!plan.routes_complete or plan.conf_state_fingerprint != dataRaftConfStateFingerprint(conf) or
+            !handoff.change.matches(conf.voters, conf.learners) or plan.peers.len != conf.voters.len)
+            return error.ReadUnavailable;
+        if (!protocol.supportsRaftPortableSnapshotFloor(plan.statement_carrier))
+            return error.SnapshotTransferProtocolUpgradeRequired;
+        var client = antfly.public_api.ApiHttpClient.init(a, raft.host.http_host.request_executor);
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        var retained: ?DrainingVoter = null;
+        for (plan.peers) |peer| {
+            // A refusal following a timeout is ambiguous. The outgoing
+            // route has one attempt per observation of the pinned catalog.
+            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline, cancellation, if (peer.node_id == handoff.change.outgoing) .once else .retry_timeout) catch |err| {
+                if (err != error.ConnectionRefused or peer.node_id != handoff.change.outgoing or retained != null) return err;
+                retained = handoff.draining orelse return error.ReadUnavailable;
+                continue;
+            };
+            if (!plan.supportsStatementPeer(caps)) return error.UnsupportedRaftBatchProtocolVersion;
+        }
+        if (!self.dataRaftProtocolProbeActive(deadline, cancellation) or self.background_jobs_shutdown.load(.acquire)) return error.Timeout;
+        return retained;
+    }
 
     fn prepareStatementAddition(
         self: *DataServer,
@@ -38550,6 +38734,7 @@ pub const DataServer = struct {
         intent: antfly.raft.PlacementIntent,
         deadline: u64,
     ) !StatementAddition {
+        if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         const protocol = @import("../common/data_raft_protocol.zig");
         const group = intent.record.group_id;
         const promotion = intent.serving_state == .cutover_ready;
@@ -38568,9 +38753,8 @@ pub const DataServer = struct {
             observed.source_scope != null or observed.receiver != null or
             !protocol.isMountedStatementFloor(try projection.raftBatchProtocolVersionForRequest(group))) return error.MembershipChangeFenced;
 
-        // Installing the learner and subsequently promoting it both require
-        // the full, live incumbent + learner decoder set. Never substitute
-        // this prospective roster for the actual Raft configuration at append.
+        // Probe the entire prospective roster. Never substitute it for
+        // the actual Raft configuration at append.
         var learner = [_]u64{incoming};
         var permit: @import("merge_membership_admission.zig").Addition = undefined;
         var plan = capture: {
@@ -38611,11 +38795,11 @@ pub const DataServer = struct {
         if (before.change.incoming_store != intent.store_id or before.change.generation != intent.relocation_generation or
             before.change.outgoing != intent.relocation_source_node_id or before.change.outgoing_store != intent.relocation_source_store_id)
             return error.TopologyChanged;
-        const checked = self.dataRaftBatchProtocolPreflight(self.alloc, plan, protocol.statement_version, deadline, null);
-        try checked.requireStatementInstall(dataRaftConfStateFingerprint(expanded));
+        const retained = try self.probeStatementReplacement(self.alloc, raft, expanded, plan, &before, deadline, null);
+        const confirmed = if (retained) |source| try source.requireInstalled(self.alloc, projection, group, before.donor.metadata_incarnation, observed) else null;
         const after = (try self.directorySnapshotPins(self.alloc, local, group, expanded, plan, deadline, null, stage)) orelse return error.StoreRootEnrollmentChanged;
-        if (!before.current(&after)) return error.StoreRootEnrollmentChanged;
-        return .{ .permit = permit, .handoff = after, .deadline = deadline };
+        if (!before.current(&after) or !after.confirms(retained)) return error.StoreRootEnrollmentChanged;
+        return .{ .permit = permit, .handoff = after, .deadline = deadline, .retained = confirmed };
     }
 
     fn directorySnapshotPins(self: *DataServer, a: std.mem.Allocator, node: u64, group: u64, conf: raft_engine.core.ConfState, plan: DataRaftProtocolProbePlan, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation, stage: ?ManagedPeer.ReplacementStage) !?DirectoryHandoff {
@@ -38690,12 +38874,41 @@ pub const DataServer = struct {
                     break store.reporter_incarnation;
                 } else return error.StoreRootEnrollmentChanged;
                 handoff = .{ .change = change, .donor = donor, .recipient = recipient, .reporter = reporter };
+                handoff.?.draining = DrainingVoter.capture(catalog.stores, group, conf.voters, change, plan);
                 handoff.?.donor.pq_key_id = pins[0].key_id;
                 handoff.?.recipient.pq_key_id = pins[1].key_id;
             }
         }
         if (!donor_pinned or (transition != null and !incoming_pinned)) return error.InvalidPrimaryKeyPolicyBinding;
         return handoff;
+    }
+
+    /// Checkpoint admission is a separate decision from adding the learner.
+    /// Reacquire both catalog pins and the installed route at this applied cut.
+    fn mountedLearnerCheckpoint(
+        self: *DataServer,
+        a: std.mem.Allocator,
+        raft: *antfly.raft.ManagedHttpHostService,
+        group: u64,
+        applied: u64,
+        conf: raft_engine.core.ConfState,
+        plan: DataRaftProtocolProbePlan,
+        deadline: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
+    ) !?DrainingVoter.Confirmed {
+        const node = raft.host.http_host.host.cfg.local_node_id;
+        const before = (try self.directorySnapshotPins(a, node, group, conf, plan, deadline, cancellation, .replay)) orelse return error.StoreRootEnrollmentChanged;
+        const retained = try self.probeStatementReplacement(a, raft, conf, plan, &before, deadline, cancellation);
+        const confirmed = if (retained) |source| proof: {
+            const machine = self.data_raft_apply orelse return error.ReadUnavailable;
+            const projection = machine.topology_apply_store orelse return error.ReadUnavailable;
+            const observed = try projection.observeMergeMembership(a, group);
+            if (observed.applied_index != applied) return error.MembershipChangeFenced;
+            break :proof try source.requireInstalled(a, projection, group, before.donor.metadata_incarnation, observed);
+        } else null;
+        const after = (try self.directorySnapshotPins(a, node, group, conf, plan, deadline, cancellation, .replay)) orelse return error.StoreRootEnrollmentChanged;
+        if (!before.current(&after) or !after.confirms(retained)) return error.StoreRootEnrollmentChanged;
+        return confirmed;
     }
 
     /// Probe outside the Raft lock. The usual decoder barrier survives a
@@ -38707,6 +38920,7 @@ pub const DataServer = struct {
         const host = raft.host.http_host.host;
         var term: u64 = undefined;
         var incarnation: u64 = undefined;
+        var applied: u64 = undefined;
         var conf: raft_engine.core.ConfState = undefined;
         var plan = capture: {
             lockAtomic(&self.data_raft_mutex);
@@ -38732,6 +38946,7 @@ pub const DataServer = struct {
                 members.learners.len > 1 or members.learners_next.len != 0) return;
             incarnation = host.runtime_host.group_incarnations.get(group_id) orelse return;
             term = status.hard.current_term;
+            applied = status.applied_index;
             conf = try status.conf_state.clone(a);
             errdefer conf.deinit(a);
             activation.directory_probe_after_ns = now +| std.time.ns_per_s;
@@ -38741,20 +38956,32 @@ pub const DataServer = struct {
         defer plan.deinit(a);
         const protocol = @import("../common/data_raft_protocol.zig");
         if (!protocol.isRaftDirectoryMarker(marker)) return error.SnapshotTransferProtocolUpgradeRequired;
-        const preflight = self.dataRaftBatchProtocolPreflight(a, plan, marker, deadline, cancellation);
-        if (preflight.activatable_version != marker) {
-            if (conf.learners.len == 1) std.log.debug("learner checkpoint protocol probe deferred group_id={} routes_complete={} failure={any}", .{ group_id, plan.routes_complete, preflight.failure });
-            return;
+        var retained: ?DrainingVoter.Confirmed = null;
+        if (linked_storage and conf.learners.len == 1 and protocol.isMountedStatementFloor(marker)) {
+            retained = self.mountedLearnerCheckpoint(a, raft, group_id, applied, conf, plan, deadline, cancellation) catch |err| {
+                std.log.debug("mounted learner checkpoint deferred group_id={} err={s}", .{ group_id, @errorName(err) });
+                return;
+            };
+        } else {
+            const preflight = self.dataRaftBatchProtocolPreflight(a, plan, marker, deadline, cancellation);
+            if (preflight.activatable_version != marker) {
+                if (conf.learners.len == 1) std.log.debug("learner checkpoint protocol probe deferred group_id={} routes_complete={} failure={any}", .{ group_id, plan.routes_complete, preflight.failure });
+                return;
+            }
+            self.requireDirectorySnapshotPins(a, host.cfg.local_node_id, group_id, conf, plan, deadline, cancellation) catch |err| {
+                std.log.warn("Raft directory compaction deferred group_id={} err={s}", .{ group_id, @errorName(err) });
+                return;
+            };
         }
-        self.requireDirectorySnapshotPins(a, host.cfg.local_node_id, group_id, conf, plan, deadline, cancellation) catch |err| {
-            std.log.warn("Raft directory compaction deferred group_id={} err={s}", .{ group_id, @errorName(err) });
-            return;
-        };
         if (!self.dataRaftProtocolProbeActive(deadline, cancellation)) return;
         lockAtomic(&self.data_raft_mutex);
         defer self.data_raft_mutex.unlock();
         if (host.runtime_host.group_incarnations.get(group_id) != incarnation) return;
         const group = host.runtime_host.group(group_id) orelse return;
+        if (retained) |source| {
+            if (!source.current(group, applied, conf.learners[0])) return;
+        }
+        if (!self.dataRaftProtocolProbeActive(deadline, cancellation) or self.background_jobs_shutdown.load(.acquire)) return;
         try group.admitSnapshotTransfer(term, conf);
         if (conf.learners.len == 1) try host.runtime_host.requestLearnerCheckpoint(group_id);
     }
@@ -38801,9 +39028,7 @@ pub const DataServer = struct {
             // The directory transfer capability is distinct from statement and successor probes.
             if (version != 0 and protocol.supportsRaftPortableSnapshotFloor(required_version) and !protocol.supportsRaftPortableSnapshotFloor(version))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
-            if (mounted and version != 0 and (version != plan.statement_carrier or
-                !protocol.supportsStatementDecoder(capabilities.statement_v1) or
-                capabilities.artifact_effect_protocol < protocol.statement_audience_protocol))
+            if (mounted and version != 0 and !plan.supportsStatementPeer(capabilities))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
             common = @min(common, version);
@@ -40320,17 +40545,14 @@ pub const DataServer = struct {
         // every reachable reader even if an earlier voter is offline.
         var affirmative: usize = 0;
         for (plan.peers) |peer| {
-            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline, &cancellation) catch |err| switch (err) {
+            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline, &cancellation, .retry_timeout) catch |err| switch (err) {
                 error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream, error.Timeout => {
                     try checkStatementInstall(budget);
                     continue;
                 },
                 else => return err,
             };
-            if (caps.data_raft_batch_protocol_version != plan.statement_carrier or
-                !protocol.supportsStatementDecoder(caps.statement_v1) or
-                caps.artifact_effect_protocol < protocol.statement_audience_protocol)
-                return error.UnsupportedRaftBatchProtocolVersion;
+            if (!plan.supportsStatementPeer(caps)) return error.UnsupportedRaftBatchProtocolVersion;
             affirmative += 1;
         }
         try checkStatementInstall(budget);
@@ -40411,7 +40633,7 @@ pub const DataServer = struct {
         var ceiling: u16 = protocol.raft_portable_native_snapshot_protocol_version;
         var affirmative: usize = 0;
         for (plan.peers) |peer| {
-            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline_ns, cancellation) catch |err| switch (err) {
+            const caps = self.readDataRaftCapabilities(&client, peer.raft_url, deadline_ns, cancellation, .retry_timeout) catch |err| switch (err) {
                 // Still probe every reachable voter. A negative response,
                 // non-success status or malformed payload cannot be waived.
                 error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream, error.Timeout => {
@@ -85239,6 +85461,195 @@ fn consumerTests() type {
             after = before;
             after.recipient.pq_key_id = null;
             try std.testing.expect(!after.current(&after));
+        }
+
+        test "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion" {
+            const t = std.testing;
+            const a = t.allocator;
+            const Voter = DataServer.DrainingVoter;
+            const voters = [_]u64{ 5, 6, 7 };
+            const change: DataServer.ManagedPeer.Replacement = .{
+                .outgoing = 7,
+                .outgoing_store = 17,
+                .incoming = 4,
+                .incoming_store = 14,
+                .generation = 2,
+                .voters_digest = try DataServer.ManagedPeer.membershipDigest(&voters, 1),
+            };
+            const plan: DataRaftProtocolProbePlan = .{ .peers = &.{.{ .node_id = 7, .raft_url = "http://old" }} };
+            const report: antfly.metadata.table_manager.GroupStatusReport = .{
+                .group_id = 91,
+                .local_voter = true,
+                .voter_count = 3,
+                .voter_set_known = true,
+                .voter_set_fingerprint = antfly.metadata.table_manager.voterSetFingerprint(&voters, null),
+                .raft_term = 2,
+                .raft_applied_index = 6,
+                .raft_membership_index = 6,
+            };
+            var reports = [_]antfly.metadata.table_manager.GroupStatusReport{ report, report };
+            var stores = [_]antfly.metadata.table_manager.StoreRecord{
+                .{
+                    .node_id = 7,
+                    .store_id = 17,
+                    .drain_requested = true,
+                    .reporter_incarnation = 12,
+                    .status_generation = 8,
+                    .replica_root_incarnation = 9,
+                    .replica_root_public_key = @splat(1),
+                    .raft_url = "http://old",
+                    .group_statuses = reports[0..1],
+                },
+                .{ .node_id = 6, .store_id = 16, .group_statuses = reports[1..] },
+            };
+            const source = Voter.capture(&stores, 91, &voters, change, plan) orelse return error.TestUnexpectedResult;
+            stores[0].drain_requested = false;
+            try t.expect(Voter.capture(&stores, 91, &voters, change, plan) == null);
+            stores[0].drain_requested = true;
+            stores[0].raft_url = "http://other";
+            try t.expect(Voter.capture(&stores, 91, &voters, change, plan) == null);
+            stores[0].raft_url = "http://old";
+            reports[0].raft_membership_index -= 1;
+            try t.expect(Voter.capture(&stores, 91, &voters, change, plan) == null);
+            reports[0] = report;
+            reports[0].local_voter = false;
+            try t.expect(Voter.capture(&stores, 91, &voters, change, plan) == null);
+            reports[0] = report;
+            reports[0].joint_consensus = true;
+            try t.expect(Voter.capture(&stores, 91, &voters, change, plan) == null);
+            reports[0] = report;
+            reports[0].voter_set_fingerprint[0] ^= 1;
+            try t.expect(Voter.capture(&stores, 91, &voters, change, plan) == null);
+            reports[0] = report;
+            reports[1].voter_set_fingerprint[0] ^= 1;
+            try t.expect(Voter.capture(&stores, 91, &voters, change, plan) == null);
+            var observed: @import("merge_membership_admission.zig").Observation = .{
+                .applied_index = 7,
+                .statement_target = @as([32]u8, @splat(4)),
+                .statement_head = .{ .position = .{ .term = 2, .index = 6 }, .seal = null },
+            };
+            try t.expect(source.covers(observed));
+            observed.statement_head.?.position.index = 7;
+            try t.expect(!source.covers(observed));
+            observed.statement_head.?.position.index = 6;
+            observed.statement_drain = @as([32]u8, @splat(1));
+            try t.expect(!source.covers(observed));
+            var changes = [_]raft_engine.core.ConfChangeSingle{.{ .node_id = 4, .change_type = .add_learner_node }};
+            const learner = try (raft_engine.core.ConfChangeV2{ .changes = &changes }).encode(a);
+            defer a.free(learner);
+            var suffix = [_]raft_engine.core.Entry{
+                .{ .index = 7, .term = 3 },
+                .{ .index = 8, .term = 3, .entry_type = .conf_change_v2, .data = learner },
+            };
+            var confirmed: Voter.Confirmed = .{ .receipt = source, .head_index = 6, .head_term = 2 };
+            try t.expect(confirmed.matches(6, 2, &.{}, 6, 2, null));
+            try t.expect(!confirmed.matches(6, 1, &.{}, 6, 2, null));
+            confirmed.head_term = 1;
+            try t.expect(!confirmed.matches(6, 2, &.{}, 6, 2, null));
+            const earlier = [_]raft_engine.core.Entry{.{ .index = 6, .term = 2 }};
+            try t.expect(!confirmed.matches(5, 1, &earlier, 6, 2, null));
+            confirmed.head_term = 2;
+            try t.expect(confirmed.matches(5, 1, &earlier, 6, 2, null));
+            try t.expect(confirmed.matches(6, 2, suffix[0..1], 7, 3, null));
+            try t.expect(confirmed.matches(6, 2, &suffix, 8, 3, 4));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 5));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, null));
+            try t.expect(!confirmed.matches(7, 3, suffix[1..], 8, 3, 4));
+            try t.expect(!confirmed.matches(6, 2, suffix[1..], 8, 3, 4));
+            var mutation = "{\"statement_v1\":\"install\"}".*;
+            suffix[0].data = &mutation;
+            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 4));
+            suffix[0] = .{ .index = 7, .term = 3, .entry_type = .conf_change_v2, .data = learner };
+            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 4));
+        }
+
+        test "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain" {
+            const t = std.testing;
+            const a = t.allocator;
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const Fake = struct {
+                probes: [3]usize = @splat(0),
+                refused: ?usize = 0,
+                incompatible: ?usize = null,
+                failure: anyerror = error.ConnectionRefused,
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const index: usize = if (std.mem.startsWith(u8, request.uri, "http://old/")) 0 else if (std.mem.startsWith(u8, request.uri, "http://peer/")) 1 else 2;
+                    self.probes[index] += 1;
+                    if (self.refused == index) return self.failure;
+                    const caps: antfly.public_api.ApiHttpClient.DataRaftCapabilities = .{
+                        .data_raft_batch_protocol_version = protocol.raft_portable_native_snapshot_protocol_version,
+                        .statement_v1 = if (self.incompatible == index) 0 else protocol.statement_decoder_version,
+                        .artifact_effect_protocol = protocol.statement_audience_protocol,
+                    };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, caps, .{}) };
+                }
+            };
+            var fake: Fake = .{};
+            var http_host: antfly.raft.HttpHost = undefined;
+            http_host.request_executor = .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } };
+            var raft: antfly.raft.ManagedHttpHostService = undefined;
+            raft.host.http_host = &http_host;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.backend_runtime = null;
+            server.data_raft = &raft;
+            server.api_server_cfg = .{};
+            server.background_jobs_shutdown = .init(false);
+            const conf: raft_engine.core.ConfState = .{
+                .voters = @constCast(&[_]u64{ 5, 6, 7 }),
+                .learners = @constCast(&[_]u64{4}),
+            };
+            var plan: DataRaftProtocolProbePlan = .{
+                .routes_complete = true,
+                .statement_carrier = protocol.raft_portable_native_snapshot_protocol_version,
+                .conf_state_fingerprint = DataServer.dataRaftConfStateFingerprint(conf),
+                .peers = &.{
+                    .{ .node_id = 7, .raft_url = "http://old" },
+                    .{ .node_id = 6, .raft_url = "http://peer" },
+                    .{ .node_id = 4, .raft_url = "http://new" },
+                },
+            };
+            var handoff: DataServer.DirectoryHandoff = .{
+                .change = .{ .incoming = 4, .incoming_store = 14, .outgoing = 7, .outgoing_store = 17, .generation = 2, .voters_digest = try DataServer.ManagedPeer.membershipDigest(conf.voters, 1) },
+                .donor = .{ .metadata_incarnation = @splat(1), .node_id = 5, .store_id = 15, .root_incarnation = 10, .public_key = @splat(2), .pq_key_id = @as([32]u8, @splat(3)) },
+                .recipient = .{ .metadata_incarnation = @splat(1), .node_id = 4, .store_id = 14, .root_incarnation = 11, .public_key = @splat(5), .pq_key_id = @as([32]u8, @splat(6)) },
+                .reporter = 42,
+                .draining = .{ .reporter = 12, .generation = 8, .root = 9, .key = @splat(1), .term = 2, .applied = 6, .leader = false },
+            };
+            const deadline = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s;
+            const retained = try server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null);
+            try t.expect(retained != null and handoff.confirms(retained));
+            try t.expectEqualDeep([_]usize{ 1, 1, 1 }, fake.probes);
+            handoff.draining.?.reporter += 1;
+            try t.expect(!handoff.confirms(retained));
+            handoff.draining = null;
+            try t.expectError(error.ReadUnavailable, server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null));
+            handoff.draining = retained;
+            for ([_]usize{ 1, 2 }) |peer| {
+                fake.refused = 0;
+                fake.incompatible = peer;
+                try t.expectError(error.UnsupportedRaftBatchProtocolVersion, server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null));
+                fake.refused = peer;
+                fake.incompatible = null;
+                try t.expectError(error.ConnectionRefused, server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null));
+            }
+            fake.refused = null;
+            fake.incompatible = 0;
+            try t.expectError(error.UnsupportedRaftBatchProtocolVersion, server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null));
+            fake.incompatible = null;
+            try t.expect(try server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null) == null);
+            fake.refused = 0;
+            fake.failure = error.UnexpectedHttpStatus;
+            try t.expectError(error.UnexpectedHttpStatus, server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null));
+            fake.failure = error.Timeout;
+            const attempts = fake.probes[0];
+            try t.expectError(error.Timeout, server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null));
+            try t.expectEqual(attempts + 1, fake.probes[0]);
+            fake.failure = error.ConnectionRefused;
+            try t.expectError(error.Timeout, server.probeStatementReplacement(a, &raft, conf, plan, &handoff, 0, null));
+            plan.routes_complete = false;
+            try t.expectError(error.ReadUnavailable, server.probeStatementReplacement(a, &raft, conf, plan, &handoff, deadline, null));
         }
 
         test "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" {

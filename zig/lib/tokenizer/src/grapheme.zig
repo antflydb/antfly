@@ -16,6 +16,7 @@
 //! Linear-time Unicode 16 extended grapheme segmentation (UAX #29).
 //! State is bounded; long combining-mark and emoji sequences need no allocation.
 const std = @import("std");
+pub const canonical_order = @import("canonical_order.zig");
 const data = @import("grapheme_data.zig");
 const Category = enum(u4) { other, cr, lf, control, extend, zwj, ri, prepend, spacing, l, v, t, lv, lvt };
 fn properties(cp: u21) u8 {
