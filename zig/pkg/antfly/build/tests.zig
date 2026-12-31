@@ -2394,6 +2394,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             lib_common_runtime_filters,
         ),
     });
+    if (options.strip and optimize == .fast and
+        b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
+        target.result.os.tag == .macos and target.result.cpu.arch == .aarch64)
+    {
+        // Native stripped Zig 0.17.0 consumer peak plus 20%. Keep the local
+        // partition at the existing 10 GiB aggregate default.
+        const peak = 14_741_979_136;
+        lib_common_tests.step.max_rss = std.mem.alignForward(usize, (peak * 6 + 4) / 5, 256);
+        @import("../../../build_support/antfly/test_partitions.zig").setAuthoredMaxRss(b, lib_common_tests, 10 * 1024 * 1024 * 1024);
+    }
     const run_lib_common_tests = addFilteredTestRunArtifactWithRuntimeFilters(
         b,
         lib_common_tests,
