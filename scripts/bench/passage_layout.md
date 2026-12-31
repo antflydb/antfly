@@ -3639,6 +3639,38 @@ were 4,016 and 618 ms. Eleven first-pass requests exceeded 795 ms, and
 eight would still have exceeded it after subtracting all measured rerank
 time per request. Investigate traversal alongside lookup for that tail.
 
+#### Reference lookup under memory pressure
+
+On the same tree, a 68-query screen selected every sixth request, with
+two passes and memory samples every six requests. Each row ran in a new
+process under the limits above. All rows used hash prefixes. The two
+groups used different executables. Each group has its own control.
+
+| Worker and extra setting | First location reads | Total first reads | Total repeat reads | First / repeat p95 ms |
+|---|---:|---:|---:|---:|
+| Original control | 43,570 | 175,796 | 85,469 | 1,688 / 308 |
+| Resident digest metadata | 49,618 | 299,603 | 157,492 | 3,889 / 797 |
+| LSM cache set to 320 MiB | 44,912 | 229,753 | 144,422 | 2,342 / 921 |
+| Both changes | 53,827 | 554,493 | 392,097 | 2,508 / 2,035 |
+| New control | 43,382 | 175,038 | 84,784 | 1,652 / 275 |
+| Include small blocks | 43,145 | 175,245 | 85,522 | 1,566 / 419 |
+| Compact reference column | 35,766 | 177,521 | 108,318 | 1,487 / 552 |
+
+Repeating the full 408-query schedule with the new worker and the column
+reduced location reads from 195,363 to 159,856 compared with the original
+worker. First-pass traversal increased from 274,924 to 305,440 reads.
+Total reads rose to 660,813 on the first pass and 378,190 on repeat.
+First-pass p95 fell from 481 to 417 ms, with 11 requests above 795 ms
+in each run. Repeat p95 rose from 237 to 288 ms. Opening took 13.33 s
+and 13.75 s respectively. Sampled directory charges grew by 57.7 MiB.
+
+All 2,584 responses across the nine runs passed the eligibility, projection
+and ordering checks. The shorter screen included six requests over 795 ms
+in each control. Use the full schedule for tail comparisons. These single
+runs cannot establish statistical significance or the effect during live
+ingestion. Neither extra lookup option reduced overall reads in the screen.
+Keep both off by default.
+
 In a local ARM64 Linux screen with four CPUs, a 3 GiB limit and no IOPS
 cap, all 11 passes agreed within each of four runs. At normal capacity
 the replicated layout resolved 96.8–96.9% of positions from cache on
