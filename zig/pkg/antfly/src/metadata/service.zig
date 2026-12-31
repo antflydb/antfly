@@ -4522,8 +4522,9 @@ fn relationPersistenceRequiredDecoderVersion(command: metadata_storage.Transitio
 
 test "SQL relation persistence decoder leaves incarnation bootstrap unguarded and gates only owned rows" {
     try std.testing.expectEqual(@as(u16, 0), (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .initialize_metadata_incarnation = "0123456789abcdef0123456789abcdef".* })));
-    try std.testing.expectEqual(metadata_topology_protocol.sql_relation_persistence_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_relation_boot = "{\"signature\":\"sql_binding_mldsa87\"}" })));
     for ([_][]const u8{
+        "{}",
+        "{\"signature\":\"sql_binding_mldsa87\"}",
         "{\"sql_binding_mldsa87\":{}}",
         "{\"sql_binding_mldsa87\":null}",
         "{\"boot_mldsa87\":null}",

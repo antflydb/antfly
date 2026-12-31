@@ -6357,14 +6357,14 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     {
         var read = try source.store.beginReadTxn();
         defer read.abort();
-        try std.testing.expect(!try source.nativeRestoreMldsa87ActiveTxn(&read, group, identity, 4, null));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.requireNativeRestoreMldsa87Txn(&read, group, identity, 4, null));
     }
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.native_restore_mldsa87_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
     {
         var read = try source.store.beginReadTxn();
         defer read.abort();
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, source.nativeRestoreMldsa87ActiveTxn(&read, group, identity, 4, null));
-        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.nativeRestoreMldsa87ActiveTxn(&read, group, upgrade.identity, 4, null));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, source.requireNativeRestoreMldsa87Txn(&read, group, identity, 4, null));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.requireNativeRestoreMldsa87Txn(&read, group, upgrade.identity, 4, null));
     }
     const before_required = try source.snapshotBuilder().buildSnapshot(a, group);
     const required_key = try store_root_enrollment.nativeRestorePqRequiredKey(&key_buf, group, identity.store_id, identity.root_incarnation);
@@ -6417,7 +6417,7 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     {
         var read = try seeded.store.beginReadTxn();
         defer read.abort();
-        try std.testing.expectEqual(rotated_pq.key_id, (try seeded.nativeRestoreMldsa87KeyIdTxn(&read, group, boot)).?);
+        try std.testing.expectEqual(rotated_pq.key_id, try seeded.nativeRestoreMldsa87KeyIdTxn(&read, group, boot));
     }
 
     // Reopen a snapshot of the replacement catalog. The released proof,
@@ -31860,15 +31860,13 @@ pub const ApplyStore = struct {
         var buf: [256]u8 = undefined;
         const key = try store_root_enrollment.nativeRestorePqRequiredKey(&buf, group, enrolled.store_id, enrolled.root_incarnation);
         const pinned = try stagingGet(txn, key);
-        const active = try self.nativeRestoreMldsa87ActiveTxn(txn, group, enrolled, accepted.proof.reporter_incarnation, pinned);
-        const public = try self.storeRootPqKeyTxn(txn, group, enrolled);
-        if (active) {
-            try accepted.verifyPq(public orelse return error.StoreRootEnrollmentChanged);
-            if (pinned == null) try txn.put(key, &enrolled.pq_key_id.?);
-        } else if (accepted.native_restore_mldsa87 != null) return error.TableTopologyProtocolUpgradeRequired;
+        try self.requireNativeRestoreMldsa87Txn(txn, group, enrolled, accepted.proof.reporter_incarnation, pinned);
+        const public = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
+        try accepted.verifyPq(public);
+        if (pinned == null) try txn.put(key, &enrolled.pq_key_id.?);
     }
 
-    fn nativeRestoreMldsa87ActiveTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, enrolled: store_root_enrollment.Identity, reporter: u64, pinned: ?[]const u8) !bool {
+    fn requireNativeRestoreMldsa87Txn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, enrolled: store_root_enrollment.Identity, reporter: u64, pinned: ?[]const u8) !void {
         // Current receipts use an exact key lookup. Only an as-yet unpinned
         // root needs to consult its store's earlier physical enrollments.
         const required = pinned != null or try self.storeHasNativeRestorePqHistoryTxn(txn, group, enrolled.store_id);
@@ -31877,11 +31875,7 @@ pub const ApplyStore = struct {
             const key_id = enrolled.pq_key_id orelse return error.StoreRootEnrollmentChanged;
             if (!std.mem.eql(u8, id, &key_id)) return error.StoreRootEnrollmentChanged;
         }
-        // Only ordered replay before activation can admit classical receipts.
-        _ = self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_restore.version()) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => if (!required) return false else return err,
-            else => return err,
-        };
+        _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_restore.version());
         if (enrolled.pq_key_id == null) return error.StoreRootEnrollmentChanged;
         const current = (try self.loadStoreHeaderTxn(txn, group, enrolled.store_id)) orelse return error.StoreRootEnrollmentChanged;
         defer metadata_table_manager.freeStore(self.alloc, current);
@@ -31890,7 +31884,6 @@ pub const ApplyStore = struct {
             return error.StoreRootEnrollmentChanged;
         if (!required and current.native_generation_restore_version < metadata_table_manager.native_generation_restore_mldsa87_version)
             return error.TableTopologyProtocolUpgradeRequired;
-        return true;
     }
 
     fn storeHasNativeRestorePqHistoryTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, store_id: u64) !bool {
@@ -31909,11 +31902,11 @@ pub const ApplyStore = struct {
         return false;
     }
 
-    fn nativeRestoreMldsa87KeyIdTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, boot: sql_relation_boots.Record) !?[32]u8 {
+    fn nativeRestoreMldsa87KeyIdTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, boot: sql_relation_boots.Record) ![32]u8 {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, boot.identity)) orelse return error.StoreRootEnrollmentChanged;
         var buf: [256]u8 = undefined;
         const pinned = try stagingGet(txn, try store_root_enrollment.nativeRestorePqRequiredKey(&buf, group, enrolled.store_id, enrolled.root_incarnation));
-        if (!try self.nativeRestoreMldsa87ActiveTxn(txn, group, enrolled, boot.reporter_incarnation, pinned)) return null;
+        try self.requireNativeRestoreMldsa87Txn(txn, group, enrolled, boot.reporter_incarnation, pinned);
         _ = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
         return enrolled.pq_key_id.?;
     }
@@ -33200,9 +33193,6 @@ pub const ApplyStore = struct {
         const registration: sql_relation_boots.Registration = .{ .identity = request.identity, .reporter_incarnation = request.reporter_incarnation, .instance = request.native_instance };
         try self.requireSqlRelationRegistrationTxn(txn, group, registration);
         const verifier = (try self.sqlBindingPolicyTxn(txn, group, request.identity)).public;
-        // A first claim has no current boot from which to observe enrollment.
-        // Challenge before proposal, and reject a raced legacy claim on apply.
-        if (request.command == .claim and request.boot_mldsa87 == null) return error.Forbidden;
         try request.verifyBootPq(verifier);
         try stageSqlBindingProofTxn(txn, &request, verifier);
         switch (request.command) {
@@ -38369,13 +38359,12 @@ pub const ApplyStore = struct {
     // binding. The floor and proof are written only after the state-machine
     // comparison succeeds, in the same transaction as the publication.
     fn stageNativeChildBindingTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, proof: sql_binding_auth.SignedBinding, encoded: ?@import("../detached_proof.zig").EncodedSignature) !void {
-        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_initial_fk_receipt_version);
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_initial_fk_receipt_version);
         var buf: [256]u8 = undefined;
         var floor_buf: [160]u8 = undefined;
         const floor = try sql_binding_auth.floorKey(&floor_buf, group, proof.identity.store_id);
         const previous = try stagingGet(txn, floor);
         if (previous) |raw| if (!std.mem.eql(u8, raw, &.{2})) return error.InvalidSqlRelationPersistence;
-        if (proof.version == 1 and encoded == null and previous == null and !ProofPolicy.sql_binding.active(activation.version)) return;
         const raw = try sql_relation_boot_wire.Request.decodeDetachedBindingSignature(&encoded);
         const verifier = try self.requiredOwnerVerifierTxn(txn, group, proof.identity, .sql_binding);
         try proof.verifyPq(verifier, &raw);
@@ -38947,10 +38936,8 @@ pub const ApplyStore = struct {
             } else try previous.apply(a, command);
             if (command.child_receipt) |receipt| if (receipt.native_attestation) |native| {
                 const contract = @import("../../api/relational_fk_generation_publication.zig");
-                if (native.binding.version == 2 or receipt.fk_generation_mldsa87 != null) {
-                    const verifier = try self.requiredOwnerVerifierTxn(txn, group_id, native.binding.identity, ProofPolicy.native_initial_child);
-                    try contract.verifyNativePq(receipt, verifier);
-                }
+                const verifier = try self.requiredOwnerVerifierTxn(txn, group_id, native.binding.identity, ProofPolicy.native_initial_child);
+                try contract.verifyNativePq(receipt, verifier);
                 try self.stageNativeChildBindingTxn(txn, group_id, native.binding, native.sql_binding_mldsa87);
             };
             if (command.native_child_adoption) |proof| try self.stageNativeChildBindingTxn(txn, group_id, proof, command.native_child_adoption_mldsa87);
@@ -113009,8 +112996,9 @@ test "SQL native runtime reports preserve catalog projection and publication pro
                 try legacy_binding.countersignBoot(signing_key);
                 const mixed = try std.json.Stringify.valueAlloc(alloc, legacy_binding, .{});
                 try std.testing.expectError(error.Forbidden, sql_relation_boot_wire.Request.parseSubmission(alloc, mixed));
+                try std.testing.expectError(error.Forbidden, sql_relation_boot_wire.Request.parse(alloc, mixed));
                 try std.testing.expect(std.mem.indexOf(u8, legacy, "sql_binding_mldsa87") == null);
-                try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, legacy));
+                try std.testing.expectError(error.Forbidden, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, legacy));
                 try input.countersign(signer, signing_key);
                 var stripped = input;
                 stripped.sql_binding_mldsa87 = null;
@@ -113025,7 +113013,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
             var request = try input.sign(signer);
             {
                 const stripped = try std.json.Stringify.valueAlloc(alloc, request, .{});
-                try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, stripped));
+                try std.testing.expectError(error.Forbidden, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, stripped));
                 try request.countersignBoot(signing_key);
             }
             const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
@@ -113073,16 +113061,18 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     bad_binding.binding.schema_digest[0] ^= 1;
     bad_binding = try bad_binding.sign(root);
     var bad_request = try (sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .initialized = bad_binding } }).sign(root);
-    // The current decoder requires an enrolled verifier even on the
-    // first initialization. A non-enrolled request cannot reach the
-    // independent schema and ownership checks below.
-    const missing_key = try std.json.Stringify.valueAlloc(a, bad_request, .{});
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.sqlRelationBootPreflightJson(a, group, missing_key));
     const pq_seed: [32]u8 = @splat(71);
     var keys = try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed);
     defer std.crypto.secureZero(u8, std.mem.asBytes(&keys.secret_key));
     const public = keys.public_key.toBytes();
     const pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = StoreRootSigning.pqKeyId(&public) };
+    try bad_request.countersign(root, &pq);
+    bad_request = try bad_request.sign(root);
+    try bad_request.countersignBoot(&pq);
+    const bad_bytes = try std.json.Stringify.valueAlloc(a, bad_request, .{});
+    // Even a complete request cannot reach the schema and ownership
+    // checks below until the original physical verifier is enrolled.
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.sqlRelationBootPreflightJson(a, group, bad_bytes));
     {
         var txn = try store.store.beginWriteTxn();
         errdefer txn.abort();
@@ -113093,11 +113083,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
         try txn.put(try store_root_enrollment.pqKey(&key, group, 1, root.root_incarnation), &public);
         try txn.commit();
     }
-    try bad_request.countersign(root, &pq);
-    bad_request = try bad_request.sign(root);
-    try bad_request.countersignBoot(&pq);
     const refused_cut = try store.standaloneRevisionState();
-    const bad_bytes = try std.json.Stringify.valueAlloc(a, bad_request, .{});
     try std.testing.expect(store.standaloneSqlRelationProjectionNeutral(bad_bytes));
     try std.testing.expectError(error.SqlRelationOwnerChanged, store.sqlRelationBootPreflightJson(a, group, bad_bytes));
     try std.testing.expectEqualDeep(refused_cut, try store.standaloneRevisionState());
@@ -113378,12 +113364,12 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     const claim = try (sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = successor.identity, .reporter_incarnation = successor.reporter_incarnation, .native_instance = @splat(11), .command = .{ .claim = .{ .node_id = 1, .instance = @splat(11), .expected_generation = successor.generation, .expected_instance = successor.instance } } }).sign(root);
     const legacy_claim = try std.json.Stringify.valueAlloc(a, claim, .{});
     const decoder = @import("../schema_reader_wire.zig").sqlRelationBootDecoderVersion;
-    try std.testing.expectEqual(topology_protocol.sql_relation_persistence_version, decoder(legacy_claim));
+    try std.testing.expectEqual(topology_protocol.sql_binding_pq_version, decoder(legacy_claim));
     try std.testing.expect(std.mem.indexOf(u8, legacy_claim, "boot_mldsa87") == null);
     try std.testing.expectError(error.Forbidden, store.sqlRelationBootPreflightJson(a, group, legacy_claim));
     var drain = try (sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = successor.identity, .reporter_incarnation = successor.reporter_incarnation, .native_instance = successor.instance, .command = .{ .begin_drain = .{ .node_id = successor.node_id, .instance = successor.instance } } }).sign(root);
     const legacy_drain = try std.json.Stringify.valueAlloc(a, drain, .{});
-    try std.testing.expectError(error.InvalidSqlRelationPersistence, store.sqlRelationBootPreflightJson(a, group, legacy_drain));
+    try std.testing.expectError(error.Forbidden, store.sqlRelationBootPreflightJson(a, group, legacy_drain));
     try store.applyStandaloneCommand(group, .{ .apply_sql_relation_boot = legacy_drain });
     const unchanged = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, .{ .node = 1 }), .{});
     try std.testing.expectEqual(.ready, unchanged.record.?.phase);
@@ -115295,6 +115281,21 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = successor_enrollment_bytes });
 }
 
+fn signedImageInitializationForTest(proof: sql_binding_auth.SignedBinding, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity) !sql_relation_boot_wire.Request {
+    if (!builtin.is_test) @compileError("Synthetic SQL images are test fixtures only");
+    var request = sql_relation_boot_wire.Request{
+        .metadata_group_id = proof.metadata_group_id,
+        .identity = proof.identity,
+        .reporter_incarnation = proof.reporter_incarnation,
+        .native_instance = proof.binding.native_instance,
+        .command = .{ .initialized = proof },
+    };
+    try request.countersign(root, pq);
+    request = try request.sign(root);
+    try request.countersignBoot(pq);
+    return request;
+}
+
 test "SQL native image publication captures recovering hidden proof before creating its public lifetime" {
     const backing = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(backing);
@@ -115318,7 +115319,10 @@ test "SQL native image publication captures recovering hidden proof before creat
     try plan.validate(a);
     const job: restore_staging.Job = .{ .plan = plan, .plan_digest = try plan.digest(a) };
     const scope: @import("../sql/relation_lifecycle/attestation.zig").CreationScope = .{ .plan_id = plan.id, .plan_digest = job.plan_digest };
-    const proof = try @import("../sql/relation_lifecycle/attestation.zig").SignedBinding.sign(.{ .kind = .initialized, .creation_scope = scope, .metadata_group_id = group, .boot_generation = boot.generation, .identity = identity, .reporter_incarnation = boot.reporter_incarnation, .binding = .{ .descriptor = table.sql_persistence.?, .native_instance = boot.instance, .table_id = table.table_id, .shard_id = 43, .range_id = 43, .physical_root_incarnation = 91, .schema_version = 1, .schema_digest = schema_digest, .catalog_generation = 1, .catalog_fingerprint = @splat(4) } }, root);
+    const provisional = try @import("../sql/relation_lifecycle/attestation.zig").SignedBinding.sign(.{ .kind = .initialized, .creation_scope = scope, .metadata_group_id = group, .boot_generation = boot.generation, .identity = identity, .reporter_incarnation = boot.reporter_incarnation, .binding = .{ .descriptor = table.sql_persistence.?, .native_instance = boot.instance, .table_id = table.table_id, .shard_id = 43, .range_id = 43, .physical_root_incarnation = 91, .schema_version = 1, .schema_digest = schema_digest, .catalog_generation = 1, .catalog_fingerprint = @splat(4) } }, root);
+    const pq = try nativeReporterTestKey(root.root_incarnation);
+    const initialization = try signedImageInitializationForTest(provisional, root, &pq);
+    const proof = initialization.command.initialized;
     // This metadata component supplies signed initialization, never a
     // fabricated native install/activation ACK or full-job publication.
     for (0..2) |pass| {
@@ -115330,11 +115334,12 @@ test "SQL native image publication captures recovering hidden proof before creat
             {
                 var txn = try store.store.beginWriteTxn();
                 errdefer txn.abort();
-                const reporter: metadata.StoreRecord = .{ .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key, .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current, .role = "data", .live = true, .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version };
+                const reporter: metadata.StoreRecord = .{ .native_generation_restore_version = metadata_table_manager.native_sql_binding_pq_version, .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key, .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current, .role = "data", .live = true, .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version };
                 _ = try store.writeStoreComponentsTxn(&txn, group, reporter.store_id, reporter, false, null, null);
                 try txn.commit();
             }
-            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(identity, seed), .{}) });
+            var enrollment: store_root_enrollment.HybridProof = undefined;
+            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try enrollment.sign(identity, root, &pq), .{}) });
             var txn = try store.store.beginWriteTxn();
             errdefer txn.abort();
             var key: [320]u8 = undefined;
@@ -115346,7 +115351,7 @@ test "SQL native image publication captures recovering hidden proof before creat
             try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").stagePlan(&txn, group, plan, job.plan_digest);
             // Existing receiver validates the actual Boot, initialized signature,
             // reservation and immutable schema before storing this image.
-            try store.stageSqlRelationInitializedBindingTxn(&txn, group, proof);
+            try store.applySqlRelationBootTxn(&txn, group, try std.json.Stringify.valueAlloc(a, initialization, .{}));
             try txn.put(try restore_staging.progressKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, restore_staging.Progress{ .state = .activating }, .{}));
             try txn.commit();
         }
@@ -115751,7 +115756,8 @@ fn exerciseNativeSettlement(mode: enum { maintenance, publication, retirement, u
                 _ = try store.writeStoreComponentsTxn(&txn, group, reporter.store_id, reporter, false, null, null);
                 try txn.commit();
             }
-            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(identity, seed), .{}) });
+            var enrollment: store_root_enrollment.HybridProof = undefined;
+            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try enrollment.sign(identity, root, &pq), .{}) });
             {
                 var txn = try store.store.beginWriteTxn();
                 errdefer txn.abort();
@@ -115801,19 +115807,9 @@ fn exerciseNativeSettlement(mode: enum { maintenance, publication, retirement, u
             }
             var txn = try store.store.beginWriteTxn();
             errdefer txn.abort();
-            if (mode == .maintenance) {
-                try store.stageSqlRelationInitializedBindingTxn(&txn, group, proof);
-            } else {
-                var key: [320]u8 = undefined;
-                var enrolled = boot.identity;
-                enrolled.pq_key_id = pq.key_id;
-                try txn.put(try store_root_enrollment.key(&key, group, 1, root.root_incarnation), try std.json.Stringify.valueAlloc(a, enrolled, .{}));
-                try txn.put(try store_root_enrollment.pqKey(&key, group, 1, root.root_incarnation), &public);
-                var init = sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .initialized = proof } };
-                try init.countersign(root, &pq);
-                init = try init.sign(root);
-                try init.countersignBoot(&pq);
-                try store.applySqlRelationBootTxn(&txn, group, try std.json.Stringify.valueAlloc(a, init, .{}));
+            const initialization = try signedImageInitializationForTest(proof, root, &pq);
+            try store.applySqlRelationBootTxn(&txn, group, try std.json.Stringify.valueAlloc(a, initialization, .{}));
+            if (mode != .maintenance) {
                 old_entry = (try sql_relation_lifetimes.read(a, &txn, group, table.table_id)).?;
                 if (mode == .unlogged_publication) {
                     const begin: index_publication.Begin = .{ .plan = plan };
@@ -115886,7 +115882,7 @@ fn exerciseNativeSettlement(mode: enum { maintenance, publication, retirement, u
                 uninitialized.initialized = null;
                 try std.testing.expectError(error.SqlRelationOwnerChanged, loss.requireSubject(group, replacement_boot, uninitialized));
                 committed = try (sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = boot.identity, .native_instance = replacement_boot.instance, .reporter_incarnation = boot.reporter_incarnation, .command = .{ .settle_lost_native = loss } }).sign(root);
-                try std.testing.expectError(error.InvalidSqlRelationPersistence, store.sqlRelationBootPreflightJson(a, group, try std.json.Stringify.valueAlloc(a, committed, .{})));
+                try std.testing.expectError(error.Forbidden, store.sqlRelationBootPreflightJson(a, group, try std.json.Stringify.valueAlloc(a, committed, .{})));
                 try committed.countersignBoot(&pq);
                 var changed = committed;
                 changed.command.settle_lost_native.cut_digest[0] ^= 1;
@@ -116021,7 +116017,10 @@ test "SQL native image published restore proof binds full current metadata acros
     try plan.validate(a);
     const job: restore_staging.Job = .{ .plan = plan, .plan_digest = try plan.digest(a) };
     const scope: @import("../sql/relation_lifecycle/attestation.zig").CreationScope = .{ .plan_id = plan.id, .plan_digest = job.plan_digest };
-    const proof = try @import("../sql/relation_lifecycle/attestation.zig").SignedBinding.sign(.{ .kind = .initialized, .creation_scope = scope, .metadata_group_id = group, .boot_generation = boot.generation, .identity = identity, .reporter_incarnation = boot.reporter_incarnation, .binding = .{ .descriptor = table.sql_persistence.?, .native_instance = boot.instance, .table_id = table.table_id, .shard_id = 43, .range_id = 43, .physical_root_incarnation = 91, .schema_version = 1, .schema_digest = schema_digest, .catalog_generation = 1, .catalog_fingerprint = @splat(4) } }, root);
+    const provisional = try @import("../sql/relation_lifecycle/attestation.zig").SignedBinding.sign(.{ .kind = .initialized, .creation_scope = scope, .metadata_group_id = group, .boot_generation = boot.generation, .identity = identity, .reporter_incarnation = boot.reporter_incarnation, .binding = .{ .descriptor = table.sql_persistence.?, .native_instance = boot.instance, .table_id = table.table_id, .shard_id = 43, .range_id = 43, .physical_root_incarnation = 91, .schema_version = 1, .schema_digest = schema_digest, .catalog_generation = 1, .catalog_fingerprint = @splat(4) } }, root);
+    const pq = try nativeReporterTestKey(root.root_incarnation);
+    const initialization = try signedImageInitializationForTest(provisional, root, &pq);
+    const proof = initialization.command.initialized;
     const owner_scope = try restore_staging.ownerScope(a, plan, job.plan_digest, target, range);
     const selected: sql_relation_boots.PublishedRestoreRequest = .{ .creation_scope = scope, .scope_digest = owner_scope.digest(), .table_id = table.table_id, .group_id = range.group_id };
     const query: sql_relation_boots.Query = .{ .node = boot.node_id, .binding_table = table.table_id, .creation_scope = scope, .published_restore = selected };
@@ -116034,11 +116033,12 @@ test "SQL native image published restore proof binds full current metadata acros
             {
                 var txn = try store.store.beginWriteTxn();
                 errdefer txn.abort();
-                const reporter: metadata.StoreRecord = .{ .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key, .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current, .role = "data", .live = true, .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version };
+                const reporter: metadata.StoreRecord = .{ .native_generation_restore_version = metadata_table_manager.native_sql_binding_pq_version, .store_id = 1, .node_id = 1, .reporter_incarnation = 1, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key, .schema_reader = metadata_table_manager.SchemaReaderCapabilities.current, .role = "data", .live = true, .relational_topology_protocol_version = metadata_table_manager.native_relation_protocol_version };
                 _ = try store.writeStoreComponentsTxn(&txn, group, reporter.store_id, reporter, false, null, null);
                 try txn.commit();
             }
-            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(identity, seed), .{}) });
+            var enrollment: store_root_enrollment.HybridProof = undefined;
+            try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try enrollment.sign(identity, root, &pq), .{}) });
             var txn = try store.store.beginWriteTxn();
             errdefer txn.abort();
             var key: [320]u8 = undefined;
@@ -116050,7 +116050,7 @@ test "SQL native image published restore proof binds full current metadata acros
             try @import("../sql/relation_lifecycle/hidden_lifetimes.zig").stagePlan(&txn, group, plan, job.plan_digest);
             // Existing receiver validates the actual Boot, initialized signature,
             // reservation and immutable schema before storing this image.
-            try store.stageSqlRelationInitializedBindingTxn(&txn, group, proof);
+            try store.applySqlRelationBootTxn(&txn, group, try std.json.Stringify.valueAlloc(a, initialization, .{}));
             try txn.put(try restore_staging.progressKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, restore_staging.Progress{ .state = .activating }, .{}));
             // Metadata component: model the accepted public cut using the
             // real prepared table/lifetime writers and retained canonical job.

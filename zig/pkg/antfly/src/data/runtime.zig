@@ -69187,13 +69187,15 @@ fn consumerTests() type {
             {
                 var classical = acceptance;
                 classical.native_restore_mldsa87 = null;
-                const legacy_receipt: stages.Command = .{
+                const stripped_receipt: stages.Command = .{
                     .id = plan.id,
                     .expected_revision = activating.revision,
                     .action = .target_admissions_activated,
-                    .receipt = .{ .group_id = 43, .range_id = 43, .plan_digest = digest, .completion_digest = try classical.completionDigest(), .native_empty_acceptance = classical },
+                    .receipt = .{ .group_id = 43, .range_id = 43, .plan_digest = digest, .completion_digest = try classical.digest(), .native_empty_acceptance = classical },
                 };
-                try store.applyStandaloneCommand(group, .{ .apply_restore_staging = try std.json.Stringify.valueAlloc(scratch, legacy_receipt, .{}) });
+                const stripped = try std.json.Stringify.valueAlloc(scratch, stripped_receipt, .{});
+                try std.testing.expectError(error.InvalidRestoreStaging, stages.parseCommand(scratch, stripped));
+                try store.applyStandaloneCommand(group, .{ .apply_restore_staging = stripped });
                 try std.testing.expect((try store.loadRestoreStagingReceipt(scratch, group, plan.id, .activating, 43)) == null);
             }
             try std.testing.expectEqual(.recovering, (try Provider.boot(&provider, scratch, .{ .node = 9 }, null)).record.?.phase);
