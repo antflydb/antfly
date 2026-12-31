@@ -213,6 +213,37 @@ fresh index counts, boundary rankings and any generated skip coverage.
 Never resubmit the batch. The later majority-write step still requires
 its original acknowledgement.
 
+### Replacement, key retirement and declared coverage
+
+The stripped Debug package at `e280884038` (CLI `070d562bcd4d`,
+library `b84d518260d9`) passed the following checks on local encrypted
+volumes. Each row records a separate run.
+
+| Check | Result | Elapsed |
+| --- | --- | --- |
+| QuePaxa chained replacement and three mixed vector volume losses | 4 passed | 663.18 s |
+| Raft mixed, buffered and chunked volume loss plus two outage cases | 3 passed, 2 failed | 852.13 s |
+| Statement recovery | 4 passed | 76.63 s |
+| Retirement quorum | 2 passed | 23.17 s |
+| Managed Raft rotation on the Raft and QuePaxa hosts | 2 passed | 328.69 s |
+
+The two Raft failures were the generated and chunked indexes after a
+majority write during the outage. The replacement checks now verify the
+retained statement stamps and preserve the log after the reporter's cut.
+The same verifier checks its deadline during long walks and before
+accepting even an empty suffix. The native run at that revision recorded
+1,822 passes and one failure. A cancellation assertion expected a
+different error spelling. The correction is in `b8e5ae6520`.
+
+The CLI and library at `8d356f079d` built in 108 steps. The generated
+source checks now cover the manifest digest in MCP restore, the query
+consistency field, the shared TLS ClientHello prefix, the combined source
+catalog and the current error names. Ten MCP schema tests and five
+targeted storage and authorization checks passed. The release runner
+must execute each named case. The focused QuePaxa runtime filter now
+selects both inherited replay tests. The recovery selection includes
+the Raft file snapshot tests.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -237,7 +268,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-223 engine regressions. They include separate 4,096-range proof recovery
+225 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -253,10 +284,11 @@ require the promoted primary to preserve its log through two restarts and
 a key rewrap, refuse a substituted slot store, reject malformed ownership
 records and preserve any suffix whose ownership is uncertain. A switch
 without a progress receipt must prevent adoption until a cold reopen
-reconciles the two logs. Two Raft tests cover a draining voter whose
+reconciles the two logs. Four Raft tests cover a draining voter whose
 last reported applied position can still be checked against the mounted
-statement, compacted boundary and exact learner entry. Every surviving
-peer and the learner must still answer a fresh decoder probe. A ranked
+statement, compacted boundary and exact learner entry. The MCP
+restore check requires a supplied manifest digest to reach restore
+admission and rejects conflicting policies. Every surviving peer and the learner must still answer a fresh decoder probe. A ranked
 read that receives a temporary index readiness error may select another
 voter only before publication, under its original read and permission
 fences. Three native restore tests cover release of the encoded buffer,
