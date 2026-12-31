@@ -38732,6 +38732,19 @@ pub const DataServer = struct {
             };
         }
 
+        // Both replacement paths walk the retained log under the Raft
+        // owner lock. Borrow the live request only for this synchronous check.
+        const Budget = struct {
+            server: *DataServer,
+            deadline: u64,
+            cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation = null,
+
+            fn active(self: Budget) bool {
+                return !self.server.background_jobs_shutdown.load(.acquire) and
+                    self.server.dataRaftProtocolProbeActive(self.deadline, self.cancellation);
+            }
+        };
+
         /// Only the mounted projection can turn the catalog's report into
         /// evidence for the current statement head. Retain no borrowed bytes.
         const Confirmed = struct {
@@ -38744,16 +38757,16 @@ pub const DataServer = struct {
             /// may reach the reporter but cannot hide a later command. Only
             /// already applied data on this route can advance its head.
             /// The single permitted membership entry is this exact learner.
-            fn current(self: Confirmed, group: anytype, applied: u64, learner: ?u64) bool {
+            fn current(self: Confirmed, group: anytype, applied: u64, learner: ?u64, budget: Budget) bool {
                 const core = &group.raw_node.raft;
                 const status = group.status();
                 if (status.applied_index != applied or status.last_index != applied or status.hard.commit_index != applied or
                     core.pending_conf_index > applied or core.log.stable_index < applied or
                     self.receipt.term > status.hard.current_term or (self.receipt.leader and self.receipt.term == status.hard.current_term)) return false;
-                return self.matches(core.log.snapshot_index, core.log.snapshot_term, core.log.entries.items, applied, status.hard.current_term, learner);
+                return self.matches(core.log.snapshot_index, core.log.snapshot_term, core.log.entries.items, applied, status.hard.current_term, learner, budget);
             }
 
-            fn matches(self: Confirmed, base: u64, base_term: u64, entries: []const raft_engine.core.Entry, applied: u64, term: u64, learner: ?u64) bool {
+            fn matches(self: Confirmed, base: u64, base_term: u64, entries: []const raft_engine.core.Entry, applied: u64, term: u64, learner: ?u64, budget: anytype) bool {
                 if (self.receipt.applied < base or self.receipt.applied > applied or applied - base != entries.len) return false;
                 const offset: usize = @intCast(self.receipt.applied - base);
                 if (offset != 0 and entries[offset - 1].index != self.receipt.applied) return false;
@@ -38773,6 +38786,9 @@ pub const DataServer = struct {
                 }
                 var added = false;
                 for (entries[offset..], 0..) |entry, i| {
+                    // Each stamp decode is bounded. Poll between batches and
+                    // once more at the end, even for a short or empty suffix.
+                    if (i != 0 and i % 32 == 0 and !budget.active()) return false;
                     if (entry.index != self.receipt.applied + i + 1 or entry.term < previous or entry.term > term) return false;
                     previous = entry.term;
                     if (entry.entry_type == .normal and entry.data.len == 0) continue;
@@ -38784,7 +38800,7 @@ pub const DataServer = struct {
                     if (added or !@import("merge_membership_admission.zig").Addition.canonicalEntry(entry, learner orelse return false, false)) return false;
                     added = true;
                 }
-                return added == (learner != null);
+                return added == (learner != null) and budget.active();
             }
         };
     };
@@ -38820,15 +38836,16 @@ pub const DataServer = struct {
         // Called synchronously from the local leader append, under the Raft
         // owner lock. The remote checks are complete and no result is cached.
         fn current(self: *const StatementAddition, server: *DataServer) bool {
+            const budget: DrainingVoter.Budget = .{ .server = server, .deadline = self.deadline };
             if (self.handoff.recipient.node_id != self.permit.incoming or self.handoff.donor.node_id != self.permit.leader or
-                server.background_jobs_shutdown.load(.acquire) or server.dataRaftMonotonicNs() >= self.deadline) return false;
+                !budget.active()) return false;
             const raft = server.data_raft orelse return false;
             const host = raft.host.http_host.host;
             const group = host.runtime_host.group(self.permit.group) orelse return false;
             const incarnation = host.runtime_host.group_incarnations.get(self.permit.group) orelse return false;
             if (self.permit.promotion and !group.learnerReadyForPromotion(self.permit.incoming, self.permit.applied)) return false;
             if (self.retained) |source| {
-                if (!source.current(group, self.permit.applied, if (self.permit.promotion) self.permit.incoming else null)) return false;
+                if (!source.current(group, self.permit.applied, if (self.permit.promotion) self.permit.incoming else null, budget)) return false;
             }
             return self.permit.current(group.status(), incarnation);
         }
@@ -39116,15 +39133,16 @@ pub const DataServer = struct {
                 return;
             };
         }
-        if (!self.dataRaftProtocolProbeActive(deadline, cancellation)) return;
+        const budget: DrainingVoter.Budget = .{ .server = self, .deadline = deadline, .cancellation = cancellation };
+        if (!budget.active()) return;
         lockAtomic(&self.data_raft_mutex);
         defer self.data_raft_mutex.unlock();
         if (host.runtime_host.group_incarnations.get(group_id) != incarnation) return;
         const group = host.runtime_host.group(group_id) orelse return;
+        if (!budget.active()) return;
         if (retained) |source| {
-            if (!source.current(group, applied, conf.learners[0])) return;
+            if (!source.current(group, applied, conf.learners[0], budget)) return;
         }
-        if (!self.dataRaftProtocolProbeActive(deadline, cancellation) or self.background_jobs_shutdown.load(.acquire)) return;
         // A learner can install a checkpoint newer than the lost voter's
         // report. Preserve the intervening log until promotion validates
         // the original enrollment, logical route and committed suffix again.
@@ -85595,6 +85613,12 @@ fn consumerTests() type {
             try std.testing.expect(!after.current(&after));
         }
 
+        const uninterrupted_suffix = struct {
+            fn active(_: @This()) bool {
+                return true;
+            }
+        }{};
+
         test "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion" {
             const t = std.testing;
             const a = t.allocator;
@@ -85676,25 +85700,25 @@ fn consumerTests() type {
                 .{ .index = 8, .term = 3, .entry_type = .conf_change_v2, .data = learner },
             };
             var confirmed: Voter.Confirmed = .{ .receipt = source, .head_index = 6, .head_term = 2 };
-            try t.expect(confirmed.matches(6, 2, &.{}, 6, 2, null));
-            try t.expect(!confirmed.matches(6, 1, &.{}, 6, 2, null));
+            try t.expect(confirmed.matches(6, 2, &.{}, 6, 2, null, uninterrupted_suffix));
+            try t.expect(!confirmed.matches(6, 1, &.{}, 6, 2, null, uninterrupted_suffix));
             confirmed.head_term = 1;
-            try t.expect(!confirmed.matches(6, 2, &.{}, 6, 2, null));
+            try t.expect(!confirmed.matches(6, 2, &.{}, 6, 2, null, uninterrupted_suffix));
             const earlier = [_]raft_engine.core.Entry{.{ .index = 6, .term = 2 }};
-            try t.expect(!confirmed.matches(5, 1, &earlier, 6, 2, null));
+            try t.expect(!confirmed.matches(5, 1, &earlier, 6, 2, null, uninterrupted_suffix));
             confirmed.head_term = 2;
-            try t.expect(confirmed.matches(5, 1, &earlier, 6, 2, null));
-            try t.expect(confirmed.matches(6, 2, suffix[0..1], 7, 3, null));
-            try t.expect(confirmed.matches(6, 2, &suffix, 8, 3, 4));
-            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 5));
-            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, null));
-            try t.expect(!confirmed.matches(7, 3, suffix[1..], 8, 3, 4));
-            try t.expect(!confirmed.matches(6, 2, suffix[1..], 8, 3, 4));
+            try t.expect(confirmed.matches(5, 1, &earlier, 6, 2, null, uninterrupted_suffix));
+            try t.expect(confirmed.matches(6, 2, suffix[0..1], 7, 3, null, uninterrupted_suffix));
+            try t.expect(confirmed.matches(6, 2, &suffix, 8, 3, 4, uninterrupted_suffix));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 5, uninterrupted_suffix));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, null, uninterrupted_suffix));
+            try t.expect(!confirmed.matches(7, 3, suffix[1..], 8, 3, 4, uninterrupted_suffix));
+            try t.expect(!confirmed.matches(6, 2, suffix[1..], 8, 3, 4, uninterrupted_suffix));
             var mutation = "{\"statement_v1\":\"install\"}".*;
             suffix[0].data = &mutation;
-            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 4));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 4, uninterrupted_suffix));
             suffix[0] = .{ .index = 7, .term = 3, .entry_type = .conf_change_v2, .data = learner };
-            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 4));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 4, uninterrupted_suffix));
         }
 
         test "raft model encrypted statement replacement validates missed writes against the original mounted route" {
@@ -85742,25 +85766,56 @@ fn consumerTests() type {
                 .head_index = 10,
                 .head_term = 3,
             };
-            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4, uninterrupted_suffix));
             confirmed.continuation = try Stamp.Route.capture(&fence);
-            try t.expect(confirmed.matches(6, 2, suffix[0..4], 10, 3, null));
-            try t.expect(confirmed.matches(6, 2, &suffix, 11, 3, 4));
-            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 5));
-            try t.expect(!confirmed.matches(7, 2, suffix[1..], 11, 3, 4));
+            try t.expect(confirmed.matches(6, 2, suffix[0..4], 10, 3, null, uninterrupted_suffix));
+            try t.expect(confirmed.matches(6, 2, &suffix, 11, 3, 4, uninterrupted_suffix));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 5, uninterrupted_suffix));
+            try t.expect(!confirmed.matches(7, 2, suffix[1..], 11, 3, 4, uninterrupted_suffix));
             confirmed.head_index = 9;
-            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4, uninterrupted_suffix));
             confirmed.head_index = 10;
             fence.topology_epoch += 1;
             const next = try entries.encode(a, target, clock, request);
             defer a.free(next);
             for ([_][]const u8{ next, "{\"table\":\"docs\",\"batch\":null,\"statement_v1\":0}", "{\"statement_freeze\":{}}", "{\"statement_v1\":\"install\"}" }) |other| {
                 suffix[0].data = @constCast(other);
-                try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4));
+                try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4, uninterrupted_suffix));
             }
             suffix[0].data = row;
             suffix[3].data = &.{};
-            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4, uninterrupted_suffix));
+        }
+
+        test "raft model encrypted statement replacement interrupts long suffix walks and rechecks at the cut" {
+            const t = std.testing;
+            const confirmed: DataServer.DrainingVoter.Confirmed = .{
+                .receipt = .{ .reporter = 7, .generation = 11, .root = 81, .key = @splat(3), .term = 2, .applied = 6, .leader = false },
+                .head_index = 6,
+                .head_term = 2,
+            };
+            var suffix: [65]raft_engine.core.Entry = undefined;
+            for (&suffix, 7..) |*entry, index| entry.* = .{ .index = index, .term = 3 };
+            const Probe = struct {
+                allowed: usize,
+                polls: usize = 0,
+
+                fn active(self: *@This()) bool {
+                    self.polls += 1;
+                    return self.polls <= self.allowed;
+                }
+            };
+            var expired: Probe = .{ .allowed = 0 };
+            try t.expect(!confirmed.matches(6, 2, &.{}, 6, 2, null, &expired));
+            try t.expect(!confirmed.matches(6, 2, suffix[0..1], 7, 3, null, &expired));
+            try t.expectEqual(2, expired.polls);
+            var interrupted: Probe = .{ .allowed = 1 };
+            try t.expect(!confirmed.matches(6, 2, &suffix, 71, 3, null, &interrupted));
+            try t.expectEqual(2, interrupted.polls);
+            var final_check: Probe = .{ .allowed = 2 };
+            try t.expect(!confirmed.matches(6, 2, &suffix, 71, 3, null, &final_check));
+            try t.expectEqual(3, final_check.polls);
+            try t.expect(confirmed.matches(6, 2, &suffix, 71, 3, null, uninterrupted_suffix));
         }
 
         test "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain" {
