@@ -8123,11 +8123,13 @@ pub const CudaCompute = struct {
     pub const canBorrowLightOnRecurrentWeight = lightonocr_family.canBorrowLightOnRecurrentWeight;
     pub const preparePackedLightOnRecurrentState = lightonocr_family.preparePackedLightOnRecurrentState;
     pub const prepareLightOnRecurrentStateWithBudget = lightonocr_family.prepareLightOnRecurrentStateWithBudget;
+    pub const ensureLightOnRecurrentState = lightonocr_family.ensureLightOnRecurrentState;
     pub const gatedDeltaLinearCoreBatch = gated_delta_core.gatedDeltaLinearCoreBatch;
     pub const gatedDeltaLinearCoreRaggedBatch = gated_delta_core.gatedDeltaLinearCoreRaggedBatch;
     pub const gatedDeltaLinearCorePrefillBatch = gated_delta_core.gatedDeltaLinearCorePrefillBatch;
     pub const gatedDeltaLinearCore = gated_delta_core.gatedDeltaLinearCore;
     pub const recurrentStateViews = gated_delta_core.stateViews;
+    pub const ensureRecurrentState = gated_delta_core.ensureState;
 };
 
 pub fn deinitResidentWeights(self: *CudaCompute) void {

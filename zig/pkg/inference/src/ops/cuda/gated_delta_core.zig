@@ -362,6 +362,22 @@ pub fn canStartChunk(self: *const CudaCompute, n: usize, kh: usize, vh: usize) b
         !platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DISABLE_CHUNK_CORE");
 }
 
+/// The schedule of a multi-row recurrent prefix (dim 128, kernel 4). The
+/// released GB10 16/16-head prefix uses one block per token and head. Its
+/// convolution, normalization tree and gate rounding are identical to the
+/// serial schedule; singleton decode stays on its existing policy in
+/// `Module.run`. The eager prefill core and a planned prompt chunk
+/// (`gatedDeltaStepOp` over several rows) take the same schedule, so a
+/// planned chunk gives the eager prefill's bits.
+fn prefixSchedule(self: *const CudaCompute, kh: usize, vh: usize) @import("gated_delta.zig").PrefixSchedule {
+    const measured_prefix = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and kh == 16 and vh == 16;
+    const parallel_prefix = self.capability_profile == .lightonocr3 and (self.decider.cuda or (self.lighton.parallel_prefix orelse measured_prefix));
+    const recurrent = @import("gated_delta.zig");
+    if (!parallel_prefix) return .serial;
+    if (!self.decider.cuda and self.lighton.prefix_shared_qk_enabled and recurrent.packetGeometrySupported(kh, vh, 128, 128, 4)) return .parallel_shared_qk;
+    return .parallel;
+}
+
 pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gated_delta.zig").State, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
     if (cb.kind() != .cuda) return null;
@@ -494,20 +510,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
         }, fused);
         if (!defer_norm) try self.lighton.recurrent.finishDecider(&self.ctx, pointers, n, vh, request.eps);
     } else {
-        // The released GB10 16/16-head prefix uses one block per token
-        // and head. Its convolution, normalization tree and gate rounding
-        // are identical to the serial schedule; singleton decode stays on
-        // its existing policy in Module.run.
-        const measured_prefix = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and kh == 16 and vh == 16;
-        const parallel_prefix = self.capability_profile == .lightonocr3 and (self.decider.cuda or (self.lighton.parallel_prefix orelse measured_prefix));
-        const recurrent = @import("gated_delta.zig");
-        const schedule: recurrent.PrefixSchedule = if (!parallel_prefix)
-            .serial
-        else if (!self.decider.cuda and self.lighton.prefix_shared_qk_enabled and recurrent.packetGeometrySupported(kh, vh, request.dim, request.value_dim, request.conv_kernel))
-            .parallel_shared_qk
-        else
-            .parallel;
-        try self.lighton.recurrent.run(&self.ctx, pointers, n, kh, vh, state.initialized, request.eps, self.lighton.cached_recurrent_gates, schedule);
+        try self.lighton.recurrent.run(&self.ctx, pointers, n, kh, vh, state.initialized, request.eps, self.lighton.cached_recurrent_gates, prefixSchedule(self, kh, vh));
     }
     std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);
     state.initialized = true;
@@ -665,7 +668,14 @@ pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepReque
         return output;
     }
     try self.lighton.recurrent.init(&self.ctx);
-    const layout = try @import("gated_delta.zig").PacketScratch.init(n, channels, 0);
+    // A prompt chunk (several rows) runs the eager prefill core's program:
+    // its cached gates and prefix schedule (`prefixSchedule`), so a planned
+    // chunk's state and output are the eager prefill's bits. A zeroed slot
+    // reads as the eager core's uninitialized history and matrix (both
+    // substitute +0). One row keeps the step's serial program.
+    const prefix = n > 1;
+    const cached_gates = prefix and self.lighton.cached_recurrent_gates;
+    const layout = try @import("gated_delta.zig").PacketScratch.init(n, channels, if (cached_gates) width else 0);
     var scratch = try allocDecoderOperationScratch(self, n, layout.bytes);
     defer releaseDeviceBuffer(self, &scratch);
     if (recurrent_in.buffer.ptr != recurrent_state.buffer.ptr)
@@ -673,17 +683,33 @@ pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepReque
     const shape = [_]i32{ @intCast(n), @intCast(width) };
     const output = (try allocUninitF32ShapeOp(self, &shape)).?;
     errdefer freeTensor(self, output);
+    // With cached gates the convolution leaves the gates in the output and
+    // the core goes to its own plane, as in `gatedDeltaLinearCore`.
+    const core_ptr = if (cached_gates) scratch.ptr + layout.core_offset else tensorFromCt(output).buffer.ptr;
     const pointers = [14]driver_mod.CUdeviceptr{
         tensorFromCt(request.mixed).buffer.ptr, weights[0].ptr,
         conv_in.buffer.ptr,                     conv_out.buffer.ptr,
         scratch.ptr,                            tensorFromCt(request.beta).buffer.ptr,
         tensorFromCt(request.a).buffer.ptr,     weights[1].ptr,
         weights[2].ptr,                         recurrent_state.buffer.ptr,
-        tensorFromCt(output).buffer.ptr,        tensorFromCt(request.z).buffer.ptr,
+        core_ptr,                               tensorFromCt(request.z).buffer.ptr,
         weights[3].ptr,                         tensorFromCt(output).buffer.ptr,
     };
-    try self.lighton.recurrent.run(&self.ctx, pointers, n, kh, vh, true, request.eps, false, .serial);
+    try self.lighton.recurrent.run(&self.ctx, pointers, n, kh, vh, true, request.eps, cached_gates, if (prefix) prefixSchedule(self, kh, vh) else .serial);
     return output;
+}
+
+/// Make a layer's device state before any eager core ran (the CUDA side of
+/// `gpt.PlainRecurrentState.writeBack` for a sequence whose prompt chunks
+/// were planned): `ensureLightOnRecurrentState`. `pre_admitted`: the
+/// sequence's device-only state, whose envelope its owner already admitted
+/// (the eager core's `device_state_admitted`).
+pub fn ensureState(cb: *const ops.ComputeBackend, state: *@import("gated_delta.zig").State, key_heads: usize, value_heads: usize, dim: usize, kernel: usize, pre_admitted: bool) !void {
+    if (comptime !cuda_enabled) return error.UnsupportedOperation;
+    if (cb.kind() != .cuda) return error.UnsupportedOperation;
+    if (dim != 128 or kernel != 4 or key_heads == 0 or value_heads == 0 or value_heads % key_heads != 0) return error.InvalidTensorShape;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    try self.ensureLightOnRecurrentState(state, key_heads, value_heads, pre_admitted);
 }
 
 /// Borrowed views of a prefilled page's current history and recurrent
@@ -1294,6 +1320,135 @@ test "Decider CUDA chunked linear core matches recurrence and resets row history
 test "CUDA gated delta step ping-pongs caller state and matches native" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     try checkStepAgainstNative(1, 2, .grouped, .silu);
+}
+
+test "LightOnOCR3 CUDA planned prompt chunks through the gated delta step give the eager prefill core's bits" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const recurrent = @import("gated_delta.zig");
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    compute.capability_profile = .lightonocr3;
+    compute.lighton.cached_recurrent_gates = true;
+    const cb = compute.computeBackend();
+    const kh: usize = 16;
+    const chunks = [_]usize{ 9, 6 };
+    const seq = chunks[0] + chunks[1];
+    // 16/16 heads (0.8B) and 16/32 (4B), each on the serial, parallel and
+    // shared-Q/K prefix schedules.
+    for ([_]usize{ 16, 32 }) |vh| for ([_]?bool{ false, true, true }, [_]bool{ false, false, true }) |parallel, shared_qk| {
+        compute.lighton.parallel_prefix = parallel;
+        compute.lighton.prefix_shared_qk_enabled = shared_qk;
+        const channels = (2 * kh + vh) * 128;
+        const width = vh * 128;
+        const values = struct {
+            fn fill(allocator: std.mem.Allocator, count: usize, seed: f32) ![]f32 {
+                const out = try allocator.alloc(f32, count);
+                for (out, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * seed) * 0.5;
+                return out;
+            }
+        };
+        const host = [_][]f32{
+            try values.fill(a, seq * channels, 0.017),
+            try values.fill(a, seq * width, 0.013),
+            try values.fill(a, seq * vh, 0.31),
+            try values.fill(a, seq * vh, 0.23),
+            try values.fill(a, channels * 4, 0.071),
+            try values.fill(a, vh, 0.5),
+            try values.fill(a, vh, 0.7),
+            try values.fill(a, 128, 0.11),
+        };
+        defer for (host) |buffer| a.free(buffer);
+        for (host[5]) |*v| v.* -= 0.8;
+        const widths = [_]usize{ channels, width, vh, vh };
+        var inputs: [4]CT = undefined;
+        for (host[0..4], widths, &inputs) |buffer, w, *input| input.* = try cb.fromFloat32Shape(buffer, &.{ @intCast(seq), @intCast(w) });
+        defer for (inputs) |input| cb.free(input);
+        const weights = [_]CT{ try cb.fromFloat32(host[4]), try cb.fromFloat32(host[5]), try cb.fromFloat32(host[6]), try cb.fromFloat32(host[7]) };
+        defer for (weights) |weight| cb.free(weight);
+        var state: recurrent.State = .{};
+        defer state.deinit();
+        const zero_conv = try a.alloc(f32, channels * 4);
+        defer a.free(zero_conv);
+        @memset(zero_conv, 0);
+        const zero_matrix = try a.alloc(f32, vh * 128 * 128);
+        defer a.free(zero_matrix);
+        @memset(zero_matrix, 0);
+        const conv = [_]CT{ try cb.fromFloat32Shape(zero_conv, &.{ @intCast(channels), 4 }), try cb.fromFloat32Shape(zero_conv, &.{ @intCast(channels), 4 }) };
+        defer for (conv) |tensor| cb.free(tensor);
+        const matrix = [_]CT{ try cb.fromFloat32Shape(zero_matrix, &.{ @intCast(vh), 128 * 128 }), try cb.fromFloat32Shape(zero_matrix, &.{ @intCast(vh), 128 * 128 }) };
+        defer for (matrix) |tensor| cb.free(tensor);
+        var start: usize = 0;
+        var parity: usize = 0;
+        for (chunks) |rows| {
+            var slices: [4]CT = undefined;
+            for (inputs, widths, &slices) |input, w, *slice| slice.* = try cb.sliceRows2D(a, input, start, rows, w);
+            defer for (slices) |slice| cb.free(slice);
+            const eager = (try gatedDeltaLinearCore(&cb, &state, .{ .mixed = slices[0], .z = slices[1], .beta = slices[2], .a = slices[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = rows, .key_heads = kh, .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null) })).?;
+            defer cb.free(eager);
+            const planned = (try cb.gatedDeltaStep(&.{
+                .mixed = slices[0],
+                .z = slices[1],
+                .beta = slices[2],
+                .a = slices[3],
+                .conv_weight = weights[0],
+                .a_log = weights[1],
+                .dt_bias = weights[2],
+                .norm_weight = weights[3],
+                .conv_in = conv[parity],
+                .conv_out = conv[1 - parity],
+                .recurrent_in = matrix[parity],
+                .recurrent_out = matrix[1 - parity],
+                .rows = rows,
+                .key_heads = kh,
+                .value_heads = vh,
+                .key_head_dim = 128,
+                .value_head_dim = 128,
+                .kernel = 4,
+                .eps = 1e-6,
+            })).?;
+            defer cb.free(planned);
+            parity = 1 - parity;
+            start += rows;
+            const expected = try cb.toFloat32(eager, a);
+            defer a.free(expected);
+            const actual = try cb.toFloat32(planned, a);
+            defer a.free(actual);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+            // The slot the chunk wrote holds the eager page's history and matrix.
+            const views = (try stateViews(&cb, &state)).?;
+            defer for (views) |view| cb.free(view);
+            for (views, [_]CT{ conv[parity], matrix[parity] }) |eager_state, planned_state| {
+                const want = try cb.toFloat32(eager_state, a);
+                defer a.free(want);
+                const got = try cb.toFloat32(planned_state, a);
+                defer a.free(got);
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+            }
+        }
+    };
+}
+
+test "CUDA recurrent state made for a planned prompt's write-back is the eager core's to continue" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    compute.capability_profile = .lightonocr3;
+    const cb = compute.computeBackend();
+    var state: @import("gated_delta.zig").State = .{};
+    defer state.deinit();
+    try std.testing.expect((try stateViews(&cb, &state)) == null);
+    try std.testing.expectError(error.InvalidTensorShape, ensureState(&cb, &state, 16, 16, 64, 4, true));
+    try ensureState(&cb, &state, 16, 32, 128, 4, true);
+    try std.testing.expect(state.initialized and state.history[0].ptr != 0 and state.history[1].ptr != 0 and state.recurrent.ptr != 0);
+    // A second write-back keeps the buffers; another geometry is refused.
+    const history = state.history[0].ptr;
+    try ensureState(&cb, &state, 16, 32, 128, 4, true);
+    try std.testing.expectEqual(history, state.history[0].ptr);
+    try std.testing.expectError(error.InvalidTensorShape, ensureState(&cb, &state, 16, 16, 128, 4, true));
+    const views = (try stateViews(&cb, &state)).?;
+    defer for (views) |view| cb.free(view);
 }
 
 test "CUDA generated gated delta step takes tiled heads and a sigmoid gate" {
