@@ -3326,6 +3326,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
             try self.peer.validateProposalSize(bytes.len);
+            const group = read.fence.route.group_id;
             const index = chosen: {
                 const client = proposal.clientIntent();
                 var gate = self.admitStatement(alloc, read, mutation, target, if (client) |intent| .{ .client = intent } else .proposal) catch |err| {
@@ -3368,7 +3369,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (read.work) |work| if (work.receipt) |out| {
                             out.* = .{ .term = work.token.configuration, .index = prefix.cut.index +| 1 };
                         };
-                        return error.RaftBatchWriteOutcomeUnknown;
+                        return unknownWriteOutcome(group, prefix.cut.index +| 1, .submit, err);
                     },
                 };
             };
@@ -3381,11 +3382,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             while (true) {
                 quorum.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                        _ = quorum.nextWait() catch return error.RaftBatchWriteOutcomeUnknown;
-                        self.peer.io.sleep(.fromMilliseconds(1), .awake) catch return error.RaftBatchWriteOutcomeUnknown;
+                        _ = quorum.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
+                        self.peer.io.sleep(.fromMilliseconds(1), .awake) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                         continue;
                     },
-                    else => return error.RaftBatchWriteOutcomeUnknown,
+                    else => return unknownWriteOutcome(group, index, .apply, err),
                 };
                 break;
             }
@@ -3396,7 +3397,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .windowed => |key| self.peer.commandResultByDigest(index, @import("quepaxa").windowedCommandDigest(key.request, bytes), self.sink),
             }) catch |err| switch (err) {
                 error.RequestExpired => return err,
-                else => return error.RaftBatchWriteOutcomeUnknown,
+                else => return unknownWriteOutcome(group, index, .result, err),
             };
             _ = outcome.requireSuccess() catch |err| {
                 if (err == error.VersionConflict) {
