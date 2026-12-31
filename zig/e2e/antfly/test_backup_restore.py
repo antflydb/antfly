@@ -16766,6 +16766,44 @@ def test_session_probe_closes_without_another_command(monkeypatch, persistent, o
     db.close.assert_called_once_with()
 
 
+def _session_probe_errors(log):
+    # Only fixed labels and bounded engine error names may leave the volume.
+    phases = (
+        ("QuePaxa metadata work ownership deferred", "ownership"),
+        ("QuePaxa catalog checkpoint maintenance deferred", "checkpoint"),
+        ("catalog session maintenance deferred", "maintenance"),
+        ("transaction session proposal outcome unavailable", "publication"),
+        ("scoped SQL admission failure", "admission"),
+        ("SQL terminal cleanup pending", "cleanup"),
+        ("SQL failure cleanup requires connection retirement", "retirement"),
+    )
+    errors = []
+    for line in log.splitlines():
+        if match := re.search(
+            r"\b(?:err|error|class)=([A-Za-z][A-Za-z0-9_]{0,95})\b", line
+        ):
+            stage = next((name for prefix, name in phases if prefix in line), "other")
+            errors.append((stage, match[1]))
+    return errors[-8:]
+
+
+def test_session_probe_errors_omit_query_and_client_data():
+    lines = ["client=sensitive err=DeadlineExceeded"] * 9
+    lines += [
+        "warn: QuePaxa metadata work ownership deferred err=QuorumUnavailable",
+        "warn: transaction session proposal outcome unavailable err=Timeout query=sensitive",
+        "warn: SQL terminal cleanup pending outcome=aborted err=Canceled",
+        "transaction_session_error=Ignored",
+        "err=" + "A" * 97,
+    ]
+    assert _session_probe_errors("\n".join(lines)) == [
+        *(("other", "DeadlineExceeded") for _ in range(5)),
+        ("ownership", "QuorumUnavailable"),
+        ("publication", "Timeout"),
+        ("cleanup", "Canceled"),
+    ]
+
+
 def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity=False):
     from encrypted_volumes import encrypted_image
 
@@ -16818,17 +16856,14 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                         # bounded error names, without SQL or client data.
                         now = time.monotonic_ns()
                         failures = [
-                            re.findall(
-                                r"\b(?:err|error|class)=([A-Za-z][A-Za-z0-9_]{0,95})\b",
-                                _read_log_tail(log),
-                            )[-8:]
+                            _session_probe_errors(_read_log_tail(log))
                             for log in cluster.metadata_log_paths
                         ]
                         exc.add_note(
                             f"{backend} {phase} took {(now - phase_start) // 1_000_000} ms "
                             f"after {len(denials)} denials, {len(admissions)} admissions, "
                             f"{(now - started) // 1_000_000} ms elapsed, "
-                            f"voter errors {failures}"
+                            f"client voter {connections[-1][1]}, voter errors {failures}"
                         )
                         raise
 

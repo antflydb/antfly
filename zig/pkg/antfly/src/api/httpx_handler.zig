@@ -33323,9 +33323,12 @@ test "SQL pgwire native linked HTTP capacity refusal precedes handler despite sp
         }
     };
     var fixture: Fixture = .{};
+    // Ordinary fenced routes reserve before invoking the handler. A
+    // commit must first distinguish a fresh request from recovery at
+    // the session owner, exercised separately below.
     try durable.reserveRegistrations(@import("completion_outbox.zig").max_window);
     for (0..2) |attempt| {
-        var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/transactions/id/commit");
+        var request = try httpx.Request.init(a, .POST, "http://localhost/db/v1/transactions");
         defer request.deinit();
         try request.headers.set("X-Antfly-SQL-Fence", "admitted-cloud-request");
         try request.headers.set("X-Antfly-SQL-Settlement", "ack-v6");
@@ -33473,22 +33476,43 @@ test "SQL pgwire native HTTP commit retry preserves an unknown earlier execution
         }
     };
     var source: Source = .{};
-    var api = ApiHttpServer.init(a, .{ .session_store = &durable, .imported_runtime_io = .{ .durable = std.testing.io, .api_network = std.testing.io } }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, .{ .ptr = &source, .vtable = &.{ .batch = Source.batch, .commit_transaction_with_id = Source.commit } });
+    var api = ApiHttpServer.init(a, .{ .session_store = &durable, .imported_runtime_io = .{ .durable = std.testing.io, .api_network = std.testing.io } }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, .{ .ptr = &source, .supports_transaction_producers = true, .vtable = &.{ .batch = Source.batch, .commit_transaction_with_id = Source.commit } });
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
     const session = try api.txn_sessions.begin(a, .{}, 0);
     var staged = try transactions_api.parseCommitRequest(a, "{\"read_set\":[],\"tables\":{\"docs\":{\"inserts\":{\"one\":{\"n\":1}}}}}");
     defer staged.deinit(a);
     _ = (try api.txn_sessions.stage(a, try api.txn_sessions.mutation(a, session.txn_id, api.localSessionNodeId()), &staged)).?;
+    const id = std.fmt.bytesToHex(session.txn_id, .lower);
+    const uri = try std.fmt.allocPrint(a, "http://localhost/db/v1/transactions/{s}/commit", .{id});
+    defer a.free(uri);
+    {
+        // A fresh fenced commit must reserve at the execution owner before
+        // sealing the request, even when a settlement header is present.
+        const capacity = @import("completion_outbox.zig").max_window;
+        try durable.reserveRegistrations(capacity);
+        defer durable.releaseRegistrations(capacity);
+        var pending = try httpx.Request.init(a, .POST, uri);
+        defer pending.deinit();
+        try pending.setBody("{}");
+        try pending.headers.set("X-Antfly-SQL-Fence", "http-replay");
+        try pending.headers.set("X-Antfly-SQL-Settlement", "ack-v6");
+        var blocked = httpx.Context.init(a, std.testing.io, &pending);
+        defer blocked.deinit();
+        var refused = try handler.commitTransactionSession(&blocked, &id);
+        defer refused.deinit();
+        try std.testing.expectEqual(@as(u16, 429), refused.status.code);
+        try std.testing.expectEqual(0, source.calls);
+        var unchanged = (try durable.load(session.txn_id)).?;
+        defer unchanged.deinit(a);
+        try std.testing.expect(!unchanged.commit_execution_started and !unchanged.terminal_abort);
+    }
     var committed = (try api.txn_sessions.cloneCommitRequest(a, session.txn_id, null)).?;
     defer committed.deinit(a);
     const tables = try committed.distributedTables(a);
     defer tables.deinit();
     var sealed = (try api.txn_sessions.sealExecutionPlan(a, try api.txn_sessions.mutation(a, session.txn_id, api.localSessionNodeId()), tables.tables)).?;
     defer sealed.deinit();
-    const id = std.fmt.bytesToHex(session.txn_id, .lower);
-    const uri = try std.fmt.allocPrint(a, "http://localhost/db/v1/transactions/{s}/commit", .{id});
-    defer a.free(uri);
     var request = try httpx.Request.init(a, .POST, uri);
     defer request.deinit();
     try request.setBody("{}");

@@ -76952,13 +76952,20 @@ test "SQL pgwire native producer capacity is reserved before execution and recov
     try std.testing.expectEqual(@as(usize, outbox.max_window - 1), durable.reserved_registrations.load(.acquire));
     durable.releaseRegistrations(outbox.max_window - 1);
     try durable.removeRegistration(reserved);
-    state = .{ .id = first[0..8].*, .next = std.math.maxInt(u64) - 1, .active = 0 };
+    state = .{ .id = first[0..8].*, .next = outbox.max_local_sequence, .active = 0 };
     const last_bytes = try std.json.Stringify.valueAlloc(a, state, .{});
     defer a.free(last_bytes);
     try storage.put("\x00\x00__sql_completion_producer__", last_bytes);
     try std.testing.expectError(error.SessionLimitExceeded, durable.reserveRegistrations(2));
     try durable.reserveRegistrations(1);
-    durable.releaseRegistrations(1);
+    const final = try durable.createReservedRegistration(@splat(5), .{ .transaction_id = "last" });
+    try std.testing.expect(!outbox.isObservation(final));
+    try std.testing.expectEqual(outbox.max_local_sequence, std.mem.readInt(u64, final[8..16], .big));
+    try durable.removeRegistration(final);
+    // Retirement frees a slot, but never reuses a sequence or issues an
+    // observation reference through the transaction producer.
+    try std.testing.expectError(error.SessionLimitExceeded, durable.reserveRegistrations(1));
+    try std.testing.expectEqual(0, durable.reserved_registrations.load(.acquire));
 }
 
 test "SQL pgwire native session forwarding preserves completion admission at the execution owner" {

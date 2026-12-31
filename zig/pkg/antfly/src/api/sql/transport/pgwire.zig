@@ -3973,13 +3973,20 @@ fn isTransactionCleanup(request: wire.Request) bool {
         @import("../../../pgwire/session_commands.zig").isRollback(request.statement);
 }
 
-fn acquireRollbackAdmission(server: *http.ApiHttpServer, request: *wire.Request) !http.RequestAdmission.Lease {
-    const limit = request.deadline.clock.now(request.io).nanoseconds +| 5 * std.time.ns_per_s;
-    request.deadline.raw.nanoseconds = @min(request.deadline.raw.nanoseconds, limit);
+fn rollbackWaitDeadline(request: *const wire.Request, now: i96) i96 {
+    return @min(request.deadline.raw.nanoseconds, now +| 5 * std.time.ns_per_s);
+}
+
+fn acquireRollbackAdmission(server: *http.ApiHttpServer, request: *const wire.Request) !http.RequestAdmission.Lease {
+    // Only queueing has a five-second cap. An admitted rollback can need
+    // several quorum observations and a durable journal decision. Keep
+    // the caller's absolute statement deadline, including time in queue.
+    var waiting = request.*;
+    waiting.deadline.raw.nanoseconds = rollbackWaitDeadline(request, request.deadline.clock.now(request.io).nanoseconds);
     while (true) {
-        try request.check();
+        try waiting.check();
         if (server.sql_rollback_admission.tryAcquireLease()) |lease| return lease;
-        try request.io.sleep(.fromMilliseconds(1), .awake);
+        try waiting.io.sleep(.fromMilliseconds(1), .awake);
     }
 }
 
@@ -7059,10 +7066,19 @@ test "SQL pgwire native full rollback has bounded capacity independent of query 
     var cancel: std.atomic.Value(bool) = .init(false);
     var request: wire.Request = .{ .statement = "ROLLBACK", .session_id = "existing", .limit = 1, .io = std.testing.io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &cancel };
     try std.testing.expect(isTransactionCleanup(request));
+    const now = request.deadline.clock.now(request.io).nanoseconds;
+    const original = now +| 29 * std.time.ns_per_s;
+    request.deadline.raw.nanoseconds = original;
+    try std.testing.expectEqual(now +| 5 * std.time.ns_per_s, rollbackWaitDeadline(&request, now));
     var held = try acquireRollbackAdmission(&server, &request);
     defer held.release();
-    try std.testing.expect(request.deadline.raw.nanoseconds < std.math.maxInt(i96));
+    try std.testing.expectEqual(original, request.deadline.raw.nanoseconds);
     cancel.store(true, .release);
+    try std.testing.expectError(error.QueryCanceled, acquireRollbackAdmission(&server, &request));
+    try std.testing.expectEqual(original, request.deadline.raw.nanoseconds);
+    cancel.store(false, .release);
+    request.deadline.raw.nanoseconds = now;
+    try std.testing.expectEqual(now, rollbackWaitDeadline(&request, now));
     try std.testing.expectError(error.QueryCanceled, acquireRollbackAdmission(&server, &request));
     request.statement = "ROLLBACK TO SAVEPOINT checkpoint";
     try std.testing.expect(!isTransactionCleanup(request));
