@@ -22233,3 +22233,64 @@ measurement.
 - `scripts/check_pruned_builds.sh` and `zig build check` both ways. Laptop
   disk was under the 25 GB floor; the glowworm ReleaseFast install builds of
   433909a6f9 and a1ebd01fdb compiled the code.
+
+### After the first-chunk fix
+
+**A4B planned prefill** (measurement build a1ebd01fdb, which is 7b27478eda
+with A4B prefill admitted; served, same lane and arms as above; ms, medians
+of 3, samples in brackets):
+
+| Prompt tokens | Prefill plan / resident / llama.cpp | Decode ms a token plan / resident / llama.cpp |
+|---:|---|---|
+| 400 | 157.7 (169.0, 157.7, 154.7) / 154.5 / 232.9 | 12.47 / 12.41 / 13.21 |
+| 4,034 | 871.0 / 859.7 / 1,420.1 | 13.50 / 13.30 / 14.57 |
+| 31,772 | 8,610 (8,547, 8,610, 8,621) / 8,596 / 11,622 | 16.04 / 16.02 / 17.08 |
+| 130,902 | 65,874 / 65,785 / 78,865 | 25.03 / 24.96 / 26.09 |
+
+- The repeated-request regression is gone. Planned prefill is level with
+  the resident prefill: within 0.1 to 2%, inside the spread at every depth.
+- Plan and resident texts are identical in every row.
+- In this session, planned decode is within 1.5% of the resident decode
+  in either direction. The earlier session had the plan ahead.
+- A4B text takes planned chunks again (e4a18693ba). A4B image prompts stay
+  on the resident prefill. On the build before the fix they ran 2,321
+  against 282 ms to the first token (same text) from the same regression,
+  and they have not been re-measured on the fixed build.
+
+**E2B and E4B media take planned chunks on CUDA (6bc5492776).** Served ms,
+medians of 5, plan / gated / llama.cpp with its mmproj. Plan and gated
+texts are identical.
+
+| Case | E2B | E4B |
+|---|---|---|
+| 1 image, first token | 112.7 / 113.0 / 108.0 | 133.2 / 142.3 / 153.1 |
+| 1 image, 64 tokens | 603.8 / 603.8 / 629.2 | 1,011 / 1,040 / 1,086 |
+| 5 s audio, first token | 37.9 / 38.9 / 43.7 | 53.6 / 58.1 / 76.6 |
+| audio, 64 tokens | 539.4 / 538.8 / 578.3 | 948 / 963 / 1,005 |
+
+E2B's image first token still trails llama.cpp by 4%; the split between
+the tower and the prefill has not been measured.
+
+**Drafting on CUDA (E2B, CLI, 256 tokens, tok/s; ids are an md5 prefix of
+the token ids).**
+
+| Prompt | Planned greedy | Drafted gated k=2 / 3 | Planned rounds k=2 / 3 | Acceptance, gated k=2 / rounds k=2 |
+|---|---:|---|---|---|
+| 31 | 127.6 (d50fcccc) | 31.3 / 29.3 (6e1f5f7e) | 46.1 / 41.3 (e6deed06) | 0.29 / 0.38 |
+| 4k | 124.9 (77863587) | 23.4 / 22.4 (77863587) | 42.6 / 38.2 (8c9bd907) | 0.09 / 0.33 |
+| 18k | 110.3 (6ea5ce04) | 32.2 / 31.3 (6ea5ce04) | 39.8 / 33.7 (6ea5ce04) | 0.65 / 0.34 |
+
+- Drafting trails planned greedy by 3 to 5 times. A forced assistant draft
+  on CUDA now decodes as planned greedy steps in the server as well as the
+  CLI (b295cf29ab: `plannedSpeculationRequested` drops its CUDA
+  exception). `ANTFLY_GPT_PLAIN_KV=0` still takes the drafted gated route.
+- **Open correctness bug:** neither speculative route is lossless on CUDA.
+  Planned rounds give other ids than greedy at 31 and 4k tokens, and the
+  drafted gated decoder at 31. Serving is unaffected now that forced
+  drafts decode greedily. The speculative verify needs fixing before
+  drafting comes back on CUDA.
+
+**Checks** (glowworm, at 6bc5492776):
+- `zig build check -Dstrip=true` with and without `-Dcuda=true`: passed.
+- Debug CUDA `test-bin`: built.
+- `scripts/check_pruned_builds.sh --jobs 2`: 68 builds, 0 failed.
