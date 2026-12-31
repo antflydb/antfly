@@ -548,7 +548,7 @@ test "a replay takes escape storage only when it holds the slot's size" {
     var planner = layout.Planner.init(allocator, buffer_mod.DeviceBuffer.allocation_alignment);
     defer planner.deinit();
     const Owner0 = struct {
-        fn grow(_: *@This(), _: usize) ?u64 {
+        pub fn grow(_: *@This(), _: usize) ?u64 {
             return 1 << 40;
         }
     };
