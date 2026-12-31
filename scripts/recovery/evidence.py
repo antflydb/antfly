@@ -30,13 +30,13 @@ from datetime import UTC, datetime
 
 from .key_dependency import (
     BACKUP_FORMATS,
+    CATALOG_RESTART_FIELDS,
     ROOT_MEMBERS,
     TENANT_SNAPSHOT,
     quepaxa_transfer,
     raft_transfer_roles,
     validate_wal_owner,
 )
-from .quepaxa import CATALOG_BINDING_FIELDS
 from .replica_directories import (
     ISSUER_JOBS,
     WORKFLOW_ROLES,
@@ -709,13 +709,10 @@ def _quepaxa_snapshot_uses(copy):
             roles["catalog_snapshot"],
             dict(
                 backend="quepaxa",
-                group=pin["group"],
-                snapshot_index=pin["snapshot_index"],
                 generation_id=pin["id"],
-                selector_sha256=pin["selector_sha256"],
                 package_sha256=copy["quepaxa_package_sha256"],
                 transfer_role="catalog_snapshot",
-                **{name: pin[name] for name in sorted(CATALOG_BINDING_FIELDS)},
+                **{name: pin[name] for name in sorted(CATALOG_RESTART_FIELDS)},
             ),
         )
         return

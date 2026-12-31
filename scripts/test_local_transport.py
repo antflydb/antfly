@@ -5703,6 +5703,7 @@ def test_replica_report_requires_distinct_rolling_voters_and_advancing_cuts(
         "reused",
         "selector",
         "late",
+        "later-commit",
         "zero",
         "unknown",
         "bool",
@@ -5736,6 +5737,10 @@ def test_catalog_snapshot_recovery_requires_distinct_verified_cuts(tmp_path, fau
         values[2]["selector_sha256"] = values[1]["selector_sha256"]
     elif fault == "late":
         values[0].update(snapshot_index=16, cut_index=17)
+    elif fault == "later-commit":
+        # The image at 12 fits, but the WAL committed through 16 before
+        # stopping. Its returning voter must cover more than the image.
+        values[0]["cut_index"] = 16
     elif fault == "zero":
         values[1]["cut_index"] = 0
     elif fault == "unknown":

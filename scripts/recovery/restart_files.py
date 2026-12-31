@@ -44,17 +44,16 @@ from .index_controls import (
     index_restart_controls,
 )
 from .key_dependency import (
+    catalog_restart_pin,
     quepaxa_package_digest,
     restore_spool_paths,
     validate_wal_owner,
 )
 from .quepaxa import (
-    CATALOG_BINDING_FIELDS,
     Shard,
     applied_checkpoint,
     catalog_wal_owner,
     parse_consensus_owner,
-    require_catalog_binding,
     require_install_claim,
 )
 from .quepaxa_journals import (
@@ -136,18 +135,10 @@ def _check_catalog_use(item, use):
         return
     if (
         not pin
-        or use.get("backend") != "quepaxa"
-        or use.get("group") != pin["group"]
-        or use.get("transfer_role") != "catalog_snapshot"
-        or use.get("generation_id") != pin["id"]
-        or use.get("selector_sha256") != pin["selector_sha256"]
+        or catalog_restart_pin(use) != pin
         or use.get("package_sha256") != item["quepaxa_package_sha256"]
-        or type(use.get("snapshot_index")) is not int
-        or use.get("snapshot_index") != pin["snapshot_index"]
-        or any(use.get(name) != pin[name] for name in CATALOG_BINDING_FIELDS)
     ):
         raise ValueError("QuePaxa catalog restart snapshot differs from inventory")
-    require_catalog_binding(use)
 
 
 def _sealed_predecessor(root, owner, histories, expect, packages, observed):

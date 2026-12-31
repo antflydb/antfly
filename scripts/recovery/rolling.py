@@ -32,12 +32,15 @@ from recovery.evidence import (
     verify_checkpoint_publication,
 )
 from recovery.generations import current_generations
-from recovery.key_dependency import valid_nonempty_pin, valid_transfer_scope
+from recovery.key_dependency import (
+    catalog_restart_pin,
+    valid_nonempty_pin,
+    valid_transfer_scope,
+)
 from recovery.quepaxa import (
     CATALOG_BINDING_FIELDS,
     CATALOG_GROUP,
     catalog_snapshot_owner,
-    require_catalog_binding,
     DataProgress,
     RestartCheckpointCapture,
     Shard,
@@ -723,9 +726,7 @@ class _RestartPackages:
         package = use.get("package_sha256")
         catalog = backend == "quepaxa" and group == CATALOG_GROUP
         if catalog:
-            require_catalog_binding(use)
-            if "transfer_scope" in use or use.get("generation_id") is None:
-                raise ValueError("invalid QuePaxa catalog restart selector")
+            catalog_restart_pin(use)
         elif CATALOG_BINDING_FIELDS.intersection(use) or not valid_transfer_scope(
             scope
         ):
@@ -1334,11 +1335,13 @@ def _catalog_restart_uses(key_index):
     live = {}
     for uses in key_index.values():
         for use in uses:
-            if use.get("backend") != "quepaxa" or use.get("group") != CATALOG_GROUP:
+            if (
+                (use.get("backend") != "quepaxa" or use.get("group") != CATALOG_GROUP)
+                and use.get("transfer_role") != "catalog_snapshot"
+                and not CATALOG_BINDING_FIELDS.intersection(use)
+            ):
                 continue
-            require_catalog_binding(use)
-            if use.get("transfer_role") != "catalog_snapshot":
-                raise ValueError("invalid QuePaxa catalog restart role")
+            catalog_restart_pin(use)
             if not use.get("retained", False):
                 live.setdefault(use["cluster"], []).append(use)
     return live
@@ -1482,10 +1485,10 @@ def check_rolling_recovery(
                 if not catalog_generations or cluster not in catalog_generations:
                     raise ValueError("missing QuePaxa generation binding")
                 generation = catalog_generations[cluster]
-                previous_prefix = None
             # Empty restart prefixes still authorize the next outage. Reject
             # impossible observations before the operator stops a voter.
             catalog_observers(catalog_nodes, cluster, generation)
+        anchors = {}
         for use in live_snapshots.get(cluster, ()):
             voter = use["voter"]
             if (
@@ -1497,6 +1500,14 @@ def check_rolling_recovery(
                 or use["voter_generation"] != (generation or None)
             ):
                 raise ValueError("QuePaxa snapshot differs from approved live catalog")
+            for kind in ("snapshot", "cut"):
+                index, prefix = use[f"{kind}_index"], use[f"{kind}_hash"]
+                if anchors.setdefault(index, prefix) != prefix:
+                    raise ValueError("conflicting QuePaxa catalog restart prefixes")
+        # A compacted WAL can include committed decisions beyond its snapshot.
+        # All live audits precede the first restart. Its quorum read must cover
+        # the highest such decision, including its exact prefix at equality.
+        previous_prefix = max(anchors.items(), default=None)
         live = {v: audited_stores[cluster, v] for v in voters}
         stage, groups = stages[0][0]
         group_count += len(pin["groups"])

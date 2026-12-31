@@ -1348,6 +1348,36 @@ def quepaxa_generation(copy):
     return pin
 
 
+CATALOG_RESTART_FIELDS = CATALOG_BINDING_FIELDS | {
+    "group",
+    "selector_sha256",
+    "snapshot_index",
+    "snapshot_hash",
+    "cut_index",
+    "cut_hash",
+}
+
+
+def catalog_restart_pin(use):
+    """Recover the audited selector from a catalog key use, including both cuts."""
+    if (
+        use.get("backend") != "quepaxa"
+        or use.get("group") != CATALOG_GROUP
+        or use.get("transfer_role") != "catalog_snapshot"
+        or use.get("generation_id") is None
+        or not CATALOG_RESTART_FIELDS <= use.keys()
+        or "transfer_scope" in use
+        or "install_tag" in use
+    ):
+        raise ValueError("invalid QuePaxa catalog restart binding")
+    pin = {name: use[name] for name in CATALOG_RESTART_FIELDS}
+    pin["id"] = use["generation_id"]
+    try:
+        return quepaxa_generation({"quepaxa_generation": pin})
+    except ValueError as exc:
+        raise ValueError("invalid QuePaxa catalog restart selector") from exc
+
+
 def quepaxa_package_digest(copy):
     """Each retained snapshot has one pinned, nonempty transfer file."""
     pin = quepaxa_generation(copy) or copy.get("quepaxa_history", {})

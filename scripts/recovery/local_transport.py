@@ -2682,7 +2682,7 @@ def validate_catalog_snapshots(report):
             or step["voter"] != snapshot["voter"]
             or not previous < step["applied_through"] < 2**64
             or not 0 < snapshot["snapshot_index"] <= snapshot["cut_index"] < 2**64
-            or snapshot["snapshot_index"] > step["applied_through"]
+            or snapshot["cut_index"] > step["applied_through"]
             or not isinstance(snapshot["generation_id"], str)
             or not re.fullmatch(r"[0-9a-f]{32}", snapshot["generation_id"])
             or not all(valid_nonempty_pin(snapshot[field]) for field in digests)

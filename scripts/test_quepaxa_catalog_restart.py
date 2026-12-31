@@ -155,6 +155,9 @@ def test_catalog_restart_checks_the_unselected_peers(tmp_path, installed):
         "package",
         "roster",
         "selector",
+        "cut-index",
+        "cut-prefix",
+        "snapshot-prefix",
         "store",
     ],
 )
@@ -174,11 +177,113 @@ def test_catalog_restart_requires_one_matching_snapshot_key_use(tmp_path, fault)
                 "package": dict(package_sha256="ca" * 32),
                 "roster": dict(catalog_voters=[1, 2, 3]),
                 "selector": dict(selector_sha256="ef" * 32),
+                "cut-index": dict(cut_index=20),
+                "cut-prefix": dict(cut_hash="ab" * 32),
+                "snapshot-prefix": dict(snapshot_hash="ab" * 32),
                 "store": dict(store_id="retained"),
             }[fault]
         )
     with pytest.raises(ValueError, match="catalog restart"):
         check()
+
+
+@pytest.mark.parametrize(
+    "retained,before,after,prefix,accepted",
+    [
+        (False, 19, 19, "73", False),  # Matches the snapshot but misses its WAL tail.
+        (False, 22, 24, "ab", False),  # The pre-stop read predates the audit.
+        (False, 23, 23, "ab", False),  # Agreed, but not the audited prefix.
+        (False, 23, 23, "63", True),
+        (False, 24, 25, "ab", True),
+        (True, 10, 11, "ab", True),  # The detached five-voter history is independent.
+    ],
+)
+def test_catalog_restart_covers_the_audited_live_commit(
+    tmp_path, retained, before, after, prefix, accepted
+):
+    from recovery.quepaxa import CATALOG_GROUP
+    from recovery.rolling import check_rolling_recovery, digest, timestamp
+    from test_rolling_recovery import quepaxa_restart_sample
+
+    check, index, _, voters = _restart(tmp_path, installed=retained, retained=retained)
+    assert check()
+    (use,) = index["snapshot-key"]
+    assert (use["snapshot_index"], use["snapshot_hash"]) == (19, "73" * 32)
+    assert (use["cut_index"], use["cut_hash"]) == (
+        (19, "73" * 32) if retained else (23, "63" * 32)
+    )
+    order = [voter for voter, *_ in voters]
+    groups = {str(CATALOG_GROUP): dict(voters=order, quorum=2)}
+    rings = {n: ["wal-new", "metadata-new"] for n in order}
+    rings["2"].append("snapshot-key")
+    pin = dict(
+        order=order,
+        membership_format="catalog-groups-v1",
+        membership_sha256=digest([SCOPE, groups]),
+        groups=groups,
+        initial_processes={v: "old-" + v for v in order},
+        keyrings=rings,
+    )
+    planned = {
+        (SCOPE, v): dict(
+            cluster=SCOPE, voter=v, rollout="rotation", scope_id="local", stores={}
+        )
+        for v in order
+    }
+    for key, uses in index.items():
+        for entry in uses:
+            if not entry.get("retained") and "transfer_role" not in entry:
+                planned[SCOPE, entry["voter"]]["stores"][entry["ref"]] = key
+    samples = quepaxa_restart_sample(SCOPE)
+    for phase, observations in samples.items():
+        for row in observations:
+            row.update(index=before if phase == "before" else after, prefix=prefix * 32)
+    observed = dict(
+        cluster=SCOPE,
+        voter="1",
+        scope_id="local",
+        recovered_at="2026-01-01T00:02:00Z",
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
+        restart=dict(
+            membership_sha256=pin["membership_sha256"],
+            ready_before=order,
+            ready_after=order,
+            ready_during=order[1:],
+            before_process="old-1",
+            after_process="new-1",
+            processes_before_sha256=digest(pin["initial_processes"]),
+            processes_after_sha256=digest({**pin["initial_processes"], "1": "new-1"}),
+            started_at="2026-01-01T00:01:00Z",
+            available_keys=rings["1"],
+            quepaxa_catalog=samples,
+        ),
+    )
+
+    def advance():
+        return check_rolling_recovery(
+            {SCOPE: pin},
+            {},
+            planned,
+            {(SCOPE, "1"): observed},
+            {"local": ({}, dict(completed_at="2026-01-01T00:00:00Z"))},
+            ["old"],
+            timestamp("2026-01-01T00:03:00Z"),
+            key_index=index,
+            audited_stores={key: m["stores"] for key, m in planned.items()},
+            quepaxa_catalogs={SCOPE: set(order)},
+            catalog_generations={SCOPE: ""},
+            progress=True,
+        )["steps"][SCOPE]
+
+    if accepted:
+        step = advance()
+        assert step["voter"] == "2"
+        assert "snapshot-key" in step["required_keys"]
+    else:
+        with pytest.raises(ValueError, match="committed prefix"):
+            advance()
 
 
 @pytest.mark.parametrize(

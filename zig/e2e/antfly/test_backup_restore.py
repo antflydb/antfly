@@ -16720,6 +16720,71 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
     )
 
 
+def _assert_omitted_catalog_store(missing, retained, path, selection):
+    assert Path(missing["path"]) == retained and missing["status"] == "unverified"
+    if selection is not None and retained / path == selection.wal:
+        # The omitted WAL also owns the selector and snapshot. Coverage must
+        # fail on those orphaned files before counting directory envelopes.
+        assert missing["reason"] == "incomplete_quepaxa_inventory", missing
+    else:
+        assert missing["reason"] == "incomplete_directory_envelopes", missing
+        assert missing["unlisted_envelopes"] == [f"{path}/directory.key"]
+
+
+@pytest.mark.parametrize("layout", ["initial", "compacted", "installed"])
+def test_stopped_catalog_omission_checks_the_retained_wal(
+    tmp_path, monkeypatch, layout
+):
+    monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    from test_collect_quepaxa_catalog_inventory import (
+        SCOPE,
+        collector,
+        replica,
+        selected_voters,
+    )
+    from verify_retained_backup_keys import reconcile_directory_envelopes
+
+    live = [replica(tmp_path / "live", n) for n in (1, 2, 3)]
+    rosters = []
+    if layout == "initial":
+        old = replica(tmp_path / "old", 2)
+    else:
+        voters, _, report = selected_voters(
+            tmp_path / "old", installed=layout == "installed"
+        )
+        old = voters[1]
+        rosters.append((old[1], report["catalog_voters"]))
+    root = old[1]
+    inventory = collector.collect(
+        SCOPE, [1, 2, 3], live, [old], retained_catalog_voters=rosters
+    )
+    rows = [
+        row for row in inventory["copies"] if Path(row["path"]).is_relative_to(root)
+    ]
+    snapshot = directory_envelope_members(root)
+    selection = None
+    if (root / QUEPAXA_SELECTOR).exists():
+        observed = directory_envelope_members(root, track_payloads=True)[2]
+        selection = resolve_catalog_generation(root, observed)
+    for label in ("wal", "metadata"):
+        omitted = f"retained-0/node-2/{label}"
+        (target,) = (row for row in rows if row["ref"] == omitted)
+        kept = [
+            row
+            for row in rows
+            if row["ref"] != omitted and not row["ref"].startswith(omitted + "/")
+        ]
+        (missing,) = reconcile_directory_envelopes(
+            {root: snapshot},
+            kept,
+            [{"status": "verified"} for _ in kept],
+            tmp_path,
+            require_voter_controls=True,
+        )
+        path = Path(target["path"]).parent.relative_to(root)
+        _assert_omitted_catalog_store(missing, root, path, selection)
+
+
 def _rotate_stopped_metadata(
     binary,
     work,
@@ -17137,7 +17202,9 @@ def _rotate_stopped_metadata(
     for label, target in targets.items():
         partial = audit(2, omit=retained_ref + label)
         missing = partial["directory_envelope_coverage"][-1]
-        assert missing["unlisted_envelopes"] == [f"{target.path}/directory.key"]
+        _assert_omitted_catalog_store(
+            missing, retained, target.path, selected.get(retained)
+        )
         for control in ("wal.protection", "wal/index"):
             partial = audit(2, omit=f"{retained_ref}{label}/{control}")
             missing = partial["directory_envelope_coverage"][-1]
