@@ -3561,6 +3561,10 @@ pub const CudaCompute = struct {
     /// fusion; a slot's generation advances with each producer.
     rms_q8_ring: buffer_mod.DeviceBuffer = .{},
     /// F32 copies of `gatedDeltaStep`'s 16-bit side weights, by source.
+    /// Keyed by weight address and outside the forward replay pin token
+    /// (`plan_pins`): safe only while entries are built before a pin (on
+    /// first use) and freed at deinit. Any eviction added later must bump
+    /// `resident_weights_generation`.
     gated_delta_step_weights: std.AutoHashMapUnmanaged(driver_mod.CUdeviceptr, buffer_mod.DeviceBuffer) = .{},
     rms_q8_ring_unavailable: bool = false,
     rms_q8_ring_next: usize = 0,
@@ -3672,6 +3676,11 @@ pub const CudaCompute = struct {
     training_upload_generation: u64 = 0,
     async_i32_scalar_download: AsyncI32ScalarDownload = .{},
     temp_ids_masks: scratch_mod.DeviceScratch = .{},
+    /// `ropePerItem`'s lengths and offsets when every item has the full
+    /// length and one offset (a right-padded batch), one buffer per
+    /// (batch, length, offset), kept for the backend's life: the call then
+    /// copies nothing from the host, so a CUDA graph records it.
+    uniform_rope_params: std.AutoHashMapUnmanaged(u64, buffer_mod.DeviceBuffer) = .empty,
     // A BERT forward shares one attention mask across every transformer
     // block. Keep that mask in a dedicated scratch allocation so padded
     // device-resident encodes make one H2D upload per request rather than one
@@ -3915,6 +3924,9 @@ pub const CudaCompute = struct {
         if (tensor.storage_retirement) |owner| try owner.adoptBuffers(&self.ctx, &.{mirror});
         tensor.bf16_mirror = mirror;
         tensor.owns_bf16_mirror = true;
+        // A replay program that pinned this weight read it without the
+        // mirror (`plan_pins`).
+        self.resident_weights_generation +%= 1;
         if (lookup != tensor) {
             lookup.bf16_mirror = mirror;
             lookup.owns_bf16_mirror = false;
@@ -6106,6 +6118,11 @@ pub const CudaCompute = struct {
         }
         self.deferred_device_frees.deinit(self.allocator);
         self.temp_ids_masks.deinit(&self.ctx);
+        {
+            var params = self.uniform_rope_params.valueIterator();
+            while (params.next()) |buffer| _ = buffer.freeChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+            self.uniform_rope_params.deinit(self.allocator);
+        }
         self.attention_mask_scratch.deinit(&self.ctx);
         self.attention_command_scratch.deinit(&self.ctx);
         self.attention_mask_cache_host.deinit(self.allocator);
@@ -33807,6 +33824,25 @@ fn mrope(
     return try mropeWithDevicePositions(self, input, token_count, head_dim, theta, freq_scale, positions_device, sections);
 }
 
+/// `mrope` over device positions (`[3 * token_count]` I32 or U32 words):
+/// no host copy, so a CUDA graph records it.
+fn mropeTensor(
+    ctx: *anyopaque,
+    input: CT,
+    token_count: usize,
+    head_dim: usize,
+    theta: f32,
+    freq_scale: f32,
+    positions: CT,
+    sections: [3]u32,
+) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const table = tensorFromCt(positions);
+    if (table.quant_type != null or table.dtype != .i32) return null;
+    if (table.elem_count != try checkedMul(3, token_count)) return error.InvalidShape;
+    return try mropeWithDevicePositions(self, input, token_count, head_dim, theta, freq_scale, table.buffer, sections);
+}
+
 fn mropeWithDevicePositions(
     self: *CudaCompute,
     input: CT,
@@ -33999,6 +34035,28 @@ fn ropeScaled(ctx: *anyopaque, input: CT, scale: f32, seq_len: usize, head_dim: 
     return output.intoTensor();
 }
 
+/// The kept lengths and offsets of a uniform right-padded batch
+/// (`CudaCompute.uniform_rope_params`), uploaded the first time outside a
+/// capture. Null for any other batch, or inside a capture before the first
+/// upload.
+fn uniformRopeParams(self: *CudaCompute, lengths: []const u32, offsets: []const u32, max_seq_len: usize) !?TempBufferPair {
+    if (lengths.len == 0 or lengths.len > 4096) return null;
+    for (lengths, offsets) |length, offset| if (length != max_seq_len or offset != offsets[0]) return null;
+    const key = std.hash.Wyhash.hash(0x726f7065, std.mem.asBytes(&[_]u64{ lengths.len, max_seq_len, offsets[0] }));
+    const bytes = try checkedMul(lengths.len, @sizeOf(u32));
+    const buffer = self.uniform_rope_params.get(key) orelse made: {
+        if (try self.ctx.streamCaptureActive()) return null;
+        var device = try buffer_mod.DeviceBuffer.alloc(&self.ctx, try checkedMul(bytes, 2));
+        errdefer device.free(&self.ctx);
+        try self.uniform_rope_params.ensureUnusedCapacity(self.allocator, 1);
+        try copyFromHostTracked(self, .{ .ptr = device.ptr, .len = bytes }, std.mem.sliceAsBytes(lengths));
+        try copyFromHostTracked(self, .{ .ptr = device.ptr + bytes, .len = bytes }, std.mem.sliceAsBytes(offsets));
+        self.uniform_rope_params.putAssumeCapacity(key, device);
+        break :made device;
+    };
+    return .{ .first = .{ .ptr = buffer.ptr, .len = bytes }, .second = .{ .ptr = buffer.ptr + bytes, .len = bytes } };
+}
+
 fn ropePerItem(ctx: *anyopaque, input: CT, batch: usize, max_seq_len: usize, head_dim: usize, rope_dim: usize, theta: f32, freq_scale: f32, query_lengths: []const usize, position_offsets: []const usize, consecutive_pairs: bool) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input_tensor = tensorFromCt(input);
@@ -34020,7 +34078,8 @@ fn ropePerItem(ctx: *anyopaque, input: CT, batch: usize, max_seq_len: usize, hea
     // Both arrays remain live for the same launch. Two uploadTempU32 calls
     // would alias temp_ids_masks and the second upload would overwrite the
     // query lengths, collapsing every rotary position to zero.
-    const params_device = try uploadTempU32Pair(self, query_lengths_u32, position_offsets_u32);
+    const params_device = (try uniformRopeParams(self, query_lengths_u32, position_offsets_u32, max_seq_len)) orelse
+        try uploadTempU32Pair(self, query_lengths_u32, position_offsets_u32);
 
     var output = try OwnedF32Output.alloc(self, input_tensor.shape, input_tensor.elem_count);
     defer output.deinit();
@@ -35678,6 +35737,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .conv2d = &conv2d,
     .rope = &rope,
     .mrope = &mrope,
+    .mropeTensor = &mropeTensor,
     .visionNormRope = &gemma4VisionNormRope,
     .visionRope = &visionRope,
     .ropeScaled = &ropeScaled,
@@ -62819,6 +62879,104 @@ test "CUDA dense seq2seq F16 encoder attention replays in a planned forward with
     try std.testing.expectError(error.CudaGraphCaptureUnsafeMatmulPlan, cb.scaledDotProductAttentionQwen3VlVision(x, x, x, 1, 7, heads, 64));
 }
 
+test "CUDA forward replay pins a packed-only Q8_0 projection, and a moved packed copy costs one miss" {
+    // A Qwen3 reranker projection keeps only its packed tensor-core copy
+    // (`insertQ8PackedProjection`): that copy is what a pin checks.
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    if (!cudaTensorCoreQuantAvailable(owned)) return error.SkipZigTest;
+    const cb = owned.computeBackend();
+    const in_dim = 256;
+    const out_dim = 128;
+    const rows = 32;
+    const blocks = in_dim / 32;
+    var raw: [out_dim * blocks * 34]u8 = undefined;
+    for (0..out_dim * blocks) |block| {
+        const scale: f16 = @floatCast(0.01 + 0.001 * @as(f32, @floatFromInt(block % 7)));
+        std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
+        for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 31 + i * 17) % 255)) - 127)));
+    }
+    const name = "model.layers.0.mlp.gate_proj.weight";
+    owned.q8_packed_projections = true;
+    const loaded = weight_source_mod.LoadedWeight{
+        .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+        .quantized = true,
+        .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &raw, .shape = &.{ out_dim, in_dim }, .allocator = a },
+    };
+    try owned.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
+    owned.q8_packed_projections = false;
+    const entry = owned.resident_weights.getPtr(name).?;
+    try std.testing.expect(q8PackedOnly(entry));
+    const Forward = struct {
+        x: CT,
+        w: CT,
+        // A projection between two elementwise ops: a segment of one
+        // node is not offered a frame.
+        pub fn run(f: @This(), b: *ops.ComputeBackend) !CT {
+            const doubled = try b.add(f.x, f.x);
+            defer b.free(doubled);
+            const projected = try b.linearNoBias(doubled, f.w, rows, in_dim, out_dim);
+            defer b.free(projected);
+            return b.add(projected, projected);
+        }
+    };
+    const w = try cb.getWeight(name);
+    var values: [rows * in_dim]f32 = undefined;
+    for (&values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 23)) - 11)) * 0.05;
+    var cache = T.plan_mod.Cache.init(a, .{});
+    defer cache.deinit();
+    const Run = struct {
+        fn once(backend: *const ops.ComputeBackend, plans: *T.plan_mod.Cache, weight: CT, input_values: []const f32) !T.plan_mod.Stats {
+            const x = try backend.ensureDeviceResidentOwned(try backend.fromFloat32Shape(input_values, &.{ rows, in_dim }));
+            defer backend.free(x);
+            var direct = backend.*;
+            const eager = try Forward.run(.{ .x = x, .w = weight }, &direct);
+            defer backend.free(eager);
+            const want = try backend.toFloat32(eager, std.testing.allocator);
+            defer std.testing.allocator.free(want);
+            var options = T.plan_mod.optionsFor(backend);
+            options.adopt_foreign = true;
+            options.foreign_by_order = true;
+            const inputs = [_]CT{x};
+            const result = (try T.plan_mod.runDetachedReplayable(backend.*, plans, T.plan_mod.key("packed-q8-replay", &.{rows}), options, Forward, Forward{ .x = x, .w = weight }, .{ .inputs = &inputs, .host = 0 })) orelse return error.TestUnexpectedResult;
+            defer backend.free(result);
+            const got = try backend.toFloat32(result, std.testing.allocator);
+            defer std.testing.allocator.free(got);
+            for (want, got) |expected, actual| try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+            return plans.idle.items[plans.idle.items.len - 1].plan.stats;
+        }
+    };
+    var replays: u64 = 0;
+    for (0..10) |_| {
+        const stats = try Run.once(&cb, &cache, w, &values);
+        try std.testing.expectEqual(@as(u64, 0), stats.replay_misses);
+        replays += stats.replays;
+    }
+    try std.testing.expect(replays >= 3);
+    // The packed copy moves without the generation changing (a writer that
+    // missed the counter): the token's address check refuses, once.
+    const original = entry.tc_quant.?.buffer;
+    var moved = try buffer_mod.DeviceBuffer.alloc(&owned.ctx, original.len);
+    try copyFromDeviceTracked(owned, moved, original, original.len);
+    try owned.ctx.synchronize();
+    entry.tc_quant.?.buffer = moved;
+    defer {
+        entry.tc_quant.?.buffer = original;
+        moved.free(&owned.ctx);
+    }
+    var misses: u64 = 0;
+    replays = 0;
+    for (0..6) |_| {
+        const stats = try Run.once(&cb, &cache, w, &values);
+        misses += stats.replay_misses;
+        replays += stats.replays;
+    }
+    try std.testing.expectEqual(@as(u64, 1), misses);
+    try std.testing.expect(replays >= 1);
+}
+
 test "CUDA forward replay pins the backend's resident weights, and a re-put or a grown weight map drops the program" {
     // Whisper's checkpoint matrices are resident weights, not model
     // constants: a forward that reads them still replays, bit for bit.
@@ -62877,6 +63035,26 @@ test "CUDA forward replay pins the backend's resident weights, and a re-put or a
     }
     // The one program that named the old address is dropped, once.
     try std.testing.expectEqual(@as(u64, 1), misses);
+    // A BF16 mirror built on the pinned weight after its program was
+    // recorded changes the generation, and the token checks the mirror's
+    // address besides: one miss, then replays again over the new layout.
+    for (0..4) |_| {
+        const outcome = try T.request(&cb, &cache, moved, 1, 2, .{ .x = undefined, .w = undefined });
+        a.free(outcome.values);
+    }
+    const unmirrored = pins.constantGeneration(owned);
+    _ = try owned.embeddingGemma2Bf16WeightStorage(owned.resident_weights.getPtr("replay.w").?);
+    try std.testing.expect(unmirrored != pins.constantGeneration(owned));
+    var mirror_misses: u64 = 0;
+    var mirror_replays: u64 = 0;
+    for (0..6) |_| {
+        const outcome = try T.request(&cb, &cache, moved, 1, 2, .{ .x = undefined, .w = undefined });
+        a.free(outcome.values);
+        mirror_misses += outcome.stats.replay_misses;
+        mirror_replays += outcome.stats.replays;
+    }
+    try std.testing.expectEqual(@as(u64, 1), mirror_misses);
+    try std.testing.expect(mirror_replays >= 1);
 }
 
 test "CUDA forward replay keeps no program for a forward with an eager call, and a declined optional entry falls back to the same rows" {

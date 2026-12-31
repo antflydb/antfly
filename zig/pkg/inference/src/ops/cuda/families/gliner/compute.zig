@@ -64,6 +64,10 @@ pub const State = struct {
     tensor_core_boundary_attention: bool = false,
     /// Diagnostic boundary compute mirrors. Original artifact tensors retain
     /// their FP32 identity; these buffers are owned for the model lifetime.
+    /// Keyed by weight address and outside the forward replay pin token
+    /// (`plan_pins`): safe only while entries are built before a pin (on
+    /// first use) and freed at deinit. Any eviction added later must bump
+    /// `resident_weights_generation`.
     boundary_f16_mirrors: std.AutoHashMapUnmanaged(driver_mod.CUdeviceptr, buffer_mod.DeviceBuffer) = .{},
     /// Opt-in decoded Q8 projection mirrors for the authenticated Decide-1B
     /// bundle. Raw Q8 embeddings/weights and all F32 heads remain resident.

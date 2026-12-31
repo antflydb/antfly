@@ -5169,6 +5169,11 @@ pub const ComputeBackend = struct {
         /// The same device op accepts physical heads wider than their rotary prefix.
         mrope_strided_prefix: bool = false,
 
+        /// `mrope` with the positions on the device (`[3 * token_count]`
+        /// I32, axis-major), so a recorded device frame (a CUDA graph)
+        /// relaunches over new positions. Null when the backend has none.
+        mropeTensor: ?*const fn (ctx: *anyopaque, input: CT, token_count: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: CT, sections: [3]u32) anyerror!?CT = null,
+
         /// Qwen3-VL vision RoPE. `positions` is axis-major [height][width].
         /// Each axis owns half of the rotary frequencies in every head.
         embeddingHeadPrepare: ?*const fn (ctx: *anyopaque, input: CT, weight: ?CT, gather: ?CT, params: EmbeddingHeadParams) anyerror!CT = null,
@@ -8038,6 +8043,23 @@ pub const ComputeBackend = struct {
         const op = self.vtable.mrope orelse return null;
         if (self.vtable.mrope_strided_prefix and rotaryPrefixWidth(sections) != head_dim) return error.InvalidRoPEInput;
         return op(self.ptr, input, token_count, head_dim, theta, freq_scale, positions, sections);
+    }
+
+    /// `partialMrope` with device positions (`VTable.mropeTensor`): null when
+    /// the backend has no such op, or when the rotary prefix is narrower
+    /// than the head and the op does not take strided heads; the caller then
+    /// passes host positions.
+    pub fn partialMropeTensor(self: *const ComputeBackend, input: CT, token_count: usize, heads: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: CT, sections: [3]u32) !?CT {
+        const op = self.vtable.mropeTensor orelse return null;
+        const rotary_dim = std.math.cast(usize, rotaryPrefixWidth(sections)) orelse return error.InvalidRoPEInput;
+        if (rotary_dim == 0 or rotary_dim > head_dim) return error.InvalidRoPEInput;
+        if (rotary_dim == head_dim) return op(self.ptr, input, token_count, head_dim, theta, freq_scale, positions, sections);
+        if (!self.vtable.mrope_strided_prefix) return null;
+        const width = try std.math.mul(usize, heads, head_dim);
+        if (token_count == 0 or heads == 0 or token_count > std.math.maxInt(i32) or width > std.math.maxInt(i32)) return error.InvalidRoPEInput;
+        const shaped = (try self.reshape2d(input, token_count, width)) orelse return null;
+        defer self.free(shaped);
+        return op(self.ptr, shaped, token_count, head_dim, theta, freq_scale, positions, sections);
     }
 
     /// Qwen3.5 query/gate projection is interleaved per head, rather than

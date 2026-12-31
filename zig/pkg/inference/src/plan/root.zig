@@ -314,6 +314,26 @@ pub fn runDetachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64
     return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish, null);
 }
 
+/// Options for `runDetachedReplayable` over a long prefill whose
+/// per-request inputs are tensors the caller made on `backend` (the
+/// streamed, adopting forward of `runOnceStreamedAdopting`), with recorded
+/// device frames kept where the backend has them (CUDA graphs), so the
+/// forward can relaunch and replay. A backend without recorded frames
+/// carries one command frame across the forward (Metal), as
+/// `runOnceStreamed` does.
+pub fn streamedReplayOptions(backend: *const ops.ComputeBackend) compute.Options {
+    var options = optionsFor(backend);
+    if (options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = true;
+    options.regions = .hidden;
+    options.absorb_eval_tensor = true;
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    options.parallel_row_kernels = false;
+    options.share_entry_outcomes = true;
+    options.rewrites = rewrites.forConverted(backend);
+    return options;
+}
+
 /// What a forward replays with (`runDetachedReplayable`).
 pub const Replay = struct {
     /// Every tensor of the wrapped backend the forward reads that changes

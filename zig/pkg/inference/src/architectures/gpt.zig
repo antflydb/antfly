@@ -1140,6 +1140,18 @@ test "planned recurrent slots follow prompt chunks of either parity and the step
     try std.testing.expectEqual(before, state.slot(state.committed));
 }
 
+/// Qwen3-VL DeepStack features on the device: `table` holds every tap's
+/// visual rows followed by one zero row (`[taps * (visual + 1), hidden]`
+/// F32), and `indices[tap]` (`[rows]` I32) names, for each prompt row, the
+/// table row its tap adds: its visual row, or the tap's zero row for a text
+/// or padding row. Only the visual rows go up; the scatter into place is a
+/// device gather.
+pub const Qwen3VlDeepstackRows = struct {
+    table: CT,
+    table_rows: usize,
+    indices: []const CT,
+};
+
 pub const DecodeContext = struct {
     pub const SelectionQueryCapture = struct {
         pub const Metrics = struct {
@@ -1252,6 +1264,14 @@ pub const DecodeContext = struct {
     qwen3vl_visual_mask: ?[]const bool = null,
     qwen3vl_deepstack_embeddings: ?[]const f32 = null,
     qwen3vl_deepstack_layer_count: usize = 0,
+    /// `mrope_positions` as a device tensor (`[3 * tokens]` I32, the same
+    /// axis-major order). A backend with `partialMropeTensor` reads it, so
+    /// a recorded device frame relaunches over another request's positions.
+    mrope_positions_device: ?CT = null,
+    /// The DeepStack features as device row gathers (`Qwen3VlDeepstackRows`).
+    /// When set, a prefill adds each tap's gathered rows instead of
+    /// uploading the dense `[rows, hidden]` update from the host features.
+    qwen3vl_deepstack_rows: ?*const Qwen3VlDeepstackRows = null,
 
     pub fn usesPagedKv(self: DecodeContext) bool {
         return self.kv_cache != null or self.kv_batch != null;
@@ -5555,7 +5575,7 @@ pub fn activeFinalRowIndices(
     return rows;
 }
 
-fn qwen3VlTextMropePositions(
+pub fn qwen3VlTextMropePositions(
     allocator: std.mem.Allocator,
     attention_mask: []const i64,
     batch: usize,
@@ -5596,194 +5616,118 @@ fn qwen3VlTextMropePositions(
     return positions;
 }
 
-/// Exact Qwen3 generative-reranker head: select the final active hidden row
-/// and keep only `(W_yes - W_no)` on the backend. This avoids materializing
-/// the full vocabulary logits and preserves the official pointwise scoring
-/// contract for both text-only Qwen3 and Qwen3-VL rerankers.
-pub fn qwen3RerankerLogits(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    input_ids: []const i64,
-    attention_mask: []const i64,
-    batch: usize,
-    seq_len: usize,
-) ![]f32 {
-    if ((config.family != .qwen3 and config.family != .qwen3_vl) or
-        qwen3vl_reranker.yes_token_id >= config.vocab_size or
-        qwen3vl_reranker.no_token_id >= config.vocab_size)
-    {
-        std.log.err("qwen3_reranker_unsupported family={s} vocab_size={d}", .{ @tagName(config.family), config.vocab_size });
-        return error.UnsupportedRerankerArchitecture;
-    }
-    const total = std.math.mul(usize, batch, seq_len) catch
-        return error.InvalidRerankerInputShape;
-    if (input_ids.len != total) return error.InvalidRerankerInputShape;
+/// What a planned Qwen3 reranker forward reads per request, all on the
+/// device, so a CUDA plan replays it whole (`plan.runDetachedReplayable`):
+/// a replayed forward sees no host data.
+pub const RerankerDeviceInputs = struct {
+    /// Token ids `[batch * seq_len]` (I32) of text prompts, or null with
+    /// `embeddings`.
+    ids: ?CT = null,
+    /// Assembled multimodal embedding rows `[batch * seq_len, hidden]`; the
+    /// forward reads a copy and leaves them to the caller.
+    embeddings: ?CT = null,
+    /// Flat index of each prompt's last real row, `[batch]` I32.
+    final_rows: CT,
+    /// The head's two rows, `[2]` I32: `qwen3RerankerHeadRows`.
+    head_rows: CT,
+    /// The same ids and rows on the host, read only where the backend
+    /// declines the device lookup or gather (then the forward does not
+    /// replay).
+    host_ids: []const i64 = &.{},
+    host_final_rows: []const i64,
+    host_head_rows: [2]i32,
+};
 
-    const active_rows = try activeFinalRowIndices(i64, allocator, attention_mask, batch, seq_len);
-    defer allocator.free(active_rows);
-    const hidden = switch (config.family) {
-        .qwen3 => try hiddenForwardResident(
-            cb,
-            allocator,
-            config,
-            input_ids,
-            batch,
-            seq_len,
-            null,
-        ),
-        .qwen3_vl => blk: {
-            const mrope_positions = try qwen3VlTextMropePositions(
-                allocator,
-                attention_mask,
-                batch,
-                seq_len,
-            );
-            defer allocator.free(mrope_positions);
-            const decode_context = DecodeContext{
-                .attention_mode = .full_recompute,
-                .total_sequence_len = seq_len,
-                .query_sequence_len = seq_len,
-                .kv_sequence_len = seq_len,
-                // Explicit axis-major positions are required for batches. The
-                // scalar rope API cannot infer the head count separately from
-                // batch size and therefore cannot reconstruct per-row
-                // positions from a flattened tensor.
-                .mrope_positions = mrope_positions,
-            };
-            break :blk try hiddenForwardResident(
-                cb,
-                allocator,
-                config,
-                input_ids,
-                batch,
-                seq_len,
-                &decode_context,
-            );
-        },
-        else => unreachable,
+/// The rows of the reranker head's weight (`qwen3RerankerHeadWeight`) that
+/// score `yes` and `no`, in that order: llama.cpp's two-row
+/// `cls.output.weight`, or the LM head's token rows.
+pub fn qwen3RerankerHeadRows(cb: *const ComputeBackend) ![2]i32 {
+    const classifier = cb.getWeight("cls.output.weight") catch |err| switch (err) {
+        error.MissingWeight => null,
+        else => return err,
     };
-    defer cb.free(hidden);
-    return qwen3RerankerLogitsFromHiddenRows(
-        cb,
-        allocator,
-        config,
-        hidden,
-        active_rows,
-    );
+    if (classifier) |weights| {
+        cb.free(weights);
+        return .{ 0, 1 };
+    }
+    return .{ @intCast(qwen3vl_reranker.yes_token_id), @intCast(qwen3vl_reranker.no_token_id) };
 }
 
-/// Backward-compatible entry point for Qwen3-VL callers that must remain
-/// unable to route a text-only Qwen3 checkpoint by accident.
-pub fn qwen3VlRerankerLogits(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    input_ids: []const i64,
-    attention_mask: []const i64,
-    batch: usize,
-    seq_len: usize,
-) ![]f32 {
-    if (config.family != .qwen3_vl) {
-        std.log.err("qwen3_vl_reranker_unsupported family={s}", .{@tagName(config.family)});
-        return error.UnsupportedRerankerArchitecture;
-    }
-    return qwen3RerankerLogits(
-        cb,
-        allocator,
-        config,
-        input_ids,
-        attention_mask,
-        batch,
-        seq_len,
-    );
+fn qwen3RerankerHeadWeight(cb: *const ComputeBackend, config: Config) !CT {
+    const classifier = cb.getWeight("cls.output.weight") catch |err| switch (err) {
+        error.MissingWeight => null,
+        else => return err,
+    };
+    return classifier orelse getLmHeadWeight(cb, config);
 }
 
-/// Score one fully expanded Qwen3-VL reranker prompt. `input_embeddings` is
-/// consumed on every return path, matching the resident decoder forward
-/// ownership contract. The caller must clear its owning optional before the
-/// call so later cleanup cannot free the same backend tensor twice.
-/// Raw yes-minus-no logits of `final_rows.len` Qwen3-VL multimodal prompts
-/// scored as one causal prefill: `input_embeddings` holds `batch` prompts of
-/// `seq_len` rows each, right-padded (`[batch * seq_len, hidden]`); M-RoPE
-/// positions are axis-major over all rows, `visual_mask` marks every image
-/// row, the DeepStack features list the visual rows in row order per tap, and
-/// `final_rows` are the flat indices of each prompt's last real row. Padding
-/// rows follow each prompt's real rows, so causal attention never reads them.
-/// Consumes `input_embeddings`.
-pub fn qwen3VlRerankerLogitsFromMultimodalBatch(
+/// A Qwen3 or Qwen3-VL reranker forward over device inputs: `batch`
+/// right-padded prompts of `seq_len` rows, scored as one causal prefill.
+/// Returns the `yes` and `no` logits of each prompt's last real row,
+/// `[batch, 2]` (`qwen3RerankerScores` turns them into scores). Qwen3-VL
+/// prompts take their M-RoPE positions and DeepStack rows from
+/// `decode_context`.
+pub fn qwen3RerankerHeadLogits(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     config: Config,
-    input_embeddings: CT,
+    inputs: RerankerDeviceInputs,
     batch: usize,
     seq_len: usize,
-    mrope_positions: []const u32,
-    visual_mask: []const bool,
-    deepstack_embeddings: []const f32,
-    deepstack_layer_count: usize,
-    final_rows: []const i64,
-) ![]f32 {
-    const total_rows = std.math.mul(usize, batch, seq_len) catch {
-        cb.free(input_embeddings);
-        return error.InvalidRerankerInputShape;
-    };
-    const position_count = std.math.mul(usize, total_rows, 3) catch {
-        cb.free(input_embeddings);
-        return error.InvalidRerankerInputShape;
-    };
-    var visual_tokens: usize = 0;
-    for (visual_mask) |is_visual| {
-        if (is_visual) visual_tokens = std.math.add(usize, visual_tokens, 1) catch {
-            cb.free(input_embeddings);
-            return error.InvalidDeepstackContext;
+    decode_context: ?*const DecodeContext,
+) !CT {
+    if ((config.family != .qwen3 and config.family != .qwen3_vl) or config.hasPle() or batch == 0 or seq_len == 0) return error.UnsupportedRerankerArchitecture;
+    const hidden_size: usize = config.hidden_size;
+    const total = std.math.mul(usize, batch, seq_len) catch return error.InvalidRerankerInputShape;
+    const embedded = if (inputs.embeddings) |rows|
+        try cb.sliceRows2D(allocator, rows, 0, total, hidden_size)
+    else embed: {
+        const ids = inputs.ids orelse return error.MissingInputs;
+        const embed_w = try getEmbeddingWeight(cb, config);
+        defer cb.free(embed_w);
+        const looked = (try cb.embeddingLookupTensor(embed_w, ids, total, hidden_size)) orelse looked: {
+            if (inputs.host_ids.len != total) return error.MissingInputs;
+            break :looked try cb.embeddingLookup(embed_w, inputs.host_ids, total, hidden_size);
         };
-    }
-    const feature_stride = std.math.mul(usize, visual_tokens, config.hidden_size) catch {
-        cb.free(input_embeddings);
-        return error.InvalidDeepstackContext;
+        break :embed try maybeScaleTokenEmbeddingsWithCleanup(cb, allocator, config, looked, total, hidden_size, null);
     };
-    const expected_deepstack = std.math.mul(usize, feature_stride, deepstack_layer_count) catch {
-        cb.free(input_embeddings);
-        return error.InvalidDeepstackContext;
-    };
-    var rows_valid = final_rows.len == batch;
-    for (final_rows, 0..) |row, index| {
-        if (row < 0 or @as(usize, @intCast(row)) / seq_len != index) rows_valid = false;
-    }
-    if (config.family != .qwen3_vl or batch == 0 or seq_len == 0 or !rows_valid or
-        mrope_positions.len != position_count or visual_mask.len != total_rows or
-        visual_tokens == 0 or deepstack_layer_count == 0 or
-        deepstack_embeddings.len != expected_deepstack)
-    {
-        cb.free(input_embeddings);
-        return error.InvalidRerankerInputShape;
-    }
-
-    const decode_context = DecodeContext{
-        .attention_mode = .full_recompute,
-        .total_sequence_len = seq_len,
-        .query_sequence_len = seq_len,
-        .kv_sequence_len = seq_len,
-        .mrope_positions = mrope_positions,
-        .qwen3vl_visual_mask = visual_mask,
-        .qwen3vl_deepstack_embeddings = deepstack_embeddings,
-        .qwen3vl_deepstack_layer_count = deepstack_layer_count,
-    };
-    const hidden = try hiddenForwardFromEmbeddingsResident(
-        cb,
-        allocator,
-        config,
-        input_embeddings,
-        batch,
-        seq_len,
-        &decode_context,
-        null,
-    );
+    const hidden = try hiddenForwardFromEmbeddingsResident(cb, allocator, config, embedded, batch, seq_len, decode_context, null);
     defer cb.free(hidden);
-    const result = try qwen3RerankerLogitsFromHiddenRows(cb, allocator, config, hidden, final_rows);
+    return qwen3RerankerHead(cb, allocator, config, hidden, total, inputs, batch);
+}
+
+/// The reranker head over the final hidden rows `[total, hidden]`: each
+/// prompt's last real row (`inputs.final_rows`) against the head's `yes`
+/// and `no` rows, `[batch, 2]` out.
+fn qwen3RerankerHead(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, hidden: CT, total: usize, inputs: RerankerDeviceInputs, batch: usize) !CT {
+    const hidden_size: usize = config.hidden_size;
+    const shape = [_]i64{ @intCast(total), @intCast(hidden_size) };
+    const flat = try cb.primReshape(hidden, &shape);
+    defer cb.free(flat);
+    const final_hidden = cb.primGather(flat, inputs.final_rows, 0, &shape) catch |err| switch (err) {
+        error.UnsupportedPrimitiveOp => try gatherRerankerHiddenRows(cb, allocator, flat, inputs.host_final_rows, hidden_size),
+        else => return err,
+    };
+    defer cb.free(final_hidden);
+    const head_weight = try qwen3RerankerHeadWeight(cb, config);
+    defer cb.free(head_weight);
+    const head = (try cb.embeddingLookupTensor(head_weight, inputs.head_rows, 2, hidden_size)) orelse
+        try cb.embeddingLookup(head_weight, &.{ inputs.host_head_rows[0], inputs.host_head_rows[1] }, 2, hidden_size);
+    defer cb.free(head);
+    return cb.linearNoBias(final_hidden, head, batch, hidden_size, 2);
+}
+
+/// Scores (`yes - no`) from `qwen3RerankerHeadLogits`'s `[batch, 2]` logits.
+pub fn qwen3RerankerScores(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: CT, batch: usize) ![]f32 {
+    const pairs = try cb.toFloat32(logits, allocator);
+    defer allocator.free(pairs);
+    if (pairs.len != batch * 2) return error.InvalidRerankerScoreShape;
+    const result = try allocator.alloc(f32, batch);
     errdefer allocator.free(result);
-    if (result.len != batch) return error.InvalidRerankerScoreShape;
+    for (result, 0..) |*score, index| {
+        score.* = pairs[2 * index] - pairs[2 * index + 1];
+        if (!std.math.isFinite(score.*)) return error.NonFiniteRerankerScore;
+    }
     return result;
 }
 
@@ -5828,117 +5772,6 @@ fn gatherRerankerHiddenRows(
         std.math.cast(i32, hidden_size) orelse return error.InvalidRerankerScoreShape,
     };
     return cb.fromFloat32Shape(selected, &shape);
-}
-
-fn qwen3RerankerLogitsFromHiddenRows(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    hidden: CT,
-    active_rows: []const i64,
-) ![]f32 {
-    if (active_rows.len == 0) return error.InvalidRerankerScoreShape;
-    const final_hidden = try gatherRerankerHiddenRows(cb, allocator, hidden, active_rows, config.hidden_size);
-    defer cb.free(final_hidden);
-
-    const difference_weight = try qwen3RerankerDifferenceWeight(cb, allocator, config);
-    defer {
-        cb.freeProjectionInput(difference_weight, .transient);
-    }
-
-    const logits = try cb.linearNoBias(
-        final_hidden,
-        difference_weight,
-        active_rows.len,
-        config.hidden_size,
-        1,
-    );
-    defer cb.free(logits);
-    return readQwen3RerankerLogits(cb, allocator, logits, active_rows.len);
-}
-
-fn readQwen3RerankerLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, logits: CT, batch: usize) ![]f32 {
-    const result = try cb.toFloat32(logits, allocator);
-    errdefer allocator.free(result);
-    if (result.len != batch) return error.InvalidRerankerScoreShape;
-    for (result) |value| {
-        if (!std.math.isFinite(value)) return error.NonFiniteRerankerScore;
-    }
-    return result;
-}
-
-fn qwen3RerankerDifferenceRows(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    weights: CT,
-    yes_row: i64,
-    no_row: i64,
-    hidden_size: usize,
-) !CT {
-    const yes_id = [_]i64{yes_row};
-    const no_id = [_]i64{no_row};
-    const yes_weight = try cb.embeddingLookup(weights, &yes_id, 1, hidden_size);
-    var free_yes_weight = true;
-    defer if (free_yes_weight) cb.free(yes_weight);
-    const no_weight = try cb.embeddingLookup(weights, &no_id, 1, hidden_size);
-    var free_no_weight = true;
-    defer if (free_no_weight) cb.free(no_weight);
-
-    return if (try cb.subtractConsumeLeft(yes_weight, no_weight)) |difference| blk: {
-        if (difference == yes_weight) free_yes_weight = false;
-        if (difference == no_weight) free_no_weight = false;
-        break :blk difference;
-    } else blk: {
-        const yes_host = try cb.toFloat32(yes_weight, allocator);
-        defer allocator.free(yes_host);
-        const no_host = try cb.toFloat32(no_weight, allocator);
-        defer allocator.free(no_host);
-        if (yes_host.len != hidden_size or no_host.len != hidden_size) {
-            return error.InvalidRerankerScoreShape;
-        }
-        const difference = try allocator.alloc(f32, hidden_size);
-        defer allocator.free(difference);
-        for (difference, yes_host, no_host) |*value, yes, no| value.* = yes - no;
-        const shape = [_]i32{ 1, @intCast(hidden_size) };
-        break :blk try cb.fromFloat32Shape(difference, &shape);
-    };
-}
-
-/// llama.cpp's Qwen3 reranker conversion stores the exact `yes` and `no`
-/// output rows as `cls.output.weight`. Prefer that compact semantic head when
-/// present. Safetensors checkpoints retain the original LM head instead, so
-/// their established token-row path remains the explicit fallback.
-fn qwen3RerankerDifferenceWeight(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-) !CT {
-    const classifier = cb.getWeight("cls.output.weight") catch |err| switch (err) {
-        error.MissingWeight => null,
-        else => return err,
-    };
-    if (classifier) |weights| {
-        defer cb.free(weights);
-        return qwen3RerankerDifferenceRows(
-            cb,
-            allocator,
-            weights,
-            0,
-            1,
-            config.hidden_size,
-        );
-    }
-
-    const lm_head = try getLmHeadWeight(cb, config);
-    defer cb.free(lm_head);
-    return qwen3RerankerDifferenceRows(
-        cb,
-        allocator,
-        lm_head,
-        @intCast(qwen3vl_reranker.yes_token_id),
-        @intCast(qwen3vl_reranker.no_token_id),
-        config.hidden_size,
-    );
 }
 
 pub fn hiddenForwardResidentWithOverrides(
@@ -9975,6 +9808,14 @@ fn applyQwen3VlDeepstack(
 ) !?CT {
     if (config.family != .qwen3_vl) return null;
     const dc = decode_context orelse return null;
+    if (dc.qwen3vl_deepstack_rows) |rows| {
+        if (isDecodeStep(decode_context)) return error.DeepstackProvidedDuringDecode;
+        if (layer >= rows.indices.len) return null;
+        const table_shape = [_]i64{ @intCast(rows.table_rows), @intCast(config.hidden_size) };
+        const update = try cb.primGather(rows.table, rows.indices[layer], 0, &table_shape);
+        defer cb.free(update);
+        return try cb.residualAdd(hidden, update);
+    }
     const mask = dc.qwen3vl_visual_mask orelse {
         if (dc.qwen3vl_deepstack_embeddings != null or dc.qwen3vl_deepstack_layer_count != 0)
             return error.InvalidDeepstackContext;
@@ -12559,7 +12400,11 @@ fn applyAttentionWithSinkWithCleanup(
                 return error.InvalidQwen3VlMropeShape;
             if (positions.len != expected_position_count) return error.InvalidQwen3VlMropeShape;
             const rope_started_at = monotonicNowNs();
-            const Q_rope = (try cb.partialMrope(
+            // Device positions where the backend reads them (a recorded frame
+            // then relaunches over another request's positions), else the
+            // host positions.
+            const device_positions = dc.mrope_positions_device;
+            const Q_rope = (if (device_positions) |device| try cb.partialMropeTensor(Q, token_count, num_heads, head_dim, rope_theta, config.rope_freq_scale, device, config.mrope_section) else null) orelse (try cb.partialMrope(
                 Q,
                 token_count,
                 num_heads,
@@ -12570,7 +12415,7 @@ fn applyAttentionWithSinkWithCleanup(
                 config.mrope_section,
             )) orelse return error.Qwen3VlMropeBackendRequired;
             defer freeTensorWithCleanup(cb, Q_rope, cleanup);
-            const K_rope = (try cb.partialMrope(
+            const K_rope = (if (device_positions) |device| try cb.partialMropeTensor(K, token_count, num_kv_heads, head_dim, rope_theta, config.rope_freq_scale, device, config.mrope_section) else null) orelse (try cb.partialMrope(
                 K,
                 token_count,
                 num_kv_heads,
@@ -16899,7 +16744,7 @@ test "Qwen3 prepared prefill rejects incompatible semantics masks and selected r
     try std.testing.expectEqual(@as(usize, 0), probe.prepares);
 }
 
-test "Qwen3 reranker compact head scores unequal right-padded rows independently" {
+test "Qwen3 reranker head scores unequal right-padded rows from the converted two-row classifier" {
     try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
@@ -16908,12 +16753,21 @@ test "Qwen3 reranker compact head scores unequal right-padded rows independently
     defer compute.deinit();
     const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute_mod.vtable_impl };
     try putDenseTestWeight(allocator, &store, "cls.output.weight", &.{ 2, 2 }, &.{ 3, 5, 1, 2 });
+    const head_ids = try qwen3RerankerHeadRows(&cb);
+    try std.testing.expectEqual([2]i32{ 0, 1 }, head_ids);
     const hidden = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 999, 999, 5, 6, 999, 999, 999, 999 }, &.{ 6, 2 });
     defer cb.free(hidden);
     const rows = try activeFinalRowIndices(i32, allocator, &.{ 1, 1, 0, 1, 0, 0 }, 2, 3);
     defer allocator.free(rows);
-    const scores = try qwen3RerankerLogitsFromHiddenRows(&cb, allocator, .{ .family = .qwen3, .hidden_size = 2 }, hidden, rows);
+    const finals = (try cb.fromInt32Shape(&.{ @intCast(rows[0]), @intCast(rows[1]) }, &.{2})).?;
+    defer cb.free(finals);
+    const head_rows = (try cb.fromInt32Shape(&head_ids, &.{2})).?;
+    defer cb.free(head_rows);
+    const logits = try qwen3RerankerHead(&cb, allocator, .{ .family = .qwen3, .hidden_size = 2 }, hidden, 6, .{ .final_rows = finals, .head_rows = head_rows, .host_final_rows = rows, .host_head_rows = head_ids }, 2);
+    defer cb.free(logits);
+    const scores = try qwen3RerankerScores(&cb, allocator, logits, 2);
     defer allocator.free(scores);
+    // Rows (3, 4) and (5, 6) against yes (3, 5) and no (1, 2).
     try std.testing.expectEqualSlices(f32, &.{ 18, 28 }, scores);
 }
 
@@ -16957,33 +16811,6 @@ test "Qwen3-VL reranker selects only right-padded final active rows" {
         error.InvalidRerankerAttentionMask,
         activeFinalRowIndices(i64, std.testing.allocator, &.{ 0, 0 }, 1, 2),
     );
-}
-
-test "Qwen3 reranker prefers converted two-row classifier head" {
-    try built_architectures.skipUnless(.gpt);
-    const allocator = std.testing.allocator;
-    var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
-    defer deinitDenseTestWeightStore(allocator, &store);
-    var compute = native_compute_mod.NativeCompute.init(allocator, &store, null);
-    defer compute.deinit();
-    var cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute_mod.vtable_impl };
-
-    try putDenseTestWeight(
-        allocator,
-        &store,
-        "cls.output.weight",
-        &.{ 2, 3 },
-        &.{ 4.0, 6.0, 8.0, 1.0, 2.0, 3.0 },
-    );
-    const difference = try qwen3RerankerDifferenceWeight(
-        &cb,
-        allocator,
-        .{ .family = .qwen3_vl, .hidden_size = 3 },
-    );
-    defer cb.free(difference);
-    const actual = try cb.toFloat32(difference, allocator);
-    defer allocator.free(actual);
-    try std.testing.expectEqualSlices(f32, &.{ 3.0, 4.0, 5.0 }, actual);
 }
 
 pub fn getEmbeddingWeight(cb: *const ComputeBackend, config: Config) !CT {

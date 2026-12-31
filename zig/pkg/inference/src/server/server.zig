@@ -23152,6 +23152,13 @@ pub const Node = struct {
             return error.InvalidRerankerConfiguration;
         }
         var result = generation.NativeGenerationMediaAdmission{};
+        // `scoreDocuments` prepares up to `prepare_window` image documents
+        // before it scores them, `batch_size` right-padded prompts to a
+        // forward: the request holds a window's expanded rows (device) and
+        // DeepStack features (host), and a forward runs a batch of its
+        // longest prompt's rows. The towers run one document at a time.
+        var tokens: std.ArrayListUnmanaged(usize) = .empty;
+        defer tokens.deinit(std.heap.page_allocator);
         for (documents) |document| {
             if (document.images.len == 0) continue;
             const context_limit = max_length / document.images.len;
@@ -23166,15 +23173,33 @@ pub const Node = struct {
                 },
                 backend,
             );
-            result.token_allowance = @max(
-                result.token_allowance,
-                std.math.add(usize, estimate.visual_tokens, document.images.len) catch
-                    return error.InputTokenLimitExceeded,
-            );
+            const document_tokens = std.math.add(usize, estimate.visual_tokens, document.images.len) catch
+                return error.InputTokenLimitExceeded;
+            try tokens.append(std.heap.page_allocator, document_tokens);
             result.host_scratch_bytes = @max(result.host_scratch_bytes, estimate.host_scratch_bytes);
             result.backend_scratch_bytes = @max(result.backend_scratch_bytes, estimate.backend_scratch_bytes);
         }
-        if (result.token_allowance == 0) return error.InvalidRerankerImageCount;
+        if (tokens.items.len == 0) return error.InvalidRerankerImageCount;
+        return addQwen3VlRerankerBatchAdmission(result, tokens.items, config);
+    }
+
+    /// A Qwen3-VL image rerank request's batched charge over its documents'
+    /// visual token counts (`qwen3VlRerankerMediaAdmission`): `batch_size`
+    /// rows of the longest prompt for a forward, and the window's prepared
+    /// rows and DeepStack features on top of one tower's scratch.
+    fn addQwen3VlRerankerBatchAdmission(single: generation.NativeGenerationMediaAdmission, tokens: []usize, config: gpt_model_mod.Config) !generation.NativeGenerationMediaAdmission {
+        var result = single;
+        std.mem.sort(usize, tokens, {}, std.sort.desc(usize));
+        const batch = @min(tokens.len, (qwen3vl_multimodal_reranker.Config{}).batch_size);
+        result.token_allowance = std.math.mul(usize, batch, tokens[0]) catch return error.InputTokenLimitExceeded;
+        var window_tokens: usize = 0;
+        for (tokens[0..@min(tokens.len, qwen3vl_multimodal_reranker.prepare_window)]) |count|
+            window_tokens = std.math.add(usize, window_tokens, count) catch return error.InputTokenLimitExceeded;
+        const row_bytes = std.math.mul(usize, config.hidden_size, @sizeOf(f32)) catch return error.InputTokenLimitExceeded;
+        const window_rows = std.math.mul(usize, window_tokens, row_bytes) catch return error.InputTokenLimitExceeded;
+        const deepstack = std.math.mul(usize, window_rows, config.vision_deepstack_visual_indexes_len) catch return error.InputTokenLimitExceeded;
+        result.backend_scratch_bytes = std.math.add(usize, result.backend_scratch_bytes, window_rows) catch return error.InputTokenLimitExceeded;
+        result.host_scratch_bytes = std.math.add(usize, result.host_scratch_bytes, deepstack) catch return error.InputTokenLimitExceeded;
         return result;
     }
 
@@ -49039,6 +49064,22 @@ test "Qwen3-VL multimodal reranker reserves projector scratch before execution" 
         error.InputTokenLimitExceeded,
         Node.qwen3VlRerankerMediaAdmission(&documents, config, 3, .generic),
     );
+}
+
+test "Qwen3-VL image rerank admission charges a batch of the longest prompt and the prepared window" {
+    const config = gpt_model_mod.Config{ .family = .qwen3_vl, .hidden_size = 2048, .vision_deepstack_visual_indexes_len = 3 };
+    const single = generation.NativeGenerationMediaAdmission{ .token_allowance = 0, .host_scratch_bytes = 1000, .backend_scratch_bytes = 2000 };
+    // Twelve documents: one forward holds eight rows of the longest prompt,
+    // and all twelve stay prepared.
+    var tokens = [_]usize{ 100, 300, 200, 100, 100, 100, 100, 100, 100, 100, 100, 50 };
+    const charged = try Node.addQwen3VlRerankerBatchAdmission(single, &tokens, config);
+    try std.testing.expectEqual(@as(usize, 8 * 300), charged.token_allowance);
+    const window_rows: usize = 1450 * 2048 * 4;
+    try std.testing.expectEqual(2000 + window_rows, charged.backend_scratch_bytes);
+    try std.testing.expectEqual(1000 + 3 * window_rows, charged.host_scratch_bytes);
+    // One document is charged as one prompt.
+    var one = [_]usize{633};
+    try std.testing.expectEqual(@as(usize, 633), (try Node.addQwen3VlRerankerBatchAdmission(single, &one, config)).token_allowance);
 }
 
 test "multimodal rerank parser releases both owned slices on every allocation failure" {
