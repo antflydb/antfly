@@ -32612,56 +32612,6 @@ fn appendDeviceKvRows(self: *CudaCompute, storage: *kv_storage_runtime.KvStorage
     };
 }
 
-pub fn validatePackedQueryOperands(q: CT, k: CT, v: CT, total: usize, q_width: usize, kv_width: usize) !void {
-    for ([_]CT{ q, k, v }, [_]usize{ q_width, kv_width, kv_width }) |ct, width| {
-        const tensor = tensorFromCt(ct);
-        const count = try checkedMul(total, width);
-        try ensureF32(tensor);
-        try ensureCount(tensor, count);
-        if (tensor.buffer.ptr == 0 or tensor.buffer.len < try checkedMul(count, @sizeOf(f32))) return error.InvalidShape;
-    }
-}
-
-pub fn supportsTerminalPagedQueries(cb: *const ops.ComputeBackend, views: []const ops.KvBatchView, layer: usize, heads: usize, kv_heads: usize, dim: usize) bool {
-    if (comptime !cuda_enabled) return false;
-    const self = CudaCompute.denseDecoderCompute(cb) orelse return false;
-    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or dim != 256 or !((heads == 8 and kv_heads == 2) or (heads == 16 and kv_heads == 4))) return false;
-    for (views) |view| {
-        const storage = view.kv_storage orelse return false;
-        const hook = storage.device_write_hook orelse return false;
-        const suffix = view.per_item_query_len orelse return false;
-        const kv_rows = view.per_item_kv_len orelse return false;
-        const total = view.per_item_total_len orelse return false;
-        const mode = view.per_item_mode orelse return false;
-        const config = storage.storage.config;
-        if (config.num_kv_heads != kv_heads or config.head_dim != dim or layer >= config.num_layers_packed or !config.usesDefaultValueWidths() or
-            view.kv_cache.pool_id != storage.poolId()) return false;
-        if ((mode != .paged_prefill and mode != .paged_decode) or
-            hook.vtable != &CudaKvDeviceStorage.hook_vtable or storage.storage.config.dtype != .f16 or
-            (view.kv_cache.kv_storage != null and view.kv_cache.kv_storage.? != storage) or
-            suffix == 0 or kv_rows < suffix or total < kv_rows or view.per_item_kv_position_offset != total - kv_rows) return false;
-        const seq = storage.sequenceMut(view.kv_cache.sequence_id) catch return false;
-        const capacity = checkedMul(checkedAdd(seq.block_table.len(), seq.reserved_tail_blocks.items.len) catch return false, config.page_size_tokens) catch return false;
-        if (kv_rows > capacity or (seq.device_capacity_limit_tokens != 0 and kv_rows > seq.device_capacity_limit_tokens)) return false;
-        const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
-        if (owner.compute != self or owner.match_binding != null or owner.dtype != .f16) return false;
-    }
-    return true;
-}
-
-pub fn appendTerminalPagedKv(cb: *const ops.ComputeBackend, view: ops.KvBatchView, layer: usize, k: CT, v: CT, heads: usize, dim: usize) !void {
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    try appendDeviceKvRows(self, view.kv_storage.?, view.kv_cache, layer, view.per_item_kv_len.?, view.per_item_kv_position_offset.?, view.per_item_query_len.?, k, v, heads, dim, 0);
-}
-
-pub fn readTerminalPagedQueries(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, item: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize) !CT {
-    // The full append already succeeded. A failed device read must not rerun
-    // attention or append again via a host fallback.
-    if (!item.skip_kv_write or item.kv_batch != null or item.query_sequence_len == 0) return error.InvalidShape;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    return gqaPagedAttentionWithDeviceKv(self, q, k, v, null, item, 1, heads, kv_heads, dim);
-}
-
 fn gqaPagedAttentionWithDeviceKv(
     self: *CudaCompute,
     q_ct: CT,

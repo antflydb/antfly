@@ -370,7 +370,6 @@ pub const Executor = struct {
         greedy_tokens: ?[]u32 = null,
         packed_greedy_tokens: ?[]u32 = null,
         prefix_logits_layout: PrefixLogitsLayout = .all_host_rows,
-        verified_greedy: ?[]work_mod.VerifiedGreedy = null,
         // Additional outputs, step-major: (steps - 1) * cohort rows.
         second_greedy_tokens: ?[]u32 = null,
         logits: ?[]f32,
@@ -382,8 +381,6 @@ pub const Executor = struct {
             self.deinitWithCleanup(allocator, .{}) catch platform.inference_process_supervisor.restartWorker();
         }
         pub fn deinitWithCleanup(self: *StepForwardResult, allocator: std.mem.Allocator, _: @import("cleanup_context.zig").Context) !void {
-            if (self.verified_greedy) |values| allocator.free(values);
-            self.verified_greedy = null;
             if (self.second_greedy_tokens) |values| allocator.free(values);
             self.second_greedy_tokens = null;
             if (self.packed_greedy_tokens) |values| allocator.free(values);
@@ -807,8 +804,6 @@ pub const Executor = struct {
             std.debug.print("LIGHTONOCR3 packed_terminal_ffn_input_rows={d} output_rows={d}\n", .{ total, terminal.indices.len });
         if (trace_frame and terminal.applied and terminal.discard_output)
             std.debug.print("LIGHTONOCR3 packed_terminal_discarded_rows={d}\n", .{total});
-        if (trace_frame and terminal.attention_applied)
-            std.debug.print("LIGHTONOCR3 packed_terminal_kv_rows={d} evaluated_query_rows={d} output_rows={d}\n", .{ total, terminal.attention_rows, terminal.indices.len });
         forward_completed = true;
         if (!needs_logits) return .{ .logits = null, .max_query_seq_len = total, .last_rows_only = true, .host_permit = host_lease };
 
