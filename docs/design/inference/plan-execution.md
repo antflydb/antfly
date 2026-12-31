@@ -3357,6 +3357,28 @@ above); Metal timings. On Metal, a sequence still zero-fills each tensor
 on its own (an upload each): the one Metal-side follow-up of the shared
 zeroed allocation, left until views can be checked as Metal KV planes.
 
+The shared zeroed allocation first cost planned decode its relaunch: step
+rows became views of sequence blocks, themselves views of the zero parent,
+and `plan_frame` relaunches no view of a view (0 relaunched frames instead
+of 171 on a 64-token decode; served decode at 136 tokens 27.3 ms a token).
+CUDA `elementView` now views the root allocation at the same address, and
+relaunch is back (e56cba302b; served decode 25.25 / 26.99 / 31.64 ms a
+token at 136 / 3,859 / 35,224 tokens, vLLM 25.6 / 26.9 / 31.1).
+
+DSpark in the served ops session (`speculation_policy: force`,
+`speculative_k: 7`, the depth prompt, which is prose; GB10, clean): time
+to the first token 230 against 224 ms at 136 tokens and 1,374 against
+1,325 ms at 3,859; decode 29.7 against 25.2 and 32.3 against 27.0 ms a
+token, so on prose the drafter loses, as measured on the CLI above. The 64
+generated tokens equal greedy's on all six requests.
+
+The packed attention's cost on small images is the restore: unplanned
+appends take 176 to 179 ms packed against 153 to 156 in BF16 at 640×480 and
+222 to 226 against 196 to 203 on the invoice (CLI, unsynchronized), while
+the restore kernels take 20.7 and 20.9 ms. A synchronized profile shows
+another 20 to 30 ms there, which is its per-launch synchronization over
+the restore's extra launches, not host work.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
