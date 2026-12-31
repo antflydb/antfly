@@ -21984,12 +21984,43 @@ Debug host code): 0.8B letter 677 to 683 -> 663 to 668 ms, shipping 721 to
 Metal is no slower, so its trait is on. Native is within noise in one round
 and about 4% slower in the other, so native keeps eager chunks.
 
+### One-row Q4_0 projections from the GGUF blocks
+
+The second profile (head, E2B decode at 1k) put most samples in
+`legacyPreparedActivationApply`: the activation already quantizes to int8
+blocks and the dots are SDOT, but the weights are a prepared copy of 40
+bytes per 32 values (F32 scale, F32 minimum, 32 int8) against Q4_0's 18,
+and a one-row projection is bound by those reads. One-row Q4_0 projections
+now read the GGUF blocks (`linearNoBiasQ4_0RawActivationRow`): nibbles widen
+to centered int8 in registers, the integer dot and block order are the
+prepared program's, and `Q4_0RawForms` gives each column the scale
+association the prepared program's column split gives it (its panels use
+`(input_scale * weight_scale) * dot`; its one-worker whole-row panels and
+the edge columns of a chunk that cuts a panel use
+`input_scale * (weight_scale * dot + 0)`), so outputs are bit-identical
+(test against the prepared dispatcher at four widths). Prefill keeps the
+prepared tiles.
+
+| Prompt tokens | Decode before (tok/s) | Decode after | llama.cpp CPU |
+|---|---|---|---|
+| 31-55 | 36.0 (base) / 46.7 | 53.9 | 128.2 |
+| ~1k | 24.4 / 42.6 | 48.5 | 112.0 |
+| ~3k | 19.3 / 38.9 | 44.4 | 99.3 |
+
+Same token ids in every row, same peak RSS, two interleaved rounds
+(wolfspider, timing slot).
+
 ### Not done
 
-- Native is still 2.5 to 2.7x behind llama.cpp's CPU decode on E2B and 3.4
-  to 4x behind its prefill; Qwen3 0.6B decode 4.3x and prefill 4x. The next
-  per-kernel profile (head) is needed: the Q4_0 GEMV kernel itself, the
-  remaining serial ops between projections, and the gathered-page copy.
+- Native E2B decode is still 2.2 to 2.4x behind llama.cpp's CPU decode and
+  2.6 to 3.4x behind its prefill; Qwen3 0.6B decode 4.3x and prefill 4x.
+  Qwen3 Q4_K prefill runs the F32-activation Q4_K kernels
+  (`linearQ4KPreparedTiledRange`, `linearQ4Q5KPreparedPanelRows`); the Q8_K
+  activation route (integer dots, as llama.cpp's q4_K x q8_K) is admitted
+  only for whitelisted shapes (`usePreparedKBlockQ8KActivation`), and
+  widening it changes outputs, so it needs a qualification of its own. The
+  prepared Q4_0 copies are now read only by prefill tiles; dropping them
+  for decode-only use would cut resident memory.
 - Native reranker planned arm 0.1 to 1.5% slower than eager; not the default.
 - Whisper encoder: 394 ms against whisper.cpp's 280 (small); the F16-weight
   option was not tried. Large-v3-turbo not re-timed.
