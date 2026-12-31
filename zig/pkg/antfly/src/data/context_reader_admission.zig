@@ -270,8 +270,17 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         fence.catalog_revision += 1;
         const barrier = try batch.encodeProtocolBarrier(a, "docs", floor);
         defer a.free(barrier);
-        const install = try statement_route.encodeInstall(a, intent, try intent.digest(a), projected.target(), 0);
+        const approval = try intent.digest(a);
+        const prepared = try statement_route.PreparedInstall.init(a, 91, projected.installed, intent, approval, projected.target(), 0);
+        defer prepared.deinit(a);
+        const install = try statement_route.encodeInstall(a, intent, approval, projected.target(), 0);
         defer a.free(install);
+        try t.expectEqualSlices(u8, install, try prepared.require(91, projected.installed, approval));
+        try t.expectError(error.InvalidTableTransitionFence, prepared.require(92, projected.installed, approval));
+        try t.expectError(error.InvalidTableTransitionFence, prepared.require(91, .{ .term = 2, .index = 2 }, approval));
+        try t.expectError(error.InvalidTableTransitionFence, prepared.require(91, .{ .term = 1, .index = 3 }, approval));
+        try t.expectError(error.InvalidTableTransitionFence, prepared.require(91, projected.installed, @splat(0)));
+        try t.expectError(error.InvalidTimelineRecord, statement_route.PreparedInstall.init(a, 91, projected.installed, intent, approval, projected.target(), 2));
         // The elected survivor can prove the predecessor's exact install
         // after a restart, but cannot infer it from a snapshot or a floor.
         var entries = [_]raft.Entry{

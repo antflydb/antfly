@@ -28529,7 +28529,14 @@ pub const DataServer = struct {
             if (err != error.MissingTimelineBaseline) return err;
             phase = .encode;
             const predecessor = try verifier.predecessor();
-            const bytes = try @import("statement_route.zig").encodeInstall(alloc, intent, digest, target, predecessor);
+            if (before.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
+            try checkStatementInstall(budget);
+            const proposal = try @import("statement_route.zig").PreparedInstall.init(self.alloc, group, .{
+                .term = before.term,
+                .index = before.applied_index + 1,
+            }, intent, digest, target, predecessor);
+            defer proposal.deinit(self.alloc);
+            try checkStatementInstall(budget);
             const preflight = observed orelse try self.preflightStatementInstall(alloc, group, budget);
             const local_deadline = StatementBudget.initIo(null, self.dataRaftIo()).deadlineFrom(budget) orelse return error.Timeout;
             var current = try reader.load(reader.ptr, alloc, table_id, budget, &preparation);
@@ -28540,7 +28547,7 @@ pub const DataServer = struct {
                 if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
                 defer self.data_raft_mutex.unlock();
                 var accepted: ?u64 = null;
-                try self.appendStatementInstallLocked(group, before, preflight, digest, bytes, local_deadline, &accepted);
+                try self.appendStatementInstallLocked(group, before, preflight, current.digest, &proposal, local_deadline, &accepted);
                 break :proposed apply.registerApplyOutcomeToken(group, accepted.?, before.term) catch return error.RaftBatchWriteOutcomeUnknown;
             };
             defer apply.cancelRegisteredApplyOutcome(token);
@@ -28739,7 +28746,7 @@ pub const DataServer = struct {
                 if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
                 defer self.data_raft_mutex.unlock();
                 var accepted: ?u64 = null;
-                try self.appendStatementControlLocked(group, before, preflight, expected, bytes, local_deadline, &accepted, permit);
+                try self.appendStatementControlLocked(group, before, preflight, expected, .{ .split = permit }, local_deadline, &accepted);
                 break :proposed apply.registerApplyOutcomeToken(group, accepted.?, before.term) catch return error.RaftBatchWriteOutcomeUnknown;
             };
             defer apply.cancelRegisteredApplyOutcome(token);
@@ -28771,14 +28778,13 @@ pub const DataServer = struct {
     }
 
     fn applyStatementBarrier(self: *DataServer, a: std.mem.Allocator, group: u64, before: antfly.raft.ReadSafetyBarrier.FrozenProof, apply: *RaftTableApplyStateMachine, challenge: [32]u8, permit: SplitPermit, budget: StatementBudget, observed: ?DataRaftBatchProtocolPreflight) !void {
-        const bytes = permit.bytes;
         const preflight = observed orelse try self.preflightStatementInstall(a, group, budget);
         const local_deadline = StatementBudget.initIo(null, self.dataRaftIo()).deadlineFrom(budget) orelse return error.Timeout;
         const token = proposed: {
             if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
             defer self.data_raft_mutex.unlock();
             var accepted: ?u64 = null;
-            try self.appendStatementControlLocked(group, before, preflight, challenge, bytes, local_deadline, &accepted, permit);
+            try self.appendStatementControlLocked(group, before, preflight, challenge, .{ .split = permit }, local_deadline, &accepted);
             break :proposed apply.registerApplyOutcomeToken(group, accepted.?, before.term) catch return error.RaftBatchWriteOutcomeUnknown;
         };
         defer apply.cancelRegisteredApplyOutcome(token);
@@ -29336,12 +29342,17 @@ pub const DataServer = struct {
         earlier: antfly.raft.ReadSafetyBarrier.FrozenProof,
         preflight: DataRaftBatchProtocolPreflight,
         prepared_digest: [32]u8,
-        bytes: []const u8,
+        proposal: *const @import("statement_route.zig").PreparedInstall,
         deadline_ns: u64,
         accepted_index: *?u64,
     ) !void {
-        return self.appendStatementControlLocked(group, earlier, preflight, prepared_digest, bytes, deadline_ns, accepted_index, null);
+        return self.appendStatementControlLocked(group, earlier, preflight, prepared_digest, .{ .initial = proposal }, deadline_ns, accepted_index);
     }
+
+    const StatementControl = union(enum) {
+        initial: *const @import("statement_route.zig").PreparedInstall,
+        split: SplitPermit,
+    };
 
     fn appendStatementControlLocked(
         self: *DataServer,
@@ -29349,10 +29360,9 @@ pub const DataServer = struct {
         earlier: antfly.raft.ReadSafetyBarrier.FrozenProof,
         preflight: DataRaftBatchProtocolPreflight,
         prepared_digest: [32]u8,
-        bytes: []const u8,
+        proposal: StatementControl,
         deadline_ns: u64,
         accepted_index: *?u64,
-        split_permit: ?SplitPermit,
     ) !void {
         const proof = try self.statementBarrierLocked(group, earlier);
         const host = self.data_raft.?.host.http_host.host;
@@ -29371,10 +29381,17 @@ pub const DataServer = struct {
             return error.NativeSnapshotRequired;
         if (proof.applied_index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
         const control = @import("statement_route.zig");
+        const bytes = switch (proposal) {
+            .initial => |install| try install.require(group, .{
+                .term = proof.term,
+                .index = proof.applied_index + 1,
+            }, prepared_digest),
+            .split => |authorized| authorized.bytes,
+        };
+        const split_permit: ?SplitPermit = if (proposal == .split) proposal.split else null;
         if (split_permit) |authorized| {
             const entries = @import("statement_entry.zig");
-            if (authorized.term != proof.term or authorized.index != proof.applied_index + 1 or
-                !std.mem.eql(u8, authorized.bytes, bytes) or control.isInstall(bytes))
+            if (authorized.term != proof.term or authorized.index != proof.applied_index + 1 or control.isInstall(bytes))
                 return error.InvalidTableTransitionFence;
             switch (authorized.kind) {
                 .successor => if (!control.changesRoute(bytes)) return error.InvalidTableTransitionFence,
@@ -29385,12 +29402,6 @@ pub const DataServer = struct {
                 .close => if (authorized.previous == null or entries.isMergeCopy(bytes) or entries.sourceStep(bytes) or !entries.looksLikeEntry(bytes) or entries.sealAction(bytes) != null) return error.InvalidTableTransitionFence,
             }
         } else {
-            const install = try @import("statement_route.zig").decodeInstall(self.alloc, group, .{
-                .term = proof.term,
-                .index = proof.applied_index + 1,
-            }, bytes);
-            defer install.deinit();
-            if (install.replacement != null or !std.meta.eql(install.authorization, prepared_digest)) return error.InvalidTableTransitionFence;
             const observed = try apply.topology_apply_store.?.observeMergeMembership(self.alloc, group);
             if (observed.installed() or observed.statement_drain != null) return error.InvalidTableTransitionFence;
         }
@@ -84858,7 +84869,12 @@ fn consumerTests() type {
                 .term = 2,
                 .applied_index = 10,
                 .local_mount = 4,
-            }, ready, @splat(5), "stale", deadline, &accepted));
+            }, ready, @splat(5), &.{
+                .group = 21,
+                .position = .{ .term = 2, .index = 11 },
+                .digest = @splat(5),
+                .bytes = "stale",
+            }, deadline, &accepted));
             try std.testing.expect(accepted == null);
             fake.decoders[0] = Fake.profile + 1;
             try std.testing.expect(!server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null).admitsStatementInstall(plan.conf_state_fingerprint));
