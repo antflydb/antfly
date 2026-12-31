@@ -366,7 +366,7 @@ pub const Coordinator = struct {
         try self.context.ensureActive();
         const lease = try self.execution(id);
         defer if (lease) |held| held.release();
-        const info = (try server.txn_sessions.readInfo(id)) orelse return error.SqlTransactionNotActive;
+        const info = (try server.txn_sessions.readMutationInfoControlled(guard, self.context)) orelse return error.SqlTransactionNotActive;
         if (info.version.owner != server.localSessionNodeId()) return error.SessionLeaseLost;
         if (info.terminal_abort) return .{ .outcome = .aborted, .reconciliation_id = id };
         // The owner must know the completion reference before any COMMIT
@@ -378,7 +378,7 @@ pub const Coordinator = struct {
             if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, self.context, guard, &.{}, true);
             return self.retire(guard, info.version, false);
         };
-        var request = (if (self.context.sql_command_fence) |fence| try server.txn_sessions.cloneScopedSqlCommitRequest(alloc, id, self.sync_level, fence) else server.txn_sessions.cloneOwnedCommitRequest(alloc, guard, null) catch |err| switch (err) {
+        var request = (if (self.context.sql_command_fence != null) try server.txn_sessions.cloneScopedSqlCommitRequest(alloc, guard, self.sync_level, self.context) else server.txn_sessions.cloneOwnedCommitRequest(alloc, guard, null, self.context) catch |err| switch (err) {
             error.SessionWriteOutcomeUnknown => return .{ .outcome = .unknown, .reconciliation_id = id },
             else => return err,
         }) orelse {
@@ -386,7 +386,7 @@ pub const Coordinator = struct {
             return self.retire(guard, info.version, true);
         };
         defer request.deinit(alloc);
-        const frozen = server.txn_sessions.getInfo(id) orelse return error.SqlTransactionNotActive;
+        const frozen = (try server.txn_sessions.readMutationInfoControlled(guard, self.context)) orelse return error.SqlTransactionNotActive;
         var authorization_arena = std.heap.ArenaAllocator.init(alloc);
         defer authorization_arena.deinit();
         if (self.tenant_commit) |tenant| try tenant.bind(authorization_arena.allocator());
@@ -401,7 +401,7 @@ pub const Coordinator = struct {
         else
             tables_view.tables;
         try server.validateCommitTablesAgainstSchema(self.context, tables);
-        if (try server.validateCommitReadSet(request)) |conflict| {
+        if (try server.validateCommitReadSetControlled(request, commit_context)) |conflict| {
             if (self.context.sql_command_fence != null) {
                 var outcome = try @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, &.{}, true);
                 if (outcome.outcome == .aborted and conflict.reason == .unique_constraint_violation) outcome.constraint_failure = .unique_constraint_violation;

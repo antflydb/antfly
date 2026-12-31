@@ -12781,14 +12781,8 @@ pub const ApiHttpServer = struct {
         return (actual_version orelse 0) == expected_version;
     }
 
-    pub fn validateCommitReadSet(
-        self: *ApiHttpServer,
-        req: transactions_api.OwnedTransactionCommitRequest,
-    ) !?transactions_api.CommitConflict {
-        return self.validateCommitReadSetControlled(req, .{});
-    }
-
     pub fn validateCommitReadSetControlled(self: *ApiHttpServer, req: transactions_api.OwnedTransactionCommitRequest, context: api_operation.RequestContext) !?transactions_api.CommitConflict {
+        try context.ensureActive();
         const source = self.table_reads orelse return null;
         for (req.read_set) |item| {
             try context.ensureActive();

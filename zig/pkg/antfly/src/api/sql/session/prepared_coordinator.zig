@@ -242,7 +242,7 @@ pub const Registry = struct {
             self.stateless_admission orelse return error.InvalidTransactionSessionRecord
         else session: {
             // SQL admission must match the plan committed in the local session.
-            const bytes = (try self.server.txn_sessions.externalPreparationSeal(self.server.alloc, identity.txn_id)) orelse return error.InvalidTransactionSessionRecord;
+            const bytes = (try self.server.txn_sessions.externalPreparationSeal(self.server.alloc, identity.txn_id, self.context)) orelse return error.InvalidTransactionSessionRecord;
             defer self.server.alloc.free(bytes);
             break :session try record_reader.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
         };
@@ -2024,8 +2024,8 @@ fn completeSession(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentit
     if ((frame == null) != (tenant != null)) return error.InvalidLockScope;
     if (abort and tables.len != 0) return error.InvalidTxnRequest;
     if (server.txn_sessions.durable == null) return error.SqlPreparedDurabilityUnavailable;
-    const info = server.txn_sessions.getInfo(id) orelse return error.SqlTransactionNotActive;
-    var state = (try server.txn_sessions.getSqlState(server.alloc, id)) orelse return error.SqlTransactionNotActive;
+    const info = (try server.txn_sessions.readInfoControlled(id, context)) orelse return error.SqlTransactionNotActive;
+    var state = (try server.txn_sessions.readSqlStateControlled(server.alloc, id, null, context)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);
     if ((state.connection_id == null) != (tenant != null)) return error.SqlConnectionNotFound;
     if (!abort and !state.volatile_payload_available) {
@@ -2153,7 +2153,7 @@ fn completeSession(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentit
         else
             .observe,
     };
-    var plan = (server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard) catch |err| {
+    var plan = (server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard, context) catch |err| {
         diagnoseScopedFailure(.seal, err, @errorReturnTrace());
         return err;
     }) orelse return error.SqlTransactionNotActive;
@@ -2378,13 +2378,14 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     }
     try registry.validateGid(command.gid);
     if (server.txn_sessions.durable == null) return error.SqlPreparedDurabilityUnavailable;
-    const info = server.txn_sessions.getInfo(id) orelse return error.SqlTransactionNotActive;
-    var state = (try server.txn_sessions.getSqlState(server.alloc, id)) orelse return error.SqlTransactionNotActive;
+    const info = (try server.txn_sessions.readInfoControlled(id, root.context)) orelse return error.SqlTransactionNotActive;
+    var state = (try server.txn_sessions.readSqlStateControlled(server.alloc, id, null, root.context)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);
     if (state.metadata.accepted_lake_reads or state.metadata.temporary_relation_access) return error.UnsupportedSqlExecution;
     if (state.metadata.notifications.commands.items.len != 0) return error.UnsupportedSqlExecution;
     try root.validateAcceptedSerializable(server.alloc, id);
-    var request = try server.txn_sessions.cloneCommitRequest(server.alloc, id, null);
+    const prepare_guard = try server.txn_sessions.mutationControlled(server.alloc, id, info.version.owner, root.context);
+    var request = try server.txn_sessions.cloneOwnedCommitRequest(server.alloc, prepare_guard, null, root.context);
     defer if (request) |*value| value.deinit(server.alloc);
     // A named prepared transaction may outlive its SQL connection. PostgreSQL
     // refuses TEMP dependencies, including reads with no mutation participant.
@@ -2403,7 +2404,7 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     defer if (view) |value| value.deinit();
     const tables: []const distributed.TableCommitRequest = if (view) |value| value.tables else &.{};
     try server.validateCommitTablesAgainstSchema(root.context, tables);
-    if (request) |value| if (try server.validateCommitReadSet(value) != null) return error.SqlWriteConflict;
+    if (request) |value| if (try server.validateCommitReadSetControlled(value, commit_context) != null) return error.SqlWriteConflict;
     var prepared = try server.preparePublicCommitWithIntegrity(scratch, tables, commit_context);
     defer prepared.deinit();
     const signed = try server.signCurrentRowPolicyMutationParticipants(scratch, prepared.tables, commit_context);
@@ -2426,17 +2427,17 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     const identity: registry.Identity = .{ .history_completion = if (cohort.history) |history| history.plan.admission else null, .lock_scope = if (root.context.sql_command_fence) |fence| .{ .backend = fence.backend, .command = fence.command } else null, .session = .{ .owner_node_id = server.localSessionNodeId(), .connection_id = state.connection_id, .standalone = cut.standalone }, .gid = command.gid, .database_id = source.database_id, .native_service = root.context.native_service, .principal = actor.principal(), .txn_id = id, .operation_id = operation_id, .metadata_incarnation = std.fmt.bytesToHex(cut.incarnation, .lower), .begin_timestamp = info.begin_timestamp, .expires_at_unix_ns = try std.math.add(u64, now, 5 * std.time.ns_per_min), .plan_digest = try registry.planDigest(encoded), .manifest_digest = try registry.manifestDigest(scratch, cohort.manifest, std.fmt.bytesToHex(cut.incarnation, .lower)) };
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
     try root.context.ensureActive();
-    var plan = (try server.txn_sessions.sealExternalEncodedExecutionPlan(server.alloc, id, seal, encoded)) orelse return error.SqlTransactionNotActive;
+    var plan = (try server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, prepare_guard, root.context)) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
     sealed = true;
     root.outcome_transaction_id = std.fmt.bytesToHex(id, .lower);
     _ = cohort.prepare(scratch, transport.worker(), source.authority(), identity, participant_options) catch |err| {
         // A definite original rejection can close immediately. An admitted
         // cohort remains metadata-owned recovery debt, never ordinary abort.
-        const owned_seal = (try server.txn_sessions.externalPreparationSeal(server.alloc, id)) orelse return error.SqlTransactionOutcomeUnknown;
+        const owned_seal = (server.txn_sessions.externalPreparationSeal(server.alloc, id, root.context) catch return error.SqlTransactionOutcomeUnknown) orelse return error.SqlTransactionOutcomeUnknown;
         defer server.alloc.free(owned_seal);
         recoverSessionWithContext(server, id, owned_seal, false, false, false, root.context) catch {};
-        var observed = (try server.txn_sessions.getSqlState(server.alloc, id)) orelse return error.SqlTransactionOutcomeUnknown;
+        var observed = (server.txn_sessions.readSqlStateControlled(server.alloc, id, null, root.context) catch return error.SqlTransactionOutcomeUnknown) orelse return error.SqlTransactionOutcomeUnknown;
         defer observed.deinit(server.alloc);
         if (observed.terminal_abort) {
             // Exact cancellation proved this immutable PREPARE was never
