@@ -21797,3 +21797,30 @@ turbo 10 s 147.5 and 147.2 against 153.6 and 154.4; turbo 60 s 269.7 and
 269.6 against 275.5 and 278.4. Same transcripts. The planned forward is 294
 nodes in one segment with 130 rewritten but is not one submission; CUDA
 stays eager until it relaunches.
+
+## Qwen3-Reranker on native plans, 2026-12-30
+
+Native rerankers score eagerly (`qwen3RerankerPlanned` admits Metal and
+CUDA). With native admitted, the planned forward failed with MissingWeight:
+native's `subtractConsumeLeft` subtracts in place and returns its left
+operand, the plan wrapped that as a new handle, and the caller's free of the
+left operand (`qwen3RerankerDifferenceRows` frees an operand the result is
+not) released the tensor the result still held. Fixed in the plan: an entry
+that returns one of its tensor operands consumed it, so that operand's handle
+no longer frees the tensor (test "plan compute leaves a consumed operand's
+tensor to the entry's result").
+
+With the fix the planned forward scores identically (same score hash), but
+it is not yet the native default. wolfspider M4 Max CPU, `gpt rerank
+--compare`, Qwen3-Reranker-0.6B (BF16 safetensors), three locked rounds,
+warm medians in ms, planned against eager:
+
+| Input | Round 1 | Round 2 | Round 3 |
+|---|---|---|---|
+| 16 documents, 166 tokens longest | 2,273 / 2,362 | 2,373 / 2,371 | 2,313 / 2,344 |
+| 8 documents, 479 tokens longest | 7,006 / 6,802 | (lost) | 7,010 / 6,911 |
+
+Where the time goes (planned, 16 documents): `gqaCausalAttention` 799 ms
+of 1,668 (28 calls; the scalar host flash attention, single-threaded),
+`linearNoBias` 427 and `linearNoBiasPair` 300 ms. The attention kernel is
+the native kernel work that follows.
