@@ -561,7 +561,7 @@ fn settleStep(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFr
     for (frame.inputs) |ct| {
         const binding = cuda_compute.tensorFromCt(ct).paged_kv orelse continue;
         if (binding.request.plane != .keys) continue;
-        const facts = try cuda_compute.settlePlanStepKv(self, binding.request, step.length);
+        const facts = try cuda_compute.settlePlanStepKv(self, binding.request, step.length, step.length -| step.position);
         if (first) self.plan_frame.settled_first = facts;
         first = false;
         hasher.update(std.mem.sliceAsBytes(&facts));
