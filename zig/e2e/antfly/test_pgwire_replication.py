@@ -1147,7 +1147,7 @@ def test_pg_recvlogical_resume_after_restart(
     if not client or not psql:
         pytest.skip("requires pg_recvlogical and psql")
     version = subprocess.check_output([client, "--version"], text=True, timeout=10)
-    clients = ("18.6", "18.7") if protected_spool else ("18.6",)
+    clients = ("18.6", "18.7")
     if version.split()[2] not in clients:
         pytest.skip(f"requires pg_recvlogical {clients}, found {version.strip()}")
 
