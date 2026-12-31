@@ -154,11 +154,19 @@ pub const Cache = struct {
             var guard = try control.enterUninterruptible(.uninterruptible);
             defer guard.deinit();
             if (self.resident == null) {
+                const tuned = if (spec.reader_tuning) |tuning| try std.fs.path.join(a, &.{ module.path, tuning.path() }) else null;
                 const gem_config = gemma.Config{
                     .encoder = encoder.path,
                     .cuda = cuda,
                     .head = if (spec.span_head) try std.fs.path.join(a, &.{ module.path, "span" }) else null,
-                    .generation = .{ .weights = try std.fs.path.join(a, &.{ root, "model.safetensors" }), .decoder = decoder.path, .prompts = try std.fs.path.join(a, &.{ root, "prompts.json" }), .task = spec.task.? },
+                    .generation = .{
+                        .weights = try std.fs.path.join(a, &.{ root, "model.safetensors" }),
+                        .adapter = if (spec.reader_tuning == .projection) tuned else null,
+                        .reader_checkpoint = if (spec.reader_tuning == .full) tuned else null,
+                        .decoder = decoder.path,
+                        .prompts = try std.fs.path.join(a, &.{ root, "prompts.json" }),
+                        .task = spec.task.?,
+                    },
                 };
                 const plan = try gemma.loadPlan(gem_config);
                 try control.check();

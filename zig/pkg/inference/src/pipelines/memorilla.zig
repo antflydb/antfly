@@ -69,7 +69,9 @@ fn attention(cb: *const CB, cfg: model.Config, prefix: []const u8, queries: CT, 
     defer cb.free(k);
     const v = try linear(cb, try std.fmt.bufPrint(&buf, "{s}.v_proj", .{prefix}), keys, batch * key_count, d, d);
     defer cb.free(v);
-    const weighted = try cb.crossAttention(q, k, v, mask, batch, query_count, key_count, cfg.num_heads, d / cfg.num_heads);
+    // An unpadded collection needs no mask nodes on the training tape.
+    const visible = if (cb.kind() == .graph and std.mem.allEqual(i64, mask, 1)) null else mask;
+    const weighted = try cb.crossAttention(q, k, v, visible, batch, query_count, key_count, cfg.num_heads, d / cfg.num_heads);
     defer cb.free(weighted);
     return linear(cb, try std.fmt.bufPrint(&buf, "{s}.out_proj", .{prefix}), weighted, batch * query_count, d, d);
 }
@@ -88,6 +90,15 @@ fn validateElements(cb: *const CB, a: A, value: CT, expected: usize) !void {
 /// Keep the schedule on the resident reader. The encoder rows belong to
 /// this invocation and the decoder needs a real backend tensor after it.
 pub fn read(cache: *plans.Cache, cb: *const CB, a: A, cfg: model.Config, input: Input) !CT {
+    return readPlanned(cache, cb, a, cfg, input, false);
+}
+
+/// Projection training needs the same frozen reader up to its final normalization.
+pub fn readSlots(cache: *plans.Cache, cb: *const CB, a: A, cfg: model.Config, input: Input) !CT {
+    return readPlanned(cache, cb, a, cfg, input, true);
+}
+
+fn readPlanned(cache: *plans.Cache, cb: *const CB, a: A, cfg: model.Config, input: Input, comptime slots_only: bool) !CT {
     const Forward = struct {
         allocator: A,
         config: model.Config,
@@ -100,10 +111,11 @@ pub fn read(cache: *plans.Cache, cb: *const CB, a: A, cfg: model.Config, input: 
             defer backend.free(bound.documents);
             bound.question = try plan.adoptAs(f.inputs.question, 1);
             defer backend.free(bound.question);
+            if (slots_only) return forwardSlots(backend, f.allocator, f.config, bound, null);
             return forward(backend, f.allocator, f.config, bound, null);
         }
     };
-    const key = plans.key("memory-reader", &.{ input.batch, input.num_documents, cfg.embedding_dim, cfg.num_memories, cfg.num_cross_attn_layers, cfg.num_heads, cfg.output_dim });
+    const key = plans.key(if (slots_only) "memory-reader-slots" else "memory-reader", &.{ input.batch, input.num_documents, cfg.embedding_dim, cfg.num_memories, cfg.num_cross_attn_layers, cfg.num_heads, cfg.output_dim });
     // The CUDA reader releases all transient allocations at the request
     // boundary. Keep only the host schedule between admitted requests.
     var options = plans.optionsFor(cb);
@@ -117,6 +129,20 @@ pub fn read(cache: *plans.Cache, cb: *const CB, a: A, cfg: model.Config, input: 
 /// Caller retains documents/question and frees the output on the same backend.
 /// This profile deliberately does not claim BF16 intermediate rounding parity.
 pub fn forward(cb: *const CB, a: A, cfg: model.Config, input: Input, trace: ?Trace) !CT {
+    const normalized = try forwardSlots(cb, a, cfg, input, trace);
+    defer cb.free(normalized);
+    const slot_rows = input.batch * cfg.num_memories;
+    const d = cfg.embedding_dim;
+    const output = try linear(cb, "memory_projection", normalized, slot_rows, d, cfg.output_dim);
+    errdefer cb.free(output);
+    try record(trace, cb, "memory_tokens", output);
+    try cb.checkExecutionControl();
+    return output;
+}
+
+/// Frozen reader features shared by generation and projection fine-tuning.
+/// The caller owns the normalized [batch * num_memories, embedding_dim] tensor.
+pub fn forwardSlots(cb: *const CB, a: A, cfg: model.Config, input: Input, trace: ?Trace) !CT {
     try cfg.validate(false);
     try cb.checkExecutionControl();
     if (input.batch == 0 or input.batch > 64 or input.num_documents == 0) return error.EmptyMemorillaCollection;
@@ -140,7 +166,7 @@ pub fn forward(cb: *const CB, a: A, cfg: model.Config, input: Input, trace: ?Tra
     }
     // These convenience operations otherwise have a host fallback. Requiring
     // their implementations keeps an explicitly selected GPU readout on device.
-    if (cb.vtable.sliceRows2D == null or cb.vtable.concatRows2D == null or cb.vtable.geluExact == null)
+    if (cb.vtable.sliceRows2D == null or (input.batch > 1 and cb.vtable.concatRows2D == null) or cb.vtable.geluExact == null)
         return error.UnsupportedMemorillaBackend;
     const learned = try cb.getWeight("memory_queries");
     defer cb.free(learned);
@@ -200,11 +226,7 @@ pub fn forward(cb: *const CB, a: A, cfg: model.Config, input: Input, trace: ?Tra
         try record(trace, cb, try std.fmt.bufPrint(&buf, "block{d}.slots.output", .{i}), slots);
     }
     const normalized = try norm(cb, "layer_norm", slots, d);
-    defer cb.free(normalized);
+    errdefer cb.free(normalized);
     try record(trace, cb, "slots.final_normalized", normalized);
-    const output = try linear(cb, "memory_projection", normalized, slot_rows, d, cfg.output_dim);
-    errdefer cb.free(output);
-    try record(trace, cb, "memory_tokens", output);
-    try cb.checkExecutionControl();
-    return output;
+    return normalized;
 }

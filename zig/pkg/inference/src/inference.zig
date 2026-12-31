@@ -247,6 +247,15 @@ test {
     _ = @import("bench/antenna_encoder_timing_test.zig");
     _ = @import("finetune/modern_bert_trunk.zig");
     _ = @import("finetune/modern_bert_trunk_test.zig");
+    _ = @import("models/gemmarilla_projection.zig");
+    _ = @import("models/gemmarilla_checkpoint.zig");
+    _ = @import("finetune/gemmarilla_full.zig");
+    _ = @import("finetune/gemmarilla.zig");
+    _ = @import("finetune/gemmarilla_eval.zig");
+    _ = @import("finetune/gemmarilla_span.zig");
+    _ = @import("finetune/gemmarilla_span_full.zig");
+    _ = @import("finetune/gemmarilla_reranker.zig");
+    _ = @import("finetune/gemmarilla_answer.zig");
     _ = @import("finetune/laya/objective.zig");
     _ = @import("finetune/laya/training_test.zig");
     _ = @import("finetune/laya/training_packed_test.zig");

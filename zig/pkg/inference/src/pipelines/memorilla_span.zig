@@ -790,6 +790,8 @@ pub const Head = struct {
 
 /// Start/end logits `[T + 1]` (index 0 = no answer).
 pub const Logits = struct {
+    // Optional final normalized states, including the no-answer row.
+    context: ?[]f32 = null,
     allocator: A,
     start: []f32,
     end: []f32,
@@ -811,6 +813,7 @@ pub const Logits = struct {
     }
 
     pub fn deinit(self: *Logits) void {
+        if (self.context) |states| self.allocator.free(states);
         self.allocator.free(self.start);
         self.allocator.free(self.end);
         self.* = undefined;
@@ -1160,10 +1163,20 @@ test "Gemmarilla cached span plan uses fresh features and document boundaries" {
         defer expected.deinit();
         var actual = try device.forward(&cache, a, &head, &features, &counts);
         defer actual.deinit();
+        try std.testing.expect(actual.context == null);
         for (expected.start, actual.start) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4);
         for (expected.end, actual.end) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4);
+        var scored = try device.forwardWithContext(&cache, a, &head, &features, &counts, true);
+        defer scored.deinit();
+        try std.testing.expectEqualSlices(f32, actual.start, scored.start);
+        try std.testing.expectEqualSlices(f32, actual.end, scored.end);
+        const states = try device.states(&fresh, a, &head, &features, &counts);
+        defer cpu.cb.free(states);
+        const values = try cpu.cb.toFloat32(states, a);
+        defer a.free(values);
+        try std.testing.expectEqualSlices(f32, values, scored.context.?);
     }
-    try std.testing.expectEqual(1, cache.stats.hits);
+    try std.testing.expectEqual(2, cache.stats.hits);
 }
 
 test "Memorilla Metal span head matches the native plan" {
