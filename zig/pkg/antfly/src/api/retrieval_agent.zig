@@ -7281,6 +7281,9 @@ fn encodeSse(
         for (followups) |followup| try emitter.emitValue("followup", followup);
     }
     if (result.eval_result) |eval_result| try emitter.emitValue("eval", eval_result);
+    // A live sink reports the proof after each executed statement; a replayed
+    // transcript reports the final one.
+    if (result.proof) |proof| try emitter.emitValue("proof", proof);
     try emitter.emitDone(result);
     return try transcript.bytes.toOwnedSlice(alloc);
 }
