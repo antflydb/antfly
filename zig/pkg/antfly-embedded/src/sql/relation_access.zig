@@ -1046,7 +1046,7 @@ test "SQL relation access authorizes each alias before projecting live managed f
         pruned: bool = false,
         last_scan_fields: ?[]const []const u8 = null,
         set_reads_notes: ?bool = null,
-        distinct_key: ?[]const u8 = null,
+        distinct_path: ?[]const u8 = null,
         public_star: bool = false,
         storage_order: ?[]const []const u8 = null,
     };
@@ -1064,10 +1064,10 @@ test "SQL relation access authorizes each alias before projecting live managed f
         .{ .sql = "SELECT visits,balance FROM reports ORDER BY 1 LIMIT 1", .grants = &.{2}, .storage_order = &.{"visits"} },
         .{ .sql = "SELECT DISTINCT ON (balance) visits FROM reports ORDER BY balance", .grants = &.{2} },
         .{ .sql = "SELECT DISTINCT * FROM reports", .grants = &.{0}, .public_star = true },
-        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT notes FROM reports) d", .grants = &.{1}, .distinct_key = "notes" },
-        .{ .sql = "SELECT d.visits FROM (SELECT DISTINCT visits,octet_length(notes) AS k FROM reports) d", .grants = &.{1}, .distinct_key = "notes" },
-        .{ .sql = "WITH d AS MATERIALIZED (SELECT DISTINCT visits,balance FROM reports) SELECT visits FROM d", .grants = &.{2}, .distinct_key = "balance" },
-        .{ .sql = "SELECT d.visits FROM (SELECT DISTINCT ON (balance) visits FROM reports ORDER BY balance, visits) d", .grants = &.{2}, .distinct_key = "balance" },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT notes FROM reports) d", .grants = &.{1}, .distinct_path = "notes" },
+        .{ .sql = "SELECT d.visits FROM (SELECT DISTINCT visits,octet_length(notes) AS k FROM reports) d", .grants = &.{1}, .distinct_path = "notes" },
+        .{ .sql = "WITH d AS MATERIALIZED (SELECT DISTINCT visits,balance FROM reports) SELECT visits FROM d", .grants = &.{2}, .distinct_path = "amount" },
+        .{ .sql = "SELECT d.visits FROM (SELECT DISTINCT ON (balance) visits FROM reports ORDER BY balance, visits) d", .grants = &.{2}, .distinct_path = "amount" },
         .{ .sql = "SELECT sum(visits) FILTER (WHERE balance > 0) FROM reports", .grants = &.{2} },
         .{ .sql = "SELECT count(notes) FILTER (WHERE visits = 128) FROM reports", .grants = &.{1} },
         .{ .sql = "SELECT count(CASE WHEN visits = 128 THEN notes END) FROM reports", .grants = &.{1} },
@@ -1180,14 +1180,15 @@ test "SQL relation access authorizes each alias before projecting live managed f
             const scans = bound.relation.?.scans;
             try std.testing.expectEqualDeep(expected, scans[scans.len - 1].request.fields);
         }
-        if (case.distinct_key) |key| {
+        if (case.distinct_path) |path| {
             // A private key determines multiplicity even when an outer
-            // count or projection discards its value.
+            // count or projection discards its value. The scan reads
+            // physical paths, including amount for the SQL alias balance.
             const scans = bound.relation.?.scans;
             try std.testing.expectEqual(1, scans.len);
             try std.testing.expectEqual(@as(u64, 1), bound.projectionProtection().rows);
             for (scans[0].request.fields) |field| {
-                if (std.mem.eql(u8, field, key)) break;
+                if (std.mem.eql(u8, field, path)) break;
             } else return error.TestExpectedEqual;
         }
         if (case.set_reads_notes) |expected| {
