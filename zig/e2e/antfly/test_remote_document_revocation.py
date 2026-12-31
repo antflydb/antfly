@@ -374,7 +374,9 @@ def _check_remote_statement(cluster, reads, request, case):
         assert not receipt.get("failure") and not receipt.get("failed")
         writes.append(response)
 
-    with statements.revocable_statement(api, permissions, case, updated, key):
+    with statements.revocable_statement(
+        api, permissions, case, updated, key, logs=cluster.data_log_paths
+    ):
         held = reads.during(first_page, overwrite, fetch, 200, "POST")
         statements.allowed(case, held)
         assert case.later["body"] not in held.text

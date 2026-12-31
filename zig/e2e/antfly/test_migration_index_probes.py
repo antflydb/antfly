@@ -1315,7 +1315,16 @@ def test_remote_fresh_read_waits_for_owners_without_replaying_sql(
 @pytest.mark.parametrize("mode", migration.MODES)
 @pytest.mark.parametrize(
     "fault",
-    [None, "refreshed", "served", "unauthenticated", "wrong_code", "leak", "stale"],
+    [
+        None,
+        "refreshed",
+        "served",
+        "unauthenticated",
+        "wrong_code",
+        "leak",
+        "stale",
+        "uncertain",
+    ],
 )
 def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     monkeypatch, mode, fault
@@ -1370,6 +1379,8 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
         assert method == "POST" and path == "/sql"
         assert "connection_id" not in options["json"]
         calls.append("control")
+        if fault == "uncertain":
+            return _reader_reply(409, code="40003", message=case.later["body"])
         return _reader_reply(rows=rows(case if fault == "stale" else updated))
 
     session = SimpleNamespace(post=post, delete=close, headers={})
@@ -1379,7 +1390,7 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     api = SimpleNamespace(
         url="owner", request_raw=admin, post=lambda *args: calls.append("regrant")
     )
-    with pytest.raises(AssertionError) if fault else nullcontext():
+    with pytest.raises(AssertionError) if fault else nullcontext() as failure:
         with readers.revocable_statement(
             api, "/permissions", case, updated, {"encoded": "test"}
         ):
@@ -1387,8 +1398,11 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     expected = ["open", "read", "overwrite", "read"]
     if fault != "refreshed":
         expected += ["withdraw", "denied"]
-        if fault in (None, "stale"):
+        if fault in (None, "stale", "uncertain"):
             expected.append("control")
+        if fault == "uncertain":
+            assert "admin_control HTTP 409 SQLSTATE 40003" in str(failure.value)
+            assert case.later["body"] not in str(failure.value)
         expected.append("regrant")
     assert calls == [*expected, "rollback", "close"]
 

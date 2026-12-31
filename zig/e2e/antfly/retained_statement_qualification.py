@@ -575,14 +575,14 @@ def bearer_reader(client, credential):
 
 
 @contextmanager
-def revocable_statement(api, permissions, case, updated, credential):
+def revocable_statement(api, permissions, case, updated, credential, *, logs=()):
     """Hold the pre-write view, then remove its read grant without deleting the key."""
     query = f'SELECT "body" FROM "{case.table}"'
     original = sorted([row["body"]] for row in case.rows.values())
     assert case.rows != updated.rows
     with (
         bearer_reader(api, credential) as reader,
-        _sql_connection(reader.session, reader.api_url, case, set(), set()) as (
+        _sql_connection(reader.session, reader.api_url, case, set(), set(), logs) as (
             execute,
             repeatable_read,
         ),
@@ -601,6 +601,7 @@ def revocable_statement(api, permissions, case, updated, credential):
             # The same open connection and bearer must be denied while the
             # independent admin can still read the replacement image.
             execute(query, "withdrawn")
+            positions = tuple(_log_positions(logs))
             control = api.request_raw(
                 "POST",
                 "/sql",
@@ -608,6 +609,8 @@ def revocable_statement(api, permissions, case, updated, credential):
                 timeout=30,
                 allow_redirects=False,
             )
+            if control.status_code != 200:
+                raise _StatementFailure(case.mode, "admin_control", control, positions)
             allowed(updated, control)
         finally:
             api.post(permissions, grant(case))
