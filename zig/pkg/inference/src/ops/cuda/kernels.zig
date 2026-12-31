@@ -10128,12 +10128,20 @@ pub const KernelModule = struct {
     pub const shared_decode_max_group_heads: usize = 4;
     pub const shared_decode_max_group_floats: usize = 1024;
 
-    /// Query heads one block of the shared decode attention takes: the most
-    /// heads of one key/value head (a divisor of the GQA ratio) whose
-    /// queries fit the block's query tile, so each key and value row is
-    /// read once for all of them. A head's arithmetic, and so the result,
-    /// does not depend on it.
+    /// Query heads one block of the shared decode attention takes. Heads of
+    /// width 256 and wider take `sharedDecodeMaxGroupHeads`, so each key and
+    /// value row is read once for the group (LightOnOCR-3 4B decode at 16k
+    /// to 20k keys 2.2% faster, Gemma 4 E2B level). Narrower heads keep one
+    /// head a block: Qwen3-0.6B (width 128, 2 heads a group) decoded 6.5%
+    /// slower grouped at 6k keys, its halved grid too few blocks (GB10).
     pub fn sharedDecodeGroupHeads(heads: usize, kv_heads: usize, head_dim: usize) usize {
+        return if (head_dim >= 256) sharedDecodeMaxGroupHeads(heads, kv_heads, head_dim) else 1;
+    }
+
+    /// The most heads of one key/value head (a divisor of the GQA ratio)
+    /// whose queries fit the block's query tile. A head's arithmetic, and so
+    /// the result, does not depend on the grouping.
+    pub fn sharedDecodeMaxGroupHeads(heads: usize, kv_heads: usize, head_dim: usize) usize {
         if (kv_heads == 0 or heads % kv_heads != 0) return 1;
         const ratio = heads / kv_heads;
         var group = @min(shared_decode_max_group_heads, ratio);
@@ -21939,7 +21947,8 @@ test "CUDA shared decode attention gives one result for every head grouping and 
     try std.testing.expectEqual(@as(usize, 4), KernelModule.sharedDecodeGroupHeads(16, 4, 256));
     try std.testing.expectEqual(@as(usize, 4), KernelModule.sharedDecodeGroupHeads(16, 2, 256));
     try std.testing.expectEqual(@as(usize, 2), KernelModule.sharedDecodeGroupHeads(8, 1, 512));
-    try std.testing.expectEqual(@as(usize, 3), KernelModule.sharedDecodeGroupHeads(9, 3, 128));
+    try std.testing.expectEqual(@as(usize, 1), KernelModule.sharedDecodeGroupHeads(9, 3, 128));
+    try std.testing.expectEqual(@as(usize, 3), KernelModule.sharedDecodeMaxGroupHeads(9, 3, 128));
     try std.testing.expectEqual(@as(usize, 1), KernelModule.sharedDecodeGroupHeads(8, 8, 256));
     const allocator = std.testing.allocator;
     const capacity: usize = 20480;
@@ -21988,7 +21997,7 @@ test "CUDA shared decode attention gives one result for every head grouping and 
         const keys: u32 = @intCast(case.keys);
         const words = [_]u32{ 0, keys - 1, keys, keys, 0 };
         try steps.copyFromHost(&ctx, std.mem.sliceAsBytes(&words));
-        const grouped = KernelModule.sharedDecodeGroupHeads(case.heads, case.kv_heads, case.dim);
+        const grouped = KernelModule.sharedDecodeMaxGroupHeads(case.heads, case.kv_heads, case.dim);
         var results: [2][]f32 = undefined;
         for (&results) |*r| r.* = try allocator.alloc(f32, count);
         defer for (results) |r| allocator.free(r);
