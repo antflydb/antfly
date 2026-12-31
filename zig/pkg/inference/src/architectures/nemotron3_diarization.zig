@@ -236,10 +236,12 @@ pub fn embedTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, conf
     // Zero frames complete the last stack.
     const missing = rows * factor - frames;
     const full = if (missing == 0) features else blk: {
-        const zeros = try allocator.alloc(f32, missing * mels);
-        defer allocator.free(zeros);
-        @memset(zeros, 0);
-        const tail = try cb.fromFloat32Shape(zeros, &.{ @intCast(missing), @intCast(mels) });
+        const tail = if (try cb.zeroTensor(missing, mels)) |zeroed| zeroed else upload: {
+            const zeros = try allocator.alloc(f32, missing * mels);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            break :upload try cb.fromFloat32Shape(zeros, &.{ @intCast(missing), @intCast(mels) });
+        };
         defer cb.free(tail);
         break :blk try cb.concatRows2D(allocator, features, tail, frames, missing, mels);
     };

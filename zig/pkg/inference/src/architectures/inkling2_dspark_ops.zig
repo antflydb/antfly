@@ -97,6 +97,9 @@ fn uploadBf16(cb: *const ComputeBackend, bytes: []const u8, rows: usize, cols: u
 }
 
 fn zerosBf16(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: usize, cols: usize) !CT {
+    // A device fill where the backend has one (each upload of zeros
+    // synchronizes the stream; `beginRequest` makes these per request).
+    if (try cb.zerosBf16(@intCast(rows), @intCast(cols))) |zeros| return zeros;
     const bytes = try allocator.alloc(u8, rows * cols * 2);
     defer allocator.free(bytes);
     @memset(bytes, 0);

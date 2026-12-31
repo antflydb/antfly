@@ -667,10 +667,12 @@ const Step = struct {
             self.rows = saved_rows;
             self.pos = saved_pos;
         }
-        const zeros = try self.allocator.alloc(f32, saved_rows * residual_width);
-        defer self.allocator.free(zeros);
-        @memset(zeros, 0);
-        const output = try deviceF32(self.cb, zeros, saved_rows, residual_width);
+        const output = if (try self.cb.zeroTensor(saved_rows, residual_width)) |zeroed| try self.cb.ensureDeviceResidentOwned(zeroed) else blk: {
+            const zeros = try self.allocator.alloc(f32, saved_rows * residual_width);
+            defer self.allocator.free(zeros);
+            @memset(zeros, 0);
+            break :blk try deviceF32(self.cb, zeros, saved_rows, residual_width);
+        };
         errdefer self.cb.free(output);
         for (0..saved_rows) |r| {
             self.rows = 1;

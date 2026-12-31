@@ -44,6 +44,11 @@ pub const Module = struct {
     /// one plane of a stacked projection, so every plane and the unsplit
     /// call sum in the same order; otherwise `out_width`.
     pub fn project(self: *Module, ctx: *Context, out: DeviceBuffer, input: DeviceBuffer, weight: DeviceBuffer, bias: ?DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool, schedule_width: usize) !void {
+        return self.projectWith(ctx, description.Schedule.forInputs(in_width, schedule_width), out, input, weight, bias, rows, in_width, out_width, f32_output);
+    }
+
+    /// `project` at a given schedule (tests compare schedules).
+    pub fn projectWith(self: *Module, ctx: *Context, schedule: description.Schedule, out: DeviceBuffer, input: DeviceBuffer, weight: DeviceBuffer, bias: ?DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool) !void {
         if (!admits(rows, in_width, input, weight) or out_width == 0) return error.InvalidShape;
         const out_size: usize = if (f32_output) 4 else 2;
         if (out.len < rows * out_width * out_size or input.len < rows * in_width * 2 or weight.len < out_width * in_width * 2 or out.ptr % out_size != 0) return error.InvalidShape;
@@ -58,16 +63,22 @@ pub const Module = struct {
         var n: u32 = @intCast(out_width);
         var has_bias: u32 = @intFromBool(bias != null);
         var args = [_]?*anyopaque{ &dst, &x, &w, &bias_ptr, &row_count, &k, &n, &has_bias };
-        const schedule = description.Schedule.choose(schedule_width);
         const blocks = std.math.divCeil(u32, n, schedule.outputsPerBlock()) catch unreachable;
         // Column groups by row count; the schedule (and so every output's
         // summation order) is the same at every width.
-        const entries = [3][2]Program.Entry{
+        const split32 = [3][2]Program.Entry{
             .{ .f32_split32, .bf16_split32 },
             .{ .f32_split32_rows16, .bf16_split32_rows16 },
             .{ .f32_split32_rows24, .bf16_split32_rows24 },
         };
-        const entry = entries[description.groups(rows) - 1][@intFromBool(!f32_output)];
+        const split2 = [3][2]Program.Entry{
+            .{ .f32_split2, .bf16_split2 },
+            .{ .f32_split2_rows16, .bf16_split2_rows16 },
+            .{ .f32_split2_rows24, .bf16_split2_rows24 },
+        };
+        if (schedule.tiles != 1 or (schedule.split != 32 and schedule.split != 2)) return error.InvalidShape;
+        const table = if (schedule.split == 2) split2 else split32;
+        const entry = table[description.groups(rows) - 1][@intFromBool(!f32_output)];
         try self.program.launch(ctx, entry, blocks, 1, schedule.threads(), &args);
     }
 
@@ -137,6 +148,65 @@ test "BF16 rows projection gives every row the bits of its one-row projection at
     defer module.deinit(&ctx);
     const k = 2304;
     for ([_]usize{ 1027, 200, 9000 }) |n| try checkRows(allocator, &ctx, &module, k, n);
+    // The two-warp schedule of 64 inputs (the controller rank).
+    try checkRows(allocator, &ctx, &module, 64, 4608);
+}
+
+test "BF16 rows projection of 64 inputs gives the 32-warp schedule's sums with two warps" {
+    const build_options = @import("build_options");
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var ctx = Context.initDefault() catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var module: Module = .{};
+    defer module.deinit(&ctx);
+    const k = 64;
+    const n = 4608;
+    var prng = std.Random.DefaultPrng.init(23);
+    const x = try allocator.alloc(u16, description.max_rows * k);
+    defer allocator.free(x);
+    const w = try allocator.alloc(u16, n * k);
+    defer allocator.free(w);
+    testBits(&prng, x, 4);
+    testBits(&prng, w, 0.2);
+    var dx = try DeviceBuffer.allocWithPurpose(&ctx, x.len * 2, .command_workspace);
+    defer dx.free(&ctx);
+    var dw = try DeviceBuffer.allocWithPurpose(&ctx, w.len * 2, .command_workspace);
+    defer dw.free(&ctx);
+    try dx.copyFromHost(&ctx, std.mem.sliceAsBytes(x));
+    try dw.copyFromHost(&ctx, std.mem.sliceAsBytes(w));
+    var two = try DeviceBuffer.allocWithPurpose(&ctx, description.max_rows * n * 4, .command_workspace);
+    defer two.free(&ctx);
+    var wide = try DeviceBuffer.allocWithPurpose(&ctx, description.max_rows * n * 4, .command_workspace);
+    defer wide.free(&ctx);
+    const got_two = try allocator.alloc(f32, description.max_rows * n);
+    defer allocator.free(got_two);
+    const got_wide = try allocator.alloc(f32, description.max_rows * n);
+    defer allocator.free(got_wide);
+    try std.testing.expectEqual(@as(u32, 2), description.Schedule.forInputs(k, n).split);
+    for ([_]usize{ 1, 2, 8, 9, 24 }) |rows| for ([_]bool{ true, false }) |f32_output| {
+        try module.projectWith(&ctx, .{ .split = 2, .tiles = 1 }, two, dx, dw, null, rows, k, n, f32_output);
+        try module.projectWith(&ctx, .{ .split = 32, .tiles = 1 }, wide, dx, dw, null, rows, k, n, f32_output);
+        const bytes = rows * n * @as(usize, if (f32_output) 4 else 2);
+        try two.copyToHost(&ctx, std.mem.sliceAsBytes(got_two)[0..bytes]);
+        try wide.copyToHost(&ctx, std.mem.sliceAsBytes(got_wide)[0..bytes]);
+        // Equal values: the same bits, or two zeros of either sign.
+        if (f32_output) {
+            for (got_two[0 .. rows * n], got_wide[0 .. rows * n]) |a, b| try std.testing.expect(a == b and !std.math.isNan(a));
+        } else {
+            const a16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(got_two)[0..bytes]);
+            const b16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(got_wide)[0..bytes]);
+            for (a16, b16) |a, b| try std.testing.expect(a == b or ((a | b) & 0x7fff) == 0);
+        }
+    };
+    const reps = 200;
+    for ([_]description.Schedule{ .{ .split = 32, .tiles = 1 }, .{ .split = 2, .tiles = 1 } }) |schedule| {
+        try ctx.synchronize();
+        const started = @import("antfly_platform").time.monotonicNs();
+        for (0..reps) |_| try module.projectWith(&ctx, schedule, two, dx, dw, null, 1, k, n, true);
+        try ctx.synchronize();
+        std.debug.print("rows projection 64x4608 one row, split {d}: {d:.2} us\n", .{ schedule.split, @as(f64, @floatFromInt(@import("antfly_platform").time.monotonicNs() - started)) / 1000 / reps });
+    }
 }
 
 fn checkRows(allocator: std.mem.Allocator, ctx: *Context, module: *Module, k: usize, n: usize) !void {

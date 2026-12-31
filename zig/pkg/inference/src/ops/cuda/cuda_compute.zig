@@ -29085,6 +29085,28 @@ fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !
     return result;
 }
 
+/// A zeroed BF16 tensor by a device fill on the stream: no host buffer, no
+/// copy and no synchronization (a host upload of zeros synchronizes the
+/// stream; an Inkling 2 sequence makes about six hundred zeroed buffers a
+/// request).
+fn zerosBf16Op(ctx: *anyopaque, rows: u32, cols: u32) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const fill = self.ctx.driver.fns.cuMemsetD2D32Async orelse return null;
+    const elements = try std.math.mul(usize, rows, cols);
+    const bytes = elements * 2;
+    if (bytes % 4 != 0) return null;
+    const shape = try self.allocator.alloc(i64, 2);
+    errdefer self.allocator.free(shape);
+    shape[0] = rows;
+    shape[1] = cols;
+    if (bytes == 0) return try createTensorWithDType(self, .{}, shape, 0, .bf16);
+    var device = try allocDeviceBuffer(self, bytes);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    try self.ctx.makeCurrent();
+    try self.ctx.driver.check(fill(device.ptr, bytes, 0, bytes / 4, 1, self.ctx.stream));
+    return try createTensorWithDType(self, device, shape, elements, .bf16);
+}
+
 fn denseBf16PackOp(ctx: *anyopaque, request: *const ops.DenseBf16PackRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const weight = tensorFromCt(request.weight);
@@ -35450,6 +35472,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .prepareBlockScaledExperts = &prepareBlockScaledExpertsOp,
     .denseQ8FromBlocks = &denseQ8FromBlocksOp,
     .denseBf16Pack = &denseBf16PackOp,
+    .zerosBf16 = &zerosBf16Op,
     .prepareGreedyHead = &prepareGreedyHeadOp,
     .greedyHead = &greedyHeadOp,
     .elementView = &elementViewOp,
@@ -62706,4 +62729,27 @@ test "CUDA forward replay whose second frame refuses after the first launched le
     }
     try std.testing.expect(again > 0);
     try std.testing.expectEqual(diverged, @import("plan_arena.zig").divergence(owned).count);
+}
+
+test "CUDA zerosBf16 fills a fresh tensor with zeros on the device" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    // Dirty the allocation cache so a reused buffer would show through.
+    var dirty = try allocDeviceBuffer(&compute, 4 * 6 * 2);
+    const ones: [24]u16 = @splat(0x3f80);
+    try dirty.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&ones));
+    releaseDeviceBuffer(&compute, &dirty);
+    const zeros = (try zerosBf16Op(&compute, 4, 6)).?;
+    defer freeTensor(&compute, zeros);
+    var got: [24]u16 = undefined;
+    try compute.ctx.synchronize();
+    try tensorFromCt(zeros).buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&got));
+    try std.testing.expectEqualSlices(u16, &@as([24]u16, @splat(0)), &got);
+    try std.testing.expectEqual(@as(usize, 24), tensorFromCt(zeros).elem_count);
+    // An odd byte count has no 32-bit fill: the caller uploads instead.
+    try std.testing.expect((try zerosBf16Op(&compute, 3, 5)) == null);
 }
