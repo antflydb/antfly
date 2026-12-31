@@ -2302,9 +2302,10 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // Gemma 4 E2B and E4B on CUDA decode at least as fast planned as through
     // the gated decoder (GB10, 4k and 18k: E2B 7.94 vs 8.07 and 9.10 vs 9.25
     // ms a token, E4B 14.51 vs 14.55 and 16.55 vs 16.57, same tokens).
-    // Gemma 4 26B-A4B on CUDA decodes planned at its resident decode's
-    // speed (plan-execution.md, "Gemma 4 26B-A4B planned prefill and decode
-    // on CUDA").
+    // Gemma 4 26B-A4B on CUDA decodes planned at least as fast as its
+    // resident decode, with the same text (GB10, served, 400 to 130,902
+    // tokens: 25.0 against 25.4 ms a token at 130,902; plan-execution.md,
+    // "Gemma 4 26B-A4B planned decode on CUDA").
     if (backend == .cuda and config.family == .gemma and (!config.usesMoe() or gemma4_runtime.hasQualifiedA4bDecoder(config.*)) and
         !std.mem.eql(u8, choice, "0")) return true;
     // On native E2B decodes 34.9 tok/s planned against 30.5 through the
@@ -2320,17 +2321,22 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
 /// run as planned forwards over its paged KV views: where the backend
-/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4
-/// (E2B, E4B and 26B-A4B, text and media) takes them, the models whose
-/// planned chunks were measured at least as fast as their gated or resident
-/// prefill with the same tokens (GB10, served); other models keep their
-/// prefill there until they are measured.
+/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B
+/// and E4B text take them, the models whose planned chunks were
+/// measured at least as fast as their gated prefill with the same tokens
+/// (GB10, served); other models keep their prefill there until they are
+/// measured.
 pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKind, config: *const gpt_mod.Config, media: bool) bool {
-    _ = media;
     if (!traits.planned_prefill) return false;
     if (backend != .cuda) return true;
-    if (config.family != .gemma) return false;
-    if (config.usesMoe()) return gemma4_runtime.hasQualifiedA4bDecoder(config.*);
+    // Media prompts keep their CUDA prefill until the served image and audio
+    // A/B shows planned chunks no slower.
+    if (media or config.family != .gemma) return false;
+    // 26B-A4B keeps its resident prefill on CUDA: from a server's second
+    // long prompt on, its planned chunks ran without frames (31,772 tokens:
+    // 16.1 s against 8.7 s; plan-execution.md, "Gemma 4 26B-A4B planned
+    // decode on CUDA").
+    if (config.usesMoe()) return false;
     return config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null;
 }
 
@@ -7156,6 +7162,16 @@ pub const NativeGenerationPipeline = struct {
         const assumed = plan.options.assume_optional_answers;
         plan.options.assume_optional_answers = false;
         defer plan.options.assume_optional_answers = assumed;
+        // A sequence's first chunk runs without frames where a frame is a
+        // device recording: its first write to each layer makes the layer's
+        // device KV and block table, which a recording cannot allocate. In a
+        // frame, every segment declined in turn and reran the chunk (26B-A4B,
+        // 16 segments: 42 reruns), and segments that declined three times
+        // ran unframed for good, so a server's later long prompts took twice
+        // the prefill time (31,772 tokens: 16.1 s against 8.7 s).
+        const framed = plan.options.frames;
+        if (start == 0 and self.cb.traits().frames_are_recordings) plan.options.frames = false;
+        defer plan.options.frames = framed;
         var forward = plan.backend();
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
