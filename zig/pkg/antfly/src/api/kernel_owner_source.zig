@@ -174,7 +174,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
     const Source = ProvisionedKernelOwnerSource;
     const Native = @import("antfly_local_sources").storage_statement_read_fence;
     const Proof = read_gate.ReadSafetyBarrier.FrozenProof;
-    const Mode = enum { completed, behind, remount, busy, busy_remount, catalog_moved };
+    const Mode = enum { completed, behind, remount, busy, busy_remount, catalog_moved, cancel_before_dispatch, cancel_at_handoff };
     const Probe = struct {
         const initial = Proof{ .incarnation = 3, .term = 4, .local_mount = 2, .applied_index = 81 };
         route: metadata_api.CatalogRouteFence,
@@ -185,6 +185,8 @@ test "retained read client search cohort keeps one pin when its completed prefix
         releases: usize = 0,
         fences_closed: usize = 0,
         route_checks: usize = 0,
+        stop: std.atomic.Value(bool) = .init(false),
+        dispatched: usize = 0,
 
         fn get(raw: *anyopaque) *@This() {
             return @ptrCast(@alignCast(raw));
@@ -223,7 +225,14 @@ test "retained read client search cohort keeps one pin when its completed prefix
             self.checks += 1;
             if (self.checks == 2 and (self.mode == .busy or self.mode == .busy_remount)) return error.PublishedPrefixBusy;
             if (self.checks == 3 and self.mode == .busy_remount) return error.SqlRelationOwnerChanged;
+            if ((self.checks == 2 and self.mode == .cancel_before_dispatch) or
+                (self.checks == 3 and self.mode == .cancel_at_handoff))
+                self.stop.store(true, .release);
             return self.latest;
+        }
+        fn background(raw: *anyopaque, a: std.mem.Allocator, _: ?[]const u8) ![]u8 {
+            get(raw).dispatched += 1;
+            return a.dupe(u8, "counts");
         }
         fn capture(raw: *anyopaque, _: std.mem.Allocator, input: Native.RankedInput) !Native.RankedRead {
             try std.testing.expect(input.insufficient_prefix == null);
@@ -234,7 +243,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             const T = Native.timeline.Time;
             return .{
                 .ptr = raw,
-                .vtable = &.{ .validate = validate, .field = undefined, .stats = undefined, .search = undefined, .temporal = undefined, .release = release },
+                .vtable = &.{ .validate = validate, .field = undefined, .stats = undefined, .background = background, .search = undefined, .temporal = undefined, .release = release },
                 .read_revision = 6,
                 .target_revision = 6,
                 .schema_version = null,
@@ -264,7 +273,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
         .statement_timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3),
         .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
     };
-    for ([_]Mode{ .completed, .behind, .remount, .busy, .busy_remount, .catalog_moved }) |mode| {
+    for ([_]Mode{ .completed, .behind, .remount, .busy, .busy_remount, .catalog_moved, .cancel_before_dispatch, .cancel_at_handoff }) |mode| {
         var probe = Probe{ .route = route, .mode = mode };
         var missed: u64 = 0;
         var source = Source.init(a, "unused", .{
@@ -303,7 +312,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             };
             defer Source.RetainedStatementFence.release(held);
             try held.validateCapture();
-            const input: Native.RankedInput = .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{}, .insufficient_prefix = &missed };
+            const input: Native.RankedInput = .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{ .cancellation = .fromAtomic(&probe.stop) }, .insufficient_prefix = &missed };
             if (mode == .completed) {
                 // Two pins, one registry user. The sibling releases before
                 // the gate and the surviving reader outlives its arena.
@@ -323,15 +332,24 @@ test "retained read client search cohort keeps one pin when its completed prefix
             defer reader.deinit();
             try std.testing.expectEqual(1, entry.active_users);
             try std.testing.expectEqual(82, reader.visibility_window.?.applied_position);
-            const validated = reader.validateAdmission(platform_time.monotonicNs() +| std.time.ns_per_s, false);
-            switch (mode) {
-                .catalog_moved => try std.testing.expectError(error.CatalogGenerationChanged, validated),
-                .busy_remount => try std.testing.expectError(error.SqlRelationOwnerChanged, validated),
-                else => try validated,
+            if (mode == .cancel_before_dispatch or mode == .cancel_at_handoff) {
+                // The final prefix observation succeeds and cancels the
+                // participant. No counts may cross that boundary.
+                try std.testing.expectError(error.Canceled, reader.backgroundCounts(a, null));
+                try std.testing.expectEqual(@as(usize, @intFromBool(mode == .cancel_at_handoff)), probe.dispatched);
+                try std.testing.expectEqual(1 + probe.dispatched, probe.route_checks);
+                try std.testing.expectEqual(2 + probe.dispatched, probe.checks);
+            } else {
+                const validated = reader.validateAdmission(platform_time.monotonicNs() +| std.time.ns_per_s, false);
+                switch (mode) {
+                    .catalog_moved => try std.testing.expectError(error.CatalogGenerationChanged, validated),
+                    .busy_remount => try std.testing.expectError(error.SqlRelationOwnerChanged, validated),
+                    else => try validated,
+                }
+                const busy = mode == .busy or mode == .busy_remount;
+                try std.testing.expectEqual(@as(usize, if (busy) 2 else 1), probe.route_checks);
+                try std.testing.expectEqual(@as(usize, if (busy or mode == .completed) 3 else if (mode == .catalog_moved) 1 else 2), probe.checks);
             }
-            const busy = mode == .busy or mode == .busy_remount;
-            try std.testing.expectEqual(@as(usize, if (busy) 2 else 1), probe.route_checks);
-            try std.testing.expectEqual(@as(usize, if (busy or mode == .completed) 3 else if (mode == .catalog_moved) 1 else 2), probe.checks);
         } else {
             try std.testing.expectError(if (mode == .behind) error.ReadUnavailable else error.NotLeader, result);
             try std.testing.expectEqual(1, probe.checks);
@@ -15684,12 +15702,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Field lookup and validation return borrowed evidence. Check local
         // controls again after dispatch without another quorum observation.
         fn checkDelivery(self: *@This(), admission_deadline: ?u64) !void {
-            if (self.cancellation) |token| try token.check();
-            if (self.deadline_ns != null or admission_deadline != null) {
-                const until = @min(self.deadline_ns orelse std.math.maxInt(u64), admission_deadline orelse std.math.maxInt(u64));
-                if (platform_time.monotonicNs() >= until) return error.DeadlineExceeded;
-            }
-            try self.owner.validateDelivery();
+            const until = if (admission_deadline) |limit| @min(limit, self.deadline_ns orelse limit) else self.deadline_ns;
+            try RoutedStatementSnapshot.finishAuthority(self, self.cancellation orelse .none, until);
         }
         fn retainedPlacement(raw: *anyopaque) !?Read.Placement {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -15834,35 +15848,45 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn checkAuthority(self: anytype, request: db_types.ScanOptions) !void {
             return checkPosition(self, self.alloc, request, .prefix);
         }
+        // Recheck the local controls after the last authority callback. Its
+        // success only establishes the route and prefix at that observation.
+        fn finishAuthority(self: anytype, token: db_types.CancellationToken, until: ?u64) !void {
+            try token.check();
+            if (until) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+            try self.owner.validateDelivery();
+        }
+
         fn checkPosition(self: anytype, scratch: std.mem.Allocator, request: db_types.ScanOptions, comptime position: read_gate.ReadSafetyBarrier.Position) !void {
             if (position == .unchanged and self.route.route.execution != .replicated) return error.SqlStatementSnapshotRequired;
-            if (self.cancellation) |token| try token.check();
+            const pair: table_catalog.AdmissionCancellation = .{ .request = request.cancellation orelse .none, .admission = self.cancellation orelse .none };
+            const token = pair.token();
+            try token.check();
+            const until = @min(self.deadline_ns orelse std.math.maxInt(u64), request.execution_deadline_ns orelse std.math.maxInt(u64));
             const now = platform_time.monotonicNs();
-            if (self.deadline_ns) |deadline| if (now >= deadline) return error.DeadlineExceeded;
-            if (request.cancellation) |token| try token.check();
-            const deadline = @min(request.execution_deadline_ns orelse std.math.maxInt(u64), now +| 5 * std.time.ns_per_s);
+            if (now >= until) return error.DeadlineExceeded;
+            const deadline = @min(until, now +| 5 * std.time.ns_per_s);
+            // The combined token borrows this stack frame. Only the local
+            // route and synchronous barrier calls may refer to it.
             var route = self.route;
             route.admission_deadline_ns = deadline;
-            route.admission_cancellation = request.cancellation orelse .none;
+            route.admission_deadline_io = null;
+            route.admission_cancellation = token;
             // The owner lease pins the immutable local root. Recheck the
             // catalog fence before each use so replacement invalidates it.
             const proof = switch (self.authority) {
                 .standalone => {
                     try self.source.validateRoutedRead(scratch, route, self.group, self.table);
-                    return self.owner.validateDelivery();
+                    return finishAuthority(self, token, until);
                 },
                 .published => |prior| {
                     if (position != .prefix) return error.SqlStatementSnapshotRequired;
                     const barrier = self.source.read_safety_barrier;
                     const observe = barrier.vtable.published_prefix orelse return error.ReadUnavailable;
-                    const until = @min(deadline, self.deadline_ns orelse deadline);
-                    route.admission_deadline_ns = until;
-                    var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = until }));
+                    var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
                     // The immutable reader has already been acquired. A busy
                     // local progress lock is not evidence of an owner change.
                     while (true) {
-                        if (self.cancellation) |token| try token.check();
-                        if (request.cancellation) |token| try token.check();
+                        try token.check();
                         try budget.checkpoint();
                         const Timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
                         var phase = Timer.begin();
@@ -15876,7 +15900,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                             try budget.sleepNs(std.time.ns_per_ms);
                             continue;
                         };
-                        return self.owner.validateDelivery();
+                        return finishAuthority(self, token, until);
                     }
                 },
                 .certified => |proof| proof,
@@ -15885,13 +15909,13 @@ pub const ProvisionedKernelOwnerSource = struct {
                 try self.source.validateRoutedRead(scratch, route, self.group, self.table);
                 try self.source.validateNativeRoute(route);
                 try proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
-                return self.owner.validateDelivery();
+                return finishAuthority(self, token, until);
             }
             var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
             while (true) {
-                if (request.cancellation) |token| try token.check();
+                try token.check();
                 budget.checkpoint() catch {
-                    if (request.execution_deadline_ns) |requested| if (platform_time.monotonicNs() >= requested) return error.DeadlineExceeded;
+                    if (platform_time.monotonicNs() >= until) return error.DeadlineExceeded;
                     return error.ReadUnavailable;
                 };
                 // Reject invalidated intervals before spending a quorum turn.
@@ -15914,15 +15938,15 @@ pub const ProvisionedKernelOwnerSource = struct {
                 else
                     null;
                 const checked = if (retained_statement) |validate|
-                    validate(barrier.ptr, self.group, proof, deadline, request.cancellation orelse .none)
+                    validate(barrier.ptr, self.group, proof, deadline, token)
                 else
-                    barrier.validateRetainedPosition(self.group, proof, deadline, request.cancellation orelse .none, position);
+                    barrier.validateRetainedPosition(self.group, proof, deadline, token, position);
                 checked catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                return self.owner.validateDelivery();
+                return finishAuthority(self, token, until);
             }
         }
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, input: table_read_source.RelationalStatementScan) !table_read_source.RelationalReadView {
@@ -15977,9 +16001,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn openStatementSnapshotRouted(ptr: *anyopaque, alloc: std.mem.Allocator, route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, consistency: read_gate.ReadConsistency, cancellation: ?@import("antfly_cancellation").CancellationToken, deadline_ns: ?u64) !table_read_source.RelationalStatementSnapshot {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         var scoped = route;
-        if (cancellation) |token| scoped.admission_cancellation = token;
-        if (deadline_ns) |deadline| scoped.admission_deadline_ns = if (scoped.admission_deadline_ns) |prior| @min(prior, deadline) else deadline;
-        const opts: db_types.ScanOptions = .{ .cancellation = cancellation, .execution_deadline_ns = scoped.admission_deadline_ns };
+        const pair: table_catalog.AdmissionCancellation = .{ .request = cancellation orelse .none, .admission = route.admission_cancellation };
+        scoped.admission_cancellation = pair.token();
+        scoped.admission_deadline_ns = table_catalog.RoutingBudget.init(null).deadlineFrom(.{ .deadline_ns = route.admission_deadline_ns, .io = route.admission_deadline_io });
+        scoped.admission_deadline_io = null;
+        if (deadline_ns) |deadline| scoped.admission_deadline_ns = @min(scoped.admission_deadline_ns orelse deadline, deadline);
+        const opts: db_types.ScanOptions = .{ .cancellation = scoped.admission_cancellation, .execution_deadline_ns = scoped.admission_deadline_ns };
         const fence = (try tryStatementReadFenceRouted(ptr, alloc, scoped, group, table, opts, consistency)) orelse return error.Backpressured;
         defer fence.deinit();
         const held: *RetainedStatementFence = @ptrCast(@alignCast(fence.ptr));
@@ -15991,6 +16018,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         errdefer owner.deinit();
         const name = try alloc.dupe(u8, table);
         errdefer alloc.free(name);
+        // The route admission belongs to the short capture. Keep the
+        // participant's own controls for the lifetime of its snapshot.
+        try scoped.admission_cancellation.check();
+        scoped.admission_cancellation = .none;
         const snapshot = try alloc.create(RoutedStatementSnapshot);
         snapshot.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = scoped, .group = group, .table = name, .cancellation = cancellation, .deadline_ns = scoped.admission_deadline_ns, .authority = authority };
         return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.open, .open_guarded = RoutedStatementSnapshot.openGuarded, .close = RoutedStatementSnapshot.close } };
