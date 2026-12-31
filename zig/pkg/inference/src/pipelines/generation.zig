@@ -12623,10 +12623,11 @@ test "qualified A4B Metal target disables speculative verification upfront" {
     };
     try std.testing.expect(!supportsSpeculativeTargetVerification(.metal, a4b_config));
     try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, a4b_config));
-    // Its text decodes through planned steps on Metal without being asked.
+    // Its text decodes through planned steps on Metal and CUDA without
+    // being asked.
     if (platform.env.getenv("ANTFLY_GPT_PLAIN_KV") == null) {
         try std.testing.expect(plannedStepsRequested(.metal, &a4b_config));
-        try std.testing.expect(!plannedStepsRequested(.cuda, &a4b_config));
+        try std.testing.expect(plannedStepsRequested(.cuda, &a4b_config));
         // A dense Gemma 4 decodes through planned steps on CUDA.
         try std.testing.expect(plannedStepsRequested(.cuda, &.{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35 }));
     }
