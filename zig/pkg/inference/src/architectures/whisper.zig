@@ -574,12 +574,10 @@ fn projectEncoderQkv(cb: *const ComputeBackend, w: *const EncoderLayerWeights, n
             }
         }
     }
-    const q = try w.q.apply(cb, normed, rows, d_model, d_model);
-    errdefer cb.free(q);
-    const k = try w.k.apply(cb, normed, rows, d_model, d_model);
-    errdefer cb.free(k);
-    const v = try w.v.apply(cb, normed, rows, d_model, d_model);
-    return .{ .q = q, .k = k, .v = v };
+    // One recordable entry, so a plan (CUDA) stages the shared input once
+    // for the three products, as the slot route above does.
+    const triple = try cb.linearQkv(normed, w.q.w, w.q.b, w.k.w, w.k.b, w.v.w, w.v.b, rows, d_model, d_model, d_model);
+    return .{ .q = triple.first, .k = triple.second, .v = triple.third };
 }
 
 /// Run the Whisper decoder forward pass.
@@ -2527,6 +2525,142 @@ fn checkCudaPlannedWhisperSteps(schedule: @import("../ops/cuda/runtime_policy.zi
     const parted = @import("../ops/cuda/plan_arena.zig").divergence(compute);
     if (parted.first) |first| std.debug.print("arena divergence: {any}\n", .{first});
     try std.testing.expectEqual(@as(u64, 0), parted.count);
+}
+
+test "CUDA planned Whisper encoder stages each layer's Q/K/V input once and matches the eager encoder bit for bit" {
+    try built_architectures.skipUnless(.whisper);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const Tensor = @import("../backends/tensor.zig").Tensor;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const plan_mod = @import("../plan/root.zig");
+    const a = std.testing.allocator;
+    var compute = cuda.CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    compute.capability_profile = .transformer_seq2seq;
+    // Whisper's CUDA route: F16 projections staged per row pair, F16 encoder
+    // attention, unfolded convolutions.
+    compute.configureSeq2seqPolicy(@import("../ops/cuda/runtime_policy.zig").Seq2seq.reduced()) catch |err| switch (err) {
+        error.CudaKernelUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    // Two layers of 64-wide heads; K has no bias, as in every checkpoint.
+    const config: Config = .{ .d_model = 128, .num_mel_bins = 4, .encoder_layers = 2, .decoder_layers = 1, .encoder_attention_heads = 2, .decoder_attention_heads = 2, .encoder_ffn_dim = 256, .decoder_ffn_dim = 256, .max_source_positions = 32, .max_target_positions = 8, .vocab_size = 8 };
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| a.free(name);
+        names.deinit(a);
+    }
+    const Spec = struct { name: []const u8, shape: []const i64, matrix: bool = false, norm: bool = false };
+    var specs: std.ArrayList(Spec) = .empty;
+    defer specs.deinit(a);
+    const shapes = struct {
+        const conv1 = [_]i64{ 128, 4, 3 };
+        const conv2 = [_]i64{ 128, 128, 3 };
+        const positions = [_]i64{ 32, 128 };
+        const square = [_]i64{ 128, 128 };
+        const up = [_]i64{ 256, 128 };
+        const down = [_]i64{ 128, 256 };
+        const row = [_]i64{128};
+        const wide = [_]i64{256};
+    };
+    try specs.append(a, .{ .name = "model.encoder.conv1.weight", .shape = &shapes.conv1, .matrix = true });
+    try specs.append(a, .{ .name = "model.encoder.conv1.bias", .shape = &shapes.row });
+    try specs.append(a, .{ .name = "model.encoder.conv2.weight", .shape = &shapes.conv2, .matrix = true });
+    try specs.append(a, .{ .name = "model.encoder.conv2.bias", .shape = &shapes.row });
+    try specs.append(a, .{ .name = "model.encoder.embed_positions.weight", .shape = &shapes.positions });
+    try specs.append(a, .{ .name = "model.encoder.layer_norm.weight", .shape = &shapes.row, .norm = true });
+    try specs.append(a, .{ .name = "model.encoder.layer_norm.bias", .shape = &shapes.row });
+    for (0..config.encoder_layers) |layer| {
+        for ([_][]const u8{ "self_attn_layer_norm", "final_layer_norm" }) |norm| {
+            for ([_][]const u8{ "weight", "bias" }) |part| {
+                const name = try std.fmt.allocPrint(a, "model.encoder.layers.{d}.{s}.{s}", .{ layer, norm, part });
+                try names.append(a, name);
+                try specs.append(a, .{ .name = name, .shape = &shapes.row, .norm = part[0] == 'w' });
+            }
+        }
+        for ([_][]const u8{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.out_proj", "fc1", "fc2" }) |projection| {
+            const fc1 = std.mem.eql(u8, projection, "fc1");
+            const weight = try std.fmt.allocPrint(a, "model.encoder.layers.{d}.{s}.weight", .{ layer, projection });
+            try names.append(a, weight);
+            try specs.append(a, .{ .name = weight, .shape = if (fc1) &shapes.up else if (std.mem.eql(u8, projection, "fc2")) &shapes.down else &shapes.square, .matrix = true });
+            if (std.mem.eql(u8, projection, "self_attn.k_proj")) continue;
+            const bias = try std.fmt.allocPrint(a, "model.encoder.layers.{d}.{s}.bias", .{ layer, projection });
+            try names.append(a, bias);
+            try specs.append(a, .{ .name = bias, .shape = if (fc1) &shapes.wide else &shapes.row });
+        }
+    }
+    for (specs.items, 0..) |spec, index| {
+        var count: usize = 1;
+        for (spec.shape) |dim| count *= @intCast(dim);
+        const values = try a.alloc(f32, count);
+        defer a.free(values);
+        for (values, 0..) |*value, i| {
+            const wave = @as(f32, @floatFromInt(@as(i32, @intCast((i * 31 + index * 17) % 29)) - 14)) / 14;
+            value.* = if (spec.norm) 1 + wave / 8 else wave / (if (spec.matrix) @as(f32, 12) else 4);
+        }
+        const key = try a.dupe(u8, spec.name);
+        if (spec.matrix) {
+            const halves = try a.alloc(f16, count);
+            defer a.free(halves);
+            for (halves, values) |*half, value| half.* = @floatCast(value);
+            const tensor = Tensor{ .data = std.mem.sliceAsBytes(halves), .dtype = .f16, .shape = spec.shape, .name = spec.name, .allocator = a, .owns_data = false, .owns_shape = false };
+            try compute.insertF16WeightFromTensor(key, &tensor);
+        } else {
+            const tensor = Tensor{ .data = std.mem.sliceAsBytes(values), .dtype = .f32, .shape = spec.shape, .name = spec.name, .allocator = a, .owns_data = false, .owns_shape = false };
+            try compute.insertWeightFromTensor(key, &tensor);
+        }
+    }
+    var cb = compute.computeBackend();
+    const time_steps = 64;
+    var mel: [4 * time_steps]f32 = undefined;
+    for (&mel, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 23)) - 11)) / 9;
+    const shape = [3]i32{ 1, 4, time_steps };
+
+    const eager_staged = compute.stats.f16_cublaslt_activation_staging_calls;
+    const eager_features = try cb.fromFloat32Shape(&mel, &shape);
+    defer cb.free(eager_features);
+    const eager = try encoderForwardTensor(&cb, a, config, eager_features, 1, time_steps);
+    defer cb.free(eager);
+    const eager_stagings = compute.stats.f16_cublaslt_activation_staging_calls - eager_staged;
+    const want = try cb.toFloat32(eager, a);
+    defer a.free(want);
+
+    // As the session's planned encoder runs it (`plannedWhisperEncoder`).
+    var cache = plan_mod.Cache.init(a, .{});
+    defer cache.deinit();
+    const Forward = struct {
+        config: Config,
+        features: ops.CT,
+        positions: ?ops.CT,
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
+            if (f.positions) |ids| return encoderForwardTensorPositioned(backend, std.testing.allocator, f.config, f.features, 1, time_steps, ids);
+            return encoderForwardTensor(backend, std.testing.allocator, f.config, f.features, 1, time_steps);
+        }
+    };
+    var options = plan_mod.convertedOptionsFor(&cb);
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    const key = plan_mod.key("whisper-encoder-test", &[_]usize{ 1, 4, time_steps });
+    for (0..3) |round| {
+        const features = try cb.fromFloat32Shape(&mel, &shape);
+        defer cb.free(features);
+        const positions = try encoderPositionIds(&cb, a, config, 1, time_steps);
+        defer if (positions) |ids| cb.free(ids);
+        const staged = compute.stats.f16_cublaslt_activation_staging_calls;
+        const inputs = [2]ops.CT{ features, positions orelse features };
+        const got = (try plan_mod.runDetachedReplayable(cb, &cache, key, options, Forward, Forward{ .config = config, .features = features, .positions = positions }, .{ .inputs = inputs[0..if (positions != null) 2 else 1], .host = 0 })) orelse return error.TestUnexpectedResult;
+        defer cb.free(got);
+        // The recording runs every call: as many stagings as the eager
+        // forward, one per layer for Q, K and V together.
+        if (round == 0) try std.testing.expectEqual(eager_stagings, compute.stats.f16_cublaslt_activation_staging_calls - staged);
+        const values = try cb.toFloat32(got, a);
+        defer a.free(values);
+        try std.testing.expectEqual(want.len, values.len);
+        for (want, values) |x, y| try std.testing.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
 }
 
 test "a rewound decode cache decodes another continuation as a fresh cache does" {

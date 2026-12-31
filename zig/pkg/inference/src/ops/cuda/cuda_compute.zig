@@ -34586,13 +34586,18 @@ fn decoderRuntimeApplyLinearPairOp(ctx: *anyopaque, request: *const ops.DecoderR
 fn reducedRowsLinearQkv(self: *CudaCompute, request: *const ops.DecoderRuntimeApplyLinearQkvRequest, slots: [3]*CudaDecoderRuntimeLinearSlot) !?ops.LinearNoBiasTripleResult {
     if (!reducedRowPairProjection(self) or request.in_dim == 0) return null;
     const rows = try decoderRuntimeInputRows(request.input, request.in_dim);
-    if (rows < 2) return null;
-    for (slots) |slot| if (!isF16Weight(&slot.weight)) return null;
-    for (slots) |slot| if (slot.bias != null and self.kernels.add_bias_rows_f32 == null) return null;
+    var biases: [3]?*const CudaTensor = undefined;
+    for (&biases, slots) |*bias, slot| bias.* = if (slot.bias) |*value| value else null;
+    return reducedRowsQkv(self, tensorFromCt(request.input), .{ &slots[0].weight, &slots[1].weight, &slots[2].weight }, biases, rows, request.in_dim, request.q_out_dim, request.kv_out_dim);
+}
+
+fn reducedRowsQkv(self: *CudaCompute, input: *const CudaTensor, weights: [3]*const CudaTensor, biases: [3]?*const CudaTensor, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) !?ops.LinearNoBiasTripleResult {
+    if (!reducedRowPairProjection(self) or in_dim == 0 or rows < 2) return null;
+    for (weights) |weight| if (!isF16Weight(weight)) return null;
+    for (biases) |bias| if (bias != null and self.kernels.add_bias_rows_f32 == null) return null;
     const blas = if (self.cublaslt) |*value| value else return null;
-    const input = tensorFromCt(request.input);
-    try ensureF32(input);
-    const outputs = [3]usize{ request.q_out_dim, request.kv_out_dim, request.kv_out_dim };
+    const outputs = [3]usize{ q_out_dim, kv_out_dim, kv_out_dim };
+    for (weights, biases, outputs) |weight, bias, width| try validateProjectionOperands(input, weight, bias, rows, in_dim, width);
     var tensors: [3]?CT = .{ null, null, null };
     errdefer for (tensors) |maybe| if (maybe) |tensor| freeTensor(self, tensor);
     for (&tensors, outputs) |*tensor, width| {
@@ -34601,19 +34606,32 @@ fn reducedRowsLinearQkv(self: *CudaCompute, request: *const ops.DecoderRuntimeAp
         tensor.* = output.intoTensor();
     }
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-    const staged = (try stageF16ActivationForCublasLt(self, input, rows, request.in_dim)) orelse return error.CudaKernelUnavailable;
+    const staged = (try stageF16ActivationForCublasLt(self, input, rows, in_dim)) orelse return error.CudaKernelUnavailable;
     const workspace = cublasLtWorkspace(self);
-    for (slots, tensors, outputs) |slot, tensor, width| {
+    for (weights, biases, tensors, outputs) |weight, bias, tensor, width| {
         const destination = tensorFromCt(tensor.?).buffer;
-        try blas.matmulF16WeightF32Out(&self.ctx, destination, staged, slot.weight.buffer, workspace, rows, request.in_dim, width);
+        try blas.matmulF16WeightF32Out(&self.ctx, destination, staged, weight.buffer, workspace, rows, in_dim, width);
         self.stats.f16_cublaslt_linear_calls += 1;
-        if (slot.bias) |*bias| try self.kernels.launchAddBiasRowsF32(&self.ctx, destination, bias.buffer, rows, width);
-        self.dispatch_stats.note(self.allocator, .linear, .f16, .dense_lt, if (slot.bias != null) .bias else .none, .none, rows, request.in_dim, width, 0);
+        if (bias) |value| try self.kernels.launchAddBiasRowsF32(&self.ctx, destination, value.buffer, rows, width);
+        self.dispatch_stats.note(self.allocator, .linear, .f16, .dense_lt, if (bias != null) .bias else .none, .none, rows, in_dim, width, 0);
     }
     self.stats.decoder_runtime_linear_apply_hits += 3;
     self.stats.decoder_runtime_linear_qkv_apply_hits += 1;
     self.stats.launch_linear_qkv += 1;
     return .{ .first = tensors[0].?, .second = tensors[1].?, .third = tensors[2].? };
+}
+
+/// `ComputeBackend.linearQkv`: the reduced seq2seq route above over plain
+/// weight operands, so a plan records the one staging the slot route takes.
+/// Null wherever that route declines; the caller runs three projections.
+fn linearQkv(ctx: *anyopaque, input: CT, q_weight: CT, q_bias: ?CT, k_weight: CT, k_bias: ?CT, v_weight: CT, v_bias: ?CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?ops.LinearNoBiasTripleResult {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const bias = struct {
+        fn of(value: ?CT) ?*const CudaTensor {
+            return if (value) |tensor| tensorFromCt(tensor) else null;
+        }
+    }.of;
+    return reducedRowsQkv(self, tensorFromCt(input), .{ tensorFromCt(q_weight), tensorFromCt(k_weight), tensorFromCt(v_weight) }, .{ bias(q_bias), bias(k_bias), bias(v_bias) }, rows, in_dim, q_out_dim, kv_out_dim);
 }
 
 fn decoderRuntimeApplyLinearQkvOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeApplyLinearQkvRequest) anyerror!?ops.LinearNoBiasTripleResult {
@@ -35527,6 +35545,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .linearNoBiasArgmaxLastRowSuppressTensor = &linearNoBiasArgmaxLastRowSuppressTensor,
     .linearNoBiasArgmaxRowsSuppress = &linearNoBiasArgmaxRowsSuppress,
     .linearNoBiasQkv = &linearNoBiasQkv,
+    .linearQkv = &linearQkv,
     .linearPair = &linearPair,
     .linearPairRelu = &linearPairRelu,
     .linearPairInputs = &linearPairInputs,

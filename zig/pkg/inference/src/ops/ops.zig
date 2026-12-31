@@ -4499,6 +4499,8 @@ pub const ComputeBackend = struct {
         /// Backends return null when unsupported and the wrapper falls back to
         /// Q plus K/V pair projections.
         linearNoBiasQkv: ?*const fn (ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_weight: CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?LinearNoBiasTripleResult = null,
+        /// See `ComputeBackend.linearQkv`.
+        linearQkv: ?*const fn (ctx: *anyopaque, input: CT, q_weight: CT, q_bias: ?CT, k_weight: CT, k_bias: ?CT, v_weight: CT, v_bias: ?CT, rows: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) anyerror!?LinearNoBiasTripleResult = null,
         /// See `ComputeBackend.linearNoBiasQuad`.
         linearNoBiasQuad: ?*const fn (ctx: *anyopaque, input: CT, weights: []const CT, rows: usize, in_dim: usize, out_dims: []const usize) anyerror!?LinearNoBiasQuadResult = null,
         /// `HeadNormMropeRequest`. Null when the backend has no fused kernel
@@ -6073,6 +6075,35 @@ pub const ComputeBackend = struct {
         errdefer self.free(kv.first);
         errdefer self.free(kv.second);
         return .{ .first = q, .second = kv.first, .third = kv.second };
+    }
+
+    /// Q/K/V projections of one shared input, each with an optional bias
+    /// (Whisper's encoder: biased Q and V, unbiased K). A backend that stages
+    /// the input once for the three products answers; null falls back to
+    /// three ordinary projections with the same arithmetic.
+    pub fn linearQkv(
+        self: *const ComputeBackend,
+        input: CT,
+        q_weight: CT,
+        q_bias: ?CT,
+        k_weight: CT,
+        k_bias: ?CT,
+        v_weight: CT,
+        v_bias: ?CT,
+        rows: usize,
+        in_dim: usize,
+        q_out_dim: usize,
+        kv_out_dim: usize,
+    ) !LinearNoBiasTripleResult {
+        if (self.vtable.linearQkv) |linear_qkv| {
+            if (try linear_qkv(self.ptr, input, q_weight, q_bias, k_weight, k_bias, v_weight, v_bias, rows, in_dim, q_out_dim, kv_out_dim)) |result| return result;
+        }
+        const q = if (q_bias) |bias| try self.linear(input, q_weight, bias, rows, in_dim, q_out_dim) else try self.linearNoBias(input, q_weight, rows, in_dim, q_out_dim);
+        errdefer self.free(q);
+        const k = if (k_bias) |bias| try self.linear(input, k_weight, bias, rows, in_dim, kv_out_dim) else try self.linearNoBias(input, k_weight, rows, in_dim, kv_out_dim);
+        errdefer self.free(k);
+        const v = if (v_bias) |bias| try self.linear(input, v_weight, bias, rows, in_dim, kv_out_dim) else try self.linearNoBias(input, v_weight, rows, in_dim, kv_out_dim);
+        return .{ .first = q, .second = k, .third = v };
     }
 
     pub fn linearPair(
