@@ -39241,13 +39241,8 @@ fn gqaPagedAttentionDirect(
     const prefer_tiled = self.data.prefer_tiled_paged_prefill or q_seq_len >= 64 or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
-    if (!tiled and attention.query_sequence_len == 1 and attention.kv_sequence_len >= 256 and self.io != null and
-        native_aarch64_dotprod and bias == null and sink_scores == null and attention.attn_or_mask == null and
-        num_heads == 8 and num_kv_heads == 2 and head_dim == 256 and (pool.config.dtype == .f16 or pool.config.dtype == .f32) and
-        pool.config.num_kv_heads == num_kv_heads and pool.config.head_dim == head_dim and
-        pool.config.usesDefaultValueWidths() and pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership())
-    {
-        try gqaPagedDecodeHeads(self.io.?, pool.hostPool().?, block_ids, layer_index, Q, attention, output);
+    if (!tiled and pagedDecodeSplitAdmits(pool, attention, bias, sink_scores, num_heads, num_kv_heads, head_dim)) {
+        try gqaPagedDecodeSplit(self.io, pool.hostPool().?, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output, linalg.pool.max_workers);
         return self.makeBuf(output, true);
     }
     if (!tiled) try gqaPagedAttentionDirectInto(pool, block_ids, layer_index, Q, bias, attention, num_heads, num_kv_heads, head_dim, sink_scores, output);
@@ -39369,6 +39364,10 @@ fn gqaPagedAttentionDirectInto(
     const heads_per_group = num_heads / num_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
     if (output.len != q_seq_len * H_q) return error.InvalidAttentionOutputSize;
+    // The planned route's one-row kernel, so authored and planned decode
+    // agree bit for bit.
+    if (pagedDecodeSplitAdmits(pool, attention, bias, sink_scores, num_heads, num_kv_heads, head_dim))
+        return gqaPagedDecodeSplit(null, pool.hostPool().?, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output, linalg.pool.max_workers);
     @memset(output, 0.0);
     if (q_seq_len == 1 and pool.config.dtype == .f16 and heads_per_group >= 4 and
         num_heads <= grouped_decode_max_heads and bias == null and sink_scores == null)
@@ -39493,89 +39492,234 @@ const PagedAttentionAccumulator = struct {
     }
 };
 
-// One worker owns each query head across the entire cache. Each head visits
-// keys in token order, just as in the serial online softmax. Encoded host
-// pages are read-only. F32 rows can be consumed directly, and F16 rows
-// widen in worker-local storage.
-const PagedDecodeHeadWork = struct {
-    io: std.Io,
+const grouped_decode_max_heads = 64;
+
+/// One-row paged decode attention over F32 or F16 host pages, any head
+/// geometry. Keys split into fixed 128-token chunks of the cache index, so
+/// the arithmetic does not depend on the worker count. A task is one KV head
+/// and one chunk: each key row is read (and widened from F16) once for every
+/// query head of the group, the chunk's scores give its maximum, then its
+/// exponentials, their sum and the weighted values are accumulated in key
+/// order. The merge folds the chunks of each head in order. Workers claim
+/// tasks from a shared counter, so P- and E-cores finish together.
+/// (Qwen3 0.6B decode at 3k tokens spent about 85% of its busy samples in
+/// the per-key online softmax this replaces: one page lookup per key and
+/// head, every query head rereading its KV rows, heads split statically.)
+const paged_decode_block_tokens = 128;
+/// Chunk records live on the stack: a long cache takes longer chunks (a
+/// multiple of the 128-key block) rather than more records.
+const paged_decode_record_floats = 32 * 1024;
+const paged_decode_max_group = 16;
+const paged_decode_max_head_dim = 512;
+
+fn pagedDecodeSplitAdmits(pool: *runtime.kv.storage.KvStorage, attention: AttentionContext, bias: ?[]const f32, sink_scores: ?[]const f32, num_heads: usize, num_kv_heads: usize, head_dim: usize) bool {
+    if (attention.query_sequence_len != 1 or attention.total_sequence_len == 0 or bias != null or sink_scores != null or attention.attn_or_mask != null) return false;
+    if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or num_heads / num_kv_heads > paged_decode_max_group or head_dim == 0 or head_dim > paged_decode_max_head_dim) return false;
+    if (num_heads * (head_dim + 2) > paged_decode_record_floats) return false;
+    return (pool.config.dtype == .f16 or pool.config.dtype == .f32) and pool.config.num_kv_heads == num_kv_heads and pool.config.head_dim == head_dim and
+        pool.config.usesDefaultValueWidths() and pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership() and pool.hostPool() != null;
+}
+
+const PagedDecodeSplit = struct {
     pool: *const runtime.kv.pool.KvPool,
     blocks: []const runtime.kv.block.KvBlockId,
     layer: usize,
-    first_token: usize,
-    end_token: usize,
     query: []const f32,
-    output: []f32,
-    first_head: usize,
-    end_head: usize,
-    failure: ?anyerror = null,
+    kv_heads: usize,
+    head_dim: usize,
+    group: usize,
+    scale: f32,
+    first: usize,
+    end: usize,
+    chunk_tokens: usize,
+    first_chunk: usize,
+    chunks: usize,
+    /// `[head][chunk]` records of `head_dim + 2` floats: maximum, sum, values.
+    partials: []f32,
+    next: std.atomic.Value(usize) = .init(0),
 
-    fn run(raw: *anyopaque) void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        const result = if (self.pool.config.dtype == .f32) self.compute(f32) else self.compute(f16);
-        result catch |err| {
-            self.failure = err;
-        };
+    const Worker = struct {
+        split: *PagedDecodeSplit,
+        failure: ?anyerror = null,
+        fn job(raw: *anyopaque) void {
+            const self: *Worker = @ptrCast(@alignCast(raw));
+            const split = self.split;
+            const tasks = split.kv_heads * split.chunks;
+            while (true) {
+                const index = split.next.fetchAdd(1, .monotonic);
+                if (index >= tasks) return;
+                const result = if (split.pool.config.dtype == .f32) split.task(f32, index) else split.task(f16, index);
+                result catch |err| {
+                    self.failure = err;
+                    return;
+                };
+            }
+        }
+    };
+
+    fn record(self: *const PagedDecodeSplit, head: usize, chunk: usize) []f32 {
+        return self.partials[(head * self.chunks + chunk) * (self.head_dim + 2) ..][0 .. self.head_dim + 2];
     }
 
-    fn compute(self: *@This(), comptime Element: type) !void {
-        const dim = 256;
-        for (self.first_head..self.end_head) |h| {
-            const q = self.query[h * dim ..][0..dim];
-            const out = self.output[h * dim ..][0..dim];
-            @memset(out, 0);
-            var accumulator: PagedAttentionAccumulator = .{};
-            var token = self.first_token;
-            while (token < self.end_token) {
-                try self.io.checkCancel();
-                const page_size = self.pool.config.page_size_tokens;
-                const page = token / page_size;
-                if (page >= self.blocks.len) return error.InvalidPagedKvState;
-                const offset = token % page_size;
-                const count = @min(page_size - offset, self.end_token - token);
-                const span = try self.pool.readEncodedTokens(self.blocks[page], self.layer, offset, count);
-                // The host pool allocates both byte planes with four-byte alignment.
-                const keys = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(span.k_bytes)));
-                const values = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(span.v_bytes)));
-                for (0..count) |row| {
-                    const start = (row * 2 + h / 4) * dim;
-                    if (Element == f32) {
-                        accumulator.add(linalg.dot(q, keys[start..][0..dim]) * (1.0 / 16.0), values[start..][0..dim], out);
-                        continue;
-                    }
-                    var key: [dim]f32 = undefined;
-                    var value: [dim]f32 = undefined;
-                    for (0..dim / 8) |g| {
-                        key[8 * g ..][0..8].* = @as(@Vector(8, f32), @floatCast(@as(@Vector(8, f16), keys[start + 8 * g ..][0..8].*)));
-                        value[8 * g ..][0..8].* = @as(@Vector(8, f32), @floatCast(@as(@Vector(8, f16), values[start + 8 * g ..][0..8].*)));
-                    }
-                    accumulator.add(linalg.dot(q, &key) * (1.0 / 16.0), &value, out);
-                }
-                token += count;
+    /// Key rows `begin..stop` of KV head `kv_head`, widened to F32.
+    fn forRows(self: *const PagedDecodeSplit, comptime Element: type, comptime plane: enum { keys, values }, kv_head: usize, begin: usize, stop: usize, context: anytype) !void {
+        const dim = self.head_dim;
+        const page_size = self.pool.config.page_size_tokens;
+        var widened: [paged_decode_max_head_dim]f32 = undefined;
+        var token = begin;
+        while (token < stop) {
+            const page = token / page_size;
+            if (page >= self.blocks.len) return error.InvalidPagedKvState;
+            const offset = token % page_size;
+            const count = @min(page_size - offset, stop - token);
+            const span = try self.pool.readEncodedTokens(self.blocks[page], self.layer, offset, count);
+            const bytes = if (plane == .keys) span.k_bytes else span.v_bytes;
+            // The host pool allocates both byte planes with four-byte alignment.
+            const rows = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(bytes)));
+            for (0..count) |row| {
+                const start = (row * self.kv_heads + kv_head) * dim;
+                const values: []const f32 = if (Element == f32) rows[start..][0..dim] else blk: {
+                    for (0..dim) |i| widened[i] = rows[start + i];
+                    break :blk widened[0..dim];
+                };
+                context.row(token + row - begin, values);
             }
-            accumulator.normalize(out);
+            token += count;
+        }
+    }
+
+    fn task(self: *const PagedDecodeSplit, comptime Element: type, index: usize) !void {
+        const kv_head = index / self.chunks;
+        const chunk = index % self.chunks;
+        const chunk_begin = @max(self.first, (self.first_chunk + chunk) * self.chunk_tokens);
+        const chunk_end = @min(self.end, (self.first_chunk + chunk + 1) * self.chunk_tokens);
+        const dim = self.head_dim;
+        const group = self.group;
+        for (0..group) |h| {
+            const out = self.record(kv_head * group + h, chunk);
+            out[0] = -std.math.inf(f32);
+            out[1] = 0;
+            @memset(out[2..][0..dim], 0);
+        }
+        // Blocks of 128 keys in order: scores, the block maximum, then the
+        // running maximum rescales the record at most once per block.
+        var scores: [paged_decode_max_group][paged_decode_block_tokens]f32 = undefined;
+        var begin = chunk_begin;
+        while (begin < chunk_end) {
+            const stop = @min(chunk_end, (begin / paged_decode_block_tokens + 1) * paged_decode_block_tokens);
+            const Scores = struct {
+                split: *const PagedDecodeSplit,
+                scores: *[paged_decode_max_group][paged_decode_block_tokens]f32,
+                first_head: usize,
+                fn row(context: @This(), t: usize, key: []const f32) void {
+                    const split = context.split;
+                    for (0..split.group) |h| {
+                        const q = split.query[(context.first_head + h) * split.head_dim ..][0..split.head_dim];
+                        context.scores[h][t] = linalg.dot(q, key) * split.scale;
+                    }
+                }
+            };
+            try self.forRows(Element, .keys, kv_head, begin, stop, Scores{ .split = self, .scores = &scores, .first_head = kv_head * group });
+            const count = stop - begin;
+            for (0..group) |h| {
+                const out = self.record(kv_head * group + h, chunk);
+                var block_max: f32 = -std.math.inf(f32);
+                for (scores[h][0..count]) |score| block_max = @max(block_max, score);
+                const maximum = @max(out[0], block_max);
+                if (out[0] != maximum and out[1] != 0) {
+                    const rescale = @exp(out[0] - maximum);
+                    out[1] *= rescale;
+                    for (out[2..][0..dim]) |*value| value.* *= rescale;
+                }
+                out[0] = maximum;
+                var sum: f32 = 0;
+                for (scores[h][0..count]) |*score| {
+                    score.* = @exp(score.* - maximum);
+                    sum += score.*;
+                }
+                out[1] += sum;
+            }
+            const Values = struct {
+                split: *const PagedDecodeSplit,
+                scores: *const [paged_decode_max_group][paged_decode_block_tokens]f32,
+                kv_head: usize,
+                chunk: usize,
+                fn row(context: @This(), t: usize, value: []const f32) void {
+                    const split = context.split;
+                    for (0..split.group) |h| linalg.axpy(context.scores[h][t], value, split.record(context.kv_head * split.group + h, context.chunk)[2..][0..split.head_dim]);
+                }
+            };
+            try self.forRows(Element, .values, kv_head, begin, stop, Values{ .split = self, .scores = &scores, .kv_head = kv_head, .chunk = chunk });
+            begin = stop;
+        }
+    }
+
+    /// Fold each head's chunk records in chunk order.
+    fn merge(self: *const PagedDecodeSplit, heads: usize, output: []f32) void {
+        const dim = self.head_dim;
+        for (0..heads) |head| {
+            const out = output[head * dim ..][0..dim];
+            @memset(out, 0);
+            var maximum: f32 = -std.math.inf(f32);
+            for (0..self.chunks) |chunk| maximum = @max(maximum, self.record(head, chunk)[0]);
+            var sum: f32 = 0;
+            for (0..self.chunks) |chunk| {
+                const part = self.record(head, chunk);
+                const weight = @exp(part[0] - maximum);
+                sum += weight * part[1];
+                linalg.axpy(weight, part[2..][0..dim], out);
+            }
+            const inverse = 1.0 / sum;
+            for (out) |*value| value.* *= inverse;
         }
     }
 };
 
-fn gqaPagedDecodeHeads(io: std.Io, pool: *const runtime.kv.pool.KvPool, blocks: []const runtime.kv.block.KvBlockId, layer: usize, query: []const f32, attention: AttentionContext, output: []f32) !void {
-    const heads = 8;
-    if (query.len != heads * 256 or output.len != query.len or attention.total_sequence_len == 0) return error.InvalidAttentionShape;
-    const pos = attention.total_sequence_len - 1;
-    const first = if (attention.sliding_window == 0) 0 else (pos -| (attention.sliding_window - 1)) -| attention.kv_position_offset;
-    const end = @min(attention.kv_sequence_len, attention.total_sequence_len -| attention.kv_position_offset);
-    const workers = @min(heads, linalg.pool.cachedCpuCount(), linalg.pool.max_workers);
-    var work: [heads]PagedDecodeHeadWork = undefined;
-    var jobs: [heads]linalg.pool.Job = undefined;
-    for (0..workers) |i| {
-        work[i] = .{ .io = io, .pool = pool, .blocks = blocks, .layer = layer, .first_token = first, .end_token = end, .query = query, .output = output, .first_head = heads * i / workers, .end_head = heads * (i + 1) / workers };
-        jobs[i] = .{ .fn_ptr = PagedDecodeHeadWork.run, .ctx = &work[i] };
+fn gqaPagedDecodeSplit(io: ?std.Io, pool: *const runtime.kv.pool.KvPool, blocks: []const runtime.kv.block.KvBlockId, layer: usize, query: []const f32, attention: AttentionContext, num_heads: usize, num_kv_heads: usize, head_dim: usize, output: []f32, max_workers: usize) !void {
+    if (query.len != num_heads * head_dim or output.len != query.len) return error.InvalidAttentionShape;
+    const query_pos = attention.total_sequence_len - 1;
+    const span = CausalWindow.keySpan(query_pos, query_pos, attention.kv_position_offset, attention.kv_sequence_len, attention.sliding_window, false);
+    if (span.begin >= span.end) {
+        @memset(output, 0);
+        return;
     }
-    try linalg.pool.dispatchJobsIo(io, jobs[0..workers]);
-    for (work[0..workers]) |item| if (item.failure) |err| return err;
+    const record_floats = num_heads * (head_dim + 2);
+    const max_chunks = paged_decode_record_floats / record_floats;
+    const blocks_spanned = (span.end - 1) / paged_decode_block_tokens + 1 - span.begin / paged_decode_block_tokens;
+    const chunk_tokens = paged_decode_block_tokens * ((blocks_spanned + max_chunks - 1) / max_chunks);
+    const first_chunk = span.begin / chunk_tokens;
+    const chunks = (span.end - 1) / chunk_tokens + 1 - first_chunk;
+    var records: [paged_decode_record_floats]f32 = undefined;
+    const partials = records[0 .. chunks * record_floats];
+    var split = PagedDecodeSplit{
+        .pool = pool,
+        .blocks = blocks,
+        .layer = layer,
+        .query = query,
+        .kv_heads = num_kv_heads,
+        .head_dim = head_dim,
+        .group = num_heads / num_kv_heads,
+        .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        .first = span.begin,
+        .end = span.end,
+        .chunk_tokens = chunk_tokens,
+        .first_chunk = first_chunk,
+        .chunks = chunks,
+        .partials = partials,
+    };
+    const tasks = num_kv_heads * chunks;
+    const work = num_heads * (span.end - span.begin) * head_dim;
+    const workers = if (work >= 64 * 1024) @max(1, @min(tasks, @min(linalg.pool.cachedCpuCount(), @min(max_workers, linalg.pool.max_workers)))) else 1;
+    var contexts: [linalg.pool.max_workers]PagedDecodeSplit.Worker = undefined;
+    var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+    for (contexts[0..workers], jobs[0..workers]) |*context, *job| {
+        context.* = .{ .split = &split };
+        job.* = .{ .fn_ptr = PagedDecodeSplit.Worker.job, .ctx = context };
+    }
+    if (workers == 1) PagedDecodeSplit.Worker.job(&contexts[0]) else try linalg.pool.dispatchKernelJobs(io, jobs[0..workers]);
+    for (contexts[0..workers]) |context| if (context.failure) |err| return err;
+    split.merge(num_heads, output);
 }
-
-const grouped_decode_max_heads = 64;
 
 /// Convert each cache row once while preserving every query head's softmax order.
 fn gqaPagedDecodeReuseRows(
@@ -39622,21 +39766,22 @@ fn gqaPagedDecodeReuseRows(
     for (accumulators[0..num_heads], 0..) |accumulator, head| accumulator.normalize(output[head * head_dim ..][0..head_dim]);
 }
 
-test "Native F16 and F32 paged decode head workers preserve serial softmax across partial pages" {
-    for ([_]runtime.kv.pool.KvDType{ .f16, .f32 }) |dtype| try checkPagedDecodeHeads(dtype);
+test "Native chunked paged decode matches the serial softmax and any worker count" {
+    for ([_]runtime.kv.pool.KvDType{ .f16, .f32 }) |dtype| {
+        try checkPagedDecodeSplit(dtype, 8, 2, 256, 273);
+        try checkPagedDecodeSplit(dtype, 16, 8, 128, 700);
+        // Records for three chunks only: 256-key chunks of two blocks.
+        try checkPagedDecodeSplit(dtype, 16, 8, 512, 700);
+    }
 }
 
-fn checkPagedDecodeHeads(dtype: runtime.kv.pool.KvDType) !void {
+fn checkPagedDecodeSplit(dtype: runtime.kv.pool.KvDType, comptime heads: usize, comptime groups: usize, comptime dim: usize, keys: usize) !void {
     const a = std.testing.allocator;
-    const keys = 273;
-    const heads = 8;
-    const groups = 2;
-    const dim = 256;
     var manager = runtime.kv.manager.KvManager.init(a);
     defer manager.deinit();
     const pool_id = try manager.addPool(.{ .backend = .native, .dtype = dtype, .page_size_tokens = 16, .num_layers_packed = 2, .num_kv_heads = groups, .head_dim = dim });
     const sequence = try manager.attachSequence(pool_id);
-    try manager.appendTokens(sequence, keys);
+    try manager.appendTokens(sequence, @intCast(keys));
     const k = try a.alloc(f32, keys * groups * dim);
     defer a.free(k);
     const v = try a.alloc(f32, k.len);
@@ -39650,14 +39795,52 @@ fn checkPagedDecodeHeads(dtype: runtime.kv.pool.KvDType) !void {
     const pool = manager.getPoolMut(pool_id).?;
     const ids = manager.blockTable(sequence).?.blocks.items;
     var serial: [query.len]f32 = undefined;
-    var parallel: [query.len]f32 = undefined;
+    var one: [query.len]f32 = undefined;
+    var many: [query.len]f32 = undefined;
     for ([_]usize{ 0, 2, 65, 300 }) |window| {
         const attention: AttentionContext = .{ .mode = .paged_decode, .total_sequence_len = keys + 7, .query_sequence_len = 1, .kv_sequence_len = keys, .kv_position_offset = 7, .sliding_window = window, .layer_index = 1 };
+        try std.testing.expect(pagedDecodeSplitAdmits(pool, attention, null, null, heads, groups, dim));
         @memset(&serial, 0);
-        try gqaPagedDecodeReuseRows(pool, ids, 1, &query, attention, heads, groups, dim, 1.0 / 16.0, &serial);
-        try gqaPagedDecodeHeads(std.testing.io, pool.hostPool().?, ids, 1, &query, attention, &parallel);
-        try std.testing.expectEqualSlices(f32, &serial, &parallel);
-        try std.testing.expectError(error.InvalidPagedKvState, gqaPagedDecodeHeads(std.testing.io, pool.hostPool().?, ids[0 .. ids.len - 1], 1, &query, attention, &parallel));
+        try gqaPagedDecodeReuseRows(pool, ids, 1, &query, attention, heads, groups, dim, 1.0 / @sqrt(@as(f32, dim)), &serial);
+        try gqaPagedDecodeSplit(null, pool.hostPool().?, ids, 1, &query, attention, heads, groups, dim, &one, 1);
+        // Fixed chunks: the worker count never changes a bit.
+        for ([_]usize{ 4, 8, linalg.pool.max_workers }) |workers| {
+            try gqaPagedDecodeSplit(null, pool.hostPool().?, ids, 1, &query, attention, heads, groups, dim, &many, workers);
+            try std.testing.expectEqualSlices(f32, &one, &many);
+        }
+        for (serial, many) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-6);
+        // Against an F64 softmax of the stored rows, no worse than the
+        // serial online softmax.
+        const span = CausalWindow.keySpan(keys + 6, keys + 6, 7, keys, window, false);
+        var serial_error: f64 = 0;
+        var split_error: f64 = 0;
+        for (0..heads) |h| {
+            const group = h / (heads / groups);
+            const weights = try a.alloc(f64, keys);
+            defer a.free(weights);
+            var maximum: f64 = -std.math.inf(f64);
+            for (span.begin..span.end) |t| {
+                const row = try pool.readToken(ids[t / 16], 1, t % 16);
+                var dot: f64 = 0;
+                for (0..dim) |d| dot += @as(f64, query[h * dim + d]) * row.k[group * dim + d];
+                weights[t] = dot / @sqrt(@as(f64, dim));
+                maximum = @max(maximum, weights[t]);
+            }
+            var sum: f64 = 0;
+            for (span.begin..span.end) |t| {
+                weights[t] = @exp(weights[t] - maximum);
+                sum += weights[t];
+            }
+            for (0..dim) |d| {
+                var want: f64 = 0;
+                for (span.begin..span.end) |t| want += weights[t] * (try pool.readToken(ids[t / 16], 1, t % 16)).v[group * dim + d];
+                want /= sum;
+                serial_error = @max(serial_error, @abs(want - serial[h * dim + d]));
+                split_error = @max(split_error, @abs(want - many[h * dim + d]));
+            }
+        }
+        try std.testing.expect(split_error <= serial_error * 1.25 + 1e-7);
+        try std.testing.expectError(error.InvalidPagedKvState, gqaPagedDecodeSplit(null, pool.hostPool().?, ids[0 .. ids.len - 1], 1, &query, attention, heads, groups, dim, &many, 1));
     }
 }
 
