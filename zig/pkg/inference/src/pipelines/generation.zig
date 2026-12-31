@@ -7228,6 +7228,20 @@ pub const NativeGenerationPipeline = struct {
             options.guides = plainKvGuides(&self.gpt_config, self.cb.kind());
             options.share_entry_outcomes = true;
             made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id, .owner = owner };
+            // The guides are shared, the views are this sequence's: name
+            // them by layer and plane, so another sequence's recordings
+            // guide this one's forwards instead of diverging at its first
+            // read of a view.
+            for (cache.k, cache.v, 0..) |key_view, value_view, layer| {
+                made.plan.nameForeign(key_view, plan_mod.key("gpt-plain-kv-view", &.{ layer, 0 })) catch |err| {
+                    made.plan.destroy();
+                    return err;
+                };
+                made.plan.nameForeign(value_view, plan_mod.key("gpt-plain-kv-view", &.{ layer, 1 })) catch |err| {
+                    made.plan.destroy();
+                    return err;
+                };
+            }
             // The backend's arena layouts outlive this sequence's plan; the
             // step's scratch and block tables follow the sequence's reserved
             // KV, so a layout another request recorded at another bound

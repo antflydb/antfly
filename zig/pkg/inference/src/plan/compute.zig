@@ -833,6 +833,9 @@ pub const PlanCompute = struct {
     /// Wrapped-backend tensors taken as operands (`adopt_foreign`), by
     /// address; never freed by the plan.
     foreign: std.AutoHashMapUnmanaged(usize, *Handle) = .empty,
+    /// Roles `nameForeign` gave wrapped-backend tensors, by address: such a
+    /// tensor, taken as an operand, is named by its role, not its address.
+    foreign_roles: std.AutoHashMapUnmanaged(usize, u64) = .empty,
     /// Nodes of the rewrite being applied: their intermediates translate to
     /// `chain_value`.
     rewrite_chain: []const *Node = &.{},
@@ -963,6 +966,7 @@ pub const PlanCompute = struct {
         var foreign_it = self.foreign.valueIterator();
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
         self.foreign.deinit(allocator);
+        self.foreign_roles.deinit(allocator);
         self.trace.deinit(allocator);
         self.guide_copy.deinit(allocator);
         self.nodes.deinit(allocator);
@@ -1812,6 +1816,21 @@ pub const PlanCompute = struct {
             .fixed_identity = true,
         };
         return @ptrCast(handle);
+    }
+
+    /// With `adopt_foreign`: name `tensor` of the wrapped backend by `role`
+    /// whenever a forward takes it as an operand, as `adoptAs` names its
+    /// wrap. For long-lived tensors a plan reads unwrapped that differ per
+    /// plan while the recorded plans are shared (`Options.guides`): a
+    /// sequence's paged KV views, whose addresses would otherwise make
+    /// every new sequence's forwards diverge from the shared recordings.
+    /// The caller keeps the tensor alive for the plan's life or until it
+    /// names another tensor at that address.
+    pub fn nameForeign(self: *PlanCompute, tensor: CT, role: u64) !void {
+        std.debug.assert(self.options.adopt_foreign);
+        const address = @intFromPtr(tensor);
+        std.debug.assert(!self.foreign.contains(address));
+        try self.foreign_roles.put(self.allocator, address, role);
     }
 
     /// The text listing of the last forward's segments (`capture_listing`).
@@ -3300,9 +3319,11 @@ pub const PlanCompute = struct {
             if (self.foreign.get(address)) |handle| return handle;
             const handle = try self.allocator.create(Handle);
             errdefer self.allocator.destroy(handle);
-            const name: usize = if (self.options.foreign_by_order) self.foreign.count() else address;
+            const role = self.foreign_roles.get(address);
+            const name: u64 = if (role) |value| value else if (self.options.foreign_by_order) self.foreign.count() else address;
+            const seed: u64 = if (role != null) 0x726f6c65 else if (self.options.foreign_by_order) 0x6f72646572 else 0x61646f7074;
             handle.* = .{
-                .id = (std.hash.Wyhash.hash(if (self.options.foreign_by_order) 0x6f72646572 else 0x61646f7074, std.mem.asBytes(&name)) >> 2) | (@as(u64, 1) << 62),
+                .id = (std.hash.Wyhash.hash(seed, std.mem.asBytes(&name)) >> 2) | (@as(u64, 1) << 62),
                 .inner = tensor,
                 .external = true,
                 .fixed_identity = true,

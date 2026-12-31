@@ -2723,6 +2723,46 @@ test "plan compute names adopted tensors by first use with foreign_by_order" {
     }
 }
 
+test "plan compute names a foreign tensor by its role across plans that share guides" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const Forward = struct {
+        fn run(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, x: ops.CT, w: ops.CT) ![]f32 {
+            const sum = try cb.add(x, w);
+            defer cb.free(sum);
+            const product = try cb.multiply(sum, w);
+            defer cb.free(product);
+            return cb.toFloat32(product, allocator);
+        }
+    };
+    // One weight every plan reads, and a per-plan tensor (a sequence's KV
+    // view) at another address in each. Named by address, the second plan
+    // diverges from the first's shared recording; named by role, it
+    // follows it.
+    const w = try native.cb.fromFloat32Shape(&.{ 2, 2, 2, 2 }, &.{ 2, 2 });
+    defer native.cb.free(w);
+    for ([_]bool{ false, true }) |by_role| {
+        var guides = Guides.init(a);
+        defer guides.deinit();
+        for (0..2) |sequence| {
+            const base: f32 = @floatFromInt(sequence + 1);
+            const x = try native.cb.fromFloat32Shape(&.{ base, base + 1, base + 2, base + 3 }, &.{ 2, 2 });
+            defer native.cb.free(x);
+            const plan = try PlanCompute.create(a, native.cb, .{ .adopt_foreign = true, .guides = &guides });
+            defer plan.destroy();
+            if (by_role) try plan.nameForeign(x, key("foreign-role-view", &.{0}));
+            const cb = plan.backend();
+            plan.begin(key("foreign-role", &.{}));
+            const got = try Forward.run(&cb, a, x, w);
+            defer a.free(got);
+            try plan.end();
+            try std.testing.expectEqualSlices(f32, &.{ (base + 2) * 2, (base + 3) * 2, (base + 4) * 2, (base + 5) * 2 }, got);
+            try std.testing.expectEqual(@as(u64, @intFromBool(by_role and sequence == 1)), plan.stats.guided_forwards);
+        }
+    }
+}
+
 test "plan compute guides decode steps whose position is a dynamic input" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
