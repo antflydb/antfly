@@ -21593,9 +21593,11 @@ now takes that planned forward, the same code Metal and CUDA run.
   process-wide one.
   The process-wide cache allocates with `std.heap.page_allocator`, so each
   plan handle and node record was a system call: 19.0 ms at 16 words against
-  17.7 with the model allocator (the eager route is 18.7). Metal requests
-  that fall back to the process-wide cache pay the same cost; not measured
-  there.
+  17.7 with the model allocator (the eager route is 18.7). The process-wide
+  cache, which Metal GLiNER requests take, now allocates from the
+  general-purpose heap too: on stinkbug (M4 Max, Metal, resident policy,
+  dev CLI, three interleaved rounds of 15 warm passes) 16 words went from
+  5.29 to 4.74 ms and 80 words / 32 labels from 12.9 to 12.3 ms.
 - The executors send native requests and windows to the planned route, and
   admit native groups with the device head's limits; the host head preflight
   stays for wasm.
@@ -21644,6 +21646,16 @@ route itself (`encodeNative`, `runNative`, `forwardNative`) stays: wasm runs
 it, and so do the boundary distillation teacher
 (`finetune/gliner/boundary_distillation_teacher.zig`, the training survey)
 and the CPU benches.
+
+### The Metal batch lifecycle test
+
+"GLiNER production Metal batch lifecycle base FP32" had failed since
+1aa9b260c1 (expected 0, found 2415919104): with the resident workspace gone,
+the front request of the model's GLiNER lane admits its device ceiling (2 GiB
+encoder and 256 MiB head) as soon as it reaches the front, while the test's
+barrier holds the execution mutex; the test still expected no admission
+while queued. It now checks that the two queued requests hold at most one
+ceiling, which is the lane's contract.
 
 ### Not done
 
