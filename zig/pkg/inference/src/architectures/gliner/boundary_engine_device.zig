@@ -194,7 +194,7 @@ const CompactRelativeLayout = struct {
     rows: usize = 0,
 };
 
-fn compactRelativeLayout(sequence: usize, buckets: u32, maximum: usize) ?CompactRelativeLayout {
+fn compactRelativeLayout(sequence: usize, buckets: u32, maximum: usize, alignment: usize) ?CompactRelativeLayout {
     if (sequence == 0 or sequence > 512 or buckets != 256 or maximum != 512) return null;
     var layout = CompactRelativeLayout{};
     var lookup: [512]i32 = @splat(-1);
@@ -207,9 +207,10 @@ fn compactRelativeLayout(sequence: usize, buckets: u32, maximum: usize) ?Compact
         }
         offset.* = lookup[bucket];
     }
-    // Keep the GEMM leading dimension aligned. Padded duplicates are never
-    // referenced by the offset map and introduce no new relative positions.
-    const padded = std.mem.alignForward(usize, layout.rows, 32);
+    // Keep the GEMM leading dimension aligned (CUDA). Padded duplicates are
+    // never referenced by the offset map and introduce no new relative
+    // positions.
+    const padded = std.mem.alignForward(usize, layout.rows, alignment);
     @memset(layout.buckets[layout.rows..padded], layout.buckets[layout.rows - 1]);
     layout.rows = padded;
     return layout;
@@ -218,7 +219,7 @@ fn compactRelativeLayout(sequence: usize, buckets: u32, maximum: usize) ?Compact
 test "GLiNER FP32 attention boundary compact rows preserve every bucket" {
     try built_architectures.skipUnless(.gliner);
     for ([_]usize{ 1, 31, 128, 129, 511, 512 }) |sequence| {
-        const compact = compactRelativeLayout(sequence, 256, 512).?;
+        const compact = compactRelativeLayout(sequence, 256, 512, 32).?;
         try std.testing.expect(compact.rows > 0 and compact.rows <= 512 and compact.rows % 32 == 0);
         for (compact.offsets[0 .. 2 * sequence - 1], 0..) |offset, i| {
             const expected = @import("../../models/deberta.zig").relativePositionBucket(@as(i64, @intCast(i)) - @as(i64, @intCast(sequence - 1)), 256, 512);
@@ -226,9 +227,9 @@ test "GLiNER FP32 attention boundary compact rows preserve every bucket" {
             try std.testing.expectEqual(expected, @as(u32, @intCast(compact.buckets[@intCast(offset)])));
         }
     }
-    try std.testing.expectEqual(@as(usize, 256), compactRelativeLayout(128, 256, 512).?.rows);
-    try std.testing.expect(compactRelativeLayout(513, 256, 512) == null);
-    try std.testing.expect(compactRelativeLayout(128, 128, 512) == null);
+    try std.testing.expectEqual(@as(usize, 256), compactRelativeLayout(128, 256, 512, 32).?.rows);
+    try std.testing.expect(compactRelativeLayout(513, 256, 512, 32) == null);
+    try std.testing.expect(compactRelativeLayout(128, 128, 512, 32) == null);
 }
 
 fn encoderLayer(math: *math_mod.Context, hidden: CT, relative: CT, relative_ids: CT, mask: CT, config: *const model.Config, batch: usize, sequence: usize, relative_rows: usize, layer: usize) !CT {
@@ -355,7 +356,9 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     const relative_values = try allocator.alloc(i32, sequence * 2 - 1);
     defer allocator.free(relative_values);
     var relative_rows: usize = e.max_position_embeddings;
-    const compact = if (!math.resident_weights and cb.kind() == .cuda and cb.compactDebertaRelativeProjectionEnabled(sequence)) compactRelativeLayout(sequence, e.position_buckets, e.max_position_embeddings) else null;
+    // Native projects only the request's relative buckets, as its eager
+    // encoder does.
+    const compact = if (!math.resident_weights and ((cb.kind() == .cuda and cb.compactDebertaRelativeProjectionEnabled(sequence)) or cb.kind() == .native)) compactRelativeLayout(sequence, e.position_buckets, e.max_position_embeddings, if (cb.kind() == .native) 1 else 32) else null;
     if (compact != null and compact.?.rows < e.max_position_embeddings) {
         const layout = compact.?;
         @memcpy(relative_values, layout.offsets[0..relative_values.len]);

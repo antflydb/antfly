@@ -446,7 +446,7 @@ fn prepareGroup(backend: compute.BackendKind, allocator: Allocator, config: *con
             }
             return err;
         };
-        if ((backend == .native or backend == .wasm) and prepared.query_width != 0)
+        if (backend == .wasm and prepared.query_width != 0)
             _ = try @import("../architectures/gliner/boundary_head.zig").planShape(config, .{ .batch = prepared.samples.len, .text_length = prepared.word_width, .queries = prepared.query_width }, options.pipeline.head_limits);
         return prepared;
     }
@@ -648,7 +648,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
         var result = if (options.compiled_session) |session|
             try @import("../pipelines/gliner_boundary_program.zig").run(session, allocator, config, &prepared, schemas, pipeline_options, engine_options)
         else switch (cb.kind()) {
-            .native, .wasm => native: {
+            .wasm => native: {
                 var encoded = try engine.encodeNative(cb, allocator, config, &prepared, engine_options);
                 defer encoded.deinit();
                 try progress(options, index, "decoding");
@@ -659,11 +659,11 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
                     .text_lengths = encoded.text_lengths,
                 }, pipeline_options);
             },
-            .metal, .cuda => device: {
+            .native, .metal, .cuda => device: {
                 var device_limits = options.device;
                 device_limits.encoder = engine_options.limits;
                 break :device (try device_request.run(cb, allocator, config, &prepared, schemas, .{
-                    .precision = options.identity.?.precision,
+                    .precision = if (options.identity) |identity| identity.precision else .fp32,
                     .execution_policy = options.metal_execution_policy,
                     .limits = device_limits,
                     .pipeline = pipeline_options,
@@ -2253,7 +2253,7 @@ test "boundary qualification fragment fitting rejects invalid schema before sour
     try std.testing.expect(tok.calls < 32);
 }
 
-test "boundary qualification native full-context groups fit head budgets before encoding" {
+test "boundary qualification native full-context groups fit the planned head budgets before encoding" {
     try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
@@ -2292,12 +2292,13 @@ test "boundary qualification native full-context groups fit head budgets before 
     defer preparations.deinit();
     var options = long_executor.Options{ .identity = identity, .preparations = &preparations };
     const usage = try long_executor.planGeometry(.native, a, &config, tok.tokenizer(), &request.items[0], options, &receiver);
-    try std.testing.expectEqual(@as(usize, 2), receiver.batch);
+    // Native windows run the planned boundary forward, so its admission
+    // (`device_request.plan`) sizes the groups: all four windows fit one.
+    try std.testing.expectEqual(@as(usize, 4), receiver.batch);
     try std.testing.expectEqual(@as(usize, 4096), receiver.words);
-    const head = @import("../architectures/gliner/boundary_head.zig");
-    const planned = try head.planShape(&config, .{ .batch = receiver.batch, .text_length = receiver.words, .queries = 1 }, .{});
-    try std.testing.expect(planned.intermediate_bytes <= (head.Limits{}).max_intermediate_bytes);
-    try std.testing.expectError(error.ResourceLimitExceeded, head.planShape(&config, .{ .batch = 4, .text_length = 4096, .queries = 1 }, .{}));
+    const device_head = @import("../architectures/gliner/boundary_device.zig");
+    const lengths = [_]usize{ 4096, 4096, 4096, 4096 };
+    _ = try device_head.planShape(&config, .{ .batch = receiver.batch, .text_length = receiver.words, .queries = 1, .text_lengths = &lengths, .query_mask = &.{ true, true, true, true } }, .{});
     try std.testing.expectEqual(@as(usize, 4), usage.window_count);
     // An impossible head cap must fail before the empty backend can read any
     // model weights. Cache reuse must re-check the current head limits.
@@ -2307,16 +2308,12 @@ test "boundary qualification native full-context groups fit head budgets before 
     var context = native.NativeCompute.init(a, &weights, null);
     defer context.deinit();
     const cb = compute.ComputeBackend{ .ptr = &context, .vtable = &native.vtable_impl };
-    options.pipeline.head_limits.max_intermediate_bytes = 1;
+    options.device.head.max_device_bytes = 1;
     try std.testing.expectError(error.ResourceLimitExceeded, long_executor.executeNative(&cb, a, &config, tok.tokenizer(), &request.items[0], options));
-    options.pipeline.head_limits = .{};
+    options.device.head = .{};
     const recovered = try long_executor.planGeometry(.native, a, &config, tok.tokenizer(), &request.items[0], options, &receiver);
     try std.testing.expectEqual(usage.prompt_tokens, recovered.prompt_tokens);
-    options.pipeline.head_limits.max_intermediate_bytes = 1;
-    request.items[0].options.long_document.mode = .reject;
-    request.items[0].text = text[0 .. 4095 * 4];
-    try std.testing.expectError(error.ResourceLimitExceeded, prepareGroup(.native, a, &config, tok.tokenizer(), request.items, .{ .identity = identity, .pipeline = options.pipeline }));
-    std.debug.print("native-head admission: windows={} words={} admitted_batch={} planned_bytes={}\n", .{ usage.window_count, receiver.words, receiver.batch, planned.intermediate_bytes });
+    std.debug.print("native-head admission: windows={} words={} admitted_batch={}\n", .{ usage.window_count, receiver.words, receiver.batch });
 }
 
 test "GLiNER CUDA long document preflight shrinks groups to fit the encoder budget" {

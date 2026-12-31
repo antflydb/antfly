@@ -99,6 +99,10 @@ test "gliner boundary device rejects fallback and cleans failed preparation allo
     const queries = try cb.fromFloat32Shape(&(@as([2 * 3 * 32]f32, @splat(0))), &.{ 2, 3, 32 });
     defer cb.free(queries);
     const input = device.Input{ .batch = 2, .text_length = 7, .queries = 3, .text_states = text, .query_states = queries, .text_lengths = &.{ 7, 3 }, .query_mask = &.{ true, true, true, true, false, true } };
+    // Native has the boundary entries; a backend without them is refused.
+    var bare = cb.vtable.*;
+    inline for (.{ "boundaryUpload", "boundaryWeight", "boundaryActivation", "boundaryLinear", "boundaryKernel", "relativeBoundaryAttention" }) |field| @field(bare, field) = null;
+    cb.vtable = &bare;
     try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, device.prepare(&cb, a, &config, input, .{}));
     try std.testing.expectError(error.UnsupportedGlinerBoundaryDevice, cb.boundaryActivation(&.{ .input = text }));
     // Backend-independent rejection after owner construction proves that

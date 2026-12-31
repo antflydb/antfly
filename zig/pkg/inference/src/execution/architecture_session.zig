@@ -7267,17 +7267,24 @@ test "declared ModernBERT GLiNER session runs the marker decision head" {
 pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (std.meta.activeTag(self.arch_config) != .gliner_boundary or self.backend_type != .cuda) return null;
+    if (std.meta.activeTag(self.arch_config) != .gliner_boundary or (self.backend_type != .cuda and self.backend_type != .native)) return null;
     platform.sync.lockYielding(&self.plan_cache_lock);
     defer self.plan_cache_lock.unlock();
     if (self.plan_cache) |cache| return cache;
     const cache = try self.allocator.create(plan_mod.Cache);
     var limits = plan_mod.Cache.Limits.fromEnv();
-    limits.keep_persistent = true;
+    // A native request's compute backend ends with the request, so its
+    // persistent results (the weights) cannot outlive it in the plan.
+    limits.keep_persistent = self.backend_type == .cuda;
     // GB10, 80 to 4,096 words, two rounds: planned 7.8 / 7.5 ms at 80 words
     // against 8.2 / 7.6 direct; flushing every 64 nodes 7.0 / 7.0, and no
     // row slower (docs/design/inference/plan-execution.md, GLiNER2.5).
-    limits.segment_nodes = 64;
+    // Native runs each node as it is recorded; the model allocator (not the
+    // process-wide cache's page allocator) keeps a plan's handle and node
+    // bookkeeping off the system calls: 16 words, M4 Max, 17.7 ms against
+    // 19.0 with the process-wide cache (docs/design/inference/
+    // plan-execution.md, GLiNER2.5 on native plans).
+    if (self.backend_type == .cuda) limits.segment_nodes = 64;
     cache.* = .init(self.allocator, limits);
     self.plan_cache = cache;
     return cache;

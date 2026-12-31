@@ -138,7 +138,7 @@ pub const Context = struct {
     /// Whether `cb` can run the boundary forward: its boundary entries,
     /// called directly or through a plan.
     pub fn supportedBackend(cb: *const compute.ComputeBackend) bool {
-        return (cb.kind() == .metal or cb.kind() == .cuda) and cb.hasBoundaryOps();
+        return (cb.kind() == .metal or cb.kind() == .cuda or cb.kind() == .native) and cb.hasBoundaryOps();
     }
 
     pub fn destroy(self: *Context) void {
@@ -176,7 +176,7 @@ pub const Context = struct {
         self.resident_weights = policy == .optimized_v2;
         self.packed_qkv_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and self.cb.vtable.boundaryPackedQkv != null;
         // The fused FFN's switch is the family parity test's reference arm.
-        self.fused_ffn_enabled = ((policy == .optimized_v2 and self.cb.kind() == .metal) or self.cb.kind() == .cuda) and
+        self.fused_ffn_enabled = ((policy == .optimized_v2 and self.cb.kind() == .metal) or self.cb.kind() == .cuda or self.cb.kind() == .native) and
             self.encoder_precision == .f32 and self.cb.boundaryFusedFfnAvailable() and
             !test_disable_fused_ffn;
         self.qkv_composite = !self.packed_qkv_enabled and self.encoder_precision == .f32 and self.cb.vtable.boundaryQkv != null;

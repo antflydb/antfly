@@ -16,14 +16,15 @@
 //! `gliner extract --model <dir> <text> <label>...`: GLiNER span extraction
 //! through the architecture session.
 //!
-//! `gliner extract --model <dir> --request <file.json> [--unqualified]`: one
+//! `gliner extract --model <dir> --request <file.json> [--unqualified] [--no-plan]`: one
 //! extraction v2 request on a GLiNER2.5 boundary model, through the
 //! boundary executor with the options the server builds (artifact identity,
 //! the session's plan cache, the resident Metal policy once the resident
 //! state is prepared). Prints the response JSON of the first pass, without
 //! the server's `model_attribution`, and the time of every pass.
 //! `--unqualified` runs the executor without the qualification gate, as the
-//! server's tests do for unpublished checkpoints.
+//! server's tests do for unpublished checkpoints. `--no-plan` calls the
+//! boundary entries directly instead of through a plan (a measurement arm).
 
 const std = @import("std");
 const direct = @import("direct.zig");
@@ -47,6 +48,10 @@ pub fn extract(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anye
             request_path = args.rest[i];
         } else if (std.mem.eql(u8, args.rest[i], "--unqualified")) {
             unqualified = true;
+        } else if (std.mem.eql(u8, args.rest[i], "--no-plan")) {
+            // The measurement arm without the plan: the same boundary entries
+            // called directly on the backend.
+            @import("../plan/root.zig").host_override = false;
         } else try rest.append(allocator, args.rest[i]);
     }
     var common = try direct.Common.parse(rest.items);

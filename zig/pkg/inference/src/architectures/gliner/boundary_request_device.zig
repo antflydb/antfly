@@ -303,7 +303,7 @@ fn executeForward(comptime windows: bool, cb: *const ops.ComputeBackend, allocat
     var headed: ?head.Result = if (admitted.head != null) blk: {
         var input = try encoded.asHeadInput(options.pipeline.control);
         input.segment_donor = encoded.math;
-        if (options.execution_policy == .optimized_v2 or cb.kind() == .cuda) input.required_outputs = requiredHeadOutputs(schemas);
+        if (options.execution_policy == .optimized_v2 or cb.kind() == .cuda or cb.kind() == .native) input.required_outputs = requiredHeadOutputs(schemas);
         break :blk try head.forwardDevice(cb, allocator, config, input, options.limits.head);
     } else null;
     defer if (headed) |*value| value.deinit();

@@ -21553,3 +21553,102 @@ failed since E2B and E4B leave through `supportsSession`),
 request off the live executor", "plan compute learns an optional entry's
 outcome per row band", the planned media prefill chunk tests and the
 metal executor tests: see the result line in the hand-off.
+
+## GLiNER2.5 on native plans, 2026-12-30
+
+Native GLiNER2.5 requests ran the eager host route: the DeBERTa ops encoder
+(`boundary_engine.encodeNative`) and the host head and scorers
+(`gliner_boundary_pipeline.runNative`), because the planned boundary forward
+(`boundary_request_device.execute` → `plan.runOnce`) refused every backend
+but Metal and CUDA (`boundary_device_math.Context.supportedBackend`). Native
+now takes that planned forward, the same code Metal and CUDA run.
+
+### What changed
+
+- `ops/native/families/gliner.zig`: the boundary entries on `NativeCompute`
+  (upload, weight, activation, download, linear, the Q/K/V triple, the fused
+  FFN, embedding, kernel, relative attention). The element kernels follow the
+  shared GPU bodies (`zig/lib/tile/src/boundary_operators.zig`) one work item
+  at a time, and ranges of work items run on the native pool when there is
+  enough arithmetic; the SIMD-group bodies (norms, banded and record
+  attention, norm chunks) are their row forms. The encoder's linear, layer
+  norm, exact GELU and Q/K/V triple are the native operations the eager
+  DeBERTa encoder calls, so its numerics carry over.
+- `ops/compact_relative_attention.zig`: DeBERTa attention over the compact
+  relative table (one row a distinct bucket and an offset map). Per head the
+  content-to-position scores are one `[sequence, rows]` GEMM and the
+  position-to-content scores one `[rows, sequence]` GEMM, gathered per score,
+  instead of the `sequence × (2 sequence - 1)` work of an expanded table that
+  the eager tiled attention does (and that PyTorch avoids the same way).
+  Content scores run in 128-query tiles; heads, and query ranges of a head
+  when heads are fewer than twice the workers, run on the pool with
+  per-worker scratch. This is what made the long rows fast: at 1,024 words
+  the eager tiled attention took 925 of 1,205 ms.
+- The encoder takes the compact relative layout on native too (unpadded;
+  CUDA keeps its 32-row alignment), so it projects only the request's
+  relative buckets, as the eager encoder does.
+- Native GLiNER sessions get the model-owned plan cache
+  (`getGlinerBoundaryPlanCache`, CUDA's, without kept persistent results: a
+  native request's compute backend ends with the request) instead of the
+  process-wide one.
+  The process-wide cache allocates with `std.heap.page_allocator`, so each
+  plan handle and node record was a system call: 19.0 ms at 16 words against
+  17.7 with the model allocator (the eager route is 18.7). Metal requests
+  that fall back to the process-wide cache pay the same cost; not measured
+  there.
+- The executors send native requests and windows to the planned route, and
+  admit native groups with the device head's limits; the host head preflight
+  stays for wasm.
+- Dev CLI: sessions get the runtime `Io` the server's session manager
+  attaches (without it native compute ran single-threaded in
+  `antfly-inference-dev`, unlike the server), and `gliner extract --no-plan`
+  calls the boundary entries directly (a measurement arm).
+
+### Validation
+
+- Encoder states on the pinned small checkpoint, planned against eager
+  native, before the compact attention: bit-identical (largest difference 0
+  at 18 and 41 tokens); with it the test allows 1e-4.
+- The Python-parity pinned small and base checkpoints (all inference tasks)
+  and the multilingual family captures now run the planned native route and
+  pass at `fp32_confidence_tolerance`.
+- Timing rows below: identical entity sets to the eager route on every row
+  (largest score difference 1.1e-6) and to PyTorch (largest 1.1e-6).
+
+### Time and memory (wolfspider M4 Max, CPU, ReleaseFast pruned dev CLI)
+
+`gliner extract --request --backend native`, both arms the same build flags
+plus the dev-CLI `Io` patch (base dd723efcd1), interleaved, two rounds,
+medians of the warm passes, under the wolfspider lock and the timing slot.
+PyTorch 2.16 CPU float32 (`gliner2` 2.1.0, `ref_torch.py` with
+`"device": "cpu"`) in the same session. Peak RSS from `/usr/bin/time -l`.
+One text a request; 4 or 32 entity labels.
+
+| Words / labels | Eager native (ms) | Planned native (ms) | PyTorch CPU (ms) | Eager / planned / PyTorch MiB |
+|---|---|---|---|---|
+| 16 / 4 | 18.5 | 17.6 | 29.6 | 860 / 863 / 2,413 |
+| 80 / 32 | 56.4 | 34.4 | 50.2 | 866 / 867 / 2,410 |
+| 384 / 32 | 299.6 | 97.3 | 122.3 | 894 / 880 / 2,406 |
+| 1,024 / 4 | 1,222.5 | 235.5 | 362.9 | 919 / 936 / 2,414 |
+| 2,048 / 4 | 4,372.8 | 562.4 | 1,023.0 | 1,010 / 1,039 / 4,023 |
+| 3,600 (max text) / 4 | 12,700.2 | 1,281.3 | 3,288.7 | 1,139 / 1,174 / 8,314 |
+
+The planned route is the native default; it is faster than the eager route
+and PyTorch on every row, at under half PyTorch's memory.
+
+### Deleted
+
+The native branches of the executors (`gliner_boundary_executor`,
+`gliner_boundary_long_executor`) and native's host head preflight. The host
+route itself (`encodeNative`, `runNative`, `forwardNative`) stays: wasm runs
+it, and so do the boundary distillation teacher
+(`finetune/gliner/boundary_distillation_teacher.zig`, the training survey)
+and the CPU benches.
+
+### Not done
+
+- The distillation teacher still encodes with the eager host route on
+  native.
+- Resident derived relative tables (Metal's optimized policy) on native:
+  each request still projects its relative buckets (24 small GEMMs at 16
+  words).
