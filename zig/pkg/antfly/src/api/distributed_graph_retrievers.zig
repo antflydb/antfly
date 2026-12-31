@@ -167,18 +167,22 @@ pub fn postFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchReq
     return copy;
 }
 
-/// A single text list can be ranked directly on one set of statement
-/// readers. Keep its entire candidate window for traversal and global
-/// fusion. The page offset and graph weights apply only to the final list.
+/// Rank the text arms on a shared set of statement readers. Keep each
+/// arm's candidate window until traversal and global fusion. The page
+/// offset and graph weights apply only to the final list.
 pub fn statementTextPage(req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
-    if (search_exec.composedListCount(req) != 1 or !control_contract.hasStatementText(req)) return null;
+    if (!control_contract.hasStatementText(req)) return null;
+    const texts = @max(req.full_text_queries.len, 1);
+    if (search_exec.composedListCount(req) != texts) return null;
     if (req.full_text != null and req.full_text.? == .match_all) return null;
     if (req.full_text_queries.len == 1 and req.full_text_queries[0].query == .match_all) return null;
     var rows = req;
     if (req.fusion_union) {
         rows.limit = control_contract.pagingCandidateWindow(control_contract.componentPaging(req));
         rows.offset = 0;
-        rows.fusion_union = false;
+        // With several arms the outer graph coordinator needs each
+        // score, even if a document misses the intermediate fused page.
+        rows.fusion_union = texts > 1;
         rows.merge_config = null;
     }
     return rows;

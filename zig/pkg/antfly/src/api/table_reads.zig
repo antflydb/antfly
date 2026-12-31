@@ -7095,6 +7095,9 @@ pub const ProvisionedTableReadSource = struct {
         delivery: if (Result == db_mod.types.SearchResult) *query_api.QueryResponseMeta else ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?Result {
         var req = requested;
+        // Published readers already return a union of component lists.
+        // Only our reduction needs to know that another fusion follows it.
+        if (comptime Result == db_mod.types.SearchResult) req.fusion_union = false;
         // A metadata-only coordinator never owns a local range. Its local
         // barrier need not implement capture. Each data owner supplies its
         // own frozen fence through the existing ranked-pin protocol.
@@ -7224,6 +7227,7 @@ pub const ProvisionedTableReadSource = struct {
             else
                 distributed_graph_retrievers.statementTextPage(req) != null;
             if (!supported or statementNeedsSource(req)) return error.UnsupportedQueryRequest;
+            req.fusion_union = requested.fusion_union;
             var page_result = try executeRankedCohort(alloc, span.group_ids, req, &statement.pins, delivery);
             errdefer page_result.deinit();
             if (req.privacy_policy_version != null)

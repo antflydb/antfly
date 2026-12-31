@@ -71142,19 +71142,27 @@ pub const DB = struct {
                 const named = try statement.namedPredicates();
                 const list_reader: ?*TextStatement = if (reader.peers.len == 0 or hasBackgroundAnchor(request)) reader.primaryReader() else null;
                 const source = if (reader.mixed_members) null else if (named.count() == 0) reader.primaryReader() else list_reader;
+                // Posting lists need not index every stored field. Text lists
+                // on the same primary can resolve residual predicates against
+                // the exact transaction held by their statement. Keep bound
+                // graph scopes, grants and vector partners on their own paths.
+                const shared_primary = !background and !statement.scope_bound and
+                    reader.asset == null and reader.member_source == null and reader.parent_source == null and
+                    !reader.mixed_members and statement.vectors.len == 0 and sharesPrimaryForTextFilters(request);
                 const shared = resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, source, statement.owner_range, statement.scope_bound, named) catch |err| switch (err) {
                     // A field may be stored without exact postings (for
                     // example an analyzed string). Evaluate on the pinned
                     // primary before ranking, preserving every grant.
                     error.UnsupportedQueryRequest => if (reader.mixed_members or (reader.parent_source != null and reader.asset == null) or
-                        (reader.asset == null and reader.member_source == null and reader.peers.len == 0 and
-                            statement.vectors.len == 0 and request.list_filters.len == 0 and PrimaryScan.canMatchRows(request)))
+                        ((shared_primary or (reader.asset == null and reader.member_source == null and reader.peers.len == 0 and
+                            statement.vectors.len == 0 and request.list_filters.len == 0)) and PrimaryScan.canMatchRows(request)))
                         try statement.storedRowScope(arena, request)
                     else
                         return err,
                     else => return err,
                 };
-                statement.list_scopes = try resolveLists(arena, &reader.txn, request, list_reader, shared, named, null);
+                const predicate_scan = if (shared_primary and request.list_filters.len != 0) statement.predicateScan(request) else null;
+                statement.list_scopes = try resolveLists(arena, &reader.txn, request, list_reader, shared, named, if (predicate_scan) |*value| value else null);
                 statement.scope = shared;
             }
             request.filter_doc_ids_positive = false;
@@ -71174,11 +71182,9 @@ pub const DB = struct {
             return request;
         }
 
-        // Sparse and mixed text postings cannot prove a stored source
-        // predicate or grant. Key-only masks resolve without scanning.
-        fn storedRowScope(statement: *@This(), a: Allocator, req: types.SearchRequest) !doc_set.ResolvedDocFilter {
+        fn predicateScan(statement: *@This(), req: types.SearchRequest) PrimaryScan {
             const reader = &statement.reader;
-            var primary_scan = PrimaryScan{
+            return .{
                 .db = reader.db,
                 .request = req,
                 .txn = &reader.txn,
@@ -71191,6 +71197,12 @@ pub const DB = struct {
                 .scope_bound = statement.scope_bound,
                 .policy = if (statement.policy) |*lease| lease else null,
             };
+        }
+
+        // Sparse and mixed text postings cannot prove a stored source
+        // predicate or grant. Key-only masks resolve without scanning.
+        fn storedRowScope(statement: *@This(), a: Allocator, req: types.SearchRequest) !doc_set.ResolvedDocFilter {
+            var primary_scan = statement.predicateScan(req);
             const grant = req.authorization_filter_query_json;
             primary_scan.request.authorization_filter_query_json = "";
             if (grant.len != 0) {
@@ -71246,6 +71258,7 @@ pub const DB = struct {
         const primaryComponent = @import("../../api/query_execution_contract.zig").statementPrimaryComponent;
         pub const hasBackgroundAnchor = @import("../../api/query_execution_contract.zig").hasBackgroundAnchor;
         pub const hasUniqueHybridPrimary = @import("../../api/query_execution_contract.zig").hasUniqueHybridPrimary;
+        const sharesPrimaryForTextFilters = @import("../../api/query_execution_contract.zig").sharesPrimaryForTextFilters;
 
         fn checkBackground(statement: *@This()) !void {
             const reader = &statement.reader;
@@ -72826,7 +72839,8 @@ pub const DB = struct {
         // The vector partner remains the first scorer. Background counts
         // use the separately bound, unique primary in the same text cut.
         if (multi_text and ((hybrid and background) or ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0) and req.primary_text_index_name != null))) {
-            if (!RankedStatement.hasUniqueHybridPrimary(req)) return error.UnsupportedQueryRequest;
+            if (!RankedStatement.hasUniqueHybridPrimary(req) and
+                !RankedStatement.sharesPrimaryForTextFilters(req)) return error.UnsupportedQueryRequest;
         } else if (req.index_name) |explicit| {
             if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) {
                 // Catalog routing binds the primary for document predicates.

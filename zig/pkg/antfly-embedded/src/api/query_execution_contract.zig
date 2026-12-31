@@ -8061,6 +8061,47 @@ pub fn hasBackgroundAnchor(req: db_mod.types.SearchRequest) bool {
     return statementPrimaryComponent(req) != null;
 }
 
+/// Named text scorers can share one document predicate reader. The
+/// list names select scores, while the bound primary selects the population.
+/// Keep vector partners, mixed indexes and background reductions on their
+/// existing unique-primary admission path.
+pub fn sharesPrimaryForTextFilters(req: db_mod.types.SearchRequest) bool {
+    if (req.doc_filter_bindings.len != 0 or req.full_text_queries.len == 0 or
+        req.dense_queries.len != 0 or req.aggregations_json.len != 0) return false;
+    const primary = req.primary_text_index_name orelse return false;
+    if (primary.len == 0) return false;
+    if (req.index_name) |name| if (!std.mem.eql(u8, name, primary)) return false;
+    for (req.full_text_queries) |list| {
+        if (!std.mem.eql(u8, list.index_name, primary)) return false;
+    }
+    return true;
+}
+
+test "local query contract shares the predicate reader only for lists on the same bound primary" {
+    const first = db_mod.types.NamedFullTextQuery{ .name = "first", .index_name = "main", .query = .match_all };
+    var second = first;
+    second.name = "second";
+    var req: db_mod.types.SearchRequest = .{
+        .primary_text_index_name = "main",
+        .full_text_queries = &.{ first, second },
+        .list_filters = &.{.{ .list = "first", .filter_query_json = "{}" }},
+    };
+    try std.testing.expect(sharesPrimaryForTextFilters(req));
+    try std.testing.expect(!hasUniqueHybridPrimary(req));
+    req.aggregations_json = "{}";
+    try std.testing.expect(!sharesPrimaryForTextFilters(req));
+    req.aggregations_json = "";
+    req.index_name = "different";
+    try std.testing.expect(!sharesPrimaryForTextFilters(req));
+    req.index_name = "main";
+    second.index_name = "different";
+    req.full_text_queries = &.{ first, second };
+    try std.testing.expect(!sharesPrimaryForTextFilters(req));
+    try std.testing.expect(hasUniqueHybridPrimary(req));
+    req.primary_text_index_name = null;
+    try std.testing.expect(!sharesPrimaryForTextFilters(req));
+}
+
 pub fn hasUniqueHybridPrimary(req: db_mod.types.SearchRequest) bool {
     const primary = statementPrimaryComponent(req) orelse return false;
     const lists = req.full_text_queries;

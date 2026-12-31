@@ -1142,7 +1142,7 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
             api.insert(
                 "documents",
                 key,
-                {"title": "other", "blocked": key == targets[1]},
+                {"title": "beta", "blocked": key == targets[1]},
                 sync_level="full_index",
                 deadline=_new_e2e_deadline(),
             )
@@ -1185,6 +1185,14 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
         },
         "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
     }
+    # Both text lists use the same primary index. Its read cut is shared,
+    # but each filter and score belongs to one named list. A preliminary
+    # top-one fusion would discard the seed on the ID tiebreaker.
+    other = {"text": {"query": {"match": {"field": "title", "text": "beta"}}}}
+    mixed = {
+        "retrievers": {**fusion["retrievers"], "other": other},
+        "fusion": {"method": "rrf", "weights": {"text": 4, "near": 1, "other": 1}},
+    }
     expected_groups = _table_group_ids(cluster, "documents")
     assert expected_groups is not None and len(expected_groups) == num_shards
     # The first text and traversal hits tie under equal RRF weights.
@@ -1192,6 +1200,12 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
     ranked = [targets[0], seed, targets[1]]
     visible = ranked[:2]
     unblocked = {"bool": {"must_not": [{"term": {"field": "blocked", "value": True}}]}}
+    filtered_lists = {
+        "retrievers": {
+            "text": fusion["retrievers"]["text"],
+            "other": {**other, "filter": unblocked},
+        }
+    }
     for base in cluster.data_api_urls:
         node = _Api(base, cluster)
         try:
@@ -1205,8 +1219,18 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
                 ({**fusion, "query": unblocked, "fields": []}, visible),
                 # An excluded source must never seed a traversal.
                 ({**fusion, "query": {"ids": targets}}, []),
+                ({**mixed, "limit": 1}, [seed]),
+                (
+                    {**mixed, "graph_queries": graph, "fields": ["title"]},
+                    [seed, *targets],
+                ),
+                (filtered_lists, visible),
+                # A list predicate may narrow the request scope, never
+                # restore a document excluded by the global selector.
+                ({**filtered_lists, "query": {"ids": [seed, targets[1]]}}, [seed]),
+                ({**mixed, "query": unblocked}, [seed, targets[0]]),
             ):
-                result = node.query_table("documents", {**request, "limit": 10})
+                result = node.query_table("documents", {"limit": 10, **request})
                 response = result["responses"][0]
                 assert {
                     int(item["group_id"]) for item in response["shard_reads"]
@@ -1217,7 +1241,7 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
                     assert all(not hit.get("_source") for hit in hits), hits
                 else:
                     for hit in hits:
-                        title = "alpha" if hit["_id"] == seed else "other"
+                        title = "alpha" if hit["_id"] == seed else "beta"
                         assert hit["_source"]["title"] == title, (base, hit)
                         if "fields" in request:
                             assert set(hit["_source"]) == {"title"}, hit
