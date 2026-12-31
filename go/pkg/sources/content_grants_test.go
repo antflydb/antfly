@@ -284,6 +284,117 @@ func TestDiscordPassExpiresWithinLongOperations(t *testing.T) {
 	})
 }
 
+func TestGmailDiscoveryMissingParentNeedsFreshConfirmation(t *testing.T) {
+	for _, scenario := range []string{"removed", "removed label", "still selected", "later page", "grant revoked", "other mailbox", "incomplete", "rate limited", "preview", "read denied"} {
+		t.Run(scenario, func(t *testing.T) {
+			const owner = "owner@example.test"
+			const id = "private-parent"
+			failed := false
+			checks, pages := 0, 0
+			c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: t.TempDir()}}
+			c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
+				switch r.URL.Path {
+				case "/profile":
+					account := owner
+					if failed && scenario == "other mailbox" {
+						account = "other@example.test"
+					}
+					return 200, map[string]any{"emailAddress": account, "historyId": "42"}
+				case "/labels/INBOX":
+					return 200, map[string]any{"id": "INBOX"}
+				case "/messages":
+					q := r.URL.Query()
+					if q.Get("q") != "" {
+						if failed {
+							checks++
+						}
+						if failed && scenario == "grant revoked" {
+							return 403, nil
+						}
+						return 200, map[string]any{}
+					}
+					require.Equal(t, []string{"INBOX"}, q["labelIds"])
+					if failed {
+						pages++
+						require.Equal(t, "500", q.Get("maxResults"))
+						if q.Get("pageToken") == "" {
+							return 200, map[string]any{"messages": []map[string]string{{"id": "other"}}, "nextPageToken": "last"}
+						}
+						require.Equal(t, "last", q.Get("pageToken"))
+						switch scenario {
+						case "incomplete":
+							return 200, map[string]any{"nextPageToken": "last"}
+						case "rate limited":
+							return 429, nil
+						case "later page":
+							return 503, nil
+						case "still selected":
+						default:
+							return 200, map[string]any{}
+						}
+					}
+					return 200, map[string]any{"messages": []map[string]string{{"id": id}}}
+				case "/messages/" + id:
+					failed = true
+					switch scenario {
+					case "removed label":
+						return 200, map[string]any{"id": id, "labelIds": []string{"STARRED"}}
+					case "read denied":
+						return 403, nil
+					}
+					return 404, nil
+				default:
+					t.Fatalf("unexpected route %s", r.URL.Path)
+					return 500, nil
+				}
+			})
+			request := Request{Mode: ImportModeSource, SourceNamespace: "job/id", Preview: scenario == "preview", Config: SourceConfig(`{"resource":"gmail","label_ids":["INBOX"]}`)}
+			inv, err := c.Enumerate(t.Context(), request)
+			require.Error(t, err)
+			require.False(t, inv.Authoritative)
+			require.Empty(t, inv.Objects)
+			if scenario == "removed" || scenario == "removed label" {
+				require.Equal(t, 1, checks)
+				require.Equal(t, 2, pages)
+				var change *SelectionChangeError
+				require.ErrorAs(t, err, &change)
+				require.ErrorIs(t, err, ErrSourceSelectionChanged)
+				required := &ParentChangeError{account: owner, parent: id}
+				require.True(t, change.Confirms(required))
+				key := required.SelectionKey()
+				require.True(t, change.ConfirmsKey(key))
+				require.NotContains(t, key, owner)
+				require.NotContains(t, key, id)
+				require.NotContains(t, err.Error(), id)
+				require.NotContains(t, err.Error(), owner)
+				require.False(t, change.Confirms(nil))
+				require.False(t, change.ConfirmsKey(""))
+				require.False(t, change.ConfirmsKey((&ParentChangeError{account: "other@example.test", parent: id}).SelectionKey()))
+				require.False(t, change.ConfirmsKey((&ParentChangeError{account: owner, parent: "other"}).SelectionKey()))
+				return
+			}
+			require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+			switch scenario {
+			case "preview", "read denied":
+				require.Zero(t, checks)
+				require.Zero(t, pages)
+			case "still selected":
+				require.ErrorAs(t, err, new(*ParentChangeError))
+			case "other mailbox":
+				require.ErrorIs(t, err, ErrInvalidInput)
+			case "rate limited":
+				require.True(t, IsRateLimited(err))
+			case "incomplete":
+				require.ErrorIs(t, err, ErrInventoryIncomplete)
+			case "later page", "grant revoked":
+				var failure *ProviderHTTPError
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, scenario == "later page", failure.Retryable())
+			}
+		})
+	}
+}
+
 func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, Services: []string{"gmail"}, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: t.TempDir()}}
 	request := Request{Mode: ImportModeSource, Config: SourceConfig(`{"resource":"gmail","label_ids":["INBOX"]}`)}
