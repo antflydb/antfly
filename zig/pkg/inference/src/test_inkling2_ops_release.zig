@@ -373,6 +373,56 @@ test "Inkling 2 ops wide appends past the local window agree with narrower ones"
     for (1..suffix.len + 1) |i| try expectAgreement("step after 1,300 appended rows", results[1][i], results[0][i], vocab, 4);
 }
 
+test "Inkling 2 ops planned prompts of 35,000 tokens run back to back on one plan" {
+    try built_architectures.skipUnless(.inkling2);
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    // Two requests as a served session makes them: a new sequence each, one
+    // plan, the prompt in 2,304-row appends of input rows, then a step. The
+    // second request's first append replays the first's arena layout; a
+    // page table it made inside that forward took an arena place that
+    // later forwards overwrote (CUDA_ERROR_ILLEGAL_ADDRESS past 15,000
+    // tokens).
+    const total = 35_000;
+    const chunk = 2304;
+    const prompt = try allocator.alloc(u32, total);
+    defer allocator.free(prompt);
+    promptIds(prompt);
+    const rows = try h.model.tokenRows(cb, prompt);
+    defer cb.free(rows);
+    const hidden: usize = h.model.text.hidden_size;
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+    defer plan.destroy();
+    var logits: [2][]f32 = undefined;
+    var filled: usize = 0;
+    defer for (logits[0..filled]) |values| allocator.free(values);
+    for (0..2) |request| {
+        var seq = try inkling2.Sequence.initAppend(cb, allocator, &h.model, total + 2, 1, chunk);
+        defer seq.deinit(cb);
+        var offset: u32 = 0;
+        while (offset < total) {
+            const count: u32 = @min(chunk, total - offset);
+            const part = (try cb.elementView(&.{ .tensor = rows, .first = @as(usize, offset) * hidden, .rows = count, .cols = hidden })) orelse return error.UnsupportedOperation;
+            defer cb.free(part);
+            cb.free(try inkling2.appendPlanned(cb, plan, allocator, &h.model, &seq, .{ .rows = .{ .tensor = part, .count = count } }));
+            // As `inkling2_ops_prompt.prefill` does: the last width's
+            // recording goes once the prompt is past it.
+            if (count != chunk) plan.forget(inkling2.appendKey(count, true));
+            offset += count;
+        }
+        logits[request] = try hostLogits(cb, allocator, try inkling2.stepPlanned(cb, plan, allocator, &h.model, &seq, 42), vocab);
+        filled += 1;
+        std.debug.print("Inkling ops request {d} at {d} tokens: {d} forwards, {d} guided\n", .{ request, total, plan.stats.forwards, plan.stats.guided_forwards });
+    }
+    try expectAgreement("second 35,000-token planned request against the first", logits[0], logits[1], vocab, 0.05);
+}
+
 const vision_ops = @import("architectures/inkling2_vision.zig");
 const vision_schema = @import("architectures/inkling2_vision.zig");
 

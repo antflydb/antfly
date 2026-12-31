@@ -857,7 +857,21 @@ pub const Sequence = struct {
             window.* = try zerosBf16(cb, allocator, 3 + @as(usize, max_rows), cols);
             try made.append(allocator, window.*.?);
         };
-        self.page_tables = .{ null, null };
+        // Both page tables are made here, outside any forward: a table made
+        // by a planned forward's first upload took a place in the plan's
+        // device arena (on CUDA every allocation of an open forward is
+        // planned, whichever backend handle asks), which later forwards
+        // reused while the sequence still read its page ids there.
+        const table_capacity = try config.layout.pageCapacity(.full);
+        {
+            const zeros = try allocator.alloc(i32, table_capacity);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            for (&self.page_tables) |*table| {
+                table.* = (try cb.fromConstantBytes(std.mem.sliceAsBytes(zeros), .i32, &.{@intCast(table_capacity)})) orelse return error.UnsupportedOperation;
+                try made.append(allocator, table.*.?);
+            }
+        }
         self.page_ids = .{ .empty, .empty };
         made.clearRetainingCapacity();
         return self;
@@ -1397,52 +1411,44 @@ const Step = struct {
     /// `uploadPageIds` does for one sequence.
     fn uploadLanePageIds(self: *Step) !void {
         for (self.lanes) |*lane| {
-            for ([_]Group{ .full, .sliding }, &lane.page_ids, &lane.seq.page_tables, &lane.seq.page_ids) |group, *slot, *table, *held| {
+            for ([_]Group{ .full, .sliding }, &lane.page_ids, 0..) |group, *slot, group_index| {
                 const range = try lane.append.stagedRange(group);
                 const ids = try self.allocator.alloc(i32, range.page_count);
                 defer self.allocator.free(ids);
                 for (ids, range.first_page..) |*id, logical|
                     id.* = @intCast(lane.append.pageId(group, logical) orelse return error.InvalidKvRange);
-                if (table.* == null or !std.mem.eql(i32, held.items, ids)) {
-                    const fresh = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return error.UnsupportedOperation;
-                    if (table.*) |old| self.raw_cb.free(old);
-                    table.* = fresh;
-                    held.clearRetainingCapacity();
-                    try held.appendSlice(lane.seq.allocator, ids);
-                }
-                slot.* = table.*.?;
+                try writePageIds(self.raw_cb, lane.seq, group_index, ids);
+                slot.* = lane.seq.page_tables[group_index].?;
             }
         }
     }
 
     fn uploadPageIds(self: *Step) !void {
-        for ([_]Group{ .full, .sliding }, &self.page_ids, &self.seq.page_tables, &self.seq.page_ids) |group, *slot, *table, *held| {
+        for ([_]Group{ .full, .sliding }, &self.page_ids, 0..) |group, *slot, group_index| {
             const range = try self.append.stagedRange(group);
             const ids = try self.allocator.alloc(i32, range.page_count);
             defer self.allocator.free(ids);
             for (ids, range.first_page..) |*id, logical|
                 id.* = @intCast(self.append.pageId(group, logical) orelse return error.InvalidKvRange);
-            if (table.* == null or !std.mem.eql(i32, held.items, ids)) {
-                // On the raw backend, not `self.cb`: this tensor must outlive
-                // the forward that uploads it (see `Step.raw_cb`). One table
-                // as long as the sequence's longest range holds the ids at a
-                // fixed address, so a recorded step reads every page's.
-                const fresh = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return declinedAt(@src());
-                defer self.raw_cb.free(fresh);
-                const capacity = try self.seq.pages.layout.pageCapacity(.full);
-                if (ids.len > capacity) return error.InvalidKvRange;
-                if (table.* == null) {
-                    const zeros = try self.allocator.alloc(i32, capacity);
-                    defer self.allocator.free(zeros);
-                    @memset(zeros, 0);
-                    table.* = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(zeros), .i32, &.{@intCast(capacity)})) orelse return declinedAt(@src());
-                }
-                if (!try self.raw_cb.copyElements(&.{ .dst = table.*.?, .dst_first = 0, .src = fresh, .src_first = 0, .count = ids.len })) return declinedAt(@src());
-                held.clearRetainingCapacity();
-                try held.appendSlice(self.seq.allocator, ids);
-            }
-            slot.* = table.*.?;
+            try writePageIds(self.raw_cb, self.seq, group_index, ids);
+            slot.* = self.seq.page_tables[group_index].?;
         }
+    }
+
+    /// Write a group's page ids into its sequence's table when they changed.
+    /// On the raw backend, not `self.cb`. The table was made with the
+    /// sequence (`Sequence.initAppend`), as long as its longest range, so a
+    /// recorded step reads every page's id at one fixed address.
+    fn writePageIds(raw_cb: *const ComputeBackend, seq: *Sequence, group_index: usize, ids: []const i32) !void {
+        const held = &seq.page_ids[group_index];
+        if (std.mem.eql(i32, held.items, ids)) return;
+        if (ids.len > try seq.pages.layout.pageCapacity(.full)) return error.InvalidKvRange;
+        const table = seq.page_tables[group_index].?;
+        const fresh = (try raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return declinedAt(@src());
+        defer raw_cb.free(fresh);
+        if (!try raw_cb.copyElements(&.{ .dst = table, .dst_first = 0, .src = fresh, .src_first = 0, .count = ids.len })) return declinedAt(@src());
+        held.clearRetainingCapacity();
+        try held.appendSlice(seq.allocator, ids);
     }
 
     /// `seq.page_tables[group]`'s plan identity: one tensor for the
@@ -2415,11 +2421,19 @@ pub fn appendPlannedCapturing(cb: *const ComputeBackend, plan: *plan_mod.PlanCom
     // `abort` after a commit releases the staging metadata only.
     defer kv_append.abort();
     const position: usize = seq.position();
+    // The page tables are written before the forward, as a step's are
+    // (`embedPlanned`): an upload inside it moves the arena's places.
+    const page_ids = blk: {
+        var pre: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true };
+        defer pre.deinit();
+        try pre.uploadPageIds();
+        break :blk pre.page_ids;
+    };
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         plan.beginStepWithExtra(appendKeyCapturing(rows, input == .rows, features != null), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
         var forward = plan.backend();
-        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true, .features = features };
+        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true, .features = features, .page_ids = page_ids };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
         const failure: anyerror = blk: {
             const raw_logits = appendPlannedOnce(&forward, cb, plan, &state, input, &detached) catch |err| break :blk err;
@@ -2444,7 +2458,6 @@ pub fn appendPlannedCapturing(cb: *const ComputeBackend, plan: *plan_mod.PlanCom
 }
 
 fn appendPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, input: Input, detached: *[visit_count][4]?CT) !CT {
-    try state.uploadPageIds();
     const logits = try appendRows(state, forward, input, false);
     var logits_in_plan = true;
     errdefer if (logits_in_plan) forward.free(logits);
