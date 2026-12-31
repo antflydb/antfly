@@ -22735,10 +22735,22 @@ unrecorded.
 The CUDA shared decode attention (`attention.decode_shared_cuda`) rendered
 with one query head per block. With LightOnOCR-3 4B's 16:4 GQA, that read
 each key and value chunk four times. The lowering already supported groups.
-The CUDA description now takes up to four heads of one KV head per block
-(`max_group_heads` 4, `max_group_floats` 1024), and `launchSharedDecode`
-picks the group with `sharedDecodeGroupHeads`: 4 at width 256, 2 at 512.
-A head's arithmetic is unchanged. A new CUDA test checks grouped against
+A second CUDA entry, `attention.decode_shared_grouped_cuda`
+(`antfly_decode_attention_f16_grouped_partial`), takes up to four heads of
+one KV head per block (`max_group_heads` 4, `max_group_floats` 1024).
+`launchSharedDecode` uses it for heads of width 256 and wider
+(`sharedDecodeGroupHeads`: 4 at width 256, 2 at 512). Narrower heads keep
+the one-head kernel, whose program is unchanged. A head's arithmetic is the
+same either way.
+
+The first version compiled the one kernel with four-head arrays and grouped
+every width. Qwen3-0.6B (width 128) then decoded 5 to 6.5% slower at about
+6k keys: 73.0 to 68.5 tok/s grouped, and 69.2 even at one head a block in
+the four-head build. The larger kernel cost occupancy as well as grid.
+Hence the separate entry. Gemma 4 E2B (widths 256 and 512) stayed level:
+125.2 / 124.9 tok/s base, 125.2 / 124.4 grouped. Every arm gave the same
+token ids (256 tokens, `gpt generate --ignore-eos`, about 6k prompt tokens,
+two interleaved rounds). A new CUDA test checks grouped against
 ungrouped for bit identity: 16:4 at width 256 from 1 to 16,400 keys over a
 20,480 capacity, 8:2, 8:1 at width 512, a window and a ratio of 3. The same
 test checks F64 agreement at 16k keys.
