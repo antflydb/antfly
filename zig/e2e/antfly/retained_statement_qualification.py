@@ -21,6 +21,7 @@ import re
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -134,6 +135,54 @@ def _unconfirmed_errors(positions):
     return ", ".join(value.decode("ascii") for value in sorted(observations)[:3])
 
 
+def _cancellation_detail(response, payload, positions):
+    # 57014 combines cancellation and several deadline boundaries. Record
+    # the client's time to headers without inferring a cause from duration.
+    details = []
+    message = payload.get("message")
+    for text, hint, label in (
+        (
+            "The SQL operation was canceled or its deadline expired.",
+            " Reduce the operation's work or choose a suitable deadline.",
+            "operation",
+        ),
+        (
+            "The statement's deadline expired before it committed; nothing was applied.",
+            " Retry with a longer deadline.",
+            "before_commit",
+        ),
+        (
+            "Request deadline exceeded before forwarding to the SQL owner.",
+            "",
+            "forward",
+        ),
+    ):
+        if message in (text, text + hint):
+            details.append(label)
+            break
+    status = payload.get("transaction_status")
+    if status in ("idle", "in_transaction", "failed"):
+        details.append(f"transaction={status}")
+    elapsed = getattr(response, "elapsed", None)
+    if isinstance(elapsed, timedelta) and elapsed >= timedelta(0):
+        details.append(f"elapsed_ms={elapsed // timedelta(milliseconds=1)}")
+    # These local Debug markers may also belong to concurrent work. Never
+    # disclose raw response text, identifiers, statements or log lines.
+    marker = re.compile(
+        rb"(?m)^(?:warning: )?managed_read_failure "
+        rb"stage=(capture|confirm|native|owner|page|admission|endpoint) "
+        rb"class=(Canceled|Cancelled|QueryCanceled|DeadlineExceeded|Timeout)\r?\n"
+    )
+    seen = {
+        match
+        for block in _recent_log_blocks(positions)
+        for match in marker.findall(block)
+    }
+    for stage, error in sorted(seen)[:3]:
+        details.append(f"observed={stage.decode('ascii')}/{error.decode('ascii')}")
+    return f" ({', '.join(details)})" if details else ""
+
+
 class _StatementFailure(AssertionError):
     """Keep SQL, credentials and response bodies out of diagnostics."""
 
@@ -152,6 +201,8 @@ class _StatementFailure(AssertionError):
             and _initial_read_refusal(payload)
         )
         detail = ""
+        if code == "57014":
+            detail = _cancellation_detail(response, payload, positions)
         if code == "XX000" and (cause := _execution_errors(positions)):
             detail = f" ({cause})"
         if code == "53300":

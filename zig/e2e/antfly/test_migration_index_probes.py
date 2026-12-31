@@ -20,6 +20,7 @@ import json
 import struct
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -574,6 +575,38 @@ def test_voter_sql_diagnostic_only_discloses_recognized_categories(message, cate
     assert str(failure) == f"document capture HTTP 409 SQLSTATE 55000{detail}"
 
 
+def test_voter_cancellation_reports_only_new_complete_stage_markers(tmp_path):
+    from retained_statement_qualification import _StatementFailure, _log_positions
+
+    log = tmp_path / "log"
+    log.write_bytes(b"warning: managed_read_failure stage=owner class=Timeout\n")
+    start = tuple(_log_positions([log]))
+    with log.open("ab") as stream:
+        stream.write(b"warning: managed_read_failure stage=endpoint class=Timeout\n")
+        stream.write(b"managed_read_failure stage=admission class=DeadlineExceeded\r\n")
+        stream.write(b"managed_read_failure stage=private class=Timeout\n")
+        stream.write(b"managed_read_failure stage=page class=Private\n")
+        stream.write(b"query=managed_read_failure stage=page class=Canceled\n")
+        stream.write(b"managed_read_failure stage=owner class=Timeout sql=private\n")
+        stream.write(b"managed_read_failure stage=owner class=Timeout")
+    response = SimpleNamespace(
+        status_code=400,
+        elapsed=timedelta(milliseconds=5123),
+        json=lambda: {
+            "code": "57014",
+            "message": "The SQL operation was canceled or its deadline expired. private",
+            "transaction_status": "private",
+            "retryable": True,
+        },
+    )
+    failure = _StatementFailure("document", "capture", response, start)
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "document capture HTTP 400 SQLSTATE 57014 (elapsed_ms=5123, "
+        "observed=admission/DeadlineExceeded, observed=endpoint/Timeout)"
+    )
+
+
 @pytest.mark.parametrize(
     "message,category",
     [
@@ -848,6 +881,7 @@ def test_voter_initial_capture_retry_ends_before_transition(
         "lost_cut",
         "stale_receiver",
         "leaked_cut",
+        "released_canceled",
         "closed",
         "restart",
         "budget",
@@ -912,6 +946,15 @@ def test_retained_voter_statement_preserves_one_cut_and_releases_it(
                 return reply(**active)
             if "ROLLBACK" in calls:
                 calls.append("released")
+                if fault == "released_canceled":
+                    return reply(
+                        400,
+                        code="57014",
+                        message="The SQL operation was canceled or its deadline expired. "
+                        "Reduce the operation's work or choose a suitable deadline.",
+                        retryable=True,
+                        **idle,
+                    )
                 image = old if fault == "leaked_cut" else new
                 status = idle
             elif "fresh" in calls:
@@ -985,6 +1028,12 @@ def test_retained_voter_statement_preserves_one_cut_and_releases_it(
             ]
         if fault == "restart":
             assert str(failed.value) == f"{mode} retained HTTP 409 SQLSTATE 40001"
+        if fault == "released_canceled":
+            assert str(failed.value) == (
+                f"{mode} released HTTP 400 SQLSTATE 57014 (operation, transaction=idle)"
+            )
+            assert calls[-5:] == ["fresh", "pinned", "ROLLBACK", "released", "close"]
+            assert calls.count("released") == 1
     else:
         run()
         observed = evidence.observations[step]
