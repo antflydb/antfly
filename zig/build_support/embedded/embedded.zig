@@ -667,6 +667,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi inline resolver ownership",
         "capi retired resolver identities",
         "capi query retry errors",
+        "field rekey cancellation accepts a cleanup deadline without a copy window",
         "managed SQL parameter and capability errors",
         "embedded SQL work and result limits",
         "capi Cypher authority",

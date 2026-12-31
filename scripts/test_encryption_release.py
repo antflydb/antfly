@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import shlex
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -112,6 +113,48 @@ def test_activation_checks_distinguish_the_proof_job_from_component_overlap():
         gate.engine_checks(
             (complete + ordinary.replace("OK", "SKIP") + summary).splitlines()
         )
+
+
+def test_release_requires_named_engine_results_in_the_statement_ladder():
+    # Compare the arguments that must pass, not incidental mentions in help,
+    # filters or a separate build. A selected executable can still skip a case.
+    script = Path(__file__).with_name("ci") / "zig-statement-ladder.sh"
+    ladder = script.read_text().replace("\\\n", " ")
+    release = ladder.split("release_checks+=(", 1)[1].split("\n    )", 1)[0]
+
+    def assertions(log):
+        prefix = f'require_tests_passed "$reports/{log}.log" '
+        (args,) = [
+            line.strip().removeprefix(prefix)
+            for line in ladder.splitlines()
+            if line.strip().startswith(prefix)
+        ]
+        return args
+
+    component = assertions("component")
+    expansion = '${release_checks[@]+"${release_checks[@]}"}'
+    assert component.count(expansion) == 1
+    names = shlex.split(component.replace(expansion, release))
+    # The release log includes the independent CLI and Raft recovery runs.
+    combined = next(
+        line
+        for line in ladder.splitlines()
+        if line.strip().startswith('cat "$reports/cli.log"')
+        and line.endswith('>> "$reports/component.log"')
+    )
+    for log in ("cli", "recovery"):
+        assert f'"$reports/{log}.log"' in combined
+        names.extend(shlex.split(assertions(log)))
+    required = (
+        *migration.PROOF_TESTS.values(),
+        *migration.READER_TESTS.values(),
+        *migration.STORAGE_TESTS,
+        *migration.AUTHORIZATION_TESTS,
+    )
+    assert len(required) == len(set(required))
+    assert {
+        name: names.count(name) for name in required if names.count(name) != 1
+    } == {}
 
 
 def test_private_projection_order_requires_the_planner_target_in_ci_and_release():

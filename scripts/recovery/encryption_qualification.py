@@ -86,6 +86,15 @@ PROOF_TESTS = {
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen",
+    "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn",
+    "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt",
+    "relational index publication hybrid proof policy follows the accepted delivery through completion",
+    "schema validation publication durable ledger atomic ACKs decisions evidence and cold recovery",
+    "schema validation publication fences new admission but preserves exact replay after SQL command expiry",
+    "native index owner adapter executes fresh permission stages and recovers reserved LSM receipts after restart",
+    "catalog maintenance bounds reconciliation to committed initial placements under one assignment and deadline",
+    "db dense index can reference existing whole-doc embedding enrichment",
     "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges",
     "file snapshot admission preserves unowned staging files and their quota on failed opens",
     "file snapshot store rejects replaced protected artifacts through chunk commit and retry",
@@ -138,6 +147,11 @@ STORAGE_TESTS = (
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
+    "provisioned routed searches check cancellation and lookup timeout even without a standby gate",
+    "provisioned routed searches and document reads preserve standby authority through handoff",
+    "provisioned routed searches stop streaming document scans at standby revocation",
+    "managed relational range stream budgets predicate bytes and the complete encoded open",
+    "owner descriptor admission blocks same-root publication until encrypted cursors close",
     "SQL prepared native retirement resumes a lost rollback only for the sealed command",
     "distributed txn private COMMIT interrupted rejection retains the sealed purpose for cold recovery",
     "metadata raft apply store statement frontier caches only an exact pinned preparation",

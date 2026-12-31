@@ -68,13 +68,29 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=compiled timeline owner"
         "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply"
+        "-Dstorage-owner-source-test-filter=native index owner adapter executes fresh permission stages"
         "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
     targets+=(antfly-api-table-read-test antfly-sql-command-producer-test
         antfly-backup-stream-test backup-preflight-test lite-cmd-test)
     targets+=(functions-test antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
     targets+=(antfly-metadata-scope-retirement-test antfly-row-filter-test antfly-managed-raft-proof-test antfly-storage-db-enrichment-test)
+    targets+=(antfly-index-proof-recovery-test antfly-metadata-proof-policy-test antfly-schema-validation-publication-test antfly-catalog-contract-test)
     targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
     release_checks+=(
+        "managed relational range stream budgets predicate bytes and the complete encoded open"
+        "owner descriptor admission blocks same-root publication until encrypted cursors close"
+        "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen"
+        "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn"
+        "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt"
+        "relational index publication hybrid proof policy follows the accepted delivery through completion"
+        "schema validation publication durable ledger atomic ACKs decisions evidence and cold recovery"
+        "schema validation publication fences new admission but preserves exact replay after SQL command expiry"
+        "native index owner adapter executes fresh permission stages and recovers reserved LSM receipts after restart"
+        "catalog maintenance bounds reconciliation to committed initial placements under one assignment and deadline"
+        "db dense index can reference existing whole-doc embedding enrichment"
+        "provisioned routed searches check cancellation and lookup timeout even without a standby gate"
+        "provisioned routed searches and document reads preserve standby authority through handoff"
+        "provisioned routed searches stop streaming document scans at standby revocation"
         "distributed txn private COMMIT interrupted rejection retains the sealed purpose for cold recovery"
         "metadata raft apply store statement frontier caches only an exact pinned preparation"
         "native reporter enrollment requires an independent physical binding and survives a crash before registration"
