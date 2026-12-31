@@ -139906,68 +139906,91 @@ test "db leased enrichment worker materializes chunk artifacts with durable lsm 
 }
 
 test "db shared embedding enrichment feeds multiple dense indexes" {
+    try checkSharedEmbedding(.{}, false);
+}
+
+test "db shared embedding enrichment feeds multiple dense indexes with durable lsm primary backend" {
+    try checkSharedEmbedding(.{ .primary_backend = .{ .lsm = .{ .flush_threshold = 1 } } }, false);
+}
+
+test "db shared embedding enrichment serves both protected indexes after a cold open" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ring = try testStorageKeyring(tmp.dir);
+    defer std.testing.allocator.free(ring.path);
+    var options = OpenOptions{};
+    options.primary_backend.lsm.directory_key = .{
+        .io = std.testing.io,
+        .provider = ring.provider(),
+        .owner = "shared-embedding",
+        .index_format = .graph,
+        .cipher = .aes256_gcm,
+    };
+    try checkSharedEmbedding(options, true);
+}
+
+fn checkSharedEmbedding(options: OpenOptions, reopen: bool) !void {
     const alloc = std.testing.allocator;
-
-    var path_tmp = try TestDirectory.init("db");
-    defer path_tmp.cleanup();
-    const path = path_tmp.path().ptr;
-    defer cleanupTempDir(path);
-
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path();
     var deterministic = embedder_mod.DeterministicDenseEmbedder{};
-    var db = try DB.open(alloc, std.mem.span(path), .{
-        .enrichment = .{
-            .owner_id = "worker-a",
-            .dense_embedder = deterministic.interface(),
-        },
-    });
-    defer db.close();
-
-    const shared_cfg = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"shared_dense_v1\"}}";
-    try db.addIndex(.{
-        .name = "dv_a",
-        .kind = .dense_vector,
-        .config_json = shared_cfg,
-    });
-    try db.addIndex(.{
-        .name = "dv_b",
-        .kind = .dense_vector,
-        .config_json = shared_cfg,
-    });
-
-    try db.batch(.{
-        .writes = &.{
-            .{ .key = "doc:a", .value = "{\"body\":\"shared embedding text\"}" },
-        },
-        .sync_level = .write,
-    });
-
-    try db.enrichment_runtime.?.waitForApplied(1);
-    try waitForDerivedReplayTarget(&db);
-
-    const shared_artifact_key = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, "doc:a", "shared_dense_v1");
-    defer alloc.free(shared_artifact_key);
-    const artifacts = try db.core.store.scanPrefix(alloc, shared_artifact_key);
-    defer docstore_mod.DocStore.freeResults(alloc, artifacts);
-    try std.testing.expectEqual(@as(usize, 1), artifacts.len);
-
     const query_vec = try deterministic.interface().embedDense(alloc, "", "shared embedding text", 3);
     defer alloc.free(query_vec);
 
-    var result_a = try db.search(alloc, .{
-        .index_name = "dv_a",
-        .dense = .{ .vector = query_vec, .k = 1 },
-    });
-    defer result_a.deinit();
-    try std.testing.expectEqual(@as(u32, 1), result_a.total_hits);
-    try std.testing.expectEqualStrings("doc:a", result_a.hits[0].id);
+    {
+        var setup = options;
+        setup.enrichment = .{ .owner_id = "worker-a", .dense_embedder = deterministic.interface() };
+        var db = try DB.open(alloc, path, setup);
+        defer db.close();
+        const shared_cfg =
+            \\{"field":"embedding","dims":3,"generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"shared_dense_v1"}}
+        ;
+        for ([_][]const u8{ "dv_a", "dv_b" }) |name| {
+            try db.addIndex(.{ .name = name, .kind = .dense_vector, .config_json = shared_cfg });
+        }
+        try db.batch(.{
+            .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"shared embedding text\"}" }},
+            .sync_level = .write,
+        });
+        try db.enrichment_runtime.?.waitForApplied(1);
+        try waitForDerivedReplayTarget(&db);
+        // A durable replay cursor can precede the immutable ANN publication.
+        // Join the publisher once at the observed cut, without retrying reads.
+        try db.waitForVectorPublication(db.core.nextDerivedSequence(), .{}, .{
+            .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_s,
+        });
+        try expectSharedEmbedding(&db, query_vec);
+    }
+    if (reopen) {
+        // No provider or replay worker may recreate missing projections.
+        var cold = options;
+        cold.open_mode = .query_readonly;
+        cold.start_index_workers = false;
+        cold.start_optional_runtimes = false;
+        var reader = try DB.open(alloc, path, cold);
+        defer reader.close();
+        try std.testing.expect(reader.core.primary_store_owner.storageMount().indexes().owner() != null);
+        try expectSharedEmbedding(&reader, query_vec);
+    }
+}
 
-    var result_b = try db.search(alloc, .{
-        .index_name = "dv_b",
-        .dense = .{ .vector = query_vec, .k = 1 },
-    });
-    defer result_b.deinit();
-    try std.testing.expectEqual(@as(u32, 1), result_b.total_hits);
-    try std.testing.expectEqualStrings("doc:a", result_b.hits[0].id);
+fn expectSharedEmbedding(db: *DB, query_vec: []const f32) !void {
+    const alloc = std.testing.allocator;
+    const key = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, "doc:a", "shared_dense_v1");
+    defer alloc.free(key);
+    const artifacts = try db.core.store.scanPrefix(alloc, key);
+    defer docstore_mod.DocStore.freeResults(alloc, artifacts);
+    try std.testing.expectEqual(@as(usize, 1), artifacts.len);
+    for ([_][]const u8{ "dv_a", "dv_b" }) |name| {
+        var result = try db.search(alloc, .{
+            .index_name = name,
+            .dense = .{ .vector = query_vec, .k = 1 },
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+        try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
+    }
 }
 
 test "db shared enrichment failure parks repair debt for every consumer" {
@@ -142344,72 +142367,6 @@ test "db enrichment repair never clears a newer failure revision" {
     try std.testing.expectEqual(@as(usize, 1), current.len);
     try std.testing.expectEqual(@as(u64, 11), current[0].sequence);
     try std.testing.expectEqualStrings("ProviderUnavailable", current[0].generation_error);
-}
-
-test "db shared embedding enrichment feeds multiple dense indexes with durable lsm primary backend" {
-    const alloc = std.testing.allocator;
-
-    var path_tmp = try TestDirectory.init("db");
-    defer path_tmp.cleanup();
-    const path = path_tmp.path().ptr;
-    defer cleanupTempDir(path);
-
-    var deterministic = embedder_mod.DeterministicDenseEmbedder{};
-    var db = try DB.open(alloc, std.mem.span(path), .{
-        .primary_backend = .{ .lsm = .{ .flush_threshold = 1 } },
-        .enrichment = .{
-            .owner_id = "worker-a",
-            .dense_embedder = deterministic.interface(),
-        },
-    });
-    defer db.close();
-
-    const shared_cfg = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"shared_dense_v1\"}}";
-    try db.addIndex(.{
-        .name = "dv_a",
-        .kind = .dense_vector,
-        .config_json = shared_cfg,
-    });
-    try db.addIndex(.{
-        .name = "dv_b",
-        .kind = .dense_vector,
-        .config_json = shared_cfg,
-    });
-
-    try db.batch(.{
-        .writes = &.{
-            .{ .key = "doc:a", .value = "{\"body\":\"shared embedding text\"}" },
-        },
-        .sync_level = .write,
-    });
-
-    try db.enrichment_runtime.?.waitForApplied(1);
-    try waitForDerivedReplayTarget(&db);
-
-    const shared_artifact_key = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, "doc:a", "shared_dense_v1");
-    defer alloc.free(shared_artifact_key);
-    const artifacts = try db.core.store.scanPrefix(alloc, shared_artifact_key);
-    defer docstore_mod.DocStore.freeResults(alloc, artifacts);
-    try std.testing.expectEqual(@as(usize, 1), artifacts.len);
-
-    const query_vec = try deterministic.interface().embedDense(alloc, "", "shared embedding text", 3);
-    defer alloc.free(query_vec);
-
-    var result_a = try db.search(alloc, .{
-        .index_name = "dv_a",
-        .dense = .{ .vector = query_vec, .k = 1 },
-    });
-    defer result_a.deinit();
-    try std.testing.expectEqual(@as(u32, 1), result_a.total_hits);
-    try std.testing.expectEqualStrings("doc:a", result_a.hits[0].id);
-
-    var result_b = try db.search(alloc, .{
-        .index_name = "dv_b",
-        .dense = .{ .vector = query_vec, .k = 1 },
-    });
-    defer result_b.deinit();
-    try std.testing.expectEqual(@as(u32, 1), result_b.total_hits);
-    try std.testing.expectEqualStrings("doc:a", result_b.hits[0].id);
 }
 
 test "db addEnrichment supports explicit shared definitions" {
@@ -145993,8 +145950,9 @@ test "db async replay truncation retains durable enrichment debt" {
     const target_sequence = db.core.nextDerivedSequence();
     try std.testing.expect(target_sequence > first_sequence);
 
-    // Model a provider failure after the first durable enrichment checkpoint
-    // while the managed-index executor has already reached the replay tail.
+    // The fixture has no index worker. Persist both consumer cursors so the
+    // owner observes a stalled index first and then only enrichment debt.
+    try apply_state.saveAppliedSequence(db.core.store, "dv_v1", 0);
     try enrichment_state.saveAppliedSequence(
         db.core.store,
         enrichment_runtime_mod.scope_name,
@@ -146010,15 +145968,24 @@ test "db async replay truncation retains durable enrichment debt" {
     // service directly to exercise the clamp's effect on what actually
     // survives.
     try truncateReplaySequenceAsync(db.async_context, target_sequence);
-    _ = try db.core.store.serviceRetirement(alloc, true, .{});
-
-    const retained = try replay_stream_mod.iterateFrom(alloc, db.core.store, 1);
-    defer {
-        for (retained) |*entry| entry.deinit(alloc);
-        alloc.free(retained);
-    }
-    try std.testing.expectEqual(@as(usize, 1), retained.len);
-    try std.testing.expectEqual(target_sequence, retained[0].sequence);
+    const Check = struct {
+        fn remaining(a: Allocator, database: *DB, sequences: []const u64) !void {
+            _ = try database.core.store.serviceRetirement(a, true, .{});
+            const entries = try replay_stream_mod.iterateFrom(a, database.core.store, 1);
+            defer {
+                for (entries) |*entry| entry.deinit(a);
+                a.free(entries);
+            }
+            try std.testing.expectEqual(sequences.len, entries.len);
+            for (entries, sequences) |entry, sequence| try std.testing.expectEqual(sequence, entry.sequence);
+        }
+    };
+    try Check.remaining(alloc, &db, &.{ first_sequence, target_sequence });
+    try apply_state.saveAppliedSequence(db.core.store, "dv_v1", target_sequence);
+    try Check.remaining(alloc, &db, &.{target_sequence});
+    try enrichment_state.saveAppliedSequence(db.core.store, enrichment_runtime_mod.scope_name, target_sequence);
+    try truncateReplaySequenceAsync(db.async_context, target_sequence);
+    try Check.remaining(alloc, &db, &.{});
 }
 
 test "db restart after provider failure resumes enrichment from retained async replay" {
