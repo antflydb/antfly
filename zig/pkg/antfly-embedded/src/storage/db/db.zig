@@ -139924,7 +139924,8 @@ test "db shared embedding enrichment serves both protected indexes after a cold 
         .provider = ring.provider(),
         .owner = "shared-embedding",
         .index_format = .graph,
-        .cipher = .aes256_gcm,
+        .minimum_index_format = .graph,
+        .required_wal_cipher = .aes256_gcm,
     };
     try checkSharedEmbedding(options, true);
 }
