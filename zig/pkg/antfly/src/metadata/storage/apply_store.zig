@@ -19749,7 +19749,9 @@ const statement_cover_issuers = [_]StatementCoverIssuer{
     .{ .placement = .{ .node = 22, .store = 23, .replica = 25, .version = 1, .root = 27 }, .seed = 29 },
 };
 
-fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarnation: [32]u8, table: metadata.TableRecord, issuers: []const StatementCoverIssuer, records: []const metadata.RangeRecord) !void {
+const StatementCoverBackend = enum { raft, quepaxa };
+
+fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarnation: [32]u8, table: metadata.TableRecord, backend: StatementCoverBackend, issuers: []const StatementCoverIssuer, records: []const metadata.RangeRecord) !?statement_activation.QuePaxaConfig {
     if (!@import("builtin").is_test) @compileError("statement cover fixtures are test-only");
     var store = try ApplyStore.init(a, .{ .root_dir = root });
     defer store.deinit();
@@ -19766,11 +19768,16 @@ fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarn
     }, .{});
     defer a.free(floor);
     try txn.put(try ApplyStore.topologyActivationKeyForGroup(&key_buf, group), floor);
-    for (issuers) |issuer| {
+    if (issuers.len == 0 or issuers.len > statement_cover_issuers.len) return error.InvalidInitialPlacement;
+    var members: [statement_cover_issuers.len]initial_placement.Genesis.Member = undefined;
+    var nodes: [statement_cover_issuers.len]u64 = undefined;
+    for (issuers, 0..) |issuer, slot| {
         const place = issuer.placement;
         var pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(issuer.seed));
         defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
         const public = pair.public_key.toBytes();
+        nodes[slot] = place.node;
+        members[slot] = .{ .node_id = place.node, .store_id = place.store, .root_incarnation = place.root, .root_public_key = public };
         _ = try store.writeStoreComponentsTxn(&txn, group, place.store, .{ .node_id = place.node, .store_id = place.store, .reporter_incarnation = place.node + 2, .replica_root_incarnation = place.root, .replica_root_public_key = public, .live = true, .role = "data" }, false, null, null);
         const enrollment = try @import("../consensus_proof_fixture.zig").hybridEnrollment(a, incarnation, place.node, place.store, .{
             .root_incarnation = place.root,
@@ -19780,12 +19787,36 @@ fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarn
         defer a.free(enrollment);
         try store.applyStoreRootEnrollmentTxn(&txn, group, enrollment);
     }
+    const roster = nodes[0..issuers.len];
+    const mounted = backend == .quepaxa;
+    const config = if (mounted) try statement_activation.QuePaxaConfig.init(1, try @import("../../replication/quepaxa_table_identity.zig").routed(group, incarnation, table.table_id, table.name), roster) else null;
     for (records, 0..) |row, i| {
-        const place = issuers[i % issuers.len].placement;
-        const intent = try encodePlacementIntent(a, .{ .record = .{ .group_id = row.group_id, .local_node_id = place.node, .replica_id = place.replica, .metadata_version = place.version }, .store_id = place.store, .peer_node_ids = &.{place.node} });
-        defer a.free(intent);
-        try txn.put(try placementKeyForGroup(&key_buf, group, row.group_id, place.node), intent);
-        try store.writePlacementVersionFenceTxn(&txn, group, row.group_id, place.node, place.version);
+        // Each QuePaxa placement and its original three-voter genesis
+        // must agree on replica ordinals, root enrollments and roster.
+        if (mounted) {
+            const genesis: initial_placement.Genesis = .{ .table_id = table.table_id, .group_id = row.group_id, .members = members[0..issuers.len] };
+            const bytes = try std.json.Stringify.valueAlloc(a, genesis, .{});
+            defer a.free(bytes);
+            try txn.put(try placementGenesisKeyForGroup(&key_buf, group, row.group_id), bytes);
+        }
+        for (issuers, 0..) |issuer, slot| {
+            if (!mounted and slot != i % issuers.len) continue;
+            const place = issuer.placement;
+            const intent = try encodePlacementIntent(a, .{
+                .record = .{
+                    .group_id = row.group_id,
+                    .local_node_id = place.node,
+                    .replica_id = if (mounted) slot + 1 else place.replica,
+                    .metadata_version = place.version,
+                    .bootstrap_mode = if (mounted) .quepaxa_genesis else .empty,
+                },
+                .store_id = place.store,
+                .peer_node_ids = if (mounted) roster else &.{place.node},
+            });
+            defer a.free(intent);
+            try txn.put(try placementKeyForGroup(&key_buf, group, row.group_id, place.node), intent);
+            try store.writePlacementVersionFenceTxn(&txn, group, row.group_id, place.node, place.version);
+        }
     }
     var fence: TableTransitionFence = .{ .generation = 5 };
     var buf: [192]u8 = undefined;
@@ -19806,17 +19837,26 @@ fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarn
     try store.applyStatementTimelineTxn(&txn, group, "{}", false);
     try txn.commit();
     open = false;
+    return config;
 }
 
 test "metadata raft apply store statement frontier resumes a paged hybrid activation after a cold checkpoint" {
-    try qualifyPagedActivation(statement_evidence.per_page + 1);
+    try qualifyPagedActivation(.raft, statement_evidence.per_page + 1);
+}
+
+test "metadata raft apply store statement frontier resumes a QuePaxa prefix cover after a cold checkpoint" {
+    try qualifyPagedActivation(.quepaxa, statement_evidence.per_page + 1);
 }
 
 test "statement hybrid scale authenticates 4096 placements across a cold checkpoint" {
-    try qualifyPagedActivation(statement_evidence.max_ranges);
+    try qualifyPagedActivation(.raft, statement_evidence.max_ranges);
 }
 
-fn qualifyPagedActivation(count: usize) !void {
+test "statement hybrid scale authenticates 4096 placements across a cold QuePaxa checkpoint" {
+    try qualifyPagedActivation(.quepaxa, statement_evidence.max_ranges);
+}
+
+fn qualifyPagedActivation(backend: StatementCoverBackend, count: usize) !void {
     const a = std.testing.allocator;
     const t = std.testing;
     try t.expect(count > statement_evidence.per_page and count <= statement_evidence.max_ranges);
@@ -19844,7 +19884,7 @@ fn qualifyPagedActivation(count: usize) !void {
         record.* = .{ .table_id = 9, .group_id = id.*, .start_key = if (i == 0) "" else &bounds[i - 1], .end_key = if (i + 1 == count) null else &bounds[i] };
     }
     const issuers = &statement_cover_issuers;
-    try seedStatementCover(a, root, group, incarnation, table, issuers, records);
+    const config = try seedStatementCover(a, root, group, incarnation, table, backend, issuers, records);
     var leader = try ApplyStore.init(a, .{ .root_dir = root });
     defer leader.deinit();
     const ranges = try a.alloc(migration.Base.Range, count);
@@ -19861,7 +19901,9 @@ fn qualifyPagedActivation(count: usize) !void {
             .bounds = range.bounds,
             .primary_root = range.group + 100,
             .placement = issuers[i % issuers.len].placement,
+            .quepaxa = config,
         };
+        if (config != null) owner.placement.replica = i % issuers.len + 1;
     }
     const intent = migration.Intent{ .incarnation = incarnation, .table = 9, .metadata_group = group, .generation = base.generation, .definition = base.definition, .ranges = owners, .baseline = 6 };
     const prepare = try std.json.Stringify.valueAlloc(a, intent, .{});
@@ -19905,17 +19947,26 @@ fn qualifyPagedActivation(count: usize) !void {
     defer a.free(by_range);
     const installed = try a.alloc(visibility.InstalledBaseline, count);
     defer a.free(installed);
+    const prefixes = if (config != null) try a.alloc(migration.QuePaxaPrefix, count) else null;
+    defer if (prefixes) |cuts| a.free(cuts);
     const instant = @FieldType(visibility.Progress, "closed").tick(intent.baseline);
     for (owners, installed, 0..) |owner, *receipt_item, i| {
         by_range[i] = &signers[i % signers.len];
         const binding = visibility.Binding{ .root = owner.primary_root, .namespace = .{ .table_id = 9, .shard_id = owner.shard, .range_id = owner.range } };
-        const progress = visibility.Progress{ .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = binding.domain().? }, .position = .{ .term = 4, .index = 6 + i }, .closed = instant, .last = instant };
+        const progress = visibility.Progress{ .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = binding.domain().? }, .position = .{ .term = if (config) |c| c.epoch else 4, .index = 6 + i }, .closed = instant, .last = instant };
         receipt_item.* = .{ .binding = binding, .progress = progress };
+        if (prefixes) |cuts| cuts[i] = .{ .config = config.?, .index = progress.position.index, .hash = owner.bounds };
     }
     try t.expectError(error.InvalidTableTransitionFence, migration.Ack.signCover(a, intent, installed[1..], &signers[0]));
-    try t.expectError(error.InvalidTimelineBaseline, migration.Ack.signCover(a, intent, installed, &signers[1]));
-    try t.expectError(error.InvalidTableTransitionFence, migration.Ack.signCoverFixture(a, intent, installed, by_range[1..]));
-    const replies = try migration.Ack.signCoverFixture(a, intent, installed, by_range);
+    if (prefixes) |cuts| {
+        try t.expectError(error.InvalidTimelineOwner, migration.Ack.signCover(a, intent, installed, &signers[0]));
+        try t.expectError(error.InvalidTableTransitionFence, migration.Ack.signCoverFixture(a, intent, installed, by_range, cuts[1..]));
+        cuts[0].index += 1;
+        try t.expectError(error.InvalidTimelinePosition, migration.Ack.signCoverFixture(a, intent, installed, by_range, cuts));
+        cuts[0].index -= 1;
+    } else try t.expectError(error.InvalidTimelineBaseline, migration.Ack.signCover(a, intent, installed, &signers[1]));
+    try t.expectError(error.InvalidTableTransitionFence, migration.Ack.signCoverFixture(a, intent, installed, by_range[1..], prefixes));
+    const replies = try migration.Ack.signCoverFixture(a, intent, installed, by_range, prefixes);
     defer a.free(replies);
     const encoded = try (migration.Activation{ .intent = intent, .acknowledgments = replies }).encode(a);
     defer a.free(encoded);
@@ -19952,7 +20003,8 @@ fn qualifyPagedActivation(count: usize) !void {
     defer replica.deinit();
     try t.expect(try replica.snapshotBuilder().installSnapshot(a, group, 7, snapshot));
     if (count == statement_evidence.max_ranges) {
-        std.debug.print("paged activation ranges={d} pages={d} largest_page_bytes={d} compact_bytes={d} partial_snapshot_bytes={d} issuers={d} prepare_wire_bytes={d} page_wire_bytes={d} activation_wire_bytes={d}\n", .{
+        std.debug.print("paged activation backend={s} ranges={d} pages={d} largest_page_bytes={d} compact_bytes={d} partial_snapshot_bytes={d} issuers={d} prepare_wire_bytes={d} page_wire_bytes={d} activation_wire_bytes={d}\n", .{
+            @tagName(backend),
             count,
             statement_evidence.max_pages,
             first.len,
@@ -20004,6 +20056,18 @@ fn qualifyPagedActivation(count: usize) !void {
         const digest = try intent.digest(a);
         try cmd.acknowledgments[tail - 1].verifyPlacement(digest, owners[tail - 1], before);
         try cmd.acknowledgments[tail].verifyPlacement(digest, owners[tail], after);
+        if (prefixes) |cuts| {
+            // Replaying a different cut on the same enrolled voter must
+            // not complete the restored tail, even at an identical index.
+            const ack = cmd.acknowledgments[tail];
+            try ack.verifyPrefix(digest, owners[tail], after, cuts[tail]);
+            var changed = cuts[tail];
+            changed.hash[0] ^= 1;
+            try t.expectError(error.InvalidTimelinePosition, ack.verifyPrefix(digest, owners[tail], after, changed));
+            var altered = ack;
+            altered.quepaxa = changed;
+            try t.expectError(error.InvalidTimelineBaseline, altered.verifyPlacement(digest, owners[tail], after));
+        }
         try t.expectError(error.InvalidTimelineBaseline, cmd.acknowledgments[tail].verifyPlacement(digest, owners[tail], .{ .classical = after.classical, .pq_id = before.pq_id }));
         try t.expectError(error.InvalidTimelineBaseline, cmd.acknowledgments[tail - 1].verifyPlacement(digest, owners[tail - 1], .{ .classical = after.classical, .pq_id = before.pq_id }));
     }
@@ -20033,7 +20097,7 @@ fn checkStatementColdOpen(marked: bool) !void {
         .{ .group = 302, .shard = 302, .range = 302, .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("m", "") },
     };
     const table: metadata.TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{}", .requires_statement_timeline = marked };
-    try seedStatementCover(a, root, group, incarnation, table, statement_cover_issuers[0..1], &[_]metadata.RangeRecord{
+    _ = try seedStatementCover(a, root, group, incarnation, table, .raft, statement_cover_issuers[0..1], &[_]metadata.RangeRecord{
         .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m", .doc_identity_shard_id = 12, .doc_identity_range_id = 21 },
         .{ .table_id = 9, .group_id = 302, .start_key = "m" },
     });

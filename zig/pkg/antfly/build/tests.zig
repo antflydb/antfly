@@ -3839,7 +3839,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const statement_scale_run = addFilteredTestRunArtifact(b, statement_scale_tests);
     statement_scale_run.addArg("--require-no-skips");
-    b.step("antfly-statement-proof-scale-test", "Verify 4096 real hybrid statement proofs across checkpoint and retry")
+    b.step("antfly-statement-proof-scale-test", "Verify 4096 Raft and QuePaxa hybrid statement proofs per backend across checkpoint and retry")
         .dependOn(&statement_scale_run.step);
 
     const resolver_namespace_tests = b.addTest(.{
@@ -9339,7 +9339,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db ordered timeline merge ",
             "ordered artifact inventory authored ",
             "db ordered timeline grouped ",
-            "db ordered timeline SQL range activation",
+            "db ordered timeline SQL ",
+            "statement lock denials ",
             "db ordered timeline client receipts",
             "db standalone client receipt",
             "storage.hot_standby client receipt",

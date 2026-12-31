@@ -2336,25 +2336,26 @@ pub const Ack = struct {
     /// the immutable cover once. Each receipt still checks its own owner,
     /// position and binding, and receives an independent hybrid signature.
     pub fn signCover(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signer: *const StatementSigner) ![]Ack {
-        return signCoverUsing(a, intent, installed, &.{signer});
+        return signCoverUsing(a, intent, installed, &.{signer}, null);
     }
 
     /// Simulate independent installers in one process without hashing the
     /// entire preparation once per range. Only tests possess multiple roots.
-    pub fn signCoverFixture(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner) ![]Ack {
+    pub fn signCoverFixture(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner, prefixes: ?[]const QuePaxaPrefix) ![]Ack {
         if (!@import("builtin").is_test) @compileError("multiple statement signers are test-only");
         if (signers.len != installed.len) return error.InvalidTableTransitionFence;
-        return signCoverUsing(a, intent, installed, signers);
+        return signCoverUsing(a, intent, installed, signers, prefixes);
     }
 
-    fn signCoverUsing(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner) ![]Ack {
+    fn signCoverUsing(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner, prefixes: ?[]const QuePaxaPrefix) ![]Ack {
+        if (prefixes) |cuts| if (cuts.len != installed.len) return error.InvalidTableTransitionFence;
         if (installed.len != intent.ranges.len) return error.InvalidTableTransitionFence;
         const challenge = try intent.digest(a);
         const replies = try a.alloc(Ack, installed.len);
         errdefer a.free(replies);
         for (installed, replies, 0..) |baseline, *reply, i| {
             const signer = signers[if (signers.len == 1) 0 else i];
-            reply.* = try signChecked(challenge, intent, i, baseline, signer, null);
+            reply.* = try signChecked(challenge, intent, i, baseline, signer, if (prefixes) |cuts| cuts[i] else null);
         }
         return replies;
     }
