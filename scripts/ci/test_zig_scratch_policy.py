@@ -1489,6 +1489,8 @@ class HybridProofPolicy(unittest.TestCase):
                 ("issue", "ConsensusProof", 4, 1),
             ],
             meta + "storage/apply_store.zig": [
+                # Cold reissue across the last restored and first resumed page.
+                ("qualifyPagedActivation", "Ack", 5, 1),
                 ("checkStatementColdOpen", "OwnerProof", 7, 1),
                 ("checkStatementColdOpen", "Ack", 5, 3),
                 ("checkStatementColdOpen", "Frozen", 7, 2),
@@ -3178,6 +3180,47 @@ class HybridProofPolicy(unittest.TestCase):
             f"if({digest})returnerror.InvalidTimelineOwner;returnwitness;",
             function_flow(seal, "requireWitness"),
         )
+
+    def test_paged_statement_recovery_uses_ordered_encrypted_catalogs(self):
+        root = ROOT / "antfly/src/metadata/storage"
+        source = (root / "apply_store.zig").read_text()
+        fixture = (root / "statement_cover_fixture.zig").read_text()
+        # Both the 65- and 4,096-range workloads exercise the same adapter.
+        for backend in ("raft", "quepaxa"):
+            for size in ("max_ranges", "per_page + 1"):
+                self.assertIn(
+                    f"try qualifyPagedActivation(.{backend}, statement_evidence.{size});",
+                    source,
+                )
+        run = function_flow(source, "qualifyPagedActivation")
+        self.assertNotIn("applyStandaloneCommand(", run)
+        self.assertNotIn(".installSnapshot(", run)
+        self.assertEqual(run.count("statement_cover.protectedStore("), 2)
+        self.assertIn("statement_cover.Log{.backend=backend,.group=group}", run)
+        self.assertLess(run.index("log.checkpoint(&leader)"), run.index("log.recover("))
+        self.assertLess(
+            run.index("log.recover("),
+            run.index("replica.getStatementPreparationWithBudget("),
+        )
+        self.assertLess(
+            run.index("log.verify(&completed)"), run.index('"paged activation backend=')
+        )
+        self.assertIn("create_if_missing=false;", function_flow(fixture, "reopen"))
+        self.assertIn("store.enrollQuePaxaGroup(", function_flow(fixture, "start"))
+        append = function_flow(fixture, "append")
+        self.assertIn("store.applyCommittedBatch(", append)
+        self.assertIn(
+            "qp.membership.extend(self.prefix,epoch,qp.commandDigest(", append
+        )
+        self.assertIn("store.applyQuePaxaEntry(", append)
+        self.assertIn("expectError(error.WrongApplicationHistory,", append)
+        install = function_flow(fixture, "install")
+        self.assertIn(
+            ".raft=>tryt.expect(trystore.snapshotBuilder().installSnapshot(", install
+        )
+        self.assertIn("constcut=trySnapshot.open(", install)
+        self.assertIn("store.installQuePaxaSnapshot(", install)
+        self.assertIn("expectError(error.InvalidMetadataSnapshot,", install)
 
     def test_statement_pages_bind_the_exact_command_and_witness_slots(self):
         source = (

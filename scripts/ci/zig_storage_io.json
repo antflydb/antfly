@@ -1155,6 +1155,9 @@
     ["applySqlViewLifecycleWithEffectsTxn", "rename"],
     ["testResumeManagedRotationFence", "renamePreserve", "renamePreserve", "renamePreserve", "renamePreserve"]
   ],
+  "antfly/src/metadata/storage/statement_cover_fixture.zig": [
+    ["protectedStore", "writeFile"]
+  ],
   "antfly/src/metadata/verifier_archive.zig": [
     ["process", "openFile", "openFile"],
     ["run", "createFile", "renamePreserve"]

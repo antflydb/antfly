@@ -5816,6 +5816,8 @@ _RAFT_SCALE = {
     "prepare_wire_bytes": 1041867,
     "page_wire_bytes": 462083,
     "activation_wire_bytes": 1278074,
+    "checkpoint_index": 66,
+    "reopened_index": 75,
 }
 _ACTIVATION_SCALE = {
     "raft": _RAFT_SCALE,
@@ -5935,6 +5937,9 @@ def test_release_ladder_matches_inline_and_delayed_outcomes_in_one_pass(tmp_path
         "undersized_page",
         "lost_page_framing",
         "lost_activation_framing",
+        "standalone_apply",
+        "checkpoint_index",
+        "reopened_index",
         "truncated_cover",
         "missing_prepare_ranges",
         "unexpected_issuer",
@@ -5962,6 +5967,8 @@ def test_encryption_release_requires_bounded_frames_in_the_proof_case(change, ba
         replacement = scale_line + "\n" + scale_line
     elif change == "stale":
         replacement = scale_line.split(" prepare_wire_bytes=")[0]
+    elif change == "standalone_apply":
+        replacement = scale_line.split(" checkpoint_index=")[0]
     elif change == "undersized_page":
         replacement = scale_line.replace(
             "largest_page_bytes=462073", "largest_page_bytes=462072"
@@ -5999,6 +6006,8 @@ def test_encryption_release_requires_bounded_frames_in_the_proof_case(change, ba
             - 1,
             "ranges": 4095,
             "pages": 63,
+            "checkpoint_index": 7,
+            "reopened_index": 66,
             "issuers": 1,
             "largest_page_bytes": 524289,
             "compact_bytes": _ACTIVATION_SCALE[backend]["activation_wire_bytes"],
@@ -6020,6 +6029,11 @@ def test_encryption_release_requires_executed_readers_and_scale():
     tests = "".join(checks.values())
     expected = {"engine_checks": sorted(checks), "activation_scale": _ACTIVATION_SCALE}
     assert gate.engine_checks((tests + clean).splitlines()) == expected
+    # Old standalone fixtures measured page sizes but bypassed both
+    # replicated apply paths and used a fixed Raft install position.
+    legacy = tests.replace(" checkpoint_index=66 reopened_index=75", "")
+    with pytest.raises(ValueError, match="malformed activation scale"):
+        gate.engine_checks((legacy + clean).splitlines())
     assert (
         gate.engine_checks(
             (
