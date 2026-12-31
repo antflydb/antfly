@@ -322,6 +322,26 @@ def _hold_data_voters(target):
                 process.send_signal(signal.SIGCONT)
 
 
+@contextmanager
+def _submit_with_held_voters(operation):
+    """Hold data voters at the first verified dispatch through the interruption."""
+    # Admission needs fresh root heartbeats. The operation calls the hook
+    # only after durably claiming the request, while its original deadline
+    # is still in force. A retried turn must keep the same uninterrupted hold.
+    with ExitStack() as interruption:
+        held = False
+
+        def hold_for_restore():
+            nonlocal held
+            if not held:
+                interruption.enter_context(_hold_data_voters(operation.target))
+                held = True
+
+        admitted = operation.submit(before_submit=hold_for_restore)
+        assert held, "migration did not reach the qualified restore dispatch"
+        yield admitted
+
+
 def _drain_index_writers(nodes, writers):
     # Imported posting sidecars may not own mutation authority. Their
     # writer still owns the authenticated extent, even on an idle follower.
@@ -1250,19 +1270,7 @@ class Migration:
         self.evidence.record("cancellation", job_id=cancelled_id, published_tables=0)
         self._cancelled_receipts(target, session)
 
-        # The restore controller must see fresh, matching root heartbeats.
-        # Pause only once it has durably claimed the verified CLI request.
-        with ExitStack() as interruption:
-            held = False
-
-            def hold_for_restore():
-                nonlocal held
-                if not held:
-                    interruption.enter_context(_hold_data_voters(target))
-                    held = True
-
-            admitted = self.operation.submit(before_submit=hold_for_restore)
-            assert held, "migration did not reach the qualified restore dispatch"
+        with _submit_with_held_voters(self.operation) as admitted:
             job_id = admitted["job_id"]
             assert job_id != cancelled_id
             running = _pending(session, target, job_id)
