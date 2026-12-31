@@ -710,6 +710,7 @@ class _Admission:
         self.first = True
         self.floor = data.get("cut", adapter.spec["before"])
         self.sample = None
+        self.expires_ns = 0
         self.data = data
         if ctx.phase == "retire":
             # Reconstruct the final stopped observation from the signed
@@ -725,6 +726,7 @@ class _Admission:
 
     def check(self):
         ctx, spec = self.ctx, self.adapter.spec
+        self.expires_ns = 0
         deadline = min(int(ctx.deadline * 1e9), time.monotonic_ns() + _SAMPLE_NS)
         sample = _OBSERVER.sample(
             self.adapter,
@@ -770,7 +772,11 @@ class _Admission:
             "voter root or admission input changed",
         )
         ctx.check()
-        if time.monotonic_ns() >= deadline:
+        self.expires_ns = deadline
+        self.require_fresh()
+
+    def require_fresh(self):
+        if time.monotonic_ns() >= self.expires_ns:
             raise TimeoutError("expired voter observation")
 
 
@@ -836,7 +842,9 @@ class StoppedPlan:
             dependencies |= keyring_ids(plan["independent_auth"]["keyring"], rings)
         self.dependencies = sorted(dependencies)
 
-    def inspect(self, ctx, data, *, permit, extra=(), locked_root=None):
+    def inspect(
+        self, ctx, data, *, permit, extra=(), locked_root=None, before_rewrap=None
+    ):
         """Reconcile a lost reply before admitting another bounded batch."""
         s = self.spec
         data.setdefault("files", 0)
@@ -901,6 +909,7 @@ class StoppedPlan:
                 arguments,
                 check_current=ctx.check,
                 admit_batch=admit_batch,
+                before_rewrap=before_rewrap,
                 deadline=ctx.deadline,
                 memory_bytes=ctx.memory_bytes,
                 plan_limit=self.size,
@@ -1119,7 +1128,11 @@ class VoterRewrapAdapter:
     @contextmanager
     def admit(self, ctx, data):
         self.check_limits(max_bytes=ctx.max_bytes, memory_bytes=ctx.memory_bytes)
-        yield _Admission(self, ctx, data)
+        self._guard = _Admission(self, ctx, data)
+        try:
+            yield self._guard
+        finally:
+            self._guard = None
 
     def _rejoin_inputs(self):
         """Yield every immutable control needed after the cold restart."""
@@ -1199,7 +1212,13 @@ class VoterRewrapAdapter:
                 self._check_rejoin_budget(ctx, pending)
             return self.budget.batch(limit, data["cut"])
 
-        receipt, _ = self.stopped.inspect(ctx, data, permit=permit, extra=self.extra)
+        receipt, _ = self.stopped.inspect(
+            ctx,
+            data,
+            permit=permit,
+            extra=self.extra,
+            before_rewrap=self._guard.require_fresh,
+        )
         return dict(receipt, placement_sha256=self.membership, voter=self.spec["voter"])
 
     def validate(self, ctx, data):

@@ -45,7 +45,7 @@ from .evidence import canonical_json_sha256 as digest, remaining_seconds, unique
 from .generations import current_generations, root_generation, scratch_identity
 from .key_dependency import EnvelopeDependency, valid_nonempty_pin
 from .native import run_command, validate_directory_control
-from .operation_observer import Observer, plan_digest
+from .operation_observer import SAMPLE_NS, Observer, plan_digest
 from .operation_standby import (
     _IDENTITY,
     _native,
@@ -641,11 +641,13 @@ class _Admission:
     def check(self):
         adapter = self.adapter
         spec = adapter.spec
+        deadline = min(int(self.ctx.deadline * 1e9), time.monotonic_ns() + SAMPLE_NS)
         sample = _OBSERVER.sample(
             adapter,
             self.ctx,
             observe=adapter.observe,
             approved=self.plan,
+            deadline=deadline,
         )
         before = spec["before"]
         peer = _ROLES[adapter.role]
@@ -691,6 +693,10 @@ class _Admission:
             "standby inputs changed",
         )
         self.ctx.check()
+        # A slow mount or control check cannot extend the serving peer's
+        # authority through a replacement or the final cold rejoin receipt.
+        if time.monotonic_ns() >= deadline:
+            raise TimeoutError("expired standby observation")
 
 
 class StandbyRewrapAdapter:

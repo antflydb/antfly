@@ -943,6 +943,45 @@ def test_account_dependencies_survive_resume(operation, monkeypatch, independent
     assert (auth / "directory.key").read_bytes()[-1] == (2 if independent else 1)
 
 
+@pytest.mark.parametrize("committed", [0, 1])
+def test_voter_sample_must_cover_last_inventory_walk(operation, monkeypatch, committed):
+    op = operation
+    execute_ready(op)
+    dispatched = False
+    deadline = None
+    check_inputs = rotate.check_rotation_inputs
+
+    def arm():
+        nonlocal dispatched
+        dispatched = True
+
+    def observe(challenge):
+        nonlocal deadline
+        deadline = challenge["deadline"]
+        return op.observe(challenge)
+
+    def slow_inputs(*args):
+        check_inputs(*args)
+        if dispatched and len(op.voter.writes) == committed:
+            patch.setattr(time, "monotonic_ns", lambda: deadline)
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "execute", arm, dispatch=True)
+        patch.setattr(rotate, "check_rotation_inputs", slow_inputs)
+        with pytest.raises(operations.OperationFailed) as failed:
+            op.run(callback=observe)
+    report = failed.value.report
+    assert report["phase"] == "execute" and report["error"] == "deadline"
+    assert "expired voter observation" in str(failed.value.__cause__)
+    assert op.voter.writes == op.voter.paths[:committed]
+    # Only the next turn may obtain a fresh lease. Reconcile a committed
+    # prefix before admitting any further envelopes.
+    resumed = op.run(expected=report["checkpoint_sha256"])
+    size = committed or op.plan["limits"]["max_rows"]
+    assert resumed["progress"]["files"] == size
+    assert op.voter.writes == op.voter.paths[:size]
+
+
 def test_admission_withdrawn_during_inventory_prevents_replace(operation, monkeypatch):
     op = operation
     execute_ready(op)
