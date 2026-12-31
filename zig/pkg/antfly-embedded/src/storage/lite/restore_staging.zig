@@ -415,8 +415,8 @@ fn inspectIndexedNativeBundle(a: Allocator, index: *const backup_bundle_io.FileB
             error.FileNotFound => null,
             else => return err,
         };
-        defer if (checkpoint_bytes) |raw| a.free(raw);
-        var checkpoint: ?native_backup.LoadedManifest = if (checkpoint_bytes) |raw| try native_backup.parseManifestBytes(a, raw) else null;
+        const manifest_size = if (checkpoint_bytes) |raw| raw.len else 0;
+        var checkpoint: ?native_backup.LoadedManifest = if (checkpoint_bytes) |raw| try native_backup.parseOwnedManifestBytes(a, raw) else null;
         defer if (checkpoint) |*loaded| loaded.deinit();
         const logical_path = try std.fmt.allocPrint(a, "{s}/store.bin", .{shard.snapshot_path});
         defer a.free(logical_path);
@@ -440,7 +440,7 @@ fn inspectIndexedNativeBundle(a: Allocator, index: *const backup_bundle_io.FileB
         } else if (checkpoint) |*loaded| {
             const path = try std.fmt.allocPrint(a, "{s}/" ++ native_backup.primary_lsm_directory_name, .{shard.snapshot_path});
             defer a.free(path);
-            catalogs.native_snapshot = .{ .root = shard.snapshot_path, .manifest = loaded.value(), .manifest_bytes = checkpoint_bytes.?.len };
+            catalogs.native_snapshot = .{ .root = shard.snapshot_path, .manifest = loaded.value(), .manifest_bytes = manifest_size };
             try stores.inspectNativePrimary(path, loaded.value().primary.artifact_version, catalogs, storage);
         } else {
             try stores.inspectNativePrimary(shard.snapshot_path, null, catalogs, storage);
@@ -524,8 +524,8 @@ pub const StoreInspection = struct {
             },
             else => return err,
         };
-        defer a.free(raw);
-        var manifest = try native_backup.parseManifestBytes(a, raw);
+        const manifest_size = raw.len;
+        var manifest = try native_backup.parseOwnedManifestBytes(a, raw);
         defer manifest.deinit();
         if (native_backup.isLogical(manifest.value())) {
             if (!try self.inspectLogicalShard(root, catalogs)) return error.InvalidNativeBackupManifest;
@@ -534,7 +534,7 @@ pub const StoreInspection = struct {
         const primary = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, native_backup.primary_lsm_directory_name }, 0);
         defer a.free(primary);
         var native_catalogs = catalogs;
-        native_catalogs.native_snapshot = .{ .root = root, .manifest = manifest.value(), .manifest_bytes = raw.len };
+        native_catalogs.native_snapshot = .{ .root = root, .manifest = manifest.value(), .manifest_bytes = manifest_size };
         try self.inspectNativePrimary(primary, manifest.value().primary.artifact_version, native_catalogs, null);
     }
 

@@ -695,18 +695,21 @@ fn loadOneNativeDigestInventory(
     const stat = try file.stat(io);
     if (stat.size == 0 or stat.size > native_backup.max_manifest_bytes)
         return error.InvalidNativeBackupManifest;
-    const raw = try alloc.alloc(u8, @intCast(stat.size));
-    defer alloc.free(raw);
-    var offset: usize = 0;
-    while (offset < raw.len) {
+    const encoded = read: {
+        const raw = try alloc.alloc(u8, @intCast(stat.size));
+        errdefer alloc.free(raw);
+        var offset: usize = 0;
+        while (offset < raw.len) {
+            try cancellation.check();
+            const chunk = raw[offset..][0..@min(raw.len - offset, io_buffer_bytes)];
+            if (try file.readPositionalAll(io, chunk, offset) != chunk.len) return error.SourceFileChanged;
+            offset += chunk.len;
+        }
         try cancellation.check();
-        const chunk = raw[offset..][0..@min(raw.len - offset, io_buffer_bytes)];
-        if (try file.readPositionalAll(io, chunk, offset) != chunk.len) return error.SourceFileChanged;
-        offset += chunk.len;
-    }
-    try cancellation.check();
-    if (!sameFileGeneration(stat, try file.stat(io))) return error.SourceFileChanged;
-    var loaded = try native_backup.parseManifestBytes(alloc, raw);
+        if (!sameFileGeneration(stat, try file.stat(io))) return error.SourceFileChanged;
+        break :read raw;
+    };
+    var loaded = try native_backup.parseOwnedManifestBytes(alloc, encoded);
     defer loaded.deinit();
     for (loaded.value().artifacts) |artifact| {
         try cancellation.check();
