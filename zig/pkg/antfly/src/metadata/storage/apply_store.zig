@@ -6494,7 +6494,7 @@ test "store root PQ migration pins authority across snapshot restore and refuses
         {
             var txn = try reopened.store.beginReadTxn();
             defer txn.abort();
-            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.requireInitialChildRootReceiptTxn(&txn, group, admitted));
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.requireInitialChildRootReceiptTxn(&txn, group, admitted, .submission));
         }
         try reopened.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.initial_child_mldsa87_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
         {
@@ -6502,14 +6502,14 @@ test "store root PQ migration pins authority across snapshot restore and refuses
             defer txn.abort();
             var buf: [256]u8 = undefined;
             try txn.put(try fk_initial_retirement.liveKey(&buf, group, replica.group_id, replica.node_id), &try replica.encode());
-            try reopened.requireInitialChildRootReceiptTxn(&txn, group, admitted);
+            try reopened.requireInitialChildRootReceiptTxn(&txn, group, admitted, .submission);
             var stale = admitted;
             stale.root_attestation = try old.signHybrid(root, &pq, admitted.digest());
-            try std.testing.expectError(error.InitialChildRootReceiptChanged, reopened.requireInitialChildRootReceiptTxn(&txn, group, stale));
+            try std.testing.expectError(error.InitialChildRootReceiptChanged, reopened.requireInitialChildRootReceiptTxn(&txn, group, stale, .submission));
             var stripped = admitted;
             stripped.root_attestation.?.mldsa87 = null;
             try stripped.root_attestation.?.verify(stripped.digest());
-            try std.testing.expectError(error.InitialChildRootReceiptChanged, reopened.requireInitialChildRootReceiptTxn(&txn, group, stripped));
+            try std.testing.expectError(error.InitialChildRootReceiptChanged, reopened.requireInitialChildRootReceiptTxn(&txn, group, stripped, .submission));
         }
         // Historical verification still resolves each original enrollment.
         var read = try reopened.store.beginReadTxn();
@@ -8249,14 +8249,14 @@ test "initial child root receipt requires enrollment current reporter and exact 
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt, .submission));
     }
     const identity: store_root_enrollment.Identity = .{ .metadata_incarnation = incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key };
     receipt.root_attestation = try (@import("../initial_child_root_attestation.zig").Attestation{ .identity = identity, .reporter_incarnation = 4, .replica_id = 5, .root_generation = 6, .signature = undefined }).sign(root, receipt.digest());
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt, .submission));
     }
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.storeRootControlJson(alloc, group_id, .{ .enrollment_status = identity }));
     const enrollment = try store_root_enrollment.Request.sign(identity, seed);
@@ -8276,7 +8276,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
     {
         var txn = try store.store.beginWriteTxn();
         defer txn.abort();
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt, .submission));
     }
     var pq_arena = std.heap.ArenaAllocator.init(alloc);
     defer pq_arena.deinit();
@@ -8286,12 +8286,88 @@ test "initial child root receipt requires enrollment current reporter and exact 
     const public = pq_pair.public_key.toBytes();
     var pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
     defer std.crypto.secureZero(u8, &pq.seed);
+    // A released signature alone cannot establish historical authority.
+    // Try the same signed bytes against independent ordered cuts, including
+    // a marked catalog, a non-Raft checkpoint and partial PQ enrollment.
+    const Replay = enum {
+        first_release,
+        second_release,
+        bound_session,
+        standalone,
+        no_term,
+        behind,
+        snapshot,
+        quepaxa,
+        unknown_decoder,
+        later_decoder,
+        votes,
+        marked,
+        different_cluster,
+        orphan_key,
+        floor,
+        changed_action,
+        changed_position,
+        stale_replica,
+    };
+    for (std.enums.values(Replay)) |cut| {
+        var tx = try store.store.beginWriteTxn();
+        defer tx.abort();
+        var buf: [256]u8 = undefined;
+        var sample = receipt;
+        var cp: AppliedMetadataCheckpoint = .{ .commit_index = 2, .input_kind = .committed_entries, .input_bytes = 100 };
+        var decoder: topology_protocol.Activation = .{
+            .version = topology_protocol.bound_session_version,
+            .incarnation = incarnation,
+            .member_count = 3,
+            .membership_fingerprint = @splat(7),
+        };
+        store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
+        defer store.active_resolver_apply_position = .{};
+        switch (cut) {
+            .first_release => decoder.version = 89,
+            .second_release => decoder.version = 91,
+            .bound_session => {},
+            .standalone => store.active_resolver_apply_position = .{},
+            .no_term => store.active_resolver_apply_position.term = 0,
+            .behind => cp.commit_index = 1,
+            .snapshot => cp.input_kind = .snapshot,
+            .quepaxa => cp.quepaxa_prefix = @splat(3),
+            .unknown_decoder => decoder.version = 90,
+            .later_decoder => decoder.version += 1,
+            .votes => decoder.statement_decoder_v1 = true,
+            .marked => try writeMetadataIncarnationRecordTxn(&tx, group_id, .{ .incarnation = incarnation, .statement_format = .native }),
+            .different_cluster => decoder.incarnation = "22222222222222222222222222222222".*,
+            .orphan_key => try tx.put(try store_root_enrollment.pqKey(&buf, group_id, identity.store_id, identity.root_incarnation), &public),
+            .floor => try tx.put(try initial_child_floor.key(&buf, group_id), initial_child_floor.marker),
+            .changed_action => sample.action = .release,
+            .changed_position => sample.applied_index += 1,
+            .stale_replica => {
+                var changed = replica;
+                changed.root_generation += 1;
+                try tx.put(live_key, &try changed.encode());
+            },
+        }
+        const cp_key = try ApplyStore.keyForGroup(&buf, group_id);
+        if (cp.quepaxa_prefix != null) {
+            try tx.put(cp_key, &encodeBoundMetadataCheckpoint(cp));
+        } else {
+            try tx.put(cp_key, &encodeMetadataCheckpoint(cp));
+        }
+        try tx.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group_id), try std.json.Stringify.valueAlloc(a, decoder, .{}));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .submission));
+        const admission = store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .ordered);
+        switch (cut) {
+            .first_release, .second_release, .bound_session => try admission,
+            .floor => try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, admission),
+            else => try std.testing.expectError(error.InitialChildRootReceiptChanged, admission),
+        }
+    }
     var hybrid = receipt;
     hybrid.root_attestation = try hybrid.root_attestation.?.signHybrid(root, &pq, hybrid.digest());
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
-        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid, .submission));
     }
     const activation: topology_protocol.Activation = .{ .version = topology_protocol.initial_child_mldsa87_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
     try store.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
@@ -8301,36 +8377,36 @@ test "initial child root receipt requires enrollment current reporter and exact 
     {
         var txn = try store.store.beginWriteTxn();
         defer txn.abort();
-        try store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid);
+        try store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid, .submission);
         const attest = @import("../initial_child_root_attestation.zig");
         var policy_buf: [96]u8 = undefined;
         try txn.put(try attest.pqRequiredKey(&policy_buf, group_id), attest.pq_required_marker);
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
-        try store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid);
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt, .submission));
+        try store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid, .submission);
         var forged = hybrid;
         forged.applied_index += 1;
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, forged));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, forged, .submission));
         var changed = replica;
         changed.root_generation += 1;
         try txn.put(live_key, &try changed.encode());
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid, .submission));
         changed = replica;
         changed.group_id += 1;
         try txn.put(live_key, &try changed.encode());
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid, .submission));
         try txn.delete(live_key);
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid, .submission));
     }
     current.reporter_incarnation += 1;
     try store.applyStandaloneCommand(group_id, .{ .register_store = current });
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt, .submission));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid, .submission));
         receipt.root_attestation.?.reporter_incarnation = current.reporter_incarnation;
         receipt.root_attestation = try receipt.root_attestation.?.signHybrid(root, &pq, receipt.digest());
-        try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt);
+        try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt, .submission);
     }
     // Registration alone cannot replace the enrolled physical root. Its
     // current receipt stays valid until the authorized transition commits.
@@ -8339,10 +8415,158 @@ test "initial child root receipt requires enrollment current reporter and exact 
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
-        try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt);
+        try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt, .submission);
         const header = (try store.loadStoreHeaderTxn(&txn, group_id, current.store_id)).?;
         defer metadata_table_manager.freeStore(alloc, header);
         try std.testing.expectEqual(root.root_incarnation, header.replica_root_incarnation);
+    }
+}
+
+test "initial child root receipt requires enrollment across released Raft provision and release replay" {
+    const backing = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/released-child-replay", .{tmp.sub_path});
+    var store = try ApplyStore.init(backing, .{ .root_dir = path });
+    var store_open = true;
+    defer if (store_open) store.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "11111111111111111111111111111111".*;
+    const seed: [32]u8 = @splat(9);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const root: StoreRootSigning.State = .{ .seed = seed, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
+    const identity: store_root_enrollment.Identity = .{ .metadata_incarnation = incarnation, .node_id = 2, .store_id = 3, .root_incarnation = root.root_incarnation, .public_key = root.public_key };
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = identity.node_id, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
+    try store.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = identity.store_id, .node_id = identity.node_id, .reporter_incarnation = 4, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key, .role = "data", .live = true } });
+    // Use the released enrollment verbatim. Issue the two test receipts
+    // over the actual reservation and the assigned physical root generation.
+    try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 1, .entries_bytes = @embedFile("../testdata/v0.3.12/child-enrollment.batch") });
+    try identity.requireEnrolled(a, try store.storeRootControlJson(a, group, .{ .enrollment_status = identity }));
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.bound_session_version, .incarnation = incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+
+    const logical_schema =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"foreign_keys":[{"name":"self_fk","child_columns":["parent_id"],"parent_table":"nodes","parent_columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"parent_id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const prepared_bytes = try store.fkInitialCreatePrepareJson(a, group, .{
+        .namespace_id = system_catalog.default_namespace_id,
+        .logical_name = "nodes",
+        .min_ranges_explicit = true,
+        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1, .desired_replica_count = 1 },
+    });
+    const prepared = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialCreatePrepare, a, prepared_bytes, .{});
+    try std.testing.expectEqual(@as(usize, 1), prepared.child_ranges.len);
+    const range = prepared.child_ranges[0];
+    var child = prepared.child;
+    child.schema_json = try std.mem.replaceOwned(u8, a, child.schema_json, "\"parent_table\":\"nodes\"", try std.fmt.allocPrint(a, "\"parent_table\":\"{s}\"", .{child.name}));
+    const transitions = try fk_generation_publication.deriveInitialTransitions(a, child.table_id, child.name, child.schema_json);
+    try std.testing.expectEqual(@as(usize, 1), transitions.len);
+    const plan: fk_generation_publication.InitialCreatePlan = .{
+        .id = @splat(11),
+        .expected_incarnation = incarnation,
+        .retirement_scope = .hosted_store,
+        .catalog_id = prepared.catalog_id,
+        .expected_catalog_revision = prepared.expected_catalog_revision,
+        .min_ranges_explicit = true,
+        .child = child,
+        .child_ranges = prepared.child_ranges,
+        .parents = &.{},
+        .self_transitions = &.{transitions[0].transition},
+        .logical_name = "nodes",
+        .namespace_id = system_catalog.default_namespace_id,
+    };
+    const digest = try plan.digest(a);
+    const begin: fk_generation_publication.InitialCommand = .{ .plan_id = plan.id, .child_table_id = child.table_id, .expected_revision = 0, .action = .begin, .plan = plan };
+    const reserve = try encodeTransitionCommand(a, .{ .apply_fk_initial_create = try std.json.Stringify.valueAlloc(a, begin, .{}) });
+    const place = try encodeTransitionCommand(a, .{ .upsert_fk_initial_replica_intent = .{
+        .proof = .{ .plan_id = plan.id, .plan_digest = digest, .child_table_id = child.table_id, .range_id = range.range_id },
+        .expected_metadata_version = null,
+        .expected_version_fence = 0,
+        .expected_target_drain_requested = false,
+        .replacement = .{ .record = .{ .group_id = range.group_id, .replica_id = 5, .local_node_id = identity.node_id }, .store_id = identity.store_id, .peer_node_ids = &.{identity.node_id} },
+    } });
+    {
+        var outcome = try MetadataReplayTest.apply(&store, group, &.{
+            .{ .index = 2, .term = 1, .data = reserve },
+            .{ .index = 3, .term = 1, .data = place },
+        });
+        defer outcome.deinit();
+    }
+    const replica = blk: {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        var key: [256]u8 = undefined;
+        break :blk try fk_initial_retirement.Replica.decode(try txn.get(try fk_initial_retirement.liveKey(&key, group, range.group_id, identity.node_id)));
+    };
+    const candidate = try plan.candidateIdentity(a);
+    var receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt = .{
+        .plan_id = plan.id,
+        .child_table_id = child.table_id,
+        .child_group_id = range.group_id,
+        .action = .provision,
+        .namespace = .{ .table_id = child.table_id, .shard_id = metadata_table_manager.rangeDocIdentityShardId(range), .range_id = metadata_table_manager.rangeDocIdentityRangeId(range) },
+        .plan_digest = digest,
+        .schema_version = candidate.schema_version,
+        .schema_digest = candidate.schema_digest,
+        .public_schema_json_digest = candidate.public_schema_json_digest,
+        .catalog_digest = candidate.catalog_digest,
+        .row_count = 0,
+        .applied_term = 2,
+        .applied_index = 9,
+    };
+    const provision_digest = receipt.digest();
+    for ([_]bool{ false, true }) |release| {
+        if (release) {
+            receipt.action = .release;
+            receipt.applied_index += 1;
+        }
+        receipt.root_attestation = try (@import("../initial_child_root_attestation.zig").Attestation{
+            .identity = identity,
+            .reporter_incarnation = replica.store_incarnation,
+            .replica_id = replica.replica_id,
+            .root_generation = replica.root_generation,
+            .signature = undefined,
+        }).sign(root, receipt.digest());
+        const command: fk_generation_publication.InitialCommand = .{
+            .plan_id = plan.id,
+            .child_table_id = child.table_id,
+            .expected_revision = if (release) 2 else 1,
+            .action = if (release) .child_released else .child_provisioned,
+            .child_receipt = receipt,
+        };
+        const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.preflightFkInitialCreateCommand(group, bytes));
+        const index: u64 = if (release) 5 else 4;
+        {
+            const encoded = try encodeTransitionCommand(a, .{ .apply_fk_initial_create = bytes });
+            var outcome = try MetadataReplayTest.apply(&store, group, &.{.{ .index = index, .term = 1, .data = encoded }});
+            defer outcome.deinit();
+        }
+        // An ignored stale receipt can advance the Raft checkpoint too.
+        // Reopen each time and inspect both the phase and compact evidence.
+        store.deinit();
+        store_open = false;
+        store = try ApplyStore.init(backing, .{ .root_dir = path });
+        store_open = true;
+        const checkpoint = (try store.latestCheckpoint(group)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(index, checkpoint.commit_index);
+        const status = try store.fkInitialCreateStatusJson(a, group, child.table_id);
+        const publication = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, status, .{});
+        const phase: fk_generation_publication.InitialPhase = if (release) .publishing_child else .published_hidden;
+        try std.testing.expectEqual(phase, publication.phase);
+        try std.testing.expectEqual(command.expected_revision + 1, publication.revision);
+        try std.testing.expectEqual(@as(usize, 1), publication.child_provisioned.len);
+        try std.testing.expectEqual(range.group_id, publication.child_provisioned[0].group_id);
+        try std.testing.expectEqual(provision_digest, publication.child_provisioned[0].digest);
+        try std.testing.expectEqual(@as(usize, @intFromBool(release)), publication.child_released.len);
+        if (release) {
+            try std.testing.expectEqual(range.group_id, publication.child_released[0].group_id);
+            try std.testing.expectEqual(receipt.digest(), publication.child_released[0].digest);
+        }
     }
 }
 
@@ -9741,7 +9965,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var key_buf: [160]u8 = undefined;
         const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
         const owner = ack.signed.receipt.owner;
-        const classical = try ack.signed.encodeDurable();
+        const classical = try index_publication.testing.encodeUnsealed(ack.signed);
         var buf: [160]u8 = undefined;
         const key = try index_publication.proofKey(&buf, group, ack.table_id, owner.ordinal, ack.signed.receipt.action);
         // A byte-for-byte retry never legitimizes an unsealed receipt.
@@ -38569,19 +38793,34 @@ pub const ApplyStore = struct {
         try contract.verifyNativePq(receipt, verifier);
     }
 
-    fn requireInitialChildRootReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
+    fn requireInitialChildRootReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt, delivery: enum { submission, ordered }) !void {
         const proof = receipt.root_attestation orelse return error.InitialChildRootReceiptChanged;
         const enrolled = (self.storeRootEnrollmentTxn(txn, group_id, proof.identity) catch |err| switch (err) {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
             else => return err,
         }) orelse return error.InitialChildRootReceiptChanged;
-        if (proof.mldsa87 == null) return error.InitialChildRootReceiptChanged;
-        const verifier = self.groupProofVerifierTxn(txn, group_id, .initial_child, enrolled, true, error.InitialChildRootReceiptChanged) catch |err| switch (err) {
-            error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
-            else => return err,
-        };
-        proof.verifyPq(verifier, receipt.digest()) catch
-            return error.InitialChildRootReceiptChanged;
+        if (proof.mldsa87 != null) {
+            const verifier = self.groupProofVerifierTxn(txn, group_id, .initial_child, enrolled, true, error.InitialChildRootReceiptChanged) catch |err| switch (err) {
+                error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
+                else => return err,
+            };
+            proof.verifyPq(verifier, receipt.digest()) catch return error.InitialChildRootReceiptChanged;
+        } else {
+            // Released Raft leaders could commit hosted provision/release
+            // before a follower upgraded. New commands, native SQL and
+            // activated (even partially enrolled) groups never use v1.
+            if (delivery != .ordered or !receipt.action.attestsChildRoot() or receipt.native_attestation != null or
+                proof.identity.pq_key_id != null or enrolled.pq_key_id != null or
+                try self.releasedRaftCutTxn(self.alloc, txn, group_id) == null or
+                try self.initialChildMldsa87RequiredTxn(txn, group_id)) return error.InitialChildRootReceiptChanged;
+            _ = receipt.position() catch return error.InitialChildRootReceiptChanged;
+            // A separately retained verifier row must never be orphaned.
+            _ = enrolledKeyRowTxn(txn, group_id, enrolled) catch |err| switch (err) {
+                error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
+                else => return err,
+            };
+            proof.verify(receipt.digest()) catch return error.InitialChildRootReceiptChanged;
+        }
         const current = (try self.loadStoreHeaderTxn(txn, group_id, proof.identity.store_id)) orelse return error.InitialChildRootReceiptChanged;
         defer metadata_table_manager.freeStore(self.alloc, current);
         if (!current.live or current.node_id != proof.identity.node_id or current.reporter_incarnation != proof.reporter_incarnation or
@@ -38913,7 +39152,7 @@ pub const ApplyStore = struct {
                 } else if (native_publication) {
                     try self.requireHiddenFkReceiptTxn(a, txn, group_id, previous, receipt);
                 } else if (previous.plan.retirement_scope == .hosted_store and receipt.action.attestsChildRoot()) {
-                    try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
+                    try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt, if (committed) .ordered else .submission);
                 }
             };
             if (command.action == .publish_child) if (previous.effectiveNativeChildBinding()) |binding| {
@@ -62276,26 +62515,39 @@ pub const ApplyStore = struct {
         self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group_id });
     }
 
-    // A Raft follower may first apply the original reservation after the
-    // coordinator has upgraded. The checkpoint and activation here belong
-    // to the ordered transaction, never to the local binary or peer roster.
+    // The activated floors of the stable releases that wrote the v1
+    // hosted initial-child attestation. These are historical wire values,
+    // not a numeric interval or aliases for today's feature versions.
+    const ReleasedRaftCut = enum(u16) {
+        v0_3_0 = 89,
+        v0_3_1 = 91,
+        bound_session = topology_protocol.bound_session_version,
+    };
+
+    // Use the activation and incarnation from the ordered projection, not
+    // the binary version, a proposed command or today's peer roster. An
+    // unmarked snapshot or standalone command alone proves no log position.
+    fn releasedRaftCutTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64) !?ReleasedRaftCut {
+        const position = self.active_resolver_apply_position;
+        if (position.index == 0 or position.term == 0) return null;
+        const cp = (try checkpointTxn(txn, group)) orelse return null;
+        if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return null;
+        const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.store_root_enrollment_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return null,
+            else => return err,
+        };
+        if (activation.statement_decoder_v1) return null;
+        var buf: [256]u8 = undefined;
+        const identity = try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&buf, group)));
+        if (identity.statement_format != .none) return null;
+        return std.enums.fromInt(ReleasedRaftCut, activation.version);
+    }
+
     // Reconstruct only private staging. Publication still requires a new
     // marked command, the original plan digest and every owner receipt.
     fn releasedReservationReplayTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, command: restore_staging.Command) !bool {
-        const position = self.active_resolver_apply_position;
-        if (position.index == 0 or position.term == 0) return false;
-        const cp = (try checkpointTxn(txn, group)) orelse return false;
-        if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return false;
-
-        // v0.3.10 and v0.3.12 both activated the bound session decoder.
-        const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.bound_session_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return false,
-            else => return err,
-        };
-        if (activation.version != topology_protocol.bound_session_version or activation.statement_decoder_v1) return false;
+        if (try self.releasedRaftCutTxn(a, txn, group) != .bound_session) return false;
         var buf: [256]u8 = undefined;
-        const identity = try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&buf, group)));
-        if (identity.statement_format != .none) return false;
 
         // The released coordinator durably pinned both the manifest and
         // staging attempt before appending reserve. The worker's current

@@ -5616,6 +5616,72 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(store, ack),
         )
 
+    def test_released_child_proof_is_bound_to_the_original_raft_cut(self):
+        store = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
+        cut = "releasedRaftCutTxn"
+        check = "requireInitialChildRootReceiptTxn"
+        self.assertCountEqual(
+            [
+                (owner, method)
+                for owner, method in operations(store, {cut, check})
+                if method in {cut, check}
+            ],
+            [
+                (check, cut),
+                ("releasedReservationReplayTxn", cut),
+                ("applyFkInitialCreateTxn", check),
+            ],
+        )
+        provenance = function_flow(store, cut)
+        for gate in (
+            "self.active_resolver_apply_position",
+            "position.index==0orposition.term==0",
+            "checkpointTxn(txn,group)",
+            "cp.input_kind!=.committed_entriesorcp.quepaxa_prefix!=nullorcp.commit_index<position.index",
+            "requireTopologyActivationWithAllocatorTxn(",
+            "activation.statement_decoder_v1",
+            "identity.statement_format!=.none",
+            "std.enums.fromInt(ReleasedRaftCut,activation.version)",
+        ):
+            self.assertIn(gate, provenance)
+        self.assertIn(
+            "if(tryself.releasedRaftCutTxn(a,txn,group)!=.bound_session)returnfalse;",
+            function_flow(store, "releasedReservationReplayTxn"),
+        )
+        publication = function_flow(store, "applyFkInitialCreateTxn")
+        self.assertIn(
+            "elseif(native_publication){tryself.requireHiddenFkReceiptTxn(a,txn,group_id,previous,receipt);"
+            "}elseif(previous.plan.retirement_scope==.hosted_storeandreceipt.action.attestsChildRoot()){"
+            "tryself.requireInitialChildRootReceiptTxn(txn,group_id,receipt,if(committed).orderedelse.submission);",
+            publication,
+        )
+        flow = function_flow(store, check)
+        before, after = flow.split("proof.verify(receipt.digest())")
+        for gate in (
+            "if(proof.mldsa87!=null){",
+            "self.groupProofVerifierTxn(txn,group_id,.initial_child,enrolled,true",
+            "proof.verifyPq(verifier,receipt.digest())catchreturnerror.InitialChildRootReceiptChanged;}else{",
+            "delivery!=.ordered",
+            "!receipt.action.attestsChildRoot()",
+            "receipt.native_attestation!=null",
+            "proof.identity.pq_key_id!=nullorenrolled.pq_key_id!=null",
+            "tryself.releasedRaftCutTxn(self.alloc,txn,group_id)==null",
+            "tryself.initialChildMldsa87RequiredTxn(txn,group_id)",
+            "receipt.position()catchreturnerror.InitialChildRootReceiptChanged",
+            "enrolledKeyRowTxn(txn,group_id,enrolled)",
+        ):
+            self.assertIn(gate, before)
+        self.assertTrue(
+            after.startswith("catchreturnerror.InitialChildRootReceiptChanged;}")
+        )
+        for join in (
+            "self.loadStoreHeaderTxn(",
+            "current.reporter_incarnation!=proof.reporter_incarnation",
+            "fk_initial_retirement.liveKey(",
+            "replica.root_generation!=proof.root_generation",
+        ):
+            self.assertIn(join, after)
+
     def test_fresh_native_child_proposals_and_preflight_share_activation(self):
         root = ROOT / "antfly/src"
         command = (root / "metadata/fk_generation_publication.zig").read_text()

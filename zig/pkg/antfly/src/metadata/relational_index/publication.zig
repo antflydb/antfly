@@ -3599,6 +3599,8 @@ fn testPlan(a: Allocator) !Plan {
 
 pub const testing = if (@import("builtin").is_test) struct {
     pub const plan = testPlan;
+    /// Negative fixtures may supply a receipt stripped of its outer proof.
+    pub const encodeUnsealed = SignedReceipt.encodeDurable;
 
     pub fn commandFence() CommandFence {
         return .{

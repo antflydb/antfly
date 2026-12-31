@@ -847,6 +847,18 @@ Copy the verifier before reading a detached signature because the next
 catalog read can reuse the buffer. Keep each format's original activation
 record and commitment checks.
 
+During a same-backend Raft upgrade, an older leader may already have
+committed a hosted foreign-key child provision or release. The
+[metadata apply transaction](pkg/antfly/src/metadata/storage/apply_store.zig)
+can verify its original v1 receipt only at the ordered Raft checkpoint
+with a stable v0.3 decoder (89, 91 or 100) and an unmarked catalog. The
+physical root enrollment, reporter, placement and signed operation must
+still match. A PQ enrollment, verifier row or group proof requirement
+excludes that path. New submissions require ML-DSA-87. Snapshots,
+QuePaxa, standalone commands and native SQL bindings cannot establish
+this historical authority. The separate released restore reservation
+path remains limited to decoder 100.
+
 Native restore, native readiness, SQL bindings, managed files and cohorts,
 and relational index receipts use this lookup. Native mount digests also
 check the identity row for each voter before including the key fingerprint.
