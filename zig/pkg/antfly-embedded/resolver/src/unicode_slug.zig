@@ -20,14 +20,9 @@ const data = switch (@import("builtin").os.tag) {
     .macos, .linux => @extern(*const generated.Tables, .{ .name = "antfly_unicode_slug_tables_v1", .visibility = .hidden }),
     else => &generated.tables,
 };
-const Unit = struct {
-    cp: u21,
-    class: u8,
-    order: usize,
-    fn less(_: void, left: Unit, right: Unit) bool {
-        return left.class < right.class or (left.class == right.class and left.order < right.order);
-    }
-};
+const ordering = @import("antfly_grapheme").canonical_order;
+const Unit = ordering.Unit;
+
 fn find(comptime field: []const u8, rows: anytype, key: anytype) usize {
     var lo: usize = 0;
     var hi: usize = rows.len;
@@ -42,7 +37,7 @@ fn combiningClass(cp: u21) u8 {
     return if (i < data.classes.len and data.classes[i].cp == cp) data.classes[i].class else 0;
 }
 fn appendUnit(a: std.mem.Allocator, units: *std.ArrayListUnmanaged(Unit), cp: u21) !void {
-    try units.append(a, .{ .cp = cp, .class = combiningClass(cp), .order = units.items.len });
+    try units.append(a, .{ .cp = cp, .class = combiningClass(cp) });
 }
 fn decompose(a: std.mem.Allocator, units: *std.ArrayListUnmanaged(Unit), cp: u21) !void {
     if (cp >= 0xac00 and cp <= 0xd7a3) {
@@ -81,12 +76,7 @@ pub fn append(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), text: []co
     var units: std.ArrayListUnmanaged(Unit) = .empty;
     defer units.deinit(a);
     while (iter.nextCodepoint()) |cp| try decompose(a, &units, cp);
-    var run: usize = 0;
-    for (units.items, 0..) |unit, i| if (unit.class == 0) {
-        std.mem.sort(Unit, units.items[run..i], {}, Unit.less);
-        run = i + 1;
-    };
-    std.mem.sort(Unit, units.items[run..], {}, Unit.less);
+    try ordering.orderCanonical(Unit, a, units.items);
     var written: usize = 0;
     var starter: ?usize = null;
     var last_class: u8 = 0;

@@ -3083,14 +3083,37 @@ fn status(code: Code, detail: Detail) Status {
     return .{ .code = @backingInt(code), .detail = @backingInt(detail) };
 }
 
+// Wire identities are stable, Zig error integers are local to each archive.
+// Keep holes in the detail inventory invalid and validate the code/detail
+// pair against the same canonical mapping used by the encoder.
+const detail_errors = blk: {
+    @setEvalBranchQuota(100_000);
+    const details = std.meta.tags(Detail);
+    var highest: usize = 0;
+    for (details) |detail| highest = @max(highest, @backingInt(detail));
+    if (highest >= 2 * details.len) @compileError("use a sparse runtime detail lookup");
+    var errors: [highest + 1]anyerror = @splat(error.RuntimeBoundaryFailure);
+    for (details) |detail| {
+        if (detail != .none) errors[@backingInt(detail)] = @field(anyerror, detailErrorName(detail));
+    }
+    break :blk errors;
+};
+
 pub fn errorFromStatus(value: Status) anyerror {
     @setEvalBranchQuota(30_000);
-    const code = std.enums.fromInt(Code, value.code) orelse return error.RuntimeBoundaryFailure;
-    if (code == .ok) return error.RuntimeBoundaryFailure;
-    const detail = std.enums.fromInt(Detail, value.detail) orelse return error.RuntimeBoundaryFailure;
-    const err: anyerror = switch (detail) {
-        .none => error.RuntimeBoundaryFailure,
-        inline else => |known_detail| @field(anyerror, detailErrorName(known_detail)),
+    // Debug lowers the sparse enum conversion and switch to a large
+    // dispatch in every runtime unit. LLVM specializes the switch well.
+    const err: anyerror = if (@import("builtin").mode == .debug) blk: {
+        if (value.detail <= 0 or value.detail >= detail_errors.len) return error.RuntimeBoundaryFailure;
+        break :blk detail_errors[@intCast(value.detail)];
+    } else blk: {
+        const code = std.enums.fromInt(Code, value.code) orelse return error.RuntimeBoundaryFailure;
+        if (code == .ok) return error.RuntimeBoundaryFailure;
+        const detail = std.enums.fromInt(Detail, value.detail) orelse return error.RuntimeBoundaryFailure;
+        break :blk switch (detail) {
+            .none => error.RuntimeBoundaryFailure,
+            inline else => |known_detail| @field(anyerror, detailErrorName(known_detail)),
+        };
     };
     if (err == error.RuntimeBoundaryFailure) return err;
     const canonical = statusFromError(err);
@@ -4692,6 +4715,21 @@ test "scheduler admission detail appends without renumbering existing wire outco
     const wire = statusFromError(error.ConcurrencyUnavailable);
     try std.testing.expectEqual(@backingInt(Code.retryable), wire.code);
     try std.testing.expectEqual(error.ConcurrencyUnavailable, errorFromStatus(wire));
+}
+
+test "all stable error details round trip and reject mismatched codes and gaps" {
+    for (detail_errors, 0..) |err, i| {
+        const detail: c_int = @intCast(i);
+        if (err != error.RuntimeBoundaryFailure) {
+            const wire = statusFromError(err);
+            try std.testing.expectEqual(detail, wire.detail);
+            try std.testing.expectEqual(err, errorFromStatus(wire));
+        }
+        try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = -1, .detail = detail }));
+    }
+    for ([_]c_int{ std.math.minInt(c_int), -1, detail_errors.len, std.math.maxInt(c_int) }) |detail| {
+        try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.internal), .detail = detail }));
+    }
 }
 
 test "unknown wire values fail closed" {

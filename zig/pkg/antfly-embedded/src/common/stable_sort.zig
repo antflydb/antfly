@@ -112,6 +112,7 @@ fn debugSort(comptime T: type, items: []T, context: anytype, comptime less: fn (
         while (i < items.len and less(context, items[i], items[i - 1])) : (i += 1) {}
         // Reversing equal keys would violate stability.
         if (i == items.len) return std.mem.reverse(T, items);
+        i = 1;
     }
     const Sort = struct {
         const Context = @TypeOf(context);
@@ -150,12 +151,14 @@ fn debugSort(comptime T: type, items: []T, context: anytype, comptime less: fn (
             merge(data[boundary..], mid - cut, tmp, ctx);
         }
 
-        fn run(data: []T, ctx: Context) void {
+        fn run(data: []T, ctx: Context, prefix: usize) void {
             // Never exceed the standard block sort's 512-element scratch.
             const capacity = @max(1, @min(512, 32768 / @sizeOf(T)));
             var scratch: [capacity]T = undefined;
             const small = 8;
-            var start: usize = 0;
+            // Complete only the unfinished blocks. A merge fully inside the
+            // sorted prefix is already done, including equal-key runs.
+            var start = prefix & ~@as(usize, small - 1);
             while (start < data.len) {
                 const end = @min(start +| small, data.len);
                 var pos = start + 1;
@@ -171,7 +174,9 @@ fn debugSort(comptime T: type, items: []T, context: anytype, comptime less: fn (
             }
             var width: usize = small;
             while (width < data.len) : (width *|= 2) {
-                start = 0;
+                // Round down to a pair of blocks. The last pair may span
+                // the address space, in which case the mask clears all bits.
+                start = prefix & ~(width *% 2 -% 1);
                 while (data.len - start > width) {
                     const end = @min(start +| width *| 2, data.len);
                     merge(data[start..end], width, &scratch, ctx);
@@ -180,7 +185,7 @@ fn debugSort(comptime T: type, items: []T, context: anytype, comptime less: fn (
             }
         }
     };
-    Sort.run(items, context);
+    Sort.run(items, context, i);
 }
 
 test "stable order matches block sort across runs and scratch boundaries" {
@@ -195,7 +200,7 @@ test "stable order matches block sort across runs and scratch boundaries" {
     var actual: [8193]Row = undefined;
     var expected: [8193]Row = undefined;
     for ([_]usize{ 0, 1, 2, 3, 11, 12, 13, 23, 24, 25, 511, 512, 513, 769, 1023, 1024, 1025, 4096, 8193 }) |n| {
-        for (0..6) |shape| {
+        for (0..8) |shape| {
             for (actual[0..n], 0..) |*item, j| {
                 item.* = .{ .ordinal = @intCast(j), .key = switch (shape) {
                     0 => @intCast(j),
@@ -203,6 +208,8 @@ test "stable order matches block sort across runs and scratch boundaries" {
                     2 => 0,
                     3 => random.random().int(u32) % 5,
                     4 => @intCast((n - j) / 2),
+                    5 => @intCast(if (j + 1 == n) 0 else j / 2),
+                    6 => @intCast(if (j < n / 2) j / 2 else j % 7),
                     else => random.random().int(u32),
                 } };
             }
@@ -252,4 +259,13 @@ test "wide records keep their payloads and stable order with tiny scratch runs" 
             try std.testing.expect(keys[prev] < keys[row.id] or (keys[prev] == keys[row.id] and prev < row.id));
         }
     }
+}
+
+test "comptime sorting crosses an insertion block with an already sorted prefix" {
+    const sorted = comptime blk: {
+        var items = [_]u32{ 1, 2, 3, 4, 5, 6, 0, 8, 7 };
+        debugSort(u32, &items, {}, std.sort.asc(u32));
+        break :blk items;
+    };
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, &sorted);
 }
