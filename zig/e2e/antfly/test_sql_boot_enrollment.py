@@ -2475,7 +2475,6 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
 
         original = roster(cluster.last_metadata_snapshots[0])
         (incoming,) = set(cluster.data_node_ids) - original
-        outgoing = max(original)
         index = cluster.data_node_ids.index(incoming)
         writer = cluster.data_api_urls[index]
         docs = {"before": {"body": os.urandom(32).hex()}}
@@ -2552,6 +2551,14 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
                 timeout_s=60,
             ), cluster.debug_logs()
 
+        # Drain the incumbent leader. Only a retained voter can grant
+        # the encrypted snapshot to the learner, even before promotion.
+        outgoing = (
+            max(original)
+            if cluster.backend == "quepaxa"
+            else int(cluster.wait_for_group_leader(group)["leader_store_id"])
+        )
+        assert outgoing in original
         response = requests.put(
             f"{cluster.metadata_admin_urls[leader - 1]}/internal/v1/nodes/{outgoing}/shutdown",
             headers=internal_service_headers(),
@@ -2594,7 +2601,20 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
             status.raise_for_status()
             return status.json()["safe_to_terminate"]
 
-        assert wait_until(replaced, timeout_s=90), cluster.debug_logs()
+        assert wait_until(replaced, timeout_s=90), (
+            outgoing,
+            incoming,
+            [
+                [
+                    (i["record"]["local_node_id"], i["serving_state"])
+                    for i in snapshot["placement_intents"]
+                    if int(i["record"]["group_id"]) == group
+                ]
+                for snapshot in cluster.last_metadata_snapshots
+                if snapshot
+            ],
+            cluster.debug_logs(),
+        )
         snapshot = cluster.last_metadata_snapshots[0]
         _assert_local_rows_at(
             cluster, snapshot, [cluster.data_urls[index]], topology, docs
@@ -2602,7 +2622,7 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
         assert observe(cache_id)["initialized"] == receipt
         close_owner()
         observe(phase="clean")
-        survivor = min(original)
+        survivor = min(original - {outgoing})
         for i, proc in enumerate(cluster.data_procs):
             if i != index:
                 proc.kill()

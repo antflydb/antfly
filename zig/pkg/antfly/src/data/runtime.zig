@@ -52217,6 +52217,21 @@ pub const DataServer = struct {
 
         for (local_intents) |intent| {
             const status = raft.host.http_host.host.raftStatus(intent.record.group_id);
+            // The outgoing store cannot issue a snapshot grant. Waiting
+            // for retirement before transferring leadership would strand
+            // both learner admission and promotion behind that same grant.
+            if (intent.serving_state == .draining and self.raft_directory_transfer != null and status != null and
+                ManagedPeer.needsDirectoryLeaderTransfer(snapshot.placement_intents, status.?, intent.store_id))
+            {
+                const group = intent.record.group_id;
+                const replica = raft.host.http_host.host.runtime_host.group(group) orelse continue;
+                const successor = replica.preferredTransferTarget() orelse continue;
+                raft.host.http_host.transferLeader(group, successor) catch |err| switch (err) {
+                    error.NotLeader, error.LeaderTransferInProgress => {},
+                    else => std.log.warn("encrypted learner leader transfer deferred group={} err={s}", .{ group, @errorName(err) }),
+                };
+                continue;
+            }
             if (staleLeaderShouldHandoff(snapshot.placement_intents, status, intent, local_node_id)) {
                 raft.host.http_host.campaignGroup(intent.record.group_id) catch |err| {
                     std.log.warn("data raft stale leader handoff campaign failed group_id={} node_id={} err={}", .{

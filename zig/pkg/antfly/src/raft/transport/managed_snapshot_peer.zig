@@ -785,6 +785,29 @@ pub fn directoryReplacement(intents: []const Placement, group: u64) !?Replacemen
 
 pub const ReplacementStage = enum { replay, promotion };
 
+/// A draining voter may finish ordinary membership work, but it
+/// cannot grant an encrypted directory snapshot or admit its learner.
+/// Transfer only while the placement still names the incumbent voters.
+pub fn needsDirectoryLeaderTransfer(intents: []const Placement, status: @import("raft_engine").core.Status, store: u64) bool {
+    if (status.soft.role != .leader or status.soft.leader_id != status.id) return false;
+    const stage: ReplacementStage = for (intents) |item| {
+        if (item.record.group_id != status.group_id) continue;
+        switch (item.serving_state) {
+            .replaying => break .replay,
+            .cutover_ready => break .promotion,
+            else => {},
+        }
+    } else return false;
+    const change = (directoryReplacementAt(intents, status.group_id, stage) catch return false) orelse return false;
+    if (change.outgoing != status.id or change.outgoing_store != store) return false;
+    const conf = status.conf_state;
+    if (conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0) return false;
+    if (conf.learners.len != 0) return change.matches(conf.voters, conf.learners);
+    if (stage != .replay) return false;
+    const incumbent = membershipDigest(conf.voters, 1) catch return false;
+    return std.meta.eql(incumbent, change.voters_digest);
+}
+
 /// Only append admission may check promotion. A directory transfer still
 /// requires the original replaying learner, never a cutover-ready recipient.
 pub fn directoryReplacementAt(intents: []const Placement, group: u64, stage: ReplacementStage) !?Replacement {
@@ -1273,6 +1296,26 @@ test "directory replacement grants bind one replaying learner to the incumbent v
     const transfer: Transfer = .{ .group = 31, .from = 1, .to = 4, .generation = @splat(7) };
     var voters = [_]u64{ 3, 1, 2 };
     var learner = [_]u64{4};
+    var outgoing: @import("raft_engine").core.Status = .{
+        .id = 3,
+        .group_id = 31,
+        .soft = .{ .role = .leader, .leader_id = 3 },
+        .hard = .{ .current_term = 4, .commit_index = 17 },
+        .conf_state = .{ .voters = &voters },
+    };
+    try t.expect(needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+    try t.expect(!needsDirectoryLeaderTransfer(&rows, outgoing, 11));
+    outgoing.conf_state.learners = &learner;
+    try t.expect(needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+    rows[3].serving_state = .cutover_ready;
+    try t.expect(needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+    rows[3].serving_state = .replaying;
+    outgoing.conf_state.voters_outgoing = &voters;
+    try t.expect(!needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+    outgoing.conf_state.voters_outgoing = &.{};
+    outgoing.conf_state.voters = voters[0..2];
+    try t.expect(!needsDirectoryLeaderTransfer(&rows, outgoing, 13));
+
     var donor: @import("raft_engine").core.Status = .{
         .id = 1,
         .group_id = 31,
@@ -1280,6 +1323,7 @@ test "directory replacement grants bind one replaying learner to the incumbent v
         .hard = .{ .current_term = 4, .commit_index = 17 },
         .conf_state = .{ .voters = &voters, .learners = &learner },
     };
+    try t.expect(!needsDirectoryLeaderTransfer(&rows, donor, 11));
     var receiver = donor;
     receiver.id = 4;
     receiver.soft.role = .follower;
