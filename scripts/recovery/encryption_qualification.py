@@ -86,6 +86,7 @@ PROOF_TESTS = {
 STORAGE_TESTS = (
     "QuePaxa learner resumes interrupted copy only for the same plan and cut",
     "relational integrity restore staging enrolls only a complete released cohort under the current catalog",
+    "relational integrity restore staging replays the sealed reservation on a lagging released Raft voter",
     "db ordered timeline SQL range activation is a durable control without row time",
     "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart",
     "statement lock denials preserve the exact outcome through receipt replay",
@@ -131,6 +132,9 @@ AUTHORIZATION_TESTS = (
     # The grants check covers every referenced input. Projection and join
     # costing can change physical reads only after that admission succeeds.
     "SQL relation access authorizes each alias before projecting live managed fields",
+    "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages",
+    "protected owner-local statement pins reject retained read owner disconnect during page encoding",
+    "retained read owner checks lease through graph and cursor reply encoding",
     "SQL relation access keeps only live ordered projections and every private sort input",
     "SQL relation access resolves protected grouping keys before authorizing aggregate consumers",
     "SQL relation access retains managed input provenance across expression and operator boundaries",
