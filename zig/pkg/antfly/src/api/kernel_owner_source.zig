@@ -7460,8 +7460,10 @@ pub const ProvisionedKernelOwnerSource = struct {
                     if (hooks.entered_inspection) |entered| entered.* = true;
                 };
                 staged_result = try pin.owner().inspectConfigured(table_name, descriptor.schema_json);
-                if (staged_result.?.restore_repair_pending != 0) {
-                    // A newly discovered restore needs a structural turn.
+                if (staged_result == null or staged_result.?.restore_repair_pending != 0) {
+                    // An older kernel or a newly discovered restore needs a
+                    // structural turn. Keep the shared pin read-only.
+                    if (staged_result == null) staged_result = .{ .state = .busy };
                     lock(&self.mutex.state);
                     pin.entry.repair_configuration = null;
                     self.mutex.unlock();
