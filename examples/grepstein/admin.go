@@ -143,7 +143,7 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 			c = v
 		}
 	}
-	if !audiencePattern.MatchString(aud) || c.ID == "" || reviewHandler(c.tableURL, client) == nil || os.Getenv("GREPSTEIN_REVIEWERS") != "" {
+	if !audiencePattern.MatchString(aud) || c.ID == "" || reviewHandler(c.tableURL, client) == nil || os.Getenv("GREPSTEIN_REVIEWERS") != "" || os.Getenv("GREPSTEIN_AI_REVIEWERS") != "" {
 		return nil, errors.New("admin requires IAP, a dedicated reviewer key and a private journal")
 	}
 	publication, err := publicationPipelineName(os.Getenv("GREPSTEIN_PUBLICATION_PIPELINE"))
