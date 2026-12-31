@@ -567,8 +567,37 @@ pub fn flashCausalAttentionAlignedParallelWithGemm(
     output: []f32,
     workspaces: []const []align(64) f32,
 ) !void {
-    if (q_seq_len % BLOCK_Q != 0 or query_position_offset % BLOCK_Q != 0 or query_position_offset < kv_position_offset) return error.InvalidAttentionShape;
-    return flashCausalParallel(Gemm, true, io, Q, K, V, null, null, sliding_window, 1, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+    return flashCausalAttentionAlignedRowsParallelWithGemm(Gemm, io, Q, K, V, sliding_window, q_seq_len, 0, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+}
+
+/// `flashCausalAttentionAlignedParallelWithGemm` over `live` query rows that
+/// sit `lead` rows into the aligned blocks: `Q` and `output` hold only the
+/// live rows; the blocks' other rows run on zero queries and are not
+/// written. No padded copy of the queries or the output is made.
+pub fn flashCausalAttentionAlignedRowsParallelWithGemm(
+    comptime Gemm: type,
+    io: ?std.Io,
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    sliding_window: usize,
+    q_seq_len: usize,
+    lead: usize,
+    live: usize,
+    kv_seq_len: usize,
+    query_position_offset: usize,
+    kv_position_offset: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+    workspaces: []const []align(64) f32,
+) !void {
+    if (q_seq_len % BLOCK_Q != 0 or query_position_offset % BLOCK_Q != 0 or query_position_offset < kv_position_offset or
+        live == 0 or lead + live > q_seq_len) return error.InvalidAttentionShape;
+    const width = std.math.mul(usize, num_heads, head_dim) catch return error.InvalidAttentionShape;
+    if (Q.len != live * width or output.len != live * width) return error.InvalidAttentionShape;
+    return flashCausalParallelRows(Gemm, true, lead, live, io, Q, K, V, null, null, sliding_window, 1, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
 }
 
 fn flashCausalParallel(
@@ -592,9 +621,40 @@ fn flashCausalParallel(
     output: []f32,
     workspaces: []const []align(64) f32,
 ) !void {
+    return flashCausalParallelRows(Gemm, aligned, 0, batch * q_seq_len, io, Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+}
+
+fn flashCausalParallelRows(
+    comptime Gemm: type,
+    comptime aligned: bool,
+    lead: usize,
+    live: usize,
+    io: ?std.Io,
+    Q: []const f32,
+    K: []const f32,
+    V: []const f32,
+    bias: ?[]const f32,
+    attn_or_mask: ?[]const u8,
+    sliding_window: usize,
+    batch: usize,
+    q_seq_len: usize,
+    kv_seq_len: usize,
+    query_position_offset: usize,
+    kv_position_offset: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    output: []f32,
+    workspaces: []const []align(64) f32,
+) !void {
     if (workspaces.len == 0 or workspaces.len > flash_causal_max_lanes) return error.InvalidAttentionWorkspace;
-    var problem = try FlashCausalProblem.init(Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces);
+    // A live window of rows validates against the whole blocks' extents
+    // through zero-length stand-ins; `runItem` reads and writes live rows only.
+    const windowed = lead != 0 or live != batch * q_seq_len;
+    var problem = try FlashCausalProblem.initRows(Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces, windowed);
     problem.aligned = aligned;
+    problem.q_lead = lead;
+    problem.q_live = live;
     const items = problem.items();
     const lanes = @min(workspaces.len, items);
     if (lanes <= 1) {
@@ -655,12 +715,24 @@ const FlashCausalProblem = struct {
     /// Key blocks end at the query block's last position
     /// (`flashCausalAttentionAlignedParallelWithGemm`).
     aligned: bool = false,
+    /// `Q` and `output` hold rows `q_lead..q_lead + q_live` of the blocks.
+    q_lead: usize = 0,
+    q_live: usize = 0,
 
     /// Validates every operand and alias, then zeroes `output`.
     fn init(Q: []const f32, K: []const f32, V: []const f32, bias: ?[]const f32, attn_or_mask: ?[]const u8, sliding_window: usize, batch: usize, q_seq_len: usize, kv_seq_len: usize, query_position_offset: usize, kv_position_offset: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, output: []f32, workspaces: []const []align(64) f32) !FlashCausalProblem {
-        const shape = try hostAttentionShape(Q.len, K.len, V.len, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim);
+        var made = try initRows(Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces, false);
+        made.q_live = batch * q_seq_len;
+        return made;
+    }
+
+    /// `init`; with `windowed`, `Q` and `output` hold the caller's live rows
+    /// only (already checked against them) and the extents are the blocks'.
+    fn initRows(Q: []const f32, K: []const f32, V: []const f32, bias: ?[]const f32, attn_or_mask: ?[]const u8, sliding_window: usize, batch: usize, q_seq_len: usize, kv_seq_len: usize, query_position_offset: usize, kv_position_offset: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, output: []f32, workspaces: []const []align(64) f32, windowed: bool) !FlashCausalProblem {
+        const whole = std.math.mul(usize, batch * q_seq_len, num_heads * head_dim) catch return error.InvalidAttentionShape;
+        const shape = try hostAttentionShape(if (windowed) whole else Q.len, K.len, V.len, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim);
         const plan = try FlashCausalWorkspace.init(q_seq_len, kv_seq_len, head_dim);
-        if (output.len != shape.q_expected) return error.InvalidAttentionShape;
+        if (!windowed and output.len != shape.q_expected) return error.InvalidAttentionShape;
         const Alias = struct {
             fn overlaps(a: []const f32, b: []const f32) bool {
                 return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len * 4 and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len * 4;
@@ -743,10 +815,15 @@ const FlashCausalProblem = struct {
 
         // Pack Q for this head's Q-block into a contiguous tile.
         // Q is token-major so each Q row is at stride H_q in memory.
+        // Rows outside the live window (`q_lead`, `q_live`) are zero.
         for (0..cur_bq) |qi_local| {
-            const qi = q_start + qi_local;
-            const src = Q[(b * q_seq_len + qi) * H_q + h * head_dim ..][0..head_dim];
-            @memcpy(q_pack[qi_local * head_dim ..][0..head_dim], src);
+            const row = b * q_seq_len + q_start + qi_local;
+            const dst_pack = q_pack[qi_local * head_dim ..][0..head_dim];
+            if (row < self.q_lead or row >= self.q_lead + self.q_live) {
+                @memset(dst_pack, 0);
+                continue;
+            }
+            @memcpy(dst_pack, Q[(row - self.q_lead) * H_q + h * head_dim ..][0..head_dim]);
         }
         // Packed output accumulator for this Q-block; scattered back
         // to `output` at the end.
@@ -829,8 +906,9 @@ const FlashCausalProblem = struct {
         // applying the final 1/row_sum normalization in the same
         // pass to avoid an extra memory sweep.
         for (0..cur_bq) |qi_local| {
-            const qi = q_start + qi_local;
-            const dst = output[(b * q_seq_len + qi) * H_q + h * head_dim ..][0..head_dim];
+            const row = b * q_seq_len + q_start + qi_local;
+            if (row < self.q_lead or row >= self.q_lead + self.q_live) continue;
+            const dst = output[(row - self.q_lead) * H_q + h * head_dim ..][0..head_dim];
             const src = out_pack[qi_local * head_dim ..][0..head_dim];
             if (row_sum[qi_local] != 0.0) {
                 const inv_sum = 1.0 / row_sum[qi_local];

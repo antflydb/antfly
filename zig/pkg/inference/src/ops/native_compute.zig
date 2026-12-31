@@ -39209,12 +39209,12 @@ fn tryGqaTiledPagedPrefill(
     if (span.begin == span.end) return false;
     // Fixed tiles at fixed positions: a prompt row's attention is the same
     // whichever chunk computes it. Its query block starts at a multiple of
-    // the flash query block and holds that many rows, its key blocks start
+    // the flash query block and holds that many rows (rows of the block
+    // outside this chunk run on zero queries), its key blocks start
     // at multiples of the key block, and the last one ends at the query
     // block's last position (zero rows past the cache, which causality
     // masks), so every GEMM of the row has one shape and the row one place
-    // in it. Rows of the block outside this
-    // chunk run on zero queries and their outputs are dropped. A 1,080-row
+    // in it; nothing is written for the outside rows. A 1,080-row
     // prompt otherwise took one schedule cold and another as a 24-row
     // suffix after a prompt-cache hit, or as 64- or 128-row chunks beside
     // other requests, and the text changed (plan-execution.md, "Native CPU
@@ -39236,9 +39236,7 @@ fn tryGqaTiledPagedPrefill(
     // the tiled schedule (16 MiB sent both to the per-key loop).
     const max_scratch = 64 * 1024 * 1024;
     if (packed_elements > max_scratch / @sizeOf(f32)) return false;
-    const padded_query_elements = if (aligned) try std.math.mul(usize, queries, heads * head_dim) else 0;
-    const padded_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
-    const workspace_offset = std.mem.alignForward(usize, padded_offset + 2 * padded_query_elements, 64 / @sizeOf(f32));
+    const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
     // The BF16 schedule admits only the full causal prefix. Offsets,
     // visibility overrides and clipped windows retain their F32 semantics.
     const bf16_elements = if (!aligned and self.bf16_decoder_prefill and queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
@@ -39304,14 +39302,7 @@ fn tryGqaTiledPagedPrefill(
         try linalg.attention.flashCausalAttentionHostIntoParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
         return true;
     }
-    const row_width = heads * head_dim;
-    const padded_query = scratch[padded_offset..][0..padded_query_elements];
-    const padded_output = scratch[padded_offset + padded_query_elements ..][0..padded_query_elements];
-    @memset(padded_query[0 .. lead_rows * row_width], 0);
-    @memcpy(padded_query[lead_rows * row_width ..][0 .. live_queries * row_width], query);
-    @memset(padded_query[(lead_rows + live_queries) * row_width ..], 0);
-    try linalg.attention.flashCausalAttentionAlignedParallelWithGemm(native.SegmentAttentionGemm, self.io, padded_query, k, v, attention.sliding_window, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, padded_output, workspaces[0..lanes]);
-    @memcpy(output, padded_output[lead_rows * row_width ..][0 .. live_queries * row_width]);
+    try linalg.attention.flashCausalAttentionAlignedRowsParallelWithGemm(native.SegmentAttentionGemm, self.io, query, k, v, attention.sliding_window, queries, lead_rows, live_queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, workspaces[0..lanes]);
     return true;
 }
 
