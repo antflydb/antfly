@@ -20,7 +20,7 @@ import os
 import re
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -317,26 +317,8 @@ def voter_statement(session, gateway, case, before, after, *, evidence, step, lo
 
 
 @contextmanager
-def _voter_attempt(
-    session,
-    gateway,
-    case,
-    before,
-    after,
-    evidence,
-    step,
-    logs,
-    connections,
-    transactions,
-):
-    gateway_node, gateway_url = gateway
-    baseline = set(case.rows) | {"new"}
-    # Include new keys absent at admission. A schema-less document does
-    # not expose body as a named SQL column.
-    body = "_doc->>'body'" if case.mode == "document" else '"body"'
-    keys = ",".join("'" + key.replace("'", "''") + "'" for key, _ in after)
-    table = case.table.replace('"', '""')
-    select = f'SELECT _id,{body} FROM "{table}" WHERE _id IN ({keys}) ORDER BY _id'
+def _sql_connection(session, gateway_url, case, connections, transactions, logs=()):
+    """One connection and explicit read transaction, including error cleanup."""
     # A wire execution budget opts into idle-only connection admission.
     # Bound active requests at the client and forbid owner redirects.
     options = {"timeout": (5, 35), "allow_redirects": False}
@@ -356,6 +338,8 @@ def _voter_attempt(
         response = session.post(
             endpoint + "/sql", json=payload, headers=headers, **options
         )
+        if phase == "withdrawn":
+            return denied(case, response, 403)
         if response.status_code != 200:
             raise _StatementFailure(case.mode, phase, response, positions)
         result = response.json()
@@ -385,6 +369,52 @@ def _voter_attempt(
         if closed.status_code == 200 and closed.json() != {}:
             raise AssertionError("unexpected connection close response")
 
+    @contextmanager
+    def repeatable_read():
+        nonlocal transaction
+        begun = execute("BEGIN", "begin")
+        with _release("rollback", lambda: execute("ROLLBACK", "rollback")):
+            transaction = begun.get("session_id")
+            if (
+                begun.get("transaction_status") != "in_transaction"
+                or not isinstance(transaction, str)
+                or not transaction
+                or transaction in transactions
+            ):
+                raise AssertionError("initial reader did not open a fresh transaction")
+            transactions.add(transaction)
+            execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", "set")
+            yield
+
+    with _release("close", close):
+        if connection in connections:
+            raise AssertionError("initial reader reused a closed connection")
+        connections.add(connection)
+        yield execute, repeatable_read
+
+
+@contextmanager
+def _voter_attempt(
+    session,
+    gateway,
+    case,
+    before,
+    after,
+    evidence,
+    step,
+    logs,
+    connections,
+    transactions,
+):
+    gateway_node, gateway_url = gateway
+    baseline = set(case.rows) | {"new"}
+    # Include new keys absent at admission. A schema-less document does
+    # not expose body as a named SQL column.
+    body = "_doc->>'body'" if case.mode == "document" else '"body"'
+    keys = ",".join("'" + key.replace("'", "''") + "'" for key, _ in after)
+    table = case.table.replace('"', '""')
+    select = f'SELECT _id,{body} FROM "{table}" WHERE _id IN ({keys}) ORDER BY _id'
+
     def check(result, expected):
         rows = result["rows"]
         if rows != expected:
@@ -411,22 +441,10 @@ def _voter_attempt(
             retained_sha256=canonical_json_sha256(retained),
         )
 
-    with _release("close", close):
-        if connection in connections:
-            raise AssertionError("initial reader reused a closed connection")
-        connections.add(connection)
-        begun = execute("BEGIN", "begin")
-        with _release("rollback", lambda: execute("ROLLBACK", "rollback")):
-            transaction = begun.get("session_id")
-            if (
-                begun.get("transaction_status") != "in_transaction"
-                or not isinstance(transaction, str)
-                or not transaction
-                or transaction in transactions
-            ):
-                raise AssertionError("initial reader did not open a fresh transaction")
-            transactions.add(transaction)
-            execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", "set")
+    with _sql_connection(
+        session, gateway_url, case, connections, transactions, logs
+    ) as (execute, repeatable_read):
+        with repeatable_read():
             captured = check(execute(select, "capture"), before)
             yield compare
             assert comparisons == 1 and observed, (
@@ -447,6 +465,60 @@ def _voter_attempt(
         released_sha256=canonical_json_sha256(released),
         **observed,
     )
+
+
+@dataclass(frozen=True)
+class _Listener:
+    api_url: str
+    session: requests.Session = field(repr=False)
+
+
+@contextmanager
+def bearer_reader(client, credential):
+    # Keep a reader's identity independent of the concurrent admin session.
+    with requests.Session() as session:
+        session.trust_env = False
+        session.headers["Authorization"] = f"Bearer {credential['encoded']}"
+        yield _Listener(client.url, session)
+
+
+@contextmanager
+def revocable_statement(api, permissions, case, updated, credential):
+    """Hold the pre-write view, then remove its read grant without deleting the key."""
+    query = f'SELECT "body" FROM "{case.table}"'
+    original = sorted([row["body"]] for row in case.rows.values())
+    assert case.rows != updated.rows
+    with (
+        bearer_reader(api, credential) as reader,
+        _sql_connection(reader.session, reader.api_url, case, set(), set()) as (
+            execute,
+            repeatable_read,
+        ),
+        repeatable_read(),
+    ):
+
+        def retained(phase):
+            if sorted(execute(query, phase)["rows"]) != original:
+                raise AssertionError(f"{case.mode} SQL reader lost its pre-write view")
+
+        retained("capture")
+        yield
+        retained("retained")
+        withdraw(api, permissions, case)
+        try:
+            # The same open connection and bearer must be denied while the
+            # independent admin can still read the replacement image.
+            execute(query, "withdrawn")
+            control = api.request_raw(
+                "POST",
+                "/sql",
+                json={"statement": query},
+                timeout=30,
+                allow_redirects=False,
+            )
+            allowed(updated, control)
+        finally:
+            api.post(permissions, grant(case))
 
 
 @dataclass(frozen=True)
@@ -529,17 +601,7 @@ class StandbyPage:
             resumed_sha256=canonical_json_sha256(resumed),
         )
 
-    def assert_fenced(self, backend):
-        assert backend.api_url != self.origin
-        former = self._post(backend.session, self.origin, self.case, self.continuation)
-        assert former.status_code == 503, (self.case.mode, former.status_code)
-        assert former.json()["code"] == "read_requires_primary"
-        # The promoted host has the same data, but never owned this cut.
-        promoted = self._post(
-            backend.session, backend.api_url, self.case, self.continuation
-        )
-        assert promoted.status_code == 409, (self.case.mode, promoted.status_code)
-        assert promoted.json() == {"error": "retained_query_snapshot_unavailable"}
+    def _assert_withheld(self, response):
         withheld = (
             '"hits"',
             '"_source"',
@@ -548,13 +610,55 @@ class StandbyPage:
             self.case.later["body"],
             self.continuation["remote_snapshot"],
         )
-        for response in (former, promoted):
-            if any(value in response.text for value in withheld):
-                raise AssertionError("fenced standby reader disclosed retained data")
+        if any(value in response.text for value in withheld):
+            raise AssertionError("fenced standby reader disclosed retained data")
+
+    def assert_promoted_unavailable(self, backend):
+        # The promoted host has the same data, but never owned this cut.
+        assert backend.api_url != self.origin
+        promoted = self._post(
+            backend.session, backend.api_url, self.case, self.continuation
+        )
+        self._assert_withheld(promoted)
+        assert promoted.status_code == 409, (self.case.mode, promoted.status_code)
+        assert promoted.json() == {"error": "retained_query_snapshot_unavailable"}
+        return promoted.status_code
+
+    def assert_withdrawn(self, client, credential, control):
+        # This credential was valid when the primary issued and resumed the
+        # page. Its withdrawal must win even on a listener missing that cut.
+        assert credential["key_id"] != control["key_id"]
+        with bearer_reader(client, credential) as reader:
+            denied = self._post(
+                reader.session, reader.api_url, self.case, self.continuation
+            )
+        self._assert_withheld(denied)
+        _assert_query_withheld(
+            denied, ('"remote_snapshot"', "native2:", '"later"'), (401,)
+        )
+        assert "X-Antfly-Version" not in denied.headers
+        # Use the same query surface with a second key from the same account.
+        # Its new cut must include the write performed after the old capture.
+        current = replace(self.case, rows=self.case.rows | {"later": self.case.later})
+        with bearer_reader(client, control) as reader:
+            fresh = StandbyPage.capture(reader, current)
+            if (
+                fresh.continuation["remote_snapshot"]
+                == self.continuation["remote_snapshot"]
+            ):
+                raise AssertionError("new reader reused the withdrawn cut")
+            fresh.resume(reader)
+
+    def assert_fenced(self, backend):
+        assert backend.api_url != self.origin
+        former = self._post(backend.session, self.origin, self.case, self.continuation)
+        self._assert_withheld(former)
+        assert former.status_code == 503, (self.case.mode, former.status_code)
+        assert former.json()["code"] == "read_requires_primary"
         return dict(
             page_sha256=canonical_json_sha256(self.continuation["remote_snapshot"]),
             former_status=former.status_code,
-            promoted_status=promoted.status_code,
+            promoted_status=self.assert_promoted_unavailable(backend),
         )
 
 

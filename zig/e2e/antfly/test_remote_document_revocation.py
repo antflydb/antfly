@@ -33,6 +33,7 @@ from helpers import wait_until
 from test_auth import AuthApi
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
+    _assert_local_rows_at,
     _check_vector_probes,
     _create_cluster_table_when_admitted,
     _create_external_index,
@@ -49,6 +50,19 @@ from test_context_sources_auth import (
     _record_revocation,
 )
 from test_managed_raft_upgrade import record_traffic
+
+
+# Only fixed owner error names may be included in the SQL diagnostic. A
+# failed capture can also carry an arbitrary peer response.
+_CAPTURE_FAILURES = frozenset(
+    b"ReadUnavailable StorageReadTemporarilyUnavailable SqlStatementReadUnavailable "
+    b"RetainedReadNotFound RetainedReadExpired RetainedReadScopeChanged "
+    b"TopologyChanged NotLeader UnknownGroup GroupLeaderUnavailable "
+    b"Backpressured DeadlineExceeded Canceled Forbidden".split()
+)
+_SQL_OPERATIONS = frozenset(
+    "admit capture validate snapshot open open_snapshot open_frozen next close cancel".split()
+)
 
 
 def _retained_row_ids(body):
@@ -105,6 +119,7 @@ class _RemoteReads:
         # on the same thread. Classify a retained reply by its request.
         self.exchange = threading.local()
         self.observed = set()
+        self.capture_failure = None
 
     def observe(self, index, path, body, *, reply_status=None):
         if reply_status is None:
@@ -119,6 +134,14 @@ class _RemoteReads:
             match, change, done, expected_reply = self.pending
             if self.exchange.operation is not None:
                 self.observed.add((self.exchange.operation, reply_status or 0))
+                if self.exchange.operation == "capture" and (reply_status or 0) >= 400:
+                    self.capture_failure = (
+                        body.decode("ascii")
+                        if isinstance(body, bytes)
+                        and len(body) <= 64
+                        and body in _CAPTURE_FAILURES
+                        else "unknown"
+                    )
             if reply_status != expected_reply or not match(path, body):
                 return False
             self.pending = None
@@ -135,6 +158,7 @@ class _RemoteReads:
         done = Future()
         with self.lock:
             self.observed.clear()
+            self.capture_failure = None
             self.pending = (match, change, done, reply_status)
         try:
             response = read()
@@ -143,13 +167,45 @@ class _RemoteReads:
                 self.pending = None
         return response, done
 
+    def _sql_failure(self, mode, phase, response):
+        failure = statements._StatementFailure(mode, phase, response)
+        observed = {
+            (op if op in _SQL_OPERATIONS else "other", status)
+            for op, status in self.observed
+        }
+        failure.add_note(
+            f"Owner capture={self.capture_failure}, observed={sorted(observed)[:12]}"
+        )
+        return failure
+
+    def initial(self, case, fetch):
+        response, _ = self.observe_during(lambda *_: False, lambda: None, fetch)
+        if response.status_code != 200:
+            failure = self._sql_failure(case.mode, "capture", response)
+            # Only a recognized initial refusal before *any* owner dispatch
+            # may be polled again. In particular, never replay a canceled cut.
+            if not self.observed and failure.retry_capture:
+                return None
+            raise failure
+        return statements.allowed(case, response)
+
     def during(
-        self, match, change, read, owner_status, owner_method, *, at_reply=False
+        self,
+        match,
+        change,
+        read,
+        owner_status,
+        owner_method,
+        *,
+        at_reply=False,
+        fresh_mode=None,
     ):
         starts = {index: len(log) for index, log in self.traffic.items()}
         response, done = self.observe_during(
             match, change, read, reply_status=owner_status if at_reply else None
         )
+        if fresh_mode and not done.done():
+            raise self._sql_failure(fresh_mode, "fresh", response)
         assert done.done(), (
             "no intercepted owner read",
             response.status_code,
@@ -163,6 +219,29 @@ class _RemoteReads:
             for method, route, status, _ in self.traffic[index][starts[index] :]
         ), (owner_method, path, owner_status)
         return response
+
+
+def _fresh_after_overwrite(
+    cluster, topology, owners, target, updated, reads, match, fetch
+):
+    # A committed write and an earlier retained reply do not prove every
+    # possible reader has applied the replacement. Wait on direct replica
+    # lookups before issuing exactly one new SQL statement via the gateway.
+    (group,) = topology[1]
+    assert len(owners) == 3 and owners <= set(cluster.data_node_ids)
+    _assert_local_rows_at(
+        cluster,
+        cluster.last_metadata_snapshots[0],
+        cluster.data_urls,
+        topology,
+        {target: updated.rows[target]},
+        rosters={group: owners},
+        consistency="read_index",
+        timeout_s=5,
+    )
+    return reads.during(
+        match, lambda: None, fetch, 200, "POST", at_reply=True, fresh_mode=updated.mode
+    )
 
 
 @pytest.fixture(params=("raft", "quepaxa"))
@@ -261,12 +340,6 @@ def _check_remote_statement(cluster, reads, request, case):
     def fetch():
         return statements.fetch(api, case, key)
 
-    def ready():
-        result = fetch()
-        if result.status_code in (409, 503) and result.json().get("retryable") is True:
-            return None
-        return statements.allowed(case, result)
-
     def regrant():
         statements.withdraw(api, permissions, case)
         api.post(permissions, statements.grant(case))
@@ -278,7 +351,7 @@ def _check_remote_statement(cluster, reads, request, case):
         result = reads.during(owner_page, change, fetch, 200, "POST", at_reply=True)
         return statements.denied(case, result, 403)
 
-    initial = wait_until(ready, timeout_s=30)
+    initial = wait_until(lambda: reads.initial(case, fetch), timeout_s=30)
     assert initial is not None, case.mode
     # Hold the first page request after the owner issued a cursor but
     # before it reads any rows. Overwrite an existing key while the same
@@ -301,12 +374,15 @@ def _check_remote_statement(cluster, reads, request, case):
         assert not receipt.get("failure") and not receipt.get("failed")
         writes.append(response)
 
-    held = reads.during(first_page, overwrite, fetch, 200, "POST")
-    statements.allowed(case, held)
-    assert case.later["body"] not in held.text
-    fresh = reads.during(owner_page, lambda: None, fetch, 200, "POST", at_reply=True)
-    statements.allowed(updated, fresh)
-    assert case.rows[target]["body"] not in fresh.text
+    with statements.revocable_statement(api, permissions, case, updated, key):
+        held = reads.during(first_page, overwrite, fetch, 200, "POST")
+        statements.allowed(case, held)
+        assert case.later["body"] not in held.text
+        fresh = _fresh_after_overwrite(
+            cluster, topology, owners, target, updated, reads, owner_page, fetch
+        )
+        statements.allowed(updated, fresh)
+        assert case.rows[target]["body"] not in fresh.text
 
     replaced = intercept(regrant)
     restored = statements.allowed(updated, fetch())
