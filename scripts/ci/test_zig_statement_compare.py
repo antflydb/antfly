@@ -348,6 +348,48 @@ class ComparisonTests(unittest.TestCase):
             ):
                 self.assertIn(flag, command)
 
+    def test_native_main_rechecks_tracking_ref_with_clean_detached_checkouts(self):
+        self.report = lambda arm: release_report(arm, rounds=1200, paced=True)
+        for trials, actual in ((0, "moved"), (1, "moved"), (4, "moved"), (4, None)):
+            self.builds.clear()
+            self.launches.clear()
+
+            def tracking_ref(ref):
+                self.assertEqual(ref, "origin/main")
+                if not self.builds or len(self.launches) < trials:
+                    return "base"
+                if actual is None:
+                    raise subprocess.CalledProcessError(128, ["git", "rev-parse"])
+                return actual
+
+            with (
+                self.subTest(trials=trials, actual=actual),
+                patch.object(compare, "remote_commit", tracking_ref),
+            ):
+                result = self.invoke(
+                    f"tracking-{trials}-{actual}",
+                    "--native-main",
+                    "--size",
+                    "release",
+                    "--reader-period-ms",
+                    "100",
+                    disabled=None,
+                )
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["base_commit"], "base")
+                self.assertEqual(len(self.launches), trials)
+                self.assertEqual(len(result["runs"]), trials)
+                self.assertEqual(
+                    result["baseline_mismatch"],
+                    dict(
+                        ref="origin/main",
+                        expected="base",
+                        actual=actual,
+                        index=trials - 1 if trials else 0,
+                        phase="after" if trials else "before",
+                    ),
+                )
+
     def test_native_reuse_rejects_a_server_built_with_local_inference(self):
         self.report = release_report
         args = ("--native-main", "--size", "release")

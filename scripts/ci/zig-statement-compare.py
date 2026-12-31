@@ -1018,6 +1018,25 @@ def main():
         pending.write_text(json.dumps(manifest, indent=2))
         pending.replace(output / "manifest.json")
 
+    def verify_baseline(index, phase):
+        # A fetch in another worktree can move origin/main without changing
+        # either detached checkout. Keep the original pin and any finished runs.
+        if not args.native_main:
+            return True
+        try:
+            actual = remote_commit(args.base_ref)
+        except (OSError, subprocess.CalledProcessError):
+            actual = None
+        if actual == base:
+            return True
+        mismatch = dict(
+            ref=args.base_ref, expected=base, actual=actual, index=index, phase=phase
+        )
+        print("Native baseline changed or unavailable", mismatch, flush=True)
+        manifest["baseline_mismatch"] = mismatch
+        save()
+        return False
+
     def verify_executable(arm, index, phase):
         # A long build or idle wait can separate the install from a measured
         # run by hours. Check outside the timed region, including mirrored runs.
@@ -1187,6 +1206,8 @@ def main():
             break
         if not verify_executable(arm, index, "before"):
             return 1
+        if not verify_baseline(index, "before"):
+            return 1
         progress = dest / f"{index}.progress.json"
         # The first fixture callback runs only after both servers start.
         progress.write_text(
@@ -1349,6 +1370,8 @@ def main():
             )
         manifest["runs"].append(run)
         manifest["comparison_coverage"] = comparison_coverage(manifest["runs"], order)
+        if not verify_baseline(index, "after"):
+            return 1
         save()
         if termination == "measurement_interrupted":
             break
