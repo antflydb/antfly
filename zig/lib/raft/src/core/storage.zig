@@ -71,6 +71,10 @@ pub const Storage = struct {
         return metadata;
     }
 
+    /// Return an owned snapshot of a durable cut. During publication a
+    /// provider may return SnapshotTemporarilyUnavailable before exposing a
+    /// payload. Only an outbound replication probe may defer this read.
+    /// Missing, inconsistent and unauthenticated snapshots remain errors.
     pub fn snapshot(self: Storage, alloc: std.mem.Allocator) !types.Snapshot {
         return try self.vtable.snapshot(self.ptr, alloc);
     }
