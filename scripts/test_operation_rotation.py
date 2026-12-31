@@ -16,6 +16,7 @@
 """Managed Raft cohort rotation on Raft and QuePaxa deployment hosts."""
 
 import hashlib
+import io
 import json
 import secrets
 import zlib
@@ -27,8 +28,8 @@ from types import SimpleNamespace
 import pytest
 
 import encryption_operation
-from recovery import operation_rotation as rotation, operations
-from recovery.evidence import canonical_json_sha256 as digest
+from recovery import operation_control, operation_rotation as rotation, operations
+from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256 as digest
 from test_operation_managed import advance_to
 from test_operations import after_receipt_sync
 
@@ -81,6 +82,7 @@ def case(tmp_path, request, monkeypatch):
     h = SimpleNamespace(
         plan=plan,
         target=target,
+        transport=rotation._post,
         secret=secrets.token_bytes(32),
         observer=secret,
         state=state,
@@ -191,6 +193,95 @@ def case(tmp_path, request, monkeypatch):
 
     h.turn, h.ready, h.select, h.stop, h.restart = turn, ready, select, stop, restart
     return h
+
+
+def test_rotation_connect_spends_parent_deadline_before_sending(monkeypatch):
+    class Connection:
+        def __init__(self, *args, timeout):
+            assert timeout == 2
+            self.sock = self
+
+        def connect(self):
+            monkeypatch.setattr(time, "monotonic", lambda: 13)
+
+        def settimeout(self, timeout):
+            pytest.fail("an expired connection cannot send a rotation request")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(rotation.http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(time, "monotonic", lambda: 10)
+    limits = dict(max_rows=1, memory_bytes=4 << 20, max_bytes=1024, concurrency=1)
+    target = dict(origin="http://127.0.0.1:8831", group=28)
+    with (
+        pytest.raises(RecoveryDeadlineExceeded),
+        operation_control.admitted(12, limits),
+    ):
+        rotation._post(target, {}, 30, auth=("operator", "test"))
+
+
+@pytest.mark.parametrize("stop", ["connect", "reply"])
+def test_rotation_withdrawal_reconciles_exactly_one_dispatch(case, monkeypatch, stop):
+    case.ready()
+    server = rotation._post
+    events = []
+    deadline = time.monotonic() + 30
+
+    class Reply(io.BytesIO):
+        status = 202
+
+        def isclosed(self):
+            return self.closed
+
+        def read1(self, size):
+            events.append("reply")
+            return self.read(1)
+
+    class Connection:
+        def __init__(self, *args, timeout):
+            self.sock = self
+
+        def connect(self):
+            events.append("connect")
+
+        def settimeout(self, timeout):
+            assert 0 < timeout <= 30
+
+        def request(self, method, path, body, headers):
+            assert method == "POST"
+            self.result = server(case.target, json.loads(body), deadline)
+
+        def getresponse(self):
+            self.sock = None  # Connection: close
+            return Reply(json.dumps(self.result).encode())
+
+        def close(self):
+            events.append("closed")
+
+    def post(target, payload, deadline, *, auth=None):
+        if payload["inspect_only"]:
+            return server(target, payload, deadline, auth=auth)
+        return case.transport(target, payload, deadline, auth=auth)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rotation.http.client, "HTTPConnection", Connection)
+        patch.setattr(rotation, "_post", post)
+        with (
+            pytest.raises(operations.OperationFailed) as failed,
+            operation_control.admitted(
+                deadline, case.plan["limits"], cancelled=lambda: stop in events
+            ),
+        ):
+            case.turn(deadline=deadline)
+    assert failed.value.report["error"] == "interrupted"
+    assert events == (
+        ["connect", "closed"] if stop == "connect" else ["connect", "reply", "closed"]
+    )
+    assert len(case.mutate) == int(stop == "reply")
+    state = json.loads(case.checkpoint.read_bytes())["state"]
+    assert state["data"][operations._DISPATCH]["member"] == case.plan["operation_id"]
+    assert case.turn()["phase"] == "publish" and len(case.mutate) == 1
 
 
 def test_lost_post_and_rejoin_on_independent_controller_turns(case):

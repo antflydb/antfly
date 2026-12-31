@@ -110,34 +110,42 @@ def _post(target, payload, deadline, *, auth=None):
         user, password = auth
         require(user and password and ":" not in user, "invalid rotation identity")
         header = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
-    connection = http.client.HTTPConnection(
-        endpoint.hostname, endpoint.port, timeout=remaining_seconds(deadline)
-    )
     body = json.dumps(payload).encode()
     require(len(body) <= _LIMIT, "rotation request too large")
+
+    def remaining():
+        return operation_control.request_timeout(deadline=deadline)
+
+    connection = http.client.HTTPConnection(
+        endpoint.hostname, endpoint.port, timeout=remaining()
+    )
     try:
         # Direct origin only. No redirects, proxy environment, or implicit retries.
+        # A stop during connect must not dispatch an already journaled POST.
+        connection.connect()
+        transport = connection.sock
+        transport.settimeout(remaining())
         connection.request(
             "POST",
             f"/admin/v1/raft/groups/{target['group']}/replica-rotation",
             body,
             {"Content-Type": "application/json", "Authorization": header},
         )
-        connection.sock.settimeout(remaining_seconds(deadline))
-        response = connection.getresponse()
-        require(response.status in (200, 202), "managed rotation unavailable")
-        data = bytearray()
-        while len(data) <= _LIMIT:
-            if connection.sock is not None:
-                connection.sock.settimeout(remaining_seconds(deadline))
-            chunk = response.read1(_LIMIT + 1 - len(data))
-            if not chunk:
-                break
-            data.extend(chunk)
-            remaining_seconds(deadline)
-        remaining_seconds(deadline)
-        require(len(data) <= _LIMIT, "oversized rotation response")
-        return json.loads(data, object_pairs_hook=unique_fields)
+        transport.settimeout(remaining())
+        with connection.getresponse() as response:
+            require(response.status in (200, 202), "managed rotation unavailable")
+            data = bytearray()
+            # A Connection: close response detaches the socket from the
+            # connection while its reader still holds the transport open.
+            while not response.isclosed() and len(data) <= _LIMIT:
+                transport.settimeout(remaining())
+                chunk = response.read1(_LIMIT + 1 - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            remaining()
+            require(len(data) <= _LIMIT, "oversized rotation response")
+            return json.loads(data, object_pairs_hook=unique_fields)
     finally:
         connection.close()
 
