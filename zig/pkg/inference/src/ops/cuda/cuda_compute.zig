@@ -30059,6 +30059,38 @@ fn activationMultiply(ctx: *anyopaque, gate: CT, up: CT, activation: ops.Decoder
     return result;
 }
 
+/// `r + rmsNorm(x)` in F32 with a BF16 copy of the sum for a projection
+/// that reads it next (the `rmsNormAddTensor` rows). Null where the kernel
+/// or the BF16 GEMM is unavailable.
+fn rmsNormAddBf16Mirror(self: *CudaCompute, input: CT, weight: CT, residual: CT, dim: usize, eps: f32) !?CT {
+    const input_tensor = tensorFromCt(input);
+    const weight_tensor = tensorFromCt(weight);
+    const residual_tensor = tensorFromCt(residual);
+    try ensureF32(input_tensor);
+    try ensureF32(residual_tensor);
+    if (input_tensor.elem_count != residual_tensor.elem_count or !sameShape(input_tensor.shape, residual_tensor.shape)) return error.InvalidShape;
+    if (dim == 0 or input_tensor.elem_count % dim != 0) return error.InvalidShape;
+    try ensureCount(weight_tensor, dim);
+    const rows = input_tensor.elem_count / dim;
+    if (rows < 2 or self.kernels.rms_norm_add_f32_bf16 == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or self.cublaslt == null) return null;
+    const shape = try dupeShape(self.allocator, input_tensor.shape);
+    errdefer self.allocator.free(shape);
+    var device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    var mirror = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(u16));
+    errdefer discardUnpublishedDeviceBuffer(self, &mirror);
+    var norm_profile_scope = beginPrefillProfile(self, .norm, rows);
+    defer if (norm_profile_scope) |*scope| scope.end();
+    try self.kernels.launchRmsNormAddF32Bf16(&self.ctx, device, mirror, input_tensor.buffer, weight_tensor.buffer, residual_tensor.buffer, rows, dim, eps);
+    self.stats.launch_norm += 1;
+    self.stats.launch_norm_rms_add += 1;
+    self.stats.rms_norm_add_fused += 1;
+    self.stats.rms_norm_bf16_mirror_hits += 1;
+    const result = try createTensorWithDTypeAndBf16Mirror(self, device, mirror, shape, input_tensor.elem_count, .f32);
+    tensorFromCt(result).owns_bf16_mirror = true;
+    return result;
+}
+
 /// An EmbeddingGemma 2 layer norm by weight kind, as one kernel. Alone it
 /// writes the F32 rows and a BF16 copy, which the projection that follows
 /// reads instead of converting the rows itself. With a residual it is the
@@ -30075,6 +30107,9 @@ fn embeddingWorkspaceNorm(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingMode
     const weight = try getWeight(ctx, name);
     if (tensorFromCt(weight).dtype != .f32) return null;
     if (residual) |sum_with| {
+        // The post-FFN sum feeds the per-layer input gate's projection
+        // next: it carries a BF16 copy for it (same rows as the F32 add).
+        if (scale == 1 and kind == .post_ffn_norm) if (try rmsNormAddBf16Mirror(self, input, weight, sum_with, dim, eps)) |result| return result;
         if (scale == 1) return rmsNormAddTensor(ctx, input, weight, sum_with, dim, eps);
         const scalar = try getWeight(ctx, try std.fmt.bufPrint(&name_buffer, "language_model.layers.{d}.layer_scalar", .{layer}));
         if (tensorFromCt(scalar).dtype != .f32 or tensorFromCt(scalar).elem_count != 1) return null;
