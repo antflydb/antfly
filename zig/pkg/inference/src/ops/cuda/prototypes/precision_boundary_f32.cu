@@ -58,6 +58,21 @@ extern "C" __global__ void antfly_clamp_narrow_f16(const float *input, unsigned 
   output[i] = __half_as_ushort(__float2half_rn(value));
 }
 
+// native-program:entry antfly_clamp_narrow_bf16
+// `antfly_clamp_f32` then the BF16 narrowing of `antfly_f32_to_bf16` (the
+// same round-to-nearest-even on the bits, NaN included) in one pass: a
+// clipped projection's input published straight into the GEMM's BF16
+// activation plane.
+extern "C" __global__ void antfly_clamp_narrow_bf16(const float *input, unsigned short *output, unsigned count, float lower, float upper, unsigned bounds) {
+  const unsigned i = precision_boundary::index();
+  if (i >= count) return;
+  float value = input[i];
+  if (bounds & 1u) value = fmaxf(value, lower);
+  if (bounds & 2u) value = fminf(value, upper);
+  const unsigned bits = __float_as_uint(value);
+  output[i] = (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
 // native-program:entry antfly_widen_16bit_f32
 // Exact widening of stored F16 or BF16 values.
 extern "C" __global__ void antfly_widen_16bit_f32(const unsigned short *input, float *output, unsigned count, unsigned bf16) {

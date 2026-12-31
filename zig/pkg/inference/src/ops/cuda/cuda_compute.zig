@@ -14267,13 +14267,13 @@ fn tryCublasLtF16Linear(
     return true;
 }
 
-/// `clamp(linear(clamp(input)))` on the F16-weight cuBLASLt route that
-/// `linearNoBiasInto` takes for these shapes: the input clamp is folded into
-/// the F32 to F16 activation narrowing (the bits of clamping, then narrowing)
-/// and the output clamp runs once in place on the product, so the clipped
-/// projection costs one staging pass and the GEMM instead of three F32 passes
-/// around it. Every other route, and SiLU outputs, decline to the caller's
-/// clamp, linear, clamp.
+/// `clamp(linear(clamp(input)))` on the F16- or BF16-weight cuBLASLt route
+/// that `linearNoBiasInto` takes for these shapes: the input clamp is folded
+/// into the F32 to F16 or BF16 activation narrowing (the bits of clamping,
+/// then narrowing) and the output clamp runs once in place on the product, so
+/// the clipped projection costs one staging pass and the GEMM instead of
+/// three F32 passes around it. Every other route, and SiLU outputs, decline
+/// to the caller's clamp, linear, clamp.
 fn clippedLinearOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, p: ops.ClippedLinearParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     try p.validate();
@@ -14284,6 +14284,7 @@ fn clippedLinearOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, p: ops.ClippedL
     const in_dim: usize = p.in_dim;
     const out_dim: usize = p.out_dim;
     if (input.dtype != .f32 or input.quant_type != null or input.elem_count != rows * in_dim) return null;
+    if (isBf16Weight(weight) and weight.quant_type == null and weight.elem_count == out_dim * in_dim) return clippedBf16Linear(self, input, weight, p);
     if (!isF16Weight(weight) or weight.quant_type != null or weight.elem_count != out_dim * in_dim) return null;
     // Only where `linearNoBiasInto` itself reaches `tryCublasLtF16Linear`.
     if (rows <= 1 or rows == self.causal_decode_rows or boundaryMixedWeight(self, weight) != null or
@@ -14308,6 +14309,45 @@ fn clippedLinearOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, p: ops.ClippedL
     } else try convertF16ActivationForCublasLt(self, input, staged, rows, in_dim);
     try plan.submit(&self.ctx);
     self.stats.f16_cublaslt_linear_calls += 1;
+    self.stats.launch_linear += 1;
+    const output_lower: ?f32 = if (p.flags & 4 != 0) p.output_min else null;
+    const output_upper: ?f32 = if (p.flags & 8 != 0) p.output_max else null;
+    if (output_lower != null or output_upper != null) {
+        try self.scalar_clamp_kernel.launch(&self.ctx, output.buffer.ptr, output.buffer.ptr, rows * out_dim, output_lower, output_upper);
+        self.stats.launch_elementwise += 1;
+    }
+    return output.intoTensor();
+}
+
+/// The BF16-weight half of `clippedLinearOp`: exactly where
+/// `linearNoBiasInto` reaches `tryCublasLtBf16Linear` with one physical row
+/// per row (the compact vision tower's matrices), with the input clamp folded
+/// into the BF16 narrowing `convertBf16ActivationForCublasLt` would do after
+/// a separate clamp. An input that carries a BF16 mirror declines: the
+/// separate clamp's result has none, so its projection narrows again.
+fn clippedBf16Linear(self: *CudaCompute, input: *const CudaTensor, weight: *const CudaTensor, p: ops.ClippedLinearParams) !?CT {
+    const rows: usize = p.rows;
+    const in_dim: usize = p.in_dim;
+    const out_dim: usize = p.out_dim;
+    if (rows <= 1 or rows == self.causal_decode_rows or boundaryMixedWeight(self, weight) != null or
+        weightBf16MirrorForRows(self, weight, rows) != null or input.bf16_mirror.ptr != 0 or
+        lightOnGemmPhysicalRows(self, rows) != rows or
+        (self.gemma4.projector_precision != .standard and weight.gemma4_projector_weight)) return null;
+    const activation = try acquireBf16ActivationForCublasLt(self, input, rows, in_dim, rows) orelse return null;
+    if (!activation.cast or activation.tail.len != 0) return null;
+    var output = try OwnedF32Output.alloc2(self, rows, out_dim, rows * out_dim);
+    defer output.deinit();
+    var plan = try prepareBf16Projection(self, output.buffer, activation.buffer, weight.buffer, cublasLtWorkspace(self), rows, in_dim, out_dim, false) orelse return null;
+    defer plan.deinit();
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    const input_lower: ?f32 = if (p.flags & 1 != 0) p.input_min else null;
+    const input_upper: ?f32 = if (p.flags & 2 != 0) p.input_max else null;
+    if (input_lower != null or input_upper != null) {
+        try self.scalar_clamp_kernel.narrowBf16(&self.ctx, input.buffer.ptr, activation.buffer.ptr, rows * in_dim, input_lower, input_upper);
+        self.stats.bf16_cublaslt_activation_staging_calls += 1;
+    } else try convertBf16ActivationForCublasLt(self, input, activation, rows);
+    try plan.submit(self);
+    self.stats.bf16_cublaslt_linear_calls += 1;
     self.stats.launch_linear += 1;
     const output_lower: ?f32 = if (p.flags & 4 != 0) p.output_min else null;
     const output_upper: ?f32 = if (p.flags & 8 != 0) p.output_max else null;

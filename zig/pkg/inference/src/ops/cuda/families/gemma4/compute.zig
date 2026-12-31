@@ -2594,7 +2594,7 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
     }
 }
 
-test "CUDA clipped linear gives the bits of clamp, F16-weight linear, clamp" {
+test "CUDA clipped linear gives the bits of clamp, F16- or BF16-weight linear, clamp" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
@@ -2608,14 +2608,18 @@ test "CUDA clipped linear gives the bits of clamp, F16-weight linear, clamp" {
         const input = try a.alloc(f32, rows * in_dim);
         defer a.free(input);
         for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 211)) - 105)) / 19;
-        const weights = try a.alloc(f16, out_dim * in_dim);
+        const weights = try a.alloc(u16, out_dim * in_dim);
         defer a.free(weights);
-        for (weights, 0..) |*value, i| value.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) / 64);
         const x = try cb.fromFloat32Shape(input, &.{ @intCast(rows), @intCast(in_dim) });
         defer cb.free(x);
-        const w = (try cb.fromConstantBytes(std.mem.sliceAsBytes(weights), .f16, &.{ @intCast(out_dim), @intCast(in_dim) })) orelse return error.SkipZigTest;
-        defer cb.free(w);
-        for ([_]u32{ 0, 1, 2, 3, 4, 8, 12, 15 }) |flags| {
+        // F16 weights, then BF16 ones (the compact vision tower's matrices).
+        for ([_]bool{ false, true }) |bf16| for ([_]u32{ 0, 1, 2, 3, 4, 8, 12, 15 }) |flags| {
+            for (weights, 0..) |*bits, i| {
+                const value = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) / 64;
+                bits.* = if (!bf16) @bitCast(@as(f16, @floatCast(value))) else f32ToBf16BitsRoundNearestEven(value);
+            }
+            const w = (try cb.fromConstantBytes(std.mem.sliceAsBytes(weights), if (bf16) .bf16 else .f16, &.{ @intCast(out_dim), @intCast(in_dim) })) orelse return error.SkipZigTest;
+            defer cb.free(w);
             const params: ops.ClippedLinearParams = .{ .rows = @intCast(rows), .in_dim = @intCast(in_dim), .out_dim = @intCast(out_dim), .flags = flags, .input_min = -3.5, .input_max = 2.25, .output_min = -1.5, .output_max = 4 };
             const fused = (try cb.clippedLinear(x, w, params)) orelse {
                 if (compute.cublaslt == null) return error.SkipZigTest;
@@ -2637,7 +2641,7 @@ test "CUDA clipped linear gives the bits of clamp, F16-weight linear, clamp" {
             const want = try cb.toFloat32(reference, a);
             defer a.free(want);
             for (want, got) |expected, actual| try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
-        }
+        };
     }
 }
 
