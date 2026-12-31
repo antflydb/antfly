@@ -5655,7 +5655,7 @@ class HybridProofPolicy(unittest.TestCase):
         store = (root / "metadata/storage/apply_store.zig").read_text()
         apply = function_flow(store, "applyFkInitialCreateTxn")
         self.assertIn(
-            "if(!committedandcommand.requiresNativeChildActivation()){"
+            "if(command.requiresNativeChildActivation()){"
             "_=tryself.requireTopologyActivationTxn(txn,group_id,"
             "ProofPolicy.native_initial_child.version());",
             apply,

@@ -38608,9 +38608,9 @@ pub const ApplyStore = struct {
         defer parsed.deinit();
         const command = parsed.value;
         try command.validateShape();
-        // Do not admit a new classical receipt or adoption for an older
-        // reservation. Ordered replay retains the floor at the original cut.
-        if (!committed and command.requiresNativeChildActivation()) {
+        // A native child receipt or adoption must have been authorized at
+        // its original ordered cut. Root-only released receipts are separate.
+        if (command.requiresNativeChildActivation()) {
             _ = try self.requireTopologyActivationTxn(txn, group_id, ProofPolicy.native_initial_child.version());
         }
         if (command.plan) |plan| {
@@ -114986,7 +114986,8 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         old_activation.version = topology_protocol.native_fk_loss_version;
         var key: [320]u8 = undefined;
         try older.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
-        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&older, group, ack_bytes, false));
+        for ([_]bool{ false, true }) |committed|
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.applyFkInitialCreateTxn(&older, group, ack_bytes, committed));
     }
     {
         // Native SQL child bindings first ship with both signatures. An
@@ -115182,7 +115183,8 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
         old_activation.version = ProofPolicy.native_initial_child.version() - 1;
         var key: [320]u8 = undefined;
         try older.put(try ApplyStore.topologyActivationKeyForGroup(&key, group), try std.json.Stringify.valueAlloc(a, old_activation, .{}));
-        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, restored.applyFkInitialCreateTxn(&older, group, adopt_bytes, false));
+        for ([_]bool{ false, true }) |committed|
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, restored.applyFkInitialCreateTxn(&older, group, adopt_bytes, committed));
     }
     adopt_template.binding.physical_root_incarnation += 1;
     const substituted = try Proof.issue(adopt_template, root, &pq);
