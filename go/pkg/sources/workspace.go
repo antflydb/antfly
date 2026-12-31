@@ -119,15 +119,23 @@ func (c *CollaborationConnector) calendarID(ctx context.Context, id string) (str
 	return entry.ID, nil
 }
 
-func (c *CollaborationConnector) gmailRefs(ctx context.Context, config CollaborationConfig, account string) ([]collaborationRef, error) {
-	refs := []collaborationRef{}
+// visitGmailSelection streams the same validated listing to discovery and
+// permission audits. Overlapping pages can hide a missing message. Only a
+// successful non-preview traversal can establish absence.
+func (c *CollaborationConnector) visitGmailSelection(ctx context.Context, config CollaborationConfig, visit func(string)) error {
 	// Verify every explicit label, including labels whose selection is empty.
 	for _, label := range config.LabelIDs {
-		var v map[string]any
+		var v struct {
+			ID string `json:"id"`
+		}
 		if err := c.get(ctx, "gmail", "/labels/"+url.PathEscape(label), &v); err != nil {
-			return nil, err
+			return err
+		}
+		if v.ID != label {
+			return ErrInventoryIncomplete
 		}
 	}
+	messages := make(map[string]struct{})
 	page := ""
 	seen := map[string]bool{}
 	for {
@@ -148,18 +156,16 @@ func (c *CollaborationConnector) gmailRefs(ctx context.Context, config Collabora
 			Next string `json:"nextPageToken"`
 		}
 		if err := c.get(ctx, "gmail", "/messages?"+q.Encode(), &result); err != nil {
-			return nil, err
+			return err
 		}
 		for _, message := range result.Messages {
-			if !googleFileID(message.ID) {
-				return nil, ErrInventoryIncomplete
+			if _, seenID := messages[message.ID]; seenID || !googleFileID(message.ID) || len(messages) >= maxCollaborationSourceObjects {
+				return ErrInventoryIncomplete
 			}
-			refs = append(refs, collaborationRef{Resource: "gmail", Container: account, ID: message.ID})
+			messages[message.ID] = struct{}{}
+			visit(message.ID)
 			if config.preview {
-				return refs, nil
-			}
-			if len(refs) > maxCollaborationSourceObjects {
-				return nil, ErrInventoryIncomplete
+				return nil
 			}
 		}
 		page = result.Next
@@ -167,10 +173,10 @@ func (c *CollaborationConnector) gmailRefs(ctx context.Context, config Collabora
 			break
 		}
 		if err := paginationToken(seen, page); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return refs, nil
+	return nil
 }
 
 func (c *CollaborationConnector) workspaceRefs(ctx context.Context, config CollaborationConfig) ([]collaborationRef, error) {
@@ -180,7 +186,13 @@ func (c *CollaborationConnector) workspaceRefs(ctx context.Context, config Colla
 		if err != nil {
 			return nil, err
 		}
-		return c.gmailRefs(ctx, config, account)
+		err = c.visitGmailSelection(ctx, config, func(id string) {
+			refs = append(refs, collaborationRef{Resource: "gmail", Container: account, ID: id})
+		})
+		if err != nil {
+			return nil, err
+		}
+		return refs, nil
 	} else if config.Resource == "calendar" {
 		for _, selected := range config.CalendarIDs {
 			id, err := c.calendarID(ctx, selected)
