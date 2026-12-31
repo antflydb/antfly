@@ -75,10 +75,19 @@ const rope_words = 8;
 /// and rotary words, lane after lane.
 const lane_words = 2 * rope_words;
 const max_relaunchable = 64;
-/// Moved inputs of one frame larger than this together are read in place
-/// (and so refuse a relaunch): staging is for rows and masks, not weights,
-/// which must sit at stable addresses.
-const max_staged_bytes: usize = 16 << 20;
+/// Moved inputs of one frame are staged together up to the larger of this
+/// and a quarter of the planned arena; beyond that they are read in place
+/// (and so refuse a relaunch). Staging is for per-request rows and masks,
+/// not weights, which must sit at stable addresses: only inputs that moved
+/// count. The bound follows the arena, so a forward whose activations are
+/// large (a vision tower's 31 MB of rows at 1,120 image tokens beside an
+/// arena of several hundred MB) stages its rows, while a small decode frame
+/// never holds more than this much staging per key.
+const min_staged_bytes: usize = 16 << 20;
+
+fn stagingBound(self: *const CudaCompute) usize {
+    return @max(min_staged_bytes, self.plan_arena.buffer.len / 4);
+}
 
 pub const Stats = struct {
     /// Frames recorded and launched as a graph.
@@ -438,7 +447,7 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
 /// input moved when the last recording under this frame's key read it at
 /// another address, or it was staged before: a first recording stages
 /// nothing, and inputs that keep their address (weights) are read in place.
-/// Moved inputs larger than `max_staged_bytes` together are not staged.
+/// Moved inputs larger than `stagingBound` together are not staged.
 fn stageInputs(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFrame) !void {
     const state = &self.plan_frame;
     std.debug.assert(state.swapped.items.len == 0);
@@ -456,7 +465,7 @@ fn stageInputs(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentF
         stage.* = staged and tensor.buffer.len != 0 and (was_staged or elsewhere);
         if (stage.*) total +|= tensor.buffer.len;
     }
-    if (total > max_staged_bytes) {
+    if (total > stagingBound(self)) {
         noteUnstaged(moved, frame, total);
         return;
     }
@@ -1190,6 +1199,11 @@ fn refuse(self: *CudaCompute, entry: *Relaunchable) void {
     self.ctx.destroyGraphExec(entry.exec);
     entry.exec = null;
     self.plan_frame.stats.refused += 1;
+    // The next recording stages afresh; the copies are not held meanwhile.
+    if (self.plan_frame.staging.fetchRemove(entry.log.key)) |staged| {
+        var copies = staged.value;
+        copies.deinit(self);
+    }
 }
 
 /// End the recording and launch it. Nothing of the segment has run when
