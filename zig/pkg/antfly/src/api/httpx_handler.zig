@@ -90,6 +90,8 @@ const research_agent = @import("research_agent.zig");
 const research_jobs = @import("research_jobs.zig");
 const web_search = @import("web_search.zig");
 const web_fetch = @import("web_fetch.zig");
+const agent_reason = @import("agent_reason.zig");
+const graph_execution = @import("graph_execution.zig");
 const scraping = @import("antfly_scraping");
 const inference_gateway = @import("inference_gateway.zig");
 const generating_runtime = @import("antfly_local_sources").generating_mod;
@@ -1073,6 +1075,83 @@ const AgentQueryRunner = struct {
     query_embedding_security_scope: ApiHttpServer.QueryEmbeddingSecurityScope,
     authenticated_identity: ?AuthenticatedIdentity,
     request_context: managed_embedder.RequestContext,
+    /// Graph statement authority for the `reason` tool. Only handlers that
+    /// hold the request's identity for their whole lifetime provide it.
+    graph: ?GraphAccess = null,
+
+    const GraphAccess = struct {
+        identity: *?AuthenticatedIdentity,
+        context: operation_contract.RequestContext,
+        completion_io: std.Io,
+    };
+
+    /// Graph execution runs on the durable runtime, as it does for
+    /// `POST /graphs/{name}/query`; the agent's task waits for it.
+    const GraphJob = struct {
+        server: *ApiHttpServer,
+        access: GraphAccess,
+        name: []const u8,
+        /// Null describes the graph instead of executing a statement.
+        statement: ?[]const u8,
+        done: std.Io.Event = .unset,
+        diagnostic: @import("cypher").compiler.Diagnostic = .{},
+        description: ?[]u8 = null,
+        executed: ?graph_execution.AgentStatement = null,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            defer self.done.set(self.access.completion_io);
+            if (self.statement) |statement| {
+                self.executed = graph_execution.executeReadOnlyForAgent(std.heap.page_allocator, self.server, self.access.identity, self.access.context, self.name, statement, &self.diagnostic) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+            } else {
+                self.description = graph_execution.describeForAgent(std.heap.page_allocator, self.server, self.access.identity, self.access.context, self.name) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+            }
+        }
+
+        fn runAndWait(self: *@This()) !void {
+            const runtime_io = ApiHttpServer.configuredDurableIo(self.server.cfg) orelse return error.GraphExecutionUnavailable;
+            var future = runtime_io.concurrent(run, .{self}) catch return error.GraphExecutionUnavailable;
+            self.done.waitUncancelable(self.access.completion_io);
+            @import("protected_future.zig").wait(runtime_io, &future);
+        }
+    };
+
+    fn describeGraph(ptr: *anyopaque, arena: std.mem.Allocator, graph: []const u8) ![]const u8 {
+        const runner: *@This() = @ptrCast(@alignCast(ptr));
+        const access = runner.graph orelse return error.UnsupportedRetrievalAgentRequest;
+        try runner.request_context.check();
+        var job = GraphJob{ .server = runner.server, .access = access, .name = graph, .statement = null };
+        try job.runAndWait();
+        if (job.failure) |err| return err;
+        const description = job.description.?;
+        defer std.heap.page_allocator.free(description);
+        return arena.dupe(u8, description);
+    }
+
+    fn reasonQuery(ptr: *anyopaque, arena: std.mem.Allocator, graph: []const u8, query: []const u8) !agent_reason.QueryOutcome {
+        const runner: *@This() = @ptrCast(@alignCast(ptr));
+        const access = runner.graph orelse return error.UnsupportedRetrievalAgentRequest;
+        try runner.request_context.check();
+        var job = GraphJob{ .server = runner.server, .access = access, .name = graph, .statement = query };
+        try job.runAndWait();
+        if (job.failure) |err| {
+            const rejection = graph_execution.agentRejection(err, job.diagnostic) orelse return err;
+            return .{ .rejected = .{ .code = rejection.code, .message = rejection.message, .budget = rejection.budget } };
+        }
+        switch (job.executed.?) {
+            .not_read_only => return .{ .rejected = .{ .code = "ReadOnlyQueryRequired", .message = "Only read-only statements are allowed. Remove write clauses, EXPLAIN and PROFILE." } },
+            .result => |body| {
+                defer std.heap.page_allocator.free(body);
+                return .{ .result = try arena.dupe(u8, body) };
+            },
+        }
+    }
 
     fn iface(runner: *@This(), admission: *const ?ApiHttpServer.ManagedReadFence) retrieval_agent.QueryRunner {
         return .{
@@ -1085,6 +1164,8 @@ const AgentQueryRunner = struct {
                 .prepare_web_search = prepareWebSearch,
                 .web_search = searchWeb,
                 .fetch_url = fetchUrl,
+                .describe_graph = describeGraph,
+                .reason_query = reasonQuery,
                 .scan_key_page = runScanKeyPage,
                 .probe_incoming_edges = probeIncomingEdges,
             },
@@ -12241,6 +12322,7 @@ pub const AntflyApiHandler = struct {
             .query_embedding_security_scope = ApiHttpServer.queryEmbeddingSecurityScope(authenticated_identity),
             .authenticated_identity = authenticated_identity,
             .request_context = generation_runner.request_context,
+            .graph = .{ .identity = &authenticated_identity, .context = tableMutationContext(ctx, &authenticated_identity), .completion_io = ctx.io },
         };
         var sink = RetrievalSseSink{ .context = ctx, .admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity) };
         const retrieval_resp = retrieval_agent.executeWithEventSink(alloc, query_runner.iface(&generation_runner.admission), generation_runner.iface(), body_data, sink.iface()) catch |err| {

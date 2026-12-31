@@ -37161,6 +37161,55 @@ components:
 
             - `Title: {{{this.fields.title}}}`
           example: '{{encodeToon this.fields}}'
+    AgentProof:
+      type: object
+      description: >
+        Experimental. Outcome of the `reason` tool for this run. A proof records the
+
+        query the engine executed and the rows it bound; it does not verify that the
+
+        stored facts are themselves correct. The shape may change while experimental.
+      required:
+        - status
+        - graph
+      properties:
+        status:
+          type: string
+          enum:
+            - proven
+            - not_proven
+            - incomplete
+          description: >
+            - proven: a query bound at least one row; `query`, `columns` and `bindings` describe it.
+
+            - not_proven: no query bound a row. The answer, if any, came from ordinary retrieval.
+
+            - incomplete: a query stopped at an execution budget, so an empty result says nothing about
+            absence.
+        graph:
+          type: string
+          description: Graph the queries ran against.
+        query:
+          type: string
+          description: The Cypher query whose result is reported. Absent when no query executed.
+        columns:
+          type: array
+          items:
+            type: string
+          description: Result column names of the reported query.
+        bindings:
+          type: array
+          items:
+            type: array
+            items: {}
+          description: Rows bound by the reported query, one array per row in column order. May be truncated.
+        truncated:
+          type: boolean
+          description: True when `bindings` omits rows to stay within the result limit.
+        attempts:
+          type: integer
+          minimum: 0
+          description: Number of queries the model submitted, including rejected ones.
     RetrievalAgentResult:
       type: object
       description: Result from the retrieval agent
@@ -37168,6 +37217,9 @@ components:
         - hits
         - status
       properties:
+        proof:
+          $ref: '#/components/schemas/AgentProof'
+          description: Experimental. Present when the `reason` tool was enabled for this run.
         context_management:
           type: array
           items:
@@ -54227,6 +54279,9 @@ components:
         - graph_search: Execute graph traversal search
 
         - aggregate: Execute aggregations against an index
+
+        - reason: Answer by executing one read-only Cypher query against a named graph
+          (experimental; requires reason_config and is never enabled by default)
       enum:
         - add_filter
         - ask_clarification
@@ -54237,6 +54292,7 @@ components:
         - tree_search
         - graph_search
         - aggregate
+        - reason
     WebSearchProvider:
       type: string
       enum:
@@ -54812,6 +54868,42 @@ components:
           type: integer
           default: 30
           description: Download timeout in seconds
+    ReasonConfig:
+      type: object
+      description: >
+        Experimental. Configuration for the `reason` tool, which lets the model answer
+
+        a question by writing one read-only Cypher query against a named graph. A query
+
+        that binds rows is reported as `proven`; one that binds nothing is reported as
+
+        `not_proven` and the agent continues with ordinary retrieval.
+
+
+        The tool is offered only when this configuration is present and `reason` is
+
+        listed in `enabled_tools`. The shape may change while it is experimental.
+      required:
+        - graph
+      properties:
+        graph:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Name of the graph to query (see `/graphs/{graphName}`). The caller needs read permission
+            on it.
+        grounding:
+          type: string
+          enum:
+            - search
+            - catalog
+          default: search
+          description: >
+            What the model is told to use when writing the query.
+
+            - search: search authorized tables first to find exact entity keys and
+              relationship names, then write the query.
+            - catalog: write the query from the graph definition alone.
     ChatToolsConfig:
       type: object
       description: >
@@ -54865,6 +54957,12 @@ components:
             URL fetching configuration. See specs/openapi/antfly/websearch.yaml
 
             for available options and security controls.
+        reason_config:
+          $ref: '#/components/schemas/ReasonConfig'
+          description: >
+            Experimental. Enables the `reason` tool against one named graph when
+
+            `reason` is also listed in `enabled_tools`.
         max_tool_iterations:
           type: integer
           default: 5

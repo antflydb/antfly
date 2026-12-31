@@ -9910,6 +9910,48 @@ components:
             - `Title: {{{this.fields.title}}}`
           example: "{{encodeToon this.fields}}"
 
+    AgentProof:
+      type: object
+      description: |
+        Experimental. Outcome of the `reason` tool for this run. A proof records the
+        query the engine executed and the rows it bound; it does not verify that the
+        stored facts are themselves correct. The shape may change while experimental.
+      required:
+        - status
+        - graph
+      properties:
+        status:
+          type: string
+          enum: [proven, not_proven, incomplete]
+          description: |
+            - proven: a query bound at least one row; `query`, `columns` and `bindings` describe it.
+            - not_proven: no query bound a row. The answer, if any, came from ordinary retrieval.
+            - incomplete: a query stopped at an execution budget, so an empty result says nothing about absence.
+        graph:
+          type: string
+          description: Graph the queries ran against.
+        query:
+          type: string
+          description: The Cypher query whose result is reported. Absent when no query executed.
+        columns:
+          type: array
+          items:
+            type: string
+          description: Result column names of the reported query.
+        bindings:
+          type: array
+          items:
+            type: array
+            items: {}
+          description: Rows bound by the reported query, one array per row in column order. May be truncated.
+        truncated:
+          type: boolean
+          description: True when `bindings` omits rows to stay within the result limit.
+        attempts:
+          type: integer
+          minimum: 0
+          description: Number of queries the model submitted, including rejected ones.
+
     RetrievalAgentResult:
       type: object
       description: Result from the retrieval agent
@@ -9917,6 +9959,9 @@ components:
         - hits
         - status
       properties:
+        proof:
+          $ref: "#/components/schemas/AgentProof"
+          description: Experimental. Present when the `reason` tool was enabled for this run.
         context_management:
           type: array
           items:

@@ -10,6 +10,8 @@ from .agent_context_event import AgentContextEvent
 from .agent_context_management import AgentContextManagement
 from .agent_context_management_mode import AgentContextManagementMode
 from .agent_decision import AgentDecision
+from .agent_proof import AgentProof
+from .agent_proof_status import AgentProofStatus
 from .agent_question import AgentQuestion
 from .agent_question_kind import AgentQuestionKind
 from .agent_status import AgentStatus
@@ -2457,6 +2459,8 @@ from .reachable_start import ReachableStart
 from .read_receipt import ReadReceipt
 from .read_requirements import ReadRequirements
 from .read_requirements_visibility import ReadRequirementsVisibility
+from .reason_config import ReasonConfig
+from .reason_config_grounding import ReasonConfigGrounding
 from .reauthorize_table_destinations_response_200 import ReauthorizeTableDestinationsResponse200
 from .reauthorize_table_destinations_response_200_status import ReauthorizeTableDestinationsResponse200Status
 from .regexp_query import RegexpQuery
@@ -2986,6 +2990,8 @@ __all__ = (
     "AgentContextManagement",
     "AgentContextManagementMode",
     "AgentDecision",
+    "AgentProof",
+    "AgentProofStatus",
     "AgentQuestion",
     "AgentQuestionKind",
     "AgentStatus",
@@ -5179,6 +5185,8 @@ __all__ = (
     "ReadReceipt",
     "ReadRequirements",
     "ReadRequirementsVisibility",
+    "ReasonConfig",
+    "ReasonConfigGrounding",
     "ReauthorizeTableDestinationsResponse200",
     "ReauthorizeTableDestinationsResponse200Status",
     "RegexpQuery",

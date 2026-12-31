@@ -12,6 +12,7 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.agent_context_event import AgentContextEvent
+    from ..models.agent_proof import AgentProof
     from ..models.agent_question import AgentQuestion
     from ..models.agent_step import AgentStep
     from ..models.chat_message import ChatMessage
@@ -33,6 +34,9 @@ class RetrievalAgentResult:
     Attributes:
         status (AgentStatus): Shared bounded-agent execution status
         hits (list[QueryHit]): Retrieved query hits
+        proof (AgentProof | Unset): Experimental. Outcome of the `reason` tool for this run. A proof records the
+            query the engine executed and the rows it bound; it does not verify that the
+            stored facts are themselves correct. The shape may change while experimental.
         context_management (list[AgentContextEvent] | Unset): Per-model-call preparation diagnostics, also emitted as
             context_management SSE events.
         id (str | Unset): Unique response ID for logging and tracing Example: ragr_cr3ig20h5tbs73e3ahrg.
@@ -71,6 +75,7 @@ class RetrievalAgentResult:
 
     status: AgentStatus
     hits: list[QueryHit]
+    proof: AgentProof | Unset = UNSET
     context_management: list[AgentContextEvent] | Unset = UNSET
     id: str | Unset = UNSET
     model: str | Unset = UNSET
@@ -103,6 +108,10 @@ class RetrievalAgentResult:
         for hits_item_data in self.hits:
             hits_item = hits_item_data.to_dict()
             hits.append(hits_item)
+
+        proof: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.proof, Unset):
+            proof = self.proof.to_dict()
 
         context_management: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.context_management, Unset):
@@ -195,6 +204,8 @@ class RetrievalAgentResult:
                 "hits": hits,
             }
         )
+        if proof is not UNSET:
+            field_dict["proof"] = proof
         if context_management is not UNSET:
             field_dict["context_management"] = context_management
         if id is not UNSET:
@@ -247,6 +258,7 @@ class RetrievalAgentResult:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.agent_context_event import AgentContextEvent
+        from ..models.agent_proof import AgentProof
         from ..models.agent_question import AgentQuestion
         from ..models.agent_step import AgentStep
         from ..models.chat_message import ChatMessage
@@ -266,6 +278,13 @@ class RetrievalAgentResult:
             hits_item = QueryHit.from_dict(hits_item_data)
 
             hits.append(hits_item)
+
+        _proof = d.pop("proof", UNSET)
+        proof: AgentProof | Unset
+        if isinstance(_proof, Unset):
+            proof = UNSET
+        else:
+            proof = AgentProof.from_dict(_proof)
 
         _context_management = d.pop("context_management", UNSET)
         context_management: list[AgentContextEvent] | Unset = UNSET
@@ -376,6 +395,7 @@ class RetrievalAgentResult:
         retrieval_agent_result = cls(
             status=status,
             hits=hits,
+            proof=proof,
             context_management=context_management,
             id=id,
             model=model,

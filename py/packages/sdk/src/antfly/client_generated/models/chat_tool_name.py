@@ -8,6 +8,7 @@ class ChatToolName(StrEnum):
     FETCH = "fetch"
     FULL_TEXT_SEARCH = "full_text_search"
     GRAPH_SEARCH = "graph_search"
+    REASON = "reason"
     SEMANTIC_SEARCH = "semantic_search"
     TREE_SEARCH = "tree_search"
     WEB_SEARCH = "web_search"

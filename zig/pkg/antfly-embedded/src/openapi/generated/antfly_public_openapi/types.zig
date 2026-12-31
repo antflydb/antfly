@@ -208,6 +208,47 @@ pub const AgentDecision = struct {
     }
 };
 
+/// Experimental. Outcome of the `reason` tool for this run. A proof records the query the engine executed and the rows it bound; it does not verify that the stored facts are themselves correct. The shape may change while experimental.
+pub const AgentProof = struct {
+    /// - proven: a query bound at least one row; `query`, `columns` and `bindings` describe it. - not_proven: no query bound a row. The answer, if any, came from ordinary retrieval. - incomplete: a query stopped at an execution budget, so an empty result says nothing about absence.
+    status: []const u8,
+    /// Graph the queries ran against.
+    graph: []const u8,
+    /// The Cypher query whose result is reported. Absent when no query executed.
+    query: ?[]const u8 = null,
+    /// Result column names of the reported query.
+    columns: ?[]const []const u8 = null,
+    /// Rows bound by the reported query, one array per row in column order. May be truncated.
+    bindings: ?[]const []const std.json.Value = null,
+    /// True when `bindings` omits rows to stay within the result limit.
+    truncated: ?bool = null,
+    /// Number of queries the model submitted, including rejected ones.
+    attempts: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "status", "status", false },
+        .{ "graph", "graph", false },
+        .{ "query", "query", true },
+        .{ "columns", "columns", true },
+        .{ "bindings", "bindings", true },
+        .{ "truncated", "truncated", true },
+        .{ "attempts", "attempts", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try openApiWriteObject(&self, jw);
+    }
+};
+
 pub const AgentQuestion = struct {
     /// Stable question identifier for client-carried continuation
     id: []const u8,
@@ -11821,6 +11862,8 @@ pub const RetrievalAgentRequest = struct {
 
 /// Result from the retrieval agent
 pub const RetrievalAgentResult = struct {
+    /// Experimental. Present when the `reason` tool was enabled for this run.
+    proof: ?AgentProof = null,
     /// Per-model-call preparation diagnostics, also emitted as context_management SSE events.
     context_management: ?[]const AgentContextEvent = null,
     /// Unique response ID for logging and tracing
@@ -11874,6 +11917,7 @@ pub const RetrievalAgentResult = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "proof", "proof", true },
         .{ "context_management", "context_management", true },
         .{ "id", "id", true },
         .{ "model", "model", true },
@@ -11911,6 +11955,10 @@ pub const RetrievalAgentResult = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.proof) |value| {
+            try jw.objectField("proof");
+            try jw.write(value);
+        }
         if (self.context_management) |value| {
             try jw.objectField("context_management");
             try jw.write(value);

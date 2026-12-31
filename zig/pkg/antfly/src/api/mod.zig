@@ -45,6 +45,7 @@ pub const retrieval_agent = @import("retrieval_agent.zig");
 pub const research_agent = @import("research_agent.zig");
 pub const research_jobs = @import("research_jobs.zig");
 pub const web_fetch = @import("web_fetch.zig");
+pub const agent_reason = @import("agent_reason.zig");
 pub const document_renderer = @import("document_renderer.zig");
 pub const public_table_http = @import("public_table_http.zig");
 pub const public_embedding_query = @import("antfly_local_sources").api_public_embedding_query;
@@ -282,6 +283,7 @@ test "api module compiles" {
     _ = research_agent;
     _ = research_jobs;
     _ = web_fetch;
+    _ = agent_reason;
     _ = public_table_http;
     _ = public_graph_query;
     _ = public_query_string;

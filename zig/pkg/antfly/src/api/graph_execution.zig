@@ -73,6 +73,102 @@ pub fn executeForDelivery(a: std.mem.Allocator, server: *server_mod.ApiHttpServe
     return executeBound(a, server, identity, context, name, body, diagnostic, write_outcome, null);
 }
 
+/// A statement defect or budget stop the agent `reason` tool may show its
+/// model. Authorization, catalog and availability failures are not listed:
+/// they end the request instead of becoming repair feedback.
+pub const AgentRejection = struct { code: []const u8, message: []const u8, budget: bool };
+
+pub fn agentRejection(err: anyerror, diagnostic: cypher.compiler.Diagnostic) ?AgentRejection {
+    const budget = switch (err) {
+        error.CypherResponseTooLarge, error.CypherMemoryBudgetExceeded, error.CypherAnchorBudgetExceeded, error.CypherEdgeBudgetExceeded, error.CypherStateBudgetExceeded, error.DeadlineExceeded => true,
+        error.OutOfMemory, error.Canceled => return null,
+        else => if (httpStatus(err) != 400) return null else false,
+    };
+    return .{ .code = @errorName(err), .message = if (diagnostic.message.len != 0) diagnostic.message else errorMessage(err, .not_started), .budget = budget };
+}
+
+pub const AgentStatement = union(enum) {
+    /// Encoded GraphQueryResult, owned by the caller's allocator.
+    result: []u8,
+    /// The statement has write clauses or is an EXPLAIN/PROFILE.
+    not_read_only,
+};
+
+/// One read-only statement for the agent `reason` tool. The model supplies
+/// the query text only: no parameters, limits or write request ID. Graph,
+/// table and row authorization are those of an ordinary graph query.
+pub fn executeReadOnlyForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, statement: []const u8, diagnostic: *cypher.compiler.Diagnostic) !AgentStatement {
+    if (!validGraphName(name)) return error.CatalogNotFound;
+    const body = try std.json.Stringify.valueAlloc(a, .{ .query = statement }, .{});
+    defer a.free(body);
+    {
+        var compiled = try cypher.compiler.compile(a, statement, .{}, diagnostic);
+        defer compiled.deinit();
+        if (cypher.runtime.queryHasWrites(compiled.query) or compiled.query.explain or compiled.query.profile) return .not_read_only;
+    }
+    var outcome: WriteOutcome = .not_started;
+    return .{ .result = (try executeBound(a, server, identity, context, name, body, diagnostic, &outcome, null)).body };
+}
+
+/// Labels and relationships of a named graph as JSON, for the agent `reason`
+/// tool's prompt. This is catalog metadata under graph read permission; it
+/// contains no row data.
+pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8) ![]u8 {
+    try context.ensureActive();
+    if (!validGraphName(name)) return error.CatalogNotFound;
+    if (identity.*) |principal| {
+        if (!server_mod.permissionsAllow(principal.permissions, .graph, name, .read)) return error.Forbidden;
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const selection = try GraphSelection.read(scratch, server, context, name);
+    return describeGraphAlloc(a, scratch, try domain.graphForExecution(scratch, selection.record));
+}
+
+fn describeGraphAlloc(a: std.mem.Allocator, scratch: std.mem.Allocator, graph: cypher.catalog.Graph) ![]u8 {
+    const Label = struct { label: []const u8, table: []const u8 };
+    const Relationship = struct { type: []const u8, from: []const u8, to: []const u8 };
+    const labels = try scratch.alloc(Label, graph.labels.len);
+    for (graph.labels, labels) |label, *out| out.* = .{ .label = label.name, .table = if (label.logical_table.len != 0) label.logical_table else label.table };
+    const relationships = try scratch.alloc(Relationship, graph.relationships.len);
+    for (graph.relationships, relationships) |relationship, *out| out.* = .{ .type = relationship.name, .from = relationship.source_label, .to = relationship.target_label };
+    return std.json.Stringify.valueAlloc(a, .{ .labels = labels, .relationships = relationships }, .{});
+}
+
+test "agent graph description lists labels and relationships only" {
+    const graph = cypher.catalog.Graph{
+        .name = "org",
+        .incarnation = 1,
+        .revision = 1,
+        .labels = &.{ .{ .name = "Person", .table = "physical_people", .logical_table = "people" }, .{ .name = "Team", .table = "teams" } },
+        .relationships = &.{.{ .name = "LEADS", .index = "edges", .source_label = "Person", .target_label = "Team", .stored_type = "leads" }},
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const encoded = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph);
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqualStrings(
+        \\{"labels":[{"label":"Person","table":"people"},{"label":"Team","table":"teams"}],"relationships":[{"type":"LEADS","from":"Person","to":"Team"}]}
+    , encoded);
+}
+
+test "agent rejections cover statement defects and budgets, not authorization" {
+    var diagnostic: cypher.compiler.Diagnostic = .{};
+    try std.testing.expect(agentRejection(error.Forbidden, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.CatalogNotFound, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.UnknownGroup, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.OutOfMemory, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.Canceled, diagnostic) == null);
+    try std.testing.expect(agentRejection(error.CypherStateBudgetExceeded, diagnostic).?.budget);
+    try std.testing.expect(agentRejection(error.DeadlineExceeded, diagnostic).?.budget);
+    const defect = agentRejection(error.UnsupportedCypherFeature, diagnostic).?;
+    try std.testing.expect(!defect.budget);
+    try std.testing.expectEqualStrings("UnsupportedCypherFeature", defect.code);
+    diagnostic.message = "unknown label";
+    try std.testing.expectEqualStrings("unknown label", agentRejection(error.UnsupportedCypherFeature, diagnostic).?.message);
+}
+
 pub const ContextSource = struct { source_id: u64, source_name: []const u8 };
 pub const ContextFootprint = struct {
     graph_id: u64,

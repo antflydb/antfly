@@ -14266,8 +14266,36 @@ export interface components {
              */
             document_renderer?: string;
         };
+        /**
+         * @description Experimental. Outcome of the `reason` tool for this run. A proof records the
+         *     query the engine executed and the rows it bound; it does not verify that the
+         *     stored facts are themselves correct. The shape may change while experimental.
+         */
+        AgentProof: {
+            /**
+             * @description - proven: a query bound at least one row; `query`, `columns` and `bindings` describe it.
+             *     - not_proven: no query bound a row. The answer, if any, came from ordinary retrieval.
+             *     - incomplete: a query stopped at an execution budget, so an empty result says nothing about absence.
+             * @enum {string}
+             */
+            status: "proven" | "not_proven" | "incomplete";
+            /** @description Graph the queries ran against. */
+            graph: string;
+            /** @description The Cypher query whose result is reported. Absent when no query executed. */
+            query?: string;
+            /** @description Result column names of the reported query. */
+            columns?: string[];
+            /** @description Rows bound by the reported query, one array per row in column order. May be truncated. */
+            bindings?: unknown[][];
+            /** @description True when `bindings` omits rows to stay within the result limit. */
+            truncated?: boolean;
+            /** @description Number of queries the model submitted, including rejected ones. */
+            attempts?: number;
+        };
         /** @description Result from the retrieval agent */
         RetrievalAgentResult: {
+            /** @description Experimental. Present when the `reason` tool was enabled for this run. */
+            proof?: components["schemas"]["AgentProof"];
             /** @description Per-model-call preparation diagnostics, also emitted as context_management SSE events. */
             context_management?: components["schemas"]["AgentContextEvent"][];
             /**
@@ -23627,9 +23655,11 @@ export interface components {
          *     - tree_search: Execute tree search with beam search navigation
          *     - graph_search: Execute graph traversal search
          *     - aggregate: Execute aggregations against an index
+         *     - reason: Answer by executing one read-only Cypher query against a named graph
+         *       (experimental; requires reason_config and is never enabled by default)
          * @enum {string}
          */
-        ChatToolName: "add_filter" | "ask_clarification" | "web_search" | "fetch" | "semantic_search" | "full_text_search" | "tree_search" | "graph_search" | "aggregate";
+        ChatToolName: "add_filter" | "ask_clarification" | "web_search" | "fetch" | "semantic_search" | "full_text_search" | "tree_search" | "graph_search" | "aggregate" | "reason";
         /**
          * @description The web search provider to use.
          *
@@ -24067,6 +24097,28 @@ export interface components {
             timeout_seconds?: number;
         };
         /**
+         * @description Experimental. Configuration for the `reason` tool, which lets the model answer
+         *     a question by writing one read-only Cypher query against a named graph. A query
+         *     that binds rows is reported as `proven`; one that binds nothing is reported as
+         *     `not_proven` and the agent continues with ordinary retrieval.
+         *
+         *     The tool is offered only when this configuration is present and `reason` is
+         *     listed in `enabled_tools`. The shape may change while it is experimental.
+         */
+        ReasonConfig: {
+            /** @description Name of the graph to query (see `/graphs/{graphName}`). The caller needs read permission on it. */
+            graph: string;
+            /**
+             * @description What the model is told to use when writing the query.
+             *     - search: search authorized tables first to find exact entity keys and
+             *       relationship names, then write the query.
+             *     - catalog: write the query from the graph definition alone.
+             * @default search
+             * @enum {string}
+             */
+            grounding?: "search" | "catalog";
+        };
+        /**
          * @description Configuration for retrieval agent tools.
          *
          *     If `enabled_tools` is empty/omitted, retrieval agents default to all retrieval tools
@@ -24105,6 +24157,11 @@ export interface components {
              *     for available options and security controls.
              */
             fetch_config?: components["schemas"]["FetchConfig"];
+            /**
+             * @description Experimental. Enables the `reason` tool against one named graph when
+             *     `reason` is also listed in `enabled_tools`.
+             */
+            reason_config?: components["schemas"]["ReasonConfig"];
             /**
              * @description Maximum number of tool call iterations per turn.
              *     Prevents infinite loops in tool execution.

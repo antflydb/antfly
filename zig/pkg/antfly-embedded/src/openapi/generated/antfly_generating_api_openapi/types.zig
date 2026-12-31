@@ -15,7 +15,7 @@ pub const ChatMessageContent = antfly_generating_openapi.ChatMessageContent;
 
 pub const ChatMessageRole = antfly_generating_openapi.ChatMessageRole;
 
-/// Available tool names for retrieval agents. - add_filter: Add search filters (field constraints) - ask_clarification: Ask user for clarification - web_search: Search the web (requires web_search_connection or web_search_config) - fetch: Fetch URL content (subject to security controls) - semantic_search: Execute semantic/vector search against an index - full_text_search: Execute full-text BM25 search against an index - tree_search: Execute tree search with beam search navigation - graph_search: Execute graph traversal search - aggregate: Execute aggregations against an index
+/// Available tool names for retrieval agents. - add_filter: Add search filters (field constraints) - ask_clarification: Ask user for clarification - web_search: Search the web (requires web_search_connection or web_search_config) - fetch: Fetch URL content (subject to security controls) - semantic_search: Execute semantic/vector search against an index - full_text_search: Execute full-text BM25 search against an index - tree_search: Execute tree search with beam search navigation - graph_search: Execute graph traversal search - aggregate: Execute aggregations against an index - reason: Answer by executing one read-only Cypher query against a named graph (experimental; requires reason_config and is never enabled by default)
 pub const ChatToolName = enum {
     add_filter,
     ask_clarification,
@@ -26,6 +26,7 @@ pub const ChatToolName = enum {
     tree_search,
     graph_search,
     aggregate,
+    reason,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         const s = switch (self) {
@@ -38,6 +39,7 @@ pub const ChatToolName = enum {
             .tree_search => "tree_search",
             .graph_search => "graph_search",
             .aggregate => "aggregate",
+            .reason => "reason",
         };
         try jw.write(s);
     }
@@ -61,6 +63,7 @@ pub const ChatToolName = enum {
             .{ "tree_search", .tree_search },
             .{ "graph_search", .graph_search },
             .{ "aggregate", .aggregate },
+            .{ "reason", .reason },
         });
         return map.get(s) orelse error.UnexpectedToken;
     }
@@ -76,6 +79,8 @@ pub const ChatToolsConfig = struct {
     web_search_connection: ?[]const u8 = null,
     /// URL fetching configuration. See specs/openapi/antfly/websearch.yaml for available options and security controls.
     fetch_config: ?antfly_websearch_openapi.FetchConfig = null,
+    /// Experimental. Enables the `reason` tool against one named graph when `reason` is also listed in `enabled_tools`.
+    reason_config: ?ReasonConfig = null,
     /// Maximum number of tool call iterations per turn. Prevents infinite loops in tool execution.
     max_tool_iterations: ?i64 = null,
 
@@ -85,6 +90,7 @@ pub const ChatToolsConfig = struct {
         .{ "web_search_config", "web_search_config", false },
         .{ "web_search_connection", "web_search_connection", true },
         .{ "fetch_config", "fetch_config", false },
+        .{ "reason_config", "reason_config", true },
         .{ "max_tool_iterations", "max_tool_iterations", true },
     };
 
@@ -119,6 +125,10 @@ pub const ChatToolsConfig = struct {
         } else if (jw.options.emit_null_optional_fields) {
             try jw.objectField("fetch_config");
             try jw.write(@as(?u8, null));
+        }
+        if (self.reason_config) |value| {
+            try jw.objectField("reason_config");
+            try jw.write(value);
         }
         if (self.max_tool_iterations) |value| {
             try jw.objectField("max_tool_iterations");
@@ -431,6 +441,39 @@ pub const QueryStrategy = enum {
             .{ "hyde", .hyde },
         });
         return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+/// Experimental. Configuration for the `reason` tool, which lets the model answer a question by writing one read-only Cypher query against a named graph. A query that binds rows is reported as `proven`; one that binds nothing is reported as `not_proven` and the agent continues with ordinary retrieval. The tool is offered only when this configuration is present and `reason` is listed in `enabled_tools`. The shape may change while it is experimental.
+pub const ReasonConfig = struct {
+    /// Name of the graph to query (see `/graphs/{graphName}`). The caller needs read permission on it.
+    graph: []const u8,
+    /// What the model is told to use when writing the query. - search: search authorized tables first to find exact entity keys and relationship names, then write the query. - catalog: write the query from the graph definition alone.
+    grounding: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "graph", "graph", false },
+        .{ "grounding", "grounding", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("graph");
+        try jw.write(self.graph);
+        if (self.grounding) |value| {
+            try jw.objectField("grounding");
+            try jw.write(value);
+        }
+        try jw.endObject();
     }
 };
 

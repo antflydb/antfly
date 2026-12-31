@@ -10,7 +10,9 @@ predicate view over graph edges, table rows and memory assertions, a versioned
 catalog of rules, and three ways to evaluate them.
 
 Investigated 2026-12-31 against `origin/main` at `7c57786b`. This is a
-proposal. Nothing here is implemented. The first three phases need no rule
+proposal. Phase 1 is implemented as an experimental, opt-in tool; see
+"Implementation Status" for what shipped and where it differs from the design
+below. Nothing else here is implemented. The first three phases need no rule
 language and reuse shipped query surfaces; the Datalog phases are conditional
 on an evaluation described under "Evaluation Gate".
 
@@ -592,6 +594,66 @@ plan and secure, and can be revisited if users ask to query in it.
 The `verifier` producer is independent of these phases and should land before
 phase 1 results are shown to users as proofs.
 
+## Implementation Status
+
+Phase 1 is in the tree as an experimental surface. Its request and response
+shapes may change before the evaluation gate is decided.
+
+What shipped:
+
+- **Tool.** `reason` is a `ChatToolName`. It is offered to the model only when
+  a request lists it in `enabled_tools` and supplies
+  `tools.reason_config.graph`. A default tool policy never enables it, and
+  listing one without the other is a `400`.
+- **Execution.** The model supplies Cypher text only. The statement runs
+  through the ordinary graph query path with the caller's graph, table and row
+  authorization. Write clauses, `EXPLAIN` and `PROFILE` are refused before
+  execution.
+- **Repair.** Statement defects and budget stops return to the model as
+  feedback. Authorization, missing-graph and availability failures end the
+  request instead.
+- **Proof.** `RetrievalAgentResult.proof` carries `status`, `graph`, the
+  `query` that bound rows, its `columns`, up to 64 `bindings` rows, and the
+  number of `attempts`. Streaming responses emit a `proof` event after each
+  executed statement.
+- **Abstention.** A statement that binds nothing is `not_proven` and does not
+  count as evidence, so the agent's existing "no grounded answer" check still
+  applies. A budget stop without rows is `incomplete`.
+- **Grounding.** `reason_config.grounding` is `search` (default) or
+  `catalog`. Both give the model the graph's labels and relationships; `search`
+  also tells it to find exact keys and values with the table search tools
+  first.
+- **Evaluation harness.** `scripts/eval_reason.py` runs the `retrieval`,
+  `reason_catalog` and `reason_search` arms against a running server and
+  reports the measures listed under "Evaluation Gate".
+
+Where it differs from the design in this document:
+
+| Design | Phase 1 |
+| --- | --- |
+| `proof.facts` lists supporting facts with source spans | Not present. The proof is the query and its rows |
+| `bindings` are plain column-keyed values | Rows of graph wire values (`{"type": ..., "value": ...}`), in column order |
+| `POST /graphs/{graphName}/facts/search` and `GET .../predicates` | Not built. Grounding uses the agent's existing table search tools |
+| Full-dump grounding mode for small corpora | Not built |
+| The graph definition includes properties and sample facts | Labels, their tables, and relationship endpoints only |
+| `reason` on the main MCP server and the TypeScript AI SDK | Not built. Only `POST /agents/retrieval` serves it; the research agent, MCP and A2A reject it |
+| `"proof": true` on `POST /graphs/{graphName}/query` | Not built |
+
+Code:
+
+- `pkg/antfly/src/api/agent_reason.zig`: request policy, model-facing text
+  and proof bookkeeping.
+- `pkg/antfly/src/api/retrieval_agent.zig`: tool schema, dispatch and the
+  `proof` result field.
+- `pkg/antfly/src/api/graph_execution.zig`: `executeReadOnlyForAgent`,
+  `describeForAgent` and `agentRejection`.
+- `e2e/antfly/test_reason.py`: the tool through the public API with a
+  scripted model.
+
+The NLI `verifier` producer is still not built, so a `proven` result means the
+engine derived the rows from stored facts, not that those facts are faithful
+to their sources. Keep the tool to evaluation and opt-in use until it lands.
+
 ## Evaluation Gate
 
 Phase 1 ships with an evaluation, and phases 4 to 6 proceed only if it
@@ -599,6 +661,8 @@ supports them.
 
 - **Corpus:** MoreHopQA, which is where the paper reports its gain, plus one
   conventional pooled corpus where it reports none.
+  `scripts/eval_reason.py` takes questions as JSONL and expects the corpus to
+  be loaded and extracted into a named graph already; it downloads nothing.
 - **Arms:** the existing retrieval agent; the `reason` tool under each
   grounding mode; the `reason` tool with retrieval fallback.
 - **Measures:** answer F1, split into the share of questions where the query
