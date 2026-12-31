@@ -23951,15 +23951,11 @@ fn openApiBucket(name: []const u8, mask: usize) usize {
 }
 
 fn OpenApiSlots(comptime count: usize) type {
-    // In Fast, use a single scanner for both sizes. An empty index
-    // selects the small-record path without specializing the token loop.
-    if (@import("builtin").mode == .fast) return []const u8;
     return if (count < 64 or count > 255) void else []const u8;
 }
 
 fn openApiSlots(comptime metadata: anytype) OpenApiSlots(metadata.len) {
     if (OpenApiSlots(metadata.len) == void) return;
-    if (metadata.len < 64 or metadata.len > 255) return &.{};
     @setEvalBranchQuota(100_000);
     const count = std.math.ceilPowerOfTwoAssert(usize, metadata.len * 2);
     var slots: [count]u8 = @splat(0);
@@ -23973,12 +23969,6 @@ fn openApiSlots(comptime metadata: anytype) OpenApiSlots(metadata.len) {
 }
 
 inline fn openApiFieldIndex(fields: anytype, slots: []const u8, name: []const u8) ?usize {
-    if (@import("builtin").mode == .fast and slots.len == 0) {
-        for (fields, 0..) |field, i| {
-            if (std.mem.eql(u8, name, field.name)) return i;
-        }
-        return null;
-    }
     const mask = slots.len - 1;
     var slot = openApiBucket(name, mask);
     while (slots[slot] != 0) : (slot = (slot + 1) & mask) {

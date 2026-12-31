@@ -27,6 +27,7 @@ from measure_json_wire import (
     ROOT,
     build_command,
     check_budget,
+    compare_executables,
     confirm_regressions,
     over_budget,
     paired_change,
@@ -45,6 +46,14 @@ def result(size=100, peak=100, calls=10, ns=100):
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_compare_executables_checks_contents_and_outputs(self):
+        paths = (Path("old"), Path("new"))
+        with patch.object(Path, "read_bytes", side_effect=[b"abc", b"abc", b"abc", b"abd"]):
+            self.assertTrue(compare_executables(*paths, {"a": "1"}, {"a": "1"}))
+            self.assertFalse(compare_executables(*paths, {"a": "1"}, {"a": "1"}))
+        with self.assertRaisesRegex(RuntimeError, "checksums differ"):
+            compare_executables(*paths, {"a": "1"}, {"a": "2"})
+
     def test_standalone_probe_uses_workspace_cache_and_prefix(self):
         for cache in (None, ROOT / ".zig-cache" / "isolated"):
             cmd = build_command(cache)

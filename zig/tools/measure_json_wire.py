@@ -72,6 +72,14 @@ def parse_ns(value):
     return float(value) if "." in value else int(value)
 
 
+def compare_executables(previous, current, old_checksums, new_checksums):
+    if old_checksums != new_checksums:
+        raise RuntimeError("reference and current benchmark checksums differ")
+    # Same length alone misses changes to code layout. Compare outside timing
+    # and keep running the regular paired checks even for identical inputs.
+    return previous.read_bytes() == current.read_bytes()
+
+
 def paired_samples(paths, rounds):
     """Interleave the two binaries, reversing order on alternating rounds."""
     # Executable path length can change process stack layout. Identical
@@ -265,6 +273,9 @@ def summary(path, mode, op, before, after):
             f"| Stripped bytes | {change(before['bytes'], after['bytes'])} |",
             file=report,
         )
+        if "identical_executable" in before:
+            match = "identical" if before["identical_executable"] else "different"
+            print(f"| Stripped executables | {match} |", file=report)
         for name, a, b in zip(
             ("Build", "Rebuild"), before["builds"], after["builds"], strict=False
         ):
@@ -586,7 +597,7 @@ def main():
                             else args.rounds
                         )
                         result = measure(mode, op, False, rounds, local, reader)
-                        del result["hashes"]
+                        checksums = result.pop("hashes")
                         variants[reader] = result
                 if previous and op in ("client", "server", "populated"):
                     with tempfile.TemporaryDirectory(
@@ -605,12 +616,15 @@ def main():
                             raise RuntimeError(
                                 "reference and current inventories differ"
                             )
-                        del prior["hashes"]
+                        old_checksums = prior.pop("hashes")
                         prior["ref"] = previous
                         variants["previous"] = prior
                         references += ("previous",)
                         prior_exe = folder / "earlier"
                         shutil.copy2(exe, prior_exe)
+                        prior["identical_executable"] = compare_executables(
+                            prior_exe, current_exe, old_checksums, checksums
+                        )
                         old, new = paired_samples((prior_exe, current_exe), args.rounds)
                         prior.update(timings(old))
                         variants[candidate].update(timings(new))
