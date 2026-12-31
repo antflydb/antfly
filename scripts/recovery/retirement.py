@@ -1158,14 +1158,20 @@ def inventory_walk_conflicts(bindings, conflicts):
             # another scope classified a detached or archived copy.
             if journals:
                 for member in quepaxa_siblings.controls(path):
-                    walk = ("quepaxa_walk", quepaxa_siblings.control_group(member))
-                    if walk in bindings and (directory or path not in bindings[walk]):
-                        yield walk
-                        yield key
+                    # The physical walk requires a regular file at this
+                    # name. Even a listed envelope cannot have descendants.
+                    container = directory or member != path
+                    if (group := quepaxa_siblings.control_group(member)) is not None:
+                        walk = ("quepaxa_walk", group)
+                        if walk in bindings and (
+                            container or member not in bindings[walk]
+                        ):
+                            yield walk
+                            yield key
                     for parent in member.parents:
                         walk = ("directory_walk", parent)
                         if walk in bindings and (
-                            directory or path not in bindings[walk]
+                            container or member not in bindings[walk]
                         ):
                             yield walk
                             yield key

@@ -2311,6 +2311,32 @@ def test_payload_reference_still_conflicts_with_a_destroyed_mount(tmp_path):
     }
 
 
+def test_payload_envelope_must_belong_to_the_covered_directory_walk(tmp_path):
+    root = tmp_path / "stopped"
+    path = root / "retained/wal/directory.key"
+    item = dict(
+        format="directory_wal_segment",
+        path="detached/segment",
+        envelope=str(path),
+        sha256="01" * 32,
+    )
+    bindings = dict(
+        snapshot_audit.retained_path_bindings(
+            tmp_path, item, {"envelope_sha256": "02" * 32}, "03" * 32
+        )
+    )
+    walk = ("directory_walk", root)
+    bindings[walk] = frozenset({root / "live/directory.key"})
+    assert set(evidence.inventory_walk_conflicts(bindings, set())) == {
+        walk,
+        ("retained_envelope", path, "03" * 32),
+    }
+    # An independent payload audit can precede a rewrap at this location.
+    bindings[walk] |= {path}
+    bindings[("retained_path", path)] = "04" * 32
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+
+
 def test_archive_walk_reconciles_other_approved_scopes(tmp_path):
     root = tmp_path / "cold"
     first = ("retained_path", root / "daily.afe")
@@ -2349,6 +2375,10 @@ def _assert_wal_files_survive_reconciliation(base, entry, report, files):
     [
         ("raft", "node-4/snapshots/state-28-3.snap.tmp-123"),
         ("raft", "node-4/snapshots/retained/interrupted.afe"),
+        ("raft", "node-4/retained/directory.key"),
+        ("raft", "node-4/retained/directory.key/offline.afe"),
+        ("quepaxa", "node-5/wal/directory.key"),
+        ("quepaxa", "node-5-quepaxa-epoch-3/wal/directory.key/offline.afe"),
         ("quepaxa", "node-4/quepaxa-snapshot-download.v1.partial"),
         ("quepaxa", "node-4/quepaxa-learner-source.v1.partial/backup.afe"),
         ("quepaxa", "node-4/quepaxa-voter-wal.v1"),
@@ -2448,7 +2478,7 @@ def test_complete_voter_walk_rejects_unlisted_detached_transfer(
     assert set(result["fleet"]["unverified_scopes"]) == {"local", "mirror"}
     assert "dependency_manifest" not in result
 
-    if backend == "raft" and kind == "empty_archives":
+    if backend == "raft" and kind == "empty_archives" and "/snapshots/" in member:
         # Recovery plans use the per-WAL index for payloads. It must also
         # retain namespace evidence, including a voter with no current cut.
         bindings = dict(
