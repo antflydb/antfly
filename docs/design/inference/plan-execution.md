@@ -21824,3 +21824,21 @@ Where the time goes (planned, 16 documents): `gqaCausalAttention` 799 ms
 of 1,668 (28 calls; the scalar host flash attention, single-threaded),
 `linearNoBias` 427 and `linearNoBiasPair` 300 ms. The attention kernel is
 the native kernel work that follows.
+
+## LightOnOCR-3 on native, 2026-12-30
+
+Native LightOnOCR-3 generation failed at its first decode step with
+UnsupportedOperation: the Qwen 3.5 planned-step default admitted native
+through its vision clause, and `PlainRecurrentState` has no native views
+(fixed in plan-2106-locrplan 5842eefe60 by restricting the clause to CUDA, so
+native decodes eagerly). Native views over the host conv and recurrent
+slices were tried: the step decoded at the eager decode's speed (4.8 against
+4.4 tok/s for the 0.8B on a 1,024 px page, M4 Max CPU) and the write-back
+failed on a layout mismatch between the eager host state and the planned
+slots, so they were not kept.
+
+Native LightOnOCR-3 0.8B on that page: 2.2 s vision preprocessing and tower,
+2.2 s prefill, 4.4 tok/s decode. Planned Qwen 3.5 prompt chunks (the
+slot-pair recurrent-state rule agreed with the LightOnOCR owner) are not
+built yet; on native both decode and prefill are bound by the native
+kernels, as for Gemma 4 above.
