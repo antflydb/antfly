@@ -7,6 +7,8 @@ on:
       - 'zig/build_support/json_wire.build.zig'
       - 'zig/build_support/runtime_tables.build.zig'
       - 'zig/lib/runtime_tables*.zig'
+      - 'zig/lib/runtime_aacplus_probe.zig'
+      - 'zig/lib/audio/src/aacplus/*.zig'
       - 'zig/pkg/antfly-embedded/src/runtime_functions_probe.zig'
       - 'zig/pkg/antfly-embedded/src/common/full_text_projection.zig'
       - 'zig/lib/httpx/src/tls_prefix_root.zig'
@@ -77,6 +79,7 @@ jobs:
         run: |
           python3 tools/test_analyze_server_size.py
           python3 tools/measure_runtime_tables.py | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/measure_runtime_tables.py --aacplus | tee -a "$GITHUB_STEP_SUMMARY"
           python3 tools/measure_runtime_tables.py --functions | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Test native JSON readers
         working-directory: zig

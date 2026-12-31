@@ -20,7 +20,15 @@
 /// shared immutable tables, but measured slower calls across archive boundaries.
 pub const enabled = @import("builtin").os.tag == .macos;
 
+// A decoder call covers an entire frame. Share this coarse operation on
+// both native platforms without changing the small-function policy above.
+pub const share_aacplus = switch (@import("builtin").os.tag) {
+    .macos, .linux => true,
+    else => false,
+};
+
 pub fn provide() void {
+    if (share_aacplus) @import("inference_audio").aacplus.provideNativeDecoder();
     if (!enabled) return;
     @import("antfly_local_sources").common_stable_sort.provideNativeSorts();
     @import("antfly_local_sources").sql_scalar.provideNativeLookup();
