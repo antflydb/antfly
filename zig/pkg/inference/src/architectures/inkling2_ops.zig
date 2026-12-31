@@ -224,8 +224,10 @@ pub const Model = struct {
         /// `.q8_0` quantizes the attention projections (after any adapter
         /// merge) to GGUF Q8_0 blocks (`weights.quantizeQ8Blocks`), the
         /// arithmetic llama.cpp and the resident decoders use for them, at
-        /// about half the bytes a step reads.
-        attention_format: ops.DenseWeightFormat = .bf16,
+        /// about half the bytes a step reads. `.bf16_packed` (the default)
+        /// keeps the BF16 values losslessly packed where the backend packs
+        /// them (`ComputeBackend.denseBf16Pack`), else plain BF16.
+        attention_format: ops.DenseWeightFormat = .bf16_packed,
     };
 
     pub fn loadWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, options: LoadOptions) !Model {
@@ -306,7 +308,16 @@ pub const Model = struct {
         _ = scratch.reset(.retain_capacity);
         errdefer for (self.layers[0..self.loaded]) |*layer| layer.deinit(cb, allocator);
         while (self.loaded < layer_count) : (self.loaded += 1) {
-            self.layers[self.loaded] = try loadLayer(cb, allocator, arena, source, self.loaded, &merged, options.attention_format);
+            const merged_before = merged.count;
+            self.layers[self.loaded] = loadLayer(cb, allocator, arena, source, self.loaded, &merged, self.attention_format) catch |err| switch (err) {
+                // The backend does not pack these shapes: plain BF16 for every layer.
+                error.Inkling2WeightNotPacked => if (self.loaded == 0) blk: {
+                    self.attention_format = .bf16;
+                    merged.count = merged_before;
+                    break :blk try loadLayer(cb, allocator, arena, source, self.loaded, &merged, self.attention_format);
+                } else return err,
+                else => return err,
+            };
             _ = scratch.reset(.retain_capacity);
         }
         if (adapter) |a| if (merged.count != a.targetCount()) return error.InvalidAdapterConfig;
@@ -482,7 +493,7 @@ const adapter_merge = struct {
 /// (BF16 values, or Q8_0 rows bytes).
 fn denseRowElements(format: ops.DenseWeightFormat, in_width: usize) usize {
     return switch (format) {
-        .bf16 => in_width,
+        .bf16, .bf16_packed => in_width,
         .q8_0 => @import("antfly_tile").bf16_rows_projection.q8RowBytes(in_width),
     };
 }
@@ -492,6 +503,12 @@ fn denseRowElements(format: ops.DenseWeightFormat, in_width: usize) usize {
 fn uploadDense(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: []const u8, rows: usize, cols: usize, format: ops.DenseWeightFormat) !CT {
     switch (format) {
         .bf16 => return uploadBf16(cb, bytes, rows, cols),
+        .bf16_packed => {
+            // One device copy: the BF16 upload goes once its packed form exists.
+            const raw = try uploadBf16(cb, bytes, rows, cols);
+            defer cb.free(raw);
+            return (try cb.denseBf16Pack(&.{ .weight = raw, .rows = @intCast(rows), .cols = @intCast(cols) })) orelse error.Inkling2WeightNotPacked;
+        },
         .q8_0 => {
             if (bytes.len != rows * cols * 2) return error.InvalidInkling2Weight;
             const blocks = try allocator.alloc(u8, rows * cols / weights.q8_block_values * weights.q8_block_bytes);
@@ -593,7 +610,13 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, arena: std
         for (weights.query_weights) |key| query_rows += width(text, key);
         const group_rows = (rows - query_rows) / 2;
         var first: usize = 0;
-        inline for (.{ "query", "key", "value" }, .{ query_rows, group_rows, group_rows }) |name, count| {
+        // Packed rows are sliced by the request (`weight_first_row`), not
+        // by views: the groups name the whole stack.
+        if (format == .bf16_packed) {
+            layer.query = layer.projections;
+            layer.key = layer.projections;
+            layer.value = layer.projections;
+        } else inline for (.{ "query", "key", "value" }, .{ query_rows, group_rows, group_rows }) |name, count| {
             const row_elements = denseRowElements(format, hidden);
             @field(layer, name) = try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = layer.projections, .first = first * row_elements, .rows = @intCast(count), .cols = @intCast(row_elements) })) orelse return error.UnsupportedOperation);
             first += count;
@@ -1302,6 +1325,46 @@ const Step = struct {
         }
     }
 
+    /// The stacked query, key and value projection of a packed weight in
+    /// one call: the query parts read `inputs[0]`, the key parts `inputs[1]`
+    /// and the value parts `inputs[2]` (`widths` as `attend` lays them out:
+    /// four query parts, two key parts, two value parts). Several rows store
+    /// each part as its own plane.
+    fn projectPacked(self: *Step, inputs: [3]CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT) !void {
+        var ends: [8]u32 = undefined;
+        var plane_count: usize = 0;
+        var total: u32 = 0;
+        var group_ends: [2]u32 = .{ 0, 0 };
+        for (widths, 0..) |cols, index| {
+            if (cols != 0) {
+                total += cols;
+                ends[plane_count] = total;
+                plane_count += 1;
+            }
+            if (index == 3) group_ends[0] = total;
+            if (index == 5) group_ends[1] = total;
+        }
+        const segmented = inputs[1] != inputs[0] or inputs[2] != inputs[0];
+        const projected = try self.needAt(@src(), try self.cb.bf16Linear(&.{
+            .input = inputs[0],
+            .weight = weight,
+            .weight_format = .bf16_packed,
+            .rows = self.rows,
+            .in_width = in_width,
+            .out_width = total,
+            .plane_ends = if (self.rows > 1) ends[0..plane_count] else &.{},
+            .segment_second = if (segmented) inputs[1] else null,
+            .segment_third = if (segmented) inputs[2] else null,
+            .segment_ends = if (segmented) group_ends else .{ 0, 0 },
+        }));
+        var begin: usize = 0;
+        for (parts, widths) |*part, cols| {
+            if (cols == 0) continue;
+            part.* = try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = projected, .first = begin * self.rows, .rows = self.rows, .cols = cols }));
+            begin += cols;
+        }
+    }
+
     fn linear(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool) !CT {
         return self.linearAs(input, weight, in_width, out_width, f32_output, .bf16);
     }
@@ -1547,7 +1610,9 @@ const Step = struct {
         var parts: [widths.len]?CT = @splat(null);
         // Several rows store a projection's parts as planes, at most six a
         // call: one projection per input group.
-        if (self.rows == 1 and inputs[1] == inputs[0] and inputs[2] == inputs[0]) {
+        if (self.model.attention_format == .bf16_packed) {
+            try self.projectPacked(inputs, layer.projections, hidden_width, &widths, &parts);
+        } else if (self.rows == 1 and inputs[1] == inputs[0] and inputs[2] == inputs[0]) {
             try self.project(inputs[0], layer.projections, hidden_width, &widths, &parts);
         } else {
             try self.project(inputs[0], layer.query, hidden_width, widths[0..4], parts[0..4]);

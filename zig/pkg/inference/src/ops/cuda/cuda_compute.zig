@@ -155,6 +155,8 @@ const resident_structured = @import("resident_structured.zig");
 
 const readonly_bank = @import("mapped_readonly_bank.zig");
 
+pub const PackedBf16Shape = struct { k: u32, n: u32, lanes: u32 };
+
 pub const CudaTensor = struct {
     /// A view of paged KV storage (`pagedKvViewOp`): no device bytes of its own.
     paged_kv: ?PagedKvBinding = null,
@@ -172,6 +174,9 @@ pub const CudaTensor = struct {
     /// Block-scaled expert values and scales in the routed projection's
     /// tile order (`prepareBlockScaledExperts`).
     block_scaled_interleaved: bool = false,
+    /// A `DenseWeightFormat.bf16_packed` weight: `buffer` holds the lossless
+    /// interleaved tiles of a `[n, k]` BF16 matrix (`denseBf16PackOp`).
+    packed_bf16: ?PackedBf16Shape = null,
     uploaded_index_bounds: ?@import("../index_metadata.zig").Bounds = null,
     strict_resident_training: bool = false,
     resident_indices: ?[]i32 = null,
@@ -30641,6 +30646,9 @@ fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anye
 
 fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.weight_format == .bf16_packed) return packedBf16Linear(self, request);
+    // Row slices and input segments are the packed format's.
+    if (request.weight_first_row != 0 or request.segment_second != null or request.segment_third != null) return null;
     if (request.weight_format == .q8_0) return q8RowsLinear(self, request);
     const blas = if (self.cublaslt) |*value| value else return null;
     if (request.softcap > 0 and !request.f32_output) return null;
@@ -30687,6 +30695,82 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     try geluInPlace(self, request, output.buffer);
     const result = output.intoTensor();
     if (!request.f32_output) tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+/// `bf16Linear` over a packed BF16 weight (`DenseWeightFormat.bf16_packed`).
+/// One row takes the packed matvec (input segments: the segmented one over
+/// the whole matrix); two to eight rows one packed rows launch per plane,
+/// each row the one-row bits; wider calls restore each plane's rows to BF16
+/// and project them as a BF16 weight.
+fn packedBf16Linear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !?CT {
+    const matvec = @import("dense_bf16_matvec.zig");
+    const weight = tensorFromCt(request.weight);
+    const shape = weight.packed_bf16 orelse return error.InvalidShape;
+    if (request.bias != null or request.activation != .none or request.softcap > 0 or request.f32_output) return null;
+    if (request.in_width != shape.k) return error.InvalidShape;
+    const first = request.weight_first_row;
+    if (first > shape.n or request.out_width > shape.n - first) return error.InvalidShape;
+    const matrix: matvec.Packed = .{ .storage = weight.buffer, .k = shape.k, .n = shape.n, .lanes_per_row = shape.lanes, .mode = .lossless_bf16 };
+    const segmented = request.segment_second != null;
+    const ends: [2]u32 = if (segmented) request.segment_ends else .{ request.out_width, request.out_width };
+    if (segmented and (request.segment_third == null or ends[0] == 0 or ends[0] > ends[1] or ends[1] >= request.out_width)) return error.InvalidShape;
+    const inputs = [3]CT{ request.input, request.segment_second orelse request.input, request.segment_third orelse request.input };
+    const rows: usize = request.rows;
+    var output = try bf16Output(self, request.rows, request.out_width, false);
+    defer output.deinit();
+    const module = &self.greedy_head_matvec;
+    if (rows == 1) {
+        if (request.plane_ends.len > 1) return error.InvalidShape;
+        if (segmented) {
+            if (first != 0 or request.out_width != shape.n) return error.InvalidShape;
+            const widths = [3]u32{ ends[0], ends[1] - ends[0], request.out_width - ends[1] };
+            const buffers = [3]buffer_mod.DeviceBuffer{ tensorFromCt(inputs[0]).buffer, tensorFromCt(inputs[1]).buffer, tensorFromCt(inputs[2]).buffer };
+            if (!try module.tryRunSegmented(&self.ctx, output.buffer, buffers, matrix, widths)) return error.UnsupportedOperation;
+        } else if (!try module.tryRunPacked(&self.ctx, output.buffer, tensorFromCt(request.input).buffer, matrix, first, request.out_width, .bf16)) return error.UnsupportedOperation;
+    } else {
+        const plane_ends: []const u32 = if (request.plane_ends.len != 0) request.plane_ends else &.{request.out_width};
+        const wide = rows > matvec.max_packed_rows;
+        var begin: u32 = 0;
+        for (plane_ends) |end| {
+            if (end <= begin or end > request.out_width) return error.InvalidShape;
+            const cols = end - begin;
+            // A plane reads one segment's input.
+            const segment: usize = if (begin < ends[0]) 0 else if (begin < ends[1]) 1 else 2;
+            const segment_end: u32 = if (segment == 0) ends[0] else if (segment == 1) ends[1] else request.out_width;
+            if (end > segment_end) return error.InvalidShape;
+            const input = tensorFromCt(inputs[segment]).buffer;
+            const plane_out = try output.buffer.borrowRange(@as(usize, begin) * rows * 2, @as(usize, cols) * rows * 2);
+            if (!wide and matvec.Module.admitsPackedRows(&self.ctx, matrix, first + begin, @intCast(rows))) {
+                if (!try module.tryRunPackedRows(&self.ctx, plane_out, input, matrix, first + begin, cols, @intCast(rows))) return error.UnsupportedOperation;
+            } else {
+                const blas = if (self.cublaslt) |*value| value else return error.UnsupportedOperation;
+                var restored = try allocDeviceBuffer(self, @as(usize, cols) * shape.k * 2);
+                defer releaseDeviceBuffer(self, &restored);
+                try module.restoreLosslessBf16(&self.ctx, restored, matrix, first + begin, cols);
+                try rowConsistentBf16Matmul(self, blas, plane_out, input, restored, cublasLtWorkspace(self), rows, shape.k, cols, false, cols);
+            }
+            begin = end;
+        }
+        if (begin != request.out_width) return error.InvalidShape;
+    }
+    const result = output.intoTensor();
+    tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+fn denseBf16PackOp(ctx: *anyopaque, request: *const ops.DenseBf16PackRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const weight = tensorFromCt(request.weight);
+    var matrix = try self.greedy_head_matvec.tryPack(&self.ctx, weight.buffer, request.cols, request.rows, .bf16);
+    if (matrix.storage.ptr == 0) return null;
+    errdefer matrix.deinit(&self.ctx);
+    const shape = try self.allocator.alloc(i64, 2);
+    errdefer self.allocator.free(shape);
+    shape[0] = request.rows;
+    shape[1] = request.cols;
+    const result = try createTensorWithDType(self, matrix.storage, shape, @as(usize, request.rows) * request.cols, .bf16);
+    tensorFromCt(result).packed_bf16 = .{ .k = matrix.k, .n = matrix.n, .lanes = matrix.lanes_per_row };
     return result;
 }
 
@@ -37335,6 +37419,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .visionAttention = &visionAttentionOp,
     .prepareBlockScaledExperts = &prepareBlockScaledExpertsOp,
     .denseQ8FromBlocks = &denseQ8FromBlocksOp,
+    .denseBf16Pack = &denseBf16PackOp,
     .prepareGreedyHead = &prepareGreedyHeadOp,
     .greedyHead = &greedyHeadOp,
     .elementView = &elementViewOp,

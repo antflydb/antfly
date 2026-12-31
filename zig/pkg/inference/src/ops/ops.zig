@@ -1673,6 +1673,10 @@ pub const DenseWeightFormat = enum {
     /// (`in_width` a multiple of 128), so a byte range of whole rows views
     /// a slice of the weight; the order inside a row is the backend's.
     q8_0,
+    /// The BF16 values of `bf16`, losslessly packed by `denseBf16Pack` in
+    /// the backend's own layout (fewer bytes read a decode step). Rows are
+    /// sliced by `Bf16LinearRequest.weight_first_row`, not by views.
+    bf16_packed,
 };
 
 pub const Bf16LinearRequest = struct {
@@ -1696,6 +1700,27 @@ pub const Bf16LinearRequest = struct {
     /// for several rows). Empty: one `[rows, out_width]` output. A backend
     /// without planes declines.
     plane_ends: []const u32 = &.{},
+    /// The first weight row the call projects (`bf16_packed` weights, whose
+    /// row slices are not views).
+    weight_first_row: u32 = 0,
+    /// Output columns from `segment_ends[0]` read `segment_second`'s rows
+    /// and from `segment_ends[1]` `segment_third`'s, instead of `input`'s
+    /// (a stacked query, key and value projection over three inputs in one
+    /// call; each end a plane end when there are planes). A backend without
+    /// segments declines.
+    segment_second: ?CT = null,
+    segment_third: ?CT = null,
+    segment_ends: [2]u32 = .{ 0, 0 },
+};
+
+/// A BF16 `[rows, cols]` weight losslessly packed for
+/// `DenseWeightFormat.bf16_packed` projections, at load. Null where the
+/// backend has no packed format or the shape does not pack (the caller
+/// keeps the BF16 weight).
+pub const DenseBf16PackRequest = struct {
+    weight: CT,
+    rows: u32,
+    cols: u32,
 };
 
 /// Row-major GGUF Q8_0 blocks (`rows` rows of `cols` values, an F16 scale
@@ -4713,6 +4738,8 @@ pub const ComputeBackend = struct {
         prepareBlockScaledExperts: ?*const fn (ctx: *anyopaque, request: *const PrepareBlockScaledExpertsRequest) anyerror!bool = null,
         /// A Q8_0 projection weight from GGUF blocks (`DenseQ8FromBlocksRequest`).
         denseQ8FromBlocks: ?*const fn (ctx: *anyopaque, request: *const DenseQ8FromBlocksRequest) anyerror!?CT = null,
+        /// A packed BF16 projection weight (`DenseBf16PackRequest`).
+        denseBf16Pack: ?*const fn (ctx: *anyopaque, request: *const DenseBf16PackRequest) anyerror!?CT = null,
         /// Head preparation and greedy choice (`GreedyHeadRequest`).
         prepareGreedyHead: ?*const fn (ctx: *anyopaque, request: *const PrepareGreedyHeadRequest) anyerror!bool = null,
         greedyHead: ?*const fn (ctx: *anyopaque, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) anyerror!?[]u32 = null,
@@ -9351,6 +9378,11 @@ pub const ComputeBackend = struct {
 
     pub fn denseQ8FromBlocks(self: *const ComputeBackend, request: *const DenseQ8FromBlocksRequest) !?CT {
         const op = self.vtable.denseQ8FromBlocks orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn denseBf16Pack(self: *const ComputeBackend, request: *const DenseBf16PackRequest) !?CT {
+        const op = self.vtable.denseBf16Pack orelse return null;
         return op(self.ptr, request);
     }
 
