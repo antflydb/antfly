@@ -12925,6 +12925,21 @@ fn lightOnLinearOutputBytes(self: *const CudaCompute, weight: *const CudaTensor,
     return checkedMul(try checkedMul(physical_rows, out_dim), @sizeOf(f32));
 }
 
+/// Whether a biased projection over a BF16 weight adds its bias in the
+/// vendor GEMM's epilogue (`matmulBf16WeightBiasF32Out`) instead of a
+/// separate F32 pass over the output. LightOnOCR-3 keeps its qualified
+/// shapes; the Qwen3-VL vision tower takes it at every shape (its 96 biased
+/// projections spent 12.6 ms of a 2,204-patch page in the separate pass on
+/// the GB10).
+fn bf16BiasEpilogue(self: *const CudaCompute, rows: usize, in_dim: usize, out_dim: usize) bool {
+    if (rows < 256 or rows > 65536 or self.cublaslt_bf16_tuning_profile != .off) return false;
+    return switch (self.capability_profile orelse return false) {
+        .lightonocr3 => self.lighton.fused_vision_qkv_enabled and (in_dim == 768 or in_dim == 1024) and (out_dim == in_dim or out_dim == 3 * in_dim),
+        .qwen3_vl_generation => true,
+        else => false,
+    };
+}
+
 fn tryCublasLtBf16Linear(
     self: *CudaCompute,
     dst: buffer_mod.DeviceBuffer,
@@ -24120,9 +24135,7 @@ fn linearBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_ten
     if (isBf16Weight(weight_tensor)) {
         // Preserve main's qualified BF16 vision epilogue, writing directly
         // into the caller-owned output used by ordinary and prepared requests.
-        if (self.capability_profile == .lightonocr3 and self.lighton.fused_vision_qkv_enabled and
-            (in_dim == 768 or in_dim == 1024) and (out_dim == in_dim or out_dim == 3 * in_dim) and
-            rows >= 256 and rows <= 65536 and self.cublaslt_bf16_tuning_profile == .off and
+        if (bf16BiasEpilogue(self, rows, in_dim, out_dim) and
             !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
         {
             if (try stageBf16ActivationForCublasLt(self, input_tensor, rows, in_dim)) |staged| {
@@ -46048,7 +46061,7 @@ const PreparedCudaProjection = struct {
                     p.physical_rows = @import("recurrent_device_policy.zig").EagerGemmRows.physical(g.rows);
                 }
                 p.tuning = self.cublaslt_bf16_tuning_profile.tuningForRows(p.physical_rows);
-                p.fused_bias = g.bias and isBf16Weight(weight) and self.capability_profile == .lightonocr3 and self.lighton.fused_vision_qkv_enabled and (g.width == 768 or g.width == 1024) and (g.columns == g.width or g.columns == 3 * g.width) and g.rows >= 256 and g.rows <= 65536 and self.cublaslt_bf16_tuning_profile == .off;
+                p.fused_bias = g.bias and isBf16Weight(weight) and bf16BiasEpilogue(self, g.rows, g.width, g.columns);
                 if (p.physical_rows == g.rows) {
                     p.activation_mirror = mirror(bindings[0], descriptor.input_shapes[0]);
                     if (tensorFact(self, bindings[0])) |input| p.activation_mirror = input.bf16_mirror.ptr != 0 and input.bf16_mirror.len >= try checkedMul(input.elem_count, 2);
