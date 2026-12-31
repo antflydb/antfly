@@ -61,6 +61,49 @@ pub const Rejection = enum(u8) {
     row_policy_forbidden = 23,
     row_policy_mutation_unsupported = 24,
     row_policy_unsupported = 25,
+    // These values are durable. A lock refusal consumes one metadata
+    // position without creating a row version or advancing the read clock.
+    sql_invalid_lock_class = 26,
+    sql_invalid_lock_effect = 27,
+    sql_invalid_lock_owner = 28,
+    sql_invalid_lock_resource = 29,
+    sql_invalid_lock_scope = 30,
+    sql_lock_effect_changed = 31,
+    sql_lock_effect_expired = 32,
+    sql_lock_effect_out_of_order = 33,
+    sql_lock_limit_exceeded = 34,
+    sql_lock_owner_busy = 35,
+    sql_lock_owner_changed = 36,
+    sql_lock_owner_not_registered = 37,
+    sql_lock_plan_limit_exceeded = 38,
+
+    const LockFailure = @import("pessimistic_lock/control.zig").Rejection;
+    const LockMapping = struct { tag: Rejection, cause: LockFailure };
+    const lock_failures = [_]LockMapping{
+        .{ .tag = .sql_invalid_lock_class, .cause = error.InvalidLockClass },
+        .{ .tag = .sql_invalid_lock_effect, .cause = error.InvalidLockEffect },
+        .{ .tag = .sql_invalid_lock_owner, .cause = error.InvalidLockOwner },
+        .{ .tag = .sql_invalid_lock_resource, .cause = error.InvalidLockResource },
+        .{ .tag = .sql_invalid_lock_scope, .cause = error.InvalidLockScope },
+        .{ .tag = .sql_lock_effect_changed, .cause = error.LockEffectChanged },
+        .{ .tag = .sql_lock_effect_expired, .cause = error.LockEffectExpired },
+        .{ .tag = .sql_lock_effect_out_of_order, .cause = error.LockEffectOutOfOrder },
+        .{ .tag = .sql_lock_limit_exceeded, .cause = error.LockLimitExceeded },
+        .{ .tag = .sql_lock_owner_busy, .cause = error.LockOwnerBusy },
+        .{ .tag = .sql_lock_owner_changed, .cause = error.LockOwnerChanged },
+        .{ .tag = .sql_lock_owner_not_registered, .cause = error.LockOwnerNotRegistered },
+        .{ .tag = .sql_lock_plan_limit_exceeded, .cause = error.LockPlanLimitExceeded },
+    };
+
+    pub fn lockDecision(err: anyerror) ?Rejection {
+        inline for (lock_failures) |row| if (err == row.cause) return row.tag;
+        return null;
+    }
+
+    pub fn lockFailure(self: Rejection) ?LockFailure {
+        inline for (lock_failures) |row| if (self == row.tag) return row.cause;
+        return null;
+    }
 
     const authority = @import("../usermgr/row_policy_authority.zig");
     pub const PolicyRejection = authority.MutationRejection;
@@ -210,10 +253,28 @@ pub const Rejection = enum(u8) {
             23 => .row_policy_forbidden,
             24 => .row_policy_mutation_unsupported,
             25 => .row_policy_unsupported,
-            else => error.InvalidTimelineRecord,
+            else => {
+                inline for (lock_failures) |row| if (@backingInt(row.tag) == bytes[16]) return row.tag;
+                return error.InvalidTimelineRecord;
+            },
         };
     }
 };
+
+test "statement lock denials preserve the exact outcome through receipt replay" {
+    const Failure = @import("pessimistic_lock/control.zig").Rejection;
+    const entry: ReceiptPosition = .{ .term = 7, .index = 13 };
+    inline for (@typeInfo(Failure).error_set.error_names.?) |name| {
+        const err = @field(Failure, name);
+        var bytes: [17]u8 = undefined;
+        const reason = Rejection.lockDecision(err) orelse return error.MissingLockRejection;
+        const restored = try Rejection.decode(reason.encode(entry, &bytes));
+        try std.testing.expectEqual(err, restored.lockFailure().?);
+    }
+    try std.testing.expect(Rejection.lockDecision(error.RaftApplyWriterUnavailable) == null);
+    try std.testing.expect(Rejection.lockDecision(error.InvalidLockRecord) == null);
+    try std.testing.expect(Rejection.dag_busy.lockFailure() == null);
+}
 
 pub fn rejection(txn: anytype, position: ReceiptPosition) !?Rejection {
     const bytes = try raw(txn, &rejection_key) orelse return null;

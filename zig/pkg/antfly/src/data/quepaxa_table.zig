@@ -3103,6 +3103,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         try commands.validateSqlPredecessor(rows, &read.fence)
                     else
                         try commands.validateBackup(rows, &read.fence);
+                } else if (rows.sql_lock) |command| {
+                    if (self.binding.native_first or self.sql_lock_authorizer == null or
+                        identity != null or write.decision != null or read.participant != null or read.control != null or
+                        read.work != null or read.policy_install or read.sql_predecessor or command.native_control != null or
+                        rows.sync_level != .write or rows.timestamp_ns != 0 or read.fence.protocol == metadata.CatalogRouteFence.decision_protocol)
+                        return error.UnsupportedTableCommand;
+                    try sql_locks.validateBatch(rows);
+                    try commands.validateSqlLockRoute(command, read.table, read.fence);
                 } else if (rows.transaction != null) {
                     try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.* == .purge else false);
                 } else try requireRows(rows);
@@ -3157,6 +3165,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .windowed => |window| .{ .windowed = window.digest },
             } else .anonymous;
             var request = write.rows;
+            // Acquire live authority after observing this exact prefix. A
+            // lost conditional proposal must discard the grant with it.
+            var lock_arena = std.heap.ArenaAllocator.init(alloc);
+            defer lock_arena.deinit();
+            if (request.sql_lock) |command| {
+                const authorizer = self.sql_lock_authorizer orelse return error.UnsupportedTableCommand;
+                var checked = try authorizer.check(authorizer.ptr, lock_arena.allocator(), group, read.table, command, .{
+                    .deadline_ns = read.deadline_ns,
+                    .cancellation = read.cancellation,
+                });
+                try commands.validateSqlLockRoute(checked, read.table, read.fence);
+                try checked.admitOrdered(@intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds)));
+                request.sql_lock = checked;
+            }
             const attempt = try commands.MutationAttempt.prepare(expected.proof, probe, execution_key, &request, requirements, &port);
             if (@import("builtin").is_test and identity != null and attempt.action == .submit)
                 try self.beforeClientOrder();
@@ -3192,6 +3214,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 };
                 defer gate.deinit();
                 _ = try quorum.nextWait();
+                if (mutation) |rows| if (rows.sql_lock) |command|
+                    try command.requireLiveExecution(@intCast(@max(1, @divFloor(std.Io.Clock.real.now(self.peer.io).nanoseconds, std.time.ns_per_ms))));
                 var dispatched = false;
                 const result = switch (proposal) {
                     inline else => |id, kind| quorum.runTracked(StatementProposal.phase(kind), switch (kind) {
@@ -4852,7 +4876,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (self.binding.native_first or self.sql_lock_authorizer == null or req.sync_level != .write or
                     work_token != null or identity != null or command.native_control != null) return error.UnsupportedTableCommand;
                 try sql_locks.validateBatch(req);
-                try validateSqlLockRoute(command, fence);
+                try @import("statement_entry.zig").validateSqlLockRoute(command, table, fence);
             } else if (req.resolver_review) |command| {
                 // A curator submits a user decision. Its ordered comparison
                 // fences the source hash, policy, revision and prior override.
@@ -5240,7 +5264,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         .deadline_io = fence.admission_deadline_io,
                         .cancellation = cancellation,
                     });
-                    try validateSqlLockRoute(checked, fence);
+                    try @import("statement_entry.zig").validateSqlLockRoute(checked, table, fence);
                     req.sql_lock = checked;
                 }
                 if (req.transaction) |transaction| if (req.replicationSourcePermit() != null or
@@ -5643,11 +5667,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try forwarding.validateExternalVoteAdmission(req, time);
             var proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, active, time);
             if (proposal.sql_lock) |*command| {
-                if (command.checked) |*cut| {
-                    cut.admitted_at_ms = @max(1, time / std.time.ns_per_ms);
-                    try cut.validate(command.admission);
-                    if (command.operation != .close) try cut.requireExecuting(command.admission);
-                }
+                try command.admitOrdered(time);
             } else if (req.split_transition == null and req.row_policy_publication == null and req.context_dependency == null and req.relational_index_owner_control == null and req.resolver_review == null and req.leann_record == null and !req.graph_endpoint_cleanup and ownedControlNamespace(req) == null and
                 (req.replicationSourcePermit() == null or req.externalDecisionControlOwner() == null))
             {
@@ -7789,19 +7809,6 @@ fn validateRetirementControl(req: types.BatchRequest) !void {
         (control.child_reference_coverage_ready and control.action != .acknowledge_child_generation))
         return error.InvalidBatchRequest;
     try local.storage_db_relational_integrity_topology_contract.validateSqlDropBatch(req);
-}
-
-fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRouteFence) !void {
-    const expected = fence.route.identity_namespace;
-    const binding = command.admission.binding;
-    if (binding.namespace.group != fence.route.group_id or command.admission.source.group != fence.metadata_group_id or
-        !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, std.fmt.bytesToHex(binding.namespace.incarnation, .lower))) or
-        !binding.identity.eql(.{ .table_id = expected.table_id, .shard_id = expected.shard_id, .range_id = expected.range_id }))
-        return error.IdentityNamespaceMismatch;
-    const captured = if (command.retirement_control) |control| control.route else if (command.checked) |checked| checked.participant.spec.route else return;
-    if (captured.metadata_group_id != fence.metadata_group_id or !std.meta.eql(captured.metadata_incarnation, fence.metadata_incarnation) or
-        captured.table_id != fence.table_id or captured.topology_epoch != fence.topology_epoch or !std.meta.eql(captured.route, fence.route))
-        return error.TopologyChanged;
 }
 
 // Other installed writes must use the statement coordinator. Validate

@@ -14803,7 +14803,26 @@ pub const DB = struct {
         return .{ .snapshot = snapshot_mutation, .core = self.core };
     }
 
-    fn applySqlLockBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
+    /// A statement lock is a metadata position in the installed lineage.
+    /// Replaying an admitted denial must return the same outcome even if its
+    /// owner has since retired. Never turn a storage failure into a denial.
+    pub fn applyOrderedStatementLock(self: *DB, req: types.BatchRequest, entry: OrderedApplyReceipt, lineage: [16]u8, worker: bool) !?apply_receipts.visibility.Rejection {
+        const visibility = apply_receipts.visibility;
+        if (self.isClosed()) return error.StorageUnavailable;
+        if (self.local_execution.replication_async_batch_mirror != null) return error.UnsupportedTimelineEffect;
+        if (try self.timelineRejection(entry, lineage)) |reason| {
+            if (reason.lockFailure() == null) return error.InvalidTimelineRecord;
+            return reason;
+        }
+        self.applySqlLockBatch(req, .{ .ordered_apply_receipt = entry, .bypass_replication_write_gate = true }, lineage) catch |err| {
+            const reason = visibility.Rejection.lockDecision(err) orelse return err;
+            try self.recordTimelineRejectionWithAdmission(entry, lineage, reason, .{ .worker = worker });
+            return reason;
+        };
+        return null;
+    }
+
+    fn applySqlLockBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions, lineage: ?[16]u8) !void {
         const locks = @import("../pessimistic_lock/control.zig");
         try locks.validateBatch(req);
         if (self.sql_persistence != null and req.sql_lock.?.native_control == null) switch (req.sql_lock.?.operation) {
@@ -14841,7 +14860,12 @@ pub const DB = struct {
                 if (opts.visibility_cancellation.isCancelled()) return error.EnrichmentWaitCanceled;
             }
             if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
-            if (opts.ordered_apply_receipt) |entry| if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+            // Validate ownership before touching the lock ledger. A legacy
+            // receipt cannot advance an installed statement frontier.
+            var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+            const markers: []const docstore_mod.KVPair = if (opts.ordered_apply_receipt) |entry|
+                (try metadata.prepareAt(self.core.store, entry, .{ .control = lineage }, self.statementBinding())) orelse return
+            else if (lineage != null) return error.MissingTimelineStamp else &.{};
             const command = req.sql_lock.?;
             if (command.checked) |checked| {
                 if (checked.participant.spec.schema_version != self.core.index_manager.activeSchemaVersion()) return error.LockOwnerChanged;
@@ -14904,11 +14928,9 @@ pub const DB = struct {
             }
             if (revision_plan) |*plan| try plan.stage(&txn);
             for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-            if (opts.ordered_apply_receipt) |entry| {
-                var buffer: [ordered_apply_receipt_value_len]u8 = undefined;
-                const marker = orderedApplyReceiptWrite(entry, &buffer);
-                try txn.put(marker.key, marker.value);
-            }
+            // The ledger, any revision reservation, ordered receipt and
+            // statement head become durable together.
+            for (markers) |marker| try txn.put(marker.key, marker.value);
             if (opts.replication_applied_lsn_marker) |lsn| {
                 var buffer: [replication_applied_lsn_value_len]u8 = undefined;
                 const marker = replicationAppliedSequenceWrite(lsn, &buffer);
@@ -15077,7 +15099,7 @@ pub const DB = struct {
             if (clock.physical == 0 or clock.history_commit_ns != null) return error.InvalidTimelinePosition;
             try req.requireTimelineMerge();
         };
-        if (req.sql_lock != null) return self.applySqlLockBatch(req, opts);
+        if (req.sql_lock != null) return self.applySqlLockBatch(req, opts, null);
         // Only a committed group adapter supplies the actual group and index.
         if (req.relational_index_owner_control != null) return error.InvalidBatchRequest;
         try types.validateGraphEndpointCleanupCommand(req);
@@ -152762,17 +152784,26 @@ test "db range cardinality encrypted parent retains a second cut across interrup
 
 const DenseSplitRole = enum { local, follower, assigned, assigned_issue, caught_up, reassigned, preexisting, pending_discovery, pending_admission, interrupted_activation, pending_activation, replayed_cut, all_skipped, interrupted_cleanup };
 
+fn testStorageKeyring(dir: std.Io.Dir) !@import("../../common/secret_keyring.zig").Keyring {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(key_path);
+    // Keyring.path is an ordinary slice. Release the sentinel-terminated
+    // allocation above while its full allocation length is still known.
+    return .{ .alloc = a, .io = io, .path = try a.dupe(u8, key_path) };
+}
+
 fn testEncryptedSplitParent(role: DenseSplitRole) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
-        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
-    });
-    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", a);
-    defer a.free(key_path);
-    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var ring = try testStorageKeyring(tmp.dir);
+    defer a.free(ring.path);
     try testProgressiveDenseSplitSurplus(role, .{
         .io = io,
         .provider = ring.provider(),
@@ -209686,18 +209717,22 @@ test "grouped sources production visibility retains its publication cut across l
 }
 
 test "db ordered timeline SQL range activation is a durable control without row time" {
+    try testEncryptedStatementControl(.activation);
+}
+
+test "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart" {
+    try testEncryptedStatementControl(.locks);
+}
+
+fn testEncryptedStatementControl(comptime scenario: enum { activation, locks }) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const vis = apply_receipts.visibility;
     const tracking = @import("../range_protection.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
-        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
-    });
-    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
-    defer a.free(path);
-    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+    var ring = try testStorageKeyring(tmp.dir);
+    defer a.free(ring.path);
     var directory = try TestDirectory.init("statement-range-activation");
     defer directory.cleanup();
     var primary = db_config.primary_lsm_options_default;
@@ -209711,6 +209746,7 @@ test "db ordered timeline SQL range activation is a durable control without row 
         .start_independent_maintenance = false,
         .executor = .{ .backend = .manual },
     };
+    if (scenario == .locks) return testEncryptedStatementLocks(a, directory.path(), options);
     const marker: types.BatchRequest = .{ .activate_range_tracking = true };
     const position: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
     const initial = blk: {
@@ -209742,6 +209778,62 @@ test "db ordered timeline SQL range activation is a durable control without row 
     try std.testing.expectEqual(position, current.position);
     try std.testing.expectEqual(initial.last, current.last);
     try std.testing.expectEqual(initial.closed, current.closed);
+}
+
+fn testEncryptedStatementLocks(a: Allocator, path: []const u8, options: OpenOptions) !void {
+    const vis = apply_receipts.visibility;
+    const locks = @import("../pessimistic_lock/control.zig");
+    const realm: [32]u8 = @splat('a');
+    const timeline = try @import("../../common/topology_records.zig").TableRecord.StatementTimeline.derive(realm, 1, 3);
+    const fence: @import("../../metadata/catalog_route_contract.zig").CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .table_id = 1,
+        .catalog_revision = 10,
+        .topology_epoch = 7,
+        .route = .{ .group_id = 2, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+        .statement_timeline = timeline,
+    };
+    const accepted: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    const refused: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    var rows: types.BatchRequest = .{ .sync_level = .write };
+    const base = blk: {
+        var db = try DB.open(a, path, options);
+        defer db.close();
+        try db.setSchemaJson(a, "{}");
+        const owner: vis.Owner = .{ .lineage = timeline.lineage, .incarnation = db.statementBinding().domain().? };
+        const range = db.core.byteRange();
+        const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+        const initial = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+        rows.sql_lock = locks.testStatementLock("docs", fence, db.core.index_manager.activeSchemaVersion());
+        try rows.sql_lock.?.admitOrdered(std.time.ns_per_s);
+        try std.testing.expectError(error.MissingTimelineStamp, db.applyOrderedCommittedMutation(rows, accepted, true));
+        try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedStatementLock(rows, accepted, @splat(8), false));
+        try std.testing.expect(try db.applyOrderedStatementLock(rows, accepted, timeline.lineage, true) == null);
+        try std.testing.expect(try db.applyOrderedStatementLock(rows, accepted, timeline.lineage, false) == null);
+        // Reopen after the successful command. Denials must not be
+        // manufactured by losing the lock or its applied position.
+        break :blk initial;
+    };
+    {
+        var db = try DB.open(a, path, options);
+        defer db.close();
+        const reopened = (try db.probeTimeline(timeline.lineage)).?.progress;
+        try std.testing.expectEqual(accepted, reopened.position);
+        try std.testing.expectEqual(base.last, reopened.last);
+        try std.testing.expectEqual(base.closed, reopened.closed);
+        const checked = &rows.sql_lock.?.checked.?;
+        checked.participant.spec.schema_version = (checked.participant.spec.schema_version orelse 0) + 1;
+        try std.testing.expectEqual(vis.Rejection.sql_lock_owner_changed, (try db.applyOrderedStatementLock(rows, refused, timeline.lineage, false)).?);
+    }
+    var db = try DB.open(a, path, options);
+    defer db.close();
+    const current = (try db.probeTimeline(timeline.lineage)).?.progress;
+    try std.testing.expectEqual(refused, current.position);
+    try std.testing.expectEqual(base.last, current.last);
+    try std.testing.expectEqual(base.closed, current.closed);
+    try std.testing.expectEqual(vis.Rejection.sql_lock_owner_changed, (try db.applyOrderedStatementLock(rows, refused, timeline.lineage, true)).?);
+    try std.testing.expectError(error.InvalidTimelinePosition, db.applyOrderedStatementLock(rows, .{ .term = 2, .index = 3 }, timeline.lineage, false));
 }
 
 test "db ordered timeline grouped controls publish once inside the ordered prefix without assigning row time" {

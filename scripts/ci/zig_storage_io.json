@@ -225,7 +225,7 @@
     ["writeRawProjectionCheckpointSidecarForTest", "createFilePortable", "writer"],
     ["verifyManagedDirectoryCheckpointRecovery", "writeFile", "writeFile", "writeFile", "writeFile"],
     ["corruptNonEmptyFilesUnderDir", "writeFile"],
-    ["testEncryptedSplitParent", "writeFile"],
+    ["testStorageKeyring", "writeFile"],
     ["testLeannNativeSnapshot", "NativeStorage"],
     ["copyFrozenPassageShard", "copyFile"],
     ["prepare", "openFile", "mmap"],

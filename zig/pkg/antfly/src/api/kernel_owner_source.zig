@@ -5357,6 +5357,15 @@ pub const ProvisionedKernelOwnerSource = struct {
                 },
                 else => {},
             };
+            if (decoded.registry_lock) {
+                // applyRegistry exposes a lock status only after the
+                // rejection and this exact position are durable together.
+                const Rejection = @import("antfly_local_sources").storage_db_apply_receipts.visibility.Rejection;
+                const reason = Rejection.lockDecision(err) orelse return err;
+                decoded.control_rejection = reason.lockFailure() orelse return error.InvalidTimelineRecord;
+                lease.entry.apply_handoff_until_ns.store(0, .release);
+                return;
+            }
             if (decoded.participant_effect == .frozen_prepare and !decoded.registry) {
                 // Raw principal errors can precede persistence. Only the
                 // storage owner's ordered denial completes this slot.
