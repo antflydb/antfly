@@ -35157,46 +35157,53 @@ pub const IndexManager = struct {
             // Resolve mmap metadata first, then issue unrelated payload reads
             // in bounded waves. This retains shard-aware lookup locality while
             // allowing the shared runtime to overlap positional I/O latency.
-            for (artifact_reads[0..key_count], 0..) |artifact_read, artifact_pos| {
-                const source_sequence = scratch.source_sequence.?;
-                const location = if (sequence_mismatch)
-                    (generation.opened.locateUnchanged(artifact_read.key, artifact_read.block_hash, source_sequence, generation.opened.store.covered_source_sequence) catch continue) orelse continue
-                else switch (generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch continue) {
-                    .vector => |vector| vector,
-                    .missing, .tombstone => continue,
-                };
-                locations[artifact_pos] = location;
-                const payload_start = std.math.mul(usize, artifact_pos, vector_block_payload_stride) catch return error.BufferTooSmall;
-                const payload = vector_block_payload_scratch[payload_start..][0..vector_block_payload_stride];
-                if (error_bounds != null) {
-                    projection_requests[request_count] = .{ .located = location, .scratch = payload, .result_position = artifact_pos };
-                } else {
-                    const slot = artifact_read.position;
-                    if (location.residualBytes() != 0 and scratch.bounded_projections.len == vector_ids.len) {
-                        if (scratch.bounded_projections[slot]) |borrowed| {
-                            const projection = generation.opened.bindBorrowedProjection(
-                                location,
-                                std.mem.sliceAsBytes(borrowed.values),
-                                borrowed.scale,
-                                borrowed.error_norm,
-                                borrowed.decoded_norm_lower_bound,
-                                borrowed.checksum,
-                            ) catch null;
-                            if (projection) |bound| {
-                                residual_requests[residual_request_count] = .{
-                                    .projection = bound,
-                                    .scratch = payload[0..location.residualBytes()],
-                                };
-                                residual_request_positions[residual_request_count] = artifact_pos;
-                                used_borrowed_projection[artifact_pos] = true;
-                                residual_request_count += 1;
-                                continue;
+            {
+                // One device interval per batch, including location checks and
+                // request preparation. Do not sample the cgroup per vector.
+                const SearchIo = @import("../../benchmark_device_io.zig").SearchIo;
+                const previous = if (key_count == 0) null else SearchIo.enter(.vector_location);
+                defer SearchIo.restore(previous);
+                for (artifact_reads[0..key_count], 0..) |artifact_read, artifact_pos| {
+                    const source_sequence = scratch.source_sequence.?;
+                    const location = if (sequence_mismatch)
+                        (generation.opened.locateUnchanged(artifact_read.key, artifact_read.block_hash, source_sequence, generation.opened.store.covered_source_sequence) catch continue) orelse continue
+                    else switch (generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch continue) {
+                        .vector => |vector| vector,
+                        .missing, .tombstone => continue,
+                    };
+                    locations[artifact_pos] = location;
+                    const payload_start = std.math.mul(usize, artifact_pos, vector_block_payload_stride) catch return error.BufferTooSmall;
+                    const payload = vector_block_payload_scratch[payload_start..][0..vector_block_payload_stride];
+                    if (error_bounds != null) {
+                        projection_requests[request_count] = .{ .located = location, .scratch = payload, .result_position = artifact_pos };
+                    } else {
+                        const slot = artifact_read.position;
+                        if (location.residualBytes() != 0 and scratch.bounded_projections.len == vector_ids.len) {
+                            if (scratch.bounded_projections[slot]) |borrowed| {
+                                const projection = generation.opened.bindBorrowedProjection(
+                                    location,
+                                    std.mem.sliceAsBytes(borrowed.values),
+                                    borrowed.scale,
+                                    borrowed.error_norm,
+                                    borrowed.decoded_norm_lower_bound,
+                                    borrowed.checksum,
+                                ) catch null;
+                                if (projection) |bound| {
+                                    residual_requests[residual_request_count] = .{
+                                        .projection = bound,
+                                        .scratch = payload[0..location.residualBytes()],
+                                    };
+                                    residual_request_positions[residual_request_count] = artifact_pos;
+                                    used_borrowed_projection[artifact_pos] = true;
+                                    residual_request_count += 1;
+                                    continue;
+                                }
                             }
                         }
+                        exact_requests[request_count] = .{ .serving = true, .located = location, .scratch = payload, .result_position = artifact_pos };
                     }
-                    exact_requests[request_count] = .{ .serving = true, .located = location, .scratch = payload, .result_position = artifact_pos };
+                    request_count += 1;
                 }
-                request_count += 1;
             }
             if (error_bounds != null) {
                 if (generation.opened.external_payloads != null and request_count > 1) {

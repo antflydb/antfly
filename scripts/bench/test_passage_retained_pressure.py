@@ -14,14 +14,16 @@
 # limitations under the License.
 
 import copy
+import hashlib
 import json
 import pathlib
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import passage_retained_pressure as pressure
-from passage_retained_report import admission_burst, comparison
+from passage_retained_report import admission_burst, comparison, verified_layout
 
 
 def fixture():
@@ -85,6 +87,87 @@ def fixture():
 
 
 class RetainedPressureTest(unittest.TestCase):
+    def test_layout_assignment_must_match_across_arms(self):
+        a = fixture()
+        for p in a["passes"]:
+            p["layout"] = {}
+        with self.assertRaisesRegex(ValueError, "different tree"):
+            comparison([a | {"layout_digest": "one"}, a | {"layout_digest": "two"}])
+
+    def test_layout_bound_to_the_actual_subsample(self):
+        with tempfile.TemporaryDirectory() as root:
+            plan = pathlib.Path(root) / "plan"
+            manifest = pathlib.Path(root) / "layout"
+            plan.write_text(json.dumps([{}] * 40))
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
+                        "copies": [2, 2, 3, 2] * 10,
+                    }
+                )
+            )
+            self.assertEqual(pressure.layout_selection(plan, manifest, 20), [2, 3] * 10)
+            with self.assertRaises(ValueError):
+                pressure.layout_selection(plan, manifest, 10)
+            plan.write_text(json.dumps([{"changed": True}] * 40))
+            with self.assertRaises(ValueError):
+                pressure.layout_selection(plan, manifest, 20)
+
+    def test_layout_attributes_ordinal_and_device_work_without_query_data(self):
+        stages = {
+            k: {"reads": 0, "bytes": 0, "spans": 0} for k in pressure.DEVICE_STAGES
+        }
+        stages["mapping"] = {"reads": 2, "bytes": 8192, "spans": 1}
+        row = {
+            "elapsed_ns": 1_000_000_000,
+            "stage_io": stages,
+            "io": {"reads": 2, "bytes": 8192, "writes": 0, "written": 0},
+            "private": "private-query",
+            "leaves": 105,
+            "reranked": 102,
+            "ordinal": {
+                "positions": 512,
+                "hits": 256,
+                "ranges": 256,
+                "windows": 512,
+                "resolution_ns": 100,
+                "hbc_ns": 200,
+                "leaf_lookup_ns": 50,
+                "rerank_ns": 50,
+            },
+        }
+        rows = [row] * 20
+        sample = {
+            "requests": 20,
+            "stage_io": pressure.stage_totals(rows),
+            "layout": pressure.layout_totals(rows, [2, 3] * 10),
+        }
+        self.assertNotIn("private-query", json.dumps(verified_layout(sample)))
+        self.assertEqual(sample["layout"]["triple"]["hits"], 2560)
+        self.assertEqual(sample["layout"]["triple"]["leaves"], 1050)
+        self.assertEqual(sample["layout"]["pair"]["reranked"], 1020)
+        self.assertEqual(sample["layout"]["pair"]["over_without_resolution_ns"], 10)
+        row["ordinal"]["resolution_ns"] = 300_000_000
+        self.assertEqual(
+            pressure.layout_totals(rows, [2, 3] * 10)["pair"][
+                "over_without_resolution_ns"
+            ],
+            0,
+        )
+        self.assertEqual(sample["layout"]["pair"]["stage_io"]["mapping"]["reads"], 20)
+        for wrong in ({"hits": 2561}, {"private": "id"}, {"positions": -1}):
+            broken = copy.deepcopy(sample)
+            broken["layout"]["pair"].update(wrong)
+            with self.assertRaises(ValueError):
+                verified_layout(broken)
+        sample["layout"]["pair"]["stage_io"]["mapping"]["reads"] -= 1
+        with self.assertRaises(ValueError):
+            verified_layout(sample)
+        row["ordinal"]["hits"] += 1
+        with self.assertRaises(ValueError):
+            pressure.layout_totals(rows, [2, 3] * 10)
+
     def test_incomplete_probe_uses_oom_counter_delta_and_cannot_qualify(self):
         for before, after, kills in (
             (0, 1, 1),
@@ -406,6 +489,14 @@ class RetainedPressureTest(unittest.TestCase):
         self.assertEqual(profile["leaves_per_query"], 100)
         self.assertEqual(profile["ordered_bytes_per_query"], 2048)
         self.assertEqual(profile["reads_per_query"]["traversal"], 0.5)
+        self.assertEqual(profile["reads_per_query"]["vector_location"], 0)
+        prior = copy.deepcopy(measured)
+        for p in prior["passes"]:
+            del p["stage_io"]["vector_location"]
+        older = comparison([prior])[0]["posting_profile"]
+        self.assertNotIn("vector_location", older["reads_per_query"])
+        with self.assertRaisesRegex(ValueError, "stage sampling"):
+            comparison([measured, prior])
         self.assertIsNone(comparison([detailed])[0]["posting_profile"])
         with self.assertRaisesRegex(ValueError, "stage sampling"):
             comparison([detailed, traced])
@@ -415,6 +506,7 @@ class RetainedPressureTest(unittest.TestCase):
             comparison([detailed, scanned])
         old_postings = copy.deepcopy(detailed)
         for p in old_postings["passes"]:
+            del p["stage_io"]["vector_location"]
             del p["stage_io"]["primary_scan"]
         comparison([old_postings])
         with self.assertRaisesRegex(ValueError, "stage sampling"):

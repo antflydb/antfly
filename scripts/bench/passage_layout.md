@@ -3523,3 +3523,83 @@ overlapped the start of the ordered dense pass, while the mapped run's
 last checkpoint was a delta that finished earlier. These differences
 limit causal attribution. Neither fresh run met the 795 ms dense p95
 target. Keep ingestion and steady-state latency as separate gates.
+
+### Distinguishing filter lookup from traversal on one tree
+
+The two-copy and three-copy layouts differed in 408 searches after the
+mapped load. Respectively, 4 of 138 and 66 of 270 took over 795 ms. The
+saved wall times cannot identify which stage caused that difference.
+Use this generated fixture to vary the lookup policy while holding the
+indexed tree, query vectors and result checks fixed.
+
+From `zig/` on Linux, build once and keep each run's output separate.
+
+```sh
+zig build install-memory-cycle-bench -Doptimize=fast -Dstrip=true
+ANTFLY_BENCH_MEMORY_FILTERED=1 \
+ANTFLY_BENCH_MEMORY_INTERLEAVED=1 \
+ANTFLY_BENCH_MEMORY_TRUTH=1 \
+ANTFLY_BENCH_MEMORY_LAYOUT=replicated \
+ANTFLY_BENCH_MEMORY_ROWS=66560 \
+ANTFLY_BENCH_MEMORY_CYCLES=1 \
+ANTFLY_BENCH_MEMORY_TRANSITION_QUERIES=192 \
+zig-out/bin/memory-cycle-bench --require-no-skips >layout.log 2>&1 &&
+python3 ../scripts/bench/passage_layout_probe.py <layout.log
+```
+
+Each of 32 query vectors runs against six equally selective filters.
+Four select one in three rows locally and two select one in two. Each
+selects 10% overall. In `replicated`, copies of a source share coordinates
+but have distinct keys and visibility. Use `matched` for the same workload
+with independent row vectors. Separately set
+`ANTFLY_BENCH_MEMORY_MAPPING_SLOTS=32` to stress the cache throughout the run.
+At 1,920 positions per aligned window, 32 slots cannot span 66,560 rows.
+
+The fixture compares the configured ordinal cursor with the alternate
+setting of `ANTFLY_EXPERIMENT_ORDINAL_INTERLEAVED` in A–B–B–A order.
+The wider setting admits sorted batches spanning up to three positions
+per selected ordinal. The last two opens reverse the six filters within
+each wave. Each open gets a fresh database handle and cache, then runs
+a warm repeat. Kernel cache and allocator state survive these opens.
+The three earlier passes measure post-indexing, idle and a no-op intervention.
+The worker checks eligibility, projections, ordered IDs and scores
+against the initial search and computes recall@10 against exhaustive
+cosine within each filter. Compare policies within one run. Each new
+process builds its own tree. Use `on_miss` to see requests with at least
+one uncached ordinal even when fewer than 5% of requests miss. Each
+pass reports process-wide reads, faults and anonymous memory when
+available. These include concurrent work.
+
+For a retained database, enable `ANTFLY_BENCH_RETAINED_STAGE_IO=1`
+and add `--layout /private/layout.json` to `passage_retained_pressure.py`.
+The private object contains `plan_sha256` for the exact plan bytes and
+a `copies` array of 2 or 3 in full plan order. The observer applies the
+worker's subsampling and requires at least ten requests in each group.
+Keep the manifest and worker receipts on the data host. Use the
+comparison report for aggregate counts and stage I/O. Each
+`over_without_*` count subtracts one measured stage from each request
+before testing the threshold. Timers can nest. These optimistic bounds
+do not predict the effect of a change to the engine.
+
+The older 2 GiB mapped replay recorded 213,531 reads in reranking outside
+the exact payload read calls, then 61 on repeat. That accounts for 63%
+of the 337,229 fewer reads on repeat. The mapping interval accounted
+for just 1,066 fewer. The new worker separates `vector_location` from
+`rerank` once per batch, covering vector-block lookup and preparation of
+payload requests. Device charges during the interval can include other
+work. Historical receipts cannot distinguish these intervals. Compare
+only workers with the same stage counters.
+
+In a local ARM64 Linux screen with four CPUs, a 3 GiB limit and no IOPS
+cap, all 11 passes agreed within each of four runs. At normal capacity
+the replicated layout resolved 96.8–96.9% of positions from cache on
+reopen and all on repeat. Across the two orders, just nine of 256
+three-copy requests per cursor missed. Mean resolution time on those
+requests fell from 8.94 to 3.48 ms with the wider cursor. Overall
+reopen p95 moved from 6.56 to 6.60 ms forward and 5.38 to 5.58 ms
+in reverse. With 32 slots, overall p95 fell from 13.76 to 8.13 ms and
+14.43 to 9.78 ms respectively. A separate overflow run with
+`ANTFLY_EXPERIMENT_ORDINAL_WINDOW_PREFIX=1` achieved 92.3% coverage
+on warm repeats in both orders. These runs exercised cache capacity
+and CPU work. None of the reopened passes incurred major faults.
+Keep both switches experimental.

@@ -202,7 +202,7 @@ pub const CatchUp = struct {
 /// This identifies *when* I/O was charged, not which file issued each read.
 /// A reset or missing sample invalidates the measurement, never the search.
 pub const SearchIo = struct {
-    pub const Phase = enum { other, filter, primary_scan, mapping, traversal, centroid_load, scan_admission, ordered_postings, rerank, payload, identity, projection };
+    pub const Phase = enum { other, filter, primary_scan, mapping, traversal, centroid_load, scan_admission, ordered_postings, rerank, vector_location, payload, identity, projection };
     const Bucket = struct {
         spans: u64 = 0,
         reads: u64 = 0,
@@ -218,6 +218,7 @@ pub const SearchIo = struct {
         scan_admission: Bucket = .{},
         ordered_postings: Bucket = .{},
         rerank: Bucket = .{},
+        vector_location: Bucket = .{},
         payload: Bucket = .{},
         identity: Bucket = .{},
         projection: Bucket = .{},
@@ -322,14 +323,15 @@ pub const SearchIo = struct {
         const base: Device = .{ .reads = 10, .bytes = 40, .writes = 0, .written = 0 };
         var meter: SearchIo = .{ .last = base };
         var now = base;
-        for ([_]Phase{ .filter, .primary_scan, .mapping, .traversal, .centroid_load, .traversal, .scan_admission, .traversal, .ordered_postings, .traversal, .rerank, .payload, .rerank, .traversal, .identity, .projection, .other }) |phase| {
+        for ([_]Phase{ .filter, .primary_scan, .mapping, .traversal, .centroid_load, .traversal, .scan_admission, .traversal, .ordered_postings, .traversal, .rerank, .vector_location, .rerank, .payload, .rerank, .traversal, .identity, .projection, .other }) |phase| {
             now.reads += 1;
             now.bytes += 4;
             try meter.advance(phase, now);
         }
         const totals = try meter.finish(now);
         try std.testing.expectEqual(1, totals.payload.reads);
-        try std.testing.expectEqual(2, totals.rerank.reads);
+        try std.testing.expectEqual(1, totals.vector_location.reads);
+        try std.testing.expectEqual(3, totals.rerank.reads);
         try std.testing.expectEqual(5, totals.traversal.reads);
         inline for (.{ "filter", "primary_scan", "mapping", "centroid_load", "scan_admission", "ordered_postings", "identity", "projection" }) |field| {
             try std.testing.expectEqual(1, @field(totals, field).reads);

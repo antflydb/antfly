@@ -246,7 +246,8 @@ POSTING_STAGES = (
     "scan_admission",
     "ordered_postings",
 )
-DEVICE_STAGES = (*POSTING_STAGES, "primary_scan")
+SCAN_STAGES = (*POSTING_STAGES, "primary_scan")
+DEVICE_STAGES = (*SCAN_STAGES, "vector_location")
 
 
 def stage_layout(row):
@@ -254,7 +255,13 @@ def stage_layout(row):
     if stages is None:
         return None
     if isinstance(stages, dict):
-        for layout in (DEVICE_STAGES, POSTING_STAGES, TRAVERSAL_STAGES, LEGACY_STAGES):
+        for layout in (
+            DEVICE_STAGES,
+            SCAN_STAGES,
+            POSTING_STAGES,
+            TRAVERSAL_STAGES,
+            LEGACY_STAGES,
+        ):
             if stages.keys() == set(layout):
                 return layout
     raise ValueError("incomplete stage counters")
@@ -297,7 +304,7 @@ def check_filter_route(row, requested):
     # full scan. Historical receipts can still be read offline.
     if not requested and row.get("stage_io") is None:
         return
-    if stage_layout(row) != DEVICE_STAGES:
+    if stage_layout(row) not in (DEVICE_STAGES, SCAN_STAGES):
         raise ValueError("worker lacks primary scan instrumentation")
     if stage_totals([row])["primary_scan"]["spans"]:
         raise ValueError("primary scan during filtered search")
@@ -320,15 +327,19 @@ def posting_profile(requests, leaves, stages, windows):
         raise ValueError("invalid posting population")
     stages = list(stages)
     windows = list(windows)
-    if not stages:
+    if not stages or len({"vector_location" in p for p in stages}) != 1:
         raise ValueError("inconsistent posting passes")
+    # Earlier workers included location and request preparation in rerank.
+    # Do not report zero for an interval the worker never instrumented.
+    names = ("traversal", "ordered_postings", "rerank", "payload")
+    if "vector_location" in stages[0]:
+        names += ("vector_location",)
     return dict(
         leaves_per_query=leaves / requests,
         ordered_calls_per_query=sum(w["calls"] for w in windows) / requests,
         ordered_bytes_per_query=sum(w["bytes"] for w in windows) / requests,
         reads_per_query={
-            name: sum(p[name]["reads"] for p in stages) / requests
-            for name in ("traversal", "ordered_postings", "rerank", "payload")
+            name: sum(p[name]["reads"] for p in stages) / requests for name in names
         },
     )
 
@@ -403,12 +414,87 @@ def lookup_totals(rows):
     return totals
 
 
-def summarize(rows):
+def layout_selection(plan, manifest, count):
+    """Bind private copy multiplicities to the exact plan the worker samples."""
+    raw = plan.read_bytes()
+    spec = json.loads(manifest.read_bytes())
+    copies = spec["copies"]
+    if (
+        spec["plan_sha256"] != hashlib.sha256(raw).hexdigest()
+        or not isinstance(copies, list)
+        or len(copies) != len(json.loads(raw))
+        or not 0 < count <= len(copies)
+        or any(type(n) is not int or n not in (2, 3) for n in copies)
+    ):
+        raise ValueError("unmatched posting layout")
+    selected = [copies[i * len(copies) // count] for i in range(count)]
+    if min(selected.count(n) for n in (2, 3)) < 10:
+        raise ValueError("insufficient layout samples")
+    return selected
+
+
+ORDINAL_TIMERS = ("resolution_ns", "hbc_ns", "leaf_lookup_ns", "rerank_ns")
+ORDINAL_COUNTS = ("positions", "hits", "ranges", "windows")
+LAYOUT_TARGET_NS = 795_000_000
+
+
+def layout_totals(rows, copies):
+    """Attribute work on the same queries. Stage timers can nest."""
+    for r in rows:
+        check_filter_route(r, True)
+        if stage_layout(r) != DEVICE_STAGES:
+            raise ValueError("layout requires vector location instrumentation")
+        m = r.get("ordinal")
+        if (
+            not isinstance(m, dict)
+            or type(r.get("leaves")) is not int
+            or r["leaves"] <= 0
+            or type(r.get("reranked")) is not int
+            or r["reranked"] < 0
+            or any(
+                type(m.get(k)) is not int or m[k] < 0
+                for k in ORDINAL_COUNTS + ORDINAL_TIMERS
+            )
+            or m["hits"] + m["ranges"] > m["positions"]
+            or m["windows"] > m["positions"]
+        ):
+            raise ValueError("invalid ordinal measurements")
+    out = {}
+    for name, n in (("pair", 2), ("triple", 3)):
+        group = [r for r, c in zip(rows, copies, strict=True) if c == n]
+        if len(group) < 10:
+            raise ValueError("insufficient layout samples")
+        out[name] = {
+            "requests": len(group),
+            "leaves": sum(r["leaves"] for r in group),
+            "reranked": sum(r["reranked"] for r in group),
+            "p95_ns": percentile([r["elapsed_ns"] for r in group], 95),
+            "over_795_ms": sum(r["elapsed_ns"] > LAYOUT_TARGET_NS for r in group),
+            # Subtract one measured interval per query. Marginal p95s can
+            # belong to different requests and some timers are nested.
+            **{
+                "over_without_" + k: sum(
+                    r["elapsed_ns"] - r["ordinal"][k] > LAYOUT_TARGET_NS for r in group
+                )
+                for k in ORDINAL_TIMERS
+            },
+            **{k: sum(r["ordinal"][k] for r in group) for k in ORDINAL_COUNTS},
+            **{
+                k: percentile([r["ordinal"][k] for r in group], 95)
+                for k in ORDINAL_TIMERS
+            },
+            "stage_io": stage_totals(group),
+        }
+    return out
+
+
+def summarize(rows, copies=None):
     samples = [r["elapsed_ns"] / 1e6 for r in rows]
     if any(not math.isfinite(v) or v <= 0 for v in samples):
         raise ValueError("invalid duration")
     return dict(
         requests=len(rows),
+        **({"layout": layout_totals(rows, copies)} if copies is not None else {}),
         stage_io=stage_totals(rows),
         lookup_stats=lookup_totals(rows),
         ordered_mismatches=sum(r["matched"] is not True for r in rows),
@@ -458,6 +544,11 @@ def incomplete_receipt(rc, opened, passes, partial, before, after):
 
 def measure(args):
     root = args.root.resolve(strict=True)
+    copies = None
+    if args.layout:
+        if os.environ.get("ANTFLY_BENCH_RETAINED_STAGE_IO") != "1":
+            raise ValueError("layout requires stage instrumentation")
+        copies = layout_selection(args.plan, args.layout, args.queries)
     if args.cold or not os.statvfs(root).f_flag & os.ST_RDONLY:
         # Even query_readonly can need write access for storage open. A
         # writable fixture must be a separate, explicitly designated copy.
@@ -621,7 +712,7 @@ def measure(args):
                         sample("pass" + str(len(passes) + 1), len(rows), process.pid)
                     if len(rows) == args.queries:
                         passes.append(
-                            summarize(rows)
+                            summarize(rows, copies)
                             | {
                                 "digest": digest.hexdigest(),
                                 "posting_requests": posting.totals(),
@@ -659,6 +750,9 @@ def measure(args):
     ):
         raise ValueError("SST navigation settings did not take effect")
     result = dict(
+        # Keep the assignment hash in the private receipt only. Equal
+        # cohort sizes alone cannot detect a different label order.
+        layout_digest=hashlib.sha256(bytes(copies)).hexdigest() if copies else None,
         navigation=navigation,
         release_ns=release_ns,
         released_pages=released_pages,
@@ -687,6 +781,9 @@ if __name__ == "__main__":
     for name in ("binary", "root", "plan"):
         ap.add_argument("--" + name, type=Path, required=True)
     ap.add_argument("--queries", type=int, default=408)
+    ap.add_argument(
+        "--layout", type=Path, help="Private plan-bound copy multiplicities"
+    )
     ap.add_argument("--passes", type=int, default=2)
     ap.add_argument("--stride", type=int, default=8)
     ap.add_argument("--idle", type=int, default=15)
