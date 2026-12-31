@@ -77,6 +77,30 @@ A mounted volume alone cannot establish recovery. The [release check](../scripts
 also requires migration, controller takeover and standby checks to use
 the same filesystem profile, kernel and architecture.
 
+### Recheck an existing local release report
+
+Keep the CLI, component log, recovery driver and complete
+`encryption-release.json` from the run. Record the report's SHA-256
+in the trusted build record. To audit it on a matching host without
+starting any clusters, run this from the worktree root. Set
+`REPORT_SHA256` from that independent record and choose the maximum
+acceptable age in seconds. This example uses one day.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_release \
+  --binary zig/zig-out/bin/antfly --component-log "$REPORTS/component.log" \
+  --audit-report "$REPORTS/encryption-release.json" \
+  --report-sha256 "$REPORT_SHA256" --max-age-seconds 86400
+```
+
+The auditor checks the original input digests, reparses the component
+log, and verifies all five drills in order. They cover migration,
+controller takeover, rolling QuePaxa enrollment, remote reads and
+standby promotion. The oldest start time determines freshness. A
+`consistent` result preserves the original observation window. It
+cannot extend that window or qualify a changed binary, a different
+enrollment driver, partial results or a hosted deployment.
+
 ### Who can read maintenance jobs
 
 Repair and artifact reprocessing reports can include document keys, failure
@@ -829,14 +853,19 @@ Keep the historical verification keys until the decision is published
 and every retained snapshot that refers to them has expired. To check
 the wire limits, recovery and worker paths from `zig/`, run
 `zig build antfly-statement-frontier-test antfly-statement-frontier-worker-test -Dstrip=true -Dlocal-inference=false -j1`.
-For the full 4,096-range signing and checkpoint retry test, run
+For the full 4,096-range signing and checkpoint retry tests, run
 `zig build antfly-statement-proof-scale-test -Dstrip=true -Dlocal-inference=false -j1`.
 The [statement release qualification](../scripts/ci/zig-statement-ladder.sh)
-also requires that test to pass. Its `activation_scale` report records the
-complete prepare, witness page and activation command sizes. The 4 MiB
-limit applies to each command separately. `partial_snapshot_bytes`
-measures the recovery snapshot before the final page arrives. That
-snapshot contains multiple pages and has a separate storage budget.
+requires separate passing results for Raft and QuePaxa. Each test starts
+and recovers with its original backend. Raft witnesses bind term and
+index. QuePaxa witnesses bind the enrolled voter roster, configuration
+epoch, application, index and applied prefix hash. The release report
+records each backend's complete prepare, witness page and activation
+command sizes under `activation_scale.raft` and `activation_scale.quepaxa`.
+The 4 MiB limit applies to each command separately. The
+`partial_snapshot_bytes` measurement covers the recovery snapshot before
+the final page arrives. That snapshot contains multiple pages and has
+a separate storage budget.
 
 For optional detached signatures, `Family.admit` pairs the verifier and
 signature only when both are present. It rejects a missing signature for an
@@ -9271,6 +9300,17 @@ charges retained candidate keys, scores and sparse keys to its SQL memory
 budget before opening the cursor. A revoked borrow holds that charge until
 its final release. Response scratch has a separate request lifetime.
 
+For `UNION ALL`, each output position maps to both inputs, even when the
+aliases differ. Other set operations need whole rows to compare membership
+or multiplicity. For a shared materialized CTE, the planner combines all
+consumers' column needs before projecting its producer. It does this in
+reverse dependency order so a field needed only by a downstream CTE
+remains available. For a correlated producer the planner processes its
+consumers inside the lateral scope before narrowing the outer input.
+Security barriers, row policies and non-repeatable
+expressions keep their evaluation requirements. Every private reference
+still participates in admission and revocation checks.
+
 To reproduce the comparison, run the [managed SQL benchmark](../scripts/bench/managed_sql_encryption.py)
 from the checkout with the embedded SDK test dependencies. Use a private
 scratch directory on an encrypted volume and the library digest recorded
@@ -9286,7 +9326,15 @@ python3 scripts/bench/managed_sql_encryption.py \
 `--check` verifies results and counters without recording latency. The
 harness repeats a selective predicate with and without an index grant,
 checks a miss and a public top-K, then runs public and protected joins
-and a grouped private expression. It verifies every result against the
+and a grouped private expression. Two pairs of set queries return identical
+aggregates using public lengths or measured private lengths. With two
+independent scans the private case must open two cells per input row.
+With two consumers of one shared scan it must open one. Both public cases
+must open zero. A lateral join uses two different outer values, repeats each
+matching result and must also open zero private cells. The harness checks
+delivered rows separately from records
+examined because a byte-limited page can inspect a row, defer it and then
+inspect it again on the next page. It verifies every result against the
 generated input. The samples include the warm SDK call, binding and
 fetch. The separate `EXPLAIN ANALYZE` supplies the plan counters.
 `retained_peak_bytes` covers SQL operator allocations, excluding storage

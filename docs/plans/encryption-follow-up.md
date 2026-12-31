@@ -23,15 +23,21 @@ identify the builds tested. Earlier results stay attached to those builds.
 
 Merge `60f12d25ad` includes main through `7c57786b03`. The
 [release runner](../../scripts/recovery/encryption_release.py) requires
-40 engine regressions. They include bounded proof recovery for 4,096
-ranges, storage ownership, revocation, expiry and ten managed SQL checks.
+44 engine regressions. They include separate 4,096-range proof recovery
+tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
+bounded rollback admission, storage ownership, revocation, expiry and
+managed SQL checks.
 The release runner and CI both use `sql-protected-plan-test`. The SQL
 checks cover per-alias admission, mixed joins, ordering and grouping,
 public filters before decryption, and memory costs for encrypted spill.
 A successful compile or a skipped case cannot supply a passing receipt.
-The [declaration check](../../scripts/ci/test_zig_scratch_policy.py)
+Each scale test reports its backend and complete command sizes in its
+own test log. A missing measurement or one taken from another test fails
+the release check. The [declaration check](../../scripts/ci/test_zig_scratch_policy.py)
 checks the full statement ladder for stale, partial and duplicate names
-before a release build.
+before a release build. The focused Zig CI job runs the two activation
+profiles independently of the release drills and checks their measured
+sizes with the same parser.
 
 The [six migration cases](../../scripts/recovery/encryption_qualification.py)
 cross each backend with document and relational storage. The
@@ -45,6 +51,68 @@ connection or transaction invalidates the test. A second query on the
 released connection must match the new rows. On standby, resume the exact
 page token across replay and rewrap, then require both sides to reject the
 old token after promotion.
+
+The runner validates each migration separately and checks the selected
+set together. Each case must supply its own source and successor archive.
+The two standby seed copies and the live directory keys and WAL controls
+must all appear in the cold inventory. Both voter profiles must account
+for restored stores on all voters. These checks cover local fixture
+inventories. Hosted inventory and recovery permissions require separate
+evidence.
+
+### December 31 UTC checks after the JSON wire merge
+
+On macOS arm64 the stripped Debug build passed 783 build steps. Its 50
+test summaries reported 2,531 passes with no failures, leaks or skips.
+The package and component log have the following SHA-256 digests.
+
+| Input or artifact | SHA-256 |
+| --- | --- |
+| Source manifest, 7,317 entries | `10799284f413a6a727e20e46f54534c8727a5645f35c3722d2115135eba55832` |
+| Component log | `3d8877d3116d4ee3646b4d6f7570e8adc9c3c8bbfb49240251f1b20a4dbeac68` |
+| CLI | `3b5e1aa548657497961873c8f8296cdd577743746211d46457dc1c415c23fc1b` |
+| Embedded library | `29cafb968db44b77a1cd2dcbe516ec9d5c503796c2b90a2be8bd53de3b4cd705` |
+
+This build used `-Dstrip=true -Dlocal-inference=false -Dmetal=false
+-Dcuda=false -j1`. It passed the 42 engine assertions then selected.
+The SQL lock tests reopened an encrypted store, checked the exact
+outcome of an admitted denial and verified that lock controls left row
+clocks unchanged. The Raft activation case measured a 1,041,867-byte
+PREPARE, a 462,083-byte framed page and a 1,278,074-byte ACTIVATE.
+The partial snapshot occupied 32,014,455 bytes after 63 of 64 pages.
+On this CLI both [remote document checks](../../zig/e2e/antfly/test_remote_document_revocation.py)
+passed. The packaged recovery and retirement suites passed 4,433 tests
+and 327 subtests, and 116 embedded archive, KMS, file and concurrency
+checks passed. The PostgreSQL 18 comparison passed all 16 cases after the
+test host regained its required disk headroom. The separate document
+migration run passed on QuePaxa. The Raft sender stopped during voter
+replacement with `ReplicaPersistenceBusy`, so that run cannot establish
+the complete matrix.
+
+A subsequent diagnostic build (`6dd53920e542`, library `063788371b2c`)
+passed the [two 4,096-range recovery tests](../design/statement-visibility.md#bounded-statement-proofs)
+and both cold session continuity cases. On 257 rows with 1,024-byte
+values, all 12 managed SQL checks passed. Shared and lateral public reads
+opened zero private cells. Reading the shared private expression opened
+257 cells once across both references. These are correctness counts.
+The overall build failed on test keyring cleanup, stale completion
+fixtures and the managed join fixture. Its log cannot supply a release
+receipt.
+
+The [saved report audit](../../zig/ENCRYPTION.md#recheck-an-existing-local-release-report)
+checks the independent report digest against the candidate, component
+log and enrollment driver. Replay preserves the original evidence window.
+It rejects a partial drill, overlapping observations, changed inputs or
+an out-of-date report.
+
+The [replicated operation capabilities](../../scripts/encryption_operation.py)
+declare the required recovery step for each route. Checkpoint creation
+and replay enforce that requirement even if a publication omits it.
+Rotation verifies the stopped store in a separate turn before admitting
+a restarted voter. The focused controller and adapter tests passed 470
+cases. The 11 schema tests also passed. These are offline checks.
+
+### Earlier regression checks
 
 The combined architecture, fixture and release checks passed 2,905
 cases at `f0ec910f57`. After adding the SQL requirements, all 73 focused
