@@ -80,11 +80,9 @@ def _log_positions(logs):
             continue
 
 
-def _execution_errors(positions):
-    # XX000 intentionally omits the cause on the wire. The local handler
-    # logs only @errorName at this marker. Ignore stale or rotated logs,
-    # read a bounded suffix and never emit lines or arbitrary error text.
-    codes = set()
+def _recent_log_blocks(positions):
+    # Never include prior requests or rotated files. Bound retained memory
+    # even when verbose storage tracing is enabled.
     for path, start in positions:
         try:
             with path.open("rb") as stream:
@@ -95,6 +93,13 @@ def _execution_errors(positions):
                 block = stream.read(end.st_size - stream.tell())
         except OSError:
             continue
+        yield block
+
+
+def _execution_errors(positions):
+    # The local handler logs only @errorName at this marker.
+    codes = set()
+    for block in _recent_log_blocks(positions):
         codes.update(
             re.findall(
                 rb"SQL execution internal failure err=([A-Z][A-Za-z0-9_]{0,79})"
@@ -103,6 +108,23 @@ def _execution_errors(positions):
             )
         )
     return ",".join(code.decode("ascii") for code in sorted(codes)[:3])
+
+
+def _unconfirmed_errors(positions):
+    # Only Debug emits this fixed marker. Keep the cause paired with its
+    # cleanup error and never infer a confirmed abort from either of them.
+    marker = re.compile(
+        rb"(?m)^SQL transaction failure unconfirmed "
+        rb"statement=([A-Z][A-Za-z0-9_]{0,79}) "
+        rb"cleanup=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
+    )
+    pairs = set()
+    for block in _recent_log_blocks(positions):
+        pairs.update(marker.findall(block))
+    return ", ".join(
+        f"statement={cause.decode('ascii')} cleanup={cleanup.decode('ascii')}"
+        for cause, cleanup in sorted(pairs)[:3]
+    )
 
 
 class _StatementFailure(AssertionError):
@@ -168,6 +190,8 @@ class _StatementFailure(AssertionError):
                 if message == text or (hint and message == f"{text} {hint}"):
                     detail = f" ({label})"
                     break
+            if errors := _unconfirmed_errors(positions):
+                detail += f" ({errors})"
         if code == "40001":
             message = payload.get("message")
             for prefix, label in (

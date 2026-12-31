@@ -433,6 +433,36 @@ def test_voter_uncertain_outcome_is_terminal_and_sanitized(message, category):
     assert str(failure) == f"document capture HTTP 409 SQLSTATE 40003{detail}"
 
 
+def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
+    from retained_statement_qualification import _StatementFailure, _log_positions
+
+    response = SimpleNamespace(
+        status_code=409,
+        json=lambda: {"code": "40003", "message": "private", "retryable": True},
+    )
+    marker = b"SQL transaction failure unconfirmed statement="
+    file = tmp_path / "log"
+    rotated = tmp_path / "rotated"
+    paths = (file, rotated)
+    for path in paths:
+        path.write_bytes(marker + b"Stale cleanup=Private\n")
+    start = tuple(_log_positions(paths))
+    rotated.rename(tmp_path / "old")
+    rotated.write_bytes(marker + b"Rotated cleanup=Private\n" * 10)
+    with file.open("ab") as stream:
+        stream.write(marker + b"TooOld cleanup=Private\n" + b"x" * 65536 + b"\n")
+        stream.write(marker + b"Bad cleanup=Private header\n")
+        stream.write(b"query=" + marker + b"Injected cleanup=Private\n")
+        stream.write(marker + b"LockOwnerBusy cleanup=MembershipChangeFenced\r\n")
+        stream.write(marker + b"Incomplete cleanup=Private")
+    failure = _StatementFailure("document", "capture", response, start)
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "document capture HTTP 409 SQLSTATE 40003"
+        " (statement=LockOwnerBusy cleanup=MembershipChangeFenced)"
+    )
+
+
 _INITIAL_REFUSAL = {
     "code": "53300",
     "message": (
