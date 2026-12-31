@@ -35,6 +35,11 @@ pub fn protection(owner: []u8, cfg: anytype) !?protected.Config {
     const wal = @import("../storage/wal_runtime.zig");
     const path = try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING") orelse
         try wal.keyringPath("ANTFLY_QUEPAXA_WAL_KEYRING") orelse return null;
+    return try protectionWithKeyring(owner, cfg, path);
+}
+
+pub fn protectionWithKeyring(owner: []u8, cfg: anytype, path: []const u8) !protected.Config {
+    if (path.len == 0) return error.InvalidReplicaEnrollment;
     const incarnation = cfg.incarnation orelse return error.InvalidReplicaEnrollment;
     return .{
         .owner = try std.fmt.bufPrint(owner, "quepaxa/catalog/{x}/{x}", .{ cfg.group, &incarnation }),
@@ -74,6 +79,39 @@ pub const Snapshot = struct {
         std.mem.writeInt(u64, footer[16..24], index, .big);
         footer[24..56].* = prefix;
     }
+
+    /// The selected cut supplies the header up front. Authenticate the native
+    /// image as it streams through the envelope verifier, then require both
+    /// the footer's cut and its tag to match. No second snapshot allocation.
+    pub const Inspector = struct {
+        group: u64,
+        index: u64,
+        prefix: [32]u8,
+        key: *const [32]u8,
+        encoded_len: u64,
+
+        pub fn inspect(self: *const Inspector, reader: *std.Io.Reader, witness: []const u8) !void {
+            if (witness.len != 0 or self.index == 0 or self.encoded_len <= footer_size)
+                return error.InvalidMetadataSnapshot;
+            var expected: [footer_size]u8 = undefined;
+            footerHeader(&expected, self.group, self.index, self.prefix);
+            var mac = startTag(self.key.*, expected[0..56]);
+            var scratch: [64 * 1024]u8 = undefined;
+            defer std.crypto.secureZero(u8, &scratch);
+            var left = self.encoded_len - footer_size;
+            while (left != 0) {
+                const n: usize = @intCast(@min(left, scratch.len));
+                try reader.readSliceAll(scratch[0..n]);
+                mac.update(scratch[0..n]);
+                left -= n;
+            }
+            var footer: [footer_size]u8 = undefined;
+            try reader.readSliceAll(&footer);
+            if (!std.mem.eql(u8, expected[0..56], footer[0..56]) or
+                !std.crypto.timing_safe.eql([32]u8, mac.finalResult(), footer[56..88].*))
+                return error.InvalidMetadataSnapshot;
+        }
+    };
 
     pub fn sealOwned(a: A, payload: []u8, group: u64, index: u64, prefix: [32]u8, key: [32]u8) ![]u8 {
         errdefer a.free(payload);
@@ -289,6 +327,31 @@ pub fn installVerifiedSnapshot(group: anytype, snapshot: Snapshot) !void {
         break :blk if (applied == 0) null else try group.peer.log.prefixHash(applied);
     };
     try group.store.installQuePaxaSnapshot(group.peer.alloc, cfg.group, snapshot.index, snapshot.payload, prior, snapshot.prefix);
+}
+
+test {
+    _ = @import("quepaxa_catalog_checkpoint.zig");
+}
+
+test "file checkpoint preserves metadata snapshot cut and witness checks in streaming inspection" {
+    const a = std.testing.allocator;
+    const key: [32]u8 = @splat(26);
+    const prefix: [32]u8 = @splat(17);
+    const bytes = try Snapshot.sealOwned(a, try a.dupe(u8, "metadata"), 5, 42, prefix, key);
+    defer a.free(bytes);
+    const inspector = Snapshot.Inspector{ .group = 5, .index = 42, .prefix = prefix, .key = &key, .encoded_len = bytes.len };
+    var reader = std.Io.Reader.fixed(bytes);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, inspector.inspect(&reader, "unexpected witness"));
+    try inspector.inspect(&reader, "");
+    var changed = inspector;
+    changed.prefix[0] ^= 1;
+    reader = .fixed(bytes);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, changed.inspect(&reader, ""));
+    reader = .fixed(bytes[0 .. bytes.len - 1]);
+    try std.testing.expectError(error.EndOfStream, inspector.inspect(&reader, ""));
+    bytes[bytes.len - 1] ^= 1;
+    reader = .fixed(bytes);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, inspector.inspect(&reader, ""));
 }
 
 test "file checkpoint preserves metadata snapshot encoding and authenticates the mapped payload" {

@@ -1113,6 +1113,10 @@
   "antfly/src/metadata/fk_initial_retirement_contract.zig": [
     ["loadFromDir", "openFile"]
   ],
+  "antfly/src/metadata/quepaxa_catalog_checkpoint.zig": [
+    ["open", "openFile", "openFile", "openFile"],
+    ["inspect", "snapshot_files.create"]
+  ],
   "antfly/src/metadata/quepaxa_catalog_runtime.zig": [
     ["lockMetadataRoot", "createFile"]
   ],

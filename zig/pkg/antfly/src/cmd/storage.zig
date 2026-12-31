@@ -25,6 +25,7 @@ const antfly = struct {
     const vector_migration_offline = @import("../storage/vector_migration_offline.zig");
 };
 const migration = antfly.vector_migration;
+const catalog_checkpoint = @import("../metadata/quepaxa_catalog_checkpoint.zig");
 
 const lsm = @import("antfly_local_sources").storage_lsm_backend_mod;
 
@@ -233,12 +234,27 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
+    if (std.mem.eql(u8, kind, "rewrap-quepaxa-catalog")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const incarnation = try readHexIdentity(32, iterator);
+        const id = try readHexIdentity(16, iterator);
+        const current = iterator.next() orelse return error.InvalidArguments;
+        const replacement = iterator.next() orelse return error.InvalidArguments;
+        return runCatalogCheckpoint(init, iterator, path, incarnation, .{
+            .rewrap = .{ .id = id, .current = current, .replacement = replacement },
+        });
+    }
     if (std.mem.eql(u8, kind, "verify-quepaxa-compaction")) {
         const path = iterator.next() orelse return error.InvalidArguments;
         const incarnation = try readHexIdentity(32, iterator);
         const application = try readPositiveId(iterator);
         const group = try readPositiveId(iterator);
         const epoch = try readPositiveId(iterator);
+        if (application == catalog_checkpoint.application or group == catalog_checkpoint.group) {
+            if (application != catalog_checkpoint.application or group != catalog_checkpoint.group or
+                epoch != catalog_checkpoint.epoch) return error.InvalidArguments;
+            return runCatalogCheckpoint(init, iterator, path, incarnation, .{ .verify = null });
+        }
         const limit = if (iterator.next()) |flag| blk: {
             if (!std.mem.eql(u8, flag, "--max-input-bytes")) return error.InvalidArguments;
             break :blk try readPositiveId(iterator);
@@ -977,6 +993,46 @@ pub fn runLocalStorage(init: std.process.Init, kind: []const u8, iterator: *std.
     return error.InvalidArguments;
 }
 
+fn runCatalogCheckpoint(init: std.process.Init, iterator: *std.process.Args.Iterator, path: []const u8, incarnation: [32]u8, operation: catalog_checkpoint.Operation) !void {
+    var voters: [5]u64 = undefined;
+    var input: catalog_checkpoint.Input = .{
+        .path = path,
+        .incarnation = incarnation,
+        .node = 0,
+        .voters = &.{},
+        .operation = operation,
+    };
+    var limited = false;
+    while (iterator.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--catalog-node") and input.node == 0) {
+            input.node = try readPositiveId(iterator);
+        } else if (std.mem.eql(u8, flag, "--catalog-voters") and input.voters.len == 0) {
+            var parts = std.mem.splitScalar(u8, iterator.next() orelse return error.InvalidArguments, ',');
+            var count: usize = 0;
+            while (parts.next()) |part| {
+                if (count == voters.len or part.len == 0) return error.InvalidArguments;
+                for (part) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidArguments;
+                voters[count] = std.fmt.parseUnsigned(u64, part, 10) catch return error.InvalidArguments;
+                count += 1;
+            }
+            input.voters = voters[0..count];
+        } else if (std.mem.eql(u8, flag, "--voter-generation") and input.voter_generation == null) {
+            const value = iterator.next() orelse return error.InvalidArguments;
+            if (value.len != 32) return error.InvalidArguments;
+            input.voter_generation = value[0..32].*;
+        } else if (std.mem.eql(u8, flag, "--catalog-keyring") and input.operation == .verify and input.operation.verify == null) {
+            input.operation.verify = iterator.next() orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, flag, "--max-input-bytes") and !limited) {
+            input.max_bytes = try readPositiveId(iterator);
+            limited = true;
+        } else return error.InvalidArguments;
+    }
+    if (input.node == 0 or input.voters.len == 0) return error.InvalidArguments;
+    const report = try catalog_checkpoint.run(init.gpa, init.io, input);
+    defer init.gpa.free(report);
+    return printVerification(init.io, report);
+}
+
 fn readHexIdentity(comptime len: usize, iterator: *std.process.Args.Iterator) ![len]u8 {
     const encoded = iterator.next() orelse return error.InvalidArguments;
     if (encoded.len != len * 2) return error.InvalidArguments;
@@ -1121,7 +1177,10 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage rewrap-raft-snapshot <snapshot> <owner> <current-keyring> <new-keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-native-return-bundle <bundle-dir> <transfer-keyring> <group> <index> <source-epoch> <transfer-scope-hex> <image-sha256-hex>\n", .{});
     std.debug.print("Usage: antfly storage verify-native-return-lineage <wal-directory> <wal-keyring> <envelope-sha256> <catalog-incarnation-hex> <node> <group> <epoch> <activation-file> <activation-sha256> <cutover-file> <cutover-sha256> <approved-digest> [--archive-manifest <manifest-sha256>]\n", .{});
-    std.debug.print("Usage: antfly storage verify-quepaxa-compaction <voter-directory> <catalog-incarnation-hex> <application> <group> <epoch> [--max-input-bytes <bytes>]\n", .{});
+    std.debug.print("Usage: antfly storage verify-quepaxa-compaction <voter-directory> <catalog-incarnation-hex> <application> <group> <epoch> [catalog options] [--max-input-bytes <bytes>]\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-quepaxa-catalog <stopped-voter-directory> <catalog-incarnation-hex> <generation-id-hex> <current-keyring> <replacement-keyring> <catalog options> [--max-input-bytes <bytes>]\n", .{});
+    std.debug.print("  Catalog checkpoints require --catalog-node <id> --catalog-voters <sorted-csv> [--voter-generation <32-hex>] and ANTFLY_QUEPAXA_PEER_KEY.\n", .{});
+    std.debug.print("  Catalog verification takes [--catalog-keyring PATH] or ANTFLY_QUEPAXA_METADATA_KEYRING, falling back to ANTFLY_QUEPAXA_WAL_KEYRING.\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-history <archive-directory> <wal-keyring> <manifest-sha256> < ready-cut.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
