@@ -205,6 +205,9 @@ pub const Delivery = struct {
 
     pub const Writer = struct {
         sink: Delivery,
+        /// Local request controls only. The read owner and the coordinator
+        /// validate the prepared result once before headers are committed.
+        progress: ?DeliveryValidation = null,
         buffer: [16 * 1024]u8 = undefined,
         writer: std.Io.Writer = undefined,
         failure: ?anyerror = null,
@@ -213,6 +216,13 @@ pub const Delivery = struct {
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.buffer };
         }
         fn send(self: *@This(), bytes: []const u8) std.Io.Writer.Error!void {
+            if (bytes.len == 0) return;
+            // A single drain may make several blocking writes, even when
+            // it was entered from one already-checked plan segment.
+            if (self.progress) |guard| guard.validate() catch |err| {
+                self.failure = err;
+                return error.WriteFailed;
+            };
             self.sink.write(bytes) catch |err| {
                 self.failure = err;
                 return error.WriteFailed;

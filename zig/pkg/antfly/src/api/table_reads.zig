@@ -7167,24 +7167,61 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     const ReadHandoff = struct {
-        const Delivery = @import("antfly_local_sources").api_query_response.Delivery;
+        const Output = @import("antfly_local_sources").api_query_response;
+        const Delivery = Output.Delivery;
         admission: HotStandbyReadGate.Delivery,
-        parent: ?Delivery.Authorization = null,
+        target: Delivery = undefined,
 
         fn wrap(self: *@This(), requested: ?Delivery) ?Delivery {
             var sink = requested orelse return null;
-            self.parent = sink.authorization;
+            self.target = sink;
             sink.authorization = Delivery.Authorization.init(self, check);
+            // The producer can still perform a blocking source grant after
+            // authorizing the sink. Guard the actual borrowed handoff, and
+            // each wire write after start or backpressure, with the local
+            // role proof only. Preserve the target's own callback ABI.
+            sink.ptr = self;
+            sink.boundary_dispatch = Delivery.local_dispatch;
+            sink.start_fn = start;
+            sink.write_fn = write;
+            if (sink.typed_result != null) sink.typed_result = .{ .ptr = self, .consume = rows };
+            if (sink.native_graph_result != null) sink.native_graph_result = .{ .ptr = self, .consume = graph };
             return sink;
         }
 
         fn check(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try self.admission.validate();
-            if (self.parent) |parent| {
+            if (self.target.authorization) |parent| {
                 try parent.revalidate();
                 try self.admission.validate();
             }
+        }
+
+        fn admitted(raw: *anyopaque) !*const Delivery {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.admission.validate();
+            return &self.target;
+        }
+
+        fn start(raw: *anyopaque, length: usize) !void {
+            const target = try admitted(raw);
+            return target.start(length);
+        }
+
+        fn write(raw: *anyopaque, bytes: []const u8) !void {
+            const target = try admitted(raw);
+            return target.write(bytes);
+        }
+
+        fn rows(raw: *anyopaque, view: Output.ResultView) !void {
+            const target = try admitted(raw);
+            return target.typed_result.?.deliver(view);
+        }
+
+        fn graph(raw: *anyopaque, results: []const db_mod.types.GraphSearchResult) !void {
+            const target = try admitted(raw);
+            return target.native_graph_result.?.deliver(results);
         }
 
         fn finish(self: *@This(), alloc: std.mem.Allocator, response: ?query_api.QueryResponse) !?query_api.QueryResponse {
@@ -12872,6 +12909,157 @@ test "retained read client search cohort verifies the hot standby primary at del
     try std.testing.expectError(error.HAReadRequiresPrimary, query_api.encodeValidatedQueryResponses(a, "docs", .{}, .{}, result, delivery, null));
     try std.testing.expect(try gate.admitStatement(.stale) == null);
     try std.testing.expectError(error.HAReadRequiresPrimary, gate.admitStatement(.leader_lease));
+}
+
+test "retained read client search cohort stops wire delivery after a blocked start or first write" {
+    const State = @import("../storage/hot_standby/public_gate_state.zig").State;
+    const Primary = @import("../replication/hot_standby/primary.zig").Primary;
+    const Handoff = ProvisionedTableReadSource.ReadHandoff;
+    const Mode = enum { stable, after_start, after_write, cancel_write };
+    const Sink = struct {
+        role: State = .{},
+        primary: Primary = undefined,
+        stop: std.atomic.Value(bool) = .init(false),
+        mode: Mode,
+        owner_checks: usize = 0,
+        grant_checks: usize = 0,
+        starts: usize = 0,
+        writes: usize = 0,
+        bytes: usize = 0,
+
+        fn promote(self: *@This()) void {
+            self.role.beginPromotion();
+            self.role.publishPrimary(&self.primary, false);
+        }
+        fn validate(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.owner_checks += 1;
+        }
+        fn grant(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.grant_checks += 1;
+        }
+        fn start(raw: *anyopaque, _: usize) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.starts += 1;
+            if (self.mode == .after_start) self.promote();
+        }
+        fn write(raw: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.writes += 1;
+            self.bytes += bytes.len;
+            if (self.mode == .after_write) self.promote();
+            if (self.mode == .cancel_write) self.stop.store(true, .release);
+        }
+    };
+    const a = std.testing.allocator;
+    const prefix = "{\"value\":\"";
+    const suffix = "\"}";
+    const body = try a.alloc(u8, 48 * 1024);
+    defer a.free(body);
+    @memcpy(body[0..prefix.len], prefix);
+    @memset(body[prefix.len .. body.len - suffix.len], 'x');
+    @memcpy(body[body.len - suffix.len ..], suffix);
+    var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("doc"), .stored_data = body, .finalized_source = .{ .bytes = body } }};
+    const result = db_mod.types.SearchResult{ .alloc = a, .hits = &hits, .total_hits = 1 };
+    for ([_]bool{ false, true }) |spilled| {
+        for ([_]Mode{ .stable, .after_start, .after_write, .cancel_write }) |mode| {
+            var sink = Sink{ .mode = mode };
+            sink.promote();
+            const gate = HotStandbyReadGate{ .shared = &sink.role };
+            var handoff = Handoff{ .admission = try gate.admitDelivery(.read_index) };
+            const target = handoff.wrap(.{
+                .ptr = &sink,
+                .start_fn = Sink.start,
+                .write_fn = Sink.write,
+                .authorization = Handoff.Delivery.Authorization.init(&sink, Sink.grant),
+                .spill_io = std.testing.io,
+                .preparation_bytes = if (spilled) 128 else 4 * body.len,
+            });
+            const encoded = query_api.encodeValidatedQueryResponses(a, "docs", .{
+                .include_stored = true,
+                .include_all_fields = true,
+                .cancellation = .fromAtomic(&sink.stop),
+            }, .{}, result, target, .{ .ptr = &sink, .check = Sink.validate });
+            if (mode == .stable) {
+                var page = try encoded;
+                defer page.deinit(a);
+                try std.testing.expectEqual(sink.bytes, page.delivered_bytes.?);
+                try std.testing.expect(sink.writes > 1);
+            } else {
+                try std.testing.expectError(if (mode == .cancel_write) error.Canceled else error.HAReadRequiresPrimary, encoded);
+                try std.testing.expectEqual(@as(usize, @intFromBool(mode != .after_start)), sink.writes);
+            }
+            try std.testing.expectEqual(1, sink.starts);
+            try std.testing.expectEqual(1, sink.owner_checks);
+            try std.testing.expectEqual(1, sink.grant_checks);
+        }
+    }
+}
+
+test "retained read client search cohort rechecks cancellation and standby tenure before native row and graph callbacks" {
+    const Output = @import("antfly_local_sources").api_query_response;
+    const Handoff = ProvisionedTableReadSource.ReadHandoff;
+    const Mode = enum { owner_cancels, sink_cancels, grant_fences };
+    const Probe = struct {
+        state: @import("../storage/hot_standby/public_gate_state.zig").State = .{},
+        stop: std.atomic.Value(bool) = .init(false),
+        mode: Mode,
+        consumers: usize = 0,
+
+        fn owner(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.mode == .owner_cancels) self.stop.store(true, .release);
+        }
+        fn authorize(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.mode == .sink_cancels) self.stop.store(true, .release);
+        }
+        fn fence(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.state.publishPrimaryFence(true);
+        }
+        fn start(_: *anyopaque, _: usize) !void {
+            return error.UnexpectedDelivery;
+        }
+        fn write(_: *anyopaque, _: []const u8) !void {
+            return error.UnexpectedDelivery;
+        }
+        fn rows(raw: *anyopaque, _: Output.ResultView) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.consumers += 1;
+        }
+        fn graph(raw: *anyopaque, _: []const db_mod.types.GraphSearchResult) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.consumers += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    const result = db_mod.types.SearchResult{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    for ([_]bool{ false, true }) |graph| {
+        for ([_]Mode{ .owner_cancels, .sink_cancels, .grant_fences }) |mode| {
+            var probe = Probe{ .mode = mode };
+            var primary: @import("../replication/hot_standby/primary.zig").Primary = undefined;
+            probe.state.publishPrimary(&primary, false);
+            const gate = HotStandbyReadGate{ .shared = &probe.state };
+            var handoff = Handoff{ .admission = try gate.admitDelivery(.read_index) };
+            const target = handoff.wrap(.{
+                .ptr = &probe,
+                .start_fn = Probe.start,
+                .write_fn = Probe.write,
+                .authorization = Output.Delivery.Authorization.init(&probe, Probe.authorize),
+                .typed_result = if (graph) null else .{ .ptr = &probe, .consume = Probe.rows },
+                .native_graph_result = if (graph) .{ .ptr = &probe, .consume = Probe.graph } else null,
+            });
+            const req = db_mod.types.SearchRequest{
+                .cancellation = .fromAtomic(&probe.stop),
+                .derived_release = if (mode == .grant_fences) Output.Delivery.Authorization.init(&probe, Probe.fence) else null,
+            };
+            const expected = if (mode == .grant_fences) error.HAReadRequiresPrimary else error.Canceled;
+            try std.testing.expectError(expected, query_api.encodeValidatedQueryResponses(a, "docs", req, .{}, result, target, .{ .ptr = &probe, .check = Probe.owner }));
+            try std.testing.expectEqual(0, probe.consumers);
+        }
+    }
 }
 
 test "retained read client search cohort guards owned pages exact hydration and preflight through the source" {

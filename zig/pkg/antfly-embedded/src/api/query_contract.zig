@@ -5223,7 +5223,10 @@ fn encodeColumnWire(alloc: std.mem.Allocator, graph_wire: ?BorrowedGraphMap, req
         try checkResponseActivity(req);
         try validateHandoff(&req, validation, delivery);
         try sink.start(plan.length);
-        var output: @import("query_response.zig").Delivery.Writer = .{ .sink = sink };
+        var output: @import("query_response.zig").Delivery.Writer = .{
+            .sink = sink,
+            .progress = .{ .ptr = &plan, .check = ColumnWirePlan.checkpoint },
+        };
         output.init(sink);
         plan.emit(&output.writer, req) catch |err| return deliveryFailure(output.failure orelse err);
         output.writer.flush() catch |err| return deliveryFailure(output.failure orelse err);
@@ -5494,7 +5497,7 @@ pub const DeliveryValidation = @import("query_response.zig").DeliveryValidation;
 // std.Io.Writer has collapsed the sink failure to WriteFailed.
 fn deliveryFailure(err: anyerror) anyerror {
     return switch (err) {
-        error.Forbidden, error.Unauthorized, error.Canceled, error.Cancelled, error.QueryCanceled, error.Timeout, error.DeadlineExceeded => err,
+        error.Forbidden, error.Unauthorized, error.Canceled, error.Cancelled, error.QueryCanceled, error.Timeout, error.DeadlineExceeded, error.HAReadRequiresPrimary => err,
         else => error.QueryDeliveryFailed,
     };
 }
@@ -5508,6 +5511,9 @@ fn validateHandoff(req: *const db_mod.types.SearchRequest, validation: ?Delivery
         // replace the source grant inherited by the query operator.
         if (req.derived_release != null) try @import("query_response.zig").checkCoordinator(req);
     }
+    // A successful owner or sink check may have spent the remaining
+    // request budget. Even an unfiltered typed or graph reply must stop.
+    if (validation != null or delivery != null) try checkResponseActivity(req.*);
 }
 
 pub fn encodeValidatedQueryResponses(
