@@ -360,6 +360,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "statement participant protocol preflight skips busy voters inside one fenced observation",
         "remote metadata deadline ",
         "remote metadata neutral counter delivery",
+        "remote metadata native report cache neutrality requires a verified report subtype",
         "native index claims data receiver",
         "boundary dispatcher preserves native index claim",
         "remote repair routing ",

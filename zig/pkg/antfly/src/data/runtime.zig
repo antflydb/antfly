@@ -90946,13 +90946,21 @@ fn consumerTests() type {
             defer backend_runtime.deinit();
             var source = try RemoteMetadataSource.init(std.testing.allocator, &.{"http://metadata.invalid"}, backend_runtime.ptr().apiIoImpl().?);
             defer source.deinit();
-            const report = try (wire.Request{
+            var report = try (wire.Request{
                 .metadata_group_id = 9,
                 .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 1, .store_id = 2, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
                 .reporter_incarnation = 3,
                 .native_instance = @splat(4),
                 .command = .{ .group_report = .{ .boot_generation = 1, .instance = @splat(4), .report = .{ .node_id = 1, .store_id = 2, .table_id = 7, .table_name = "items", .group_id = 8, .source_authority = .{ .kind = .native, .namespace = @splat(5), .sequence = 1 } } } },
             }).sign(root);
+            const incomplete = try std.json.Stringify.valueAlloc(std.testing.allocator, report, .{});
+            defer std.testing.allocator.free(incomplete);
+            try std.testing.expect(source.systemCatalogInvalidatesCatalog(.{ .sql_relation_boot_submit = incomplete }));
+            const pq_seed: [32]u8 = @splat(29);
+            var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+            const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&pq_pair.public_key.toBytes()) };
+            try report.countersignBoot(&pq);
             const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, report, .{});
             defer std.testing.allocator.free(bytes);
             try std.testing.expect(!source.systemCatalogInvalidatesCatalog(.{ .sql_relation_boot_submit = bytes }));
@@ -90964,6 +90972,7 @@ fn consumerTests() type {
             substituted = report;
             substituted.command = .{ .claim = .{ .node_id = 1, .instance = @splat(4), .expected_generation = 0, .expected_instance = null } };
             substituted = try substituted.sign(root);
+            try substituted.countersignBoot(&pq);
             const claim = try std.json.Stringify.valueAlloc(std.testing.allocator, substituted, .{});
             defer std.testing.allocator.free(claim);
             try std.testing.expect(source.systemCatalogInvalidatesCatalog(.{ .sql_relation_boot_submit = claim }));
