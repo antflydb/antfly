@@ -1052,6 +1052,50 @@ class ZigValidationScopeTests(unittest.TestCase):
             {path.decode() for path in selected.split(b"\0") if path}, inputs
         )
 
+    def test_activation_evidence_selects_the_bounded_proof_job(self):
+        workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
+        job = workflow.split("name: Check bounded statement activation", 1)[1].split(
+            "\n      - name:", 1
+        )[0]
+        self.assertIn("if: needs.changes.outputs.zig_tests == 'true'", job)
+        evidence = {
+            "scripts/recovery/encryption_qualification.py",
+            "scripts/recovery/encryption_release.py",
+            "scripts/recovery/zig_evidence.py",
+        }
+        # Offline tests and unrelated recovery adapters still use the E2E
+        # selector without also requesting the Zig component builds.
+        offline = {
+            "scripts/test_encryption_release.py",
+            "scripts/recovery/checkpoint_archive.py",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            for name in evidence | offline:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            for output, expected in (
+                ("zig_tests", evidence),
+                ("e2e", evidence | offline),
+            ):
+                command = workflow.split(
+                    f'echo "{output}=false" >> "$GITHUB_OUTPUT"\n          else', 1
+                )[0]
+                paths = command.rsplit('if ! "$helper"', 1)[1].split(
+                    "\n          then", 1
+                )[0]
+                pathspecs = shlex.split(paths.split(" -- ", 1)[1].replace("\\\n", " "))
+                selected = subprocess.check_output(
+                    ["git", "ls-files", "--others", "-z", "--", *pathspecs], cwd=root
+                )
+                with self.subTest(output=output):
+                    self.assertEqual(
+                        {path.decode() for path in selected.split(b"\0") if path},
+                        expected,
+                    )
+
     def test_ingestion_e2e_uses_checkout_sdk_and_matching_native_artifact(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
         full = workflow.split("\n  e2e-full-tests:\n", 1)[1].split(
