@@ -14879,22 +14879,25 @@ test "the Gemma 4 audio encoder is planned by default on every backend" {
     try std.testing.expect(@FieldType(ProjectorStore, "planned_audio") == ?bool);
 }
 
-/// Whether a backend runs the Gemma 4 GGUF vision tower planned by default.
-/// CUDA keeps the source tower for now: the planned tower replays its frame
-/// and is faster at 280 tokens (E2B 80.6 against 83.7 ms on a GB10, the same
-/// rows), but 1-4% slower at 1,120 tokens, where its device time inside the
-/// frame is longer (see plan-execution.md, "Forward replay"). Metal and
-/// native are at parity or faster planned.
+/// Whether a backend runs the Gemma 4 GGUF vision tower planned by default:
+/// every backend. On CUDA the planned tower replays its frames and is no
+/// slower than the source tower at 280 or 1,120 tokens, with the same rows
+/// (GB10, request reset before each pass, medians of two rounds: E2B 79.0 /
+/// 79.8 against 82.0 / 82.9 ms at 270 tokens, 388.4 / 400.6 against 398.6 /
+/// 400.1 at 1,098; E4B 79.9 / 80.0 against 82.8 / 83.2 and 403.2 / 388.0
+/// against 397.2 / 399.6; A4B 130.2 / 131.7 against 141.5 / 143.4 and 692.9
+/// / 688.5 against 706.7 / 718.6; plan-execution.md, "Forward replay on the
+/// served path"). Metal and native are at parity or faster planned.
 fn sandwichTowerDefault(kind: ops.BackendKind) bool {
-    return kind != .cuda;
+    _ = kind;
+    return true;
 }
 
-test "the Gemma 4 vision tower is planned by default on Metal and native, the source tower on CUDA" {
+test "the Gemma 4 vision tower is planned by default on every backend" {
     try built_architectures.skipUnless(.gpt);
     try std.testing.expect(sandwichTowerDefault(.metal));
     try std.testing.expect(sandwichTowerDefault(.native));
-    try std.testing.expect(!sandwichTowerDefault(.cuda));
-    // A store takes the backend's default unless a caller chose an arm.
+    try std.testing.expect(sandwichTowerDefault(.cuda));
     try std.testing.expect(@FieldType(ProjectorStore, "sandwich_tower") == ?bool);
 }
 
