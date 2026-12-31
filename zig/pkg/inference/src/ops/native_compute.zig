@@ -51910,12 +51910,11 @@ test "native Qwen3 quantized-only weight handle preserves shape and lookup witho
             .allocator = allocator,
         },
     });
-    // ARM reads the GGUF blocks (`q8_0ReadsGgufBlocks`): no prepared copy.
-    const prepared_bytes: usize = if (builtin.cpu.arch == .aarch64) 0 else 2 * prepared_q8_0_block_bytes;
+    const prepared_bytes = 2 * prepared_q8_0_block_bytes;
     const weight_bytes = raw.len + prepared_bytes;
     const output_bytes = 2 * 32 * @sizeOf(f32);
     // The caller's output envelope is separate from the compressed weight
-    // reservation, which includes the two prepared Q8 row blocks off ARM.
+    // reservation, which includes the two prepared Q8 row blocks.
     var budget = run_memory.RunBudget.init(.{ .host_limit_bytes = weight_bytes + output_bytes });
     const output_estimate = run_memory.Estimate{
         .prompt_tokens = 0,
