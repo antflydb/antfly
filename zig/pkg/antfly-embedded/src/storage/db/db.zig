@@ -105243,6 +105243,18 @@ test "source vector table rejects delayed enrichment after source update deletio
         mutation: Mutation,
         changed: bool = false,
         calls: usize = 0,
+        expires: i128 = 0,
+
+        fn expired(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return platform_time.monotonicNs() >= self.expires;
+        }
+
+        fn embedControlled(ptr: *anyopaque, allocator: Allocator, name: []const u8, text: []const u8, dims: u32, context: @import("antfly_inference_execution_context").RequestContext) ![]f32 {
+            try context.check();
+            return embed(ptr, allocator, name, text, dims);
+        }
+
         fn embed(ptr: *anyopaque, allocator: Allocator, _: []const u8, text: []const u8, dims: u32) ![]f32 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -105274,8 +105286,19 @@ test "source vector table rejects delayed enrichment after source update deletio
                 var provider = Provider{ .mutation = mutation };
                 var db = try DB.open(alloc, std.mem.span(path), .{
                     .table_storage = settings,
+                    // The provider creates the interleaving. An independent
+                    // worker would race the caller for the same replay capture.
                     .start_index_workers = false,
-                    .enrichment = .{ .owner_id = "fenced-provider", .sync_wait_timeout_ms = 5_000, .dense_embedder = .{ .ptr = &provider, .dense_embed_fn = Provider.embed } },
+                    .start_optional_runtime_workers = false,
+                    .enrichment = .{
+                        .owner_id = "fenced-provider",
+                        .dense_embedder = .{
+                            .ptr = &provider,
+                            .dense_embed_fn = Provider.embed,
+                            .dense_embed_with_context_fn = Provider.embedControlled,
+                            .foreground_bounded = true,
+                        },
+                    },
                 });
                 defer db.close();
                 provider.db = &db;
@@ -105285,9 +105308,13 @@ test "source vector table rejects delayed enrichment after source update deletio
                     .config_json = if (chunked) "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"chunk_name\":\"body_chunks_v1\",\"chunk_size\":64,\"chunk_overlap\":0,\"embedding_name\":\"body_dense_v1\"}}" else "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense_v1\"}}",
                 });
                 try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"old source\"}" }}, .sync_level = .write });
-                // No provider backoff is expected here. Use the bounded
-                // visibility wait so a replay loop fails at the offending case.
-                db.runUntilIdleWithoutWaitingForEnrichmentRetries() catch |err| {
+                // A replay loop should fail at the offending case, even if
+                // every pass appears to make progress by writing a new chunk.
+                provider.expires = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+                db.runUntilIdleWithReplayDrainOptions(.{
+                    .wait_for_enrichment_retries = true,
+                    .cancellation = .{ .ptr = &provider, .is_cancelled_fn = Provider.expired },
+                }) catch |err| {
                     std.debug.print("delayed enrichment chunked={} storage={s} mutation={s}\n", .{ chunked, @tagName(settings.dense_embeddings), @tagName(mutation) });
                     return err;
                 };
