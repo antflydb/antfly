@@ -9689,6 +9689,35 @@ _REPLAY_GROUP = re.compile(
 )
 
 
+# Interleaved probes for the two sides of a split share a process. Retain the
+# last phase per requested owner so a fast child cannot hide a blocked parent.
+_REPLAY_DENSE = re.compile(
+    rb'(?:^|: |\] |"msg":")antfly_stall_dense query=(\d{1,20}) group=(\d{1,20}) '
+    rb"phase=(read_gate|encode|owner_admission|load_descriptor|acquire_descriptor|"
+    rb"kernel_query|kernel_error|returned|error|cold_wait_begin|cold_wait_end)"
+    rb"(?: blocker=\d{1,20}(?: reason=[A-Z][A-Za-z0-9]{0,70})?)? at_ns=(\d{1,20})\b"
+)
+
+
+def _record_dense_progress(counts, by_group, line):
+    if not (match := _REPLAY_DENSE.search(line)):
+        return
+    phase = match[3].decode("ascii")
+    position = (int(match[1]), phase, int(match[4]))
+    tag = (
+        re.fullmatch(rb" err=([A-Z][A-Za-z0-9]{0,70})\s*", line[match.end() :])
+        if phase in ("error", "kernel_error")
+        else None
+    )
+    for target in (counts, by_group.get(int(match[2]))):
+        if target is None:
+            continue
+        target["dense_query"] = position
+        # A later successful read must not erase the last static error tag.
+        if tag:
+            target["dense_error"] = (*position, tag[1].decode("ascii"))
+
+
 def _replay_observation(path, offset=0, *, groups=()):
     """Report replica progress without returning document keys or log payloads."""
     counts = {}
@@ -9838,28 +9867,7 @@ def _replay_observation(path, offset=0, *, groups=()):
                 counts["group_query_error"] = match[1].decode("ascii")
                 continue
             elif b"antfly_stall_dense " in line:
-                if match := re.search(
-                    rb" query=(\d{1,20}) group=\d{1,20} phase=(read_gate|encode|"
-                    rb"owner_admission|load_descriptor|acquire_descriptor|"
-                    rb"kernel_query|kernel_error|returned|error) at_ns=(\d{1,20})\b",
-                    line,
-                ):
-                    counts["dense_query"] = (
-                        int(match[1]),
-                        match[2].decode("ascii"),
-                        int(match[3]),
-                    )
-                    # Keep only the latest static error tag. A later query
-                    # may succeed before the failed probe is reported.
-                    if match[2] in (b"error", b"kernel_error") and (
-                        tag := re.fullmatch(
-                            rb" err=([A-Z][A-Za-z0-9]{0,70})\s*", line[match.end() :]
-                        )
-                    ):
-                        counts["dense_error"] = (
-                            *counts["dense_query"],
-                            tag[1].decode("ascii"),
-                        )
+                _record_dense_progress(counts, by_group, line)
                 continue
             elif b"artifact publication admission deferred " in line:
                 event = "publication_deferred"
@@ -9980,6 +9988,30 @@ def test_replay_observation_classifies_only_known_causes(tmp_path):
         "publication_rejected_stale_source": 1,
         "publication_rejected_stale_source_publish": 1,
     }
+
+
+def test_replay_observation_separates_dense_owner_waits_after_split(tmp_path):
+    log = tmp_path / "split.log"
+    log.write_bytes(
+        b"info: antfly_stall_dense query=1 group=31 phase=kernel_error at_ns=3 err=IndexRebuilding\n"
+        b"info: antfly_stall_dense query=2 group=31 phase=cold_wait_begin blocker=50 reason=StorageKernelColdSlotBusy at_ns=6\n"
+        b"antfly_stall_dense query=3 group=50 phase=cold_wait_end blocker=31 at_ns=9\n"
+        b"antfly_stall_dense query=3 group=50 phase=returned at_ns=12\n"
+        b"private=antfly_stall_dense query=4 group=31 phase=error at_ns=13 err=Secret\n"
+        b"antfly_stall_dense query=5 group=31 phase=private at_ns=15\n"
+        b"antfly_stall_dense query=6 group=310 phase=error at_ns=18 err=Secret body=private\n"
+    )
+    summary = _replay_observation(log, groups=(31, 50))
+    assert summary["by_group"] == {
+        31: {
+            "dense_query": (2, "cold_wait_begin", 6),
+            "dense_error": (1, "kernel_error", 3, "IndexRebuilding"),
+        },
+        50: {"dense_query": (3, "returned", 12)},
+    }
+    assert summary["dense_query"] == (6, "error", 18)
+    assert summary["dense_error"] == (1, "kernel_error", 3, "IndexRebuilding")
+    assert "Secret" not in repr(summary) and "private" not in repr(summary)
 
 
 def test_replay_observation_distinguishes_split_owners(tmp_path):
