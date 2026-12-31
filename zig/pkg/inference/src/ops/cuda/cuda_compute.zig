@@ -2148,8 +2148,6 @@ pub const CudaCompute = struct {
         pub const Slot = ?*CudaTensor;
         slots: []Slot,
         requests: []const @import("prepared_cache.zig").Request,
-        epoch: u64 = 0,
-        generation: u64 = 0,
 
         pub fn init(slots: []Slot, requests: []const @import("prepared_cache.zig").Request) !CapturedCacheRoots {
             if (slots.len != requests.len) return error.CapturedCacheRootCapacity;
@@ -2160,48 +2158,12 @@ pub const CudaCompute = struct {
             @memset(slots, null);
             return .{ .slots = slots, .requests = requests };
         }
-        fn identity(self: *const CapturedCacheRoots) usize {
-            return @intFromPtr(self);
-        }
         fn releaseRoots(self: *CapturedCacheRoots, compute: *CudaCompute, current: @import("../../execution/cleanup_context.zig").Context) void {
             for (self.slots) |*slot| if (slot.*) |tensor| {
                 slot.* = null;
                 freeTensorWithCleanup(compute, @ptrCast(tensor), current);
             };
-            self.epoch = 0;
-            self.generation = 0;
         }
-        fn beginGeneration(self: *CapturedCacheRoots, compute: *CudaCompute, current: @import("../../execution/cleanup_context.zig").Context) !void {
-            if (current.outside_execution or current.boundary == null) return error.MissingCurrentCleanupEpoch;
-            const graph = &compute.bounded_decode_graph;
-            if (self.epoch != graph.epoch_id or self.generation != graph.invalidations) {
-                // A changed generation is published by clear/reset only
-                // after its existing checked wait and graph destruction.
-                self.releaseRoots(compute, current);
-                self.epoch = graph.epoch_id;
-                self.generation = graph.invalidations;
-            }
-            graph.captured_roots_identity = self.identity();
-        }
-        fn selected(self: *CapturedCacheRoots, compute: *CudaCompute, key: []const u8, tensor: *CudaTensor) !void {
-            const graph = &compute.bounded_decode_graph;
-            if (!graph.active) return;
-            if (graph.captured_roots_identity != self.identity() or self.epoch != graph.epoch_id or self.generation != graph.invalidations) return error.CapturedCacheOwnerChanged;
-            for (self.requests, self.slots) |request, *slot| {
-                const constant = request.constant;
-                if (!std.mem.eql(u8, constant.name.slice(), key)) continue;
-                if (!tensor.model_constant or tensor.resident_parent != null or !tensor.owned_by_tensor or !tensor.owns_buffer or tensor.dtype != .f32 or tensor.buffer.len < constant.bytes or try checkedMul(tensor.elem_count, 4) != constant.bytes) return error.CapturedCacheRootChanged;
-                if (slot.*) |owner| {
-                    if (owner != tensor) return error.CapturedCacheRootChanged;
-                } else {
-                    retainResidentTensor(tensor);
-                    slot.* = tensor;
-                }
-                return;
-            }
-            return error.UnownedCapturedCacheKey;
-        }
-
         pub fn bind(self: *CapturedCacheRoots, cb: *const ops.ComputeBackend, expected: *CudaCompute) !void {
             if (!acceptsPhysicalImplementation(cb.vtable) or cb.ptr != @as(*anyopaque, @ptrCast(expected))) return error.UnsupportedReaderEpochBackend;
             if (expected.captured_cache_roots != null) return error.CapturedCacheOwnerAlreadyBound;
@@ -2215,28 +2177,23 @@ pub const CudaCompute = struct {
         /// A historical graph authored without this explicit owner cannot park.
         pub fn prepareToPark(self: *CapturedCacheRoots, cb: *const ops.ComputeBackend, expected: *CudaCompute) !void {
             if (!acceptsPhysicalImplementation(cb.vtable) or cb.ptr != @as(*anyopaque, @ptrCast(expected)) or expected.captured_cache_roots != self) return error.CapturedCacheOwnerChanged;
-            if (expected.execution_scope != null or expected.bounded_decode_graph.active or expected.ctx.debug_graph_capture_active or expected.debug_cuda_graph_capture_active) return error.ReaderEpochBackendBusy;
+            if (expected.execution_scope != null or expected.ctx.debug_graph_capture_active or expected.debug_cuda_graph_capture_active) return error.ReaderEpochBackendBusy;
             if (expected.ctx.driver.fns.cuStreamIsCapturing == null or try expected.ctx.streamCaptureActive()) return error.ReaderEpochBackendBusy;
             try expected.ctx.synchronize();
-            const graph = &expected.bounded_decode_graph;
-            if (graph.graph != null and (graph.captured_roots_identity != self.identity() or self.epoch != graph.epoch_id or self.generation != graph.invalidations)) return error.UnownedCapturedProgram;
         }
         pub fn finishAfterGraph(self: *CapturedCacheRoots, cb: *const ops.ComputeBackend, expected: *CudaCompute, current: @import("../../execution/cleanup_context.zig").Context) !void {
             if (!acceptsPhysicalImplementation(cb.vtable) or cb.ptr != @as(*anyopaque, @ptrCast(expected))) return error.UnsupportedReaderEpochBackend;
             if (current.outside_execution or current.boundary == null) return error.MissingCurrentCleanupEpoch;
             if (expected.captured_cache_roots == self) return error.CapturedCacheOwnerStillBound;
-            const graph = &expected.bounded_decode_graph;
-            if (graph.graph != null and graph.captured_roots_identity == self.identity()) return error.CapturedProgramStillLive;
             try expected.ctx.synchronize();
             self.releaseRoots(expected, current);
         }
     };
 
-    /// Movable exclusive custody of the existing graph and its separately
-    /// allocated vendor workspace. The epoch holds the model, roots, and stable
-    /// RunBudget through restoration; no old cleanup authority is captured.
+    /// Movable exclusive custody of the separately allocated vendor
+    /// workspace. The epoch holds the model, roots, and stable RunBudget
+    /// through restoration; no old cleanup authority is captured.
     pub const ReaderEpochPark = struct {
-        graph: @import("bounded_decode_graph.zig").Module = .{},
         workspace: scratch_mod.DeviceScratch = .{},
         budget: ?*run_memory.RunBudget = null,
         policy: @import("runtime_policy.zig").Policy = .{},
@@ -2257,13 +2214,8 @@ pub const CudaCompute = struct {
             if (expected.shared_operation_owner != null or expected.run_budget == null or expected.audio_execution_active) return error.ReaderEpochBackendBusy;
             if (expected.ctx.prepared_cache_funding != null) return error.ReaderEpochFundingStillBound;
             try roots.prepareToPark(cb, expected);
-            // No active claim may refer to the module's final address. Step
-            // exclusion remains owned, and checked completion above is final.
-            if (!expected.bounded_decode_graph.mutex.tryLock()) return error.ReaderEpochBackendBusy;
-            expected.bounded_decode_graph.mutex.unlock();
             try roots.unbind(cb, expected);
-            self.* = .{ .graph = expected.bounded_decode_graph, .workspace = expected.cublaslt_workspace_scratch, .budget = expected.run_budget, .policy = expected.runtime_policy, .compute = expected, .roots = roots };
-            expected.bounded_decode_graph = .{};
+            self.* = .{ .workspace = expected.cublaslt_workspace_scratch, .budget = expected.run_budget, .policy = expected.runtime_policy, .compute = expected, .roots = roots };
             expected.cublaslt_workspace_scratch = .{};
             expected.configureRunBudget(null);
         }
@@ -2273,11 +2225,11 @@ pub const CudaCompute = struct {
         pub fn prepareRestore(self: *ReaderEpochPark, cb: *const ops.ComputeBackend, expected: *CudaCompute) !void {
             if (self.compute != expected or self.budget == null or self.roots == null) return error.ForeignReaderEpochPark;
             if (cb.vtable != &scoped_run_budget_vtable or cb.ptr != @as(*anyopaque, @ptrCast(expected))) return error.UnsupportedReaderEpochBackend;
-            if (expected.run_budget != null or expected.captured_cache_roots != null or expected.execution_scope != null or expected.bounded_decode_graph.active or expected.bounded_decode_graph.graph != null or expected.bounded_decode_graph.plan != null or expected.debug_cuda_graph_capture_active or expected.ctx.debug_graph_capture_active or expected.audio_execution_active or expected.lighton.burst_readback.busy) return error.ReaderEpochBackendBusy;
+            if (expected.run_budget != null or expected.captured_cache_roots != null or expected.execution_scope != null or expected.debug_cuda_graph_capture_active or expected.ctx.debug_graph_capture_active or expected.audio_execution_active or expected.lighton.burst_readback.busy) return error.ReaderEpochBackendBusy;
             if (expected.ctx.driver.fns.cuStreamIsCapturing == null or try expected.ctx.streamCaptureActive()) return error.ReaderEpochBackendBusy;
             try expected.ctx.synchronize();
-            // Peer scratch belongs to its completed request. Preserve the old
-            // graph's exact workspace allocation, never a guessed byte credit.
+            // Peer scratch belongs to its completed request. Preserve the
+            // parked exact workspace allocation, never a guessed byte credit.
             _ = try expected.cublaslt_workspace_scratch.buffer.freeChecked(&expected.ctx);
             expected.runtime_policy = self.policy;
             expected.configureRunBudget(self.budget);
@@ -2294,8 +2246,7 @@ pub const CudaCompute = struct {
         pub fn restore(self: *ReaderEpochPark, cb: *const ops.ComputeBackend, expected: *CudaCompute) !void {
             if (self.compute != expected or !self.restore_prepared or self.roots == null or self.budget == null) return error.ForeignReaderEpochPark;
             if (cb.vtable != &scoped_run_budget_vtable or cb.ptr != @as(*anyopaque, @ptrCast(expected))) return error.UnsupportedReaderEpochBackend;
-            if (expected.run_budget != self.budget or expected.captured_cache_roots != null or expected.execution_scope != null or expected.bounded_decode_graph.graph != null or expected.bounded_decode_graph.plan != null or expected.cublaslt_workspace_scratch.buffer.ptr != 0) return error.ReaderEpochBackendBusy;
-            expected.bounded_decode_graph = self.graph;
+            if (expected.run_budget != self.budget or expected.captured_cache_roots != null or expected.execution_scope != null or expected.cublaslt_workspace_scratch.buffer.ptr != 0) return error.ReaderEpochBackendBusy;
             expected.cublaslt_workspace_scratch = self.workspace;
             expected.captured_cache_roots = self.roots;
             self.* = .{};
@@ -2925,741 +2876,9 @@ pub const CudaCompute = struct {
             self.kernels.launchArgmaxRowsSuppressF32(&self.ctx, output, logits, suppression, first, rows, columns, suppressed);
     }
 
-    /// Graph execution is authorized only by an exclusive reader epoch. The
-    /// shared session backend never infers ownership from a request pointer.
-    pub fn lightOnDecodeGraphEnabled(cb: *const ops.ComputeBackend) bool {
-        if (!owns(cb)) return false;
-        const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.lightOnGraphDecision() == .enabled;
-    }
-
-    fn lightOnGraphDecision(self: *const CudaCompute) @import("recurrent_device_policy.zig").GraphDecision {
-        if (!self.lighton.decode_graph_enabled) return .operator_disabled;
-        if (self.capability_profile != .lightonocr3) return .model_unsupported;
-        if (self.ctx.info.compute_major < 8) return .compute_unsupported;
-        if (self.ctx.info.driver_version < 13000) return .driver_unsupported;
-        if (self.lighton.bf16_decode_outputs or self.lighton.bf16_projection_outputs) return .arithmetic_not_capturable;
-        if (!self.lighton.attention_enabled) return .attention_disabled;
-        if (!self.lighton.batched_kv_write_enabled) return .kv_write_disabled;
-        if (!self.lighton.recurrent_batch_enabled) return .recurrent_batch_disabled;
-        if (!self.lighton.ffn_block_enabled and self.decoderGateUpMode() == null) return .ffn_block_disabled;
-        if (self.lighton.ffn_block_enabled and !self.lighton.ffn_bf16_inputs) return .ffn_inputs_disabled;
-        if (!self.lighton.state_pool_enabled) return .state_pool_disabled;
-        if (self.cublaslt == null or self.cublaslt.?.allocator == null) return .cublaslt_unavailable;
-        if (self.cublaslt.?.plan_cache_capacity < 64) return .plan_cache_too_small;
-        // The eager lane can keep its buckets. Every phase of the bounded
-        // program uses the exact admitted rows through lightOnGemmPhysicalRows.
-        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            self.resident_training_cache or self.lazy_host_store != null) return .execution_not_capturable;
-        return .enabled;
-    }
-    /// The epoch caller owns execution. A retained graph must be suspended
-    /// and independent of the foreground workspace.
-    pub fn prepareLightOnMatmulFrame(cb: *const ops.ComputeBackend) !void {
-        if (!owns(cb)) return;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (self.capability_profile != .lightonocr3 or self.ctx.debug_graph_capture_active or self.debug_cuda_graph_capture_active) return;
-        const graph = &self.bounded_decode_graph;
-        if (graph.graph != null and (!graph.rebind_required or !graph.canSuspendForForeground())) return error.InvalidExecutionPlan;
-        if (self.cublaslt) |*blas| _ = try blas.reserveTensorCorePlanSlots(&self.ctx, 64);
-    }
-
-    pub fn endLightOnDecodeGraphEpochWithCleanup(cb: *const ops.ComputeBackend, epoch: u64, current: CacheCleanup) !void {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReaderEpochBackend;
-        if (epoch == 0) return;
-        if (current.outside_execution) {
-            if (current.boundary != null or current.operation != null) return error.ConflictingCleanupAuthority;
-            var local = try @import("../../execution/cleanup_owner.zig").Owner.beginOutsideCleanup();
-            defer local.finishAfterUnlock();
-            const scoped: CacheCleanup = .{ .boundary = try local.outsideCleanupEpoch() };
-            return endLightOnDecodeGraphEpochWithCleanup(cb, epoch, scoped);
-        }
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const owner = &self.bounded_decode_graph;
-        if (!owner.mutex.tryLock()) return error.ReaderEpochBackendBusy;
-        defer owner.mutex.unlock();
-        if (owner.epoch_id != epoch) return;
-        try self.retireCapturedGraph(current, .epoch_finished);
-        owner.epoch_id = 0;
-    }
-    pub fn endLightOnDecodeGraphEpoch(cb: *const ops.ComputeBackend, epoch: u64) void {
-        if (!acceptsPhysicalImplementation(cb.vtable) or epoch == 0) return;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const owner = &self.bounded_decode_graph;
-        while (!owner.mutex.tryLock()) std.atomic.spinLoopHint();
-        defer owner.mutex.unlock();
-        if (owner.epoch_id != epoch) return;
-        owner.clear(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
-        owner.epoch_id = 0;
-    }
-    pub fn invalidateLightOnDecodeGraph(cb: *const ops.ComputeBackend) void {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (self.lighton.decode_graph_enabled) self.bounded_decode_graph.invalidate(&self.ctx);
-    }
-    pub fn lightOnGraphWeightPointer(cb: *const ops.ComputeBackend, weight: CT) ?driver_mod.CUdeviceptr {
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const tensor = tensorFromCt(weight);
-        if (tensor.dtype != .bf16 or tensor.quant_type != null or !isImmutableResidentWeight(self, tensor)) {
-            if (self.bounded_decode_graph.weight_declines_logged < 2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
-                self.bounded_decode_graph.weight_declines_logged += 1;
-                std.debug.print("LIGHTONOCR3 cuda_model_graph_weight_decline bf16={d} quantized={d} training={d} owned_by_tensor={d} exact_resident={d}\n", .{ @intFromBool(tensor.dtype == .bf16), @intFromBool(tensor.quant_type != null), @intFromBool(tensor.strict_resident_training), @intFromBool(tensor.owned_by_tensor), @intFromBool(residentTensorForSlot(self, tensor) == tensor) });
-            }
-            return null;
-        }
-        return tensor.buffer.ptr;
-    }
-    fn currentGraphVendorWorkspace(self: *const CudaCompute) ?buffer_mod.DeviceBuffer {
-        const bytes = self.runtime_policy.workspace_bytes;
-        if (bytes == 0) return .{};
-        const backing = self.cublaslt_workspace_scratch.buffer;
-        _ = buffer_mod.validateRegion(backing, bytes, buffer_mod.DeviceBuffer.allocation_alignment) catch return null;
-        return backing.borrowRange(0, bytes) catch null;
-    }
-
-    pub fn lightOnGraphVendorWorkspace(cb: *const ops.ComputeBackend, reserve: bool) ?buffer_mod.DeviceBuffer {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (reserve) _ = cublasLtWorkspace(self);
-        return self.currentGraphVendorWorkspace();
-    }
-    pub fn lightOnDeviceRecurrentPagesEnabled(cb: *const ops.ComputeBackend) bool {
-        if (!acceptsPhysicalImplementation(cb.vtable) or !platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_DEVICE_RECURRENT_PAGES")) return false;
-        const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.lighton.fused_gdn_decode_enabled and self.lazy_host_store == null and
-            !self.resident_training_cache and self.ctx.info.compute_major >= 8;
-    }
-
-    fn stageBoundedRecurrentPages(self: *CudaCompute, descriptor: @import("bounded_decode_graph.zig").Descriptor) !void {
-        const start = descriptor.recurrent_page_key_start orelse return;
-        const table = self.bounded_decode_graph.recurrentPageTable() orelse return error.InvalidExecutionPlan;
-        const gdn = @import("gated_delta.zig");
-        const count = try checkedMul(descriptor.rows, descriptor.recurrent_layers);
-        const bindings = try self.allocator.alloc(gdn.BatchPage, count);
-        defer self.allocator.free(bindings);
-        const key = try @import("bounded_decode_graph.zig").RecurrentPageKey.init(descriptor.key, start, descriptor.rows, descriptor.recurrent_layers);
-        for (bindings, 0..) |*binding, index| {
-            binding.* = key.page(index / descriptor.rows, index % descriptor.rows);
-            if (binding.state == 0 or binding.history == 0 or binding.next_history == 0) return error.InvalidExecutionPlan;
-        }
-        try copyFromHostTracked(self, table, std.mem.sliceAsBytes(bindings));
-    }
-
-    pub fn lightOnDeviceAttentionPagesEnabled(cb: *const ops.ComputeBackend) bool {
-        if (!acceptsPhysicalImplementation(cb.vtable) or !platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_DEVICE_ATTENTION_PAGES")) return false;
-        const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.lighton.batched_kv_write_enabled;
-    }
-
-    fn stageBoundedAttentionPages(self: *CudaCompute, descriptor: @import("bounded_decode_graph.zig").Descriptor, page_size: u32) !void {
-        const start = descriptor.attention_page_key_start orelse return;
-        const table = self.bounded_decode_graph.attentionPageTables() orelse return error.InvalidExecutionPlan;
-        const attention = @import("paged_attention_bf16.zig");
-        const splits = try descriptor.attentionPackets();
-        var tables: [2]attention.PageTable = undefined;
-        var packets: usize = 0;
-        var cursor = start;
-        var row: usize = 0;
-        while (row < descriptor.rows) {
-            const rows = splits.at(packets);
-            var params: attention.Params = .{ .items = @intCast(rows), .page_size = page_size };
-            for (0..rows) |index| {
-                if (cursor > descriptor.key.len or descriptor.key.len - cursor < 3) return error.InvalidExecutionPlan;
-                const count = std.math.cast(usize, descriptor.key[cursor + 2]) orelse return error.InvalidExecutionPlan;
-                cursor += 3;
-                if (count > attention.max_blocks or count > descriptor.key.len - cursor) return error.InvalidExecutionPlan;
-                var blocks: [attention.max_blocks]u32 = undefined;
-                for (descriptor.key[cursor..][0..count], blocks[0..count]) |word, *id| {
-                    id.* = std.math.cast(u32, word) orelse return error.InvalidExecutionPlan;
-                }
-                const tokens = descriptor.attention_tokens[row + index];
-                if (tokens == 0 or !params.appendPage(index, tokens, tokens - 1, blocks[0..count])) return error.InvalidExecutionPlan;
-                cursor += count;
-            }
-            tables[packets] = .{ .pages = params.pages, .blocks = params.blocks };
-            packets += 1;
-            row += rows;
-        }
-        try copyFromHostTracked(self, table, std.mem.sliceAsBytes(tables[0..packets]));
-    }
-
-    fn resetBoundedGraphInputs(self: *CudaCompute, descriptor: @import("bounded_decode_graph.zig").Descriptor) !void {
-        const owner = &self.bounded_decode_graph;
-        owner.input_receipt_valid = false;
-        if (descriptor.attention_page_key_start != null) {
-            owner.attention_page_tables_staged = false;
-            try self.stageBoundedAttentionPages(descriptor, descriptor.attention_page_size);
-            owner.attention_page_tables_staged = true;
-        }
-        if (owner.scalarProgress()) |bank| {
-            const n = descriptor.attention_tokens[0];
-            owner.next_scalar_tokens = n;
-            const words = [_]u32{ descriptor.positions[0], n - 1, n, n, 0 };
-            try copyFromHostTracked(self, bank, std.mem.sliceAsBytes(&words));
-        }
-        const positions = descriptor.positions;
-        try copyFromHostTracked(self, owner.positions(), std.mem.sliceAsBytes(positions));
-        const zero = [_]u32{0};
-        try copyFromHostTracked(self, owner.counter(), std.mem.sliceAsBytes(&zero));
-        owner.progress = 0;
-        @memcpy(owner.next_positions[0..positions.len], positions);
-    }
-
-    fn rebindBoundedGraphInputs(self: *CudaCompute, phase: *const @import("bounded_decode_graph.zig").GraphPhase) !void {
-        const owner = &self.bounded_decode_graph;
-        if (!phase.canRebind(owner)) return error.PreparedCachePlanChanged;
-        try self.stageBoundedRecurrentPages(phase.descriptor);
-        owner.recurrent_page_table_staged = true;
-        try self.resetBoundedGraphInputs(phase.descriptor);
-        owner.publishRebind(phase.descriptor);
-    }
-
-    pub fn lightOnGraphStateOwned(cb: *const ops.ComputeBackend, state: *const @import("gated_delta.zig").State) bool {
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const eligible = state.ctx == &self.ctx and state.initialized and !state.failed and
-            state.release_context == @as(*anyopaque, @ptrCast(self)) and state.release_buffer == &recycleLightOnStateBuffer and
-            state.recurrent.ptr != 0 and state.history[0].ptr != 0 and state.history[1].ptr != 0;
-        if (!eligible and self.bounded_decode_graph.state_declines_logged == 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
-            self.bounded_decode_graph.state_declines_logged += 1;
-            std.debug.print("LIGHTONOCR3 cuda_model_graph_state_decline ctx={d} initialized={d} failed={d} release_owner={d} release_callback={d} buffers={d}\n", .{ @intFromBool(state.ctx == &self.ctx), @intFromBool(state.initialized), @intFromBool(state.failed), @intFromBool(state.release_context == @as(*anyopaque, @ptrCast(self))), @intFromBool(state.release_buffer == &recycleLightOnStateBuffer), @intFromBool(state.recurrent.ptr != 0 and state.history[0].ptr != 0 and state.history[1].ptr != 0) });
-        }
-        return eligible;
-    }
-    fn lightOnGraphKvBacking(cb: *const ops.ComputeBackend, storage: *const kv_storage_runtime.KvStorageRuntime) ?*CudaKvDeviceStorage {
-        if (!acceptsPhysicalImplementation(cb.vtable) or storage.storage.config.backend != .cuda or storage.storage.config.dtype != .f16) return null;
-        const hook = storage.device_write_hook orelse return null;
-        if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return null;
-        const device: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
-        if (@intFromPtr(device.compute) != @intFromPtr(cb.ptr) or device.dtype != .f16) return null;
-        return device;
-    }
-
-    pub fn lightOnGraphKvBackingAvailable(cb: *const ops.ComputeBackend, storage: *const kv_storage_runtime.KvStorageRuntime) bool {
-        return lightOnGraphKvBacking(cb, storage) != null;
-    }
-
-    /// Admit only the actual resident GB10 scalar split/GDN schedule. Other
-    /// devices or overridden attention programs keep their normal eager route.
-    pub fn lightOnScalarGraphPartition(cb: *const ops.ComputeBackend, heads: usize, kv_heads: usize, dim: usize, tokens: usize) ?@import("runtime_policy.zig").SplitAttention {
-        if (!platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_SINGLETON_GRAPH") or !acceptsPhysicalImplementation(cb.vtable) or
-            !lightOnDecodeGraphEnabled(cb)) return null;
-        const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or heads != 8 or kv_heads != 2 or dim != 256 or
-            !self.lighton.cached_recurrent_gates or !self.lighton.fused_gdn_decode_enabled or self.gemma4.native_plan != null or
-            (cb.call_context != null and cb.call_context.?.recurrent_state != null) or
-            self.kernels.gqa_score_prework_mode == .explicit or self.kernels.gqa_score_prework_consumer_mode != .serial or
-            !self.runtime_policy.splitAttentionEnabled(true, self.ctx.info.compute_major) or
-            self.kernels.decode_scalars_advance == null or self.kernels.kv_write_suffix_turboquant_f32 == null or
-            self.kernels.gqa_attention_decode_turboquant_split_stage2_f32 == null) return null;
-        // Persistent replay is a device capability on GB10. The ordinary
-        // Qwen3.5 recurrent forward bypasses the generic final-hidden replay
-        // path. Exclude actual competing owners and explicit replay requests.
-        if (self.debug_cuda_graph_prepared_slot != null or self.debug_cuda_graph_active_slot != null or
-            cudaRequestDecodeGraphReplayMode(self) != .off or cudaDebugGraphForcedKvReplayCapacityTokens(self) != null or
-            (cudaMtpTargetReplayEnabled() and cudaMtpUnsafeTargetReplayEnabled())) return null;
-        for (&self.debug_cuda_graph_slots) |*slot| if (slot.exec != null) return null;
-        const warp = self.kernels.f16WarpSplitSelected(heads, kv_heads, dim, cuda_kv_format_f16, cuda_kv_value_format_f16);
-        // In eager attention only the warp route uses the device capability
-        // to partition physical capacity. This recipe partitions logical KV.
-        if (warp and cudaDebugGraphPersistentReplayEnabled(self)) return null;
-        if (!warp and self.kernels.gqa_attention_decode_turboquant_split_stage1_f32 == null) return null;
-        return @import("runtime_policy.zig").SplitAttention.select(tokens, self.runtime_policy.splitAttentionChunk(true), warp, false);
-    }
-
-    /// Scalar writes address the actual layer's mutable full device block
-    /// table. Packet capture's private attention table never aliases it.
-    /// Check the whole uploaded sequence mapping after each park/restore.
-    pub fn lightOnScalarKvWords(cb: *const ops.ComputeBackend, storage: *kv_storage_runtime.KvStorageRuntime, sequence: kv_storage_runtime.SequenceId, first: usize, last: usize, indices: []const usize, words: []u64) !?usize {
-        const device = lightOnGraphKvBacking(cb, storage) orelse return null;
-        if (device.match_binding != null or device.revision > std.math.maxInt(u64) - 2 * indices.len or first == 0 or last < first or indices.len > words.len / 5) return null;
-        const state = try storage.sequenceMut(sequence);
-        const blocks = try storage.logicalBlocksWithReservations(sequence);
-        const page = storage.storage.config.page_size_tokens;
-        const count = try CudaKvDeviceStorage.plannedBlockTableUploadCount(@max(last, state.device_capacity_limit_tokens), page, blocks, cudaDebugGraphForcedKvReplayCapacityTokens(device.compute));
-        const physical = try CudaKvDeviceStorage.plannedBlockTableUploadCount(@max(last, state.initial_device_capacity_tokens), page, blocks, cudaDebugGraphForcedKvReplayCapacityTokens(device.compute));
-        const capacity = try CudaKvDeviceStorage.physicalCapacityTokens(blocks, physical, page);
-        const signature = CudaKvDeviceStorage.blockTableSignature(blocks, count, page);
-        const identity = CudaKvDeviceStorage.blockTableIsIdentity(blocks, count);
-        for (indices, 0..) |index, i| {
-            const layer = device.layers.getPtr(try device.layerKey(sequence, index)) orelse return null;
-            if (layer.token_count < first - 1 or layer.capacity_tokens < capacity or layer.position_offset != 0 or layer.row_width != 512 or
-                layer.block_table.ptr == 0 or !layer.block_table_valid or layer.block_table_len != count or layer.page_size_tokens != page or
-                layer.block_table_signature != signature or layer.block_table_identity != identity) return null;
-            words[i * 5 ..][0..5].* = .{ layer.block_table.ptr, layer.block_table_capacity, count, signature, @intFromBool(identity) };
-        }
-        return indices.len * 5;
-    }
-
-    pub fn lightOnGraphKvWords(cb: *const ops.ComputeBackend, storage: *const kv_storage_runtime.KvStorageRuntime, sequence: kv_storage_runtime.SequenceId, future_tokens: usize, physical_tokens: usize, layer_indices: []const usize, words: []u64) !?usize {
-        const table = (try lightOnGraphKvExtent(cb, storage, sequence, future_tokens, layer_indices, words)) orelse return null;
-        return if (table.capacity >= physical_tokens) table.words else null;
-    }
-
-    pub const GraphKvExtent = struct { words: usize, capacity: usize };
-
-    pub fn lightOnGraphKvExtent(cb: *const ops.ComputeBackend, storage: *const kv_storage_runtime.KvStorageRuntime, sequence: kv_storage_runtime.SequenceId, future_tokens: usize, layer_indices: []const usize, words: []u64) !?GraphKvExtent {
-        const device = lightOnGraphKvBacking(cb, storage) orelse return null;
-        if (storage.storage.config.sliding_window_size) |window|
-            if (future_tokens > window) return null;
-        if (words.len == 0 or layer_indices.len > (words.len - 1) / 3) return error.InvalidPagedKvState;
-        words[0] = @intFromPtr(device);
-        var count: usize = 1;
-        var capacity: usize = std.math.maxInt(usize);
-        for (layer_indices) |index| {
-            const key = try device.layerKey(sequence, index);
-            const layer = device.layers.getPtr(key) orelse return null;
-            if (layer.compressed_format != cuda_kv_format_f16 or layer.value_format != cuda_kv_value_format_f16 or layer.k.ptr == 0 or layer.v.ptr == 0 or layer.windowed()) return null;
-            capacity = @min(capacity, layer.capacity_tokens);
-            words[count..][0..3].* = .{ layer.k.ptr, layer.v.ptr, layer.capacity_tokens };
-            count += 3;
-        }
-        return .{ .words = count, .capacity = capacity };
-    }
-    pub const BoundedDecodeClaim = struct {
-        inputs_rebound: bool = false,
-        compute: *CudaCompute,
-        head_destination: ?buffer_mod.DeviceBuffer,
-        capture_scope: ?@import("../../execution/stream_workspace.zig").Scope = null,
-        launch_route: ?@import("../../execution/runtime_observation.zig").CudaDecoderWorkspace.Route = null,
-        profile: bool = false,
-        log_profile: bool = false,
-        submit_host_ns: u64 = 0,
-        capture_instantiate_host_ns: u64 = 0,
-
-        const observation = @import("../../execution/runtime_observation.zig");
-
-        pub fn deinit(self: *@This()) void {
-            self.compute.bounded_decode_graph.active = false;
-            self.compute.execution_scope = null;
-            self.compute.bounded_decode_graph.mutex.unlock();
-        }
-        pub const TensorView = struct {
-            shape: [2]i64,
-            tensor: CudaTensor,
-
-            fn bind(view: *TensorView, backing: buffer_mod.DeviceBuffer, rows: usize, cols: usize, dtype: tensor_mod.DType) !CT {
-                const count = try checkedMul(rows, cols);
-                const bytes = try checkedMul(count, dtype.byteSize());
-                view.shape = .{ @intCast(rows), @intCast(cols) };
-                view.tensor = .{
-                    .buffer = try backing.borrowRange(0, bytes),
-                    .dtype = dtype,
-                    .shape = &view.shape,
-                    .elem_count = count,
-                    .owns_buffer = false,
-                    .owns_shape = false,
-                    .owned_by_tensor = false,
-                };
-                return @ptrCast(&view.tensor);
-            }
-        };
-
-        pub fn burst(self: *@This(), embedding: CT, vocab: usize, view: *TensorView) !LightOnTokenBurst {
-            const owner = &self.compute.bounded_decode_graph;
-            if (vocab != owner.vocab) return error.InvalidShape;
-            const bank = try view.bind(owner.bank(), 2, owner.rows, .i32);
-            // The final GEMM has consumed its BF16 input before selection.
-            // Its declared staging is disjoint from logits and token readback.
-            const scratch: buffer_mod.DeviceBuffer = (try self.compute.boundedSelectionStaging()) orelse .{};
-            return .{ .owner = self.compute, .bank = bank, .embedding_weight = embedding, .selection_scratch = scratch, .suppress = .{}, .suppress_count = 0, .rows = owner.rows, .steps = 2, .hidden = owner.hidden, .vocab = vocab };
-        }
-        pub fn projectGreedyHead(self: *@This(), cb: *const ops.ComputeBackend, burst_value: *LightOnTokenBurst, input_ct: CT, weight: CT, step: usize) !void {
-            if (burst_value.owner != self.compute or cb.ptr != @as(*anyopaque, @ptrCast(self.compute))) return error.ForeignComputeBackend;
-            const owner = &self.compute.bounded_decode_graph;
-            if (burst_value.rows != owner.rows or burst_value.vocab != owner.vocab or step >= burst_value.steps) return error.InvalidShape;
-            const input_tensor = tensorFromCt(input_ct);
-            try ensureF32(input_tensor);
-            try ensureCount(input_tensor, try checkedMul(owner.rows, owner.hidden));
-            const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
-            if (layout.fused_head_workspace != null)
-                return burst_value.runFusedHead(input_tensor, tensorFromCt(weight), step, try owner.bindFusedHeadWorkspace());
-            const head_rows = layout.headPacketRows(owner.rows, owner.vocab);
-            if (head_rows == 0) return error.InvalidExecutionPlan;
-            if (head_rows >= owner.rows) {
-                const logits = try self.projectHead(cb, input_ct, weight, owner.rows);
-                defer cb.free(logits);
-                return burst_value.argmax(logits, step);
-            }
-            var first: usize = 0;
-            while (first < owner.rows) {
-                const rows = @min(head_rows, owner.rows - first);
-                const count = try checkedMul(rows, owner.hidden);
-                const byte_offset = try checkedMul(try checkedMul(first, owner.hidden), @sizeOf(f32));
-                const buffer = try input_tensor.buffer.borrowRange(byte_offset, try checkedMul(count, @sizeOf(f32)));
-                var shape = [_]i64{ @intCast(rows), @intCast(owner.hidden) };
-                // The entire input remains owned by the caller through both
-                // submission and any deferred use of its device storage.
-                var packet_input: CudaTensor = .{
-                    .buffer = buffer,
-                    .dtype = .f32,
-                    .shape = &shape,
-                    .elem_count = count,
-                    .bf16_mirror = f32MirrorView(input_tensor, buffer, count) orelse .{},
-                    .owns_buffer = false,
-                    .owns_shape = false,
-                    .owns_bf16_mirror = false,
-                    .owned_by_tensor = false,
-                };
-                const logits = try self.projectHead(cb, @ptrCast(&packet_input), weight, rows);
-                defer cb.free(logits);
-                try burst_value.argmaxRange(logits, step, first, rows);
-                first += rows;
-            }
-        }
-
-        fn projectHead(self: *@This(), cb: *const ops.ComputeBackend, input_ct: CT, weight: CT, rows: usize) !CT {
-            const owner = &self.compute.bounded_decode_graph;
-            std.debug.assert(cb.ptr == @as(*anyopaque, @ptrCast(self.compute)));
-            const bank = self.head_destination orelse return error.InvalidExecutionPlan;
-            const bytes = try lightOnLinearOutputBytes(self.compute, tensorFromCt(weight), rows, owner.vocab);
-            const destination = try bank.borrowRange(0, bytes);
-            return cb.observeBackendEntry(.linear_no_bias, &linearNoBiasWithDestination, .{ self.compute, input_ct, weight, rows, owner.hidden, owner.vocab, false, @as(?buffer_mod.DeviceBuffer, destination) });
-        }
-        pub fn stageInputIds(self: *@This(), embedding: CT, ids: []const i64) !void {
-            const owner = &self.compute.bounded_decode_graph;
-            const reuse = owner.input_receipt_valid and owner.phase == .replay and !owner.rebind_required;
-            owner.input_receipt_valid = false;
-            const weight = tensorFromCt(embedding);
-            try ensureF32F16Bf16OrQuantized(weight);
-            if (ids.len != owner.rows or ids.len > @import("bounded_decode_graph.zig").max_rows or owner.hidden == 0 or
-                weight.elem_count % owner.hidden != 0) return error.InvalidShape;
-            const vocab = weight.elem_count / owner.hidden;
-            var words: [@import("bounded_decode_graph.zig").max_rows]u32 = undefined;
-            for (ids, words[0..ids.len]) |id, *word| {
-                if (id < 0 or id > std.math.maxInt(i32)) return error.InvalidTokenId;
-                word.* = @intCast(id);
-                if (word.* >= vocab) return error.InvalidTokenId;
-            }
-            const token_words = words[0..ids.len];
-            if (reuse and std.mem.eql(u32, owner.last_tokens[0..ids.len], token_words)) {
-                owner.input_receipt_reuses += 1;
-                return;
-            }
-            // First gather reads the prior second token. Only that plane may
-            // need replacing, e.g. initial IDs or a corrected continuation.
-            const bytes = std.mem.sliceAsBytes(token_words);
-            try copyFromHostTracked(self.compute, try owner.bank().borrowRange(bytes.len, bytes.len), bytes);
-        }
-        pub fn embedNext(self: *@This(), burst_value: *LightOnTokenBurst, step: usize, view: *TensorView) !CT {
-            if (burst_value.owner != self.compute) return error.ForeignComputeBackend;
-            return burst_value.embeddingWithDestination(step, try self.input(view));
-        }
-        pub fn input(self: *@This(), view: *TensorView) !CT {
-            const owner = &self.compute.bounded_decode_graph;
-            return view.bind(owner.input(), owner.rows, owner.hidden, .f32);
-        }
-        pub fn beginStep(self: *@This(), step: usize) void {
-            self.compute.bounded_decode_graph.capture_step = @intCast(step);
-            self.compute.bounded_decode_graph.recurrent_page_layer = 0;
-            self.compute.bounded_decode_graph.attention_page_packet = 0;
-        }
-        pub fn advance(self: *@This()) !void {
-            const owner = &self.compute.bounded_decode_graph;
-            if (owner.recurrentPageTable() != null and owner.recurrent_page_layer != owner.recurrent_layers) return error.InvalidExecutionPlan;
-            if (owner.attentionPageTables() != null and owner.attention_page_packet != owner.expected_attention_calls / 2) return error.InvalidExecutionPlan;
-            if (owner.scalarProgress()) |bank|
-                try self.compute.kernels.launchDecodeScalarsAdvance(&self.compute.ctx, bank, 1, 1, 1, 1, 0);
-            try self.compute.lighton.attention.advanceGraph(&self.compute.ctx, owner.positions().ptr, owner.counter().ptr, @intCast(owner.rows * 3));
-        }
-        pub fn run(self: *@This(), context: *anyopaque, callback: *const fn (*anyopaque, *@This()) anyerror!void) !void {
-            self.log_profile = platform.env.getenvBool("ANTFLY_INFERENCE_READ_PROFILE");
-            self.profile = self.log_profile or observation.kernelObservationActive();
-            const start = if (self.profile) platform.time.monotonicNs() else 0;
-            defer if (self.profile) {
-                self.submit_host_ns = platform.time.monotonicNs() -| start;
-            };
-            const compute = self.compute;
-            const owner = &compute.bounded_decode_graph;
-            if (owner.phase == .replay) {
-                if (owner.rebind_required) return error.InvalidExecutionPlan;
-                try compute.ctx.launchGraph(owner.graph);
-                self.launch_route = .replayed;
-                owner.replays += 1;
-                owner.wide_replays += @intFromBool(owner.rows > 64);
-                owner.max_replay_rows = @max(owner.max_replay_rows, owner.rows);
-                if (owner.progress == 2 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
-                    const layout = owner.storage_layout.?;
-                    const packet_rows = layout.headPacketRows(owner.rows, owner.vocab);
-                    const fused_scratch = if (layout.fused_head_workspace) |span| span.bytes else 0;
-                    const plan_origin = if (owner.plan) |plan| @tagName(plan.origin) else "unknown";
-                    const workspace_events = if (owner.admitted_arena_layout) |arena| arena.events else 0;
-                    const workspace_bytes = if (owner.admitted_arena_layout) |arena| arena.bytes else 0;
-                    std.debug.print("LIGHTONOCR3 cuda_model_graph_first_replay_rows={d} capture={d} head_packet_rows={d} head_bank_bytes={d} fused_head_scratch_bytes={d} wide_argmax_submissions={d} workspace_plan_origin={s} workspace_events={d} workspace_bytes={d}\n", .{
-                        owner.rows, owner.captures, packet_rows, owner.head.len, fused_scratch, self.compute.row_selection_stats.wide_submissions, plan_origin, workspace_events, workspace_bytes,
-                    });
-                }
-                return;
-            }
-            const phase = owner.phase;
-            if (phase == .disabled) return error.InvalidExecutionPlan;
-            const plan = owner.plan orelse return error.InvalidExecutionPlan;
-            const WorkspaceScope = @import("../../execution/stream_workspace.zig").Scope;
-            const capture = phase == .capture;
-            if (owner.storage_layout == null) return error.InvalidExecutionPlan;
-            // Every installed layout can attempt the zero-temporary recipe.
-            // The allocation hooks and dispatch counters validate the entire
-            // burst, including optional or vendor-specific operations.
-            const check_declared_warmup = phase == .warm and platform.env.getenvBoolDefault("ANTFLY_CUDA_LIGHTON_GRAPH_DECLARED_WARMUP", true);
-            var scope: ?WorkspaceScope = if (capture)
-                self.capture_scope orelse return error.InvalidExecutionPlan
-            else if (check_declared_warmup) declared: {
-                try plan.declare(&.{}, null);
-                break :declared try WorkspaceScope.checkEmpty(plan);
-            } else if (phase == .learn) WorkspaceScope.observe(plan) else null;
-            var capture_active = false;
-            errdefer {
-                std.log.warn("LightOn decoder graph aborted: phase={s} event={d}/{d}", .{ @tagName(phase), if (scope) |value| value.cursor else 0, plan.event_count });
-                compute.execution_scope = null;
-                owner.active = false;
-                if (capture_active) {
-                    owner.pending_graph = graph_mod.endRecording(&compute.ctx) catch null;
-                }
-                // Keep the recording and backing owned until the claim's
-                // caller releases its burst views and retires the epoch.
-            }
-            if (capture) {
-                try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
-                capture_active = true;
-            }
-            const h2d = compute.stats.h2d_bytes;
-            const d2h = compute.stats.d2h_bytes;
-            const attention_calls = compute.lighton.attention.calls;
-            const scalar_writes = compute.stats.device_kv_writes;
-            const scalar_splits = compute.stats.launch_attention_gqa_decode_fast;
-            const scalar_recurrent = compute.lighton.recurrent.fused_decode_pages;
-            const top_tokens = compute.stats.launch_argmax;
-            const ragged_calls = compute.lighton.recurrent.ragged_batch_calls;
-            if (scope) |*active_scope| compute.execution_scope = active_scope;
-            owner.bound_recurrent_scratch_bytes = 0;
-            owner.bound_recurrent_joined_projection_bytes = 0;
-            owner.gate_up_bindings = 0;
-            owner.attention_gates_in_place = 0;
-            owner.next_ffn_output = 0;
-            owner.active = true;
-            callback(context, self) catch |failure| {
-                std.log.warn("LightOn decoder graph forward failed: phase={s} error={s}", .{ @tagName(phase), @errorName(failure) });
-                return failure;
-            };
-            owner.active = false;
-            compute.execution_scope = null;
-            if (compute.lighton.recurrent.ragged_batch_calls - ragged_calls != owner.expected_ragged_packets)
-                return error.InvalidExecutionPlan;
-            if (owner.expected_ragged_packets != 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                std.debug.print("LIGHTONOCR3 cuda_model_graph_recorded_ragged_packets={d} rows={d}\n", .{ owner.expected_ragged_packets, owner.rows });
-            const matched_dispatch = compute.stats.h2d_bytes == h2d and compute.stats.d2h_bytes == d2h and
-                compute.lighton.attention.calls - attention_calls == owner.expected_attention_calls and
-                (owner.scalar_partition == null or (compute.stats.device_kv_writes - scalar_writes == 2 * owner.attention_layers and
-                    compute.stats.launch_attention_gqa_decode_fast - scalar_splits == 2 * owner.attention_layers and
-                    compute.lighton.recurrent.fused_decode_pages - scalar_recurrent == 2 * owner.recurrent_layers and
-                    compute.stats.launch_argmax - top_tokens == 2));
-            if (phase == .learn) {
-                if (!plan.finishNoOutput() or !matched_dispatch) {
-                    std.log.warn("LightOn decoder graph plan declined: allocations={d} events={d} peak={d} h2d={d} d2h={d}", .{ plan.count, plan.event_count, plan.peak, compute.stats.h2d_bytes - h2d, compute.stats.d2h_bytes - d2h });
-                    owner.disabled_epoch = owner.epoch_id;
-                    owner.phase = .disabled;
-                    self.launch_route = .learning_declined;
-                } else {
-                    owner.phase = .capture;
-                    self.launch_route = .learned;
-                }
-            } else if (capture) {
-                const matches = scope.?.complete() and matched_dispatch;
-                capture_active = false;
-                owner.pending_graph = try graph_mod.endRecording(&compute.ctx);
-                if (!matches) return error.InvalidExecutionPlan;
-                const instantiate_start = if (self.profile) platform.time.monotonicNs() else 0;
-                owner.graph = try compute.ctx.instantiateGraph(owner.pending_graph);
-                if (self.profile) self.capture_instantiate_host_ns = platform.time.monotonicNs() -| instantiate_start;
-                try compute.ctx.destroyGraphChecked(&owner.pending_graph);
-                try compute.ctx.launchGraph(owner.graph);
-                self.launch_route = .recorded_and_launched;
-                owner.captures += 1;
-                owner.phase = .replay;
-            } else {
-                const declared = check_declared_warmup and @import("bounded_decode_graph.zig").Module.finishDeclaredWarmup(
-                    plan,
-                    scope.?.valid and matched_dispatch and (owner.scalar_partition != null or owner.attention_gates_in_place == owner.expected_attention_gates),
-                );
-                owner.phase = if (declared) .capture else .learn;
-                self.launch_route = .warmed;
-            }
-        }
-        fn logLearnedWorkspace(plan: *const @import("../../execution/stream_workspace.zig").Plan, rows: usize) void {
-            var bins: [24]struct { bytes: u32 = 0, scratch: bool = false, count: usize = 0 } = @splat(.{});
-            var used: usize = 0;
-            var omitted: usize = 0;
-            for (plan.events[0..plan.event_count]) |event| {
-                if (!event.allocate) continue;
-                const bytes = plan.allocations[event.slot].bytes;
-                for (bins[0..used]) |*bin| {
-                    if (bin.bytes != bytes or bin.scratch != event.operation_scratch) continue;
-                    bin.count += 1;
-                    break;
-                } else if (used < bins.len) {
-                    bins[used] = .{ .bytes = bytes, .scratch = event.operation_scratch, .count = 1 };
-                    used += 1;
-                } else {
-                    omitted += 1;
-                }
-            }
-            std.log.info("CUDA decoder learned workspace rows={d} allocations={d} events={d} peak_bytes={d} omitted_allocations={d}", .{
-                rows, plan.count, plan.event_count, plan.peak, omitted,
-            });
-            for (bins[0..used]) |bin|
-                std.log.info("CUDA decoder learned allocation rows={d} bytes={d} operation_scratch={} count={d}", .{ rows, bin.bytes, bin.scratch, bin.count });
-        }
-        pub fn read(self: *@This(), burst_value: *LightOnTokenBurst, first: []u32, second: []u32) !void {
-            const owner = &self.compute.bounded_decode_graph;
-            if (first.len != owner.rows or second.len != owner.rows) return error.InvalidShape;
-            var host: [@import("bounded_decode_graph.zig").StorageLayout.max_readback_words]u32 = undefined;
-            const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
-            const source = layout.readback(owner.metadata);
-            const readback_words = host[0 .. source.len / @sizeOf(u32)];
-            const readback_start = if (self.profile) platform.time.monotonicNs() else 0;
-            const readback_backing = try copyBoundedGraphReceipt(
-                self.compute,
-                source,
-                std.mem.sliceAsBytes(readback_words),
-                &burst_value.drained,
-            );
-            if (owner.scalar_partition != null) {
-                try layout.publishScalarReadback(readback_words, owner.next_positions[0..3], &owner.progress, &owner.next_scalar_tokens, first, second);
-            } else try layout.publishReadback(readback_words, owner.next_positions[0 .. owner.rows * 3], &owner.progress, first, second);
-            @memcpy(owner.last_tokens[0..second.len], second);
-            owner.input_receipt_valid = true;
-            const readback_host_ns = if (self.profile) platform.time.monotonicNs() -| readback_start else 0;
-            const rebound = self.inputs_rebound and self.launch_route == .replayed;
-            if (rebound and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                std.debug.print("LIGHTONOCR3 cuda_model_graph_rebound_replay_rows={d}\n", .{owner.rows});
-
-            if (self.log_profile) if (self.launch_route) |route| {
-                if (route == .learned) if (owner.plan) |plan| logLearnedWorkspace(plan, owner.rows);
-                std.log.info("CUDA decoder burst rows={d} route={s} submit_host_ns={d} capture_instantiate_host_ns={d} readback_host_ns={d} epoch={d}", .{
-                    owner.rows, @tagName(route), self.submit_host_ns, self.capture_instantiate_host_ns, readback_host_ns, owner.epoch_id,
-                });
-            };
-            if (observation.kernelObservationActive()) if (self.launch_route) |route| {
-                const arena = switch (route) {
-                    .recorded_and_launched, .replayed => owner.admitted_arena_layout.?,
-                    else => null,
-                };
-                const planned = switch (route) {
-                    .learned => owner.arenaLayout() catch null,
-                    // A warm burst can prove an empty declaration before
-                    // capture admission binds the corresponding arena.
-                    .warmed => if (owner.phase == .capture) owner.arenaLayout() catch null else null,
-                    else => arena,
-                };
-                observation.cudaDecoderWorkspace(.{
-                    .route = route,
-                    .rebound_bursts = @intFromBool(rebound),
-                    .submit_host_ns = self.submit_host_ns,
-                    .capture_instantiate_host_ns = self.capture_instantiate_host_ns,
-                    .readback_host_ns = readback_host_ns,
-                    .plan_origin = if (planned != null) owner.plan.?.origin else null,
-                    .planned_events = if (planned) |value| value.events else 0,
-                    .planned_scratch_bytes = if (planned) |value| value.bytes else 0,
-                    .bound_scratch_bytes = if (arena != null) owner.arena.len else 0,
-                    .metadata_bytes = layout.metadata_bytes - layout.layerWorkspaceBytes(),
-                    .shared_layer_workspace_bytes = layout.layerWorkspaceBytes(),
-                    .attention_scratch_bytes = if (layout.attention_workspace) |span| span.bytes else 0,
-                    .recurrent_scratch_bytes = owner.bound_recurrent_scratch_bytes,
-                    .recurrent_page_table_bytes = if (layout.recurrent_page_table) |span| span.bytes else 0,
-                    .attention_page_table_bytes = if (layout.attention_page_tables) |span| span.bytes else 0,
-                    .declared_attention_output_bytes = if (layout.attention_output) |span| span.bytes else 0,
-                    .declared_recurrent_joined_projection_bytes = if (layout.recurrent_projection_joined) |span| span.bytes else 0,
-                    .bound_recurrent_joined_projection_bytes = owner.bound_recurrent_joined_projection_bytes,
-                    .attention_gates_in_place = owner.attention_gates_in_place,
-                    .declared_recurrent_output_bytes = if (layout.recurrent_output) |span| span.bytes else 0,
-                    .declared_ffn_scratch_bytes = if (layout.ffn_workspace) |span| span.bytes else 0,
-                    .declared_ffn_output_bank_bytes = if (layout.ffn_outputs) |span| span.bytes else 0,
-                    .gate_up_bindings = owner.gate_up_bindings,
-                    .declared_gate_up_scratch_bytes = if (layout.gate_up_workspace) |span| span.bytes else 0,
-                    .declared_gate_up_output_bytes = if (layout.gate_up_output) |span| span.bytes else 0,
-                    .declared_projection_staging_bytes = if (layout.projection_staging) |span| span.bytes else 0,
-                    .declared_attention_residual_bytes = if (layout.attention_residual) |span| span.bytes else 0,
-                    .declared_attention_inputs_bytes = if (layout.attention_inputs) |span| span.bytes else 0,
-                    .declared_attention_projection_bytes = layout.attention_projection_bytes,
-                    .declared_norm_weight_bytes = if (layout.norm_weight_workspace) |span| span.bytes else 0,
-                    .declared_layer_norm_bytes = if (layout.layer_norm) |span| span.bytes else 0,
-                    .declared_layer_norm_mirror_bytes = if (layout.layer_norm_mirror) |span| span.bytes else 0,
-                    .declared_final_norm_mirror_bytes = if (layout.final_norm_mirror) |span| span.bytes else 0,
-                    .declared_final_norm_mirror_offset = if (layout.final_norm_mirror) |span| span.offset - (layout.metadata_bytes - layout.layerWorkspaceBytes()) else 0,
-                    .head_bytes = layout.head_bytes,
-                    .shared_head_scratch_bytes = if (layout.shared_head_workspace) |span| span.bytes else 0,
-                    .head_packet_rows = layout.headPacketRows(owner.rows, owner.vocab),
-                    .head_in_stream_arena = layout.head_bytes == 0 and layout.shared_head_workspace == null and layout.fused_head_workspace == null and arena != null,
-                    .fused_head_scratch_bytes = if (layout.fused_head_workspace) |span| span.bytes else 0,
-                    .readback_bytes = source.len,
-                    .readback_backing = readback_backing,
-                    .rows = owner.rows,
-                });
-            };
-        }
-        pub fn noteKvTokens(self: *@This(), storage: *kv_storage_runtime.KvStorageRuntime, max_tokens: usize, attention_layers: []const usize) void {
-            const hook = storage.device_write_hook orelse return;
-            if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return;
-            const device: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
-            if (device.compute != self.compute) return;
-            const owner = &self.compute.bounded_decode_graph;
-            if (owner.scalar_partition != null) {
-                // Record the same physical mutation versions as the ordinary
-                // suffix hook when replay bypasses its two host invocations.
-                if (self.launch_route != .replayed) return;
-                std.debug.assert(attention_layers.len == owner.attention_layers);
-                device.revision += 2 * attention_layers.len;
-                // Only the F16 slots bound by this recipe were written. The
-                // public reader supports both compact and original layer IDs.
-                for (attention_layers) |index| {
-                    const key = CudaKvDeviceStorage.key(0, index) catch unreachable;
-                    const layer = device.layers.getPtr(key) orelse unreachable;
-                    layer.token_count = @max(layer.token_count, max_tokens);
-                }
-                return;
-            }
-            var it = device.layers.iterator();
-            while (it.next()) |entry| entry.value_ptr.token_count = @max(entry.value_ptr.token_count, max_tokens);
-        }
-    };
-    pub const GraphPhaseDecision = enum { ready, outside, unsupported };
     pub fn beginRequestWithCleanup(cb: *const ops.ComputeBackend, current: CacheCleanup) !void {
         if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReaderEpochBackend;
         try beginRequestUsing(cb.ptr, current);
-    }
-    pub const GraphRetirement = @import("../../execution/runtime_observation.zig").CudaDecoderRetirements.Reason;
-
-    pub fn invalidateLightOnDecodeGraphWithCleanup(cb: *const ops.ComputeBackend, current: CacheCleanup, reason: GraphRetirement) !void {
-        return invalidateLightOnDecodeGraphMatching(cb, current, reason, null);
-    }
-
-    pub fn invalidateLightOnDecodeGraphMatching(cb: *const ops.ComputeBackend, current: CacheCleanup, reason: GraphRetirement, dependency: ?@import("bounded_decode_graph.zig").Module.Dependency) !void {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReaderEpochBackend;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (!self.lighton.decode_graph_enabled and self.bounded_decode_graph.metadata.ptr == 0 and self.bounded_decode_graph.arena.ptr == 0 and self.bounded_decode_graph.head.ptr == 0 and self.bounded_decode_graph.graph == null and self.bounded_decode_graph.pending_graph == null) return;
-        if (current.outside_execution) {
-            if (current.boundary != null or current.operation != null) return error.ConflictingCleanupAuthority;
-            var local = try @import("../../execution/cleanup_owner.zig").Owner.beginOutsideCleanup();
-            defer local.finishAfterUnlock();
-            const scoped: CacheCleanup = .{ .boundary = try local.outsideCleanupEpoch() };
-            return invalidateLightOnDecodeGraphMatching(cb, scoped, reason, dependency);
-        }
-        if (!self.bounded_decode_graph.mutex.tryLock()) return error.ReaderEpochBackendBusy;
-        defer self.bounded_decode_graph.mutex.unlock();
-        const owner = &self.bounded_decode_graph;
-        if (!owner.retirementPending() or !owner.references(dependency)) return;
-        if (dependency == null and (reason == .foreground_vision or reason == .mixed_prefill) and
-            owner.canSuspendForForeground() and
-            (owner.rebind_required or platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_REBIND")))
-        {
-            try self.suspendBoundedGraph(current);
-            return;
-        }
-
-        if (dependency) |binding| {
-            if (platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_REBIND") and
-                try self.suspendBoundedGraphBinding(current, binding)) return;
-        }
-        try self.retireCapturedGraph(current, reason);
     }
     /// Ordinary F32 projection outputs use the same tracked stream and
     /// temporary-buffer retirement as existing borrowed row-copy callers.
@@ -3671,249 +2890,16 @@ pub const CudaCompute = struct {
         return !try self.ctx.streamCaptureActive();
     }
 
-    pub fn supportsBoundedDecodeGraphRows(rows: usize) bool {
-        return @import("bounded_decode_graph.zig").supportsRows(rows, platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL128"));
-    }
-
-    fn scalarGraphDescriptorMatches(cb: *const ops.ComputeBackend, descriptor: @import("bounded_decode_graph.zig").Descriptor) bool {
-        if (descriptor.rows != 1 or descriptor.attention_tokens.len != 1) return false;
-        const geometry = descriptor.attention_geometry orelse return false;
-        const first = lightOnScalarGraphPartition(cb, geometry.heads, geometry.kv_heads, geometry.dim, descriptor.attention_tokens[0]) orelse return false;
-        const last = lightOnScalarGraphPartition(cb, geometry.heads, geometry.kv_heads, geometry.dim, descriptor.future_tokens) orelse return false;
-        return std.meta.eql(first, last) and std.meta.eql(first, descriptor.scalar_partition.?);
-    }
-
-    fn decoderGateUpMode(self: *const CudaCompute) ?@import("dense_ffn_workspace.zig").GateUp {
-        if ((!self.lighton.fused_ffn and !self.lighton.ffn_bf16_inputs) or self.lazy_host_store != null or
-            !lightOnDevice(self).portableKernels() or !cudaCublasLtEnabled() or self.cublaslt == null) return null;
-        if (!self.lighton.fused_ffn) return .separate_bf16;
-        return if (self.lighton.ffn_bf16_inputs) .joined_bf16 else .joined_f32;
-    }
-
-    pub fn inspectCapturedGraphPhase(cb: *const ops.ComputeBackend, phase: *@import("bounded_decode_graph.zig").GraphPhase, current: CacheCleanup) !GraphPhaseDecision {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReaderEpochBackend;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const descriptor = phase.descriptor;
-        if (phase.cold != null or phase.bound) return error.InvalidPreparedCacheState;
-        if (current.outside_execution or current.boundary == null or try current.boundary.?.isSealed()) return error.MissingCurrentCleanupEpoch;
-        if (!lightOnDecodeGraphEnabled(cb) or (if (descriptor.scalar_partition != null) !scalarGraphDescriptorMatches(cb, descriptor) else !supportsBoundedDecodeGraphRows(descriptor.rows)) or
-            descriptor.future_tokens == 0 or descriptor.future_tokens > @import("paged_attention_bf16.zig").max_native_context_tokens or
-            (descriptor.hidden != 1024 and descriptor.hidden != 2560) or (descriptor.rows > @import("gated_delta.zig").max_packet_rows and !self.lighton.ragged_recurrent_enabled)) return .unsupported;
-        if (self.execution_scope != null) return .unsupported;
-        const gate_up = if (gateUpGeometry(descriptor.hidden, descriptor.ffn_intermediate)) self.decoderGateUpMode() else null;
-        if (!self.lighton.ffn_block_enabled and gate_up == null) return .unsupported;
-        phase.prepareWorkspace(.{
-            .attention_chunk128 = self.lighton.attention_chunk128,
-            .recurrent_scratch = !self.lighton.fused_gdn_decode_enabled or self.ctx.info.compute_major < 8,
-            .gate_up = gate_up,
-            .compact_ffn = if (lightOnFfnBlockEnabled(cb) and lightOnDevice(self).portableKernels() and !self.lighton.bf16_decode_outputs) self.lighton.bf16_projection_outputs else null,
-            .projection_staging = cudaCublasLtEnabled() and self.cublaslt != null and self.ctx.info.compute_major >= 8,
-            .layer_norm = true,
-            .adjust_norm_weights = descriptor.norm_weight_offset != 0 and !self.lighton.norm_weight_cache_enabled,
-            .fused_attention_inputs = lightOnProjectionResidualEnabled(cb),
-            .fused_recurrent_projections = if (descriptor.recurrent_projection_widths) |widths|
-                lightOnProjectionFusionEnabled(cb) and self.lazy_host_store == null and lightOnDevice(self).portableKernels() and
-                    inputProjectionGeometry(descriptor.hidden, widths[0], widths[1], widths[2]) and widths[2] == widths[3] and
-                    cudaCublasLtEnabled() and self.cublaslt != null
-            else
-                false,
-            .final_norm_mirror = false,
-        }) catch |err| switch (err) {
-            error.InvalidShape, error.Overflow => return .unsupported,
-        };
-        phase.insufficient_replay_horizon = false;
-        phase.vendor_workspace = self.currentGraphVendorWorkspace() orelse return .unsupported;
-        const owner = &self.bounded_decode_graph;
-        if (!owner.mutex.tryLock()) return error.ReaderEpochBackendBusy;
-        defer owner.mutex.unlock();
-        if (owner.disabled_epoch == descriptor.epoch) return .unsupported;
-        phase.expected_compute = @intFromPtr(self);
-        phase.admission = self.ctx.video_cache_budget.admission;
-        phase.old = owner.snapshot();
-        const matches_owner = phase.matchesOwner(owner);
-        const can_rebind = !matches_owner and phase.canRebind(owner);
-        const next_phase: @import("bounded_decode_graph.zig").Phase = if (matches_owner or can_rebind) owner.phase else .warm;
-        if (next_phase == .disabled) return .unsupported;
-        if (!next_phase.canReachReplay(descriptor.minimum_remaining_tokens)) {
-            phase.insufficient_replay_horizon = true;
-            return .unsupported;
-        }
-        if (!matches_owner and !can_rebind) {
-            if (try self.ctx.streamCaptureActive()) return .unsupported;
-            if (owner.resets_logged < 12 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
-                var mismatch: usize = 0;
-                while (mismatch < @min(owner.key.len, descriptor.key.len) and owner.key[mismatch] == descriptor.key[mismatch]) : (mismatch += 1) {}
-                const positions_equal = descriptor.positions.len == owner.rows * 3 and
-                    std.mem.eql(u32, owner.next_positions[0 .. owner.rows * 3], descriptor.positions);
-                std.debug.print("LIGHTONOCR3 cuda_model_graph_reset phase={s} old_epoch={d} epoch={d} old_rows={d} rows={d} old_words={d} words={d} first_word={d} positions_equal={d} invalidations={d} progress={d}\n", .{
-                    @tagName(owner.phase), owner.epoch_id,     descriptor.epoch, owner.rows,                    descriptor.rows,
-                    owner.key.len,         descriptor.key.len, mismatch,         @intFromBool(positions_equal), owner.invalidations,
-                    owner.progress,
-                });
-                owner.resets_logged += 1;
-            }
-            // Exact invalid graph dies under the ACTUAL B before outside
-            // reservation, so its quota returns when this caller parks.
-            try self.retireCapturedGraph(current, .binding_changed);
-            phase.old = owner.snapshot();
-            phase.mode = .storage;
-            return .outside;
-        }
-        if (owner.phase == .capture and owner.admitted_arena_layout == null) {
-            if (try self.ctx.streamCaptureActive()) return .unsupported;
-            const layout = try owner.arenaLayout();
-            if (layout.bytes != 0) {
-                phase.mode = .arena;
-                return .outside;
-            }
-        }
-        phase.mode = .none;
-        return .ready;
-    }
-    /// Reader restored its SAME graph/workspace under actual owner lanes.
-    /// Revalidate the full concrete snapshot and policy, never a weak hash.
-    pub fn bindCapturedGraphPhase(cb: *const ops.ComputeBackend, phase: *@import("bounded_decode_graph.zig").GraphPhase, current: CacheCleanup) !void {
-        if (!acceptsPhysicalImplementation(cb.vtable) or @intFromPtr(cb.ptr) != phase.expected_compute) return error.UnsupportedReaderEpochBackend;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (current.outside_execution or current.boundary == null or try current.boundary.?.isSealed()) return error.MissingCurrentCleanupEpoch;
-        if (self.execution_scope != null or try self.ctx.streamCaptureActive()) return error.ReaderEpochBackendBusy;
-        const vendor = self.currentGraphVendorWorkspace() orelse return error.PreparedCachePlanChanged;
-        if (!std.meta.eql(vendor, phase.vendor_workspace)) return error.PreparedCachePlanChanged;
-        if (!sameCacheAdmission(self.ctx.video_cache_budget.admission, phase.admission)) return error.PreparedCachePlanChanged;
-        const owner = &self.bounded_decode_graph;
-        if (!owner.mutex.tryLock()) return error.ReaderEpochBackendBusy;
-        defer owner.mutex.unlock();
-        if (!std.meta.eql(owner.snapshot(), phase.old)) return error.PreparedCachePlanChanged;
-        if (phase.mode == .arena and !phase.matchesOwner(owner)) return error.PreparedCachePlanChanged;
-        try phase.bind(current);
-    }
-    fn suspendBoundedGraphBinding(self: *CudaCompute, current: CacheCleanup, dependency: @import("bounded_decode_graph.zig").Module.Dependency) !bool {
-        const owner = &self.bounded_decode_graph;
-        if (!owner.canSuspendBinding(dependency)) return false;
-        try self.suspendBoundedGraph(current);
-        return true;
-    }
-
-    fn suspendBoundedGraph(self: *CudaCompute, current: CacheCleanup) !void {
-        const owner = &self.bounded_decode_graph;
-        try owner.validateCleanup(current);
-        if (!owner.rebind_required) {
-            // Drain the recorded bindings before foreground work or row
-            // retirement can change the physical state they describe.
-            try self.ctx.synchronize();
-            owner.rebind_required = true;
-        }
-    }
-
-    fn retireCapturedGraph(self: *CudaCompute, current: CacheCleanup, reason: GraphRetirement) !void {
-        const observation = @import("../../execution/runtime_observation.zig");
-        const owner = &self.bounded_decode_graph;
-        const phase = owner.phase;
-        const epoch = owner.epoch_id;
-        const rows = owner.rows;
-        const progress = owner.progress;
-        const recorded = owner.graph != null;
-        try self.clearCapturedGraphWithCleanup(current);
-        if (rows == 0) return;
-        if (observation.kernelObservationActive()) observation.cudaDecoderRetired(.{
-            .reason = reason,
-            .stage = if (phase == .disabled) .unavailable else if (!recorded) .before_recording else if (progress <= 2) .before_replay else .after_replay,
-            .rows = rows,
-        });
-        if (phase != .disabled and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_model_graph_retired reason={s} phase={s} epoch={d} rows={d} progress={d}\n", .{
-                @tagName(reason), @tagName(phase), epoch, rows, progress,
-            });
+    fn currentGraphVendorWorkspace(self: *const CudaCompute) ?buffer_mod.DeviceBuffer {
+        const bytes = self.runtime_policy.workspace_bytes;
+        if (bytes == 0) return .{};
+        const backing = self.cublaslt_workspace_scratch.buffer;
+        _ = buffer_mod.validateRegion(backing, bytes, buffer_mod.DeviceBuffer.allocation_alignment) catch return null;
+        return backing.borrowRange(0, bytes) catch null;
     }
 
     pub fn clearCapturedGraphWithCleanup(self: *CudaCompute, current: CacheCleanup) !void {
-        try self.bounded_decode_graph.clearWithCleanup(&self.ctx, current);
         if (self.captured_cache_roots) |roots| roots.releaseRoots(self, current);
-    }
-
-    pub fn beginBoundedDecodeGraph(cb: *const ops.ComputeBackend, current: CacheCleanup, graph_phase: *@import("bounded_decode_graph.zig").GraphPhase, expected: @import("bounded_decode_graph.zig").Descriptor) !?BoundedDecodeClaim {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReaderEpochBackend;
-        if (current.outside_execution or current.boundary == null or try current.boundary.?.isSealed()) return error.MissingCurrentCleanupEpoch;
-        const epoch = expected.epoch;
-        const key = expected.key;
-        const positions = expected.positions;
-        const rows = expected.rows;
-        const hidden = expected.hidden;
-        const vocab = expected.vocab;
-        const future_tokens = expected.future_tokens;
-        if (!lightOnDecodeGraphEnabled(cb) or epoch == 0 or (if (expected.scalar_partition != null) !scalarGraphDescriptorMatches(cb, expected) else !supportsBoundedDecodeGraphRows(rows)) or vocab == 0 or future_tokens == 0 or future_tokens > @import("paged_attention_bf16.zig").max_native_context_tokens or positions.len != rows * 3 or (hidden != 1024 and hidden != 2560)) return null;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (rows > @import("gated_delta.zig").max_packet_rows and !self.lighton.ragged_recurrent_enabled) return null;
-        if (self.execution_scope != null or try self.ctx.streamCaptureActive()) return null;
-        const vendor = self.currentGraphVendorWorkspace() orelse return error.PreparedCachePlanChanged;
-        if (!std.meta.eql(vendor, graph_phase.vendor_workspace)) return error.PreparedCachePlanChanged;
-        const descriptor = graph_phase.descriptor;
-        if (graph_phase.expected_compute != @intFromPtr(self) or descriptor.epoch != epoch or descriptor.rows != rows or descriptor.hidden != hidden or descriptor.vocab != vocab or descriptor.future_tokens != future_tokens or descriptor.minimum_remaining_tokens != expected.minimum_remaining_tokens or !std.meta.eql(descriptor.scalar_partition, expected.scalar_partition) or descriptor.attention_first_rows != expected.attention_first_rows or descriptor.recurrent_page_key_start != expected.recurrent_page_key_start or descriptor.attention_page_key_start != expected.attention_page_key_start or descriptor.reserve_rebind_key != expected.reserve_rebind_key or descriptor.attention_page_size != expected.attention_page_size or !std.mem.eql(u32, descriptor.attention_tokens, expected.attention_tokens) or !std.meta.eql(descriptor.attention_geometry, expected.attention_geometry) or !std.meta.eql(descriptor.recurrent_heads, expected.recurrent_heads) or !std.meta.eql(descriptor.recurrent_projection_widths, expected.recurrent_projection_widths) or descriptor.attention_layers != expected.attention_layers or descriptor.recurrent_layers != expected.recurrent_layers or descriptor.ffn_intermediate != expected.ffn_intermediate or descriptor.attention_q_gate != expected.attention_q_gate or descriptor.norm_weight_offset != expected.norm_weight_offset or !std.meta.eql(descriptor.head_storage, expected.head_storage) or !std.mem.eql(u64, descriptor.key, key) or !std.mem.eql(u32, descriptor.positions, positions) or !std.mem.eql(u64, descriptor.sequences, expected.sequences)) return error.PreparedCachePlanChanged;
-        const owner = &self.bounded_decode_graph;
-        while (!owner.mutex.tryLock()) std.atomic.spinLoopHint();
-        var claimed = false;
-        defer if (!claimed) owner.mutex.unlock();
-        if (owner.disabled_epoch == epoch) return null;
-        const rebind = graph_phase.canRebind(owner);
-        // Restaging the same cohort after foreground work is a refresh.
-        // The replacement receipt requires a different sequence binding.
-        const cohort_rebound = rebind and !std.mem.eql(u64, owner.sequences[0..owner.sequence_count], descriptor.sequences);
-        if (!graph_phase.matchesOwner(owner) and !rebind) {
-            owner.resetPrepared(&self.ctx, graph_phase) catch |err| switch (err) {
-                error.CudaMemoryLimitExceeded => {
-                    owner.admission_denials += 1;
-                    return null;
-                },
-                else => return err,
-            };
-        }
-        if (owner.phase == .disabled) return null;
-        if (owner.phase == .capture) {
-            owner.reserveArenaPrepared(&self.ctx, graph_phase) catch |err| switch (err) {
-                error.CudaMemoryLimitExceeded => {
-                    owner.admission_denials += 1;
-                    owner.phase = .disabled;
-                    return null;
-                },
-                else => return err,
-            };
-        }
-        const head_destination = try owner.bindExecutionStorage();
-        const capture_scope = if (owner.phase == .capture) try owner.bindArena() else null;
-        if (!rebind and !owner.recurrent_page_table_staged and descriptor.recurrent_page_key_start != null) {
-            try self.stageBoundedRecurrentPages(descriptor);
-            owner.recurrent_page_table_staged = true;
-        }
-        if (self.captured_cache_roots) |roots| try roots.beginGeneration(self, current);
-        try self.lighton.attention.init(&self.ctx);
-        if (owner.phase == .warm and (try self.boundedSelectionStaging()) != null)
-            try self.row_selection_stats.init(&self.ctx);
-        if (owner.phase == .warm and owner.storage_layout.?.fused_head_workspace != null)
-            _ = try self.lighton.head.prepare(&self.ctx, owner.rows, owner.hidden);
-        if (rebind) try self.rebindBoundedGraphInputs(graph_phase) else if (owner.phase != .replay) try self.resetBoundedGraphInputs(descriptor);
-
-        // Ensure the owned cohort can retain its warmed plans. Prefill shape
-        // diversity may exhaust the cache between otherwise valid epochs.
-        if (owner.phase == .warm) if (self.cublaslt) |*blas| {
-            _ = try blas.reserveTensorCorePlanSlots(&self.ctx, 64);
-        };
-        claimed = true;
-        return .{
-            .compute = self,
-            .head_destination = head_destination,
-            .capture_scope = capture_scope,
-            .inputs_rebound = cohort_rebound,
-        };
-    }
-
-    fn boundedSelectionStaging(self: *CudaCompute) !?buffer_mod.DeviceBuffer {
-        const owner = &self.bounded_decode_graph;
-        const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
-        if (layout.fused_head_workspace != null) return null;
-        const shape = self.wideRowSelection(owner.rows, owner.vocab, 0) orelse return null;
-        const staging = layout.projection_staging orelse return null;
-        if (staging.bytes < shape.bytes()) return null;
-        return owner.bindProjectionStaging(shape.bytes());
     }
 
     pub fn lightOnCudaBurstStats(cb: *const ops.ComputeBackend) [5]u64 {
@@ -3928,7 +2914,7 @@ pub const CudaCompute = struct {
         if (!acceptsPhysicalImplementation(cb.vtable)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.capability_profile != .lightonocr3 or self.resident_training_cache or self.lazy_host_store != null) return null;
-        if ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self)) return null;
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
         return self;
     }
 
@@ -3944,11 +2930,15 @@ pub const CudaCompute = struct {
         if (comptime !cuda_enabled) return false;
         const self = denseDecoderCompute(cb) orelse return false;
         const config = storage.storage.config;
-        if (!self.supportsVerifiedGreedyPair() or self.bounded_decode_graph.active or
+        if (!self.supportsVerifiedGreedyPair() or
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+            config.backend != .cuda or config.dtype != .f16 or
             config.page_size_tokens != 16 or config.num_kv_heads != 2 or config.head_dim != 256 or
             !config.usesDefaultValueWidths()) return false;
-        const owner = lightOnGraphKvBacking(cb, storage) orelse return false;
+        const hook = storage.device_write_hook orelse return false;
+        if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return false;
+        const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
+        if (owner.compute != self or owner.dtype != .f16) return false;
         return owner.match_binding == null and
             owner.prepared_storage_ptr == storage.storage.ptr and owner.prepared_storage_vtable == @as(*const anyopaque, @ptrCast(storage.storage.vtable));
     }
@@ -4247,7 +3237,7 @@ pub const CudaCompute = struct {
             if (!acceptsPhysicalImplementation(cb.vtable) or cb.ptr != self.backend.ptr) return error.ForeignDenseFfnReceiver;
             const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
             if (!self.layout.matches(request.rows, request.hidden, request.intermediate, compute.runtime_policy.workspace_bytes)) return null;
-            if (compute.shared_operation_owner != null or compute.execution_scope != null or compute.bounded_decode_graph.active or compute.debug_cuda_graph_capture_active or compute.ctx.debug_graph_capture_active or compute.lighton.bf16_decode_outputs or compute.lighton.bf16_projection_outputs or compute.cublaslt_bf16_tuning_profile != .off) return null;
+            if (compute.shared_operation_owner != null or compute.execution_scope != null or compute.debug_cuda_graph_capture_active or compute.ctx.debug_graph_capture_active or compute.lighton.bf16_decode_outputs or compute.lighton.bf16_projection_outputs or compute.cublaslt_bf16_tuning_profile != .off) return null;
             try self.validateReceiver();
             try self.validateCleanup(current);
             if (current.operation != null) _ = try current.operationFor(cb);
@@ -4384,8 +3374,7 @@ pub const CudaCompute = struct {
             return try program.publish(slot);
         };
         const layout = try DenseFfnProgram.Layout.init(rows, hidden, intermediate, 0);
-        const assigned = if (self.bounded_decode_graph.active) try self.bounded_decode_graph.bindFfnScratch(layout) else null;
-        return try runDenseFfnWithScratch(self, request, input, norm, weights, layout, assigned);
+        return try runDenseFfnWithScratch(self, request, input, norm, weights, layout);
     }
 
     /// Interpolate the resident learned-position table directly into patch
@@ -4505,24 +3494,8 @@ pub const CudaCompute = struct {
     }
 
     pub fn recurrentLayerOutput(self: *CudaCompute, rows: usize, width: usize, inputs: [4]CT) !CT {
-        if (!self.bounded_decode_graph.active)
-            return (try allocUninitF32ShapeOp(self, &.{ @intCast(rows), @intCast(width) })).?;
-        // Both bounded recurrent forms immediately project this result into
-        // independent hidden storage. The next layer may then reuse the span.
-        const destination = try self.bounded_decode_graph.bindLayerOutput(.recurrent, rows, width);
-        for (inputs) |input| {
-            const source = tensorFromCt(input).buffer;
-            if (kernel_geometry.byteRangesOverlap(destination.ptr, destination.len, source.ptr, source.len)) return error.InvalidAssignedAlias;
-        }
-        return graphLayerOutputTensor(self, destination, rows, width);
-    }
-
-    fn graphLayerOutputTensor(self: *CudaCompute, destination: buffer_mod.DeviceBuffer, rows: usize, width: usize) !CT {
-        const shape = try allocShape2(self.allocator, rows, width);
-        errdefer self.allocator.free(shape);
-        const result = try createTensor(self, destination, shape, try checkedMul(rows, width));
-        tensorFromCt(result).owns_buffer = false;
-        return result;
+        _ = inputs;
+        return (try allocUninitF32ShapeOp(self, &.{ @intCast(rows), @intCast(width) })).?;
     }
 
     /// A reader claim retains every bound page until the host has verified the
@@ -4610,7 +3583,7 @@ pub const CudaCompute = struct {
             !@import("gated_delta.zig").packetGeometrySupported(16, value_heads, 128, 128, 4)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or !self.lighton.fused_gdn_decode_enabled or
-            self.bounded_decode_graph.active or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.execution_scope != null) return null;
+            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.execution_scope != null) return null;
         const pages = try checkedMul(rows, recurrent_layers);
         const page_record_bytes = try @import("gated_delta.zig").verifiedRecordBytes(1, value_heads);
         const bytes = try checkedMul(pages, page_record_bytes);
@@ -4991,7 +3964,6 @@ pub const CudaCompute = struct {
     audio_plans: @import("audio_execution_plan.zig").Cache = .{},
     audio_execution_active: bool = false,
     execution_scope: ?*@import("../../execution/stream_workspace.zig").Scope = null,
-    bounded_decode_graph: @import("bounded_decode_graph.zig").Module = .{},
     captured_cache_roots: ?*CapturedCacheRoots = null,
 
     audio_arena_executes: u64 = 0,
@@ -5482,7 +4454,6 @@ pub const CudaCompute = struct {
             var auxiliary_quotas = try self.detachAuxiliaryCacheData(current);
             for (&auxiliary_quotas) |*quota| try quota.releaseAfterSdkDeath(current);
             try self.clearCapturedGraphWithCleanup(current);
-            self.bounded_decode_graph.epoch_id = 0;
             try self.embedding_gemma2.execution.clearWithCleanup(self.allocator, &self.ctx, current);
             try self.embedding_gemma2.resize.clearWithCleanup(&self.ctx, current);
             try self.clearEmbeddingGemma2ConstantsWithCleanup(false, current);
@@ -7033,7 +6004,7 @@ pub const CudaCompute = struct {
         };
         if (profile == .embedding_gemma2 or self.lighton.norm_weight_cache_enabled)
             try self.embedding_gemma2.constants.ensureTotalCapacity(allocator, @import("../../models/embedding_gemma2_weight_cache.zig").prepared_max_entries);
-        if (profile == .lightonocr3) std.log.info("lighton_cuda_policy compute={d}.{d} driver={d} automatic={} graph={s} specialized_kernels={}", .{ ctx.info.compute_major, ctx.info.compute_minor, ctx.info.driver_version, lighton_auto, @tagName(self.lightOnGraphDecision()), lighton_device.specializedKernels() });
+        if (profile == .lightonocr3) std.log.info("lighton_cuda_policy compute={d}.{d} driver={d} automatic={} specialized_kernels={}", .{ ctx.info.compute_major, ctx.info.compute_minor, ctx.info.driver_version, lighton_auto, lighton_device.specializedKernels() });
     }
 
     pub fn initInPlace(self: *CudaCompute, allocator: std.mem.Allocator) !void {
@@ -7053,7 +6024,6 @@ pub const CudaCompute = struct {
         while (projection_quotas.next()) |value| try value.quota.validateCleanup(current);
         var pair_quotas = self.lighton.gate_up_cache.valueIterator();
         while (pair_quotas.next()) |value| try value.quota.validateCleanup(current);
-        try self.bounded_decode_graph.validateCleanup(current);
         try self.audio_plans.validateCleanup(current);
         try self.embedding_gemma2.resize.validateCleanup(current);
         try self.embedding_gemma2.execution.validateCleanup(current);
@@ -7236,9 +6206,7 @@ pub const CudaCompute = struct {
             std.debug.print("OCR_CUDA temp_scan_diagnostic_interval=1024 alloc_ops={d} alloc_samples={d} alloc_cpu_samples={d} alloc_cpu_ns={d} alloc_wall_ns={d} alloc_entries={d} release_ops={d} release_samples={d} release_cpu_samples={d} release_cpu_ns={d} release_wall_ns={d} release_entries={d}\n", .{ search.operations, search.samples, search.cpu_samples, search.cpu_ns, search.wall_ns, search.entries, release.operations, release.samples, release.cpu_samples, release.cpu_ns, release.wall_ns, release.entries });
         }
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_model_graph_captures={d} cuda_model_graph_replays={d} cuda_model_graph_admission_denials={d} cuda_model_graph_wide_replays={d} cuda_model_graph_max_replay_rows={d} cuda_graph_input_receipt_reuses={d}\n", .{ self.bounded_decode_graph.captures, self.bounded_decode_graph.replays, self.bounded_decode_graph.admission_denials, self.bounded_decode_graph.wide_replays, self.bounded_decode_graph.max_replay_rows, self.bounded_decode_graph.input_receipt_reuses });
-        if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_model_graph_enabled={d} state_pool={d} lazy={d} training={d}\n", .{ @intFromBool(self.lighton.decode_graph_enabled), @intFromBool(self.lighton.state_pool_enabled), @intFromBool(self.lazy_host_store != null), @intFromBool(self.resident_training_cache) });
+            std.debug.print("LIGHTONOCR3 state_pool={d} lazy={d} training={d}\n", .{ @intFromBool(self.lighton.state_pool_enabled), @intFromBool(self.lazy_host_store != null), @intFromBool(self.resident_training_cache) });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d} cuda_projection_top1_k2560_calls={d}\n", .{ self.lighton.head.calls, self.lighton.head.k2560_calls });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -8038,7 +7006,7 @@ pub const CudaCompute = struct {
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.capability_profile != .gemma4 or self.resident_training_cache or self.training_blas != null or
             self.ctx.info.compute_major < 8 or self.execution_scope != null or self.audio_execution_active or self.cacheRetirementPending() or
-            self.bounded_decode_graph.active or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
+            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
         var hash = std.hash.Wyhash.init(0x6767617564696f);
         std.hash.autoHash(&hash, .{ self.gemma4.projector_precision, self.gemma4.projector_residual_terms, self.gemma4.projector_lossless_f16, self.gemma4.projector_cache_enabled, self.gemma4.e4b_sm89_qualified, self.gemma4.native_plan != null, cudaCublasLtEnabled(), false });
         return hash.final();
@@ -10105,7 +9073,6 @@ pub const CudaKvDeviceStorage = struct {
             const epoch = cleanup orelse @import("antfly_platform").inference_process_supervisor.restartWorker();
             if (epoch.isSealed() catch true) @import("antfly_platform").inference_process_supervisor.restartWorker();
             preparePersistentCudaBufferReallocationWithCleanup(self.compute, .{ .boundary = epoch }) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-            if (self.compute.lighton.decode_graph_enabled) self.compute.clearCapturedGraphWithCleanup(.{ .boundary = cleanup }) catch platform.inference_process_supervisor.restartWorker();
             self.compute.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         }
         self.drainRetiredGrowth(owned) catch platform.inference_process_supervisor.restartWorker();
@@ -10682,25 +9649,21 @@ pub const CudaKvDeviceStorage = struct {
     }
 
     fn prepareMutationWithCleanup(ctx: *anyopaque, implementation: *const anyopaque, sequence: ?kv_storage_runtime.SequenceId, current: CacheCleanup) !void {
+        _ = ctx;
+        _ = sequence;
+        _ = current;
         if (implementation != @as(*const anyopaque, @ptrCast(&hook_vtable))) return error.UnsupportedReaderEpochBackend;
-        const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
-        const backend = self.compute.computeBackend();
-        try invalidateCapturedGraphForMutation(self.compute, &backend, sequence, current);
     }
 
     fn releaseSequence(ctx: *anyopaque, sequence_id: kv_storage_runtime.SequenceId) void {
         const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
-        if (self.compute.lighton.decode_graph_enabled) self.compute.bounded_decode_graph.invalidateMatching(&self.compute.ctx, .{ .sequence = sequence_id });
         self.releaseSequenceStorage(sequence_id);
     }
 
     fn releaseSequenceWithCleanup(ctx: *anyopaque, sequence_id: kv_storage_runtime.SequenceId, current: CacheCleanup) !void {
+        _ = current;
         const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
-        const backend = self.compute.computeBackend();
-        if (current.boundary != null or current.outside_execution) {
-            try CudaCompute.invalidateLightOnDecodeGraphMatching(&backend, current, .page_state_cleanup, .{ .sequence = sequence_id });
-            self.releaseSequenceStorage(sequence_id);
-        } else releaseSequence(ctx, sequence_id);
+        self.releaseSequenceStorage(sequence_id);
     }
 
     fn releaseSequenceStorage(self: *CudaKvDeviceStorage, sequence_id: kv_storage_runtime.SequenceId) void {
@@ -10826,8 +9789,6 @@ pub const CudaKvDeviceStorage = struct {
             }
         }
         invalidateDebugFinalHiddenGraphWithCleanup(self.compute, request.cleanup);
-        const backend = self.compute.computeBackend();
-        try invalidateCapturedGraphForMutation(self.compute, &backend, null, request.cleanup);
         var attempted = false;
         errdefer if (attempted) self.compute.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         for (0..request.layers) |index| {
@@ -10926,7 +9887,6 @@ pub const CudaKvDeviceStorage = struct {
         errdefer if (attempted) self.compute.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         claim.attempted = true;
         try preparePersistentCudaBufferReallocationWithCleanup(self.compute, .{ .boundary = cleanup });
-        if (self.compute.lighton.decode_graph_enabled) try self.compute.clearCapturedGraphWithCleanup(.{ .boundary = cleanup });
         // Allocate the complete replacement before copying or publishing any
         // plane. Claims already cover all new allocations plus retained olds.
         for (plan.layers[0..plan.count], 0..) |layer, index| {
@@ -12094,7 +11054,6 @@ fn beginRequestUsing(ctx: *anyopaque, current: CacheCleanup) anyerror!void {
     // independent of sampling and response plumbing.
     if (self.ctx.debug_graph_capture_active) return error.InvalidCudaState;
     try self.clearCapturedGraphWithCleanup(current);
-    self.bounded_decode_graph.epoch_id = 0;
     try synchronizeAndDrainDeferredDeviceFrees(self);
     // Allocation paths may hold the temp-buffer mutex. They only request a
     // trim; retire idle program frames here after completion, outside those
@@ -13621,42 +12580,8 @@ pub fn copyFromDeviceTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer
 
 fn projectionActivationScratch(self: *CudaCompute, input: buffer_mod.DeviceBuffer, bytes: usize, ordinary: *scratch_mod.DeviceScratch) !buffer_mod.DeviceBuffer {
     if (self.projector_audio_execution and self.execution_scope != null) return allocOperationScratch(self, bytes);
-    if (!self.bounded_decode_graph.active) return ordinary.acquire(&self.ctx, bytes);
-    // The producer and GEMM consume this interval on the same stream. The
-    // next projection may borrow it for either 16-bit input representation.
-    const assigned = (try self.bounded_decode_graph.bindProjectionStaging(bytes)) orelse return error.InvalidExecutionPlan;
-    if (kernel_geometry.byteRangesOverlap(assigned.ptr, assigned.len, input.ptr, input.len)) return error.InvalidAssignedAlias;
-    return assigned;
-}
-
-test "bounded CUDA projection staging refuses missing or aliased backing before device allocation" {
-    const Graph = @import("bounded_decode_graph.zig");
-    var compute = metadataOnlyTestCompute();
-    compute.bounded_decode_graph = .{ .active = true, .rows = 2, .hidden = 1024 };
-    var phase: Graph.GraphPhase = undefined;
-    try phase.initInto(.{
-        .epoch = 1,
-        .key = &.{1},
-        .positions = &.{ 0, 0, 0, 0, 0, 0 },
-        .rows = 2,
-        .hidden = 1024,
-        .vocab = 256,
-        .future_tokens = 16,
-        .attention_layers = 0,
-        .recurrent_layers = 0,
-    });
-    compute.bounded_decode_graph.storage_layout = phase.storage_layout;
-    const input: buffer_mod.DeviceBuffer = .{ .ptr = 0x10000, .len = 8192 };
-    try std.testing.expectError(error.InvalidExecutionPlan, projectionActivationScratch(&compute, input, 4096, &compute.bf16_activation_scratch));
-    try phase.declareProjectionStaging();
-    compute.bounded_decode_graph.storage_layout = phase.storage_layout;
-    compute.bounded_decode_graph.metadata = .{ .ptr = 0x20000, .len = phase.storage_layout.metadata_bytes };
-    const bf16_stage = try projectionActivationScratch(&compute, input, 4096, &compute.bf16_activation_scratch);
-    const f16_stage = try projectionActivationScratch(&compute, input, 4096, &compute.f16_activation_scratch);
-    try std.testing.expectEqual(bf16_stage.ptr, f16_stage.ptr);
-    try std.testing.expectError(error.InvalidAssignedAlias, projectionActivationScratch(&compute, bf16_stage, 4096, &compute.f16_activation_scratch));
-    try std.testing.expectEqual(@as(u64, 0), compute.bf16_activation_scratch.buffer.ptr);
-    try std.testing.expectEqual(@as(u64, 0), compute.f16_activation_scratch.buffer.ptr);
+    _ = input;
+    return ordinary.acquire(&self.ctx, bytes);
 }
 
 const Bf16Activation = struct { buffer: buffer_mod.DeviceBuffer, cast: bool, count: usize, tail: buffer_mod.DeviceBuffer = .{} };
@@ -13785,7 +12710,6 @@ fn cublasLtF32WorkspaceBytes(self: *const CudaCompute) usize {
 }
 
 pub fn cublasLtWorkspace(self: *CudaCompute) buffer_mod.DeviceBuffer {
-    if (self.bounded_decode_graph.active) return self.bounded_decode_graph.vendor_workspace;
     if (self.projector_audio_execution and self.execution_scope != null) return self.currentGraphVendorWorkspace() orelse .{};
     const bytes = self.runtime_policy.workspace_bytes;
     if (bytes == 0) return .{};
@@ -13800,10 +12724,6 @@ test "bounded CUDA vendor workspace consumes only the admitted session span" {
     const admitted = compute.currentGraphVendorWorkspace().?;
     try std.testing.expectEqual(@as(usize, 4096), admitted.len);
     try std.testing.expect(admitted.borrowed);
-    compute.bounded_decode_graph.vendor_workspace = admitted;
-    compute.bounded_decode_graph.active = true;
-    compute.cublaslt_workspace_scratch.buffer = .{};
-    try std.testing.expectEqualDeep(admitted, cublasLtWorkspace(&compute));
 }
 
 pub const EncoderOperations = struct {
@@ -14074,17 +12994,16 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
 /// input. The temporary F32 activation and its later conversion disappear.
 /// Compact intermediates for the separately opted-in BF16 projection policy.
 /// The original F32 FFN and its numerical oracle remain independent.
-fn runDenseFfnWithScratch(self: *CudaCompute, request: CudaCompute.DenseSiluFfnBlockRequest, input: *const CudaTensor, norm: *const CudaTensor, weights: [3]*const CudaTensor, layout: CudaCompute.DenseFfnProgram.Layout, assigned: ?buffer_mod.DeviceBuffer) !CT {
+fn runDenseFfnWithScratch(self: *CudaCompute, request: CudaCompute.DenseSiluFfnBlockRequest, input: *const CudaTensor, norm: *const CudaTensor, weights: [3]*const CudaTensor, layout: CudaCompute.DenseFfnProgram.Layout) !CT {
     const narrow_count = try checkedMul(layout.rows, layout.hidden);
     const wide_count = try checkedMul(layout.rows, layout.intermediate);
     try self.lighton.activation.init(&self.ctx);
-    const capture = if (assigned == null and self.execution_scope != null) try SourceLinearTemporary.preflightCapture(self) else false;
-    const output = try denseFfnOutput(self, input, norm, weights, layout, assigned != null);
+    const capture = if (self.execution_scope != null) try SourceLinearTemporary.preflightCapture(self) else false;
+    const output = try denseFfnOutput(self, layout);
     errdefer freeTensor(self, output);
-    var temporary: ?SourceLinearTemporary = if (assigned == null) try SourceLinearTemporary.acquireCachedOrDeclared(self, layout.scratch_bytes, capture) else null;
-    defer if (temporary) |*storage| storage.deinit(self);
-    const scratch = assigned orelse temporary.?.bank;
-    if (assigned != null) try validateFfnScratch(scratch, input, norm, weights);
+    var temporary = try SourceLinearTemporary.acquireCachedOrDeclared(self, layout.scratch_bytes, capture);
+    defer temporary.deinit(self);
+    const scratch = temporary.bank;
     const normalized = try scratch.borrowRange(0, narrow_count * @sizeOf(u16));
     const activated = try scratch.borrowRange(0, wide_count * @sizeOf(u16));
     const projections = try scratch.borrowRange(layout.gate_offset, layout.scratch_bytes - layout.gate_offset);
@@ -14094,19 +13013,8 @@ fn runDenseFfnWithScratch(self: *CudaCompute, request: CudaCompute.DenseSiluFfnB
     return output;
 }
 
-pub fn validateFfnScratch(scratch: buffer_mod.DeviceBuffer, input: *const CudaTensor, norm: *const CudaTensor, weights: [3]*const CudaTensor) !void {
-    for ([_]*const CudaTensor{ input, norm, weights[0], weights[1], weights[2] }) |source| {
-        if (kernel_geometry.byteRangesOverlap(scratch.ptr, scratch.len, source.buffer.ptr, source.buffer.len)) return error.InvalidAssignedAlias;
-    }
-}
-
-pub fn denseFfnOutput(self: *CudaCompute, input: *const CudaTensor, norm: *const CudaTensor, weights: [3]*const CudaTensor, layout: CudaCompute.DenseFfnProgram.Layout, assigned: bool) !CT {
-    if (!assigned)
-        return (try allocUninitF32ShapeOp(self, &.{ @intCast(layout.rows), @intCast(layout.hidden) })).?;
-    const sources = [_]buffer_mod.DeviceBuffer{ input.buffer, norm.buffer, weights[0].buffer, weights[1].buffer, weights[2].buffer };
-    const output = try self.bounded_decode_graph.bindFfnOutput(layout, &sources);
-    const bytes = try checkedMul(try checkedMul(layout.rows, layout.hidden), @sizeOf(f32));
-    return try self.graphLayerOutputTensor(try output.borrowRange(0, bytes), layout.rows, layout.hidden);
+pub fn denseFfnOutput(self: *CudaCompute, layout: CudaCompute.DenseFfnProgram.Layout) !CT {
+    return (try allocUninitF32ShapeOp(self, &.{ @intCast(layout.rows), @intCast(layout.hidden) })).?;
 }
 
 fn observeDenseFfnGateUp(self: *CudaCompute, rows: usize, hidden: usize, intermediate: usize, joined: bool) void {
@@ -14325,7 +13233,6 @@ fn tryCublasLtBf16InputGradient(
 
 fn lightOnGemmPhysicalRows(self: *const CudaCompute, rows: usize) usize {
     if (!self.lighton.gemm_bucket_rows or self.capability_profile != .lightonocr3 or
-        self.bounded_decode_graph.active or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return rows;
     return @import("recurrent_device_policy.zig").EagerGemmRows.physical(rows);
 }
@@ -14349,10 +13256,7 @@ fn tryCublasLtBf16Linear(
     var activation = try acquireBf16ActivationForCublasLt(self, input, rows, in_dim, physical_rows) orelse return false;
     defer if (self.projector_audio_execution and self.execution_scope != null and activation.cast) releaseDeviceBuffer(self, &activation.buffer);
     const workspace = cublasLtWorkspace(self);
-    var plan_0 = try prepareBf16Projection(self, dst, activation.buffer, weight, workspace, physical_rows, in_dim, out_dim, false) orelse {
-        if (lightOnOwnedDecodeCapture(self)) return error.CudaGraphCaptureUnsafeMatmulPlan;
-        return false;
-    };
+    var plan_0 = try prepareBf16Projection(self, dst, activation.buffer, weight, workspace, physical_rows, in_dim, out_dim, false) orelse return false;
     defer plan_0.deinit();
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     var operation_profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
@@ -15355,7 +14259,6 @@ fn cudaDebugGraphCaptureTensorTraceLimit() usize {
 }
 
 fn scalarKvProgress(self: *const CudaCompute) buffer_mod.DeviceBuffer {
-    if (self.bounded_decode_graph.active) if (self.bounded_decode_graph.scalarProgress()) |bank| return bank;
     return if (cudaDebugDecodeScalarsReady(self)) self.debug_cuda_decode_scalars else .{};
 }
 
@@ -16783,20 +15686,9 @@ pub fn takeLightOnDeferredBufferUnlocked(self: *CudaCompute, len: usize, exact: 
     return null;
 }
 
-fn invalidateCapturedGraphForMutation(self: *CudaCompute, backend: *const ops.ComputeBackend, sequence: ?kv_storage_runtime.SequenceId, current: CacheCleanup) !void {
-    const dependency: ?@import("bounded_decode_graph.zig").Module.Dependency = if (sequence) |id| .{ .sequence = id } else null;
-    if (current.boundary != null or current.outside_execution) {
-        try CudaCompute.invalidateLightOnDecodeGraphMatching(backend, current, .state_mutation, dependency);
-    } else if (self.lighton.decode_graph_enabled) {
-        // Legacy raw/empty custody only. No inferred outside authority.
-        self.bounded_decode_graph.invalidateMatching(&self.ctx, dependency);
-    }
-}
-
 pub fn recycleLightOnStateBuffer(context: *anyopaque, buffer: *buffer_mod.DeviceBuffer) void {
     if (buffer.ptr == 0) return;
     const self: *CudaCompute = @ptrCast(@alignCast(context));
-    if (self.lighton.decode_graph_enabled) self.bounded_decode_graph.invalidate(&self.ctx);
     recycleLightOnStateBufferAfterInvalidation(self, buffer);
 }
 fn recycleLightOnStateBufferAfterInvalidation(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
@@ -17024,7 +15916,6 @@ pub fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?C
         }
         self.embedding_gemma2.constant_hits += 1;
         if (std.mem.startsWith(u8, key, "audio_tower.prepared.query_scale.")) self.embedding_gemma2.audio_constant_hits += 1;
-        if (self.bounded_decode_graph.active) if (self.captured_cache_roots) |roots| try roots.selected(self, key, snapshot);
         return borrowModelConstant(self, snapshot);
     }
     self.embedding_gemma2.constant_misses += 1;
@@ -17064,10 +15955,6 @@ pub fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?C
         snapshot.gemma4_projector_f16_weight = source.gemma4_projector_f16_weight;
     }
     const result = try borrowModelConstant(self, snapshot);
-    if (self.bounded_decode_graph.active) if (self.captured_cache_roots) |roots| roots.selected(self, key, snapshot) catch |err| {
-        freeTensor(self, result);
-        return err;
-    };
     snapshot.retained_quota = lease.publishQuota();
     _ = self.embedding_gemma2.constant_bytes.fetchAdd(bytes, .release);
     _ = self.embedding_gemma2.constant_count.fetchAdd(1, .release);
@@ -26107,7 +24994,7 @@ fn partitionedActivationMirror(
     // alignment, so its plan key matches the original per-clip conversion.
     if (request.segments.len < 2 or request.in_dim % 128 != 0 or
         self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or
-        self.bounded_decode_graph.active or boundaryMixedWeight(self, weight) != null)
+        boundaryMixedWeight(self, weight) != null)
         return .{};
     if (!isBf16Weight(weight)) {
         for (request.segments) |rows| if (weightBf16MirrorForRows(self, weight, rows) == null) return .{};
@@ -28983,177 +27870,6 @@ fn addLayerNorm(ctx: *anyopaque, a: CT, b: CT, gamma: CT, beta: CT, dim: usize, 
 
 fn rmsNorm(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!CT {
     return rmsNormWithDestination(ctx, input, weight, dim, eps, null, null);
-}
-
-pub fn tryCapturedAdjustedNormWeight(cb: *const ops.ComputeBackend, weight: CT, dim: usize, offset: f32, kind: @import("bounded_decode_graph.zig").Module.NormWeight) !?CT {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3 or offset == 0) return null;
-    const source = tensorFromCt(weight);
-    if (source.dtype != .f32 or source.quant_type != null or source.shape.len != 1 or source.elem_count != dim) return null;
-    const bytes = try checkedMul(dim, @sizeOf(f32));
-    const destination = (try owner.bindNormWeight(kind, bytes)) orelse return null;
-    if (kernel_geometry.byteRangesOverlap(source.buffer.ptr, source.buffer.len, destination.ptr, bytes)) return error.InvalidAssignedAlias;
-    return try addScalarWithDestination(cb.ptr, weight, offset, destination);
-}
-
-/// The graph input is dead at final norm. Reuse its slab through the head.
-pub fn tryCapturedFinalNorm(cb: *const ops.ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) !?CT {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3 or dim != owner.hidden) return null;
-    const source = tensorFromCt(input);
-    const gamma = tensorFromCt(weight);
-    const bytes = try checkedMul(source.elem_count, @sizeOf(f32));
-    const destination = owner.input();
-    if (destination.len != bytes or kernel_geometry.byteRangesOverlap(destination.ptr, bytes, source.buffer.ptr, source.buffer.len) or
-        kernel_geometry.byteRangesOverlap(destination.ptr, bytes, gamma.buffer.ptr, gamma.buffer.len)) return null;
-    _ = try buffer_mod.validateRegion(destination, bytes, @alignOf(f32));
-    const mirror = try owner.bindFinalNormMirror(try checkedMul(source.elem_count, @sizeOf(u16)));
-    if (mirror) |span| {
-        const regions = [_]buffer_mod.DeviceBuffer{ source.buffer, gamma.buffer, destination, span };
-        try buffer_mod.validateRegions(4, regions, .{ source.buffer.len, gamma.buffer.len, bytes, span.len }, .{ @alignOf(f32), 1, @alignOf(f32), @alignOf(u16) }, 2);
-    }
-    return try rmsNormWithDestination(cb.ptr, input, weight, dim, eps, destination, mirror);
-}
-
-pub fn tryCapturedSplitQueryGate(cb: *const ops.ComputeBackend, input: CT, rows: usize, heads: usize, dim: usize) !?[2]CT {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3 or rows != owner.rows) return null;
-    const width = try checkedMul(heads, dim);
-    const count = try checkedMul(rows, width);
-    const bytes = try checkedMul(count, @sizeOf(f32));
-    const destinations = (try owner.bindSplitQueryGate(bytes)) orelse return null;
-    const source = tensorFromCt(input);
-    try ensureF32(source);
-    try ensureCount(source, try checkedMul(count, 2));
-    try buffer_mod.validateRegions(3, .{ source.buffer, destinations[0], destinations[1] }, .{ try checkedMul(bytes, 2), bytes, bytes }, @splat(@alignOf(f32)), 1);
-    var query = try OwnedF32Output.fromOwnedShapeDestination(self, try allocShape2(self.allocator, rows, width), count, bytes, destinations[0]);
-    defer query.deinit();
-    var gate = try OwnedF32Output.fromOwnedShapeDestination(self, try allocShape2(self.allocator, rows, width), count, bytes, destinations[1]);
-    defer gate.deinit();
-    const head_rows = try checkedMul(rows, heads);
-    const source_width = try checkedMul(dim, 2);
-    try self.kernels.launchSliceLastDimF32(&self.ctx, query.buffer, source.buffer, head_rows, source_width, 0, dim);
-    self.stats.launch_other += 1;
-    try self.kernels.launchSliceLastDimF32(&self.ctx, gate.buffer, source.buffer, head_rows, source_width, dim, dim);
-    self.stats.launch_other += 1;
-    return .{ query.intoTensor(), gate.intoTensor() };
-}
-
-/// Both the attention result and its gate are exclusive to this epilogue.
-pub fn tryCapturedAttentionGate(cb: *const ops.ComputeBackend, attention: CT, gate: CT, activated: bool) !bool {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return false;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3) return false;
-    const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
-    if (layout.attention_output == null or layout.attention_inputs == null) return false;
-    const result = tensorFromCt(attention);
-    const multiplier = tensorFromCt(gate);
-    if (result.dtype != .f32 or multiplier.dtype != .f32 or result.strict_resident_training or multiplier.strict_resident_training or
-        result.bf16_mirror.ptr != 0 or multiplier.bf16_mirror.ptr != 0 or !sameShape(result.shape, multiplier.shape) or
-        result.elem_count != multiplier.elem_count or owner.rows == 0 or result.elem_count % owner.rows != 0) return false;
-    const bytes = try checkedMul(result.elem_count, @sizeOf(f32));
-    const output = try owner.bindLayerOutput(.attention, owner.rows, result.elem_count / owner.rows);
-    const gate_slots = (try owner.bindSplitQueryGate(bytes)) orelse return false;
-    const gate_storage = gate_slots[1];
-    if (result.buffer.ptr != output.ptr or result.buffer.len != output.len or
-        multiplier.buffer.ptr != gate_storage.ptr or multiplier.buffer.len != gate_storage.len or
-        kernel_geometry.byteRangesOverlap(output.ptr, output.len, gate_storage.ptr, gate_storage.len)) return false;
-
-    if (!activated) {
-        try self.kernels.launchElementwiseF32(&self.ctx, gate_storage, gate_storage, .{}, result.elem_count, .sigmoid);
-        self.stats.launch_elementwise += 1;
-    }
-    try self.kernels.launchElementwiseF32(&self.ctx, output, output, gate_storage, result.elem_count, .multiply);
-    self.stats.launch_elementwise += 1;
-    owner.attention_gates_in_place += 1;
-    return true;
-}
-
-const DecoderInputProjection = ops.DecoderWorkspace.InputProjection;
-
-pub fn tryCapturedInputProjection(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, kind: DecoderInputProjection) !?CT {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3 or rows != owner.rows or in_dim != owner.hidden) return null;
-    const lhs = tensorFromCt(input);
-    const rhs = tensorFromCt(weight);
-    const bytes = try lightOnLinearOutputBytes(self, rhs, rows, out_dim);
-    const destination = (try switch (kind) {
-        .attention => |part| owner.bindAttentionProjection(part, bytes),
-        .recurrent => |part| owner.bindRecurrentProjection(part, bytes),
-    }) orelse return null;
-    if (kernel_geometry.byteRangesOverlap(destination.ptr, destination.len, lhs.bf16_mirror.ptr, lhs.bf16_mirror.len)) return error.InvalidAssignedAlias;
-    return try cb.observeBackendEntry(.linear_no_bias, &linearNoBiasWithDestination, .{ self, input, weight, rows, in_dim, out_dim, false, @as(?buffer_mod.DeviceBuffer, destination) });
-}
-
-/// Attention has consumed its input normalization before the output GEMM.
-/// Reuse that F32 range through the following residual add.
-pub fn tryCapturedAttentionOutputProjection(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) !?CT {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3 or rows != owner.rows or out_dim != owner.hidden) return null;
-    const lhs = tensorFromCt(input);
-    const rhs = tensorFromCt(weight);
-    const bytes = try lightOnLinearOutputBytes(self, rhs, rows, out_dim);
-    const storage = (try owner.bindLayerNorm(bytes)) orelse return null;
-    const destination = storage.output;
-    for ([_]buffer_mod.DeviceBuffer{ lhs.buffer, lhs.bf16_mirror, rhs.buffer }) |source| {
-        if (kernel_geometry.byteRangesOverlap(destination.ptr, destination.len, source.ptr, source.len)) return null;
-    }
-    return try cb.observeBackendEntry(.linear_no_bias, &linearNoBiasWithDestination, .{ self, input, weight, rows, in_dim, out_dim, false, @as(?buffer_mod.DeviceBuffer, destination) });
-}
-
-const CapturedResidual = ops.DecoderWorkspace.Residual;
-
-pub fn tryCapturedResidual(cb: *const ops.ComputeBackend, a: CT, b: CT, kind: CapturedResidual) !?CT {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3) return null;
-    const lhs = tensorFromCt(a);
-    const rhs = tensorFromCt(b);
-    if (!sameShape(lhs.shape, rhs.shape) or lhs.elem_count != rhs.elem_count) return null;
-    try ensureF32(lhs);
-    try ensureF32(rhs);
-    const bytes = try checkedMul(lhs.elem_count, @sizeOf(f32));
-    const destination = switch (kind) {
-        .attention => (try owner.bindAttentionResidual(bytes)) orelse return null,
-        .layer_output => blk: {
-            const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
-            if (layout.ffn_outputs == null) return null;
-            break :blk try owner.bindLayerResidualOutput(bytes, &.{ lhs.buffer, rhs.buffer });
-        },
-    };
-    try buffer_mod.validateRegions(3, .{ lhs.buffer, rhs.buffer, destination }, @splat(bytes), @splat(@alignOf(f32)), 2);
-    const shape = try dupeShape(self.allocator, lhs.shape);
-    var output = try OwnedF32Output.fromOwnedShapeDestination(self, shape, lhs.elem_count, bytes, destination);
-    defer output.deinit();
-    try self.kernels.launchElementwiseF32(&self.ctx, output.buffer, lhs.buffer, rhs.buffer, lhs.elem_count, .add);
-    self.stats.launch_elementwise += 1;
-    return output.intoTensor();
-}
-
-pub fn tryCapturedLayerNorm(cb: *const ops.ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) !?CT {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3 or dim != owner.hidden) return null;
-    const source = tensorFromCt(input);
-    const gamma = tensorFromCt(weight);
-    const bytes = try checkedMul(source.elem_count, @sizeOf(f32));
-    const storage = (try owner.bindLayerNorm(bytes)) orelse return null;
-    const regions = [_]buffer_mod.DeviceBuffer{ source.buffer, gamma.buffer, storage.output, storage.mirror orelse .{} };
-    try buffer_mod.validateRegions(4, regions, .{ source.buffer.len, gamma.buffer.len, bytes, regions[3].len }, .{ @alignOf(f32), 1, @alignOf(f32), @alignOf(u16) }, 2);
-    return try rmsNormWithDestination(cb.ptr, input, weight, dim, eps, storage.output, storage.mirror);
 }
 
 fn rmsNormWithDestination(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32, destination: ?buffer_mod.DeviceBuffer, mirror_destination: ?buffer_mod.DeviceBuffer) anyerror!CT {
@@ -33657,7 +32373,6 @@ fn gqaPagedAttentionWithHostKv(
         else => return err,
     }
 
-    if (self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null) return error.InvalidExecutionPlan;
     self.stats.host_attention_fallbacks += 1;
     self.stats.paged_attention_host_fallbacks += 1;
     if (batch != 1 or attention.kv_batch != null) return error.CudaPagedKvBatchUnsupported;
@@ -33737,8 +32452,7 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     if (rows != self.causal_decode_rows or batch != 1 or attn_bias_ct != null or
         attention.attn_or_mask != null or attention.kv_batch != null or attention.read_only_kv_owner != null or
         attention.attention_sink.hasMetadata() or attention.kv_sequence_len < rows or
-        attention.total_sequence_len != attention.kv_sequence_len or attention.kv_position_offset != 0 or
-        self.bounded_decode_graph.active) return error.InvalidPagedKvState;
+        attention.total_sequence_len != attention.kv_sequence_len or attention.kv_position_offset != 0) return error.InvalidPagedKvState;
     const q = tensorFromCt(q_ct);
     try ensureF32(q);
     const width = try checkedMul(num_heads, head_dim);
@@ -33801,8 +32515,8 @@ fn gqaPagedAttentionInto(
         const owner_cb = owner.computeBackend();
         const caller_cb = self.computeBackend();
         if (!canCopyPeerStage(&owner_cb, &caller_cb, q_ct) or attention.attention_sink.hasMetadata() or
-            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.bounded_decode_graph.active or
-            owner.debug_cuda_graph_capture_active or owner.ctx.debug_graph_capture_active or owner.bounded_decode_graph.active) return error.InvalidPagedKvState;
+            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+            owner.debug_cuda_graph_capture_active or owner.ctx.debug_graph_capture_active) return error.InvalidPagedKvState;
         // The target stream owns both the block table and the donor KV. Move
         // the query there and fence the result back before either stream can
         // reuse its source memory, using the ordinary CUDA peer-copy contract.
@@ -33852,8 +32566,7 @@ fn gqaPagedAttentionInto(
     const kv_end = try checkedAdd(attention.kv_position_offset, attention.kv_sequence_len);
     const mask_sequence_len = @max(query_end, kv_end);
 
-    const scalar_graph = self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null;
-    const destination = if (scalar_graph) try self.bounded_decode_graph.bindLayerOutput(.attention, 1, q_hidden) else row_destination;
+    const destination = row_destination;
     if (destination) |assigned| for ([_]buffer_mod.DeviceBuffer{ q_tensor.buffer, if (layer.windowed()) layer.window_k else layer.k, if (layer.windowed()) layer.window_v else layer.v, layer.block_table }) |source| {
         if (CudaCompute.stageBufferOverlap(assigned, source)) return error.InvalidAssignedAlias;
     };
@@ -33916,7 +32629,7 @@ fn gqaPagedAttentionInto(
     const a4b_warp_decode = self.gemma4.a4b_inference != null and
         self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format);
     const plain_step_shape = batch == 1 and attention.query_sequence_len == 1 and bias_mode == 0 and mask_len == 0 and
-        attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph;
+        attention.kv_position_offset == 0 and !score_prework_selected;
     // A planned decode step's attention reads its length and position from
     // the step's words, so its arguments are the same every step. A model
     // whose eager decode takes the F16 warp split (A4B, a native Gemma 4
@@ -33959,7 +32672,7 @@ fn gqaPagedAttentionInto(
             self.runtime_policy.splitAttentionChunk(self.capability_profile == .lightonocr3);
         if (configured_chunk_size == 0) break :split_attention_blk;
         const warp_f16 = self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format);
-        const full_capacity = if (scalar_graph) attention.kv_sequence_len else cudaSplitAttentionCapacity(
+        const full_capacity = cudaSplitAttentionCapacity(
             attention.kv_sequence_len,
             layer.capacity_tokens,
             // A planned forward takes the capacity whether its frame records
@@ -33990,13 +32703,12 @@ fn gqaPagedAttentionInto(
             SplitAttention.live(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0)
         else
             SplitAttention.select(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0)) orelse break :split_attention_blk;
-        if (scalar_graph and !std.meta.eql(partition, self.bounded_decode_graph.scalar_partition.?)) return error.InvalidExecutionPlan;
         const chunk_size = partition.chunk_size;
         const chunk_count = partition.chunk_count;
         const scratch_layout = SplitDecodeScratch.init(partition.chunk_count, num_heads, head_dim) catch break :split_attention_blk;
         // Both regions live through stage two. Give eager and captured
         // execution the same single operation scratch reservation.
-        const replay_scratch = if (scalar_graph) try self.bounded_decode_graph.bindScalarAttentionScratch(scratch_layout.bytes) else if (self.gemma4.request_replay_capacity) |request_capacity| span: {
+        const replay_scratch = if (self.gemma4.request_replay_capacity) |request_capacity| span: {
             // Windowed and global layers share a bank. Reserve for capture's
             // physical extent even when ordinary compressed attention splits
             // only its current logical prefix.
@@ -34013,7 +32725,7 @@ fn gqaPagedAttentionInto(
             error.CudaGraphCaptureUnsafeTempAlloc => break :split_attention_blk,
             else => return err,
         };
-        defer if (!scalar_graph) releaseDeviceBuffer(self, &scratch);
+        defer releaseDeviceBuffer(self, &scratch);
         const partials = try scratch_layout.bind(scratch, 0);
         const split_launched = self.kernels.launchGqaAttentionDecodeTurboquantSplitF32(
             &self.ctx,
@@ -34062,7 +32774,6 @@ fn gqaPagedAttentionInto(
     }
     // The kernels below take this step's length as host values.
     if (step_split) plan_frame_mod.breakStepFor(self, "split attention declined");
-    if (self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null) return error.InvalidExecutionPlan;
     var prefill_or_decode: kernels_mod.GqaAttentionRequest = .{
         .dst = output.buffer,
         .q = q_tensor.buffer,
@@ -34229,7 +32940,7 @@ pub fn validatePackedQueryOperands(q: CT, k: CT, v: CT, total: usize, q_width: u
 pub fn supportsTerminalPagedQueries(cb: *const ops.ComputeBackend, views: []const ops.KvBatchView, layer: usize, heads: usize, kv_heads: usize, dim: usize) bool {
     if (comptime !cuda_enabled) return false;
     const self = CudaCompute.denseDecoderCompute(cb) orelse return false;
-    if (self.bounded_decode_graph.active or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or dim != 256 or !((heads == 8 and kv_heads == 2) or (heads == 16 and kv_heads == 4))) return false;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or dim != 256 or !((heads == 8 and kv_heads == 2) or (heads == 16 and kv_heads == 4))) return false;
     for (views) |view| {
         const storage = view.kv_storage orelse return false;
         const hook = storage.device_write_hook orelse return false;
@@ -34476,44 +33187,6 @@ fn gqaAttentionMatch(self: *CudaCompute, owner: *CudaKvDeviceStorage, binding: *
 // Snapshot every page table in the launch packet so peers never observe the
 // mutable per-sequence upload table used by the singleton fallback.
 pub const PackedAttentionDestination = struct { parent: CT, row_offset: usize };
-
-/// Capture's packed attention writes each packet directly to the caller's
-/// joined output, keeping the same packet and per-page K/V contract.
-/// Packed attention publishes directly into the layer's admitted output.
-pub fn tryCapturedPackedAttentionOutput(cb: *const ops.ComputeBackend, rows: usize, width: usize) !?CT {
-    if (!acceptsPhysicalImplementation(cb.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!self.bounded_decode_graph.active) return null;
-    const destination = try self.bounded_decode_graph.bindLayerOutput(.attention, rows, width);
-    return try self.graphLayerOutputTensor(destination, rows, width);
-}
-
-pub fn tryCapturedPackedAttentionInto(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, attention: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize, parent: CT, row_offset: usize) !bool {
-    if (!acceptsPhysicalImplementation(cb.vtable) or attention.forward_kv_reuse != null) return false;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!self.bounded_decode_graph.active) return false;
-    const views = attention.kv_batch orelse return false;
-    if (row_offset != 0) return error.InvalidExecutionPlan;
-    try runCapturedAttentionPackets(self, q, k, v, attention, views, heads, kv_heads, dim, parent);
-    return true;
-}
-
-/// Both the ordinary [batch,1] and packed [1,rows] graph renderers submit
-/// into the same admitted output. A partial submission can only abort the
-/// graph; an eager retry would duplicate an already submitted KV suffix.
-fn runCapturedAttentionPackets(self: *CudaCompute, q: CT, k: CT, v: CT, attention: ops.AttentionContext, views: []const ops.KvBatchView, heads: usize, kv_heads: usize, dim: usize, parent: CT) !void {
-    const owner = &self.bounded_decode_graph;
-    const scratch = owner.attention_scratch orelse return error.InvalidExecutionPlan;
-    if (!owner.active or owner.rows != views.len or scratch.full_rows + scratch.tail_rows != views.len)
-        return error.InvalidExecutionPlan;
-    var offset: usize = 0;
-    for ([_]usize{ scratch.full_rows, scratch.tail_rows }) |rows| {
-        if (rows == 0) continue;
-        if (!try tryPackedAttentionPacketInto(self, q, k, v, attention, views[offset..][0..rows], heads, kv_heads, dim, parent, offset))
-            return error.InvalidExecutionPlan;
-        offset += rows;
-    }
-}
 
 fn tryPackedAttentionPacketInto(self: *CudaCompute, q: CT, k: CT, v: CT, attention: ops.AttentionContext, views: []const ops.KvBatchView, heads: usize, kv_heads: usize, dim: usize, parent: CT, row_offset: usize) !bool {
     const width = try checkedMul(heads, dim);
@@ -34861,7 +33534,7 @@ fn tryPagedDenseInto(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, attention
 /// owner proves each mutable tail is private across packet boundaries.
 fn planEagerAttentionPackets(self: *CudaCompute, views: []const ops.KvBatchView, attention: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize, counts: []usize) !bool {
     const module = @import("paged_attention_bf16.zig");
-    if (!self.lighton.attention_enabled or self.capability_profile != .lightonocr3 or self.bounded_decode_graph.active or
+    if (!self.lighton.attention_enabled or self.capability_profile != .lightonocr3 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         views.len < 3 or views.len > counts.len or attention.query_sequence_len != 1 or attention.skip_kv_write or
         attention.sliding_window != 0 or attention.attention_sink.hasMetadata() or
@@ -34938,16 +33611,6 @@ fn gqaPagedAttentionBatchWithDeviceKv(
         }
     }
 
-    if (self.bounded_decode_graph.active) {
-        const layout = self.bounded_decode_graph.attention_scratch orelse return error.InvalidExecutionPlan;
-        if (layout.tail_rows != 0) {
-            const destination = try self.bounded_decode_graph.bindLayerOutput(.attention, batch, h_q);
-            const parent = try self.graphLayerOutputTensor(destination, batch, h_q);
-            errdefer freeTensor(self, parent);
-            try runCapturedAttentionPackets(self, q_ct, k_ct, v_ct, attention, kv_batch, num_heads, num_kv_heads, head_dim, parent);
-            return parent;
-        }
-    }
     if (try tryLightOnBatchedAttention(self, q_ct, k_ct, v_ct, attention, kv_batch, num_heads, num_kv_heads, head_dim, null)) |result| return result;
 
     const packet = @import("paged_attention_bf16.zig");
@@ -35679,19 +34342,7 @@ fn rope(ctx: *anyopaque, input: CT, seq_len: usize, head_dim: usize, rope_dim: u
 // at every attention block, forcing the CPU to wait for preceding GPU work.
 const lighton_mrope_position_capacity: usize = 2 * 16 * 4096;
 
-pub fn lightOnOwnedDecodeCapture(self: *const CudaCompute) bool {
-    return self.bounded_decode_graph.active and self.bounded_decode_graph.epoch_id != 0 and
-        self.execution_scope != null and self.execution_scope.?.isBound() and self.ctx.debug_graph_capture_active;
-}
-
 pub fn cachedLightOnMropePositions(self: *CudaCompute, positions: []const u32) !?buffer_mod.DeviceBuffer {
-    if (self.bounded_decode_graph.active) {
-        const owner = &self.bounded_decode_graph;
-        if (positions.len != owner.rows * 3) return error.InvalidShape;
-        for (positions, owner.next_positions[0..positions.len]) |position, base|
-            if (position != try std.math.add(u32, base, owner.capture_step)) return error.InvalidExecutionPlan;
-        return owner.positions();
-    }
     if (!self.lighton.cached_mrope_enabled or self.capability_profile != .lightonocr3 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         positions.len == 0 or positions.len > lighton_mrope_position_capacity) return null;
@@ -37219,21 +35870,8 @@ fn debugTimingSnapshotOp(ctx: *anyopaque) ops.BackendDebugTimingSnapshot {
     };
 }
 
-const decoder_workspace = ops.DecoderWorkspace{
-    .adjustNormWeight = tryCapturedAdjustedNormWeight,
-    .finalNorm = tryCapturedFinalNorm,
-    .splitQueryGate = tryCapturedSplitQueryGate,
-    .applyAttentionGate = tryCapturedAttentionGate,
-    .inputProjection = tryCapturedInputProjection,
-    .attentionProjection = tryCapturedAttentionOutputProjection,
-    .residual = tryCapturedResidual,
-    .layerNorm = tryCapturedLayerNorm,
-    .packedAttentionOutput = tryCapturedPackedAttentionOutput,
-    .packedAttentionInto = tryCapturedPackedAttentionInto,
-};
 const kernel_backend_impl: ops.KernelBackend = .{
     .stage_storage = &.{ .domain = .device, .gather = .{ .staging_limit_bytes = pinned_upload_arena_capacity, .fill = uploadGatheredStageRanges }, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } },
-    .decoderWorkspace = &decoder_workspace,
     .regionRoutesInOrdinaryFrame = true,
     .gatherDeviceColumns = gatherDeviceColumnsOp,
     .regionPolicyKey = AssignedProjectionGroup.policy,
@@ -44579,9 +43217,6 @@ test "LightOnOCR3 CUDA bucketed GEMM preserves logical rows and reuses bounded p
     compute.debug_cuda_graph_capture_active = true;
     try std.testing.expectEqual(@as(usize, 17), lightOnGemmPhysicalRows(&compute, 17));
     compute.debug_cuda_graph_capture_active = false;
-    compute.bounded_decode_graph.active = true;
-    try std.testing.expectEqual(@as(usize, 17), lightOnGemmPhysicalRows(&compute, 17));
-    compute.bounded_decode_graph.active = false;
     compute.capability_profile = .embedding_gemma2;
     try std.testing.expectEqual(@as(usize, 17), lightOnGemmPhysicalRows(&compute, 17));
 }
@@ -44984,10 +43619,6 @@ test "LightOnOCR3 CUDA fused BF16 FFN preserves separate projections and admits 
             const wanted = try cb.toFloat32(control, a);
             defer a.free(wanted);
             try std.testing.expectEqualSlices(f32, wanted, got);
-            const before_capture = compute.lighton.fused_ffn_calls;
-            try checkAssignedDenseFfnCapture(&compute, &cb, request, false, expected);
-            // A warm forward and an independent graph recording both select the pair.
-            try std.testing.expectEqual(before_capture + 2, compute.lighton.fused_ffn_calls);
         }
     }
     prepared.close(&compute);
@@ -45917,36 +44548,7 @@ test "LightOnOCR3 CUDA fused FFN activation input preserves F32 outputs for inde
                 const input = try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(hidden) });
                 defer cb.free(input);
                 const request = ops.GatedFfnNoBiasRequest{ .input = input, .gate_weight = weights[0], .up_weight = weights[1], .down_weight = weights[2], .rows = rows, .hidden_size = hidden, .intermediate_size = intermediate, .activation = .silu };
-                const owner = &compute.bounded_decode_graph;
-                defer if (owner.storage_layout != null) {
-                    compute.ctx.synchronize() catch unreachable;
-                    owner.storage_layout = null;
-                    _ = owner.metadata.freeChecked(&compute.ctx) catch unreachable;
-                };
-                const fused = if (rows == 32) assigned: {
-                    const graph = @import("bounded_decode_graph.zig");
-                    const positions: [32 * 3]u32 = @splat(0);
-                    var phase: graph.GraphPhase = undefined;
-                    try phase.initInto(.{ .epoch = 1, .key = &.{1}, .positions = &positions, .rows = rows, .hidden = hidden, .vocab = 128, .future_tokens = 32, .attention_layers = 0, .recurrent_layers = 0, .ffn_intermediate = intermediate });
-                    try phase.prepareWorkspace(.{ .recurrent_scratch = false, .compact_ffn = null, .gate_up = if (paired) .joined_bf16 else .separate_bf16, .projection_staging = true });
-                    owner.metadata = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, phase.storage_layout.metadata_bytes);
-                    owner.storage_layout = phase.storage_layout;
-                    owner.rows = rows;
-                    owner.hidden = hidden;
-                    owner.active = true;
-                    defer owner.active = false;
-                    const Workspace = @import("../../execution/stream_workspace.zig");
-                    var plan = Workspace.Plan{};
-                    var scope = Workspace.Scope.observe(&plan);
-                    compute.execution_scope = &scope;
-                    defer compute.execution_scope = null;
-                    const output = (try cb.gatedFfnNoBias(&request)) orelse return error.UnsupportedOperation;
-                    errdefer cb.free(output);
-                    try std.testing.expectEqual(owner.metadata.ptr + phase.storage_layout.gate_up_output.?.offset, tensorFromCt(output).buffer.ptr);
-                    try std.testing.expect(plan.finishNoOutput());
-                    try std.testing.expectEqual(0, plan.event_count);
-                    break :assigned output;
-                } else if (rows != 7)
+                const fused = if (rows != 7)
                     (try cb.gatedFfnNoBias(&request)) orelse return error.UnsupportedOperation
                 else observed: {
                     const Workspace = @import("../../execution/stream_workspace.zig");
@@ -46109,7 +44711,6 @@ fn checkDenseSiluFfnBlockPolicy(bf16_projections: bool, prefill_only: bool) !voi
                 const want = try cb.toFloat32(original, a);
                 defer a.free(want);
                 for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-4);
-                if (!prefill_only and rows == 7) try checkAssignedDenseFfnCapture(&compute, &cb, request, bf16_projections, got);
                 const unchanged = try cb.toFloat32(input, a);
                 defer a.free(unchanged);
                 try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(unchanged));
@@ -46122,7 +44723,7 @@ fn checkDenseSiluFfnBlockPolicy(bf16_projections: bool, prefill_only: bool) !voi
                 compute.debug_cuda_graph_capture_active = false;
                 try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
             }
-            const block_calls = cases.len + @as(usize, if (prefill_only) 6 else 2);
+            const block_calls = cases.len + @as(usize, if (prefill_only) 6 else 0);
             try std.testing.expectEqual(block_calls, compute.lighton.activation.calls);
             try std.testing.expectEqual(block_calls, compute.lighton.activation.separate_calls);
             try std.testing.expectEqual(block_calls, compute.lighton.activation.norm_calls);
@@ -46134,76 +44735,6 @@ fn checkDenseSiluFfnBlockPolicy(bf16_projections: bool, prefill_only: bool) !voi
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(norm_values), std.mem.sliceAsBytes(norm_unchanged));
         }
     }
-}
-
-fn checkAssignedDenseFfnCapture(compute: *CudaCompute, cb: *const ops.ComputeBackend, request: CudaCompute.DenseSiluFfnBlockRequest, compact: bool, expected: []const f32) !void {
-    const a = std.testing.allocator;
-    const Graph = @import("bounded_decode_graph.zig");
-    const Workspace = @import("../../execution/stream_workspace.zig");
-    const positions: [7 * 3]u32 = @splat(0);
-    var phase: Graph.GraphPhase = undefined;
-    try phase.initInto(.{
-        .epoch = 1,
-        .key = &.{1},
-        .positions = &positions,
-        .rows = request.rows,
-        .hidden = request.hidden,
-        .vocab = 1,
-        .future_tokens = 2,
-        .attention_layers = 0,
-        .recurrent_layers = 0,
-        .ffn_intermediate = request.intermediate,
-    });
-    try phase.declareFfnScratch(compact);
-    var backing = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, phase.storage_layout.metadata_bytes);
-    defer backing.free(&compute.ctx);
-    const owner = &compute.bounded_decode_graph;
-    owner.vendor_workspace = cublasLtWorkspace(compute);
-    owner.metadata = backing;
-    owner.storage_layout = phase.storage_layout;
-    owner.epoch_id = 1;
-    owner.rows = request.rows;
-    owner.hidden = request.hidden;
-    owner.active = true;
-    defer {
-        owner.active = false;
-        owner.metadata = .{};
-        owner.vendor_workspace = .{};
-        owner.storage_layout = null;
-        owner.epoch_id = 0;
-        owner.rows = 0;
-        owner.hidden = 0;
-    }
-    const warm_address = address: {
-        const warm = (try CudaCompute.denseSiluFfnBlock(cb, request)) orelse return error.TestUnexpectedResult;
-        defer cb.free(warm);
-        try compute.ctx.synchronize();
-        break :address tensorFromCt(warm).buffer.ptr;
-    };
-    owner.next_ffn_output = 0;
-
-    var plan: Workspace.Plan = .{};
-    try plan.declare(&.{}, null);
-    var scope = try Workspace.Scope.bind(&plan, try plan.layout(0), 0, 0);
-    compute.execution_scope = &scope;
-    defer compute.execution_scope = null;
-    try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
-    var recording = true;
-    errdefer if (recording) graph_mod.discardRecording(&compute.ctx);
-    const output = (try CudaCompute.denseSiluFfnBlock(cb, request)) orelse return error.TestUnexpectedResult;
-    defer cb.free(output);
-    try std.testing.expect(scope.complete());
-    try std.testing.expectEqual(warm_address, tensorFromCt(output).buffer.ptr);
-    var graph = try graph_mod.endRecording(&compute.ctx);
-    recording = false;
-    compute.execution_scope = null;
-    defer compute.ctx.destroyGraphChecked(&graph) catch unreachable;
-    var executable = try compute.ctx.instantiateGraph(graph);
-    defer compute.ctx.destroyGraphExecChecked(&executable) catch unreachable;
-    try compute.ctx.launchGraph(executable);
-    const actual = try cb.toFloat32(output, a);
-    defer a.free(actual);
-    try std.testing.expectEqualSlices(f32, expected, actual);
 }
 
 test "LightOnOCR3 CUDA Florence canonical decode GEMM preserves row independence and output bounds" {
@@ -46420,436 +44951,6 @@ fn checkCudaRecurrentBatch(fused_decode: bool) !void {
     }
     try std.testing.expectEqual(@as(usize, if (fused_decode) 8 else 0), compute.lighton.recurrent.fused_decode_calls);
     try std.testing.expectEqual(@as(usize, 6), compute.lighton.recurrent.parallel_prefix_calls);
-}
-
-test "bounded CUDA graph borrows token and embedding tensors without storage custody" {
-    var token_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
-    const token = tensorFromCt(try token_view.bind(.{ .ptr = 0x1000, .len = 16 }, 2, 2, .i32));
-    try std.testing.expectEqualSlices(i64, &.{ 2, 2 }, token.shape);
-    try std.testing.expectEqual(@as(usize, 4), token.elem_count);
-    try std.testing.expect(token.buffer.borrowed and !token.owns_buffer and !token.owns_shape and !token.owned_by_tensor);
-    var embedding_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
-    try std.testing.expectError(error.InvalidShape, embedding_view.bind(.{ .ptr = 0x2000, .len = 23 }, 2, 3, .f32));
-    const embedding = tensorFromCt(try embedding_view.bind(.{ .ptr = 0x2000, .len = 24 }, 2, 3, .f32));
-    try std.testing.expectEqualSlices(i64, &.{ 2, 3 }, embedding.shape);
-    try std.testing.expectEqual(@as(usize, 6), embedding.elem_count);
-    try std.testing.expect(embedding.buffer.borrowed and !embedding.owned_by_tensor);
-}
-
-test "CUDA captured decoder first gather reuses its completed second token plane and uploads changed rows" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = try CudaCompute.testing.init(a);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    // Argmax flips the ID. This separates the two token planes on every turn.
-    const embedding = try cb.fromFloat32Shape(&.{ 0, 2, 2, 0 }, &.{ 2, 2 });
-    defer cb.free(embedding);
-    try compute.lighton.attention.init(&compute.ctx);
-
-    const owner = &compute.bounded_decode_graph;
-    const layout = try @import("bounded_decode_graph.zig").StorageLayout.init(3, 2, 2, 1);
-    var metadata = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, layout.metadata_bytes);
-    defer metadata.free(&compute.ctx);
-    owner.rows = 3;
-    owner.hidden = 2;
-    owner.vocab = 2;
-    owner.storage_layout = layout;
-    owner.metadata = metadata;
-    defer {
-        owner.storage_layout = null;
-        owner.metadata = .{};
-    }
-    try owner.positions().copyFromHost(&compute.ctx, std.mem.sliceAsBytes(owner.next_positions[0..9]));
-    try owner.counter().copyFromHost(&compute.ctx, std.mem.asBytes(&owner.progress));
-    var claim = CudaCompute.BoundedDecodeClaim{ .compute = &compute, .head_destination = null };
-    var token_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
-    var burst = try claim.burst(embedding, 2, &token_view);
-    defer burst.deinit();
-    const seed = [3]i64{ 1, 1, 0 };
-    try claim.stageInputIds(embedding, &seed);
-    var recorded = captured: {
-        try graph_mod.beginCapture(&compute.ctx);
-        {
-            errdefer graph_mod.discardRecording(&compute.ctx);
-            for (0..2) |step| {
-                var input_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
-                const input = try claim.embedNext(&burst, 1 - step, &input_view);
-                defer cb.free(input);
-                try burst.argmax(input, step);
-                try claim.advance();
-            }
-        }
-        break :captured try graph_mod.endCapture(&compute.ctx);
-    };
-    defer recorded.deinit(&compute.ctx);
-    owner.phase = .replay;
-    const cases = [_]struct { ids: [3]i64, upload: bool, rebind: bool = false }{
-        .{ .ids = seed, .upload = true }, // no receipt yet
-        .{ .ids = seed, .upload = false },
-        .{ .ids = .{ 1, 0, 0 }, .upload = true },
-        .{ .ids = .{ 1, 0, 0 }, .upload = false },
-        .{ .ids = .{ 1, 0, 0 }, .upload = true, .rebind = true },
-    };
-    for (cases) |case| {
-        const before = compute.stats.h2d_bytes;
-        owner.rebind_required = case.rebind;
-        try claim.stageInputIds(embedding, &case.ids);
-        owner.rebind_required = false;
-        try std.testing.expectEqual(before + @as(usize, if (case.upload) 3 * @sizeOf(u32) else 0), compute.stats.h2d_bytes);
-        try std.testing.expect(!owner.input_receipt_valid);
-        try recorded.launch(&compute.ctx);
-        var first: [3]u32 = undefined;
-        var second: [3]u32 = undefined;
-        try claim.read(&burst, &first, &second);
-        for (case.ids, first, second) |id, one, two| {
-            try std.testing.expectEqual(@as(u32, @intCast(1 - id)), one);
-            try std.testing.expectEqual(@as(u32, @intCast(id)), two);
-        }
-    }
-    const before = compute.stats.h2d_bytes;
-    try std.testing.expectError(error.InvalidTokenId, claim.stageInputIds(embedding, &.{ 1, -1, 0 }));
-    try std.testing.expect(!owner.input_receipt_valid);
-    try std.testing.expectEqual(before, compute.stats.h2d_bytes);
-    try claim.stageInputIds(embedding, &cases[cases.len - 1].ids);
-    try std.testing.expectEqual(before + 3 * @sizeOf(u32), compute.stats.h2d_bytes);
-    try std.testing.expectEqual(@as(u64, 2), owner.input_receipt_reuses);
-}
-
-test "LightOnOCR3 CUDA graph warm input and wide head write their assigned buffers" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = try CudaCompute.testing.init(a);
-    defer compute.deinit();
-    const cb = compute.computeBackend();
-    const input = try cb.fromFloat32Shape(&.{ 2, 3, 5, 7, 11, 13 }, &.{ 3, 2 });
-    defer cb.free(input);
-    const weight = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
-    defer cb.free(weight);
-    var backing = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 6 * @sizeOf(f32));
-    defer backing.free(&compute.ctx);
-    const owner = &compute.bounded_decode_graph;
-    owner.head = backing;
-    defer owner.head = .{};
-    owner.rows = 3;
-    owner.hidden = 2;
-    owner.vocab = 2;
-    var layout = try @import("bounded_decode_graph.zig").StorageLayout.init(3, 2, 2, 1);
-    // A compact physical fixture uses the same declared-head contract.
-    layout.head_bytes = backing.len;
-    const head_offset = layout.metadata_bytes;
-    const packet_bytes = 4 * @sizeOf(f32);
-    const mirror_offset = std.mem.alignForward(usize, head_offset + packet_bytes, 256);
-    const mirror_bytes = 6 * @sizeOf(u16);
-    const norm_offset = std.mem.alignForward(usize, mirror_offset + mirror_bytes, 256);
-    const norm_bytes = 6 * @sizeOf(f32);
-    const output_offset = std.mem.alignForward(usize, norm_offset + norm_bytes, 256);
-    const projection_offset = std.mem.alignForward(usize, output_offset + 2 * norm_bytes, 256);
-    const split_offset = std.mem.alignForward(usize, projection_offset + 4 * norm_bytes, 256);
-    var metadata = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, split_offset + 3 * norm_bytes);
-    defer metadata.free(&compute.ctx);
-    owner.storage_layout = layout;
-    owner.metadata = metadata;
-    defer {
-        owner.metadata = .{};
-        owner.storage_layout = null;
-    }
-    const head_destination = try owner.bindExecutionStorage();
-    try std.testing.expect(owner.mutex.tryLock());
-    owner.active = true;
-    var claim = CudaCompute.BoundedDecodeClaim{ .compute = &compute, .head_destination = head_destination };
-    defer claim.deinit();
-    const copied_before = compute.stats.d2d_bytes;
-    const launched_before = compute.stats.launch_embedding;
-    var token_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
-    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    var burst = direct: {
-        compute.allocator = fail.allocator();
-        defer compute.allocator = a;
-        break :direct try claim.burst(input, 2, &token_view);
-    };
-    defer burst.deinit();
-    try std.testing.expectError(error.InvalidTokenId, claim.stageInputIds(input, &.{ 1, 2, 3 }));
-    try std.testing.expectEqual(launched_before, compute.stats.launch_embedding);
-    try claim.stageInputIds(input, &.{ 1, 0, 2 });
-    var embedded_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
-    const embedded = direct: {
-        compute.allocator = fail.allocator();
-        defer compute.allocator = a;
-        break :direct try claim.embedNext(&burst, 1, &embedded_view);
-    };
-    defer cb.free(embedded);
-    try std.testing.expectEqual(copied_before, compute.stats.d2d_bytes);
-    const gathered = try cb.toFloat32(embedded, a);
-    defer a.free(gathered);
-    try std.testing.expectEqualSlices(f32, &.{ 5, 7, 2, 3, 11, 13 }, gathered);
-
-    try burst.argmax(input, 0);
-    var next_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
-    const next = direct: {
-        compute.allocator = fail.allocator();
-        defer compute.allocator = a;
-        break :direct try claim.embedNext(&burst, 0, &next_view);
-    };
-    defer cb.free(next);
-    try std.testing.expect(!fail.has_induced_failure);
-    try std.testing.expectEqual(owner.input().ptr, tensorFromCt(next).buffer.ptr);
-    try std.testing.expect(!tensorFromCt(next).owns_buffer);
-    const next_gathered = try cb.toFloat32(next, a);
-    defer a.free(next_gathered);
-    try std.testing.expectEqualSlices(f32, &.{ 5, 7, 5, 7, 5, 7 }, next_gathered);
-
-    {
-        const original_profile = compute.capability_profile;
-        defer compute.capability_profile = original_profile;
-        compute.capability_profile = .lightonocr3;
-        const gamma = try cb.fromFloat32Shape(&.{ 1, 2 }, &.{2});
-        defer cb.free(gamma);
-        {
-            const parameter_bytes = 2 * @sizeOf(f32);
-            owner.storage_layout.?.metadata_bytes = metadata.len;
-            owner.storage_layout.?.norm_weight_workspace = .{ .offset = split_offset, .bytes = 2 * parameter_bytes };
-            owner.storage_layout.?.norm_weight_head_bytes = parameter_bytes;
-            defer {
-                owner.storage_layout.?.metadata_bytes = layout.metadata_bytes;
-                owner.storage_layout.?.norm_weight_workspace = null;
-                owner.storage_layout.?.norm_weight_head_bytes = 0;
-            }
-            const before = compute.stats.device_alloc_calls;
-            const query_weight = (try tryCapturedAdjustedNormWeight(&cb, gamma, 2, 1, .query)).?;
-            defer cb.free(query_weight);
-            const key_weight = (try tryCapturedAdjustedNormWeight(&cb, gamma, 2, -1, .key)).?;
-            defer cb.free(key_weight);
-            try std.testing.expectEqual(before, compute.stats.device_alloc_calls);
-            try std.testing.expectEqual(metadata.ptr + split_offset, tensorFromCt(query_weight).buffer.ptr);
-            try std.testing.expectEqual(metadata.ptr + split_offset + parameter_bytes, tensorFromCt(key_weight).buffer.ptr);
-            for ([_]CT{ query_weight, key_weight, gamma }, [_][]const f32{ &.{ 2, 3 }, &.{ 0, 1 }, &.{ 1, 2 } }) |result, expected| {
-                const actual = try cb.toFloat32(result, a);
-                defer a.free(actual);
-                try std.testing.expectEqualSlices(f32, expected, actual);
-            }
-        }
-        const ordinary_norm = try cb.rmsNorm(input, gamma, 2, 1e-6);
-        defer cb.free(ordinary_norm);
-        const test_mirror = false and cudaCublasLtEnabled() and compute.ctx.info.compute_major >= 8 and compute.cublaslt != null;
-        if (test_mirror) {
-            owner.storage_layout.?.metadata_bytes = metadata.len;
-            owner.storage_layout.?.final_norm_mirror = .{ .offset = mirror_offset, .bytes = mirror_bytes };
-        }
-        defer {
-            owner.storage_layout.?.metadata_bytes = layout.metadata_bytes;
-            owner.storage_layout.?.final_norm_mirror = null;
-        }
-        const before_allocations = compute.stats.device_alloc_calls;
-        const assigned_norm = (try tryCapturedFinalNorm(&cb, input, gamma, 2, 1e-6)) orelse return error.TestUnexpectedResult;
-        defer cb.free(assigned_norm);
-        try std.testing.expectEqual(owner.input().ptr, tensorFromCt(assigned_norm).buffer.ptr);
-        try std.testing.expect(!tensorFromCt(assigned_norm).owns_buffer);
-        if (test_mirror) {
-            try std.testing.expectEqual(before_allocations, compute.stats.device_alloc_calls);
-            try std.testing.expectEqual(metadata.ptr + mirror_offset, tensorFromCt(assigned_norm).bf16_mirror.ptr);
-            try std.testing.expect(!tensorFromCt(assigned_norm).owns_bf16_mirror);
-        }
-        try std.testing.expect((try tryCapturedFinalNorm(&cb, assigned_norm, gamma, 2, 1e-6)) == null);
-        const ordinary_values = try cb.toFloat32(ordinary_norm, a);
-        defer a.free(ordinary_values);
-        const assigned_values = try cb.toFloat32(assigned_norm, a);
-        defer a.free(assigned_values);
-        try std.testing.expectEqualSlices(f32, ordinary_values, assigned_values);
-
-        owner.storage_layout.?.metadata_bytes = metadata.len;
-        owner.storage_layout.?.layer_norm = .{ .offset = norm_offset, .bytes = norm_bytes };
-        defer owner.storage_layout.?.layer_norm = null;
-        if (test_mirror) {
-            owner.storage_layout.?.layer_norm_mirror = .{ .offset = mirror_offset, .bytes = mirror_bytes };
-        }
-        defer owner.storage_layout.?.layer_norm_mirror = null;
-        const layer_allocations = compute.stats.device_alloc_calls;
-        const attention_norm = (try tryCapturedLayerNorm(&cb, input, gamma, 2, 1e-6)) orelse return error.TestUnexpectedResult;
-        defer cb.free(attention_norm);
-        try std.testing.expectEqual(layer_allocations, compute.stats.device_alloc_calls);
-        try std.testing.expectEqual(metadata.ptr + norm_offset, tensorFromCt(attention_norm).buffer.ptr);
-        try std.testing.expect(!tensorFromCt(attention_norm).owns_buffer);
-        try std.testing.expectError(error.InvalidShape, tryCapturedLayerNorm(&cb, attention_norm, gamma, 2, 1e-6));
-        const attention_values = try cb.toFloat32(attention_norm, a);
-        defer a.free(attention_values);
-        try std.testing.expectEqualSlices(f32, ordinary_values, attention_values);
-
-        try std.testing.expect((try tryCapturedAttentionOutputProjection(&cb, attention_norm, weight, 3, 2, 2)) == null);
-        const projection_allocations = compute.stats.device_alloc_calls;
-        const reused = (try tryCapturedAttentionOutputProjection(&cb, input, weight, 3, 2, 2)) orelse return error.TestUnexpectedResult;
-        defer cb.free(reused);
-        try std.testing.expectEqual(projection_allocations, compute.stats.device_alloc_calls);
-        try std.testing.expectEqual(tensorFromCt(attention_norm).buffer.ptr, tensorFromCt(reused).buffer.ptr);
-        try std.testing.expect(!tensorFromCt(reused).owns_buffer);
-        const reuse_values = try cb.toFloat32(reused, a);
-        defer a.free(reuse_values);
-        try std.testing.expectEqualSlices(f32, &.{ 2, 3, 5, 7, 11, 13 }, reuse_values);
-
-        owner.storage_layout.?.ffn_outputs = .{ .offset = output_offset, .bytes = 2 * norm_bytes };
-        defer owner.storage_layout.?.ffn_outputs = null;
-        const before_residual = compute.stats.device_alloc_calls;
-        const first = (try tryCapturedResidual(&cb, input, reused, .layer_output)) orelse return error.TestUnexpectedResult;
-        defer cb.free(first);
-        const second = (try tryCapturedResidual(&cb, first, input, .layer_output)) orelse return error.TestUnexpectedResult;
-        defer cb.free(second);
-        try std.testing.expectEqual(metadata.ptr + output_offset, tensorFromCt(first).buffer.ptr);
-        try std.testing.expectEqual(metadata.ptr + output_offset + norm_bytes, tensorFromCt(second).buffer.ptr);
-        try std.testing.expectError(error.InvalidExecutionPlan, tryCapturedResidual(&cb, first, second, .layer_output));
-        try std.testing.expectEqual(before_residual, compute.stats.device_alloc_calls);
-        const first_values = try cb.toFloat32(first, a);
-        defer a.free(first_values);
-        const second_values = try cb.toFloat32(second, a);
-        defer a.free(second_values);
-        try std.testing.expectEqualSlices(f32, &.{ 4, 6, 10, 14, 22, 26 }, first_values);
-        try std.testing.expectEqualSlices(f32, &.{ 6, 9, 15, 21, 33, 39 }, second_values);
-
-        owner.storage_layout.?.input_projections = .{ .offset = projection_offset, .bytes = 4 * norm_bytes };
-        owner.storage_layout.?.attention_projection_bytes = .{ 2 * norm_bytes, norm_bytes, norm_bytes };
-        owner.storage_layout.?.attention_inputs = .{ .offset = split_offset, .bytes = 3 * norm_bytes };
-        defer {
-            owner.storage_layout.?.input_projections = null;
-            owner.storage_layout.?.attention_projection_bytes = @splat(0);
-            owner.storage_layout.?.attention_inputs = null;
-        }
-        const q_weights = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1, 1, 1, 1, -1 }, &.{ 4, 2 });
-        defer cb.free(q_weights);
-        const before_qkv = compute.stats.device_alloc_calls;
-        const q = (try tryCapturedInputProjection(&cb, input, q_weights, 3, 2, 4, .{ .attention = .query })) orelse return error.TestUnexpectedResult;
-        defer cb.free(q);
-        const k = (try tryCapturedInputProjection(&cb, input, weight, 3, 2, 2, .{ .attention = .key })) orelse return error.TestUnexpectedResult;
-        defer cb.free(k);
-        const v = (try tryCapturedInputProjection(&cb, input, weight, 3, 2, 2, .{ .attention = .value })) orelse return error.TestUnexpectedResult;
-        defer cb.free(v);
-        const q_and_gate = (try tryCapturedSplitQueryGate(&cb, q, 3, 2, 1)) orelse return error.TestUnexpectedResult;
-        defer for (q_and_gate) |tensor_value| cb.free(tensor_value);
-        try std.testing.expectEqual(before_qkv, compute.stats.device_alloc_calls);
-        const outputs = [_]CT{ q, k, v, q_and_gate[0], q_and_gate[1] };
-        const offsets = [_]usize{ projection_offset, projection_offset + 2 * norm_bytes, projection_offset + 3 * norm_bytes, split_offset, split_offset + 2 * norm_bytes };
-        const expected = [_][]const f32{
-            &.{ 2, 3, 5, -1, 5, 7, 12, -2, 11, 13, 24, -2 },
-            &.{ 2, 3, 5, 7, 11, 13 },
-            &.{ 2, 3, 5, 7, 11, 13 },
-            &.{ 2, 5, 5, 12, 11, 24 },
-            &.{ 3, -1, 7, -2, 13, -2 },
-        };
-        for (outputs, offsets, expected) |result, offset, values| {
-            try std.testing.expectEqual(metadata.ptr + offset, tensorFromCt(result).buffer.ptr);
-            const actual_values = try cb.toFloat32(result, a);
-            defer a.free(actual_values);
-            try std.testing.expectEqualSlices(f32, values, actual_values);
-        }
-
-        owner.storage_layout.?.attention_output = .{ .offset = norm_offset, .bytes = norm_bytes };
-        defer owner.storage_layout.?.attention_output = null;
-        const output_buffer = try owner.bindLayerOutput(.attention, 3, 2);
-        const output = try compute.allocLightOnF32Tensor(3, 2, output_buffer);
-        defer cb.free(output);
-        try copyFromDeviceTracked(&compute, output_buffer, tensorFromCt(k).buffer, norm_bytes);
-        const sigmoid_gate = try cb.sigmoid(q_and_gate[1]);
-        defer cb.free(sigmoid_gate);
-        const ordinary_gated = try cb.multiply(k, sigmoid_gate);
-        defer cb.free(ordinary_gated);
-        const ordinary_gated_values = try cb.toFloat32(ordinary_gated, a);
-        defer a.free(ordinary_gated_values);
-        const before_gate = compute.stats.device_alloc_calls;
-        try std.testing.expect(!try tryCapturedAttentionGate(&cb, k, q_and_gate[1], false));
-        try std.testing.expect(try tryCapturedAttentionGate(&cb, output, q_and_gate[1], false));
-        const gated_values = try cb.toFloat32(output, a);
-        defer a.free(gated_values);
-        try std.testing.expectEqualSlices(f32, ordinary_gated_values, gated_values);
-        try copyFromDeviceTracked(&compute, output_buffer, tensorFromCt(k).buffer, norm_bytes);
-        try std.testing.expect(try tryCapturedAttentionGate(&cb, output, q_and_gate[1], true));
-        const prepared_values = try cb.toFloat32(output, a);
-        defer a.free(prepared_values);
-        try std.testing.expectEqualSlices(f32, ordinary_gated_values, prepared_values);
-        try std.testing.expectEqual(before_gate, compute.stats.device_alloc_calls);
-        try std.testing.expectEqual(@as(usize, 2), owner.attention_gates_in_place);
-    }
-
-    {
-        // The preceding attention layer released its projections before this layer.
-        const original_profile = compute.capability_profile;
-        compute.capability_profile = .lightonocr3;
-        defer compute.capability_profile = original_profile;
-        owner.storage_layout.?.metadata_bytes = metadata.len;
-        owner.storage_layout.?.input_projections = .{ .offset = projection_offset, .bytes = 4 * norm_bytes };
-        owner.storage_layout.?.recurrent_projection_bytes = @splat(norm_bytes);
-        defer {
-            owner.storage_layout.?.metadata_bytes = layout.metadata_bytes;
-            owner.storage_layout.?.input_projections = null;
-            owner.storage_layout.?.recurrent_projection_bytes = @splat(0);
-        }
-        const before_recurrent = compute.stats.device_alloc_calls;
-        for ([_]@import("bounded_decode_graph.zig").Module.RecurrentProjection{ .mixed, .gate, .beta, .decay }, 0..) |kind, index| {
-            const result = (try tryCapturedInputProjection(&cb, input, weight, 3, 2, 2, .{ .recurrent = kind })) orelse return error.TestUnexpectedResult;
-            defer cb.free(result);
-            try std.testing.expectEqual(metadata.ptr + projection_offset + index * norm_bytes, tensorFromCt(result).buffer.ptr);
-            const values = try cb.toFloat32(result, a);
-            defer a.free(values);
-            try std.testing.expectEqualSlices(f32, &.{ 2, 3, 5, 7, 11, 13 }, values);
-        }
-        try std.testing.expectEqual(before_recurrent, compute.stats.device_alloc_calls);
-    }
-
-    var observation = @import("../../execution/runtime_observation.zig").Scope.init();
-    defer observation.deinit();
-    try std.testing.expectError(error.InvalidShape, linearNoBiasWithDestination(&compute, input, weight, 3, 2, 2, false, tensorFromCt(input).buffer));
-    const projected = try claim.projectHead(&cb, input, weight, 3);
-    const entries = observation.snapshot().backend_entries;
-    for (entries.records[0..entries.count]) |entry| {
-        if (entry.family == .linear_no_bias and entry.backend == .cuda) {
-            try std.testing.expectEqual(@as(u64, 1), entry.successful_returns);
-            break;
-        }
-    } else return error.TestUnexpectedResult;
-    const tensor = tensorFromCt(projected);
-    defer cb.free(projected);
-    try std.testing.expectEqual(backing.ptr, tensor.buffer.ptr);
-    try std.testing.expect(!tensor.owns_buffer);
-    const actual = try cb.toFloat32(projected, a);
-    defer a.free(actual);
-    try std.testing.expectEqualSlices(f32, &.{ 2, 3, 5, 7, 11, 13 }, actual);
-
-    // Two rows fit in the assigned bank. All three decisions must occupy
-    // different positions in the second token step after bank reuse.
-    owner.storage_layout.?.head_bytes = 4 * @sizeOf(f32);
-    claim.head_destination = try owner.bindExecutionStorage();
-    try std.testing.expectError(error.InvalidShape, claim.projectHead(&cb, input, weight, 3));
-    const packet_input = try cb.fromFloat32Shape(&.{ 3, 2, 5, 7, 13, 11 }, &.{ 3, 2 });
-    defer cb.free(packet_input);
-    try claim.projectGreedyHead(&cb, &burst, packet_input, weight, 1);
-    const packet_embeddings = try burst.embedding(1);
-    defer cb.free(packet_embeddings);
-    const packet_actual = try cb.toFloat32(packet_embeddings, a);
-    defer a.free(packet_actual);
-    try std.testing.expectEqualSlices(f32, &.{ 2, 3, 5, 7, 2, 3 }, packet_actual);
-
-    owner.storage_layout.?.head_bytes = 0;
-    claim.head_destination = try owner.bindExecutionStorage();
-    const workspace = @import("../../execution/stream_workspace.zig");
-    const plan = try a.create(workspace.Plan);
-    defer a.destroy(plan);
-    plan.* = .{};
-    try std.testing.expectError(error.InvalidExecutionPlan, claim.projectGreedyHead(&cb, &burst, packet_input, weight, 1));
-
-    owner.storage_layout.?.metadata_bytes = metadata.len;
-    owner.storage_layout.?.shared_head_workspace = .{ .offset = head_offset, .bytes = packet_bytes };
-    claim.head_destination = try owner.bindExecutionStorage();
-    try std.testing.expectEqual(metadata.ptr + head_offset, claim.head_destination.?.ptr);
-    try plan.declare(&.{}, null);
-    var assigned = try workspace.Scope.bind(plan, try plan.layout(0), 0, 0);
-    {
-        compute.execution_scope = &assigned;
-        defer compute.execution_scope = null;
-        try claim.projectGreedyHead(&cb, &burst, packet_input, weight, 1);
-    }
-    try std.testing.expect(assigned.complete());
-    const assigned_embeddings = try burst.embedding(1);
-    defer cb.free(assigned_embeddings);
-    const assigned_actual = try cb.toFloat32(assigned_embeddings, a);
-    defer a.free(assigned_actual);
-    try std.testing.expectEqualSlices(f32, packet_actual, assigned_actual);
 }
 
 test "LightOnOCR3 CUDA bounded GEMM refresh drains at an exclusive boundary and refuses capture" {
@@ -47898,61 +45999,6 @@ test "CUDA dense attention preserves physical layouts against independent F64" {
             try std.testing.expectError(error.InvalidShape, cb.scaledDotProductAttention(qct, token, vct, &mask, bias_ct, B, S, H, D));
         }
     }
-}
-
-test "LightOn CUDA graph capability has no benchmark GPU allowlist and explains declines" {
-    // Only policy fields are initialized: no driver or device allocation is
-    // touched by eligibility. Actual graph execution is covered on CUDA.
-    var compute = metadataOnlyTestCompute();
-    compute.lighton.decode_graph_enabled = true;
-    compute.capability_profile = .lightonocr3;
-    compute.ctx.info.compute_major = 8;
-    compute.ctx.info.compute_minor = 0;
-    compute.ctx.info.driver_version = 13000;
-    compute.lighton.attention_enabled = true;
-    compute.lighton.batched_kv_write_enabled = true;
-    compute.lighton.recurrent_batch_enabled = true;
-    compute.lighton.ffn_block_enabled = true;
-    compute.lighton.ffn_bf16_inputs = true;
-    compute.lighton.state_pool_enabled = true;
-    compute.cublaslt = @as(cublaslt_mod.CublasLt, undefined);
-    compute.cublaslt.?.allocator = std.testing.allocator;
-    compute.cublaslt.?.plan_cache_capacity = 1024;
-    compute.lighton.gemm_bucket_rows = false;
-    compute.debug_cuda_graph_capture_active = false;
-    compute.ctx.debug_graph_capture_active = false;
-    compute.resident_training_cache = false;
-    compute.lazy_host_store = null;
-    const Decision = @import("recurrent_device_policy.zig").GraphDecision;
-    for ([_][2]i32{ .{ 8, 0 }, .{ 8, 9 }, .{ 9, 0 }, .{ 12, 1 } }) |cc| {
-        compute.ctx.info.compute_major = cc[0];
-        compute.ctx.info.compute_minor = cc[1];
-        try std.testing.expectEqual(Decision.enabled, compute.lightOnGraphDecision());
-    }
-    compute.lighton.gemm_bucket_rows = true;
-    try std.testing.expectEqual(Decision.enabled, compute.lightOnGraphDecision());
-    try std.testing.expectEqual(@as(usize, 32), lightOnGemmPhysicalRows(&compute, 17));
-    compute.bounded_decode_graph.active = true;
-    try std.testing.expectEqual(@as(usize, 17), lightOnGemmPhysicalRows(&compute, 17));
-    compute.bounded_decode_graph.active = false;
-    compute.ctx.info.driver_version = 12090;
-    try std.testing.expectEqual(Decision.driver_unsupported, compute.lightOnGraphDecision());
-    compute.ctx.info.driver_version = 13000;
-    compute.lighton.state_pool_enabled = false;
-    try std.testing.expectEqual(Decision.state_pool_disabled, compute.lightOnGraphDecision());
-    compute.lighton.state_pool_enabled = true;
-    compute.lighton.bf16_projection_outputs = true;
-    try std.testing.expectEqual(Decision.arithmetic_not_capturable, compute.lightOnGraphDecision());
-    compute.lighton.bf16_projection_outputs = false;
-    compute.resident_training_cache = true;
-    try std.testing.expectEqual(Decision.execution_not_capturable, compute.lightOnGraphDecision());
-    compute.resident_training_cache = false;
-    compute.cublaslt.?.plan_cache_capacity = 8;
-    try std.testing.expectEqual(Decision.plan_cache_too_small, compute.lightOnGraphDecision());
-    compute.cublaslt = null;
-    try std.testing.expectEqual(Decision.cublaslt_unavailable, compute.lightOnGraphDecision());
-    compute.lighton.decode_graph_enabled = false;
-    try std.testing.expectEqual(Decision.operator_disabled, compute.lightOnGraphDecision());
 }
 
 test "CUDA Laya portable warp eligibility depends on loaded symbol and shape" {
@@ -57403,422 +55449,6 @@ test "CUDA auxiliary cache uses prepared backing and retires only after current 
     try std.testing.expect(!probe.under_gate);
 }
 
-test "captured norm cache retains one immutable backing per declared key" {
-    const Cache = @import("prepared_cache.zig");
-    const keys = [_][]const u8{ "lighton.norm_weight.first", "lighton.norm_weight.second" };
-    const requests = [_]Cache.Request{ try Cache.Request.constantSpan(keys[0], 16), try Cache.Request.constantSpan(keys[1], 16) };
-    var slots: [requests.len]CudaCompute.CapturedCacheRoots.Slot = undefined;
-    try std.testing.expectError(error.CapturedCacheRootCapacity, CudaCompute.CapturedCacheRoots.init(slots[0..1], &requests));
-    var roots = try CudaCompute.CapturedCacheRoots.init(&slots, &requests);
-    var compute = metadataOnlyTestCompute();
-    compute.bounded_decode_graph = .{ .active = true, .captured_roots_identity = roots.identity() };
-    var dims = [_]i64{4};
-    var first: CudaTensor = .{ .buffer = .{ .ptr = 16, .len = 16 }, .dtype = .f32, .shape = &dims, .elem_count = 4, .model_constant = true };
-    var second: CudaTensor = .{ .buffer = .{ .ptr = 32, .len = 16 }, .dtype = .f32, .shape = &dims, .elem_count = 4, .model_constant = true };
-    try roots.selected(&compute, keys[1], &second);
-    try roots.selected(&compute, keys[1], &second);
-    try std.testing.expectError(error.CapturedCacheRootChanged, roots.selected(&compute, keys[1], &first));
-    try std.testing.expectError(error.UnownedCapturedCacheKey, roots.selected(&compute, "other", &first));
-    try roots.selected(&compute, keys[0], &first);
-    try std.testing.expectEqual(@as(?*CudaTensor, &first), slots[0]);
-    try std.testing.expectEqual(@as(?*CudaTensor, &second), slots[1]);
-    try std.testing.expectEqual(@as(usize, 2), first.resident_references.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 2), second.resident_references.load(.acquire));
-}
-
-test "captured graph funding rejects copied backend tables before invalid context SDK or scope access" {
-    const Graph = @import("bounded_decode_graph.zig");
-    const positions = [_]u32{ 1, 2, 3, 4, 5, 6 };
-    const key = [_]u64{ 1, 2 };
-    var phase: Graph.GraphPhase = undefined;
-    try phase.initInto(.{ .epoch = 1, .key = &key, .positions = &positions, .rows = 2, .hidden = 1024, .vocab = 8, .future_tokens = 16, .attention_layers = 1, .recurrent_layers = 1 });
-    var copied = vtable;
-    std.mem.doNotOptimizeAway(&copied);
-    try std.testing.expect(@intFromPtr(&copied) != @intFromPtr(&vtable));
-    const backend = ops.ComputeBackend{ .ptr = @ptrFromInt(1), .vtable = &copied };
-    try std.testing.expectError(error.UnsupportedReaderEpochBackend, CudaCompute.inspectCapturedGraphPhase(&backend, &phase, .{}));
-    try std.testing.expectError(error.UnsupportedReaderEpochBackend, CudaCompute.bindCapturedGraphPhase(&backend, &phase, .{}));
-    try std.testing.expectError(error.UnsupportedReaderEpochBackend, CudaCompute.beginBoundedDecodeGraph(&backend, .{}, &phase, phase.descriptor));
-}
-
-test "captured graph prefunded nonempty program and learned workspace replay after exact reader custody park and peer request" {
-    if (comptime !cuda_enabled) return error.SkipZigTest;
-    const Graph = @import("bounded_decode_graph.zig");
-    const Domain = @import("../../runtime/tier/admission_domain.zig").Domain;
-    const Session = @import("../../backends/session.zig").Session;
-    const Sink = @import("../../execution/retirement_sink.zig");
-    var compute = try CudaCompute.testing.init(std.testing.allocator);
-    defer compute.deinit();
-    const domain = try Domain.create();
-    defer domain.release();
-    var marker: u8 = 0;
-    const Owner = struct {
-        fn close(_: *anyopaque) void {}
-    };
-    // This lower-level fixture qualifies exact SDK/custody mechanics. The
-    // public Reader fixture separately owns an actual loaded ModelLifetime.
-    var model = Session.ModelLifetime{ .owner = &marker, .destroy_fn = Owner.close, .admission_domain = domain.pin() };
-    defer model.release();
-    const admission = @import("video_cache_budget.zig").Admission{ .controller = &domain.controller, .limits = .{}, .check_live_memory = false };
-    compute.ctx.video_cache_budget.admission = admission;
-    defer compute.ctx.video_cache_budget.admission = null;
-    var workspace_lease = try domain.controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 4096 }, false);
-    defer workspace_lease.release();
-    var peer_lease = try domain.controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 2048 }, false);
-    defer peer_lease.release();
-    compute.runtime_policy.workspace_bytes = 4096;
-    _ = try compute.cublaslt_workspace_scratch.acquire(&compute.ctx, 4096);
-    var budget = run_memory.RunBudget.init(.{});
-    const scoped = ops.ComputeBackend{ .ptr = &compute, .vtable = &scoped_run_budget_vtable };
-    var slots: [0]CudaCompute.CapturedCacheRoots.Slot = .{};
-    var roots = try CudaCompute.CapturedCacheRoots.init(&slots, &.{});
-    compute.configureRunBudget(&budget);
-    try roots.bind(&scoped, &compute);
-    var parked = CudaCompute.ReaderEpochPark{};
-    defer {
-        if (compute.ctx.debug_graph_capture_active) {
-            compute.bounded_decode_graph.pending_graph = compute.ctx.endStreamCapture() catch platform.inference_process_supervisor.restartWorker();
-        }
-        if (parked.compute != null) {
-            parked.prepareRestore(&scoped, &compute) catch platform.inference_process_supervisor.restartWorker();
-            parked.restore(&scoped, &compute) catch platform.inference_process_supervisor.restartWorker();
-        }
-        compute.clearCapturedGraphWithCleanup(.{ .outside_execution = true }) catch platform.inference_process_supervisor.restartWorker();
-        if (compute.captured_cache_roots == &roots) roots.unbind(&scoped, &compute) catch platform.inference_process_supervisor.restartWorker();
-        compute.configureRunBudget(null);
-        _ = compute.cublaslt_workspace_scratch.buffer.freeChecked(&compute.ctx) catch platform.inference_process_supervisor.restartWorker();
-    }
-    var sink = try Sink.Ref.create();
-    defer sink.release();
-    var guard = try sink.enter();
-    defer guard.finish();
-    var epoch = try guard.retainEpoch();
-    defer epoch.release();
-    const key = [_]u64{ 1, 2, 3 };
-    const positions = [_]u32{ 1, 2, 3, 4, 5, 6 };
-    const descriptor = Graph.Descriptor{ .epoch = 1, .key = &key, .positions = &positions, .sequences = &.{ 7, 8 }, .rows = 2, .hidden = 1024, .vocab = 8, .future_tokens = 16, .attention_layers = 1, .recurrent_layers = 1 };
-    var storage: Graph.GraphPhase = undefined;
-    try storage.initInto(descriptor);
-    storage.mode = .storage;
-    storage.expected_compute = @intFromPtr(&compute);
-    storage.admission = admission;
-    try storage.prepareOutside(&model);
-    defer storage.destroyOutside();
-    try storage.bind(.{ .boundary = &epoch });
-    try compute.bounded_decode_graph.resetPrepared(&compute.ctx, &storage);
-    compute.bounded_decode_graph.epoch_id = 1;
-    try storage.close(.{ .boundary = &epoch });
-    const owner = &compute.bounded_decode_graph;
-    owner.plan.?.allocate(1024, 0x1000);
-    owner.plan.?.release(0x1000);
-    try std.testing.expect(owner.plan.?.finishNoOutput());
-    owner.phase = .capture;
-    var arena: Graph.GraphPhase = undefined;
-    try arena.initInto(descriptor);
-    arena.mode = .arena;
-    arena.expected_compute = @intFromPtr(&compute);
-    arena.old = owner.snapshot();
-    arena.admission = admission;
-    try arena.prepareOutside(&model);
-    defer arena.destroyOutside();
-    try arena.bind(.{ .boundary = &epoch });
-    try owner.reserveArenaPrepared(&compute.ctx, &arena);
-    try arena.close(.{ .boundary = &epoch });
-    try roots.beginGeneration(&compute, .{ .boundary = &epoch });
-    const sentinel: [64]u8 = @splat(0x5a);
-    const zeros: [64]u8 = @splat(0);
-    try compute.cublaslt_workspace_scratch.buffer.copyFromHost(&compute.ctx, &sentinel);
-    try owner.arena.copyFromHost(&compute.ctx, &zeros);
-    try compute.ctx.synchronize();
-    try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_GLOBAL);
-    // One real D2D graph node consumes the exact independently retained vendor
-    // workspace and produces the separately learned/prefunded arena payload.
-    try owner.arena.copyFromDevice(&compute.ctx, compute.cublaslt_workspace_scratch.buffer, sentinel.len);
-    owner.pending_graph = try compute.ctx.endStreamCapture();
-    owner.graph = try compute.ctx.instantiateGraph(owner.pending_graph);
-    try compute.ctx.destroyGraphChecked(&owner.pending_graph);
-    owner.phase = .replay;
-    const graph_pointer = owner.graph;
-    const arena_pointer = owner.arena.ptr;
-    const workspace_pointer = compute.cublaslt_workspace_scratch.buffer.ptr;
-    const exact_owned = domain.controller.snapshot();
-    try compute.ctx.launchGraph(owner.graph);
-    try compute.ctx.synchronize();
-    var actual: [64]u8 = undefined;
-    try owner.arena.copyToHost(&compute.ctx, &actual);
-    try std.testing.expectEqualSlices(u8, &sentinel, &actual);
-    try owner.arena.copyFromHost(&compute.ctx, &zeros);
-    try compute.ctx.synchronize();
-    try parked.park(&scoped, &compute, &roots);
-    guard.finish();
-    epoch.release();
-    try std.testing.expect(compute.run_budget == null);
-    try std.testing.expect(compute.bounded_decode_graph.graph == null);
-    // An actual peer request mutates its own request state/workspace while the
-    // old graph and all its captured addresses remain in exclusive park custody.
-    guard = try sink.enter();
-    epoch = try guard.retainEpoch();
-    const raw = compute.computeBackend();
-    try CudaCompute.beginRequestWithCleanup(&raw, .{ .boundary = &epoch });
-    compute.runtime_policy.workspace_bytes = 2048;
-    _ = try compute.cublaslt_workspace_scratch.acquire(&compute.ctx, 2048);
-    try std.testing.expect(compute.cublaslt_workspace_scratch.buffer.ptr != workspace_pointer);
-    try parked.prepareRestore(&scoped, &compute);
-    try parked.restore(&scoped, &compute);
-    try std.testing.expectEqual(graph_pointer, owner.graph);
-    try std.testing.expectEqual(arena_pointer, owner.arena.ptr);
-    try std.testing.expectEqual(workspace_pointer, compute.cublaslt_workspace_scratch.buffer.ptr);
-    try std.testing.expect(compute.run_budget == &budget);
-    try std.testing.expectEqualDeep(exact_owned, domain.controller.snapshot());
-    const observation = @import("../../execution/runtime_observation.zig");
-    var retirements: observation.KernelScope = undefined;
-    retirements.begin();
-    defer _ = retirements.finish();
-    owner.invalidateMatching(&compute.ctx, .{ .sequence = 9 });
-    owner.invalidateMatching(&compute.ctx, .{ .recurrent = 0x7000 });
-    try CudaCompute.invalidateLightOnDecodeGraphMatching(&raw, .{ .boundary = &epoch }, .page_state_cleanup, .{ .sequence = 9 });
-    try CudaCompute.invalidateLightOnDecodeGraphMatching(&raw, .{ .boundary = &epoch }, .state_mutation, .{ .recurrent = 0x7000 });
-    // Roll back a different live reader's reserved burst using the real KV
-    // hook. Its storage can reuse its tail without touching either graph lane.
-    var kv = try kv_storage_runtime.KvStorageRuntime.init(std.testing.allocator, .{ .backend = .native, .dtype = .f16, .page_size_tokens = 2, .num_kv_heads = 1, .head_dim = 1 });
-    defer kv.deinit();
-    compute.lighton.decode_graph_enabled = true;
-    for (1..9) |id| try std.testing.expectEqual(@as(kv_storage_runtime.SequenceId, @intCast(id)), try kv.attachSequence(kv.poolId()));
-    try kv.appendTokens(8, 10);
-    const shared_blocks = kv.blockTable(8).?.blocks.items;
-    const shared_tail = shared_blocks[4];
-    try std.testing.expectEqual(@as(kv_storage_runtime.SequenceId, 9), try kv.attachSequenceWithRetainedBlocks(kv.poolId(), shared_blocks, 10));
-    try std.testing.expectEqual(@as(u32, 2), kv.storage.blockInfo(shared_tail).?.refcount);
-    kv.setDeviceWriteHook((try CudaKvDeviceStorage.create(std.testing.allocator, &compute, .f16)).hook());
-    var rollback = try kv.prepareTruncateWithCleanup(9, 3, .{ .boundary = &epoch });
-    defer rollback.abort();
-    rollback.commitBackend();
-    rollback.commit();
-    try std.testing.expectEqual(@as(?usize, 7), kv.tokenCount(9));
-    try std.testing.expectEqual(@as(u32, 1), kv.storage.blockInfo(shared_tail).?.refcount);
-    try std.testing.expectEqual(@as(usize, 1), try kv.truncateSequence(9, 1));
-    try std.testing.expectEqual(graph_pointer, owner.graph);
-    try compute.ctx.launchGraph(owner.graph);
-    try compute.ctx.synchronize();
-    try owner.arena.copyToHost(&compute.ctx, &actual);
-    try std.testing.expectEqualSlices(u8, &sentinel, &actual);
-    // No-op rollback on a captured lane still permits replay. A real change
-    // must retire the graph before the logical storage gives up its tail.
-    try std.testing.expectEqual(@as(usize, 0), try kv.truncateSequenceWithCleanup(8, 0, .{ .boundary = &epoch }));
-    try std.testing.expectEqual(graph_pointer, owner.graph);
-    var captured_rollback = try kv.prepareTruncateWithCleanup(8, 3, .{ .boundary = &epoch });
-    defer captured_rollback.abort();
-    try std.testing.expect(owner.graph == null);
-    try std.testing.expectEqual(@as(?usize, 10), kv.tokenCount(8));
-    captured_rollback.commitBackend();
-    captured_rollback.commit();
-    const retired = owner.snapshot();
-    try CudaCompute.invalidateLightOnDecodeGraphWithCleanup(&raw, .{ .boundary = &epoch }, .eager_decode);
-    try CudaCompute.invalidateLightOnDecodeGraphWithCleanup(&raw, .{ .boundary = &epoch }, .foreground_vision);
-    try std.testing.expectEqualDeep(retired, owner.snapshot());
-    try std.testing.expectEqualDeep(observation.CudaDecoderRetirements{
-        .before_replay = 1,
-        .last = .{ .reason = .state_mutation, .stage = .before_replay, .rows = 2 },
-    }, retirements.cuda_decoder_retirements.?);
-
-    try roots.unbind(&scoped, &compute);
-    compute.configureRunBudget(null);
-    _ = try compute.cublaslt_workspace_scratch.buffer.freeChecked(&compute.ctx);
-    try std.testing.expect(domain.controller.snapshot().backend_scratch_bytes > 4096 + 2048);
-    guard.finish();
-    workspace_lease.release();
-    peer_lease.release();
-    try std.testing.expectEqualDeep(@import("../../runtime/tier/memory.zig").AdmissionAmounts{}, domain.controller.snapshot());
-}
-
-test "CUDA reader replays one executable after staged follower replacement" {
-    if (comptime !cuda_enabled) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const Graph = @import("bounded_decode_graph.zig");
-    const Attention = @import("paged_attention_bf16.zig");
-    const RecurrentPage = @import("gated_delta.zig").BatchPage;
-    var compute = try CudaCompute.testing.init(a);
-    defer compute.deinit();
-    const owner = &compute.bounded_decode_graph;
-    var departing = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 64);
-    defer _ = departing.freeChecked(&compute.ctx) catch unreachable;
-    var replacement = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 64);
-    defer _ = replacement.freeChecked(&compute.ctx) catch unreachable;
-    const key = [_]u64{
-        100,                10, 11, 12,            13,
-        21,                 22, 23, departing.ptr, departing.ptr + 16,
-        departing.ptr + 32, 3,  16, 1,             1,
-        4,                  16, 1,  2,             90,
-        91,                 92, 93,
-    };
-    const descriptor: Graph.Descriptor = .{
-        .epoch = 1,
-        .key = &key,
-        .sequences = &.{ 3, 4 },
-        .positions = &.{ 1, 2, 3, 4, 5, 6 },
-        .rows = 2,
-        .hidden = 1024,
-        .vocab = 128,
-        .future_tokens = 16,
-        .attention_layers = 1,
-        .recurrent_layers = 1,
-        .recurrent_page_key_start = 1,
-        .attention_page_key_start = 11,
-        .reserve_rebind_key = true,
-        .attention_page_size = 16,
-        .attention_tokens = &.{ 5, 7 },
-    };
-    const layout = try descriptor.layout();
-    owner.metadata = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, layout.metadata_bytes);
-    owner.storage_layout = layout;
-    owner.host_allocator = a;
-    const Workspace = @import("../../execution/stream_workspace.zig");
-    owner.key_backing = try a.alloc(u64, (layout.host_bytes - @sizeOf(Workspace.Plan)) / @sizeOf(u64));
-    owner.key = owner.key_backing[0..key.len];
-    @memcpy(owner.key, &key);
-    owner.epoch_id = descriptor.epoch;
-    owner.rows = descriptor.rows;
-    owner.hidden = descriptor.hidden;
-    owner.vocab = descriptor.vocab;
-    owner.attention_layers = descriptor.attention_layers;
-    owner.recurrent_layers = descriptor.recurrent_layers;
-    owner.sequences[0..2].* = .{ 3, 4 };
-    owner.sequence_count = 2;
-    owner.recurrent_page_key_start = descriptor.recurrent_page_key_start;
-    owner.attention_page_size = descriptor.attention_page_size;
-    var receipt: buffer_mod.DeviceBuffer = .{};
-    defer _ = receipt.freeChecked(&compute.ctx) catch unreachable;
-    defer compute.clearCapturedGraphWithCleanup(.{ .outside_execution = true }) catch unreachable;
-    const plan = try a.create(Workspace.Plan);
-    owner.plan = plan;
-    plan.* = .{};
-    try plan.declare(&.{}, null);
-    owner.admitted_arena_layout = try plan.layout(0);
-
-    try compute.stageBoundedRecurrentPages(descriptor);
-    owner.recurrent_page_table_staged = true;
-    try compute.resetBoundedGraphInputs(descriptor);
-    const recurrent = owner.recurrentPageTable().?;
-    const attention = owner.attentionPageTables().?;
-    receipt = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, recurrent.len + attention.len + owner.positions().len);
-    const recurrent_receipt = try receipt.borrowRange(0, recurrent.len);
-    const attention_receipt = try receipt.borrowRange(recurrent.len, attention.len);
-    const position_receipt = try receipt.borrowRange(recurrent.len + attention.len, owner.positions().len);
-
-    try compute.ctx.synchronize();
-    try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_GLOBAL);
-    errdefer if (compute.ctx.debug_graph_capture_active) {
-        owner.pending_graph = compute.ctx.endStreamCapture() catch null;
-    };
-    try recurrent_receipt.copyFromDevice(&compute.ctx, recurrent, recurrent.len);
-    try attention_receipt.copyFromDevice(&compute.ctx, attention, attention.len);
-    try position_receipt.copyFromDevice(&compute.ctx, owner.positions(), owner.positions().len);
-    owner.pending_graph = try compute.ctx.endStreamCapture();
-    owner.graph = try compute.ctx.instantiateGraph(owner.pending_graph);
-    try compute.ctx.destroyGraphChecked(&owner.pending_graph);
-    owner.phase = .replay;
-
-    const exec = owner.graph;
-    try compute.ctx.launchGraph(exec);
-    try compute.ctx.synchronize();
-    var pages: [2]RecurrentPage = undefined;
-    var table: Attention.PageTable = undefined;
-    var positions: [6]u32 = undefined;
-    try recurrent_receipt.copyToHost(&compute.ctx, std.mem.asBytes(&pages));
-    try attention_receipt.copyToHost(&compute.ctx, std.mem.asBytes(&table));
-    try std.testing.expectEqual(departing.ptr, pages[1].state);
-    try std.testing.expectEqual(@as(u32, 2), table.blocks[1]);
-    try std.testing.expectEqual(@as(u32, 7), table.pages[1].tokens);
-
-    try std.testing.expect(owner.canSuspendForForeground());
-    if (platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_REBIND")) {
-        const backend = compute.computeBackend();
-        try CudaCompute.invalidateLightOnDecodeGraphWithCleanup(&backend, .{ .outside_execution = true }, .foreground_vision);
-        try std.testing.expect(owner.rebind_required);
-        try std.testing.expectEqual(exec, owner.graph);
-    }
-    try std.testing.expect(!try compute.suspendBoundedGraphBinding(.{ .outside_execution = true }, .{ .sequence = 3 }));
-    try std.testing.expect(try compute.suspendBoundedGraphBinding(.{ .outside_execution = true }, .{ .sequence = 4 }));
-    try std.testing.expect(owner.rebind_required);
-    const backend = compute.computeBackend();
-    try CudaCompute.invalidateLightOnDecodeGraphWithCleanup(&backend, .{ .outside_execution = true }, .foreground_vision);
-    try CudaCompute.invalidateLightOnDecodeGraphWithCleanup(&backend, .{ .outside_execution = true }, .mixed_prefill);
-    try std.testing.expectEqual(exec, owner.graph);
-    try std.testing.expect(owner.canSuspendForForeground());
-    owner.vendor_workspace = try receipt.borrowRange(0, 64);
-    try std.testing.expect(!owner.canSuspendForForeground());
-    owner.vendor_workspace = .{};
-
-    _ = try departing.freeChecked(&compute.ctx);
-    var replacement_key: [key.len + 1]u64 = undefined;
-    @memcpy(replacement_key[0..19], key[0..19]);
-    replacement_key[19] = 7;
-    @memcpy(replacement_key[20..], key[19..]);
-    replacement_key[8..11].* = .{ replacement.ptr, replacement.ptr + 16, replacement.ptr + 32 };
-    replacement_key[15] = 5;
-    replacement_key[17] = 2;
-    replacement_key[18] = 6;
-    var next = descriptor;
-    next.key = &replacement_key;
-    next.sequences = &.{ 3, 5 };
-    next.positions = &.{ 7, 8, 9, 11, 12, 13 };
-    var phase: Graph.GraphPhase = undefined;
-    next.attention_tokens = &.{ 9, 0 };
-    try phase.initInto(next);
-    try std.testing.expectError(error.InvalidExecutionPlan, compute.rebindBoundedGraphInputs(&phase));
-    try std.testing.expect(owner.rebind_required);
-    const Never = struct {
-        fn record(_: *anyopaque, _: *CudaCompute.BoundedDecodeClaim) !void {
-            return error.UnexpectedRecording;
-        }
-    };
-    var claim: CudaCompute.BoundedDecodeClaim = .{ .compute = &compute, .head_destination = null };
-    try std.testing.expectError(error.InvalidExecutionPlan, claim.run(&compute, Never.record));
-    next.attention_tokens = &.{ 9, 12 };
-    try phase.initInto(next);
-    try compute.rebindBoundedGraphInputs(&phase);
-    try std.testing.expectEqual(exec, owner.graph);
-    try std.testing.expect(owner.matches(next));
-    try std.testing.expectEqual(recurrent.ptr, owner.recurrentPageTable().?.ptr);
-    try std.testing.expectEqual(attention.ptr, owner.attentionPageTables().?.ptr);
-    try compute.ctx.launchGraph(exec);
-    try compute.ctx.synchronize();
-    try recurrent_receipt.copyToHost(&compute.ctx, std.mem.asBytes(&pages));
-    try attention_receipt.copyToHost(&compute.ctx, std.mem.asBytes(&table));
-    try position_receipt.copyToHost(&compute.ctx, std.mem.asBytes(&positions));
-    try std.testing.expectEqual(replacement.ptr, pages[1].state);
-    try std.testing.expectEqual(@as(u32, 6), table.blocks[1]);
-    try std.testing.expectEqual(@as(u32, 7), table.blocks[2]);
-    try std.testing.expectEqual(@as(u32, 12), table.pages[1].tokens);
-    try std.testing.expectEqualSlices(u32, next.positions, &positions);
-}
-
-test "scalar CUDA replay publishes only its bound full-attention KV layers" {
-    const a = std.testing.allocator;
-    const compute = try a.create(CudaCompute);
-    defer a.destroy(compute);
-    compute.bounded_decode_graph = .{ .scalar_partition = .{ .chunk_size = 32, .chunk_count = 3 }, .attention_layers = 2 };
-    var device = CudaKvDeviceStorage{ .allocator = a, .compute = compute, .dtype = .f16 };
-    defer device.layers.deinit(a);
-    var storage: kv_storage_runtime.KvStorageRuntime = undefined;
-    storage.device_write_hook = device.hook();
-    for ([_][2]usize{ .{ 0, 1 }, .{ 3, 7 } }) |slots| {
-        device.revision = 1;
-        device.layers.clearRetainingCapacity();
-        for (0..8) |slot| try device.layers.put(a, try device.layerKey(1, slot), .{ .token_count = 19 });
-        var claim = CudaCompute.BoundedDecodeClaim{ .compute = compute, .head_destination = null, .launch_route = .recorded_and_launched };
-        claim.noteKvTokens(&storage, 21, &slots);
-        try std.testing.expectEqual(@as(u64, 1), device.revision);
-        claim.launch_route = .replayed;
-        claim.noteKvTokens(&storage, 23, &slots);
-        try std.testing.expectEqual(@as(u64, 5), device.revision);
-        for (0..8) |slot| {
-            const expected: usize = if (std.mem.indexOfScalar(usize, &slots, slot) != null) 23 else 19;
-            try std.testing.expectEqual(expected, device.layers.get(try device.layerKey(1, slot)).?.token_count);
-        }
-    }
-}
-
 test "CUDA KV typed mutation refuses copied hook table before invalid context cast" {
     var copied = CudaKvDeviceStorage.hook_vtable;
     std.mem.doNotOptimizeAway(&copied);
@@ -58016,111 +55646,6 @@ test "CUDA checked deferred drain reports each successful SDK death before a lat
     try synchronizeAndDrainDeferredDeviceFreesUnlockedUsing(&compute, true);
     try std.testing.expectEqual(baseline, compute.ctx.device_allocations.snapshot().live);
     try std.testing.expectEqual(reported + 160, compute.stats.deferred_free_reclaimed_bytes);
-}
-
-test "CUDA actual nonempty managed graph outside State cleanup refunds only after real KV and graph mutex unlock" {
-    if (comptime !cuda_enabled) return error.SkipZigTest;
-    const Graph = @import("bounded_decode_graph.zig");
-    const Memory = @import("../../runtime/tier/memory.zig");
-    const Domain = @import("../../runtime/tier/admission_domain.zig").Domain;
-    const Session = @import("../../backends/session.zig").Session;
-    const NativeState = @import("../../execution/decode_state_runtime.zig").NativeDecodeState;
-    const Manager = @import("../../runtime/kv/manager.zig").KvManager;
-    const Sink = @import("../../execution/retirement_sink.zig");
-    var compute = try CudaCompute.testing.init(std.testing.allocator);
-    defer compute.deinit();
-    compute.lighton.decode_graph_enabled = true;
-    var kv_mutex: std.atomic.Mutex = .unlocked;
-    const Probe = struct {
-        kv: *std.atomic.Mutex,
-        compute: *CudaCompute,
-        releases: usize = 0,
-        held: bool = false,
-        fn check(self: *@This()) void {
-            if (!self.kv.tryLock()) self.held = true else self.kv.unlock();
-            if (!self.compute.bounded_decode_graph.mutex.tryLock()) self.held = true else self.compute.bounded_decode_graph.mutex.unlock();
-        }
-        fn reserve(raw: *anyopaque, _: Memory.AdmissionAmounts) Memory.AdmissionResourceError!usize {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.check();
-            return 1;
-        }
-        fn retain(raw: *anyopaque, _: usize, _: Memory.AdmissionAmounts) Memory.AdmissionResourceError!void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.check();
-        }
-        fn release(raw: *anyopaque, _: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.check();
-            self.releases += 1;
-        }
-    };
-    var probe = Probe{ .kv = &kv_mutex, .compute = &compute };
-    const domain = try Domain.create();
-    defer domain.release();
-    try domain.controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
-    var marker: u8 = 0;
-    const Model = struct {
-        fn close(_: *anyopaque) void {}
-    };
-    var model = Session.ModelLifetime{ .owner = &marker, .destroy_fn = Model.close, .admission_domain = domain.pin() };
-    defer model.release();
-    var manager = Manager.init(std.testing.allocator);
-    defer manager.deinit();
-    const config: kv_pool_mod.KvPoolConfig = .{ .backend = .cuda, .dtype = .f16, .page_size_tokens = 4, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 8 };
-    const pool = try manager.addPool(config);
-    var storage = try kv_storage_runtime.KvStorageRuntime.init(std.testing.allocator, config);
-    defer storage.deinit();
-    const backend = compute.computeBackend();
-    try backend.provisionKvDeviceWriteHook(&storage);
-    var state = NativeState.initPaged(std.testing.allocator, &manager, pool, null);
-    state.kv_storage = &storage;
-    state.kv_lock = &kv_mutex;
-    var state_live = true;
-    defer if (state_live) state.deinitWithCleanup(.{ .outside_execution = true }) catch platform.inference_process_supervisor.restartWorker();
-    try state.notePrefill(1);
-    const key = [_]u64{ 1, 2, 3 };
-    const positions = [_]u32{ 1, 2, 3, 4, 5, 6 };
-    var phase: Graph.GraphPhase = undefined;
-    try phase.initInto(.{ .epoch = 1, .key = &key, .positions = &positions, .rows = 2, .hidden = 1024, .vocab = 8, .future_tokens = 16, .attention_layers = 1, .recurrent_layers = 1 });
-    phase.mode = .storage;
-    phase.expected_compute = @intFromPtr(&compute);
-    phase.admission = .{ .controller = &domain.controller, .limits = .{}, .check_live_memory = false };
-    try phase.prepareOutside(&model);
-    defer phase.destroyOutside();
-    var sink = try Sink.Ref.create();
-    defer sink.release();
-    var guard = try sink.enter();
-    defer guard.finish();
-    var epoch = try guard.retainEpoch();
-    defer epoch.release();
-    try phase.bind(.{ .boundary = &epoch });
-    const graph = &compute.bounded_decode_graph;
-    try graph.resetPrepared(&compute.ctx, &phase);
-    graph.epoch_id = 1;
-    try phase.close(.{ .boundary = &epoch });
-    guard.finish();
-    const zeros: [128]u8 = @splat(0);
-    try graph.metadata.copyFromHost(&compute.ctx, &zeros);
-    try compute.ctx.synchronize();
-    try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_GLOBAL);
-    const source = buffer_mod.DeviceBuffer{ .ptr = graph.metadata.ptr, .len = 64, .borrowed = true };
-    const target = buffer_mod.DeviceBuffer{ .ptr = graph.metadata.ptr + 64, .len = 64, .borrowed = true };
-    try target.copyFromDevice(&compute.ctx, source, 64);
-    graph.pending_graph = try compute.ctx.endStreamCapture();
-    graph.graph = try compute.ctx.instantiateGraph(graph.pending_graph);
-    try compute.ctx.destroyGraphChecked(&graph.pending_graph);
-    graph.phase = .replay;
-    try compute.ctx.launchGraph(graph.graph);
-    try compute.ctx.synchronize();
-    const releases = probe.releases;
-    try std.testing.expect(domain.controller.snapshot().backend_scratch_bytes > 0);
-    try state.deinitWithCleanup(.{ .outside_execution = true });
-    state_live = false;
-    try std.testing.expect(!probe.held);
-    try std.testing.expect(probe.releases > releases);
-    try std.testing.expect(state.sequence_id == null and graph.graph == null and graph.metadata.ptr == 0);
-    try std.testing.expectEqualDeep(Memory.AdmissionAmounts{}, domain.controller.snapshot());
 }
 
 test "CUDA pinned metadata cold funding warm uploads and checked host event retirement preserve current B" {
@@ -58757,10 +56282,6 @@ test "CUDA reserved paged read rejects copied foreign hooks and invalid runtime 
     var query = CudaTensor{ .buffer = .{ .ptr = 1, .len = 128 }, .dtype = .f32, .shape = &shape, .elem_count = 32, .owns_buffer = false, .owns_shape = false };
     var expected = metadataOnlyTestCompute();
     var foreign = metadataOnlyTestCompute();
-    const backend = expected.computeBackend();
-    var graph_words: [4]u64 = undefined;
-    try std.testing.expect(!CudaCompute.lightOnGraphKvBackingAvailable(&backend, &storage));
-    try std.testing.expect(try CudaCompute.lightOnGraphKvWords(&backend, &storage, 1, 16, 16, &.{0}, &graph_words) == null);
 
     const attention = ops.AttentionContext{ .mode = .paged_decode, .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .kv_storage = &storage, .kv_cache = .{ .sequence_id = 1, .pool_id = 0, .logical_block_count = 1, .tail_tokens = 1, .logical_blocks = &.{0}, .kv_storage = &storage } };
     var paged = kv_storage_runtime.DevicePagedKvLayer{ .runtime = @ptrFromInt(1), .slot = 0, .format = cuda_kv_format_f16, .token_count = 1, .key_row_bytes = 64, .base_key_row_bytes = 64, .v_row_stride = 64, .page_size_tokens = 16, .position_offset = 0 };
@@ -58768,7 +56289,6 @@ test "CUDA reserved paged read rejects copied foreign hooks and invalid runtime 
     std.mem.doNotOptimizeAway(&copied);
     try std.testing.expect(@intFromPtr(&copied) != @intFromPtr(&CudaKvDeviceStorage.hook_vtable));
     storage.device_write_hook = .{ .ctx = @ptrFromInt(1), .vtable = &copied };
-    try std.testing.expect(!CudaCompute.lightOnGraphKvBackingAvailable(&backend, &storage));
     try std.testing.expectError(error.InvalidPagedKvState, gqaPagedAttentionWithCompressedDeviceKv(&expected, @ptrCast(&query), null, attention, paged, 1, 1, 1, 32));
     storage.device_write_hook = .{ .ctx = @ptrFromInt(2), .vtable = &CudaKvDeviceStorage.hook_vtable };
     try std.testing.expectError(error.InvalidPagedKvState, gqaPagedAttentionWithCompressedDeviceKv(&expected, @ptrCast(&query), null, attention, paged, 1, 1, 1, 32));
@@ -58776,7 +56296,6 @@ test "CUDA reserved paged read rejects copied foreign hooks and invalid runtime 
     paged.runtime = &other;
     storage.device_write_hook = .{ .ctx = &other, .vtable = &CudaKvDeviceStorage.hook_vtable };
     try std.testing.expectError(error.InvalidPagedKvState, gqaPagedAttentionWithCompressedDeviceKv(&expected, @ptrCast(&query), null, attention, paged, 1, 1, 1, 32));
-    try std.testing.expect(!CudaCompute.lightOnGraphKvBackingAvailable(&backend, &storage));
     var donor_read = attention;
     donor_read.read_only_kv_owner = @ptrCast(&foreign);
     try std.testing.expectError(error.InvalidPagedKvState, gqaPagedAttentionWithCompressedDeviceKv(&expected, @ptrCast(&query), null, donor_read, paged, 1, 1, 1, 32));
@@ -58784,8 +56303,6 @@ test "CUDA reserved paged read rejects copied foreign hooks and invalid runtime 
     donor_read.read_only_kv_owner = @ptrCast(&expected);
     try std.testing.expectError(error.InvalidPagedKvState, gqaPagedAttentionWithCompressedDeviceKv(&expected, @ptrCast(&query), null, donor_read, paged, 1, 1, 1, 32));
     other.compute = &expected;
-    try std.testing.expect(CudaCompute.lightOnGraphKvBackingAvailable(&backend, &storage));
-    try std.testing.expect(try CudaCompute.lightOnGraphKvWords(&backend, &storage, 1, 16, 16, &.{0}, &graph_words) == null);
     try std.testing.expect(other.layers.count() == 0); // no phantom allocation/publication
 }
 

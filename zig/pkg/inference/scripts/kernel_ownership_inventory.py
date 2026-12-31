@@ -62,13 +62,7 @@ def verify_shared_dependencies(root):
     core = root / "zig/lib/tile/src"
     cache = root / "zig/pkg/inference/src/ops/cuda/retained_execution_cache.zig"
     bindings = cache.with_name("encoder_multimodal.zig")
-    retained = [
-        cache.with_name(name + ".zig")
-        for name in (
-            "bounded_decode_graph",
-            "recurrent_device_policy",
-        )
-    ]
+    retained = [cache.with_name(name + ".zig") for name in ("recurrent_device_policy",)]
     imports = re.compile(r'@import\(\s*"([^"\n]+)"\s*\)')
     checked = []
     for source in sorted(core.rglob("*.zig")) + [

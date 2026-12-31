@@ -194,7 +194,6 @@ test {
         _ = @import("ops/cuda/embedded_module.zig");
         _ = @import("ops/cuda/pooled_key_mask.zig");
         _ = @import("ops/cuda/audio_execution_plan.zig");
-        _ = @import("ops/cuda/bounded_decode_graph.zig");
     }
     _ = @import("ops/kernel_geometry.zig");
     _ = @import("backends/onnx_projection_pack.zig");

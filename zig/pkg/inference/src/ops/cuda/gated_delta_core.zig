@@ -39,7 +39,6 @@ const copyToHostTrackedAndSync = cuda_compute.copyToHostTrackedAndSync;
 const ensureF32 = cuda_compute.ensureF32;
 const isImmutableResidentWeight = cuda_compute.isImmutableResidentWeight;
 const lightOnDevice = cuda_compute.lightOnDevice;
-const lightOnOwnedDecodeCapture = cuda_compute.lightOnOwnedDecodeCapture;
 const releaseDeviceBuffer = cuda_compute.releaseDeviceBuffer;
 const tensorFromCt = cuda_compute.tensorFromCt;
 const allocRetainedDeviceBuffer = cuda_compute.allocRetainedDeviceBuffer;
@@ -57,7 +56,7 @@ pub fn gatedDeltaLinearCoreBatch(cb: *const ops.ComputeBackend, states: []const 
     if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.lighton.recurrent_batch_enabled or self.capability_profile != .lightonocr3 or states.len == 0 or states.len > 64) return null;
-    if (((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self))) return error.CudaGraphCaptureUnsafeTempAlloc;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeTempAlloc;
     if (!@import("gated_delta.zig").packetGeometrySupported(request.key_heads, request.value_heads, request.dim, request.value_dim, request.conv_kernel)) return null;
     if (!std.math.isFinite(request.eps) or request.eps <= 0) return error.InvalidTensorShape;
     const kh = request.key_heads;
@@ -117,7 +116,7 @@ pub fn gatedDeltaLinearCoreBatch(cb: *const ops.ComputeBackend, states: []const 
     };
     // A one-page packet replaces only the scalar cached-gate schedule.
     // Warm/capture/replay have their own minimum attention packet width.
-    if (states.len == 1 and (!fused_decode or !self.lighton.cached_recurrent_gates or (self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition == null))) return null;
+    if (states.len == 1 and (!fused_decode or !self.lighton.cached_recurrent_gates)) return null;
     try self.lighton.recurrent.init(&self.ctx);
     const output = try recurrentLayerOutput(self, states.len, width, inputs);
     errdefer cb.free(output);
@@ -133,12 +132,7 @@ pub fn gatedDeltaLinearCoreBatch(cb: *const ops.ComputeBackend, states: []const 
         }
         errdefer self.ctx.synchronize() catch {};
         for (states) |state| state.failed = true;
-        const owner = &self.bounded_decode_graph;
-        const pages = if (owner.active) try owner.nextRecurrentPageLayer(states.len) else null;
-        if (pages) |table|
-            try self.lighton.recurrent.runFusedDecodeWithDevicePages(&self.ctx, &decode_params, table, owner.capture_step)
-        else
-            try self.lighton.recurrent.runFusedDecode(&self.ctx, &decode_params);
+        try self.lighton.recurrent.runFusedDecode(&self.ctx, &decode_params);
         for (states) |state| {
             std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);
             state.failed = false;
@@ -146,9 +140,8 @@ pub fn gatedDeltaLinearCoreBatch(cb: *const ops.ComputeBackend, states: []const 
         return output;
     }
     const scratch_layout = try @import("gated_delta.zig").PacketScratch.init(states.len, channels, width);
-    const planned = self.bounded_decode_graph.active;
-    var scratch = if (planned) try self.bounded_decode_graph.bindRecurrentWorkspace(scratch_layout) else try allocOperationScratch(self, scratch_layout.bytes);
-    defer if (!planned) releaseDeviceBuffer(self, &scratch);
+    var scratch = try allocOperationScratch(self, scratch_layout.bytes);
+    defer releaseDeviceBuffer(self, &scratch);
     params.conv = scratch.ptr;
     params.core = scratch.ptr + scratch_layout.core_offset;
     params.out = tensorFromCt(output).buffer.ptr;
@@ -166,7 +159,7 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
     const verified: ?*VerifiedPair = if (@hasField(@TypeOf(request), "verified_transaction")) request.verified_transaction else null;
     if (!supportsRaggedCoreRows(cb, states.len) or (states.len == 1 and verified == null)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self))) return error.CudaGraphCaptureUnsafeTempAlloc;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeTempAlloc;
     if (lengths.len != states.len) return error.InvalidTensorShape;
     if (!@import("gated_delta.zig").packetGeometrySupported(request.key_heads, request.value_heads, request.dim, request.value_dim, request.conv_kernel)) return null;
     if (!std.math.isFinite(request.eps) or request.eps <= 0) return error.InvalidTensorShape;
@@ -187,11 +180,9 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
     }
     if (verified) |pair| {
         if (pair.owner != self or pair.rows != states.len or pair.value_heads != vh or pair.phase != .encoding or
-            pair.bound >= pair.states.len or self.bounded_decode_graph.active) return error.InvalidExecutionPlan;
+            pair.bound >= pair.states.len) return error.InvalidExecutionPlan;
         for (lengths) |length| if (length != 2) return error.InvalidExecutionPlan;
     }
-    const planned = self.bounded_decode_graph.active;
-    if (planned and rows != states.len) return error.InvalidExecutionPlan;
     const inputs = [_]CT{ request.mixed, request.z, request.beta, request.a };
     const counts = [_]usize{ rows * channels, rows * width, rows * vh, rows * vh };
     for (inputs, counts) |input, count| {
@@ -228,18 +219,13 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
     // Packets submit in stream order. Each packet consumes its own
     // intermediate results before the next can overwrite the bank.
     const scratch_layout = if (only_decode or verified != null) null else try @import("gated_delta.zig").PacketScratch.init(largest_packet_rows, channels, width);
-    // Reject an invalid graph binding before creating or uploading state.
-    const assigned = if (planned and scratch_layout != null)
-        try self.bounded_decode_graph.bindRecurrentWorkspace(scratch_layout.?)
-    else
-        null;
     try self.lighton.recurrent.init(&self.ctx);
     const pre_admitted = if (@hasField(@TypeOf(request), "device_state_admitted")) request.device_state_admitted else false;
     for (states) |state| try self.prepareLightOnRecurrentState(state, weights, weight_counts, kh, vh, pre_admitted);
     const output = try recurrentLayerOutput(self, rows, width, inputs);
     errdefer cb.free(output);
-    var scratch = assigned orelse if (scratch_layout) |layout| try allocOperationScratch(self, layout.bytes) else buffer_mod.DeviceBuffer{};
-    defer if (!planned) releaseDeviceBuffer(self, &scratch);
+    var scratch = if (scratch_layout) |layout| try allocOperationScratch(self, layout.bytes) else buffer_mod.DeviceBuffer{};
+    defer releaseDeviceBuffer(self, &scratch);
     var packets: [2]@import("gated_delta.zig").RaggedParams = undefined;
     var packet_rows: [2]u32 = @splat(0);
     var packet_count: usize = 0;
@@ -282,8 +268,6 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
     }
     const layer_records = if (verified) |pair| try pair.bindLayer(states) else null;
     for (states) |state| state.failed = true;
-    const owner = &self.bounded_decode_graph;
-    const pages = if (planned and only_decode) try owner.nextRecurrentPageLayer(states.len) else null;
     const page_bytes = @sizeOf(@import("gated_delta.zig").BatchPage);
     var page_offset: usize = 0;
     for (packets[0..packet_count], packet_rows[0..packet_count]) |*params, count| {
@@ -292,12 +276,6 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
             const stride = verified.?.page_record_bytes;
             try self.lighton.recurrent.runVerifiedPair(&self.ctx, params, try records.borrowRange(page_index * stride, @as(usize, params.base.items) * stride));
             page_offset += @as(usize, params.base.items) * page_bytes;
-        } else if (pages) |table| {
-            const packet_bytes = @as(usize, params.base.items) * page_bytes;
-            try self.lighton.recurrent.runFusedDecodeWithDevicePages(&self.ctx, params, try table.borrowRange(page_offset, packet_bytes), owner.capture_step);
-            self.lighton.recurrent.ragged_batch_calls += 1;
-            self.lighton.recurrent.ragged_query_rows += count;
-            page_offset += packet_bytes;
         } else try self.lighton.recurrent.runRaggedWithDecodeFusion(&self.ctx, params, count, fused_decode);
     }
     if (verified) |pair| {
@@ -412,8 +390,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
         return null;
     }
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const scalar_graph = self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null;
-    if ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !(scalar_graph and lightOnOwnedDecodeCapture(self))) return error.CudaGraphCaptureUnsafeTempAlloc;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeTempAlloc;
     const n = request.seq_len;
     const kh = request.key_heads;
     const vh = request.value_heads;
@@ -429,7 +406,6 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     {
         if (try gatedDeltaLinearCoreBatch(cb, &.{state}, request)) |core| return core;
     }
-    if (scalar_graph) return error.InvalidExecutionPlan;
     const channels = (2 * kh + vh) * 128;
     const width = vh * 128;
     const inputs = [_]CT{ request.mixed, request.z, request.beta, request.a };
