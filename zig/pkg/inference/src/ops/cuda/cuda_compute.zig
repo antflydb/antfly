@@ -31239,6 +31239,28 @@ fn sdpaUnmaskedVideoBatch(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, se
     return sdpaUnmaskedAttention(ctx, q, k, v, batch, seq, heads, dim, true, true);
 }
 
+/// Long token-major unmasked F32 attention through the F16 key/value tiles
+/// (`attention_unmasked.tilesLongF16Kv`): K and V are rounded to F16 once
+/// into operation scratch (`__float2half_rn`, the rounding the F32 tiles
+/// apply to every staged tile) and the tiles copy them with `cp.async`. The
+/// output bits are the F32 long tiles'. False when the shape is shorter or
+/// no kernel serves it.
+fn launchLongTilesF16Kv(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !bool {
+    const attention_unmasked = @import("../../tile/attention_unmasked.zig");
+    if (seq_len < attention_unmasked.tile_long_min_keys or self.ctx.info.compute_major < 8) return false;
+    if (std.mem.indexOfScalar(u32, &attention_unmasked.tile_long_f16kv_widths, std.math.cast(u32, head_dim) orelse return false) == null) return false;
+    if (self.kernels.attention_tiles_long_f16kv_d64_token_major == null or self.kernels.f32_to_f16 == null) return false;
+    const count = try checkedMul(try checkedMul(batch, seq_len), try checkedMul(num_heads, head_dim));
+    if (count > std.math.maxInt(u32)) return false;
+    var scratch = try allocOperationScratch(self, try checkedMul(count, 4));
+    defer releaseDeviceBuffer(self, &scratch);
+    const k16 = try scratch.borrowRange(0, count * 2);
+    const v16 = try scratch.borrowRange(count * 2, count * 2);
+    try self.kernels.launchF32ToF16(&self.ctx, k16, k, count);
+    try self.kernels.launchF32ToF16(&self.ctx, v16, v, count);
+    return self.kernels.launchAttentionTilesLongF16Kv(&self.ctx, dst, q, k16, v16, .{}, batch, seq_len, num_heads, head_dim, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))));
+}
+
 fn sdpaUnmaskedVisionTensorCore(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     // This public entry is an unmasked BSHD adapter shared across models.
@@ -31285,6 +31307,11 @@ fn sdpaUnmaskedVisionTensorCore(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, b
     {
         var output = try OwnedF32Output.alloc(self, q_tensor.shape, count);
         defer output.deinit();
+        if (try launchLongTilesF16Kv(self, output.buffer, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, batch, seq_len, num_heads, head_dim)) {
+            self.stats.attention_tiles_f16_launches += 1;
+            self.stats.launch_attention += 3;
+            return output.intoTensor();
+        }
         if (try self.kernels.launchAttentionTilesF16(&self.ctx, output.buffer, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, .{}, batch, seq_len, num_heads, head_dim, false, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))))) {
             self.stats.attention_tiles_f16_launches += 1;
             self.stats.launch_attention += 1;

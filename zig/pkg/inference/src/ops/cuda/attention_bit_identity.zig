@@ -272,6 +272,71 @@ test "attention tiles match the F64 oracle at BERT, width-72 vision and long-seq
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
+// The F16 key/value long tiles (`tilesLongF16Kv`, `cp.async` staging, 128
+// queries a block) against the F32 long tiles on the same inputs: K and V
+// rounded to F16 by `launchF32ToF16` give the same output bits, including a
+// ragged last query block and key tile. The F64 bound covers both.
+test "attention F16 key/value long tiles match the F32 long tiles bit for bit" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    if (compute.kernels.attention_tiles_long_f16kv_d64_token_major == null) return error.TestUnexpectedResult;
+    const Case = struct { batch: usize, seq: usize, heads: usize };
+    const cases = [_]Case{ .{ .batch = 1, .seq = 2048, .heads = 2 }, .{ .batch = 2, .seq = 2341, .heads = 3 }, .{ .batch = 1, .seq = 4100, .heads = 1 } };
+    for (cases, 0..) |c, case_index| {
+        const dim: usize = 64;
+        const width = c.heads * dim;
+        const count = c.batch * c.seq * width;
+        const host = try a.alloc(f32, 3 * count);
+        defer a.free(host);
+        const q = host[0..count];
+        const k = host[count .. 2 * count];
+        const v = host[2 * count ..];
+        fill(q, @intCast(case_index + 301), .uniform, 0, width);
+        fill(k, @intCast(case_index + 301), .uniform, 1, width);
+        fill(v, @intCast(case_index + 301), .uniform, 2, width);
+        for (q) |*x| x.* *= 3;
+        var qd = try upload(&compute, q);
+        defer qd.free(&compute.ctx);
+        var kd = try upload(&compute, k);
+        defer kd.free(&compute.ctx);
+        var vd = try upload(&compute, v);
+        defer vd.free(&compute.ctx);
+        var k16 = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, count * 2);
+        defer k16.free(&compute.ctx);
+        var v16 = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, count * 2);
+        defer v16.free(&compute.ctx);
+        var expected_out = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, count * 4);
+        defer expected_out.free(&compute.ctx);
+        var got_out = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, count * 4);
+        defer got_out.free(&compute.ctx);
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+        if (!try compute.kernels.launchAttentionTilesF16(&compute.ctx, expected_out, qd, kd, vd, .{}, c.batch, c.seq, c.heads, dim, false, scale)) return error.TestUnexpectedResult;
+        try compute.kernels.launchF32ToF16(&compute.ctx, k16, kd, count);
+        try compute.kernels.launchF32ToF16(&compute.ctx, v16, vd, count);
+        if (!try compute.kernels.launchAttentionTilesLongF16Kv(&compute.ctx, got_out, qd, k16, v16, .{}, c.batch, c.seq, c.heads, dim, scale)) return error.TestUnexpectedResult;
+        try compute.ctx.synchronize();
+        const expected = try a.alloc(f32, count);
+        defer a.free(expected);
+        const got = try a.alloc(f32, count);
+        defer a.free(got);
+        try expected_out.copyToHost(&compute.ctx, std.mem.sliceAsBytes(expected));
+        try got_out.copyToHost(&compute.ctx, std.mem.sliceAsBytes(got));
+        const mismatch = compareBits(expected, got);
+        const oracle = try a.alloc(f32, count);
+        defer a.free(oracle);
+        @memset(oracle, 0);
+        try tile_attention.reference(attention_unmasked.tiles(64, .token_major), .{ .q = q, .k = k, .v = v, .out = oracle, .tq = c.seq, .tk = c.seq, .heads = c.heads, .ld_q = width, .ld_k = width, .ld_v = width, .ld_o = width, .scale = scale, .batch = c.batch });
+        var worst: f32 = 0;
+        for (got, oracle) |x, y| worst = @max(worst, @abs(x - y));
+        std.debug.print("attention F16 key/value long tiles case {d} ({d}x{d} rows, {d} heads): {d} differing bits, max |gpu - f64| = {e}\n", .{ case_index, c.batch, c.seq, c.heads, mismatch.count, worst });
+        try std.testing.expectEqual(@as(usize, 0), mismatch.count);
+        try std.testing.expect(worst <= 4e-3);
+    }
+}
+
 fn toBf16(x: f32) u16 {
     const bits: u32 = @bitCast(x);
     return @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);

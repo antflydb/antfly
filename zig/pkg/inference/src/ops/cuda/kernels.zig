@@ -2224,6 +2224,7 @@ pub const KernelModule = struct {
     attention_tiles_long_bf16_d64_token_major: driver_mod.CUfunction = null,
     attention_tiles_long_f16_d72_token_major: driver_mod.CUfunction = null,
     attention_tiles_long_bf16_d72_token_major: driver_mod.CUfunction = null,
+    attention_tiles_long_f16kv_d64_token_major: driver_mod.CUfunction = null,
     attention_tiles_shared_ready: u16 = 0,
     /// Generated from `tile/attention_unmasked.zig` window and register tiles.
     attention_window_tiles_f16_d64: driver_mod.CUfunction = null,
@@ -8250,6 +8251,32 @@ pub const KernelModule = struct {
     /// width 72). Returns false when no generated kernel serves the shape.
     pub fn launchAttentionTilesBf16(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, head_major: bool, scale: f32) driver_mod.Error!bool {
         return self.launchAttentionTiles(.bf16, ctx, dst, q, k, v, mask, batch, seq, heads, dim, head_major, scale);
+    }
+
+    /// The long F32 tiles over F16 key and value buffers
+    /// (`attention_unmasked.tilesLongF16Kv`): token-major F32 Q and output,
+    /// K and V already rounded to F16 (`launchF32ToF16`), the same output
+    /// bits as `launchAttentionTilesF16` at `tile_long_min_keys` keys or
+    /// more. Returns false when no kernel serves the shape.
+    pub fn launchAttentionTilesLongF16Kv(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, scale: f32) driver_mod.Error!bool {
+        if (batch == 0 or seq == 0 or heads == 0) return error.InvalidCudaState;
+        if (ctx.info.compute_major < 8 or seq < attention_unmasked.tile_long_min_keys) return false;
+        const count = try checkedTensorElements(try checkedTensorElements(batch, seq), try checkedTensorElements(heads, dim));
+        try checkRawBytes(dst, count * 4);
+        try checkRawBytes(q, count * 4);
+        try checkRawBytes(k, count * 2);
+        try checkRawBytes(v, count * 2);
+        if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
+        // `cp.async` copies 16-byte groups.
+        if (k.ptr % 16 != 0 or v.ptr % 16 != 0) return false;
+        inline for (attention_unmasked.tile_long_f16kv_widths) |width| {
+            if (dim == width) {
+                const desc = comptime attention_unmasked.tilesLongF16Kv(width);
+                const function = @field(self, desc.name["antfly_".len..]) orelse return false;
+                return self.launchAttentionTilesKernel(desc, function, null, ctx, dst, q, k, v, mask, batch, seq, heads, dim, scale);
+            }
+        }
+        return false;
     }
 
     fn launchAttentionTiles(self: *KernelModule, comptime input: enum { f32, bf16 }, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, head_major: bool, scale: f32) driver_mod.Error!bool {

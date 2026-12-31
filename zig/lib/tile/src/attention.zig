@@ -297,6 +297,13 @@ pub const MatrixTile = struct {
     /// output when no row's maximum moved (every correction is exactly 1), so
     /// the output is unchanged.
     skip_rescale: bool = false,
+    /// `prefetch` over F16 key and value buffers (CUDA, sm_80): the next key
+    /// tile is copied global to shared memory with `cp.async` (16 bytes per
+    /// copy, zero-filled past the keys or at padded keys) into the other
+    /// buffer while the current one is multiplied, instead of going through
+    /// registers. The staged values, and so the output, are the register
+    /// prefetch's; the registers it frees let more blocks share an SM.
+    async_copy: bool = false,
 };
 
 /// One workgroup per `queries` query rows of one head, `queries * keys`
@@ -526,6 +533,12 @@ pub fn validate(att: Attention) ValidationError!void {
                 (m.key_cols * matrixHeadDim(att) / 4) % (32 * m.warps) != 0))
                 return error.WarpRowsShape;
             if ((m.skip_rescale or att.softmax.exp == .exp2) and (m.accumulate != .warp_rows or (m.row_tiles == 1 and !m.prefetch)))
+                return error.WarpRowsShape;
+            // Asynchronous copies move whole 16-byte groups of eight stored
+            // F16 values: no padded head columns, and every thread copies
+            // the same number of groups per tile.
+            if (m.async_copy and (!m.prefetch or att.storage.k != .f16 or att.storage.v != .f16 or matrixHeadDim(att) != att.head_dim or
+                (m.key_cols * att.head_dim / 8) % (32 * m.warps) != 0))
                 return error.WarpRowsShape;
             if (m.accumulate == .simd_rows and (att.storage.operand != .f16 or m.query_rows == 0 or m.query_rows % 8 != 0 or (8 * m.warps) % m.query_rows != 0 or
                 !std.math.isPowerOfTwo(8 * m.warps / m.query_rows) or 8 * m.warps / m.query_rows > 8 or m.key_cols % 32 != 0 or m.key_cols % (8 * (8 * m.warps / m.query_rows)) != 0 or
