@@ -925,7 +925,10 @@ inline fn flashAttentionHostBody(comptime observing: bool, allocator: std.mem.Al
 
     if (output.len == 0) return output;
     const head_count = try std.math.mul(usize, batch, num_heads);
-    const lanes = if (io != null and seq_len >= 256) @min(head_count, @min(pool.max_workers, @max(1, pool.cachedCpuCount()))) else 1;
+    // Head lanes are independent; they run on the spinning kernel pool, with
+    // or without an Io (a native Whisper encoder's plan replays without one
+    // and ran its 1,500-frame attention on one core).
+    const lanes = if (seq_len >= 256) @min(head_count, @min(pool.max_workers, @max(1, pool.cachedCpuCount()))) else 1;
     const bq: usize = @min(BLOCK_Q, seq_len);
     const bkv: usize = @min(BLOCK_KV, seq_len);
     const scratch = try FlashScratch.init(allocator, std.math.mul(usize, try std.math.mul(usize, bq, bkv), lanes) catch return error.InvalidAttentionShape, try std.math.mul(usize, bq, lanes));
@@ -944,10 +947,14 @@ inline fn flashAttentionHostBody(comptime observing: bool, allocator: std.mem.Al
         ctx.* = .{ .io = io, .Q = Q, .K = K, .V = V, .bias = bias, .mask = mask, .seq_len = seq_len, .num_heads = num_heads, .head_dim = head_dim, .scale = scale, .seq_sq = seq_sq, .bias_shared_len = bias_shared_len, .bias_batched_len = bias_batched_len, .head_start = first, .head_end = end, .output = output, .score_tile = score_tile[lane * bq * bkv ..][0 .. bq * bkv], .row_max = row_max[lane * bq ..][0..bq], .row_sum = row_sum[lane * bq ..][0..bq] };
         job.* = .{ .fn_ptr = FlashHeadWork.run, .ctx = ctx };
     }
-    if (io) |handle| {
-        if (comptime observing) try dispatchAttentionValues(true, handle, jobs[0..lanes], contexts[0..lanes], .flash_head_lane, @intFromPtr(&FlashHeadWork.runValue), FlashHeadWork.runValue, observation) else try pool.dispatchJobsIo(handle, jobs[0..lanes]);
+    if (comptime !observing) {
+        try pool.dispatchKernelJobs(io, jobs[0..lanes]);
+    } else if (io) |handle| {
+        try dispatchAttentionValues(true, handle, jobs[0..lanes], contexts[0..lanes], .flash_head_lane, @intFromPtr(&FlashHeadWork.runValue), FlashHeadWork.runValue, observation);
         try handle.checkCancel();
-    } else if (comptime observing) singleAttentionValue(FlashHeadWork, &contexts[0], FlashHeadWork.run, FlashHeadWork.runValue, .flash_head_lane, @intFromPtr(&FlashHeadWork.runValue), observation) else FlashHeadWork.run(&contexts[0]);
+    } else {
+        for (contexts[0..lanes]) |*ctx| singleAttentionValue(FlashHeadWork, ctx, FlashHeadWork.run, FlashHeadWork.runValue, .flash_head_lane, @intFromPtr(&FlashHeadWork.runValue), observation);
+    }
     for (contexts[0..lanes]) |ctx| if (ctx.cancelled) return error.Canceled;
 
     return output;
