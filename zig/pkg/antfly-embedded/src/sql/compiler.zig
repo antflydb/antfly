@@ -2400,6 +2400,7 @@ const Parser = struct {
                     .name = "$record_output\x00",
                     .query = query,
                     .materialization = .materialized,
+                    .construct_all_fields = true,
                 }}),
             };
             return self.relationNode(.{ .derived = .{ .query = materialized, .alias = alias, .lateral = true } });
