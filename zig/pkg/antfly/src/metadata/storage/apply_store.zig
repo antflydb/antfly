@@ -62537,7 +62537,7 @@ pub const ApplyStore = struct {
         const cp = (try checkpointTxn(txn, group)) orelse return false;
         if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return false;
         const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.bound_session_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return null,
+            error.TableTopologyProtocolUpgradeRequired => return false,
             else => return err,
         };
         if (activation.version != topology_protocol.bound_session_version or activation.statement_decoder_v1) return false;
@@ -112370,7 +112370,7 @@ test "SQL command fence ordinary catalog DDL journals exact topology outcomes ac
                 try std.testing.expectEqual(@as(?C.Outcome, null), try H.outcome(&store, a, first));
                 try std.testing.expectEqual(first.expected_revision, (try store.systemCatalogMeta(a, T.group)).revision);
                 try H.activation(&store, a, @max(topology_protocol.sql_catalog_journal_version, L.decoder_version));
-                try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 17, .name = "owner_rows" } });
+                try store.applyStandaloneCommand(T.group, .{ .upsert_table = .{ .table_id = 17, .name = "owner_rows", .schema_json = catalog_snapshot_row_schema } });
                 try adoptRelationWriterForTest(&store, a, T.group);
                 _ = try publishLiveRelationRootWithCoverageForTest(&store, a, T.group, .constraint_names);
                 try H.scope(&store, a, fence, 40, .{ .register = .{ .lease = .{ .backend = fence.backend, .database = 1, .node = if (standalone) 0 else 9, .principal = fence.principal, .expires_at_ms = 1000 }, .connection = @splat('2'), .nonce = @splat(5), .standalone = standalone } });
