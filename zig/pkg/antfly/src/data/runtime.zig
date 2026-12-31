@@ -53150,11 +53150,15 @@ pub const DataServer = struct {
         const reference = remote_metadata.supports_runtime_reference.load(.acquire);
         var placements: QuepaxaReportPlacements = .empty;
         defer placements.deinit(self.alloc);
-        var report = (try self.cloneHeartbeatStoreStatusReport(registration.store_id, reference, &placements)) orelse return error.StoreReportBaseMismatch;
+        // A local placement change can invalidate the heartbeat between
+        // scheduling and publication. Metadata still owns the acknowledged
+        // cursor. Recollect immediately and diff against it, letting metadata
+        // reject the base if its own copy changed.
+        var report = (try self.cloneHeartbeatStoreStatusReport(registration.store_id, reference, &placements)) orelse return error.StaleLocalGroupStatusGeneration;
         defer freeStoreStatusReportOwned(self.alloc, &report);
         for (report.group_statuses) |*group_status| {
             if (placements.get(group_status.group_id)) |placement| {
-                const host = self.quepaxa_shards orelse return error.StoreReportBaseMismatch;
+                const host = self.quepaxa_shards orelse return error.StaleLocalGroupStatusGeneration;
                 const voters = if (placement.public) host.publicVoters(group_status.group_id, placement.version) else null;
                 try validateQuepaxaHeartbeat(group_status.*, voters);
                 continue;
@@ -53168,7 +53172,7 @@ pub const DataServer = struct {
             if (self.managed_raft_ranges) |ranges|
                 try ranges.refreshCheckpointRaftReports(self.alloc, &report.group_statuses, self.backgroundRealtimeMs());
         }
-        if (self.local_group_status_generation.load(.acquire) != ownership_generation) return error.StoreReportBaseMismatch;
+        if (self.local_group_status_generation.load(.acquire) != ownership_generation) return error.StaleLocalGroupStatusGeneration;
         if (try self.publishStoreReportUpdateWithBudget(report, reference, budget)) {
             self.last_store_status_report_at_ms.store(self.backgroundMonotonicMs(), .release);
             self.clearMetadataBootstrapRetry();
@@ -53189,14 +53193,14 @@ pub const DataServer = struct {
         // placement or its voters changed, require a complete collection.
         if (status.raft_term != 0 or status.raft_membership_index != 0 or status.raft_applied_index != 0 or
             status.local_leader or status.joint_consensus or status.local_voter != (voters != null) or
-            status.voter_set_known != (voters != null)) return error.StoreReportBaseMismatch;
+            status.voter_set_known != (voters != null)) return error.StaleLocalGroupStatusGeneration;
         const count = if (voters) |set| set.count else 0;
         const fingerprint: antfly.metadata.table_manager.VoterSetFingerprint = if (voters) |set|
             antfly.metadata.table_manager.voterSetFingerprint(set.nodes(), null)
         else
             @splat(0);
         if (status.voter_count != count or !std.mem.eql(u8, &status.voter_set_fingerprint, &fingerprint))
-            return error.StoreReportBaseMismatch;
+            return error.StaleLocalGroupStatusGeneration;
     }
 
     fn cloneHeartbeatStoreStatusReport(
@@ -70283,6 +70287,7 @@ fn consumerTests() type {
                 observations: std.atomic.Value(usize) = .init(0),
                 reject_next: std.atomic.Value(bool) = .init(false),
                 cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation = null,
+                last_base: ?store_report_update.Cursor = null,
                 accepted_basis: ?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis = null,
 
                 fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
@@ -70332,6 +70337,7 @@ fn consumerTests() type {
                     if (self.reject_next.swap(false, .acq_rel)) return error.StoreReportBaseMismatch;
                     var update = try std.json.parseFromSlice(store_report_update.Update, alloc, request.body, .{});
                     defer update.deinit();
+                    self.last_base = update.value.base;
                     var digest: [32]u8 = undefined;
                     std.crypto.hash.sha2.Sha256.hash(request.body, &digest, .{});
                     const cursor: store_report_update.Cursor = .{
@@ -70442,10 +70448,12 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
             // A rejected retained base is handled by the worker and consumed
             // by the exact dispatch/error path used by the control loop.
+            const rejected_at = server.backgroundMonotonicMs();
             fake.reject_next.store(true, .release);
             try Fake.dispatch(&server, .heartbeat);
             server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
             try std.testing.expect(server.store_report_publisher.cursor == null);
+            try std.testing.expect(server.store_report_update_retry_at_ms >= rejected_at + std.time.ms_per_s);
             try std.testing.expectEqual(@intFromError(error.StoreReportRepairRequired), server.store_report_failure.load(.acquire));
             try server.reportStoreStatusForControl(.full);
             try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
@@ -70464,14 +70472,23 @@ fn consumerTests() type {
             server.store_report_update_retry_at_ms = 0;
             try Fake.fullRound(&server);
             try std.testing.expect(server.store_report_publisher.cursor != null);
-            // Ownership invalidation before a queued heartbeat requires repair,
-            // never publication of the cached generation or a fatal control error.
+            // Retirement can invalidate a queued heartbeat before it reaches
+            // the worker. No update reached metadata, so the next collection
+            // can use the last acknowledged cursor immediately.
+            const prior = server.store_report_publisher.cursor;
+            const writes_before_retirement = fake.writes.load(.acquire);
             server.invalidateLocalGroupStatusCache();
             try Fake.dispatch(&server, .heartbeat);
             server.store_report_worker_future.?.await(server.store_report_worker_lease.?.io());
-            try server.reportStoreStatusForControl(.full);
-            server.store_report_update_retry_at_ms = 0;
+            try std.testing.expectEqual(writes_before_retirement, fake.writes.load(.acquire));
+            try std.testing.expectEqualDeep(prior, server.store_report_publisher.cursor);
+            try std.testing.expectEqual(@as(u16, 0), server.store_report_failure.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.store_report_update_retry_at_ms);
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
             try Fake.fullRound(&server);
+            try std.testing.expectEqual(writes_before_retirement + 1, fake.writes.load(.acquire));
+            try std.testing.expectEqualDeep(prior, fake.last_base);
+            try std.testing.expect(server.store_report_publisher.cursor.?.sequence > prior.?.sequence);
             const writes_before_cancel = fake.writes.load(.acquire);
             // Cancellation also joins a first collection, before a baseline exists.
             fake.entered.store(false, .release);
@@ -72647,13 +72664,13 @@ fn consumerTests() type {
             try std.testing.expect(cached.get(100).?.public);
             const row = report.group_statuses[0];
             try DataServer.validateQuepaxaHeartbeat(row, voters);
-            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(row, null));
+            try std.testing.expectError(error.StaleLocalGroupStatusGeneration, DataServer.validateQuepaxaHeartbeat(row, null));
             var changed = voters;
             changed.members[1] = 5;
-            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(row, changed));
+            try std.testing.expectError(error.StaleLocalGroupStatusGeneration, DataServer.validateQuepaxaHeartbeat(row, changed));
             var mixed = row;
             mixed.raft_applied_index = 12;
-            try std.testing.expectError(error.StoreReportBaseMismatch, DataServer.validateQuepaxaHeartbeat(mixed, voters));
+            try std.testing.expectError(error.StaleLocalGroupStatusGeneration, DataServer.validateQuepaxaHeartbeat(mixed, voters));
         }
 
         test "data runtime heartbeat cache cannot regress to an older full report" {
