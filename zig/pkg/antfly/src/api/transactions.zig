@@ -7075,16 +7075,17 @@ pub const SessionRegistry = struct {
         plan_owned = false;
         seal_owned = false;
         // Candidate now owns both allocations, including failed persistence.
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, guard);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, guard, .{});
         return result;
     }
 
-    fn persistExternalCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version, guard: ?Mutation) !void {
+    fn persistExternalCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version, guard: ?Mutation, context: RoutingContext) !void {
         touchSession(candidate);
         if (self.durable) |durable| try durable.saveRecord(candidate.*, self.max_record_bytes, .{
             .expected = expected,
             .ttl_ns = if (self.lease_store != null) self.owner_lease_ttl_ns else null,
             .external_progress = true,
+            .context = context,
             .guard = guard,
         });
         self.mutex.lock();
@@ -7151,7 +7152,7 @@ pub const SessionRegistry = struct {
         candidate.external_preparation_prepared = receipt.status == .prepared;
         candidate.terminal_abort = receipt.status == .aborted;
         releaseExternalExecutionInputs(&candidate, alloc);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null, .{});
         return {};
     }
 
@@ -7223,7 +7224,7 @@ pub const SessionRegistry = struct {
         }
         releaseExternalExecutionInputs(&candidate, alloc);
         try seal.validate(a, candidate, null);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null, .{});
         return {};
     }
 
@@ -7245,26 +7246,40 @@ pub const SessionRegistry = struct {
         candidate.terminal_abort = true;
         candidate.external_receipt_acknowledged = true;
         releaseExternalExecutionInputs(&candidate, alloc);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null, .{});
         return {};
     }
 
-    pub fn markExternalPreparationReceiptAcknowledged(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) !?void {
+    /// Return the exact terminal decision covered by the durable ACK. This
+    /// avoids depending on another remote read after the final CAS succeeded.
+    /// Prepared transactions still require a separate decision.
+    pub fn markExternalPreparationReceiptAcknowledged(
+        self: *SessionRegistry,
+        alloc: std.mem.Allocator,
+        txn_id: db_mod.types.TxnId,
+        expected_seal: []const u8,
+        context: RoutingContext,
+    ) !?@import("../sql/session_completion.zig").SealedObservation {
+        const Observation = @import("../sql/session_completion.zig").SealedObservation;
         const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = DurableSessionStore.Version.of(candidate);
-        if (candidate.external_preparation == null or (!candidate.external_preparation_prepared and !candidate.terminal_abort and candidate.terminal_commit == null)) return error.InvalidTransactionSessionRecord;
+        const retained = candidate.external_preparation orelse return error.InvalidTransactionSessionRecord;
+        if (!std.mem.eql(u8, retained, expected_seal)) return error.ExternalTransactionDecisionChanged;
+        if (!candidate.external_preparation_prepared and !candidate.terminal_abort and candidate.terminal_commit == null) return error.InvalidTransactionSessionRecord;
         if (candidate.terminal_commit) |terminal| if (terminal.status != .committed) return error.InvalidTransactionSessionRecord;
         if (candidate.external_receipt_acknowledged) {
-            candidate.deinit(alloc);
-            return {};
+            defer candidate.deinit(alloc);
+            // Only a fresh durable read can substitute for the write below.
+            return if (self.durableMissIsAuthoritative()) Observation.fromSession(candidate, expected_seal) else .{};
         }
         candidate.external_receipt_acknowledged = true;
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
-        return {};
+        const observation = Observation.fromSession(candidate, expected_seal);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null, context);
+        return if (self.durable != null) observation else .{};
     }
 
     /// First successful lease-fenced publisher chooses the immutable plan.
@@ -15945,7 +15960,8 @@ test "distributed txn external session purpose and delivery receipts survive col
         var wrong = receipt;
         wrong.status = .aborted;
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, recovered.recordExternalPreparationReceipt(a, txn_id, wrong));
-        _ = (try recovered.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+        const prepared_ack = (try recovered.markExternalPreparationReceiptAcknowledged(a, txn_id, work.external_preparation.seal, .{})).?;
+        try std.testing.expect(!prepared_ack.acknowledged and prepared_ack.outcome == .unknown);
         try std.testing.expect((try recovered.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())) == null);
         try std.testing.expectEqual(@as(usize, 1), try recovered.cleanupExpired(a, std.math.maxInt(u64)));
         try std.testing.expect(try durable.load(txn_id) == null);
@@ -16103,14 +16119,14 @@ test "distributed txn named delivery validates authority and survives every loca
                 durable.fail_writes_for_test = true;
                 _ = (try sessions.recordExternalPreparationReceipt(a, txn_id, receipt)).?;
                 if (phase == 2) {
-                    try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id));
+                    try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, persisted.external_preparation.?, .{}));
                     durable.fail_writes_for_test = false;
                     var debt = (try sessions.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())).?;
                     defer debt.deinit(a);
                     try std.testing.expect(debt == .external_preparation);
                     try std.testing.expectEqual(aborted, debt.external_preparation.aborted);
                     try std.testing.expectEqual(!aborted, debt.external_preparation.prepared);
-                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, persisted.external_preparation.?, .{})).?;
                 } else {
                     durable.fail_writes_for_test = false;
                     try std.testing.expect(persisted.external_receipt_acknowledged);
@@ -16331,7 +16347,8 @@ fn exercisePrivateDelivery(mixed: bool) !void {
                 changed.decision.?.version -= 1;
                 try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalCommitReceipt(a, txn_id, changed));
                 if (phase == 2) {
-                    try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id));
+                    try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, "different-purpose", .{}));
+                    try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, expected_seal.?, .{}));
                     durable.fail_writes_for_test = false;
                     var debt = (try sessions.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())).?;
                     defer debt.deinit(a);
@@ -16339,10 +16356,13 @@ fn exercisePrivateDelivery(mixed: bool) !void {
                     try std.testing.expectEqual(!aborted, debt.external_preparation.committed);
                     try std.testing.expectEqual(aborted, debt.external_preparation.aborted);
                     try std.testing.expect(!debt.external_preparation.prepared);
-                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+                    const acknowledged = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, expected_seal.?, .{})).?;
+                    try std.testing.expect(acknowledged.acknowledged);
+                    try std.testing.expectEqual(if (aborted) completion.SealedOutcome.aborted else completion.SealedOutcome.committed, acknowledged.outcome);
                 } else {
                     try std.testing.expect(persisted.external_receipt_acknowledged);
-                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+                    try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, "different-purpose", .{}));
+                    _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, expected_seal.?, .{})).?;
                     durable.fail_writes_for_test = false;
                     try std.testing.expect((try sessions.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())) == null);
                 }
@@ -16707,7 +16727,7 @@ test "distributed txn private COMMIT visibility adoption is monotone across cold
                 var state = (try sessions.getSqlState(a, txn_id)).?;
                 defer state.deinit(a);
                 try std.testing.expectEqual(.committed_recovery_pending, state.terminal.?);
-                try std.testing.expectError(error.InvalidTransactionSessionRecord, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id));
+                try std.testing.expectError(error.InvalidTransactionSessionRecord, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, plan.external_seal, .{}));
             } else if (phase == 1) {
                 receipt.progress = .indexing;
                 _ = (try sessions.recordExternalCommitReceipt(a, txn_id, receipt)).?;
@@ -16718,7 +16738,9 @@ test "distributed txn private COMMIT visibility adoption is monotone across cold
                 defer state.deinit(a);
                 try std.testing.expectEqual(.committed_visibility_pending, state.terminal.?);
                 try std.testing.expect(!state.terminal_repair_required);
-                try std.testing.expectError(error.InvalidTransactionSessionRecord, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id));
+                var pending = (try durable.load(txn_id)).?;
+                defer pending.deinit(a);
+                try std.testing.expectError(error.InvalidTransactionSessionRecord, sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, pending.external_preparation.?, .{}));
             } else if (phase == 2) {
                 receipt.progress = if (repair) .repair_required else .ready;
                 _ = (try sessions.recordExternalCommitReceipt(a, txn_id, receipt)).?;
@@ -16728,7 +16750,11 @@ test "distributed txn private COMMIT visibility adoption is monotone across cold
                 var changed = receipt;
                 changed.progress = if (repair) .ready else .repair_required;
                 try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalCommitReceipt(a, txn_id, changed));
-                _ = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id)).?;
+                var ready = (try durable.load(txn_id)).?;
+                defer ready.deinit(a);
+                const ack = (try sessions.markExternalPreparationReceiptAcknowledged(a, txn_id, ready.external_preparation.?, .{})).?;
+                try std.testing.expect(ack.acknowledged);
+                try std.testing.expect(ack.outcome == if (repair) @as(@TypeOf(ack.outcome), .committed_repair_required) else .committed);
             } else {
                 var state = (try sessions.getSqlState(a, txn_id)).?;
                 defer state.deinit(a);
