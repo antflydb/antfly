@@ -15210,7 +15210,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .pending_validation = .init(input.defer_validation), .frozen_proof = self.frozen_proof, .capture_state = state };
             if (!input.defer_validation) try validate(self);
-            return .{ .ptr = retained, .vtable = &.{ .invoke = RoutedGraphRead.invoke, .invoke_typed = RoutedGraphRead.invokeTyped, .release = RoutedGraphRead.close, .open_sql = RoutedGraphRead.openSql } };
+            return .{ .ptr = retained, .vtable = &.{
+                .invoke = RoutedGraphRead.invoke,
+                .invoke_typed = RoutedGraphRead.invokeTyped,
+                .invoke_with_cancellation = RoutedGraphRead.invokeWithCancellation,
+                .invoke_typed_with_cancellation = RoutedGraphRead.invokeTypedWithCancellation,
+                .release = RoutedGraphRead.close,
+                .open_sql = RoutedGraphRead.openSql,
+            } };
         }
 
         fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.RankedInput) !RoutedRankedRead.Read {
@@ -15310,14 +15317,26 @@ pub const ProvisionedKernelOwnerSource = struct {
         capture_state: ?*GraphCaptureState = null,
         frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof = null,
         fn invoke(ptr: *anyopaque, alloc: std.mem.Allocator, body: []const u8) ![]u8 {
-            return invokeChecked(false, ptr, alloc, alloc, body);
+            return invokeWithCancellation(ptr, alloc, body, .none);
+        }
+        fn invokeWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, body: []const u8, cancellation: db_types.CancellationToken) ![]u8 {
+            return invokeChecked(false, ptr, alloc, alloc, body, cancellation);
         }
         fn invokeTyped(ptr: *anyopaque, alloc: std.mem.Allocator, scratch: std.mem.Allocator, request: @import("cypher").rpc.Request) !@import("cypher").rpc.Reply {
-            return invokeChecked(true, ptr, alloc, scratch, request);
+            return invokeTypedWithCancellation(ptr, alloc, scratch, request, .none);
+        }
+        fn invokeTypedWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, scratch: std.mem.Allocator, request: @import("cypher").rpc.Request, cancellation: db_types.CancellationToken) !@import("cypher").rpc.Reply {
+            return invokeChecked(true, ptr, alloc, scratch, request, cancellation);
+        }
+        fn validateRoute(self: *@This(), alloc: std.mem.Allocator, cancellation: db_types.CancellationToken) !void {
+            var route = self.route;
+            route.admission_cancellation = cancellation;
+            try self.source.validateRoutedRead(alloc, route, self.group, self.table);
         }
         /// Both transports share the cohort finalization and route checks.
-        fn invokeChecked(comptime typed: bool, ptr: *anyopaque, alloc: std.mem.Allocator, scratch: std.mem.Allocator, input: if (typed) @import("cypher").rpc.Request else []const u8) anyerror!(if (typed) @import("cypher").rpc.Reply else []u8) {
+        fn invokeChecked(comptime typed: bool, ptr: *anyopaque, alloc: std.mem.Allocator, scratch: std.mem.Allocator, input: if (typed) @import("cypher").rpc.Request else []const u8, cancellation: db_types.CancellationToken) anyerror!(if (typed) @import("cypher").rpc.Reply else []u8) {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try cancellation.check();
             const state = if (self.pending_validation.load(.acquire)) self.capture_state orelse return error.CypherSnapshotNotReady else null;
             if (state) |capture| {
                 if (!capture.mutex.tryLock()) return error.ReadUnavailable;
@@ -15347,13 +15366,17 @@ pub const ProvisionedKernelOwnerSource = struct {
                     finalizing = true;
                 }
             }
-            if (!finalizing) try self.source.validateRoutedRead(alloc, self.route, self.group, self.table);
-            const result = if (typed) try self.native.invokeTypedWithScratch(alloc, scratch, input) else try self.native.invoke(alloc, input);
+            if (!finalizing) try self.validateRoute(alloc, cancellation);
+            const result = if (typed)
+                try self.native.invokeTypedWithCancellation(alloc, scratch, input, cancellation)
+            else
+                try self.native.invokeWithCancellation(alloc, input, cancellation);
             errdefer if (!typed) alloc.free(result);
             if (finalizing) {
                 try RetainedStatementFence.validateLocal(state.?.fence.?);
                 try state.?.cancellation.check();
-            } else try self.source.validateRoutedRead(alloc, self.route, self.group, self.table);
+            } else try self.validateRoute(alloc, cancellation);
+            try cancellation.check();
             self.pending_validation.store(false, .release);
             return result;
         }
@@ -25458,6 +25481,11 @@ test "source owner deferred graph cut rejects paging and failed quorum finalizat
     defer state.release();
     var read: ProvisionedKernelOwnerSource.RoutedGraphRead = .{ .alloc = std.testing.allocator, .source = &source, .owner = undefined, .native = undefined, .route = undefined, .group = 7, .table = undefined, .pending_validation = .init(true), .capture_state = state, .frozen_proof = .{ .incarnation = 1, .term = 1, .applied_index = 1 } };
     const Read = ProvisionedKernelOwnerSource.RoutedGraphRead;
+    const canceled = std.atomic.Value(bool).init(true);
+    const signal = db_types.CancellationToken.fromAtomic(&canceled);
+    try std.testing.expectError(error.Canceled, Read.invokeWithCancellation(&read, std.testing.allocator, "{\"operation\":\"validate\",\"graph_incarnation\":1,\"graph_revision\":1}", signal));
+    try std.testing.expectError(error.Canceled, Read.invokeTypedWithCancellation(&read, std.testing.allocator, std.testing.allocator, .{ .operation = .validate, .graph_incarnation = 1, .graph_revision = 1 }, signal));
+    try std.testing.expect(read.pending_validation.load(.acquire));
     try std.testing.expectError(error.CypherSnapshotNotReady, Read.invoke(&read, std.testing.allocator, "{\"operation\":\"scan\",\"graph_incarnation\":1,\"graph_revision\":1}"));
     try std.testing.expectError(error.CypherSnapshotNotReady, Read.openSql(&read, std.testing.allocator, "docs", "", "", .{}));
     try std.testing.expectEqual(@as(usize, 0), fixture.checks);

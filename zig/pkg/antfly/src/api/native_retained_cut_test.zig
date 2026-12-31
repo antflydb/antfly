@@ -598,6 +598,16 @@ test "external lake Cypher execution reads immutable native document and graph c
 }
 
 test "external lake Cypher execution reads immutable native document and graph cuts with selective projections" {
+    const StopInsideOwner = struct {
+        checks: usize = 0,
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            // The outer dispatch alone brackets a successful call with two
+            // checks. Reaching a third requires native cancellation support.
+            if (self.checks >= 3) return error.Canceled;
+        }
+    };
     inline for (.{ true, false }) |durable| {
         const a = std.testing.allocator;
         const DB = local.storage_db_db.DB;
@@ -643,11 +653,19 @@ test "external lake Cypher execution reads immutable native document and graph c
             }
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
+            var wire_stop: StopInsideOwner = .{};
+            var typed_stop: StopInsideOwner = .{};
+            const get_json = "{\"operation\":\"get\",\"graph_incarnation\":1,\"graph_revision\":1,\"identity\":{\"table\":\"docs\",\"key\":\"a\"}}";
+            try std.testing.expectError(error.Canceled, read.invokeWithCancellation(a, get_json, .{ .ptr = &wire_stop, .check_fn = StopInsideOwner.check }));
+            try std.testing.expectError(error.Canceled, read.invokeTypedWithCancellation(arena.allocator(), a, .{ .operation = .get, .graph_incarnation = 1, .graph_revision = 1, .identity = .{ .table = "docs", .key = "a" } }, .{ .ptr = &typed_stop, .check_fn = StopInsideOwner.check }));
+            // Neither the retained cut nor its adapter keeps either token.
             const reply = try read.invokeTyped(arena.allocator(), .{ .operation = .get, .graph_incarnation = 1, .graph_revision = 1, .identity = .{ .table = "docs", .key = "a" } });
             try std.testing.expectEqual(@as(usize, 1), reply.values.len);
             const typed_json = try std.json.Stringify.valueAlloc(arena.allocator(), reply, .{});
-            const wire_json = try read.invoke(arena.allocator(), "{\"operation\":\"get\",\"graph_incarnation\":1,\"graph_revision\":1,\"identity\":{\"table\":\"docs\",\"key\":\"a\"}}");
+            const wire_json = try read.invoke(arena.allocator(), get_json);
             try std.testing.expectEqualStrings(wire_json, typed_json);
+            try std.testing.expectEqual(3, wire_stop.checks);
+            try std.testing.expectEqual(3, typed_stop.checks);
             if (durable) {
                 const native: *DB.CypherStatementSnapshot.Durable = @ptrCast(@alignCast(read.ptr));
                 const Cut = @typeInfo(@FieldType(local.storage_db_types.SearchRequest, "native_query_cut")).optional.child;

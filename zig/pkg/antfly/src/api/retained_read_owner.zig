@@ -691,7 +691,15 @@ pub const Owner = struct {
         defer borrow.deinit();
         const graph: *GraphSnapshot = @ptrCast(@alignCast(borrow.resource.ptr));
         try borrow.validate(time.monotonicNs());
-        return admitPayload(alloc, &borrow, try graph.read.invoke(alloc, body), null);
+        // The short acquisition fence may already have been released. Only
+        // the independently leased graph can signal this in-flight call.
+        const payload = graph.read.invokeWithCancellation(alloc, body, .fromAtomic(&graph.cancelled)) catch |err| {
+            // Preserve the registry's expiry result for a scoped disconnect
+            // without masking a decisive policy rejection from the owner.
+            if (!@import("antfly_local_sources").api_query_response.permissionFailure(err)) try borrow.validate(time.monotonicNs());
+            return err;
+        };
+        return admitPayload(alloc, &borrow, payload, null);
     }
 
     /// Snapshot gets a separate owned cancellation capsule: releasing the
@@ -962,6 +970,18 @@ const DeliveryProbe = struct {
         return error.UnexpectedOpen;
     }
 
+    fn graphInvoke(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, cancellation: CancellationToken) ![]u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try cancellation.check();
+        self.materialized = true;
+        if (self.stage != .authorized) {
+            self.disconnect();
+            try t.expectError(error.Canceled, cancellation.check());
+            if (self.stage == .change_policy) return error.RowPolicyDenied;
+        }
+        return alloc.dupe(u8, "{}");
+    }
+
     fn close(raw: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.closes += 1;
@@ -1078,6 +1098,43 @@ fn consumerTests() type {
     const root = @import("antfly_source_root");
     if (@hasDecl(root, "implementation_tests_only") and root.implementation_tests_only) return struct {};
     return struct {
+        test "retained read owner graph invocation borrows the graph signal through disconnect" {
+            const t = std.testing;
+            const a = t.allocator;
+            const rpc = @import("retained_read_rpc.zig");
+            const scope: registry_mod.Scope = .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 5 };
+            for ([_]DeliveryProbe.Stage{ .authorized, .materialize, .change_policy }) |stage| {
+                var registry = try registry_mod.Registry.init(a, t.io, 1, 1, 1, 30 * std.time.ns_per_s);
+                var probe: DeliveryProbe = .{ .stage = stage, .registry = &registry, .connection = 1, .scope = scope };
+                defer registry.deinit();
+                const owner: Owner = .{ .registry = &registry, .source = undefined };
+                const token = token: {
+                    var admission = try Owner.Admission(.graph_snapshot).begin(owner, scope, 1, time.monotonicNs() + 10 * std.time.ns_per_s, .{ .alloc = a, .read = .{
+                        .ptr = &probe,
+                        .vtable = &.{ .invoke = undefined, .invoke_with_cancellation = DeliveryProbe.graphInvoke, .release = DeliveryProbe.close },
+                    } });
+                    defer admission.deinit();
+                    break :token try admission.publish();
+                };
+                const request: rpc.Request = .{ .operation = .graph_invoke, .schema_version = scope.schema_version, .token = token, .graph_body = "{}" };
+                const result = rpc.execute(a, owner, scope, "docs", request);
+                switch (stage) {
+                    .authorized => {
+                        const payload = try result;
+                        defer a.free(payload);
+                        try t.expectEqualStrings("{}", payload);
+                        try registry.close(token, scope);
+                    },
+                    .materialize => try t.expectError(error.RetainedReadExpired, result),
+                    .change_policy => try t.expectError(error.RowPolicyDenied, result),
+                    .encode => unreachable,
+                }
+                try t.expect(probe.materialized and !probe.closed_during_cancel);
+                try t.expectEqual(1, probe.closes);
+                try t.expectError(error.RetainedReadNotFound, rpc.execute(a, owner, scope, "docs", request));
+            }
+        }
+
         test "retained read owner checks lease through graph and cursor reply encoding" {
             const t = std.testing;
             const a = t.allocator;

@@ -213,17 +213,9 @@ pub const Statement = struct {
         fn callTyped(ptr: *anyopaque, a: std.mem.Allocator, request: cypher.rpc.Request) !cypher.rpc.Reply {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try validate(ptr);
-            const result = if (self.read.vtable.invoke_typed == null) wire: {
-                // Legacy local owners still need the reclaimable wire path;
-                // forwarding a foreign reply arena would retain row scratch.
-                const body = try std.json.Stringify.valueAlloc(a, request, .{});
-                defer a.free(body);
-                if (body.len > 1 << 20) return error.CypherRequestTooLarge;
-                const response = try self.invoke(a, body);
-                defer a.free(response);
-                if (response.len > 32 << 20) return error.CypherResponseTooLarge;
-                break :wire try record_reader.parseFromSliceLeaky(cypher.rpc.Reply, a, response, .{ .allocate = .alloc_always });
-            } else try self.read.invokeTyped(a, request);
+            // Both native and legacy wire owners need reclaimable scratch
+            // and the same signal. Only reply values escape into the arena.
+            const result = try self.read.invokeTypedWithCancellation(a, cypher.backend.reclaimingAllocator(a), request, self.statement.input.cancellation);
             try validate(ptr);
             return result;
         }
@@ -394,6 +386,13 @@ test "graph admission propagates the statement cancellation through validation a
             if (self.calls == 3) self.signal.store(true, .release);
             return a.dupe(u8, "{}");
         }
+        fn typed(ptr: *anyopaque, _: std.mem.Allocator, _: std.mem.Allocator, _: cypher.rpc.Request, cancellation: @import("antfly_cancellation").CancellationToken) !cypher.rpc.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(cancellation.ptr == @as(*const anyopaque, &self.signal));
+            self.calls += 1;
+            self.signal.store(true, .release);
+            return .{};
+        }
     };
     const a = std.testing.allocator;
     var fixture: Fixture = .{};
@@ -417,6 +416,12 @@ test "graph admission propagates the statement cancellation through validation a
     try std.testing.expectError(error.Canceled, Statement.Owner.callTyped(&owner, arena.allocator(), .{ .operation = .validate, .graph_incarnation = 1, .graph_revision = 1 }));
     try std.testing.expectError(error.Canceled, Statement.Capture.validate(&capture));
     try std.testing.expectEqual(3, fixture.calls);
+    fixture.signal.store(false, .release);
+    var native = read.vtable.*;
+    native.invoke_typed_with_cancellation = Fixture.typed;
+    owner.read.vtable = &native;
+    try std.testing.expectError(error.Canceled, Statement.Owner.callTyped(&owner, arena.allocator(), .{ .operation = .validate, .graph_incarnation = 1, .graph_revision = 1 }));
+    try std.testing.expectEqual(4, fixture.calls);
 }
 
 test "graph admission reserves SQL cursor cleanup storage before opening an owner" {
