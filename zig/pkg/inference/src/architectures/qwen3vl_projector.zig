@@ -2823,7 +2823,10 @@ var tower_plans_lock: std.atomic.Mutex = .unlocked;
 fn towerPlans() *plan_mod.Cache {
     platform.sync.lockYielding(&tower_plans_lock);
     defer tower_plans_lock.unlock();
-    if (tower_plans == null) tower_plans = .init(std.heap.page_allocator, .fromEnv());
+    // A general-purpose heap: a plan allocates a handle and a node record per
+    // entry, which the page allocator made a system call each.
+    const allocator = if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+    if (tower_plans == null) tower_plans = .init(allocator, .fromEnv());
     return &tower_plans.?;
 }
 
