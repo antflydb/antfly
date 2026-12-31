@@ -66,6 +66,11 @@ const page_tokens = 16;
 /// and seven proposals).
 pub const max_step_rows = 8;
 
+/// Tests only: a wide append attends row by row, the call each one-row
+/// append makes, so a test can tell the wide attention's share of a wide
+/// against one-row disagreement from the other several-row ops'.
+pub var test_wide_attention_by_rows = false;
+
 /// BF16 bytes as an `[rows, cols]` device tensor (`i16` elements).
 fn uploadBf16(cb: *const ComputeBackend, bytes: []const u8, rows: usize, cols: usize) !CT {
     if (bytes.len != rows * cols * 2) return error.InvalidInkling2Weight;
@@ -185,6 +190,16 @@ pub const Model = struct {
     embed_host: []align(16) u8,
     embed_norm: CT,
     unembed: CT,
+    /// The backend prepared `unembed` for `greedyHead`: greedy steps then
+    /// stop at the normalized rows (`Head.hidden`) and choose without
+    /// writing the vocabulary's logits.
+    greedy_head: bool = false,
+    /// How the attention projections (`Layer.projections` and `Layer.out`)
+    /// are stored on the device (`LoadOptions.attention_format`).
+    attention_format: ops.DenseWeightFormat = .bf16,
+    /// How `unembed` is stored: BF16, or the GGUF's Q8_0 (no greedy head
+    /// and no DSpark drafter then).
+    unembed_format: ops.DenseWeightFormat = .bf16,
     final_norm: CT,
     output_query: CT,
     /// `[2 * core layers, hidden]` F32 controller queries: attention and
@@ -195,45 +210,106 @@ pub const Model = struct {
     loaded: usize = 0,
 
     pub fn load(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint) !Model {
-        const text = source.config.value.text_config;
-        const hidden: usize = text.hidden_size;
-        const reader = &source.reader;
+        return loadWith(cb, allocator, source, .{});
+    }
+
+    /// `load` with a LoRA adapter merged into the attention projections and
+    /// the vocabulary head it targets (`inkling2_lora_merge.zig`).
+    pub fn loadWithAdapter(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, adapter: ?*lora.Adapter) !Model {
+        return loadWith(cb, allocator, source, .{ .adapter = adapter });
+    }
+
+    pub const LoadOptions = struct {
+        adapter: ?*lora.Adapter = null,
+        /// `.q8_0` quantizes the attention projections (after any adapter
+        /// merge) to GGUF Q8_0 blocks (`weights.quantizeQ8Blocks`), the
+        /// arithmetic llama.cpp and the resident decoders use for them, at
+        /// about half the bytes a step reads.
+        attention_format: ops.DenseWeightFormat = .bf16,
+    };
+
+    pub fn loadWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, options: LoadOptions) !Model {
         // This walks almost the entire shard in file order; the reader's
         // default policy past its header is random-access (tuned for serving
         // lookups), which forces one kernel page-in per fault instead of
         // readahead. Restore sequential advice for this bulk pass, the same
         // way the resident CUDA decoder does for the same checkpoint format.
+        const reader = &source.reader;
         const mapping = if (reader.mmap_region) |region| region.data else null;
         var upload_read = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(mapping, reader.file_bytes);
         defer upload_read.deinit();
+        return loadSource(cb, allocator, .{ .safetensors = source }, options);
+    }
+
+    /// The released GGUF (`inkling2_gguf.Model`): its Q8_0 attention
+    /// projections and vocabulary head stay Q8_0 (`DenseWeightFormat.q8_0`),
+    /// its NVFP4 and Q8_0 experts keep their encodings, and the token table
+    /// is widened to BF16 on the host. No adapters.
+    pub fn loadGguf(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const gguf_model.Model) !Model {
+        return loadSource(cb, allocator, .{ .gguf = source }, .{ .attention_format = .q8_0 });
+    }
+
+    fn loadSource(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: Source, options: LoadOptions) !Model {
+        const adapter = options.adapter;
+        if (adapter != null and source == .gguf) return error.InvalidAdapterConfig;
+        if (source == .gguf and options.attention_format != .q8_0) return error.UnsupportedInkling2Checkpoint;
+        const text = source.textConfig();
+        const hidden: usize = text.hidden_size;
         const previous_site = memory_site.enterSite(.weights);
         defer _ = memory_site.enterSite(previous_site);
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
         var self: Model = undefined;
         self.allocator = allocator;
         self.text = text;
-        self.schedule = source.schedule;
+        self.schedule = try source.schedule();
         self.loaded = 0;
-        const embed_bytes = try reader.rawTensorBytes("model.llm.embed.weight");
+        self.attention_format = options.attention_format;
+        self.greedy_head = false;
+        const embed_bytes = try source.embedBf16(arena);
         if (embed_bytes.len != @as(usize, text.vocab_size) * hidden * 2) return error.InvalidInkling2Weight;
         self.embed_host = try allocator.alignedAlloc(u8, .@"16", embed_bytes.len);
         errdefer allocator.free(self.embed_host);
         @memcpy(self.embed_host, embed_bytes);
-        self.unembed = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.unembed.weight"), text.vocab_size, hidden);
+        _ = scratch.reset(.retain_capacity);
+        var merged = adapter_merge.init(adapter);
+        switch (try source.head()) {
+            .bf16 => |head_bytes| {
+                const head_copy = try merged.copy(allocator, head_bytes);
+                defer if (head_copy) |bytes| allocator.free(bytes);
+                if (head_copy) |bytes| {
+                    if (try adapter.?.mergeHead(text, bytes)) merged.count += 1;
+                }
+                self.unembed = try uploadBf16(cb, head_copy orelse head_bytes, text.vocab_size, hidden);
+                self.unembed_format = .bf16;
+            },
+            .q8_blocks => |blocks| {
+                self.unembed = try uploadQ8Blocks(cb, blocks, text.vocab_size, hidden);
+                self.unembed_format = .q8_0;
+            },
+        }
         errdefer cb.free(self.unembed);
-        self.embed_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.embed_norm.weight"), 1, hidden);
+        if (self.unembed_format == .bf16)
+            self.greedy_head = try cb.prepareGreedyHead(&.{ .weight = self.unembed, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size });
+        self.embed_norm = try uploadBf16(cb, try source.endpointBf16(arena, .embed_norm), 1, hidden);
         errdefer cb.free(self.embed_norm);
-        self.final_norm = try uploadBf16(cb, try reader.rawTensorBytes("model.llm.norm.weight"), 1, hidden);
+        self.final_norm = try uploadBf16(cb, try source.endpointBf16(arena, .final_norm), 1, hidden);
         errdefer cb.free(self.final_norm);
-        self.output_query = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.attn_res.output_query"), 1, hidden);
+        self.output_query = try uploadF32(cb, allocator, try source.outputQuery(), 1, hidden);
         errdefer cb.free(self.output_query);
         const core = text.loop_config.core_end - text.loop_config.core_start;
-        self.cross_queries = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.middle_cycle_cross_pass_queries"), 2 * core, hidden);
+        self.cross_queries = try uploadF32(cb, allocator, try source.queryBank(arena, false), 2 * core, hidden);
         errdefer cb.free(self.cross_queries);
-        self.cross_kv_queries = try uploadF32(cb, allocator, try reader.rawTensorBytes("model.llm.middle_cycle_cross_pass_kv_queries"), 2 * core, hidden);
+        self.cross_kv_queries = try uploadF32(cb, allocator, try source.queryBank(arena, true), 2 * core, hidden);
         errdefer cb.free(self.cross_kv_queries);
+        _ = scratch.reset(.retain_capacity);
         errdefer for (self.layers[0..self.loaded]) |*layer| layer.deinit(cb, allocator);
-        while (self.loaded < layer_count) : (self.loaded += 1)
-            self.layers[self.loaded] = try loadLayer(cb, allocator, source, self.loaded);
+        while (self.loaded < layer_count) : (self.loaded += 1) {
+            self.layers[self.loaded] = try loadLayer(cb, allocator, arena, source, self.loaded, &merged, options.attention_format);
+            _ = scratch.reset(.retain_capacity);
+        }
+        if (adapter) |a| if (merged.count != a.targetCount()) return error.InvalidAdapterConfig;
         return self;
     }
 
@@ -260,8 +336,210 @@ pub const Model = struct {
     }
 };
 
-fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, index: usize) !Layer {
-    const text = source.config.value.text_config;
+const lora = @import("inkling2_lora_merge.zig");
+const gguf_model = @import("inkling2_gguf.zig");
+
+/// Where `Model` reads its weights: the released safetensors checkpoint or
+/// the GGUF. Accessors return borrowed bytes or bytes in `scratch`.
+const Source = union(enum) {
+    safetensors: *const checkpoint.Checkpoint,
+    gguf: *const gguf_model.Model,
+
+    const Endpoint = enum { embed_norm, final_norm };
+    const Dense = union(enum) { bf16: []const u8, q8_blocks: []const u8 };
+
+    fn textConfig(self: Source) checkpoint.TextConfig {
+        return switch (self) {
+            .safetensors => |s| s.config.value.text_config,
+            .gguf => |g| g.text,
+        };
+    }
+
+    fn schedule(self: Source) ![visit_count]checkpoint.Visit {
+        return switch (self) {
+            .safetensors => |s| s.schedule,
+            .gguf => |g| try checkpoint.compileVisits(g.text),
+        };
+    }
+
+    fn embedBf16(self: Source, scratch: std.mem.Allocator) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.reader.rawTensorBytes("model.llm.embed.weight"),
+            .gguf => |g| g.endpoint(scratch, 0),
+        };
+    }
+
+    fn head(self: Source) !Dense {
+        switch (self) {
+            .safetensors => |s| return .{ .bf16 = try s.reader.rawTensorBytes("model.llm.unembed.weight") },
+            .gguf => |g| {
+                const view = try g.endpointView(4);
+                return if (view.conversion == .q8_to_bf16) .{ .q8_blocks = view.raw } else error.UnsupportedInkling2Checkpoint;
+            },
+        }
+    }
+
+    fn endpointBf16(self: Source, scratch: std.mem.Allocator, which: Endpoint) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.reader.rawTensorBytes(if (which == .embed_norm) "model.llm.embed_norm.weight" else "model.llm.norm.weight"),
+            .gguf => |g| g.endpoint(scratch, if (which == .embed_norm) 1 else 3),
+        };
+    }
+
+    fn outputQuery(self: Source) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.reader.rawTensorBytes("model.llm.attn_res.output_query"),
+            .gguf => |g| (try g.endpointView(2)).raw,
+        };
+    }
+
+    fn queryBank(self: Source, scratch: std.mem.Allocator, kv_bank: bool) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.reader.rawTensorBytes(if (kv_bank) "model.llm.middle_cycle_cross_pass_kv_queries" else "model.llm.middle_cycle_cross_pass_queries"),
+            .gguf => |g| g.queryBank(scratch, kv_bank),
+        };
+    }
+
+    /// An attention projection `[width, hidden]` (or the output projection).
+    fn projection(self: Source, layer: usize, key: weights.Weight, local: bool) !Dense {
+        switch (self) {
+            .safetensors => |s| return .{ .bf16 = try s.layerTensor(layer, weights.tensorName(key, local)) },
+            .gguf => |g| {
+                const view = try g.attentionView(layer, key);
+                return if (view.conversion == .q8_to_bf16) .{ .q8_blocks = view.raw } else error.UnsupportedInkling2Checkpoint;
+            },
+        }
+    }
+
+    /// A BF16 attention weight in the checkpoint's layout (scales, taps).
+    fn attentionBf16(self: Source, scratch: std.mem.Allocator, layer: usize, key: weights.Weight, local: bool) ![]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.layerTensor(layer, weights.tensorName(key, local)),
+            .gguf => |g| g.attentionWeight(scratch, layer, key, local),
+        };
+    }
+
+    /// The relative basis output-major, `[rel_extent, d_rel]` BF16.
+    fn relativeBasis(self: Source, scratch: std.mem.Allocator, layer: usize, local: bool) ![]const u8 {
+        const text = self.textConfig();
+        return switch (self) {
+            .safetensors => |s| weights.transposeRelative(scratch, try s.layerTensor(layer, weights.tensorName(.relative_basis, local)), text.d_rel, text.rel_extent),
+            .gguf => |g| g.attentionWeight(scratch, layer, .relative_basis, local),
+        };
+    }
+
+    fn residualWeight(self: Source, scratch: std.mem.Allocator, layer: usize, local: bool, key: checkpoint.ResidualWeight) !?[]const u8 {
+        return switch (self) {
+            .safetensors => |s| s.residualWeight(layer, local, key),
+            .gguf => |g| g.residualWeight(scratch, layer, local, key),
+        };
+    }
+
+    fn controller(self: Source, scratch: std.mem.Allocator, layer: usize, stream: checkpoint.ControllerStream) !checkpoint.ControllerWeights {
+        return switch (self) {
+            .safetensors => |s| s.controller(layer, stream),
+            .gguf => |g| g.controller(scratch, layer, stream),
+        };
+    }
+
+    fn router(self: Source, scratch: std.mem.Allocator, layer: usize) !checkpoint.RouterWeights {
+        return switch (self) {
+            .safetensors => |s| s.router(layer),
+            .gguf => |g| g.router(scratch, layer),
+        };
+    }
+
+    /// One expert bank; `held` keeps a GGUF bank's split planes until the
+    /// caller has uploaded them.
+    fn experts(self: Source, layer: usize, kind: checkpoint.Projection, held: *?gguf_model.Projection) !checkpoint.ExpertWeights {
+        switch (self) {
+            .safetensors => |s| return s.experts(layer, kind),
+            .gguf => |g| {
+                held.* = try g.reader.projection(layer, kind, g.text);
+                return held.*.?.weights();
+            },
+        }
+    }
+};
+
+/// The adapter a load merges and how many of its projections it merged.
+const adapter_merge = struct {
+    adapter: ?*lora.Adapter,
+    count: usize = 0,
+
+    fn init(adapter: ?*lora.Adapter) adapter_merge {
+        return .{ .adapter = adapter };
+    }
+
+    /// A host copy of `bytes` to merge into when there is an adapter.
+    fn copy(self: *const adapter_merge, allocator: std.mem.Allocator, bytes: []const u8) !?[]u8 {
+        if (self.adapter == null) return null;
+        return try allocator.dupe(u8, bytes);
+    }
+};
+
+/// Elements of one weight row of `in_width` inputs in `format`'s tensor
+/// (BF16 values, or Q8_0 rows bytes).
+fn denseRowElements(format: ops.DenseWeightFormat, in_width: usize) usize {
+    return switch (format) {
+        .bf16 => in_width,
+        .q8_0 => @import("antfly_tile").bf16_rows_projection.q8RowBytes(in_width),
+    };
+}
+
+/// Row-major BF16 `[rows, cols]` as a device tensor in `format`: Q8_0
+/// quantizes it to GGUF blocks (`weights.quantizeQ8Blocks`) first.
+fn uploadDense(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: []const u8, rows: usize, cols: usize, format: ops.DenseWeightFormat) !CT {
+    switch (format) {
+        .bf16 => return uploadBf16(cb, bytes, rows, cols),
+        .q8_0 => {
+            if (bytes.len != rows * cols * 2) return error.InvalidInkling2Weight;
+            const blocks = try allocator.alloc(u8, rows * cols / weights.q8_block_values * weights.q8_block_bytes);
+            defer allocator.free(blocks);
+            try quantizeQ8Parallel(bytes, blocks, rows, cols);
+            return uploadQ8Blocks(cb, blocks, rows, cols);
+        },
+    }
+}
+
+/// `weights.quantizeQ8Blocks` over row ranges on up to 16 threads (each
+/// block's codes depend on that block alone, so the bytes are the same).
+fn quantizeQ8Parallel(bf16: []const u8, blocks: []u8, rows: usize, cols: usize) !void {
+    const thread_count = @min(16, @max(1, std.Thread.getCpuCount() catch 1), rows);
+    if (thread_count <= 1) return weights.quantizeQ8Blocks(bf16, blocks);
+    const Work = struct {
+        fn run(input: []const u8, output: []u8, failed: *std.atomic.Value(bool)) void {
+            weights.quantizeQ8Blocks(input, output) catch failed.store(true, .release);
+        }
+    };
+    const in_row = cols * 2;
+    const out_row = cols / weights.q8_block_values * weights.q8_block_bytes;
+    var failed: std.atomic.Value(bool) = .init(false);
+    var threads: [16]std.Thread = undefined;
+    var started: usize = 0;
+    const per = (rows + thread_count - 1) / thread_count;
+    var first: usize = 0;
+    while (first < rows) : (first += per) {
+        const count = @min(per, rows - first);
+        const input = bf16[first * in_row ..][0 .. count * in_row];
+        const output = blocks[first * out_row ..][0 .. count * out_row];
+        threads[started] = std.Thread.spawn(.{}, Work.run, .{ input, output, &failed }) catch {
+            Work.run(input, output, &failed);
+            continue;
+        };
+        started += 1;
+    }
+    for (threads[0..started]) |thread| thread.join();
+    if (failed.load(.acquire)) return error.InvalidShape;
+}
+
+/// GGUF Q8_0 blocks of `[rows, cols]` as the backend's Q8_0 weight.
+fn uploadQ8Blocks(cb: *const ComputeBackend, blocks: []const u8, rows: usize, cols: usize) !CT {
+    return (try cb.denseQ8FromBlocks(&.{ .blocks = blocks, .rows = @intCast(rows), .cols = @intCast(cols) })) orelse error.UnsupportedOperation;
+}
+
+fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, arena: std.mem.Allocator, source: Source, index: usize, merged: *adapter_merge, format: ops.DenseWeightFormat) !Layer {
+    const text = source.textConfig();
     const hidden: usize = text.hidden_size;
     const local = try weights.isLocal(text, index);
     var owned: std.ArrayList(CT) = .empty;
@@ -271,11 +549,6 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
         fn keep(list: *std.ArrayList(CT), a: std.mem.Allocator, tensor: CT) !CT {
             try list.append(a, tensor);
             return tensor;
-        }
-    };
-    const attn = struct {
-        fn bytes(src: *const checkpoint.Checkpoint, layer: usize, weight: weights.Weight, is_local: bool) ![]const u8 {
-            return src.layerTensor(layer, weights.tensorName(weight, is_local));
         }
     };
     const width = struct {
@@ -290,62 +563,90 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
         const keys: []const weights.Weight = if (local) &weights.projection_weights else &global;
         var rows: usize = 0;
         for (keys) |key| rows += width(text, key);
-        const stacked = try allocator.alloc(u8, rows * hidden * 2);
+        // Safetensors projections are BF16 (quantized after any merge);
+        // GGUF ones are Q8_0 blocks already, stacked as they are.
+        const blocks_source = source == .gguf;
+        const row_bytes = if (blocks_source) hidden / weights.q8_block_values * weights.q8_block_bytes else hidden * 2;
+        const stacked = try allocator.alloc(u8, rows * row_bytes);
         defer allocator.free(stacked);
         var offset: usize = 0;
         for (keys) |key| {
-            const bytes = try attn.bytes(source, index, key, local);
-            if (bytes.len != width(text, key) * hidden * 2) return error.InvalidInkling2Layer;
+            const bytes = switch (try source.projection(index, key, local)) {
+                .bf16 => |b| if (blocks_source) return error.UnsupportedInkling2Checkpoint else b,
+                .q8_blocks => |b| if (!blocks_source) return error.UnsupportedInkling2Checkpoint else b,
+            };
+            if (bytes.len != width(text, key) * row_bytes) return error.InvalidInkling2Layer;
             @memcpy(stacked[offset..][0..bytes.len], bytes);
+            if (merged.adapter) |a| switch (key) {
+                .q, .k, .v => if (try a.mergeLayer(text, index, key, stacked[offset..][0..bytes.len])) {
+                    merged.count += 1;
+                },
+                else => {},
+            };
             offset += bytes.len;
         }
-        layer.projections = try S.keep(&owned, allocator, try uploadBf16(cb, stacked, rows, hidden));
+        layer.projections = try S.keep(&owned, allocator, if (blocks_source)
+            try uploadQ8Blocks(cb, stacked, rows, hidden)
+        else
+            try uploadDense(cb, allocator, stacked, rows, hidden, format));
         var query_rows: usize = 0;
         for (weights.query_weights) |key| query_rows += width(text, key);
         const group_rows = (rows - query_rows) / 2;
         var first: usize = 0;
         inline for (.{ "query", "key", "value" }, .{ query_rows, group_rows, group_rows }) |name, count| {
-            @field(layer, name) = try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = layer.projections, .first = first * hidden, .rows = @intCast(count), .cols = @intCast(hidden) })) orelse return error.UnsupportedOperation);
+            const row_elements = denseRowElements(format, hidden);
+            @field(layer, name) = try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = layer.projections, .first = first * row_elements, .rows = @intCast(count), .cols = @intCast(row_elements) })) orelse return error.UnsupportedOperation);
             first += count;
         }
     }
     const q_width = width(text, .q);
     const kv_width = width(text, .k);
-    layer.out = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .out, local), hidden, q_width));
-    layer.q_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .q_scale, local), 1, q_width));
-    layer.r_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .r_scale, local), 1, width(text, .r)));
+    {
+        switch (try source.projection(index, .out, local)) {
+            .q8_blocks => |blocks| layer.out = try S.keep(&owned, allocator, try uploadQ8Blocks(cb, blocks, hidden, q_width)),
+            .bf16 => |out_bytes| {
+                const out_copy = try merged.copy(allocator, out_bytes);
+                defer if (out_copy) |bytes| allocator.free(bytes);
+                if (out_copy) |bytes| {
+                    if (try merged.adapter.?.mergeLayer(text, index, .out, bytes)) merged.count += 1;
+                }
+                layer.out = try S.keep(&owned, allocator, try uploadDense(cb, allocator, out_copy orelse out_bytes, hidden, q_width, format));
+            },
+        }
+    }
+    layer.q_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try source.attentionBf16(arena, index, .q_scale, local), 1, q_width));
+    layer.r_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try source.attentionBf16(arena, index, .r_scale, local), 1, width(text, .r)));
     // Local taps are channel-major `[channel][4]`, global static taps
     // tap-major `[4][channel]`; both are the same element count.
-    layer.k_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .k_taps, local), kv_width, 4));
-    layer.v_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .v_taps, local), kv_width, 4));
-    const basis = try weights.transposeRelative(allocator, try attn.bytes(source, index, .relative_basis, local), text.d_rel, text.rel_extent);
-    defer allocator.free(basis);
+    layer.k_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try source.attentionBf16(arena, index, .k_taps, local), kv_width, 4));
+    layer.v_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try source.attentionBf16(arena, index, .v_taps, local), kv_width, 4));
+    const basis = try source.relativeBasis(arena, index, local);
     layer.relative_basis = try S.keep(&owned, allocator, try uploadBf16(cb, basis, text.rel_extent, text.d_rel));
 
     const residual = struct {
-        fn bf16(c: *const ComputeBackend, a: std.mem.Allocator, list: *std.ArrayList(CT), src: *const checkpoint.Checkpoint, l: usize, is_local: bool, w: checkpoint.ResidualWeight, rows: usize, cols: usize) !?CT {
-            const bytes = (try src.residualWeight(l, is_local, w)) orelse return null;
+        fn bf16(c: *const ComputeBackend, a: std.mem.Allocator, list: *std.ArrayList(CT), src: Source, scratch: std.mem.Allocator, l: usize, is_local: bool, w: checkpoint.ResidualWeight, rows: usize, cols: usize) !?CT {
+            const bytes = (try src.residualWeight(scratch, l, is_local, w)) orelse return null;
             return try S.keep(list, a, try uploadBf16(c, bytes, rows, cols));
         }
     };
-    const q_norm = (try residual.bf16(cb, allocator, &owned, source, index, local, .q_norm, 1, hidden)).?;
+    const q_norm = (try residual.bf16(cb, allocator, &owned, source, arena, index, local, .q_norm, 1, hidden)).?;
     layer.norms = if (local) .{ q_norm, q_norm, q_norm } else .{
         q_norm,
-        try residual.bf16(cb, allocator, &owned, source, index, local, .k_norm, 1, hidden),
-        try residual.bf16(cb, allocator, &owned, source, index, local, .v_norm, 1, hidden),
+        try residual.bf16(cb, allocator, &owned, source, arena, index, local, .k_norm, 1, hidden),
+        try residual.bf16(cb, allocator, &owned, source, arena, index, local, .v_norm, 1, hidden),
     };
-    layer.mlp_norm = (try residual.bf16(cb, allocator, &owned, source, index, local, .mlp_norm, 1, hidden)).?;
-    layer.attn_taps = (try residual.bf16(cb, allocator, &owned, source, index, local, .attn_taps, hidden, 4)).?;
-    layer.mlp_taps = (try residual.bf16(cb, allocator, &owned, source, index, local, .mlp_taps, hidden, 4)).?;
+    layer.mlp_norm = (try residual.bf16(cb, allocator, &owned, source, arena, index, local, .mlp_norm, 1, hidden)).?;
+    layer.attn_taps = (try residual.bf16(cb, allocator, &owned, source, arena, index, local, .attn_taps, hidden, 4)).?;
+    layer.mlp_taps = (try residual.bf16(cb, allocator, &owned, source, arena, index, local, .mlp_taps, hidden, 4)).?;
     layer.attn_query = .{ null, null, null };
-    if (try source.residualWeight(index, local, .attn_query)) |bytes| {
+    if (try source.residualWeight(arena, index, local, .attn_query)) |bytes| {
         const channels = bytes.len / (hidden * 4);
         const table = try S.keep(&owned, allocator, try uploadF32(cb, allocator, bytes, channels, hidden));
         // One query per channel: rows of a `[3, hidden]` table on global
         // layers (views retain the table), the whole table on local ones.
         for (0..channels) |channel| layer.attn_query[channel] = if (channels == 1) table else try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = table, .first = channel * hidden, .rows = 1, .cols = @intCast(hidden) })) orelse return error.UnsupportedOperation);
     }
-    const mlp_query = (try source.residualWeight(index, local, .mlp_query)).?;
+    const mlp_query = (try source.residualWeight(arena, index, local, .mlp_query)).?;
     layer.mlp_query = try S.keep(&owned, allocator, try uploadF32(cb, allocator, mlp_query, 1, hidden));
 
     const loop = text.loop_config;
@@ -353,7 +654,7 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     if (index >= loop.core_start and index < loop.core_end) {
         const rank: usize = loop.gate_rank;
         for (std.enums.values(checkpoint.ControllerStream), &layer.controllers) |stream, *slot| {
-            const parts = try source.controller(index, stream);
+            const parts = try source.controller(arena, index, stream);
             const gates = try allocator.alloc(u8, parts.gain.len + parts.forget.len);
             defer allocator.free(gates);
             @memcpy(gates[0..parts.gain.len], parts.gain);
@@ -364,18 +665,22 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
             };
         }
     }
-    const router = try source.router(index);
+    const router = try source.router(arena, index);
     layer.router = try S.keep(&owned, allocator, try uploadBf16(cb, router.weight, text.n_routed_experts, hidden));
     layer.router_bias = try S.keep(&owned, allocator, try uploadF32(cb, allocator, router.bias, 1, text.n_routed_experts));
-    const gate_up = try source.experts(index, .w13);
+    var gate_up_held: ?gguf_model.Projection = null;
+    defer if (gate_up_held) |*held| held.deinit();
+    const gate_up = try source.experts(index, .w13, &gate_up_held);
     layer.format = switch (gate_up.format) {
         .nvfp4 => .nvfp4,
         .mxfp8 => .mxfp8,
-        else => return error.UnsupportedInkling2Checkpoint,
+        .q8_0 => .q8_0,
     };
     layer.gate_up = try Experts.load(cb, allocator, gate_up, text.n_routed_experts);
     errdefer layer.gate_up.deinit(cb);
-    layer.down = try Experts.load(cb, allocator, try source.experts(index, .w2), text.n_routed_experts);
+    var down_held: ?gguf_model.Projection = null;
+    defer if (down_held) |*held| held.deinit();
+    layer.down = try Experts.load(cb, allocator, try source.experts(index, .w2, &down_held), text.n_routed_experts);
     errdefer layer.down.deinit(cb);
     // The backend's tile order for routed projections of many rows (a
     // prompt's), as the resident decoder packs them at load
@@ -422,6 +727,10 @@ pub const Sequence = struct {
     /// heads here (`[max_rows, q_heads * head_dim]`) before the output
     /// projection.
     attention_rows: ?CT = null,
+    /// Batched steps (`stepBatch`) whose first lane this sequence is: each
+    /// lane's attention and expert stencil outputs gathered into
+    /// `[max_rows, hidden]` rows.
+    lane_rows: [2]?CT = .{ null, null },
     /// Each group's device page table and the ids it holds: a table is
     /// uploaded again only when a page opens, not every step (an upload
     /// synchronizes the stream on CUDA).
@@ -434,6 +743,28 @@ pub const Sequence = struct {
     token_rows: CT,
     /// The last upload, kept until the next step's so its copy completes.
     token_upload: ?CT = null,
+
+    /// Device bytes `initAppend` allocates for these sizes: the KV planes,
+    /// histories, stack, prelude, bank and token rows, and for several-row
+    /// steps the attention and lane rows and the row windows. Not the
+    /// temporaries of a step or append.
+    pub fn deviceBytes(text: checkpoint.TextConfig, max_tokens: u32, max_rows: u32, max_append_rows: u32) !usize {
+        const hidden: usize = text.hidden_size;
+        const kv_width: usize = @as(usize, text.num_key_value_heads) * text.head_dim;
+        const layout: kv.Layout = .{ .page_tokens = page_tokens, .window_tokens = text.sliding_window_size, .max_tokens = max_tokens, .max_append_tokens = max_append_rows };
+        var elements: usize = 0;
+        for ([_]Group{ .full, .sliding }, [_]usize{ checkpoint.full_slot_count, checkpoint.sliding_slot_count }) |group, slots|
+            elements += 2 * slots * try layout.pageCapacity(group) * page_tokens * kv_width;
+        elements += visit_count * 3 * (2 * kv_width + 2 * hidden);
+        const block_rows: usize = max_append_rows;
+        elements += (block_slots + 1 + 2 + 1) * block_rows * hidden;
+        if (max_rows > 1) {
+            const rows: usize = max_rows;
+            elements += rows * @as(usize, text.num_attention_heads) * text.head_dim + 2 * rows * hidden;
+            elements += 2 * visit_count * (3 + rows) * (2 * kv_width + 2 * hidden);
+        }
+        return elements * 2;
+    }
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32) !Sequence {
         return initRows(cb, allocator, model, max_tokens, 1);
@@ -513,15 +844,34 @@ pub const Sequence = struct {
         self.windows = @splat(@splat(@splat(null)));
         self.window_side = 0;
         self.attention_rows = null;
+        self.lane_rows = .{ null, null };
         if (max_rows > 1) {
             self.attention_rows = try zerosBf16(cb, allocator, max_rows, @as(usize, text.num_attention_heads) * text.head_dim);
             try made.append(allocator, self.attention_rows.?);
+            for (&self.lane_rows) |*rows| {
+                rows.* = try zerosBf16(cb, allocator, max_rows, hidden);
+                try made.append(allocator, rows.*.?);
+            }
         }
         if (max_rows > 1) for (&self.windows) |*side| for (side) |*kinds| for (kinds, [_]usize{ kv_width, kv_width, hidden, hidden }) |*window, cols| {
             window.* = try zerosBf16(cb, allocator, 3 + @as(usize, max_rows), cols);
             try made.append(allocator, window.*.?);
         };
-        self.page_tables = .{ null, null };
+        // Both page tables are made here, outside any forward: a table made
+        // by a planned forward's first upload took a place in the plan's
+        // device arena (on CUDA every allocation of an open forward is
+        // planned, whichever backend handle asks), which later forwards
+        // reused while the sequence still read its page ids there.
+        const table_capacity = try config.layout.pageCapacity(.full);
+        {
+            const zeros = try allocator.alloc(i32, table_capacity);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            for (&self.page_tables) |*table| {
+                table.* = (try cb.fromConstantBytes(std.mem.sliceAsBytes(zeros), .i32, &.{@intCast(table_capacity)})) orelse return error.UnsupportedOperation;
+                try made.append(allocator, table.*.?);
+            }
+        }
         self.page_ids = .{ .empty, .empty };
         made.clearRetainingCapacity();
         return self;
@@ -538,6 +888,7 @@ pub const Sequence = struct {
         if (self.attention_rows) |t| cb.free(t);
         cb.free(self.token_rows);
         if (self.token_upload) |t| cb.free(t);
+        for (self.lane_rows) |maybe| if (maybe) |t| cb.free(t);
         for (&self.page_tables, &self.page_ids) |table, *ids| {
             if (table) |t| cb.free(t);
             ids.deinit(self.allocator);
@@ -609,6 +960,23 @@ fn declinedAt(comptime src: std.builtin.SourceLocation) error{UnsupportedOperati
 }
 
 /// Temporaries of one step, freed together.
+/// One sequence of a batched step and what the step keeps for it until it
+/// commits.
+const Lane = struct {
+    seq: *Sequence,
+    append: kv.Append,
+    position: u32,
+    page_ids: [2]?CT = .{ null, null },
+    next: [visit_count][4]?CT = @splat(@splat(null)),
+
+    fn freeNext(self: *Lane, cb: *const ComputeBackend) void {
+        for (&self.next) |*kinds| for (kinds) |*maybe| if (maybe.*) |t| {
+            cb.free(t);
+            maybe.* = null;
+        };
+    }
+};
+
 const Step = struct {
     cb: *const ComputeBackend,
     /// The wrapped, unplanned backend: `cb` itself when the step is eager,
@@ -653,6 +1021,11 @@ const Step = struct {
     /// a restore, so one mix per table serves every visit until the next.
     bank_pairs: [2]?CT = .{ null, null },
     bank_pairs_declined: bool = false,
+    /// A batched step (`stepBatch`): one row per lane, lane `i` row `i`.
+    /// Row-wise ops run once over all rows in the first lane's stack;
+    /// attention, its head norms and the stencils run per lane on that
+    /// lane's sequence. Empty for a step of one sequence.
+    lanes: []Lane = &.{},
 
     fn keep(self: *Step, tensor: CT) !CT {
         errdefer self.cb.free(tensor);
@@ -662,6 +1035,16 @@ const Step = struct {
 
     fn need(self: *Step, tensor: ?CT) !CT {
         return self.keep(tensor orelse return error.UnsupportedOperation);
+    }
+
+    /// Take a kept tensor back from the step's temporaries: the caller owns
+    /// it from here.
+    fn release(self: *Step, tensor: CT) !CT {
+        for (self.temps.items, 0..) |t, index| if (t == tensor) {
+            _ = self.temps.orderedRemove(index);
+            return tensor;
+        };
+        return error.InvalidInkling2Context;
     }
 
     /// Each token's embedding row with its norm, BF16 `[tokens.len,
@@ -873,6 +1256,7 @@ const Step = struct {
     /// One projection of `input` by a stack of matrices; `parts[i]` views
     /// the `widths[i]` outputs of the i-th, or stays null at width zero.
     fn project(self: *Step, input: CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT) !void {
+        const format = self.model.attention_format;
         if (self.rows > 1) {
             // Output columns of a stacked projection are not contiguous
             // across rows: one projection stores each part as its own
@@ -887,7 +1271,7 @@ const Step = struct {
                 ends[plane_count] = total_cols;
                 plane_count += 1;
             };
-            if (try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = total_cols, .plane_ends = ends[0..plane_count] })) |planar| {
+            if (try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = total_cols, .plane_ends = ends[0..plane_count], .weight_format = format })) |planar| {
                 const stored = try self.keep(planar);
                 var begin: usize = 0;
                 for (parts, widths) |*part, cols| {
@@ -900,15 +1284,16 @@ const Step = struct {
             var first_row: usize = 0;
             for (parts, widths) |*part, cols| {
                 if (cols == 0) continue;
-                const rows_of = try self.rowsView(weight, first_row, cols, in_width);
-                part.* = try self.linear(input, rows_of, in_width, cols, false);
+                const row_cols: u32 = @intCast(denseRowElements(format, in_width));
+                const rows_of = try self.rowsView(weight, first_row, cols, row_cols);
+                part.* = try self.linearAs(input, rows_of, in_width, cols, false, format);
                 first_row += cols;
             }
             return;
         }
         var total: u32 = 0;
         for (widths) |cols| total += cols;
-        const projected = try self.linear(input, weight, in_width, total, false);
+        const projected = try self.linearAs(input, weight, in_width, total, false, format);
         var first: usize = 0;
         for (parts, widths) |*part, cols| {
             if (cols == 0) continue;
@@ -918,7 +1303,11 @@ const Step = struct {
     }
 
     fn linear(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool) !CT {
-        return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
+        return self.linearAs(input, weight, in_width, out_width, f32_output, .bf16);
+    }
+
+    fn linearAs(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool, format: ops.DenseWeightFormat) !CT {
+        return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output, .weight_format = format }));
     }
 
     /// `seq.histories[ordinal][kind]`'s plan identity: a fresh tensor every
@@ -962,6 +1351,7 @@ const Step = struct {
     }
 
     fn tapConv(self: *Step, ordinal: usize, kind: usize, input: CT, weight: CT) !CT {
+        if (self.lanes.len != 0) return self.tapConvLanes(ordinal, kind, input, weight);
         try self.keepWindow(ordinal, kind, input, self.hidden());
         const result = (try self.cb.causalTapConv(&.{
             .input = input,
@@ -977,34 +1367,88 @@ const Step = struct {
         return self.keep(result.output);
     }
 
+    /// `tapConv` of a batched step: each lane's row through its own
+    /// history, gathered into the first lane's lane rows.
+    fn tapConvLanes(self: *Step, ordinal: usize, kind: usize, input: CT, weight: CT) !CT {
+        const width = self.hidden();
+        const gathered = try self.rowsView(self.seq.lane_rows[kind - 2] orelse return error.InvalidInkling2Context, 0, self.rows, width);
+        for (self.lanes, 0..) |*lane, index| {
+            const result = (try self.cb.causalTapConv(&.{
+                .input = try self.rowsView(input, index, 1, width),
+                .weight = weight,
+                .history = try self.adoptedLaneHistory(index, ordinal, kind),
+                .rows = 1,
+                .channels = width,
+                .head_size = width,
+                .valid_history = @min(3, lane.position),
+                .output_scale = 1.0 / @sqrt(@as(f32, 5.0)),
+            })) orelse return error.UnsupportedOperation;
+            defer self.cb.free(result.output);
+            if (lane.next[ordinal][kind]) |old| self.cb.free(old);
+            lane.next[ordinal][kind] = result.next_history;
+            try self.copyRowsOf(gathered, index, result.output, 0, 1, width);
+        }
+        return gathered;
+    }
+
+    fn laneHistoryRole(lane: usize, ordinal: usize, kind: usize) u64 {
+        return plan_mod.key("inkling2-lane-history", &.{ lane, ordinal, kind });
+    }
+
+    fn adoptedLaneHistory(self: *Step, lane: usize, ordinal: usize, kind: usize) !CT {
+        const tensor = self.lanes[lane].seq.histories[ordinal][kind];
+        const plan = plan_mod.PlanCompute.fromBackend(self.cb) orelse return tensor;
+        return try self.keep(try plan.adoptAs(tensor, laneHistoryRole(lane, ordinal, kind)));
+    }
+
+    fn adoptedLanePageIds(self: *Step, lane: usize, group_index: usize) !CT {
+        const tensor = self.lanes[lane].page_ids[group_index].?;
+        const plan = plan_mod.PlanCompute.fromBackend(self.cb) orelse return tensor;
+        return try self.keep(try plan.adoptAs(tensor, plan_mod.key("inkling2-lane-page-ids", &.{ lane, group_index })));
+    }
+
+    /// Each lane's page tables, uploaded on the raw backend as
+    /// `uploadPageIds` does for one sequence.
+    fn uploadLanePageIds(self: *Step) !void {
+        for (self.lanes) |*lane| {
+            for ([_]Group{ .full, .sliding }, &lane.page_ids, 0..) |group, *slot, group_index| {
+                const range = try lane.append.stagedRange(group);
+                const ids = try self.allocator.alloc(i32, range.page_count);
+                defer self.allocator.free(ids);
+                for (ids, range.first_page..) |*id, logical|
+                    id.* = @intCast(lane.append.pageId(group, logical) orelse return error.InvalidKvRange);
+                try writePageIds(self.raw_cb, lane.seq, group_index, ids);
+                slot.* = lane.seq.page_tables[group_index].?;
+            }
+        }
+    }
+
     fn uploadPageIds(self: *Step) !void {
-        for ([_]Group{ .full, .sliding }, &self.page_ids, &self.seq.page_tables, &self.seq.page_ids) |group, *slot, *table, *held| {
+        for ([_]Group{ .full, .sliding }, &self.page_ids, 0..) |group, *slot, group_index| {
             const range = try self.append.stagedRange(group);
             const ids = try self.allocator.alloc(i32, range.page_count);
             defer self.allocator.free(ids);
             for (ids, range.first_page..) |*id, logical|
                 id.* = @intCast(self.append.pageId(group, logical) orelse return error.InvalidKvRange);
-            if (table.* == null or !std.mem.eql(i32, held.items, ids)) {
-                // On the raw backend, not `self.cb`: this tensor must outlive
-                // the forward that uploads it (see `Step.raw_cb`). One table
-                // as long as the sequence's longest range holds the ids at a
-                // fixed address, so a recorded step reads every page's.
-                const fresh = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return declinedAt(@src());
-                defer self.raw_cb.free(fresh);
-                const capacity = try self.seq.pages.layout.pageCapacity(.full);
-                if (ids.len > capacity) return error.InvalidKvRange;
-                if (table.* == null) {
-                    const zeros = try self.allocator.alloc(i32, capacity);
-                    defer self.allocator.free(zeros);
-                    @memset(zeros, 0);
-                    table.* = (try self.raw_cb.fromConstantBytes(std.mem.sliceAsBytes(zeros), .i32, &.{@intCast(capacity)})) orelse return declinedAt(@src());
-                }
-                if (!try self.raw_cb.copyElements(&.{ .dst = table.*.?, .dst_first = 0, .src = fresh, .src_first = 0, .count = ids.len })) return declinedAt(@src());
-                held.clearRetainingCapacity();
-                try held.appendSlice(self.seq.allocator, ids);
-            }
-            slot.* = table.*.?;
+            try writePageIds(self.raw_cb, self.seq, group_index, ids);
+            slot.* = self.seq.page_tables[group_index].?;
         }
+    }
+
+    /// Write a group's page ids into its sequence's table when they changed.
+    /// On the raw backend, not `self.cb`. The table was made with the
+    /// sequence (`Sequence.initAppend`), as long as its longest range, so a
+    /// recorded step reads every page's id at one fixed address.
+    fn writePageIds(raw_cb: *const ComputeBackend, seq: *Sequence, group_index: usize, ids: []const i32) !void {
+        const held = &seq.page_ids[group_index];
+        if (std.mem.eql(i32, held.items, ids)) return;
+        if (ids.len > try seq.pages.layout.pageCapacity(.full)) return error.InvalidKvRange;
+        const table = seq.page_tables[group_index].?;
+        const fresh = (try raw_cb.fromConstantBytes(std.mem.sliceAsBytes(ids), .i32, &.{@intCast(ids.len)})) orelse return declinedAt(@src());
+        defer raw_cb.free(fresh);
+        if (!try raw_cb.copyElements(&.{ .dst = table, .dst_first = 0, .src = fresh, .src_first = 0, .count = ids.len })) return declinedAt(@src());
+        held.clearRetainingCapacity();
+        try held.appendSlice(seq.allocator, ids);
     }
 
     /// `seq.page_tables[group]`'s plan identity: one tensor for the
@@ -1120,6 +1564,7 @@ const Step = struct {
         const v = parts[6].?;
         const v_dynamic = parts[7];
         const log_floor: u32 = if (layer.local) 0 else text.log_scaling_n_floor;
+        if (self.lanes.len != 0) return self.attentionLanes(visit, ordinal, layer, log_floor, parts);
         const q_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = self.rows, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_norm = try self.needAt(@src(), try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = self.rows, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_heads = try self.needAt(@src(), try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads * self.rows, .cols = text.d_rel }));
@@ -1160,7 +1605,8 @@ const Step = struct {
             .key_clip = text.qk_l2_clip_threshold,
             .epsilon = text.rms_norm_eps,
         };
-        if (self.rows == 1 or self.wide or !attentionRowByRow()) {
+        const wide_by_rows = self.wide and test_wide_attention_by_rows;
+        if (self.rows == 1 or (self.wide and !wide_by_rows) or !attentionRowByRow()) {
             Profile.mark(self.cb, .projections);
             _ = memory_site.enterSite(.attention);
             const result = (try self.cb.pagedRelativeAttention(&request)) orelse return declinedAt(@src());
@@ -1169,14 +1615,19 @@ const Step = struct {
             self.adopt(ordinal, 1, result.next_value_history);
             Profile.mark(self.cb, .attention);
             _ = memory_site.enterSite(.projections);
-            const out = try self.linear(heads_out, layer.out, q_width, hidden_width, false);
+            const out = try self.linearAs(heads_out, layer.out, q_width, hidden_width, false, self.model.attention_format);
             Profile.mark(self.cb, .output);
             return out;
         }
         // One attention call per row, each the call a one-row decode step at
         // that position would make: the K/V stencil carries its history from
         // row to row and each row sees keys through its own position.
-        const heads_out = try self.rowsView(self.seq.attention_rows orelse return error.InvalidInkling2Context, 0, self.rows, q_width);
+        // A test's wide append attended row by row has no several-row
+        // scratch of its own (the sequence takes one-row steps).
+        const heads_out = if (wide_by_rows)
+            try self.keep(try zerosBf16(self.cb, self.allocator, self.rows, q_width))
+        else
+            try self.rowsView(self.seq.attention_rows orelse return error.InvalidInkling2Context, 0, self.rows, q_width);
         for (0..self.rows) |row_index| {
             var one = request;
             one.query = try self.rowsView(q_norm, row_index, 1, q_width);
@@ -1201,7 +1652,75 @@ const Step = struct {
             self.adopt(ordinal, 1, result.next_value_history);
             try self.copyRowsOf(heads_out, row_index, result.output, 0, 1, q_width);
         }
-        return self.linear(heads_out, layer.out, q_width, hidden_width, false);
+        return self.linearAs(heads_out, layer.out, q_width, hidden_width, false, self.model.attention_format);
+    }
+
+    /// Attention of a batched step: each lane's row with its own position,
+    /// pages and K/V histories, the call a one-row step of that lane makes;
+    /// the output projection runs once over all rows.
+    fn attentionLanes(self: *Step, visit: checkpoint.Visit, ordinal: usize, layer: anytype, log_floor: u32, parts: anytype) !CT {
+        const text = self.model.text;
+        const heads: u32 = text.num_attention_heads;
+        const q_width = heads * @as(u32, text.head_dim);
+        const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
+        const r_width = heads * @as(u32, text.d_rel);
+        const dynamic_width: u32 = if (layer.local) 0 else kv_width / text.head_dim * text.sconv_kernel_size;
+        const group_index: usize = @intFromBool(visit.group == .sliding);
+        const heads_out = try self.rowsView(self.seq.attention_rows orelse return error.InvalidInkling2Context, 0, self.rows, q_width);
+        Profile.mark(self.cb, .projections);
+        _ = memory_site.enterSite(.attention);
+        for (self.lanes, 0..) |*lane, index| {
+            const q = try self.rowsView(parts[0].?, index, 1, q_width);
+            const r = try self.rowsView(parts[1].?, index, 1, r_width);
+            const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = 1, .heads = heads, .dim = text.head_dim, .position = lane.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+            const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = 1, .heads = heads, .dim = text.d_rel, .position = lane.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
+            const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads, .cols = text.d_rel }));
+            const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads, .in_width = text.d_rel, .out_width = text.rel_extent }));
+            const pair = lane.seq.planes[group_index][visit.slot];
+            const first = lane.position == 0;
+            const request: ops.PagedRelativeAttentionRequest = .{
+                .query = q_norm,
+                .relative = relative,
+                .sinks = try self.rowsView(parts[3].?, index, 1, heads),
+                .gates = try self.rowsView(parts[2].?, index, 1, q_width),
+                .key = try self.rowsView(parts[4].?, index, 1, kv_width),
+                .value = try self.rowsView(parts[6].?, index, 1, kv_width),
+                .key_taps = layer.k_taps,
+                .value_taps = layer.v_taps,
+                .key_dynamic_taps = if (parts[5]) |t| try self.rowsView(t, index, 1, dynamic_width) else null,
+                .value_dynamic_taps = if (parts[7]) |t| try self.rowsView(t, index, 1, dynamic_width) else null,
+                .key_history = if (first) null else try self.adoptedLaneHistory(index, ordinal, 0),
+                .value_history = if (first) null else try self.adoptedLaneHistory(index, ordinal, 1),
+                .key_pages = pair[0],
+                .value_pages = pair[1],
+                .page_ids = try self.adoptedLanePageIds(index, group_index),
+                .range = try lane.append.stagedRange(visit.group),
+                .attention = .{
+                    .rows = 1,
+                    .start = lane.position,
+                    .q_heads = heads,
+                    .kv_heads = text.num_key_value_heads,
+                    .window = if (layer.local) text.sliding_window_size else 0,
+                    .relative_extent = text.rel_extent,
+                    .score_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(text.head_dim))),
+                },
+                .conv_output_scale = if (layer.local) 1.0 / @sqrt(@as(f32, 5.0)) else 1.0 / 3.0,
+                .key_clip = text.qk_l2_clip_threshold,
+                .epsilon = text.rms_norm_eps,
+            };
+            const result = (try self.cb.pagedRelativeAttention(&request)) orelse return error.UnsupportedOperation;
+            defer self.cb.free(result.output);
+            for ([_]CT{ result.next_key_history, result.next_value_history }, 0..) |next, kind| {
+                if (lane.next[ordinal][kind]) |old| self.cb.free(old);
+                lane.next[ordinal][kind] = next;
+            }
+            try self.copyRowsOf(heads_out, index, result.output, 0, 1, q_width);
+        }
+        Profile.mark(self.cb, .attention);
+        _ = memory_site.enterSite(.projections);
+        const out = try self.linearAs(heads_out, layer.out, q_width, self.hidden(), false, self.model.attention_format);
+        Profile.mark(self.cb, .output);
+        return out;
     }
 
     fn experts(self: *Step, index: usize, input: CT) !CT {
@@ -1311,6 +1830,9 @@ pub const Rows = struct {
     /// F32 soft-capped logits `[rows, unpadded_vocab_size]`, owned here
     /// until `takeLogits`.
     logits: ?CT,
+    /// With `Head.hidden`, the normalized BF16 rows `[rows, hidden]` the
+    /// head reads, instead of logits.
+    hidden: ?CT = null,
     next: [visit_count][4]?CT,
     windows: [visit_count][4]?CT,
     /// Channels of each stencil kind: key, value, attention, expert.
@@ -1373,6 +1895,7 @@ pub const Rows = struct {
         // step of more pages than the staging keeps inline allocates.
         self.append.abort();
         if (self.logits) |t| self.cb.free(t);
+        if (self.hidden) |t| self.cb.free(t);
         for (&self.windows) |*kinds| for (kinds) |*view| if (view.*) |t| {
             self.cb.free(t);
             view.* = null;
@@ -1389,7 +1912,15 @@ pub const Rows = struct {
 /// step of that token at that position returns where the backend's
 /// several-row ops compute each row as their one-row form does. Nothing is
 /// committed until `Rows.commit`.
+/// What a step returns: the vocabulary's logits, or the normalized rows for
+/// `greedyRows` (a backend that chooses greedily without writing logits).
+pub const Head = enum { logits, hidden };
+
 pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features) !Rows {
+    return stepRowsHead(cb, allocator, model, seq, tokens, features, .logits);
+}
+
+pub fn stepRowsHead(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features, head: Head) !Rows {
     const text = model.text;
     if (tokens.len == 0 or tokens.len > seq.max_rows) return error.InvalidInkling2Context;
     for (tokens) |token| if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
@@ -1421,9 +1952,12 @@ pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
     if (features) |f| try state.copyRows(f.planes[3], 0, normalized, 0, rows);
-    result.logits = (try cb.bf16Linear(&.{
+    if (head == .hidden) {
+        result.hidden = try state.release(normalized);
+    } else result.logits = (try cb.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
+        .weight_format = model.unembed_format,
         .rows = rows,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
@@ -1435,6 +1969,117 @@ pub fn stepRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
     state.next = @splat(@splat(null));
     result.windows = state.windows;
     state.windows = @splat(@splat(null));
+    return result;
+}
+
+/// The most sequences one batched step (`stepBatch`) takes.
+pub const max_batch_lanes = 4;
+
+/// A batched step whose KV appends and histories are still pending:
+/// `commit` keeps every lane's row, `deinit` drops what is uncommitted.
+pub const BatchRows = struct {
+    cb: *const ComputeBackend,
+    lanes: [max_batch_lanes]Lane = undefined,
+    count: usize = 0,
+    /// F32 soft-capped logits `[lanes, unpadded_vocab_size]`, lane `i` in
+    /// row `i`, owned here until `takeLogits`.
+    logits: ?CT = null,
+    /// With `Head.hidden`: the normalized rows `[lanes, hidden]` instead of
+    /// the logits, for `greedy`.
+    hidden: ?CT = null,
+    committed: bool = false,
+
+    /// Each lane's greedy token: on the backend's greedy head from the
+    /// normalized rows (`Head.hidden`), as a one-row step chooses, or from
+    /// the logits.
+    pub fn greedy(self: *const BatchRows, allocator: std.mem.Allocator, model: *const Model) ![]u32 {
+        return greedyOf(self.cb, allocator, model, @intCast(self.count), self.logits, self.hidden);
+    }
+
+    pub fn takeLogits(self: *BatchRows) CT {
+        const logits = self.logits.?;
+        self.logits = null;
+        return logits;
+    }
+
+    pub fn commit(self: *BatchRows) !void {
+        if (self.committed) return error.InvalidInkling2Context;
+        for (self.lanes[0..self.count]) |*lane| {
+            lane.append.commit();
+            adoptHistories(self.cb, lane.seq, &lane.next);
+        }
+        self.committed = true;
+    }
+
+    pub fn deinit(self: *BatchRows) void {
+        for (self.lanes[0..self.count]) |*lane| {
+            lane.append.abort();
+            lane.freeNext(self.cb);
+        }
+        if (self.logits) |t| self.cb.free(t);
+        if (self.hidden) |t| self.cb.free(t);
+    }
+};
+
+/// One token for each of up to `max_batch_lanes` sequences in one step,
+/// lane `i` taking `tokens[i]` at its own next position. Each lane's
+/// logits equal a one-row step of that sequence where the row-wise ops
+/// compute each row as their one-row form does. The first lane's sequence
+/// holds the step's stack, so it takes several-row steps (`initRows` or
+/// `initAppend` with `max_rows` at least the lane count). Nothing is
+/// committed until `BatchRows.commit`.
+pub fn stepBatch(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, lanes: []const *Sequence, tokens: []const u32) !BatchRows {
+    return stepBatchHead(cb, allocator, model, lanes, tokens, .logits);
+}
+
+/// `stepBatch` stopping where `head` says: `.hidden` keeps the normalized
+/// rows for `BatchRows.greedy`.
+pub fn stepBatchHead(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, lanes: []const *Sequence, tokens: []const u32, head: Head) !BatchRows {
+    const text = model.text;
+    if (lanes.len == 0 or lanes.len > max_batch_lanes or tokens.len != lanes.len or lanes[0].max_rows < lanes.len) return error.InvalidInkling2Context;
+    for (lanes, 0..) |seq, index| {
+        if (std.mem.indexOfScalar(*Sequence, lanes[0..index], seq) != null) return error.InvalidInkling2Context;
+    }
+    for (tokens) |token| if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
+    const rows: u32 = @intCast(lanes.len);
+    var result: BatchRows = .{ .cb = cb };
+    errdefer result.deinit();
+    for (lanes) |seq| {
+        result.lanes[result.count] = .{ .seq = seq, .append = try seq.pages.prepareAppend(1), .position = @intCast(seq.position()) };
+        result.count += 1;
+    }
+    const lead = lanes[0];
+    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = lead, .append = &result.lanes[0].append, .position = result.lanes[0].position, .rows = rows, .lanes = result.lanes[0..result.count] };
+    defer state.deinit();
+    try state.uploadLanePageIds();
+    const framed = try cb.decoderRuntimeBeginFrame();
+    errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+    const embedded = try state.tokenEmbeddings(tokens);
+    try state.copyRows(lead.stack, 0, embedded, 0, rows);
+    for (model.schedule, 0..) |visit, ordinal| {
+        const scoped = framed and try cb.decoderRuntimeBeginPlannedComputeScope();
+        {
+            defer if (scoped) cb.decoderRuntimeEndPlannedComputeScope();
+            try state.advance(visit);
+            try state.visitLayer(visit, ordinal);
+        }
+        if (framed) cb.decoderRuntimeStreamFrame();
+    }
+    if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
+    const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
+    if (head == .hidden) {
+        result.hidden = try state.release(normalized);
+    } else result.logits = (try cb.bf16Linear(&.{
+        .input = normalized,
+        .weight = model.unembed,
+        .weight_format = model.unembed_format,
+        .rows = rows,
+        .in_width = text.hidden_size,
+        .out_width = text.unpadded_vocab_size,
+        .f32_output = true,
+        .softcap = text.final_logit_softcapping,
+    })) orelse return error.UnsupportedOperation;
+    if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
     return result;
 }
 
@@ -1453,7 +2098,7 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
 /// has to flush and keep the trace. Kept separate from `stepPlanned` so a
 /// forward that the plan declines (see there) can be discarded and retried
 /// from a clean `Step` without the retry loop duplicating this body.
-fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, model: *const Model, seq: *Sequence, tokens: []const u32, detached: *[visit_count][4]?CT) !CT {
+fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, model: *const Model, seq: *Sequence, tokens: []const u32, detached: *[visit_count][4]?CT, head: Head) !CT {
     const text = model.text;
     const rows: u32 = @intCast(tokens.len);
     _ = seq;
@@ -1466,9 +2111,10 @@ fn stepPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *p
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
     if (state.features) |f| try state.copyRows(f.planes[3], 0, normalized, 0, rows);
-    const logits = (try forward.bf16Linear(&.{
+    const logits = if (head == .hidden) try state.release(normalized) else (try forward.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
+        .weight_format = model.unembed_format,
         .rows = rows,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
@@ -1536,6 +2182,10 @@ fn embedPlanned(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: 
 /// append live outside the plan and are idempotent for the same position,
 /// so rerunning the body on the same `append` is safe.
 pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features) !Rows {
+    return stepRowsPlannedHead(cb, plan, allocator, model, seq, tokens, features, .logits);
+}
+
+pub fn stepRowsPlannedHead(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, tokens: []const u32, features: ?*const Features, head: Head) !Rows {
     const text = model.text;
     if (tokens.len == 0 or tokens.len > seq.max_rows) return error.InvalidInkling2Context;
     for (tokens) |token| if (token >= text.unpadded_vocab_size) return error.InvalidInkling2Token;
@@ -1560,7 +2210,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
         // alternate between two places for it: each parity keeps its own
         // recording, as the resident decoder keys its graphs by history
         // side, so a relaunch finds its inputs where the recording had them.
-        const key = if (rows == 1 and features == null) plan_mod.key("inkling2-ops-step", &.{position & 1}) else plan_mod.key("inkling2-ops-step-rows", &.{ rows, @intFromBool(features != null) });
+        const key = if (rows == 1 and features == null) plan_mod.key("inkling2-ops-step", &.{ position & 1, @backingInt(head) }) else plan_mod.key("inkling2-ops-step-rows", &.{ rows, @intFromBool(features != null), @backingInt(head) });
         // The page fields of both groups' ranges move once a page; as step
         // values they keep one recording across pages where the backend
         // plans from the whole page table (`Sequence.page_tables`).
@@ -1571,7 +2221,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
         var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &result.append, .position = @intCast(position), .rows = rows, .features = features, .page_ids = page_ids };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
         const failure: anyerror = blk: {
-            const raw_logits = stepPlannedOnce(&forward, cb, plan, &state, model, seq, tokens, &detached) catch |err| break :blk err;
+            const raw_logits = stepPlannedOnce(&forward, cb, plan, &state, model, seq, tokens, &detached, head) catch |err| break :blk err;
             plan.end() catch |err| {
                 cb.free(raw_logits);
                 for (&detached) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
@@ -1580,7 +2230,7 @@ pub fn stepRowsPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, a
             result.windows = state.windows;
             state.windows = @splat(@splat(null));
             state.deinit();
-            result.logits = raw_logits;
+            if (head == .hidden) result.hidden = raw_logits else result.logits = raw_logits;
             result.next = detached;
             return result;
         };
@@ -1682,18 +2332,21 @@ fn appendRows(state: *Step, forward: *const ComputeBackend, input: Input, framed
         {
             defer if (scoped) forward.decoderRuntimeEndPlannedComputeScope();
             try state.advance(visit);
+            try state.captureTap(ordinal);
             try state.visitLayer(visit, ordinal);
         }
         if (framed) forward.decoderRuntimeStreamFrame();
     }
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
+    if (state.features) |f| try state.copyRows(f.planes[3], 0, normalized, 0, state.rows);
     // Only the last row's logits are read: the token after the append.
     const last = if (state.rows == 1) normalized else try state.rowsView(normalized, state.rows - 1, 1, text.hidden_size);
     defer Profile.mark(forward, .head);
     return (try forward.bf16Linear(&.{
         .input = last,
         .weight = model.unembed,
+        .weight_format = model.unembed_format,
         .rows = 1,
         .in_width = text.hidden_size,
         .out_width = text.unpadded_vocab_size,
@@ -1716,11 +2369,18 @@ fn adoptHistories(cb: *const ComputeBackend, seq: *Sequence, next: *[visit_count
 /// (soft-capped). Unlike `stepRows`, attention runs once over every row
 /// and no row prefix can be dropped. The caller frees the logits.
 pub fn append(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input) !CT {
+    return appendCapturing(cb, allocator, model, seq, input, null);
+}
+
+/// `append` that also copies the DSpark drafter's target features of every
+/// row into `features` (planes of at least the append's rows), so the
+/// drafter can stage the prompt's context.
+pub fn appendCapturing(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input, features: ?*const Features) !CT {
     const rows = try validateInput(model, seq, input);
     var kv_append = try seq.pages.prepareAppend(rows);
     // `abort` after a commit releases the staging metadata only.
     defer kv_append.abort();
-    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(seq.position()), .rows = rows, .wide = true };
+    var state: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(seq.position()), .rows = rows, .wide = true, .features = features };
     defer state.deinit();
     try state.uploadPageIds();
     const framed = try cb.decoderRuntimeBeginFrame();
@@ -1737,24 +2397,43 @@ pub fn append(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *c
 /// rarely recur at the same width, so a caller may `PlanCompute.forget`
 /// it once the prompt is in, releasing the recording's device arena.
 pub fn appendKey(rows: u32, input_rows: bool) u64 {
-    return plan_mod.key("inkling2-ops-append", &.{ rows, @intFromBool(input_rows) });
+    return appendKeyCapturing(rows, input_rows, false);
+}
+
+/// The plan key of an `appendPlannedCapturing`.
+pub fn appendKeyCapturing(rows: u32, input_rows: bool, capturing: bool) u64 {
+    if (!capturing) return plan_mod.key("inkling2-ops-append", &.{ rows, @intFromBool(input_rows) });
+    return plan_mod.key("inkling2-ops-append-features", &.{ rows, @intFromBool(input_rows) });
 }
 
 /// `append` through a recorded plan (see `stepPlanned`). The plan key
 /// carries the row count and the input kind, so each append width keeps
 /// its own recording. Retries a declined frame as `stepRowsPlanned` does.
 pub fn appendPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input) !CT {
+    return appendPlannedCapturing(cb, plan, allocator, model, seq, input, null);
+}
+
+/// `appendCapturing` through a recorded plan.
+pub fn appendPlannedCapturing(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const Model, seq: *Sequence, input: Input, features: ?*const Features) !CT {
     const text = model.text;
     const rows = try validateInput(model, seq, input);
     var kv_append = try seq.pages.prepareAppend(rows);
     // `abort` after a commit releases the staging metadata only.
     defer kv_append.abort();
     const position: usize = seq.position();
+    // The page tables are written before the forward, as a step's are
+    // (`embedPlanned`): an upload inside it moves the arena's places.
+    const page_ids = blk: {
+        var pre: Step = .{ .cb = cb, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true };
+        defer pre.deinit();
+        try pre.uploadPageIds();
+        break :blk pre.page_ids;
+    };
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        plan.beginStepWithExtra(appendKey(rows, input == .rows), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
+        plan.beginStepWithExtra(appendKeyCapturing(rows, input == .rows, features != null), position, position + rows, &.{position -| @as(usize, text.sliding_window_size)});
         var forward = plan.backend();
-        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true };
+        var state: Step = .{ .cb = &forward, .raw_cb = cb, .allocator = allocator, .model = model, .seq = seq, .append = &kv_append, .position = @intCast(position), .rows = rows, .wide = true, .features = features, .page_ids = page_ids };
         var detached: [visit_count][4]?CT = @splat(@splat(null));
         const failure: anyerror = blk: {
             const raw_logits = appendPlannedOnce(&forward, cb, plan, &state, input, &detached) catch |err| break :blk err;
@@ -1779,7 +2458,6 @@ pub fn appendPlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, all
 }
 
 fn appendPlannedOnce(forward: *ComputeBackend, cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, state: *Step, input: Input, detached: *[visit_count][4]?CT) !CT {
-    try state.uploadPageIds();
     const logits = try appendRows(state, forward, input, false);
     var logits_in_plan = true;
     errdefer if (logits_in_plan) forward.free(logits);
@@ -1809,6 +2487,28 @@ pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *c
         if (value > values[best]) best = index;
     }
     return @intCast(best);
+}
+
+/// The greedy token of each of a step's rows: from its normalized rows on
+/// the backend's greedy head (`Head.hidden`), else from its logits.
+pub fn greedyRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, rows: *const Rows) ![]u32 {
+    return greedyOf(cb, allocator, model, rows.rows, rows.logits, rows.hidden);
+}
+
+fn greedyOf(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, count: u32, logits_in: ?CT, hidden_in: ?CT) ![]u32 {
+    const text = model.text;
+    if (hidden_in) |hidden| {
+        if (try cb.greedyHead(&.{ .input = hidden, .weight = model.unembed, .rows = count, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .softcap = text.final_logit_softcapping }, allocator)) |ids| return ids;
+        const logits = (try cb.bf16Linear(&.{ .input = hidden, .weight = model.unembed, .weight_format = model.unembed_format, .rows = count, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .f32_output = true, .softcap = text.final_logit_softcapping })) orelse return error.UnsupportedOperation;
+        defer cb.free(logits);
+        return (try cb.argmaxRows(logits, 0, count, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
+    }
+    return (try cb.argmaxRows(logits_in.?, 0, count, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
+}
+
+/// The head a greedy step asks for on this model.
+pub fn greedyHeadKind(model: *const Model) Head {
+    return if (model.greedy_head) .hidden else .logits;
 }
 
 test "Inkling ops schedule leaves the stack full" {
@@ -1841,15 +2541,15 @@ test "Inkling ops schedule leaves the stack full" {
 pub const max_check_rows = 64;
 
 /// One `bf16Linear` over `rows` rows against the same call per row.
-fn checkProjection(cb: *const ComputeBackend, allocator: std.mem.Allocator, reader: anytype, comptime Compare: type, narrow_values: *[max_check_rows][]f32, narrow_count: *usize, name: []const u8, input: CT, input_rows: *const [max_check_rows]CT, rows: u32, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32) !void {
-    const out = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
+fn checkProjection(cb: *const ComputeBackend, allocator: std.mem.Allocator, reader: anytype, comptime Compare: type, narrow_values: *[max_check_rows][]f32, narrow_count: *usize, name: []const u8, input: CT, input_rows: *const [max_check_rows]CT, rows: u32, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32, format: ops.DenseWeightFormat) !void {
+    const out = (try cb.bf16Linear(&.{ .input = input, .weight = weight, .weight_format = format, .rows = rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
     defer cb.free(out);
     const wide_values = try reader.read(out, rows, out_width, f32_out);
     defer allocator.free(wide_values);
     for (narrow_values[0..narrow_count.*]) |v| allocator.free(v);
     narrow_count.* = 0;
     for (0..rows) |r| {
-        const single = (try cb.bf16Linear(&.{ .input = input_rows[r], .weight = weight, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
+        const single = (try cb.bf16Linear(&.{ .input = input_rows[r], .weight = weight, .weight_format = format, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_out, .softcap = softcap })) orelse return error.UnsupportedOperation;
         defer cb.free(single);
         narrow_values[r] = try reader.read(single, 1, out_width, f32_out);
         narrow_count.* += 1;
@@ -1973,12 +2673,12 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
     const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
 
     // Projections.
-    const projections = [_]struct { name: []const u8, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32 = 0 }{
-        .{ .name = "bf16Linear k", .weight = layer.key, .in_width = hidden, .out_width = kv_width, .f32_out = false },
+    const projections = [_]struct { name: []const u8, weight: CT, in_width: u32, out_width: u32, f32_out: bool, softcap: f32 = 0, format: ops.DenseWeightFormat = .bf16 }{
+        .{ .name = "bf16Linear k", .weight = layer.key, .in_width = hidden, .out_width = kv_width, .f32_out = false, .format = model.attention_format },
         .{ .name = "bf16Linear router", .weight = layer.router, .in_width = hidden, .out_width = text.n_routed_experts, .f32_out = true },
-        .{ .name = "bf16Linear head", .weight = model.unembed, .in_width = hidden, .out_width = text.unpadded_vocab_size, .f32_out = true, .softcap = text.final_logit_softcapping },
+        .{ .name = "bf16Linear head", .weight = model.unembed, .in_width = hidden, .out_width = text.unpadded_vocab_size, .f32_out = true, .softcap = text.final_logit_softcapping, .format = model.unembed_format },
     };
-    for (projections) |p| try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, p.name, x, &x_rows, rows, p.weight, p.in_width, p.out_width, p.f32_out, p.softcap);
+    for (projections) |p| try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, p.name, x, &x_rows, rows, p.weight, p.in_width, p.out_width, p.f32_out, p.softcap, p.format);
     {
         // The fused attention projection of a local layer (its three
         // inputs coincide; no dynamic taps), and the output projection.
@@ -1986,7 +2686,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
             if (candidate.local) break candidate;
         } else return error.InvalidInkling2Layer;
         const fused_width = 2 * q_width + @as(u32, text.num_attention_heads) * text.d_rel + text.num_attention_heads + 2 * kv_width;
-        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear fused attention", x, &x_rows, rows, local_layer.projections, hidden, fused_width, false, 0);
+        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear fused attention", x, &x_rows, rows, local_layer.projections, hidden, fused_width, false, 0, model.attention_format);
         const heads_in = try seeded(cb, allocator, rows, q_width, 7, 2);
         defer cb.free(heads_in);
         var head_rows: [max_check_rows]CT = undefined;
@@ -1996,7 +2696,7 @@ pub fn checkRowOps(cb: *const ComputeBackend, allocator: std.mem.Allocator, mode
             t.* = (try cb.elementView(&.{ .tensor = heads_in, .first = r * q_width, .rows = 1, .cols = q_width })) orelse return error.UnsupportedOperation;
             head_made += 1;
         }
-        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear out", heads_in, &head_rows, rows, layer.out, q_width, hidden, false, 0);
+        try checkProjection(cb, allocator, reader, Compare, &narrow_values, &narrow_count, "bf16Linear out", heads_in, &head_rows, rows, layer.out, q_width, hidden, false, 0, model.attention_format);
     }
 
     // Head norm with the length scale.

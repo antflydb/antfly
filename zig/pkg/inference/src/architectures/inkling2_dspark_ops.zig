@@ -103,6 +103,22 @@ fn zerosBf16(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: usiz
     return uploadBf16(cb, bytes, rows, cols);
 }
 
+/// Device bytes of the drafter's own BF16 weights for a target vocabulary
+/// of `padded_vocab` rows: the layers, the Markov head's recurrence and
+/// previous-token table and the folded head (the embedding and vocabulary
+/// head are the target's).
+pub fn weightBytes(padded_vocab: usize) usize {
+    var elements: usize = 0;
+    for (std.enums.values(LayerWeight)) |key| {
+        var count: usize = 1;
+        for (layer_tensors.get(key).shape) |d| count *= @intCast(d);
+        elements += num_layers * count;
+    }
+    elements += rnn_input_width * 3 * rank + 3 * rank + 2 * padded_vocab * rank + padded_vocab;
+    elements += (block_rows + 3) * width;
+    return elements * 2;
+}
+
 /// Bytes of the drafter's per-request state for a context of `capacity`
 /// tokens: three layers' contiguous BF16 keys and values (with room for one
 /// block past the context) and four feature planes of `max_rows`.
@@ -128,6 +144,9 @@ pub const Draft = struct {
     model: *const target.Model,
     embed_norm: CT,
     unembed: CT,
+    /// The target's head storage (`Model.unembed_format`): a GGUF's Q8_0
+    /// head serves the drafter's base logits and folds as it is.
+    unembed_format: ops.DenseWeightFormat = .bf16,
     layers: [num_layers][@typeInfo(LayerWeight).@"enum".field_names.len]CT,
     /// The anchor's embedding row `[1, width]`: each proposal uploads it
     /// from the host table on the raw backend and copies it here, so a
@@ -202,6 +221,7 @@ pub const Draft = struct {
         self.anchor_upload = null;
         self.embed_norm = model.embed_norm;
         self.unembed = model.unembed;
+        self.unembed_format = model.unembed_format;
         self.loaded = 0;
         self.capacity = 0;
         self.position = 0;
@@ -264,8 +284,13 @@ pub const Draft = struct {
         defer cb.free(latent_weight);
         const latent_bias = try uploadBf16(cb, try tensorBytes(&reader, .{ .name = "markov_head.hidden_out.bias", .shape = &.{width} }), 1, width);
         defer cb.free(latent_bias);
-        self.folded = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = self.unembed, .weight = latent_weight, .rows = @intCast(padded), .in_width = width, .out_width = rank })) orelse return error.UnsupportedOperation);
-        self.fold_bias = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = latent_bias, .weight = self.unembed, .rows = 1, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation);
+        self.folded = try S.keep(&owned, allocator, switch (self.unembed_format) {
+            .bf16 => (try cb.bf16Linear(&.{ .input = self.unembed, .weight = latent_weight, .rows = @intCast(padded), .in_width = width, .out_width = rank })) orelse return error.UnsupportedOperation,
+            // A Q8_0 head is only a weight operand: project `hidden_out^T`
+            // by it (`[rank, padded]`) and transpose its rows on the host.
+            .q8_0 => try foldThroughWeight(cb, allocator, latent_weight, self.unembed, padded),
+        });
+        self.fold_bias = try S.keep(&owned, allocator, (try cb.bf16Linear(&.{ .input = latent_bias, .weight = self.unembed, .weight_format = self.unembed_format, .rows = 1, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation);
 
         const mask = try tensorBytes(&reader, .{ .name = "mask_embed", .shape = &.{width} });
         const template = try allocator.alloc(u8, block_rows * width * 2);
@@ -277,6 +302,24 @@ pub const Draft = struct {
         self.anchor_row = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, width));
         owned.clearRetainingCapacity();
         return self;
+    }
+
+    /// `unembed @ hidden_out` (`[padded, rank]` BF16) for a head that is
+    /// only a weight operand: `latent_weight` (`hidden_out^T`, `[rank, width]`)
+    /// projected by the head, then transposed.
+    fn foldThroughWeight(cb: *const ComputeBackend, allocator: std.mem.Allocator, latent_weight: CT, head: CT, padded: usize) !CT {
+        const across = (try cb.bf16Linear(&.{ .input = latent_weight, .weight = head, .weight_format = .q8_0, .rows = rank, .in_width = width, .out_width = @intCast(padded) })) orelse return error.UnsupportedOperation;
+        defer cb.free(across);
+        const values = try cb.toFloat32(across, allocator);
+        defer allocator.free(values);
+        const bytes = try allocator.alloc(u8, padded * rank * 2);
+        defer allocator.free(bytes);
+        for (0..rank) |r| for (0..padded) |v| {
+            // Each value is already BF16; its upper half is exact.
+            const bits: u32 = @bitCast(values[r * padded + v]);
+            std.mem.writeInt(u16, bytes[(v * rank + r) * 2 ..][0..2], @truncate(bits >> 16), .little);
+        };
+        return uploadBf16(cb, bytes, padded, rank);
     }
 
     pub fn deinit(self: *Draft, cb: *const ComputeBackend) void {
@@ -463,7 +506,7 @@ pub const Draft = struct {
             normed = try temps.needAt(@src(), after_ffn.normed);
         }
         const padded: usize = self.padded_vocab;
-        const base = try temps.linear(try temps.rows(normed, 1, count, width), self.unembed, count, width, padded);
+        const base = try temps.need(try cb.bf16Linear(&.{ .input = try temps.rows(normed, 1, count, width), .weight = self.unembed, .weight_format = self.unembed_format, .rows = @intCast(count), .in_width = width, .out_width = @intCast(padded) }));
         // Markov head input: [state | previous token row | row hidden | context feature].
         const input = self.rnn_input.?;
         try temps.copy(input, 0, self.zero_state, 0, rank);
@@ -486,6 +529,66 @@ pub const Draft = struct {
             if (!try cb.softcappedSumArgmax(&.{ .base = try temps.rows(base, i, 1, padded), .bias = correction, .count = self.vocab, .cap = self.logit_cap, .destination = tokens, .destination_index = @intCast(i) }))
                 return declined(@src());
         }
+    }
+
+    /// `stageContext` in one frame of `cb`, or through `plan` (keyed by the
+    /// row count, the position as the step value).
+    pub fn stageContextOn(self: *Draft, cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, start: u32, count: u32) !void {
+        const p = plan orelse {
+            // One frame for the context's projections rather than one per op.
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try self.stageContext(cb, start, count);
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+            return;
+        };
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            // `stageContext` advances the draft's position only on success.
+            const before = self.position;
+            p.beginStepWithExtra(plan_mod.key("inkling2-dspark-context", &.{count}), start, start + count, &.{});
+            var forward = p.backend();
+            const failure: anyerror = blk: {
+                self.stageContext(&forward, start, count) catch |err| break :blk err;
+                p.end() catch |err| {
+                    self.position = before;
+                    break :blk err;
+                };
+                return;
+            };
+            p.abandon();
+            if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
+            return failure;
+        }
+    }
+
+    /// `propose` then `readProposal`: in one frame of `cb`, or through
+    /// `plan`, whose step values are the draft's position (rotary start,
+    /// live keys, cache rows), the local layers' first key and the anchor's
+    /// Markov table row.
+    pub fn proposeOn(self: *Draft, cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, anchor: u32, count: u32) ![proposal_rows]u32 {
+        if (plan) |p| {
+            const at: usize = self.position;
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + block_rows, &.{ at -| self.window, anchor });
+                var forward = p.backend();
+                const failure: anyerror = blk: {
+                    self.propose(&forward, cb, anchor, count) catch |err| break :blk err;
+                    p.end() catch |err| break :blk err;
+                    break;
+                };
+                p.abandon();
+                if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
+                return failure;
+            }
+        } else {
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try self.propose(cb, cb, anchor, count);
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+        }
+        return self.readProposal(cb, count);
     }
 
     /// The tokens of the last `propose` (one read of the device indices).

@@ -9061,6 +9061,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (request.f32_output and request.activation != .none) return null;
         const input = metalTensorOf(request.input) orelse return null;
         const weight = metalTensorOf(request.weight) orelse return null;
+        // Q8_0 weights are GGUF blocks (`denseQ8FromBlocksOp`), which the
+        // dense projection reads as byte weights.
+        if ((request.weight_format == .q8_0) != (weight.dtype == .u8)) return null;
+        if (request.weight_format == .q8_0 and request.bias != null) return null;
         var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (request.f32_output) .f32 else .i16, .private, &.{ @intCast(request.rows), @intCast(request.out_width) });
         var live = true;
         defer if (live) self.retireTemporaryWorkspaceValue(&output);
@@ -10514,6 +10518,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn fromInt32ShapeOp(ctx: *anyopaque, data: []const i32, shape: []const i32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         return self.residentTrainingUpload(i32, data, shape, .{}, true);
+    }
+
+    /// GGUF Q8_0 blocks unchanged: the dense projection's byte weights.
+    fn denseQ8FromBlocksOp(ctx: *anyopaque, request: *const ops.DenseQ8FromBlocksRequest) anyerror!?CT {
+        if (request.cols == 0 or request.cols % 128 != 0) return null;
+        if (request.blocks.len != @as(usize, request.rows) * (request.cols / 32) * 34) return error.InvalidShape;
+        return fromConstantBytesOp(ctx, request.blocks, .u8, &.{@intCast(request.blocks.len)});
     }
 
     fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType, shape: []const i64) anyerror!?CT {
@@ -42975,6 +42986,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.logScaledHeadNorm = logScaledHeadNormOp;
         vt.pagedRelativeAttention = pagedRelativeAttentionOp;
         vt.bf16Linear = bf16LinearOp;
+        vt.denseQ8FromBlocks = denseQ8FromBlocksOp;
         vt.patchTransformerStage = patchTransformerStageOp;
         vt.visionAttention = visionAttentionOp;
         vt.elementView = elementViewOp;
@@ -65639,6 +65651,176 @@ test "metal_compute: block-scaled routed experts match the routed FFN stages" {
     var nonzero = false;
     for (expected) |v| nonzero = nonzero or (v & 0x7fff) != 0;
     try std.testing.expect(nonzero);
+}
+
+fn testBf16Bits(prng: *std.Random.DefaultPrng, values: []u16, scale: f32) void {
+    for (values) |*v| v.* = @truncate(@as(u32, @bitCast((prng.random().float(f32) - 0.5) * scale)) >> 16);
+}
+
+/// GGUF Q8_0 blocks of `[rows, cols]` row-major BF16, as the inference
+/// quantizer writes them (F16 absolute-maximum scale over 127, nearest codes).
+fn testQ8Blocks(a: std.mem.Allocator, values: []const u16) ![]u8 {
+    const blocks = values.len / 32;
+    const out = try a.alloc(u8, blocks * 34);
+    for (0..blocks) |b| {
+        var max_value: f32 = 0;
+        for (values[b * 32 ..][0..32]) |bits| max_value = @max(max_value, @abs(@as(f32, @bitCast(@as(u32, bits) << 16))));
+        const scale_half: f16 = @floatCast(max_value / 127.0);
+        const scale: f32 = scale_half;
+        std.mem.writeInt(u16, out[b * 34 ..][0..2], @bitCast(scale_half), .little);
+        for (values[b * 32 ..][0..32], 0..) |bits, i| {
+            const ratio = if (scale == 0) 0 else @as(f32, @bitCast(@as(u32, bits) << 16)) / scale;
+            out[b * 34 + 2 + i] = @bitCast(@as(i8, @intFromFloat(std.math.clamp(@round(ratio), -127, 127))));
+        }
+    }
+    return out;
+}
+
+test "metal_compute: Q8_0 projections and Q8_0 routed experts give each row its one-row bits from 1 to 8 rows" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        store.lazy_weights.deinit(a);
+    }
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const k = 2304;
+    const max_rows = 8;
+    var prng = std.Random.DefaultPrng.init(31);
+    const x = try a.alloc(u16, max_rows * k);
+    defer a.free(x);
+    testBf16Bits(&prng, x, 4);
+    const input = (try cb.fromConstantBytes(std.mem.sliceAsBytes(x), .i16, &.{ max_rows, k })).?;
+    defer cb.free(input);
+    // Dense: a stacked projection with three planes, and one plain call.
+    const n = 1024 + 32 + 1024;
+    const w = try a.alloc(u16, n * k);
+    defer a.free(w);
+    testBf16Bits(&prng, w, 0.2);
+    const blocks = try testQ8Blocks(a, w);
+    defer a.free(blocks);
+    const weight = (try cb.denseQ8FromBlocks(&.{ .blocks = blocks, .rows = n, .cols = k })) orelse return error.SkipZigTest;
+    defer cb.free(weight);
+    const planes = [_]u32{ 1024, 1056, n };
+    for ([_][]const u32{ &.{}, &planes }) |plane_ends| {
+        var one_rows: [max_rows][]f32 = undefined;
+        for (0..max_rows) |r| {
+            const row = (try cb.elementView(&.{ .tensor = input, .first = r * k, .rows = 1, .cols = k })).?;
+            defer cb.free(row);
+            const out = (try cb.bf16Linear(&.{ .input = row, .weight = weight, .rows = 1, .in_width = k, .out_width = n, .plane_ends = plane_ends, .weight_format = .q8_0, .f32_output = true })) orelse return error.TestUnexpectedResult;
+            defer cb.free(out);
+            one_rows[r] = try cb.toFloat32(out, a);
+        }
+        defer for (one_rows) |values| a.free(values);
+        for (2..max_rows + 1) |rows| {
+            const view = (try cb.elementView(&.{ .tensor = input, .first = 0, .rows = @intCast(rows), .cols = k })).?;
+            defer cb.free(view);
+            const out = (try cb.bf16Linear(&.{ .input = view, .weight = weight, .rows = @intCast(rows), .in_width = k, .out_width = n, .plane_ends = plane_ends, .weight_format = .q8_0, .f32_output = true })) orelse return error.TestUnexpectedResult;
+            defer cb.free(out);
+            const got = try cb.toFloat32(out, a);
+            defer a.free(got);
+            for (0..rows) |r| {
+                // Planes store each part `[rows, width]` after the parts before it.
+                var begin: usize = 0;
+                const ends: []const u32 = if (plane_ends.len == 0) &.{n} else plane_ends;
+                for (ends) |end| {
+                    const cols = end - begin;
+                    for (0..cols) |c| {
+                        const many = got[begin * rows + r * cols + c];
+                        const one = one_rows[r][begin + c];
+                        try std.testing.expectEqual(@as(u32, @bitCast(one)), @as(u32, @bitCast(many)));
+                    }
+                    begin = end;
+                }
+            }
+        }
+    }
+    // Routed: eight Q8_0 experts at the Inkling widths, two routes a row.
+    const hidden = 2304;
+    const inter = 1152;
+    const experts = 8;
+    const topk = 2;
+    const bank = struct {
+        fn make(alloc: std.mem.Allocator, rng: *std.Random.DefaultPrng, c: ops.ComputeBackend, out_rows: usize, in_width: usize) ![2]CT {
+            const count = out_rows * in_width;
+            const values = try alloc.alloc(u8, count);
+            defer alloc.free(values);
+            for (values) |*v| v.* = @bitCast(@as(i8, @intCast(rng.random().intRangeAtMost(i32, -127, 127))));
+            const scales = try alloc.alloc(u8, count / 16);
+            defer alloc.free(scales);
+            for (0..scales.len / 2) |i| {
+                const scale: f16 = @floatCast(rng.random().float(f32) * 0.002 + 0.0001);
+                std.mem.writeInt(u16, scales[2 * i ..][0..2], @bitCast(scale), .little);
+            }
+            return .{ (try c.fromConstantBytes(values, .u8, &.{@intCast(values.len)})).?, (try c.fromConstantBytes(scales, .u8, &.{@intCast(scales.len)})).? };
+        }
+    };
+    const gate_up = try bank.make(a, &prng, cb, experts * 2 * inter, hidden);
+    defer for (gate_up) |t| cb.free(t);
+    const down = try bank.make(a, &prng, cb, experts * hidden, inter);
+    defer for (down) |t| cb.free(t);
+    var ids: [max_rows * topk]i32 = undefined;
+    var route_weights: [max_rows * topk]f32 = undefined;
+    for (&ids, &route_weights) |*id, *rw| {
+        id.* = @intCast(prng.random().uintLessThan(u32, experts));
+        rw.* = prng.random().float(f32) * 0.5;
+    }
+    const routed = struct {
+        fn run(c: ops.ComputeBackend, rows_in: CT, gu: [2]CT, dn: [2]CT, route_ids: []const i32, route_w: []const f32, rows: usize) !CT {
+            const id_t = try c.ensureDeviceResidentOwned((try c.fromConstantBytes(std.mem.sliceAsBytes(route_ids), .i32, &.{@intCast(route_ids.len)})).?);
+            defer c.free(id_t);
+            const w_t = try c.ensureDeviceResidentOwned(try c.fromFloat32Shape(route_w, &.{@intCast(route_w.len)}));
+            defer c.free(w_t);
+            return (try c.moeRoutedExperts(&.{
+                .layer_index = 0,
+                .input = rows_in,
+                .route_ids = id_t,
+                .route_weights = w_t,
+                .w1 = gu[0],
+                .w3 = gu[0],
+                .w2 = dn[0],
+                .expert_scale = null,
+                .total = rows,
+                .hidden_size = hidden,
+                .inter_size = inter,
+                .num_experts = experts,
+                .top_k = topk,
+                .activation = .silu,
+                .block_scaled_format = .q8_0,
+                .gate_up_scales = gu[1],
+                .down_scales = dn[1],
+                .gate_cap = 10,
+                .up_cap = 20,
+            })) orelse error.TestUnexpectedResult;
+        }
+    };
+    var single: [max_rows][]u16 = undefined;
+    for (0..max_rows) |r| {
+        const row = (try cb.elementView(&.{ .tensor = input, .first = r * k, .rows = 1, .cols = k })).?;
+        defer cb.free(row);
+        const out = try routed.run(cb, row, gate_up, down, ids[r * topk ..][0..topk], route_weights[r * topk ..][0..topk], 1);
+        defer cb.free(out);
+        single[r] = try a.alloc(u16, hidden);
+        try MetalCompute.toBuf(out).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(single[r]));
+    }
+    defer for (single) |values| a.free(values);
+    var nonzero = false;
+    for (single[0]) |v| nonzero = nonzero or (v & 0x7fff) != 0;
+    try std.testing.expect(nonzero);
+    for (2..max_rows + 1) |rows| {
+        const view = (try cb.elementView(&.{ .tensor = input, .first = 0, .rows = @intCast(rows), .cols = k })).?;
+        defer cb.free(view);
+        const out = try routed.run(cb, view, gate_up, down, ids[0 .. rows * topk], route_weights[0 .. rows * topk], rows);
+        defer cb.free(out);
+        const got = try a.alloc(u16, rows * hidden);
+        defer a.free(got);
+        try MetalCompute.toBuf(out).metal_tensor.?.downloadBytesInto(std.mem.sliceAsBytes(got));
+        for (0..rows) |r| try std.testing.expectEqualSlices(u16, single[r], got[r * hidden ..][0..hidden]);
+    }
 }
 
 test "metal_compute: grouped attention over token-major key segments agrees with an F64 oracle" {

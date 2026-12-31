@@ -4774,6 +4774,10 @@ pub const CudaCompute = struct {
     ple_gate_tensor_core_min_rows: usize = 128,
     /// Block-scaled routed experts behind `moeRoutedExperts`.
     block_scaled_experts: @import("routed_block_scaled_projection.zig").Module = .{},
+    /// Vocabulary heads prepared for `greedyHead`: the packed exact BF16
+    /// rows and the coarse shortlist over them, by weight tensor.
+    greedy_head_matvec: @import("dense_bf16_matvec.zig").Module = .{},
+    greedy_heads: std.ArrayList(GreedyHead) = .empty,
     /// Residual stack depth mix and sums behind `residualDepthMix`/`residualSum3`.
     residual_mix: @import("residual_block_mix_bf16.zig").Module = .{},
     /// Row-count-invariant BF16 projections of one to eight rows.
@@ -7152,6 +7156,9 @@ pub const CudaCompute = struct {
         self.dense_bf16_tiles.deinit(&self.ctx);
         self.dense_q4_0_i8_tiles.deinit(&self.ctx);
         self.block_scaled_experts.deinit(&self.ctx);
+        for (self.greedy_heads.items) |*head| head.deinit(&self.ctx);
+        self.greedy_heads.deinit(self.allocator);
+        self.greedy_head_matvec.deinit(&self.ctx);
         self.residual_mix.deinit(&self.ctx);
         self.block_decoder.deinit(&self.ctx);
         self.rows_projection.deinit(&self.ctx);
@@ -30295,8 +30302,9 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
     // Banks in the tile order project BF16 activations below the prefill
     // width on the GB10, the route (and arithmetic) of the resident
     // decoder's decode steps.
-    if (ffn.gate_up.interleaved and ffn.down.interleaved and ffn.rows < @import("paged_relative_attention.zig").wide_query_rows and
-        self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1)
+    // Tile-order banks exist only where the block-scaled MMA image loads
+    // (`prepareBlockScaledExperts`), so they imply its ISA.
+    if (ffn.gate_up.interleaved and ffn.down.interleaved and ffn.rows < @import("paged_relative_attention.zig").wide_query_rows)
         ffn.activation_precision = .bf16;
     const scratch_bytes = block.ffnScratchBytes(ffn) catch return null;
     var lease = try takeOpScratch(self, .routed_experts, scratch_bytes, 0);
@@ -30567,6 +30575,84 @@ fn rowConsistentBf16Matmul(self: *CudaCompute, blas: anytype, dst: buffer_mod.De
 
 /// Packs a copy of the bank into tiles, then copies the tiles back over the
 /// tensors' own storage, so their allocations and leases are untouched.
+const GreedyHead = struct {
+    weight: *CudaTensor,
+    exact: @import("dense_bf16_matvec.zig").Packed,
+    shortlist: @import("dense_bf16_matvec.zig").Shortlist,
+    workspace: buffer_mod.DeviceBuffer,
+
+    fn deinit(self: *GreedyHead, ctx: *context_mod.CudaContext) void {
+        self.workspace.free(ctx);
+        self.shortlist.deinit(ctx);
+        self.exact.deinit(ctx);
+    }
+};
+
+fn prepareGreedyHeadOp(ctx: *anyopaque, request: *const ops.PrepareGreedyHeadRequest) anyerror!bool {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const weight = tensorFromCt(request.weight);
+    for (self.greedy_heads.items) |head| if (head.weight == weight) return true;
+    if (weight.buffer.len < @as(usize, request.out_width) * request.in_width * 2) return error.InvalidShape;
+    const matvec = &self.greedy_head_matvec;
+    var exact = try matvec.tryPack(&self.ctx, weight.buffer, request.in_width, request.out_width, .f32);
+    if (exact.storage.ptr == 0) return false;
+    errdefer exact.deinit(&self.ctx);
+    var shortlist = try matvec.tryPrepareShortlist(&self.ctx, weight.buffer, exact);
+    if (shortlist.rows == 0) {
+        exact.deinit(&self.ctx);
+        return false;
+    }
+    errdefer shortlist.deinit(&self.ctx);
+    var workspace = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, shortlist.workspaceBytes(), .model_cache);
+    errdefer workspace.free(&self.ctx);
+    try self.greedy_heads.append(self.allocator, .{ .weight = weight, .exact = exact, .shortlist = shortlist, .workspace = workspace });
+    return true;
+}
+
+fn greedyHeadOp(ctx: *anyopaque, request: *const ops.GreedyHeadRequest, allocator: std.mem.Allocator) anyerror!?[]u32 {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const weight = tensorFromCt(request.weight);
+    const head = for (self.greedy_heads.items) |*head| {
+        if (head.weight == weight) break head;
+    } else return null;
+    if (head.exact.k != request.in_width or head.exact.n != request.out_width or request.rows == 0) return null;
+    const input = tensorFromCt(request.input).buffer;
+    const row_bytes = @as(usize, request.in_width) * 2;
+    if (input.len < row_bytes * request.rows) return error.InvalidShape;
+    const ids = try allocator.alloc(u32, request.rows);
+    errdefer allocator.free(ids);
+    for (ids, 0..) |*id, index| {
+        var bytes: [4]u8 = undefined;
+        try self.greedy_head_matvec.runGreedy(&self.ctx, try input.borrowRange(index * row_bytes, row_bytes), head.exact, head.shortlist, head.workspace, &bytes, request.softcap);
+        id.* = std.mem.readInt(u32, &bytes, .little);
+    }
+    return ids;
+}
+
+/// GGUF Q8_0 blocks as Q8_0 rows weights: each row's codes, then its F16
+/// scales, the layout the rows projection's Q8 entries read.
+fn denseQ8FromBlocksOp(ctx: *anyopaque, request: *const ops.DenseQ8FromBlocksRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const description = @import("antfly_tile").bf16_rows_projection;
+    const rows: usize = request.rows;
+    const cols: usize = request.cols;
+    if (cols == 0 or cols % description.q8_width_multiple != 0) return null;
+    const per_row = cols / 32;
+    const row_bytes = description.q8RowBytes(cols);
+    if (request.blocks.len != rows * per_row * 34) return error.InvalidShape;
+    const packed_rows = try self.allocator.alloc(u8, rows * row_bytes);
+    defer self.allocator.free(packed_rows);
+    for (0..rows) |r| {
+        const dst = packed_rows[r * row_bytes ..][0..row_bytes];
+        for (0..per_row) |b| {
+            const src = request.blocks[(r * per_row + b) * 34 ..][0..34];
+            @memcpy(dst[cols + 2 * b ..][0..2], src[0..2]);
+            @memcpy(dst[b * 32 ..][0..32], src[2..]);
+        }
+    }
+    return try fromConstantBytesOp(self, packed_rows, .u8, &.{@intCast(packed_rows.len)});
+}
+
 fn prepareBlockScaledExpertsOp(ctx: *anyopaque, request: *const ops.PrepareBlockScaledExpertsRequest) anyerror!bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const block = @import("routed_block_scaled_projection.zig");
@@ -36986,6 +37072,9 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .patchTransformerStage = &patchTransformerStageOp,
     .visionAttention = &visionAttentionOp,
     .prepareBlockScaledExperts = &prepareBlockScaledExpertsOp,
+    .denseQ8FromBlocks = &denseQ8FromBlocksOp,
+    .prepareGreedyHead = &prepareGreedyHeadOp,
+    .greedyHead = &greedyHeadOp,
     .elementView = &elementViewOp,
     .indexedRowRms = &indexedRowRmsOp,
     .copyElements = &copyElementsOp,

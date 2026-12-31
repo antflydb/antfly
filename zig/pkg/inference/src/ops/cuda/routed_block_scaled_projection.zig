@@ -557,7 +557,9 @@ pub const Module = struct {
                 const fp4 = r.format == .nvfp4;
                 const pipelined = r.use_pipelined_projection and fp4 and grouped.width == routes_per_large_group and
                     r.rows >= 8192 and r.out_dim % 64 == 0 and (r.activation.ptr | r.weight.ptr | r.output.ptr) % 16 == 0;
-                const banded = pipelined and ctx.info.compute_minor == 1 and r.in_dim == 1152 and r.out_dim == 2304;
+                // A tuned schedule for this shape, measured on the GB10
+                // (SM 12.1), the one SM 12.x part we have; keyed on shape.
+                const banded = pipelined and r.in_dim == 1152 and r.out_dim == 2304;
                 // The wide tile: the same products over 128 columns, so each
                 // expert's weights and each route's activation are read by
                 // half as many blocks.
@@ -626,7 +628,7 @@ pub const Module = struct {
         if (fp4 and r.weights.scales.ptr % 4 != 0) return error.InvalidShape;
         try self.matvec.init(ctx);
         const share_weights = grouped.table.ptr != 0;
-        const stream = !share_weights and ctx.info.compute_minor == 1 and rows == 8 and r.out_dim == 2304;
+        const stream = !share_weights and blockScaledMmaIsa(ctx) and rows == 8 and r.out_dim == 2304;
         const routing = if (share_weights) grouped.table.ptr else r.expert_ids.ptr;
         var ptrs = [_]u64{ r.output.ptr, r.input.ptr, r.weights.values.ptr, r.weights.scales.ptr, routing, r.weights.amax.ptr, r.weights.denominator.ptr };
         var k = r.in_dim;
@@ -664,7 +666,7 @@ pub const Module = struct {
     fn groupRoutes(self: *Module, ctx: *Context, r: FfnRequest, layout: FfnLayout, ids: DeviceBuffer) !GroupedRoutes {
         if (self.use_single_route or !r.gate_up.interleaved or !r.down.interleaved or layout.groups.bytes == 0 or
             (r.activation_precision != .bf16 and r.rows < min_grouped_input_rows) or
-            ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return .{};
+            !blockScaledMmaIsa(ctx)) return .{};
         const groups: GroupedRoutes = .{ .table = try layout.groups.view(r.scratch), .count = try layout.group_count.view(r.scratch), .width = layout.group_width };
         try self.matvec.init(ctx);
         var ptrs = [_]u64{ groups.table.ptr, groups.count.ptr, ids.ptr };
@@ -801,7 +803,7 @@ pub const Module = struct {
         var topk = r.topk;
         const grouped = try self.groupRoutes(ctx, r, layout, ids);
         const swiglu: ?WeightedSwiGlu = if (!self.use_single_route and r.activation_precision == .bf16 and
-            r.rows == 1 and blockScaledMmaIsa(ctx) and ctx.info.compute_minor == 1)
+            r.rows == 1 and blockScaledMmaIsa(ctx))
             .{ .route_weights = route_weights, .gate_cap = r.gate_cap, .up_cap = r.up_cap }
         else
             null;

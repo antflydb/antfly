@@ -111,6 +111,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var rowwise = false;
     var append_rows: u32 = 1;
     var repeat: usize = 1;
+    var batch: u32 = 0;
     var image_paths: std.ArrayList([]const u8) = .empty;
     defer image_paths.deinit(allocator);
     var adaptive = false;
@@ -137,6 +138,23 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--logits-head")) {
+            logits_head = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--gguf")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            gguf_dir = args[i + 1];
+            i += 2;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--attention-format")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            attention_format = std.meta.stringToEnum(ops.DenseWeightFormat, args[i + 1]) orelse return error.InvalidArguments;
+            i += 2;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--adaptive")) {
             adaptive = true;
             i += 1;
@@ -161,6 +179,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                 const value = try std.fmt.parseInt(u32, args[i + 1], 10);
                 if (std.mem.eql(u8, args[i], "--speculative-k")) speculative_k = value else prefill_rows = value;
             }
+            i += 2;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--batch")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            batch = try std.fmt.parseInt(u32, args[i + 1], 10);
+            if (batch == 0 or batch > inkling2.max_batch_lanes) return error.InvalidArguments;
             i += 2;
             continue;
         }
@@ -214,8 +239,16 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     const messages = [_]generation.Message{.{ .role = "user", .content = file_text orelse prompt_text, .image_bytes = if (image_data.items.len == 0) null else image_data.items }};
     const prompt = try chat.Prompt.init(allocator, tokenizer, &messages, .{}, false);
+    if (prompt.media.len == 0) {
+        // The text prompt's token ids, for feeding a reference runtime the
+        // same prompt.
+        std.debug.print("prompt-ids:", .{});
+        for (prompt.suffix) |id| std.debug.print(" {d}", .{id});
+        std.debug.print("\n", .{});
+    }
     defer prompt.deinit(allocator);
     if (prompt.media.len != 0 and (check_rows != 0 or use_dspark)) return error.InvalidArguments;
+    if (gguf_dir != null and (prompt.media.len != 0 or use_dspark)) return error.InvalidArguments;
     const turn_end = try chat.turnEndToken(allocator, tokenizer);
 
     const load_clock = @import("antfly_platform").time.monotonicNs;
@@ -227,7 +260,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer opened.close(allocator);
     const backend_opened = load_clock();
     const cb = &opened.cb;
-    var model = inkling2.Model.load(cb, allocator, &source) catch |err| {
+    var model = loadModel(cb, allocator, &source) catch |err| {
         std.log.err("inkling2 ops: loading weights failed: {s}", .{@errorName(err)});
         return err;
     };
@@ -261,6 +294,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer if (plan) |p| p.destroy();
 
     if (check_ops != 0) return inkling2.checkRowOps(cb, allocator, &model, check_ops);
+    if (batch != 0) {
+        if (prompt.media.len != 0) return error.InvalidArguments;
+        return batchedDecode(cb, allocator, &model, prompt.suffix, max_tokens, batch, @max(append_rows, 1), repeat);
+    }
     if (check_rows != 0) return checkRows(cb, allocator, &model, prompt.suffix, max_tokens, check_rows);
     if (use_dspark) {
         if (speculative_k == 0 or speculative_k > dspark.proposal_rows or prefill_rows == 0 or prefill_rows > inkling2.max_step_rows) return error.InvalidArguments;
@@ -324,6 +361,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return;
     }
     var tower: ?vision_ops.Vision = if (prompt.media.len != 0) try vision_ops.Vision.load(cb, &source) else null;
+    // Repeats of one image replay its tower plan, as a served session does.
+    var tower_plans: vision_ops.TowerPlans = .{};
     defer if (tower) |*t| t.deinit(cb);
     const S = struct {
         /// Time spent choosing the token after its step, which is a second
@@ -353,7 +392,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         defer seq.deinit(cb);
         var timing: prompt_ops.Timing = .{};
         const started = now();
-        const logits = try prompt_ops.prefill(cb, plan, allocator, &model, if (tower) |*t| t else null, &seq, prompt, rows_cap, &timing);
+        const logits = try prompt_ops.prefill(cb, plan, allocator, &model, if (tower) |*t| t else null, &tower_plans, &seq, prompt, rows_cap, &timing, null);
         var next = try S.choose(cb, allocator, &model, logits);
         const first_token = now();
         // The stage profile covers the prompt only.
@@ -507,6 +546,42 @@ const Generated = struct {
 
 /// Each row's greedy token, chosen on the device where the backend can
 /// (one id a row read back instead of the rows' logits).
+/// `--logits-head`: greedy decode steps write the vocabulary's logits and
+/// choose from them even where the backend has a greedy head (the off arm).
+var logits_head = false;
+
+/// `--attention-format <bf16|q8_0>`: how the attention projections are
+/// stored (`inkling2.Model.LoadOptions.attention_format`).
+var attention_format: ops.DenseWeightFormat = .bf16;
+
+/// `--gguf <dir>`: the decoder's weights come from the GGUF in `<dir>`
+/// (`inkling2.Model.loadGguf`); `--model` still supplies the tokenizer and
+/// chat template. Text prompts without DSpark only.
+var gguf_dir: ?[]const u8 = null;
+
+fn loadModel(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint) !inkling2.Model {
+    const dir = gguf_dir orelse return inkling2.Model.loadWith(cb, allocator, source, .{ .attention_format = attention_format });
+    var manifest = try @import("models/manifest.zig").loadListingFromDir(allocator, dir);
+    defer manifest.deinit();
+    var gguf = try @import("architectures/inkling2_gguf.zig").Model.open(allocator, manifest.gguf_path orelse return error.NoModelFileFound);
+    defer gguf.deinit();
+    return inkling2.Model.loadGguf(cb, allocator, &gguf);
+}
+
+/// The greedy tokens of a decode step's rows, from its hidden rows on the
+/// backend's greedy head or from its logits.
+fn bestStepRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, step: *const inkling2.Rows) ![inkling2.max_step_rows]u32 {
+    var best: [inkling2.max_step_rows]u32 = undefined;
+    const ids = try inkling2.greedyRows(cb, allocator, model, step);
+    defer allocator.free(ids);
+    @memcpy(best[0..ids.len], ids);
+    return best;
+}
+
+fn decodeHead(model: *const inkling2.Model) inkling2.Head {
+    return if (logits_head) .logits else inkling2.greedyHeadKind(model);
+}
+
 fn bestRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logits: ops.CT, rows: u32, vocab: usize) ![inkling2.max_step_rows]u32 {
     var best: [inkling2.max_step_rows]u32 = undefined;
     if (try cb.argmaxRows(logits, 0, rows, vocab, allocator)) |ids| {
@@ -585,6 +660,82 @@ const Adaptive = struct {
     }
 };
 
+/// `--batch N`: N sequences of the same prompt, then `max_tokens` greedy
+/// tokens each, first one sequence at a time and then as one batched step
+/// of all N, `repeat` rounds. Prints each arm's decode time and the summed
+/// tokens per second, and whether every lane produced the one-sequence
+/// tokens.
+fn batchedDecode(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, prompt: []const i32, max_tokens: usize, lanes: u32, append_rows: u32, rounds: usize) !void {
+    const now = @import("antfly_platform").time.monotonicNs;
+    const capacity: u32 = @intCast(prompt.len + max_tokens + 1);
+    const ids = try allocator.alloc(u32, prompt.len);
+    defer allocator.free(ids);
+    for (ids, prompt) |*id, token| id.* = @intCast(token);
+    const reference = try allocator.alloc(u32, max_tokens);
+    defer allocator.free(reference);
+    for (0..rounds) |round| {
+        // One sequence alone.
+        var single_s: f64 = 0;
+        {
+            var seq = try inkling2.Sequence.initAppend(cb, allocator, model, capacity, 1, @min(append_rows, capacity));
+            defer seq.deinit(cb);
+            var last = try prefillIds(cb, allocator, model, &seq, ids, append_rows);
+            const started = now();
+            for (reference) |*token| {
+                token.* = last;
+                const logits = try inkling2.step(cb, allocator, model, &seq, last);
+                defer cb.free(logits);
+                last = try inkling2.greedy(cb, allocator, model, logits);
+            }
+            single_s = @as(f64, @floatFromInt(now() - started)) / 1e9;
+        }
+        // N sequences, one batched step a token.
+        var seqs: [inkling2.max_batch_lanes]inkling2.Sequence = undefined;
+        var opened: usize = 0;
+        defer for (seqs[0..opened]) |*seq| seq.deinit(cb);
+        var pointers: [inkling2.max_batch_lanes]*inkling2.Sequence = undefined;
+        var tokens: [inkling2.max_batch_lanes]u32 = undefined;
+        for (0..lanes) |lane| {
+            seqs[lane] = try inkling2.Sequence.initAppend(cb, allocator, model, capacity, lanes, @max(lanes, @min(append_rows, capacity)));
+            opened += 1;
+            pointers[lane] = &seqs[lane];
+            tokens[lane] = try prefillIds(cb, allocator, model, &seqs[lane], ids, append_rows);
+        }
+        var same = true;
+        const started = now();
+        for (reference) |expected| {
+            for (tokens[0..lanes]) |t| same = same and t == expected;
+            var step = try inkling2.stepBatchHead(cb, allocator, model, pointers[0..lanes], tokens[0..lanes], decodeHead(model));
+            defer step.deinit();
+            const chosen = try step.greedy(allocator, model);
+            defer allocator.free(chosen);
+            try step.commit();
+            @memcpy(tokens[0..lanes], chosen);
+        }
+        const batch_s = @as(f64, @floatFromInt(now() - started)) / 1e9;
+        std.debug.print("inkling2-ops batch round={d} lanes={d} tokens={d} single_s={d:.3} single_tok_s={d:.1} batch_s={d:.3} batch_tok_s={d:.1} same_tokens={}\n", .{
+            round,                                                      lanes,   max_tokens,                                                        single_s,
+            @as(f64, @floatFromInt(max_tokens)) / @max(single_s, 1e-9), batch_s, @as(f64, @floatFromInt(max_tokens * lanes)) / @max(batch_s, 1e-9), same,
+        });
+    }
+}
+
+/// The prompt through appends of at most `rows` rows; returns the greedy
+/// token after it.
+fn prefillIds(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, seq: *inkling2.Sequence, ids: []const u32, rows: u32) !u32 {
+    var offset: usize = 0;
+    var logits: ?ops.CT = null;
+    while (offset < ids.len) {
+        const take = @min(seq.max_append_rows, rows, ids.len - offset);
+        if (logits) |t| cb.free(t);
+        logits = try inkling2.append(cb, allocator, model, seq, .{ .tokens = ids[offset..][0..take] });
+        offset += take;
+    }
+    const last = logits orelse return error.InvalidArguments;
+    defer cb.free(last);
+    return inkling2.greedy(cb, allocator, model, last);
+}
+
 fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32, rowwise: bool, adaptive_policy: bool) !Generated {
     const vocab: usize = model.text.unpadded_vocab_size;
     const progress = @import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_OPS_PROGRESS");
@@ -629,36 +780,10 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         const chosen: u32 = if (prepared != 0) prepared else @intCast(@min(adapt.choose(), remaining -| 1));
         if (draft) |d| if (remaining > 1 and chosen > 0) {
             const count: u32 = chosen;
-            if (prepared != 0) {
-                // Drafted at the end of the previous pass.
-            } else if (plan) |p| {
-                // The drafter's block through the plan: its position is the
-                // step value (rotary start, live keys, cache rows).
-                const at: usize = d.position;
-                var attempt: usize = 0;
-                while (true) : (attempt += 1) {
-                    // Extra step values: the local layers' first key and
-                    // the anchor's Markov table row.
-                    p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + dspark.block_rows, &.{ at -| d.window, pending_token });
-                    var forward = p.backend();
-                    const failure: anyerror = blk: {
-                        d.propose(&forward, cb, pending_token, count) catch |err| break :blk err;
-                        p.end() catch |err| break :blk err;
-                        break;
-                    };
-                    p.abandon();
-                    if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
-                    return failure;
-                }
-            } else {
-                const framed = try cb.decoderRuntimeBeginFrame();
-                errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-                try d.propose(cb, cb, pending_token, count);
-                if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
-            }
+            // A prepared block was drafted at the end of the previous pass.
             const drafted = if (prepared != 0) prepared else count;
+            const proposal = if (prepared != 0) try d.readProposal(cb, drafted) else try d.proposeOn(cb, plan, pending_token, count);
             prepared = 0;
-            const proposal = try d.readProposal(cb, drafted);
             @memcpy(tokens[1..][0..drafted], proposal[0..drafted]);
             rows += drafted;
             result.proposed += drafted;
@@ -673,9 +798,9 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             // exact wherever several-row steps are not row-invariant.
             kept = 0;
             while (kept < rows) {
-                var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[kept..][0..1], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[kept..][0..1], features);
+                var step = if (plan) |p| try inkling2.stepRowsPlannedHead(cb, p, allocator, model, &seq, tokens[kept..][0..1], features, decodeHead(model)) else try inkling2.stepRowsHead(cb, allocator, model, &seq, tokens[kept..][0..1], features, decodeHead(model));
                 defer step.deinit();
-                const best = try bestRows(cb, allocator, step.logits.?, 1, vocab);
+                const best = try bestStepRows(cb, allocator, model, &step);
                 try step.commit(1);
                 if (draft) |d| {
                     const staged = now();
@@ -687,9 +812,9 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
                 if (kept == rows or pending_token != tokens[kept]) break;
             }
         } else {
-            var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[0..rows], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..rows], features);
+            var step = if (plan) |p| try inkling2.stepRowsPlannedHead(cb, p, allocator, model, &seq, tokens[0..rows], features, decodeHead(model)) else try inkling2.stepRowsHead(cb, allocator, model, &seq, tokens[0..rows], features, decodeHead(model));
             defer step.deinit();
-            const best = try bestRows(cb, allocator, step.logits.?, @intCast(rows), vocab);
+            const best = try bestStepRows(cb, allocator, model, &step);
             while (kept < rows and best[kept - 1] == tokens[kept]) kept += 1;
             try step.commit(@intCast(kept));
             if (draft) |d| {
@@ -735,30 +860,5 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
 /// The drafter's context for `count` committed rows, through the plan when
 /// there is one.
 fn stageDraft(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, d: *dspark.Draft, start: u32, count: u32) !void {
-    const p = plan orelse {
-        // One frame for the context's projections rather than one per op.
-        const framed = try cb.decoderRuntimeBeginFrame();
-        errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-        try d.stageContext(cb, start, count);
-        if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
-        return;
-    };
-    var attempt: usize = 0;
-    while (true) : (attempt += 1) {
-        // `stageContext` advances the draft's position only on success.
-        const before = d.position;
-        p.beginStepWithExtra(plan_mod.key("inkling2-dspark-context", &.{count}), start, start + count, &.{});
-        var forward = p.backend();
-        const failure: anyerror = blk: {
-            d.stageContext(&forward, start, count) catch |err| break :blk err;
-            p.end() catch |err| {
-                d.position = before;
-                break :blk err;
-            };
-            return;
-        };
-        p.abandon();
-        if ((p.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) or (failure == error.PlanDiverged and attempt == 0)) continue;
-        return failure;
-    }
+    return d.stageContextOn(cb, plan, start, count);
 }

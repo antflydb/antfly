@@ -1155,6 +1155,9 @@ pub fn estimateBaseModelLoadAdmission(
         if (backend_runtime.backend == .metal) {
             var total = weights;
             try addArtifactBytes(&total, man.allocator, man.inkling2_adapter_weights_path);
+            // The ops session loads the DSpark drafter beside the decoder,
+            // and its measured residency counts it.
+            if (man.inkling2_draft_path) |path| try addArtifactBytes(&total, man.allocator, path);
             var plan = try nativeModelLoadAdmission(total, .metal, .{});
             const inkling = @import("../architectures/inkling2_checkpoint.zig");
             const config = man.config_path orelse return plan;

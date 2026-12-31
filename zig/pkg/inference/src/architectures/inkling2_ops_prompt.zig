@@ -26,6 +26,7 @@ const chat = @import("inkling2_chat.zig");
 const inkling2 = @import("inkling2_ops.zig");
 const vision_ops = @import("inkling2_vision.zig");
 const plan_mod = @import("../plan/root.zig");
+const dspark = @import("inkling2_dspark_ops.zig");
 const image_decode = @import("../pipelines/inkling2_image.zig");
 const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
@@ -42,7 +43,7 @@ pub const Timing = struct {
 /// Every row of the prompt but the last suffix token, BF16
 /// `[prompt.count() - 1, hidden]`, and that token. The caller frees the
 /// rows on `cb`. Null rows when the prompt is one token.
-fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, prompt: chat.Prompt, timing: *Timing) !?CT {
+fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, towers: ?*vision_ops.TowerPlans, prompt: chat.Prompt, timing: *Timing) !?CT {
     var parts: std.ArrayList(CT) = .empty;
     defer {
         for (parts.items) |t| cb.free(t);
@@ -72,9 +73,14 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
         if (rgb.width != item.image.width or rgb.height != item.image.height) return error.InvalidInkling2Image;
         const encoder = tower orelse return error.InvalidInkling2Image;
         const rows = if (plan) |p| try vision_ops.encodePlanned(cb, p, encoder, rgb.data, rgb.width, rgb.height) else try vision_ops.encode(cb, encoder, rgb.data, rgb.width, rgb.height);
-        // Each image shape records its own tower plan; releasing it keeps
-        // device memory at one image's activations, not every shape seen.
-        if (plan) |p| p.forget(vision_ops.planKey(rgb.width, rgb.height));
+        // Each image shape records its own tower plan. The caller's
+        // `TowerPlans` keeps the last few shapes for replay; without one the
+        // plan goes at once, keeping device memory at one image's
+        // activations.
+        if (plan) |p| {
+            const key = vision_ops.planKey(rgb.width, rgb.height);
+            if (towers) |kept| kept.touch(p, key) else p.forget(key);
+        }
         // Under the stage profile, the tower's time is its device time.
         if (inkling2.Profile.on()) try cb.synchronize();
         timing.encode_ns += clock.monotonicNs() - encode_started;
@@ -97,13 +103,16 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
 /// token, F32 `[1, unpadded_vocab_size]` on `cb`. Every row but the last
 /// runs in appends of up to `chunk_rows` rows (at most the sequence's
 /// `max_append_rows`); the last token is one append, as a decode step.
-/// With `plan`, appends and the tower run through it.
-pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, seq: *inkling2.Sequence, prompt: chat.Prompt, chunk_rows: u32, timing: *Timing) !CT {
+/// With `plan`, appends and the tower run through it. With `draft` (a
+/// request begun with feature planes of at least `chunk_rows` rows), every
+/// append also captures the drafter's target features and stages them as
+/// its context.
+pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, towers: ?*vision_ops.TowerPlans, seq: *inkling2.Sequence, prompt: chat.Prompt, chunk_rows: u32, timing: *Timing, draft: ?*dspark.Draft) !CT {
     const clock = @import("antfly_platform").time;
     const chunk = @max(1, @min(chunk_rows, seq.max_append_rows));
     const previous_site = inkling2.memory_site.enterSite(.prompt_prefill);
     defer _ = inkling2.memory_site.enterSite(previous_site);
-    if (try promptRows(cb, plan, allocator, model, tower, prompt, timing)) |rows| {
+    if (try promptRows(cb, plan, allocator, model, tower, towers, prompt, timing)) |rows| {
         defer cb.free(rows);
         const total: u32 = @intCast(prompt.count() - 1);
         const hidden: usize = model.text.hidden_size;
@@ -115,11 +124,16 @@ pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocato
             const part = (try cb.elementView(&.{ .tensor = rows, .first = @as(usize, offset) * hidden, .rows = count, .cols = model.text.hidden_size })) orelse return error.UnsupportedOperation;
             defer cb.free(part);
             const input: inkling2.Input = .{ .rows = .{ .tensor = part, .count = count } };
-            const logits = if (plan) |p| try inkling2.appendPlanned(cb, p, allocator, model, seq, input) else try inkling2.append(cb, allocator, model, seq, input);
+            const features: ?*const inkling2.Features = if (draft) |d| &d.features.? else null;
+            const logits = if (plan) |p| try inkling2.appendPlannedCapturing(cb, p, allocator, model, seq, input, features) else try inkling2.appendCapturing(cb, allocator, model, seq, input, features);
             cb.free(logits);
+            if (draft) |d| try d.stageContextOn(cb, plan, offset, count);
             // Release each width's recording (and its device arena) once
             // the prompt is past it; the decode step's recording stays.
-            if (plan) |p| if (count != chunk or offset + count >= total) p.forget(inkling2.appendKey(count, true));
+            if (plan) |p| if (count != chunk or offset + count >= total) {
+                p.forget(inkling2.appendKeyCapturing(count, true, draft != null));
+                if (draft != null) p.forget(plan_mod.key("inkling2-dspark-context", &.{count}));
+            };
             offset += count;
             timing.appends += 1;
         }
@@ -128,5 +142,11 @@ pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocato
     const started = clock.monotonicNs();
     defer timing.append_ns += clock.monotonicNs() - started;
     timing.appends += 1;
-    return if (plan) |p| try inkling2.stepPlanned(cb, p, allocator, model, seq, last) else try inkling2.step(cb, allocator, model, seq, last);
+    const d = draft orelse return if (plan) |p| try inkling2.stepPlanned(cb, p, allocator, model, seq, last) else try inkling2.step(cb, allocator, model, seq, last);
+    const at: u32 = @intCast(seq.position());
+    var pending = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, seq, &.{last}, &d.features.?) else try inkling2.stepRows(cb, allocator, model, seq, &.{last}, &d.features.?);
+    defer pending.deinit();
+    try pending.commit(1);
+    try d.stageContextOn(cb, plan, at, 1);
+    return pending.takeLogits();
 }
