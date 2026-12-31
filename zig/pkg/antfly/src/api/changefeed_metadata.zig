@@ -195,7 +195,8 @@ pub const Port = struct {
     }
 
     /// Apply the authorized drop once. An uncertain response is resolved by
-    /// observing the same slot's durable closing or deleted state.
+    /// observing the same slot's durable closing or deleted state. A strictly
+    /// newer live revision can instead prove non-commit to the slot owner.
     pub fn dropSlot(self: Port, a: A, write: control.Write, context: Context) !void {
         try write.validate();
         if (write.mutation != .slot or write.mutation.slot != .drop) return error.InvalidChangefeed;
@@ -217,8 +218,17 @@ pub const Port = struct {
                 !std.mem.eql(u8, &slot.database, &drop.database) or
                 !std.mem.eql(u8, slot.name, drop.name)) return err;
             if (state.phase == .closing or state.phase == .deleted) return;
-            if (err == error.ChangefeedConflict and (state.phase == .streaming or state.phase == .bootstrap) and
+            // Write.apply requires an exact revision. Closing is irreversible
+            // within an epoch, so a later live revision means another change
+            // won and even a delayed copy of this drop can no longer apply.
+            const superseded = state.revision > write.expected_revision and
+                (state.phase == .streaming or state.phase == .bootstrap or state.phase == .reset_required);
+            // Even at the original revision, an active session blocks this
+            // write permanently: the lease check uses the captured drop time,
+            // not the clock when the proposal eventually reaches apply.
+            if ((state.phase == .streaming or state.phase == .bootstrap) and
                 slot.session != null and drop.now >= slot.observed_at and drop.now < slot.session_expires_at) return error.ReplicationSlotActive;
+            if (superseded) return error.ReplicationSlotRevisionAdvanced;
             return err;
         };
     }
@@ -392,6 +402,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
             reject: bool = false,
             acknowledge: bool = false,
             read_unavailable: bool = false,
+            continuous_maintenance: bool = false,
             mutations: usize = 0,
 
             fn read(raw: *anyopaque, allocator: A, _: control.Id, _: Context) anyerror![]u8 {
@@ -404,12 +415,19 @@ pub const test_support = if (@import("builtin").is_test) struct {
                 try request.check();
                 self.refreshes += 1;
                 self.reject = false;
+                self.commit = true;
                 return self.refreshed orelse error.TestUnexpectedResult;
             }
 
             fn mutate(raw: *anyopaque, _: A, _: control.Write, _: Context) anyerror!void {
                 const self: *@This() = @ptrCast(@alignCast(raw));
                 self.mutations += 1;
+                if (self.continuous_maintenance) {
+                    self.state.revision += 1;
+                    self.state.authority_sequence += 1;
+                    self.refreshed.?.expected_revision = self.state.revision;
+                    return error.MetadataMutationOutcomeUnknown;
+                }
                 if (self.reject) return error.ChangefeedConflict;
                 if (self.commit) self.state = self.sealed;
                 if (self.acknowledge) return;
@@ -482,6 +500,58 @@ pub const test_support = if (@import("builtin").is_test) struct {
         const waited = try commands.dropWait(port, a, .{ .drop_slot = .{ .slot = configuration.name, .wait = true } }, drop, request, context, refresh_port);
         try std.testing.expect(waited.mutation_outcome == .committed);
         try std.testing.expectEqual(@as(usize, 1), fake.refreshes);
+
+        // A reader releases the session after DROP read the slot. The remote
+        // mutation response is ambiguous, but this later *live* revision proves
+        // the old conditional write can no longer apply. No WAIT is needed.
+        const released = try (control.Mutation{ .slot = .{ .release = .{ .session = active.slot.?.session.?, .now = 102 } } }).apply(scratch, active, .{ .incarnation = stamp.incarnation, .sequence = 6 });
+        var latest = drop;
+        latest.expected_revision = released.revision;
+        const no_wait: @import("../pgwire/replication_commands.zig").Command = .{ .drop_slot = .{ .slot = configuration.name, .wait = false } };
+        fake.state = released;
+        fake.sealed = try latest.apply(scratch, released, 7);
+        fake.refreshed = latest;
+        fake.commit = false;
+        const before = fake.mutations;
+        const raced = try commands.dropWait(port, a, no_wait, drop, request, context, refresh_port);
+        try std.testing.expect(raced.mutation_outcome == .committed);
+        try std.testing.expectEqual(before + 2, fake.mutations);
+        try std.testing.expectEqual(@as(usize, 2), fake.refreshes);
+
+        // No proof of non-commit, no replay. A stale or recreated slot
+        // returned by reauthorization must not receive the second write.
+        fake.state = released;
+        fake.commit = false;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, commands.dropWait(port, a, no_wait, latest, request, context, refresh_port));
+        fake.read_unavailable = true;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, commands.dropWait(port, a, no_wait, drop, request, context, refresh_port));
+        fake.read_unavailable = false;
+        try std.testing.expectEqual(@as(usize, 2), fake.refreshes);
+        var recreated = latest;
+        recreated.expected_epoch += 1;
+        for ([_]control.Write{ drop, recreated }) |invalid| {
+            fake.refreshed = invalid;
+            fake.commit = false;
+            try std.testing.expectError(error.ChangefeedConflict, commands.dropWait(port, a, no_wait, drop, request, context, refresh_port));
+        }
+        try std.testing.expectEqual(before + 6, fake.mutations);
+        try std.testing.expectEqual(@as(usize, 4), fake.refreshes);
+
+        // An active reader must still gate DROP without WAIT. Continuous
+        // maintenance must not spin indefinitely under an unbounded request.
+        fake.state = active;
+        fake.commit = false;
+        try std.testing.expectError(error.ReplicationSlotActive, commands.dropWait(port, a, no_wait, drop, request, context, refresh_port));
+        var same_revision = drop;
+        same_revision.expected_revision = active.revision;
+        try std.testing.expectError(error.ChangefeedConflict, same_revision.apply(scratch, active, 6));
+        try std.testing.expectError(error.ReplicationSlotActive, commands.dropWait(port, a, no_wait, same_revision, request, context, refresh_port));
+        fake.state = released;
+        fake.refreshed = latest;
+        fake.continuous_maintenance = true;
+        try std.testing.expectError(error.ChangefeedConflict, commands.dropWait(port, a, no_wait, latest, request, context, refresh_port));
+        try std.testing.expectEqual(before + 12, fake.mutations);
+        try std.testing.expectEqual(@as(usize, 7), fake.refreshes);
         cancellation.store(true, .release);
         try std.testing.expectError(error.QueryCanceled, commands.dropWait(port, a, .{ .drop_slot = .{ .slot = configuration.name, .wait = true } }, drop, request, context, refresh_port));
     }
