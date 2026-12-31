@@ -10880,15 +10880,57 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertLess(body.index("redirects.rejected_count"), attempt)
             self.assertGreater(body.index("redirects.advanced(prior,err)"), attempt)
         self.assertIn("prior<self.rejected_count", function_flow(scope, "advanced"))
-        reject = function_flow(scope, "refusal")
-        self.assertIn("cause!=error.NotLeader", reject)
-        self.assertIn("table_catalog.routeMatchesFence(", reject)
-        self.assertIn("fence.admission_cancellation.check()", reject)
-        self.assertLess(
-            reject.index("entry.nodes.append("), reject.index("self.rejected_count+=1")
-        )
+        refusal = function_flow(scope, "refusal")
+        record = refusal.index("self.reject(fence,node)")
+        self.assertIn("cause!=error.NotLeader", refusal[:record])
+        self.assertIn("fence.admission_cancellation.check()", refusal[:record])
+
+        # A failed sibling's terminal authority result must win before
+        # ranked admission records a placement hint for any participant.
+        ranked = sql.split("const RankedGroup = struct", 1)[1]
+        admission = function_flow(ranked, "acquire")
+        dispatch = admission.index("prepared.noteRedirect(")
         self.assertIn(
-            "table_catalog.routeMatchesFence(", function_flow(scope, "resolve")
+            "switch(err){error.IndexRebuilding,error.ReadUnavailable,"
+            "error.GroupLeaderUnavailable=>{},else=>returnerr,}",
+            admission[:dispatch],
+        )
+        redirect = function_flow(ranked, "noteRedirect")
+        record = redirect.index("self.redirects.?.reject(group.catalog_fence,node)")
+        for guard in (
+            "group.retry_routeorelsereturn",
+            "group.catalog_fence.route.execution!=.replicated",
+            "group.consistency==.stale",
+            "req.native_query_cut!=null",
+            "req.remote_snapshot!=null",
+            "req.identity_read_generation!=null",
+            "if(owners.sealed)return",
+            "trycheckQueryDeadline(req.*)",
+            "platform_time.monotonicNs()>=end",
+        ):
+            self.assertIn(guard, redirect[:record])
+        # SQL and ranked reads both remember all refused voters until
+        # admission finishes. Reordering membership cannot create a cycle.
+        reject = function_flow(scope, "reject")
+        append = reject.index("entry.nodes.append(")
+        self.assertIn("table_catalog.routeMatchesFence(", reject[:append])
+        self.assertIn(
+            "std.mem.indexOfScalar(u64,entry.nodes.items,node)!=null)"
+            "returnerror.StatementPlacementExhausted",
+            reject[:append],
+        )
+        self.assertLess(append, reject.index("self.rejected_count+=1"))
+        resolve = function_flow(scope, "resolve")
+        walk = resolve.index("table_router.placementRouteExcluding(")
+        self.assertIn("table_catalog.routeMatchesFence(", resolve[:walk])
+        self.assertIn("fence.admission_cancellation.check()", resolve[:walk])
+        self.assertIn("entry.nodes.items", resolve[:walk])
+        self.assertIn("fence.route.group_id,rejected)", resolve[walk:])
+        retry = function_flow(sql, "acquireStatementInner")
+        self.assertIn("deferprepared.clearRedirects()", retry)
+        self.assertLess(
+            retry.index("err==error.StatementPlacementExhausted"),
+            retry.index("turn.canRediscoverOwner(err)"),
         )
 
     def test_retained_graph_calls_borrow_the_current_cancellation(self):
@@ -16465,6 +16507,68 @@ class ScratchPolicy(unittest.TestCase):
                 package,
             )
 
+    def test_native_manifest_ownership_ends_before_materialization(self):
+        storage = ROOT / "antfly-embedded/src/storage"
+        server = ROOT / "antfly/src"
+        native = (storage / "db/native_backup.zig").read_text()
+        decode = function_flow(native, "decodeManifestBytes")
+        self.assertIn("raw.len>max_manifest_bytes", decode)
+        self.assertIn(".allocate=.alloc_always", decode)
+        owned = function_flow(native, "parseOwnedManifestBytes")
+        self.assertLess(
+            owned.index("deferalloc.free(raw)"), owned.index("trydecodeManifestBytes(")
+        )
+        self.assertLess(
+            owned.index("trydecodeManifestBytes("),
+            owned.index("returnvalidateDecodedManifest("),
+        )
+        for module, function in (
+            ("db/native_backup.zig", "validateAndMaterializeWithCancellation"),
+            ("backup_restore.zig", "applyManifestNativeRestore"),
+            ("backup_bundle_io.zig", "loadOneNativeDigestInventory"),
+            ("lite/restore_staging.zig", "inspectIndexedNativeBundle"),
+            ("lite/restore_staging.zig", "inspectNativeShard"),
+        ):
+            with self.subTest(function):
+                body = function_flow((storage / module).read_text(), function)
+                self.assertIn("parseOwnedManifestBytes(", body)
+                self.assertNotIn("parseManifestBytes(", body)
+        materialization = (server / "api/restore_materialization.zig").read_text()
+        verify = function_flow(materialization, "parsePinnedNativeManifest")
+        self.assertLess(
+            verify.index("requireNativeManifestDigest("),
+            verify.index("native.parseOwnedManifestBytes("),
+        )
+        retain = function_flow(materialization, "retainPinnedNativeManifest")
+        copy = retain.index("native.copyVerifiedManifest(")
+        publish = retain.index("Dir.rename(")
+        self.assertIn(
+            "source.native_manifest_size_bytes,source.native_manifest_sha256",
+            retain[copy:publish],
+        )
+        self.assertIn("trycancellation.check()", retain[copy:publish])
+        self.assertIn("tryfs.syncDirPortable(", retain[publish:])
+        for body in (
+            function_flow(materialization, "stepWithBudget"),
+            function_flow(
+                (server / "storage/restore_owner.zig").read_text(),
+                "publishSinglePassDecoder",
+            ),
+        ):
+            self.assertIn("retainPinnedNativeManifest(", body)
+            self.assertNotIn("parseManifestBytes(", body)
+        decoder = function_flow(
+            (server / "storage/restore_owner.zig").read_text(),
+            "publishSinglePassDecoder",
+        )
+        self.assertLess(
+            decoder.index("vector_spool.View.open("), decoder.index("&view.manifest")
+        )
+        self.assertLess(
+            decoder.index("retainPinnedNativeManifest("),
+            decoder.index("candidate.seal()"),
+        )
+
     def test_native_bundle_inspection_and_restore_share_indexed_reads(self):
         storage = ROOT / "antfly-embedded/src/storage/lite/restore_staging.zig"
         methods = {
@@ -17194,6 +17298,8 @@ FILE_ACQUISITION = {
     "copyFileToLocationUsingIoWithCancellation",
     "copyFileToLocationWithCancellation",
     "copyFileVerified",
+    "copyVerifiedManifest",
+    "retainPinnedNativeManifest",
     "createUploadStage",
     "downloadDirectoryRecursive",
     "downloadDirectoryRecursiveWithCancellation",
