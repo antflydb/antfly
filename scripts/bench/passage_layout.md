@@ -3403,3 +3403,90 @@ reference. The first-pass reduction compared with the closer control
 was 693 device reads, 0.36%. The higher repeat latency and small read
 difference give no basis for enabling the switch. Worker SHA-256
 `a32ec317be686a8d0910fe0997693a136bf2dbd4cf9950f4ba52cb536ff0345a`.
+
+### Checking filtered search before comparing posting reads
+
+Use the same branch and storage generation to create the database and
+measure it. A read-only open cannot repair missing replay progress.
+For example, v0.3.x stores a scalar cursor and can use a checkpoint
+sidecar. Main requires a v2 progress record. On an older 3.9M-row tree,
+six diagnostic requests on main found a current ANN and a covering text
+index, but no text cursor or journal proof of the gap. All six resolved
+the predicate by scanning the primary store, taking 61.2 seconds in
+aggregate. The results matched. Those timings cannot establish the cost
+of posting traversal.
+
+Set `ANTFLY_BENCH_RETAINED_STAGE_IO=1` with the matching test worker and
+driver. The driver checks the new `primary_scan` counter before releasing
+the next request. Even a fully cached scan disqualifies a posting trial.
+The offline report still accepts complete older stage layouts separately.
+They cannot show whether a scan occurred. The reopen test on main removes
+only the text progress proof and checks both paths against the same tenant
+and numeric filter.
+
+### Bounded read windows on the v0.3.x archive
+
+The 2 GiB, 6,000 IOPS screen used the same 68 queries and two passes
+per cold process as the earlier singleton study. All 544 responses
+matched the ordered reference and scope. The window arm issued eight
+ordered scopes per request. Mapped access issued none.
+
+| Path | First reads | First p95 ms | Repeat reads | Repeat p95 ms |
+|---|---:|---:|---:|---:|
+| Ordered control | 194,827 | 1,477 | 121,019 | 401 |
+| 256 leaves | 190,483 | 1,466 | 116,787 | 401 |
+| Mapped | 175,852 | 1,467 | 85,795 | 256 |
+| Ordered control repeat | 192,676 | 1,440 | 120,524 | 368 |
+
+Mapped access reduced reads in both passes. Both treatments landed
+inside the control range for first-pass p95. This is an isolated read
+experiment on the existing tree. The worker SHA-256 was
+`912903fee2f5793aa0bee02b61e913d940cd68e661580a7c9121ae9409f227b5`.
+
+### Calibrating the generated tree
+
+```sh
+python3 scripts/bench/passage_fixed_tree.py "$BENCH" calibration \
+  --rows 524288 --queries 24 --trace-stages --rate 6000 \
+  --limit-mib 6144 --hold-mib 5248 --clone-storage \
+  --arms control window256 mapped control
+```
+
+The 768-dimensional four-bit seed acknowledged in 93.4 seconds and
+became searchable in 153.3 seconds. A separate 5,120-row serving index
+completed 307 concurrent searches with no skips. All four probe arms
+preserved ordered IDs and scores. The second control returned 7,304 of
+78,033 posting pages on repeat, below the 10% turnover gate. Keep this
+fixture diagnostic only.
+
+Compare `posting_profile` across both passes before extrapolating.
+Each control visited 2,048 leaves per query. The generated controls
+issued 121–147 MiB of logical ordered reads per query. The retained
+controls issued 15–16 MiB. Device reads in the remaining traversal
+interval averaged 4,854–11,629 versus 1,133–1,152 per query. Logical
+bytes overlap device activity and must be reported separately. The
+smaller windows reduced generated first-pass p95 to 872 ms from
+2,029–3,198 ms. The retained measurements did not reproduce that gain.
+
+### All frozen queries on the retained v0.3.x tree
+
+The same v0.3.x worker ran all 408 queries in order, twice per policy,
+with a fresh process and cold file-cache start for each policy. This
+worker predates the new primary-scan detector. The setup retained the
+2 GiB limit, 512 MiB cache and 6,000 read IOPS. All 1,632 responses
+passed the archived scope, projection and ordered-result checks.
+
+| Path | Pass | Reads | MiB | p50 ms | p95 ms | p99 ms | Max ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Ordered | First | 697,347 | 7,644 | 211 | 483 | 3,419 | 4,524 |
+| Ordered | Repeat | 397,491 | 4,982 | 94 | 302 | 3,089 | 4,022 |
+| Mapped | First | 666,853 | 7,196 | 204 | 424 | 4,090 | 4,481 |
+| Mapped | Repeat | 329,624 | 4,361 | 90 | 210 | 419 | 4,111 |
+
+The first pass used 4.4% fewer reads with mapped access. Its p95 fell
+12% while p99 rose 20%. On repeat, reads fell 17% and p95 fell 30%.
+Each policy ran once. The 68-query subset has a different mix of cold
+and warm accesses and gives a different estimate of the tail. Treat
+it as a screen. These measurements do not include writes, API arrival
+scheduling or post-ingestion reclamation. Keep the existing default
+pending repeatable evidence on those workloads.

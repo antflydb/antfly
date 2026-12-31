@@ -19,6 +19,7 @@ import math
 
 from passage_retained_pressure import (
     KINDS,
+    posting_profile,
     stage_totals,
     lookup_totals,
     stage_layout,
@@ -269,7 +270,21 @@ def summarize_probe(probe):
                         last, first, ("hits", "misses", "loads", "evictions")
                     ) | {"bytes": last["bytes"], "data_bytes": last["data_bytes"]}
             start = end
+    profile = None
+    if all(
+        p["posting_requests"] is not None
+        and p["stage_io"]
+        and "ordered_postings" in p["stage_io"]
+        for p in passes
+    ):
+        profile = posting_profile(
+            sum(p["requests"] for p in passes),
+            sum(p["mean"]["leaves"] * p["requests"] for p in passes),
+            (p["stage_io"] for p in passes),
+            (w for p in passes for w in p["posting_requests"]["windows"].values()),
+        )
     return dict(
+        posting_profile=profile,
         cache_mib=probe.get("cache_mib", 0),
         navigation=probe.get("navigation"),
         release_ns=release,
@@ -329,4 +344,13 @@ def comparison(probes):
             != [p["digest"] for p in first["passes"]]
         ):
             raise ValueError("different tree, observation schedule or results")
-    return [summarize_probe(p) for p in probes]
+    reports = [summarize_probe(p) for p in probes]
+    # A primary scope scan can dominate a posting experiment even when all
+    # pages are warm and its physical read count is zero. Keep the original
+    # probe for diagnosis, but don't rank policies on this access path.
+    for report in reports:
+        for sample in report["passes"]:
+            stages = sample["stage_io"]
+            if stages and "primary_scan" in stages and stages["primary_scan"]["spans"]:
+                raise ValueError("primary scan during filtered search")
+    return reports

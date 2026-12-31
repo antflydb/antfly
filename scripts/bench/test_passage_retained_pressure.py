@@ -347,6 +347,24 @@ class RetainedPressureTest(unittest.TestCase):
                     [row, dict(lookup_stats=dict(singleton=single | bad, multi=empty))]
                 )
 
+    def test_live_filter_route_requires_current_counters_and_rejects_warm_scan(self):
+        pressure.check_filter_route({}, False)
+        with self.assertRaisesRegex(ValueError, "worker lacks"):
+            pressure.check_filter_route({}, True)
+        row = dict(
+            io=dict(reads=0, bytes=0),
+            stage_io={
+                k: dict(reads=0, bytes=0, spans=0) for k in pressure.POSTING_STAGES
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "worker lacks"):
+            pressure.check_filter_route(row, True)
+        row["stage_io"]["primary_scan"] = dict(reads=0, bytes=0, spans=0)
+        pressure.check_filter_route(row, True)
+        row["stage_io"]["primary_scan"]["spans"] = 1
+        with self.assertRaisesRegex(ValueError, "primary scan"):
+            pressure.check_filter_route(row, True)
+
     def test_stage_accounting(self):
         row = dict(
             stage_io=dict(
@@ -375,11 +393,32 @@ class RetainedPressureTest(unittest.TestCase):
             } | row["stage_io"]
             p["stage_io"]["traversal"] = p["stage_io"]["other"]
             p["stage_io"]["other"] = dict(spans=1, reads=0, bytes=0)
+            p["stage_io"]["primary_scan"]["spans"] = 0
         self.assertEqual(
             1, comparison([detailed])[0]["passes"][0]["stage_io"]["traversal"]["reads"]
         )
+        measured = copy.deepcopy(detailed)
+        for p in measured["passes"]:
+            meter = pressure.PostingActivity()
+            meter.observe("passage_ordered_reads calls=2 bytes=4096 span=1048576")
+            p["posting_requests"] = meter.totals()
+        profile = comparison([measured])[0]["posting_profile"]
+        self.assertEqual(profile["leaves_per_query"], 100)
+        self.assertEqual(profile["ordered_bytes_per_query"], 2048)
+        self.assertEqual(profile["reads_per_query"]["traversal"], 0.5)
+        self.assertIsNone(comparison([detailed])[0]["posting_profile"])
         with self.assertRaisesRegex(ValueError, "stage sampling"):
             comparison([detailed, traced])
+        scanned = copy.deepcopy(detailed)
+        scanned["passes"][-1]["stage_io"]["primary_scan"]["spans"] = 1
+        with self.assertRaisesRegex(ValueError, "primary scan"):
+            comparison([detailed, scanned])
+        old_postings = copy.deepcopy(detailed)
+        for p in old_postings["passes"]:
+            del p["stage_io"]["primary_scan"]
+        comparison([old_postings])
+        with self.assertRaisesRegex(ValueError, "stage sampling"):
+            comparison([old_postings, detailed])
         previous = copy.deepcopy(detailed)
         for p in previous["passes"]:
             p["stage_io"] = {k: p["stage_io"][k] for k in pressure.TRAVERSAL_STAGES}

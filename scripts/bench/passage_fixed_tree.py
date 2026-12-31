@@ -28,7 +28,12 @@ import subprocess
 from pathlib import Path
 
 import passage_pressure as pressure
-from passage_retained_pressure import DEVICE_STAGES, PostingActivity, stage_totals
+from passage_retained_pressure import (
+    DEVICE_STAGES,
+    PostingActivity,
+    posting_profile,
+    stage_totals,
+)
 
 POLICIES = {
     "control": {},
@@ -273,6 +278,12 @@ def parse(lines, setup, seed):
     }
     if setup.get("trace_stages"):
         result["stage_io"] = measured_stages(events, result["totals"], phases)
+        result["posting_profile"] = posting_profile(
+            seed["config"]["queries"] * len(phases),
+            sum(p["work"]["hbc_leaves_explored"] for p in passes),
+            result["stage_io"].values(),
+            posting.windows.values(),
+        )
     elif "stages" in events:
         raise ValueError("unexpected stage instrumentation")
     result["pressure"] = pressure.pressure(result)
@@ -342,6 +353,10 @@ def failure_receipt(owner, stage, error):
 
 
 def exercised(row, control_bypasses=0):
+    if row["setup"].get("trace_stages") and any(
+        stages["primary_scan"]["spans"] for stages in row["stage_io"].values()
+    ):
+        return False
     if row["arm"] == "window256":
         if not row.get("stage_io") or not row["posting_requests"]["ordered_calls"]:
             return False
@@ -404,6 +419,8 @@ def rejection_reasons(row):
     reasons = list(row["pressure"]["rejected_by"])
     if row["setup"].get("trace_stages"):
         for phase, stages in row["stage_io"].items():
+            if stages["primary_scan"]["spans"]:
+                reasons.append(f"{phase}_primary_scan")
             if (
                 stages["scan_admission"]["spans"] < row["config"]["queries"]
                 or not stages["ordered_postings"]["spans"]

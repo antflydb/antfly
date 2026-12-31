@@ -67263,6 +67263,9 @@ pub const DB = struct {
         }
         const lower = [_]u8{internal_keys.user_namespace};
         const upper = [_]u8{internal_keys.user_namespace + 1};
+        const DeviceIo = @import("../benchmark_device_io.zig").SearchIo;
+        const before_scan = DeviceIo.enter(.primary_scan);
+        defer DeviceIo.restore(before_scan);
         try self.core.store.scanStoredDocumentRowsReadTxnWithContext(&read, &lower, &upper, false, &stream, Scan.checkpoint, Scan.collect);
         try stream.flush();
         if (duration == 0 and stream.complete_forward) {
@@ -70518,6 +70521,12 @@ pub const DB = struct {
 
             fn matchingOrdinals(input: @This(), a: Allocator) !doc_set.ResolvedDocSet {
                 if (!canMatchRows(input.request)) return error.UnsupportedQueryRequest;
+                const DeviceIo = @import("../benchmark_device_io.zig").SearchIo;
+                const before_scan = DeviceIo.enter(.primary_scan);
+                defer DeviceIo.restore(before_scan);
+                if (builtin.is_test) if (statement_trace) |trace| {
+                    trace.primary_scans += 1;
+                };
                 var matches = @import("../../encoding/roaring.zig").RoaringBitmap.init(a);
                 errdefer matches.deinit();
                 var selection = input;
@@ -72708,7 +72717,20 @@ pub const DB = struct {
 
     // Test-only stage timestamps permit attributing the tail of a single
     // query without adding an observer or a runtime clock read in production.
-    const StatementTrace = struct { waiting: u64 = 0, acquired: u64 = 0, admitted: u64 = 0, captured: u64 = 0, ranked: u64 = 0, projected: u64 = 0, returned: u64 = 0, unpinned: u64 = 0, retired: u64 = 0, released: u64 = 0 };
+    const StatementTrace = struct {
+        waiting: u64 = 0,
+        acquired: u64 = 0,
+        admitted: u64 = 0,
+        captured: u64 = 0,
+        ranked: u64 = 0,
+        projected: u64 = 0,
+        returned: u64 = 0,
+        unpinned: u64 = 0,
+        retired: u64 = 0,
+        released: u64 = 0,
+        indexed_predicates: u64 = 0,
+        primary_scans: u64 = 0,
+    };
     threadlocal var statement_trace: ?*StatementTrace = null;
 
     threadlocal var test_before_passage_expansion: @TypeOf(test_snapshot_before_scoring) = null;
@@ -73423,6 +73445,12 @@ pub const DB = struct {
         var filter: doc_set.ResolvedDocFilter = .{};
         const check_visibility = needs_visibility or (captured.append_lag == 0 and captured.ann.sourceSequence() != target);
         if (predicate_reader) |*reader| {
+            const DeviceIo = @import("../benchmark_device_io.zig").SearchIo;
+            const before_filter = DeviceIo.enter(.filter);
+            defer DeviceIo.restore(before_filter);
+            if (builtin.is_test) if (statement_trace) |trace| {
+                trace.indexed_predicates += 1;
+            };
             if (!try reader.source.?.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
             filter = RankedStatement.resolveFilter(privacy_arena.allocator(), self, try captured.documentReadTxn(), snapshot_req, snapshot_req.identity_read_generation.?, check_visibility, reader, owner_range, false, &.{}) catch |err| fallback: {
                 if (err != error.UnsupportedQueryRequest or !can_scan) return err;
@@ -166207,6 +166235,69 @@ test "append snapshot frees admission for writes while dense replay lags" {
     try std.testing.expectEqual(@as(u64, 0), manager.dense_append_window.through);
     try db.batch(.{ .deletes = &.{"ready"}, .sync_level = .write });
     if ((try db.trySnapshotDenseSearch(a, req, query, true)) != null) return error.UnsafeDeletion;
+}
+
+test "dense search route resolves indexed tenant membership after readonly reopen" {
+    try checkReopenedTenantScope(false);
+    try checkReopenedTenantScope(true);
+}
+
+fn checkReopenedTenantScope(drop_text_progress: bool) !void {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("passage-filter-reopen");
+    defer tmp.cleanup();
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    {
+        var writer = try DB.open(a, tmp.path(), .{ .resource_manager = &resources, .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+        defer writer.close();
+        try writer.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"properties":{"tenant":{"type":"string","x-antfly-field":{"type":"keyword"}},"band":{"type":"integer","x-antfly-field":{"type":"number","sortable":true}}}}}}}
+        );
+        try writer.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        try writer.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+        try writer.batch(.{
+            .writes = &.{
+                .{ .key = "visible", .value = "{\"page\":\"1\",\"tenant\":\"a\",\"band\":7,\"_embeddings\":{\"vec\":[1,0]}}" },
+                .{ .key = "foreign", .value = "{\"page\":\"2\",\"tenant\":\"b\",\"band\":7,\"_embeddings\":{\"vec\":[0,1]}}" },
+                .{ .key = "excluded", .value = "{\"page\":\"3\",\"tenant\":\"a\",\"band\":2,\"_embeddings\":{\"vec\":[0,1]}}" },
+            },
+            .sync_level = .full_index,
+        });
+        // Keep the physical index and the primary rows intact. Missing
+        // progress cannot certify that the reader covers this revision.
+        if (drop_text_progress) try apply_state.clearAppliedSequence(writer.core.store, "text");
+    }
+    var db = try DB.openOwned(a, tmp.path(), .{
+        .resource_manager = &resources,
+        .open_mode = .query_readonly,
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .prefer_existing_identity_namespace = true,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.closeOwned();
+    try std.testing.expectEqual(drop_text_progress, try db.core.loadAppliedSequence(a, "text") == 0);
+    var trace: DB.StatementTrace = .{};
+    DB.statement_trace = &trace;
+    defer DB.statement_trace = null;
+    var result = try db.searchWithDenseProfile(a, .{
+        .index_name = "vec",
+        .primary_text_index_name = "text",
+        .filter_query_json =
+        \\{"conjuncts":[{"term":{"tenant":"a"}},{"numeric_range":{"field":"band","min":7,"max":7,"inclusive_min":true,"inclusive_max":true}}]}
+        ,
+        .fields = &.{"page"},
+        .include_all_fields = false,
+        .profile = true,
+        .dense = .{ .vector = &.{ 0, 1 }, .k = 3 },
+        .limit = 3,
+    });
+    defer result.result.deinit();
+    try std.testing.expectEqual(@as(u64, @intFromBool(drop_text_progress)), trace.primary_scans);
+    try std.testing.expectEqual(@as(u64, @intFromBool(!drop_text_progress)), trace.indexed_predicates);
+    try std.testing.expectEqual(@as(usize, 1), result.result.hits.len);
+    try std.testing.expectEqualStrings("visible", result.result.hits[0].id);
 }
 
 test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {
