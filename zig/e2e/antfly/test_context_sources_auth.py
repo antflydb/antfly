@@ -290,9 +290,9 @@ def _setup_unavailable(response):
     return None
 
 
-def _public_graph_control(read, *, cold=False, initial=False):
-    # Registration can precede distributed read readiness. Initial manual
-    # edge backfill has a different transient. Neither applies to warm reads.
+def _public_projection_control(read, *, cold=False, initial=False):
+    # Registration can precede distributed read readiness. Initial index
+    # backfill has a different transient. Neither applies to warm reads.
     assert not (cold and initial)
     pending = "index_rebuilding" if initial else "distributed_query_unavailable"
 
@@ -304,7 +304,7 @@ def _public_graph_control(read, *, cold=False, initial=False):
         return response
 
     response = _wait_until(probe, timeout=30) if cold or initial else probe()
-    assert response is not None, f"public graph control unavailable: {pending}"
+    assert response is not None, f"public projection control unavailable: {pending}"
     return response
 
 
@@ -329,7 +329,7 @@ def test_public_graph_control_only_waits_for_matching_readiness(phase):
     unavailable.json.return_value = pending
     success = Mock(status_code=200)
     read = Mock(side_effect=[unavailable, success])
-    assert _public_graph_control(read, **{phase: True}) is success
+    assert _public_projection_control(read, **{phase: True}) is success
     for wait, status, body in (
         (False, 503, pending),
         (True, 503, other),
@@ -342,7 +342,7 @@ def test_public_graph_control_only_waits_for_matching_readiness(phase):
         failure.json.return_value = body
         read = Mock(side_effect=[failure, success])
         with pytest.raises(AssertionError):
-            _public_graph_control(read, **{phase: wait})
+            _public_projection_control(read, **{phase: wait})
         read.assert_called_once_with()
 
 
@@ -4071,8 +4071,20 @@ def test_artifact_vector_search_requires_source_access(
         else:
             assert total == hybrid_hits["total"]
         assert combined_count["hits"] == []
-        for query in (ordinary, *nested):
-            assert vector_ready(query), (query, api.post(query_path, query))
+        if populated:
+            # Dense publication and source grouping have separate cuts. Use
+            # only public text to observe the first grouped cut. No protected
+            # field, model call or revision-sensitive query is replayed here.
+            before = inference_reranker_server.requests_received
+            control = ranked(parent_rerank["hierarchy"])
+            response = _public_projection_control(
+                lambda: api.request_raw("POST", query_path, json=control),
+                initial=True,
+            )
+            assert has_generated_parent(response.json()["responses"][0]["hits"])
+            assert inference_reranker_server.requests_received == before
+        for index, query in enumerate((ordinary, *nested)):
+            assert vector_ready(query), (index, vector_observations)
         counted = api.post(query_path, count)
         count_hits = counted["responses"][0]["hits"]
         current = vector_ready(search)
@@ -6305,7 +6317,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             if initial and projection is manual_public:
                 # The generated relations graph can be ready before the
                 # separate manual edge index has finished backfilling.
-                result = _public_graph_control(
+                result = _public_projection_control(
                     lambda: api.request_raw("POST", query_path, json=manual_public),
                     initial=True,
                 ).json()
@@ -6385,7 +6397,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         else:
             api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
 
-        response = _public_graph_control(
+        response = _public_projection_control(
             lambda: api.request_raw("POST", query_path, json=manual_public, timeout=10),
             cold=cold,
         )
@@ -7097,7 +7109,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
 
     def check(allowed, *, cold=False):
         _as(api, reader, reader)
-        public = _public_graph_control(lambda: walk(["body"]), cold=cold)
+        public = _public_projection_control(lambda: walk(["body"]), cold=cold)
         assert "public destination" in public.text and marker not in public.text, (
             public.text
         )
