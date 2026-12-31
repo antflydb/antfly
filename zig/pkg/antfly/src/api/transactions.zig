@@ -2322,8 +2322,9 @@ pub const DurableSessionStore = struct {
 
         // Certify every foreground lease on creation. A legacy owner can replace the lease
         // with an uncertified epoch during a rolling upgrade.
+        var issued: ?u64 = null;
         if (expected == null or epoch < certified_lease_epoch) {
-            try issueReaderGeneration(self.alloc, txn, session.txn_id);
+            issued = try issueReaderGeneration(self.alloc, txn, session.txn_id);
             epoch = certified_lease_epoch;
         }
 
@@ -2361,7 +2362,10 @@ pub const DurableSessionStore = struct {
         }
         if (self.fail_lease_transition_after_session_write_for_test) return error.InjectedLeaseTransitionFailure;
         try txn.put(lease_key, lease_value);
-        if (tenure) |out| out.* = try leaseStamp(self.alloc, txn, session.txn_id, epoch);
+        if (tenure) |out| out.* = if (issued) |generation|
+            readerTenure(generation, epoch)
+        else
+            try leaseStamp(self.alloc, txn, session.txn_id, epoch);
         return true;
     }
 
@@ -4954,7 +4958,7 @@ pub const SessionLeaseStore = struct {
         defer lease.deinit();
         try requireReaderLease(lease.value, owner);
         if (lease.value.epoch >= certified_lease_epoch) return false;
-        try issueReaderGeneration(a, txn, id);
+        _ = try issueReaderGeneration(a, txn, id);
         var promoted = lease.value;
         promoted.epoch = certified_lease_epoch;
         const value = try std.json.Stringify.valueAlloc(a, promoted, .{});
@@ -5248,6 +5252,21 @@ pub const SessionRegistry = struct {
         connection_id: ?[32]u8,
         txn_id: db_mod.types.TxnId,
     ) !SessionInfo {
+        return (try self.beginAdmittedWithSettingsAndId(alloc, req, owner_node_id, principal, overlay, connection_id, txn_id)).info;
+    }
+
+    /// Retain the incarnation issued by BEGIN. Reading the lease after the
+    /// connection bind could adopt a replacement lease on the same node.
+    pub fn beginAdmittedWithSettingsAndId(
+        self: *SessionRegistry,
+        alloc: std.mem.Allocator,
+        req: BeginRequest,
+        owner_node_id: u64,
+        principal: ?[]const u8,
+        overlay: []const setting_catalog.OverlayEntry,
+        connection_id: ?[32]u8,
+        txn_id: db_mod.types.TxnId,
+    ) !struct { info: SessionInfo, guard: Mutation } {
         const now = nextTxnTimestamp();
         var session: Session = .{
             .owner_alloc = alloc,
@@ -5267,8 +5286,8 @@ pub const SessionRegistry = struct {
             session.setting_active = try cloneSettingEntries(alloc, overlay);
             session.setting_committed = try cloneSettingEntries(alloc, overlay);
         }
-        _ = try self.insertNewSession(alloc, &session);
-        return session.info();
+        const guard = try self.insertNewSession(alloc, &session);
+        return .{ .info = session.info(), .guard = guard };
     }
 
     /// Publish the receipt, immutable replay input, recovery index and lease
@@ -5359,11 +5378,11 @@ pub const SessionRegistry = struct {
         var guard: Mutation = .{ .id = txn_id, .owner = owner_node_id, .tenure = null };
         if (self.durable != null and self.lease_store != null and self.owner_lease_ttl_ns != null) {
             const ttl_ms = @max(@as(u64, 1), self.owner_lease_ttl_ns.? / std.time.ns_per_ms);
-            if (!(try self.durable.?.saveWithLease(session.*, null, session.begin_timestamp / std.time.ns_per_ms, ttl_ms, true, self.max_record_bytes, self.max_sessions, if (session.graph_receipt) &guard.tenure else null))) return error.SessionLeaseLost;
+            if (!(try self.durable.?.saveWithLease(session.*, null, session.begin_timestamp / std.time.ns_per_ms, ttl_ms, true, self.max_record_bytes, self.max_sessions, if (session.graph_receipt or session.sql != null) &guard.tenure else null))) return error.SessionLeaseLost;
         } else {
             if (self.durable) |durable| try durable.saveRecord(session.*, self.max_record_bytes, .{ .creating = true, .capacity = self.max_sessions });
             try self.renewLeaseLocked(txn_id, owner_node_id);
-            if (session.graph_receipt and self.lease_store != null) guard = try self.mutation(alloc, txn_id, owner_node_id);
+            if ((session.graph_receipt or session.sql != null) and self.lease_store != null) guard = try self.mutation(alloc, txn_id, owner_node_id);
         }
         self.mutex.lock();
         // A shared-store peer may have expired an older cached incarnation.
@@ -11667,7 +11686,7 @@ fn readerClockKey(buf: []u8, id: db_mod.types.TxnId) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__api_txn_reader_clock__:{d}", .{bucket});
 }
 
-fn issueReaderGeneration(a: std.mem.Allocator, txn: anytype, id: db_mod.types.TxnId) !void {
+fn issueReaderGeneration(a: std.mem.Allocator, txn: anytype, id: db_mod.types.TxnId) !u64 {
     var counter_buf: [64]u8 = undefined;
     const counter = try readerClockKey(&counter_buf, id);
     const key = try readerGenerationKey(a, id);
@@ -11678,6 +11697,7 @@ fn issueReaderGeneration(a: std.mem.Allocator, txn: anytype, id: db_mod.types.Tx
     std.mem.writeInt(u64, &bytes, generation, .little);
     try txn.put(counter, &bytes);
     try txn.put(key, &bytes);
+    return generation;
 }
 
 fn readLeaseTenure(alloc: std.mem.Allocator, read: anytype, id: db_mod.types.TxnId, owner: u64) !u128 {
@@ -11699,6 +11719,10 @@ fn leaseStamp(alloc: std.mem.Allocator, read: anytype, id: db_mod.types.TxnId, e
     defer alloc.free(key);
     const generation = try readerGeneration(read, key);
     if (generation == 0) return error.InvalidTransactionSessionRecord;
+    return readerTenure(generation, epoch);
+}
+
+fn readerTenure(generation: u64, epoch: u64) u128 {
     return (@as(u128, generation) << 64) | epoch;
 }
 
@@ -14453,8 +14477,11 @@ test "SQL session metadata mutation requires the admitted owner and exact tenure
     var next = SessionRegistry.initWithLeaseTtl(&durable, leases, 60 * std.time.ns_per_s);
     defer next.deinit(a);
     next.durable_scope = .cluster_shared;
-    const begun = try former.beginForPrincipal(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 1, "alice");
-    const guard = try former.mutation(a, begun.txn_id, 1);
+    const opened = try former.beginAdmittedWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 1, "alice", &.{}, null, newSessionTxnId(1));
+    const begun = opened.info;
+    const guard = opened.guard;
+    try std.testing.expect(guard.tenure != null);
+    try std.testing.expectEqualDeep(guard, try former.mutation(a, begun.txn_id, 1));
     var cold = try next.admitSql(a, begun.txn_id, "alice", 1, null, null);
     defer cold.state.deinit(a);
     try std.testing.expectEqualDeep(guard, cold.guard);

@@ -415,13 +415,14 @@ const ImplicitTransaction = struct {
         if (self.phase != .active or self.mutation) return error.SqlTransactionOutcomeUnknown;
         const id = self.owned_transaction_id orelse return error.SqlTransactionOutcomeUnknown;
         if (self.session.transaction_id == null or !std.mem.eql(u8, &self.session.transaction_id.?, &id)) return error.SqlTransactionOutcomeUnknown;
+        const guard = try @import("../session/session.zig").Adapter.admissionFor(self.session.owner, id);
         // Keep nontransactional sequence state at its existing explicit flush
         // boundary, before detaching this read-only transaction attachment.
         try @import("sequence_execution.zig").flush(self.root);
         const previous_outcome = self.root.outcome_transaction_id;
         self.root.outcome_transaction_id = std.fmt.bytesToHex(id, .lower);
         self.phase = .deciding;
-        const completed = @import("../session/prepared_coordinator.zig").retireReadLocks(self.root.server, self.root.identity.*, self.coordinator.context, id) catch |err| {
+        const completed = @import("../session/prepared_coordinator.zig").retireReadLocks(self.root.server, self.root.identity.*, self.coordinator.context, guard) catch |err| {
             var state = self.root.server.txn_sessions.getSqlState(self.root.server.alloc, id) catch return error.SqlTransactionOutcomeUnknown;
             defer if (state) |*value| value.deinit(self.root.server.alloc);
             if (state) |value| if (!value.execution_started and value.terminal == null and !value.terminal_prepare and !value.terminal_abort) {
@@ -1294,7 +1295,7 @@ pub const Adapter = struct {
                 .owned_transaction_id = session.transaction_id,
                 .mutation = true,
             };
-            self.admitted_mutation = owner.admitted orelse try self.server.txn_sessions.mutation(self.server.alloc, session.transaction_id.?, self.server.localSessionNodeId());
+            self.admitted_mutation = try @import("../session/session.zig").Adapter.admissionFor(session.owner, session.transaction_id.?);
             var result = self.executeTransaction(alloc, compiled, parameters, limits, guarded_backend, .{
                 .session = &session,
                 .implicit = if (implicit_guarded) &implicit_scope else null,
@@ -1655,14 +1656,14 @@ pub const Adapter = struct {
     }
     fn lockingTransactionMode(self: *Adapter, read_only_allowed: bool) ![16]u8 {
         const id = if (self.active_transaction) |active| active else if (self.implicit_advisory) |scope| try scope.transaction() else return error.SqlTransactionNotActive;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         if (!read_only_allowed and state.metadata.mode == .read_only) return error.SqlReadOnlyTransaction;
         return id;
     }
     pub fn lockingReadCommitted(self: *Adapter) !bool {
         const id = self.effectTransaction() orelse return error.SqlTransactionNotActive;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         return state.metadata.isolation == .read_committed;
     }
@@ -2489,7 +2490,7 @@ pub const Adapter = struct {
     /// Mixed native writes need a lake participant in distributed prepare;
     /// they cannot safely use this read-only validation protocol.
     pub fn validateAcceptedSerializable(self: *Adapter, a: std.mem.Allocator, id: db_types.TxnId) !void {
-        var state = (try self.server.txn_sessions.getSqlState(a, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(a, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(a);
         if (state.metadata.isolation != .serializable or !state.metadata.accepted_lake_reads) return;
         if (state.metadata.mode != .read_only) return error.UnsupportedSqlExecution;

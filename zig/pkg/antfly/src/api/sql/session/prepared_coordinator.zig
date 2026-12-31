@@ -1996,14 +1996,16 @@ pub fn commitScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdenti
 /// Canonical cancellation fences the original sealed purpose permanently;
 /// release_unadmitted drains its native locks with decision=null and therefore
 /// retains the enclosing command fence until the owner finishes.
-pub fn retireReadLocks(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id) !sql_session.CommitResult {
+pub fn retireReadLocks(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, guard: transactions.Mutation) !sql_session.CommitResult {
+    const id = guard.id;
+    try context.ensureActive();
     const lease = server.txn_sessions.tryAcquireCommitExecution(id) orelse return error.SqlWriteCapacityUnavailable;
     defer lease.release();
     const durable = server.txn_sessions.durable orelse return error.SqlPreparedDurabilityUnavailable;
     var state = (try durable.loadIntoControlled(server.alloc, id, context)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);
     if (!try execution.Adapter.hasOnlyReadLocks(server.alloc, state)) return error.UnsupportedSqlExecution;
-    return completeScoped(server, user, context, id, &.{}, false, true, null);
+    return completeScoped(server, user, context, id, &.{}, false, true, guard);
 }
 
 fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool, guard: ?transactions.Mutation) !sql_session.CommitResult {

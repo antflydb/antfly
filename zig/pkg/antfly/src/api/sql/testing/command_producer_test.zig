@@ -4375,7 +4375,19 @@ test "SQL command producer native population read cancellation retains the paren
                 native.block_cancel = true;
                 native.cancel_on_block = &canceled;
             }
-            const result = try prepared.retireReadLocks(&server, user, coordinator.context, transaction_id);
+            const guard = try Adapter.admissionFor(adapter.owner(), transaction_id);
+            if (mode == 0) {
+                // An earlier lease on the same node cannot seal a read release
+                // or detach the live command, even for an empty data cohort.
+                var stale = guard;
+                stale.tenure = (guard.tenure orelse 0) +% 1;
+                try std.testing.expectError(error.SessionLeaseLost, prepared.retireReadLocks(&server, user, coordinator.context, stale));
+                var unchanged = (try durable.load(transaction_id)).?;
+                defer unchanged.deinit(a);
+                try std.testing.expect(unchanged.external_preparation == null and !unchanged.commit_execution_started and !unchanged.terminal_abort);
+                try std.testing.expectEqual(@as(usize, 0), native.original_admissions);
+            }
+            const result = try prepared.retireReadLocks(&server, user, coordinator.context, guard);
             try std.testing.expectEqual(@as(usize, 0), native.original_admissions);
             if (mode == 2) {
                 try std.testing.expectEqual(local.sql_session.CommitOutcome.unknown, result.outcome);

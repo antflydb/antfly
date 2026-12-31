@@ -517,6 +517,13 @@ pub const Adapter = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
+    pub fn admissionFor(owner_handle: sql.Owner, id: sql.Id) !transactions.Mutation {
+        if (owner_handle.vtable != &vtable) return error.SqlTransactionNotActive;
+        const admitted = cast(owner_handle.ptr).admitted orelse return error.SqlTransactionNotActive;
+        if (!std.mem.eql(u8, &admitted.id, &id)) return error.SessionLeaseLost;
+        return admitted;
+    }
+
     fn cast(ptr: *anyopaque) *Adapter {
         return @ptrCast(@alignCast(ptr));
     }
@@ -552,7 +559,7 @@ pub const Adapter = struct {
             .expected_revision = self.connection_revision orelse return error.SqlConnectionChanged,
             .txn_id = txn_id,
         } }) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
-        const info = self.registry.beginForPrincipalWithSettingsAndId(self.alloc, .{ .prepared_completion_only = self.begin_prepared_completion_only, .sql = .{
+        const opened = self.registry.beginAdmittedWithSettingsAndId(self.alloc, .{ .prepared_completion_only = self.begin_prepared_completion_only, .sql = .{
             .database = scope.database,
             .namespace = scope.namespace,
             .isolation = options.isolation,
@@ -567,6 +574,7 @@ pub const Adapter = struct {
             if (err == error.SessionLimitExceeded) return error.SqlWriteCapacityUnavailable;
             return err;
         };
+        const info = opened.info;
         if (self.connection_id) |connection| self.connectionMutation(scope, .{ .bind = .{ .id = connection, .txn_id = info.txn_id } }) catch |err| {
             // No transaction ID has escaped to the caller. A proven local
             // rollback permits release; otherwise retain the beginning fence
@@ -574,7 +582,7 @@ pub const Adapter = struct {
             self.registry.rollbackConnectionBeforeExecution(info.txn_id, connection, info.version, .beginning) catch {};
             return err;
         };
-        self.admitted = null;
+        self.admitted = opened.guard;
         return .{ .id = info.txn_id, .state = .active, .isolation = options.isolation, .mode = options.mode, .started_at = try clock.Instant.fromUnixMicroseconds(@divFloor(@as(i128, info.begin_timestamp), 1000)), .write_version = try @import("../../distributed_txn.zig").commitVersion(info.begin_timestamp) };
     }
 
