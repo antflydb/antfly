@@ -40,10 +40,10 @@ pub const Timing = struct {
     appends: usize = 0,
 };
 
-/// Every row of the prompt but the last suffix token, BF16
-/// `[prompt.count() - 1, hidden]`, and that token. The caller frees the
-/// rows on `cb`. Null rows when the prompt is one token.
-fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, towers: ?*vision_ops.TowerPlans, prompt: chat.Prompt, timing: *Timing) !?CT {
+/// Every row of the prompt, BF16 `[prompt.count(), hidden]`, or with
+/// `but_last` every row but the last suffix token's. The caller frees the
+/// rows on `cb`. Null rows when there are none.
+fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, towers: ?*vision_ops.TowerPlans, prompt: chat.Prompt, but_last: bool, timing: *Timing) !?CT {
     var parts: std.ArrayList(CT) = .empty;
     defer {
         for (parts.items) |t| cb.free(t);
@@ -89,7 +89,7 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
         try counts.append(allocator, @intCast(item.image.rows()));
         timing.image_rows += item.image.rows();
     }
-    try tokens(cb, allocator, model, &parts, &counts, prompt.suffix[0 .. prompt.suffix.len - 1]);
+    try tokens(cb, allocator, model, &parts, &counts, prompt.suffix[0 .. prompt.suffix.len - @intFromBool(but_last)]);
     if (parts.items.len == 0) return null;
     if (parts.items.len == 1) {
         const only = parts.items[0];
@@ -100,21 +100,27 @@ fn promptRows(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator
 }
 
 /// Append the prompt to `seq` (empty) and return the logits after its last
-/// token, F32 `[1, unpadded_vocab_size]` on `cb`. Every row but the last
-/// runs in appends of up to `chunk_rows` rows (at most the sequence's
-/// `max_append_rows`); the last token is one append, as a decode step.
-/// With `plan`, appends and the tower run through it. With `draft` (a
-/// request begun with feature planes of at least `chunk_rows` rows), every
-/// append also captures the drafter's target features and stages them as
-/// its context.
+/// token, F32 `[1, unpadded_vocab_size]` on `cb`. The prompt runs in
+/// appends of up to `chunk_rows` rows (at most the sequence's
+/// `max_append_rows`), and the last append's logits are the result. With
+/// `plan`, appends and the tower run through it. With `draft` (a request
+/// begun with feature planes of at least `chunk_rows` rows), every append
+/// also captures the drafter's target features and stages them as its
+/// context, and the last token is a step of its own, as a decode step,
+/// whose features the drafter's first round reads. (Without a drafter
+/// that step was one more forward a request: about a decode step of
+/// time-to-first-token.)
 pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, tower: ?*const vision_ops.Vision, towers: ?*vision_ops.TowerPlans, seq: *inkling2.Sequence, prompt: chat.Prompt, chunk_rows: u32, timing: *Timing, draft: ?*dspark.Draft) !CT {
     const clock = @import("antfly_platform").time;
     const chunk = @max(1, @min(chunk_rows, seq.max_append_rows));
     const previous_site = inkling2.memory_site.enterSite(.prompt_prefill);
     defer _ = inkling2.memory_site.enterSite(previous_site);
-    if (try promptRows(cb, plan, allocator, model, tower, towers, prompt, timing)) |rows| {
+    const whole = draft == null;
+    if (try promptRows(cb, plan, allocator, model, tower, towers, prompt, !whole, timing)) |rows| {
         defer cb.free(rows);
-        const total: u32 = @intCast(prompt.count() - 1);
+        const total: u32 = @intCast(prompt.count() - @intFromBool(!whole));
+        var final: ?CT = null;
+        errdefer if (final) |t| cb.free(t);
         const hidden: usize = model.text.hidden_size;
         const started = clock.monotonicNs();
         defer timing.append_ns += clock.monotonicNs() - started;
@@ -126,7 +132,7 @@ pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocato
             const input: inkling2.Input = .{ .rows = .{ .tensor = part, .count = count } };
             const features: ?*const inkling2.Features = if (draft) |d| &d.features.? else null;
             const logits = if (plan) |p| try inkling2.appendPlannedCapturing(cb, p, allocator, model, seq, input, features) else try inkling2.appendCapturing(cb, allocator, model, seq, input, features);
-            cb.free(logits);
+            if (whole and offset + count >= total) final = logits else cb.free(logits);
             if (draft) |d| try d.stageContextOn(cb, plan, offset, count);
             // Release each width's recording (and its device arena) once
             // the prompt is past it; the decode step's recording stays.
@@ -137,6 +143,7 @@ pub fn prefill(cb: *const ComputeBackend, plan: ?*plan_mod.PlanCompute, allocato
             offset += count;
             timing.appends += 1;
         }
+        if (whole) return final orelse error.InvalidInkling2Context;
     }
     const last: u32 = std.math.cast(u32, prompt.suffix[prompt.suffix.len - 1]) orelse return error.InvalidInkling2Token;
     const started = clock.monotonicNs();
