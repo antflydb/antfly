@@ -68,6 +68,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "grouped source sweep skips TEMP discovery and rejects a rerouted read",
         "grouped source protocol negotiates coexisting graph envelope features",
         "data runtime ordered artifact upload handoff",
+        "replicated transition action lanes",
         "data runtime schema reader",
         "data runtime schema recovery",
         "data runtime initial FK retirement ACK",

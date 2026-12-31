@@ -45,6 +45,7 @@ test_graph.py::test_identified_batch_replays_across_dag_index_activation[{engine
 test_graph.py::test_identified_dag_reservation_rejects_after_index_removal[identified_graph_admission-{engine}]
 test_graph.py::test_identified_dag_receipt_survives_source_shard_split[moved-{engine}]
 test_graph.py::test_identified_dag_receipt_survives_source_shard_split[spanning-{engine}]
+test_graph.py::test_active_dag_survives_source_shard_split[{engine}]
 test_graph.py::test_identified_dag_receipt_survives_online_merge[retired-{engine}]
 test_graph.py::test_identified_dag_receipt_survives_online_merge[active-{engine}]
 test_graph.py::test_hosted_generated_dag_publication[1-{engine}]

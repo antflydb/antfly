@@ -167,6 +167,9 @@ RECOVERY_ROLES = {
         }
         for role in ("donor", "receiver", "third-shard")
     },
+    "test_graph.py::test_active_dag_survives_source_shard_split[{engine}]": {
+        "data": (f"POST {_INDEX}", _BATCH, _READ_DOCUMENT),
+    },
     "test_graph.py::test_identified_dag_reservation_rejects_after_index_removal"
     "[identified_graph_admission-{engine}]": {
         "data": (f"DELETE {_INDEX}", _READ_DOCUMENT),

@@ -1256,6 +1256,104 @@ pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]
     return result.toOwnedSlice(scratch);
 }
 
+/// Capture only the installed producer generations. A split inherits the
+/// parent's ledger, including edges whose source will move to the child.
+/// The response borrows the caller's control-read arena.
+pub fn splitDagBindings(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8) !@import("../../graph/dag_authority.zig").SourceFenceCommand.RemoteBindings {
+    const dag = @import("../../graph/dag_authority.zig");
+    const binding = @import("artifact_publication.zig").LocalDagBinding;
+    if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn)) return error.GraphConstraintBusy;
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    const command = ordered.value.command;
+    if (!std.meta.eql(command.namespace, namespace) or !command.binding.supportsProducerWitnesses())
+        return error.GraphConstraintRevisionChanged;
+    try checkDagCatalog(scratch, txn, command, &.{}, false);
+    var producers: std.ArrayList(dag.SourceFenceCommand.Producer) = .empty;
+    var owner: ?[24]u8 = null;
+    var group: ?u64 = null;
+    var indexes = try @import("artifact_catalog_view.zig").Iterator.init(command.catalogs.indexes);
+    while (try indexes.next()) |index| {
+        if (index.kind != 3) continue;
+        const installed = (try binding.readForProducer(scratch, txn, namespace, index.name, index.generation)) orelse continue;
+        const held = installed.value;
+        const authority = held.authorityKey(namespace);
+        if (owner) |expected| {
+            if (group != held.source_group or !std.meta.eql(expected, authority)) return error.GraphConstraintOwnerChanged;
+        }
+        if (producers.items.len == 64) return error.GraphConstraintCapacity;
+        owner = authority;
+        group = held.source_group;
+        try producers.append(scratch, .{
+            .name = index.name,
+            .generation = index.generation,
+            .config_json = try command.catalogs.graphConfig(index.name, index.generation),
+            .table_identity = held.table_identity,
+            .edge_types = held.edge_types,
+            .fields = held.fields,
+        });
+    }
+    return .{ .authority_namespace = owner orelse return error.GraphConstraintNotReady, .producers = producers.items, .source_group = group };
+}
+
+/// The sealed split keeps the original physical source and its authority.
+/// Require an installed, stable roster before narrowing the parent. The
+/// paired child checks its private copy against the same transition cut.
+pub fn requireSplitDagSource(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, marker: @import("range_state.zig").SplitBootstrapMarker) !void {
+    if (!try requiresDagCohort(alloc, txn)) return;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const roster = try splitDagBindings(arena.allocator(), txn, namespace);
+    if (roster.source_group != @import("../../graph/dag_authority.zig").SourceIdentity.override(namespace, marker.source_group_id) or
+        std.mem.readInt(u64, roster.authority_namespace[8..16], .big) == marker.destination_group_id)
+        return error.GraphConstraintOwnerChanged;
+}
+
+/// Install the copied producer declarations and remote bindings in the
+/// same transaction as the successor visibility proof. No ledger or vote
+/// is copied. Delta replay may advance the marker beyond the baseline.
+pub fn installSplitDag(alloc: std.mem.Allocator, txn: anytype, identity: @import("doc_identity_namespace.zig").Namespace, expected: @import("range_state.zig").SplitBootstrapMarker, sequence: u64, applied: u64) !bool {
+    const ranges = @import("range_state.zig");
+    const scope = @import("types.zig").SplitReplicationContext;
+    const raw = (try ranges.pendingSplitDag(txn)) orelse return false;
+    if (raw.len > scope.max_dag_bytes) return error.GraphConstraintCapacity;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const held = try @import("antfly-json").records.parseFromSliceLeaky(scope, scratch, raw, .{ .allocate = .alloc_always });
+    if (!held.identity_namespace.eql(identity) or held.sequence > sequence or !expected.bootstrap_complete) return error.StaleSplitBootstrap;
+    try held.validateDagCheckpoint(.{
+        .kind = .destination_complete,
+        .transition_id = expected.transition_id,
+        .attempt_epoch = expected.attempt_epoch,
+        .source_group_id = expected.source_group_id,
+        .destination_group_id = expected.destination_group_id,
+        .delta_sequence = held.sequence,
+    });
+    const roster = held.dag_bindings orelse return error.ConflictingSplitTransition;
+    const binding = @import("artifact_publication.zig").LocalDagBinding;
+    if (try binding.hasBindings(txn)) return error.GraphConstraintAttemptConflict;
+    const doc_identity = @import("doc_identity.zig");
+    if (try doc_identity.loadNamespaceTxn(txn)) |prior| {
+        if (!prior.eql(identity)) return error.IdentityNamespaceMismatch;
+    } else try doc_identity.writeNamespaceTxn(txn, identity);
+    const namespace = @import("online_source_contract.zig").namespaceBytes(identity);
+    try stageDagReaderFloor(scratch, txn);
+    for (roster.producers) |producer| {
+        try requireScanGeneration(scratch, txn, namespace, producer.name, producer.generation);
+        const installed_binding: binding = .{
+            .table_identity = producer.table_identity,
+            .edge_types = producer.edge_types,
+            .fields = producer.fields,
+            .authority_namespace = roster.authority_namespace,
+            .source_group = roster.source_group,
+        };
+        try installed_binding.stageSplitSource(alloc, txn, namespace, producer.name, producer.generation, expected);
+    }
+    try stageRemoteDagCatalog(scratch, txn, namespace, roster.producers, applied);
+    try ranges.finishSplitDag(txn, expected);
+    return true;
+}
+
 /// Membership of an activated cohort whose cycle authority survives a merge.
 /// The same digest is derived independently by the donor and receiver.
 /// Graph decisions may advance while the merge copies rows, so the digest

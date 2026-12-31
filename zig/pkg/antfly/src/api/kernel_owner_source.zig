@@ -4517,6 +4517,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return self.lease.owner().splitHistoryPolicy();
         }
 
+        /// Borrow the same pinned owner as the split's history policy.
+        /// The caller supplies a bounded arena for this one bootstrap.
+        pub fn splitDagBindings(self: *TransitionLease, a: std.mem.Allocator, identity: @FieldType(db_types.SplitReplicationContext, "identity_namespace")) !db_types.SplitReplicationContext.DagBindings {
+            const namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(identity);
+            const control = try std.json.Stringify.valueAlloc(a, .{
+                .mode = @as(enum { dag_split_bindings }, .dag_split_bindings),
+                .dag_active_namespace = namespace,
+            }, .{ .emit_strings_as_arrays = true });
+            const bytes = try self.readTopologyControl(a, control);
+            if (bytes.len > db_types.SplitReplicationContext.max_dag_bytes) return error.GraphConstraintCapacity;
+            return record_json.parseFromSliceLeaky(db_types.SplitReplicationContext.DagBindings, a, bytes, .{ .allocate = .alloc_always });
+        }
+
         pub fn splitEmbeddingPage(self: *TransitionLease, alloc: std.mem.Allocator, request: db_types.SplitReplicationContext.embeddings.Capture) ![]const db_types.SplitReplicationContext.embeddings.Row {
             return self.relationalRead([]const db_types.SplitReplicationContext.embeddings.Row, alloc, .{ .split_vectors = request });
         }
@@ -4603,6 +4616,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             _ = std.meta.stringToEnum(Mode, mode) orelse return error.InvalidArgument;
             const control = try std.json.Stringify.valueAlloc(alloc, .{ .mode = mode }, .{});
             defer alloc.free(control);
+            return self.readTopologyControl(alloc, control);
+        }
+
+        fn readTopologyControl(self: *TransitionLease, alloc: std.mem.Allocator, control: []const u8) ![]u8 {
             const request = try table_reads.encodeStorageKernelLookupRequest(alloc, "", .{ .relational_topology_json = control });
             defer alloc.free(request);
             var response = try self.lease.owner().lookupJson(self.lease.entry.table_name, request);
@@ -8442,7 +8459,29 @@ pub const ProvisionedKernelOwnerSource = struct {
         contract: @import("../metadata/domain.zig").TransitionTableContract,
         table_storage: @import("antfly_local_sources").common_table_storage.Settings,
     ) !LoadedDescriptor {
-        return self.loadTransitionDescriptor(alloc, group_id, contract, contract.target_identity, table_storage);
+        var descriptor = try self.loadTransitionDescriptor(alloc, group_id, contract, contract.target_identity, table_storage);
+        errdefer descriptor.deinit(alloc);
+        // A provisional DB has no binding yet. Opening its active DAG
+        // would demand a certificate before we can even import the rows.
+        // Leave unrelated indexes intact. The ordered successor installs
+        // the proven declarations and producer bindings atomically.
+        const metadata = @import("antfly_local_sources").api_index_metadata;
+        if (try @import("../metadata/table_manager.zig").indexSetDeclaresDag(alloc, descriptor.indexes_json)) {
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, descriptor.indexes_json, .{ .parse_numbers = false });
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidTableIndexMetadata;
+            const indexes = &parsed.value.object;
+            var i: usize = 0;
+            while (i < indexes.count()) {
+                if (metadata.declaresDag(indexes.values()[i])) {
+                    indexes.orderedRemoveAt(i);
+                } else i += 1;
+            }
+            const filtered = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+            alloc.free(descriptor.indexes_json);
+            descriptor.indexes_json = filtered;
+        }
+        return descriptor;
     }
 
     pub fn loadTransitionDescriptor(

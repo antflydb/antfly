@@ -194,22 +194,44 @@ const TransitionActionLanes = struct {
     mutexes: [transition_action_lane_count]std.atomic.Mutex =
         @as([transition_action_lane_count]std.atomic.Mutex, @splat(.unlocked)),
 
+    // Retryable document sweeps can advance the owner's ordered prefix
+    // even when a receiver rejects the completion. Give a split copy a
+    // quiet interval without blocking a publisher or pausing a colliding
+    // group. The split still checks both work ownership and the prefix.
+    copying: [transition_action_lane_count]std.atomic.Value(u64) = @splat(.init(0)),
+
     const Lease = struct {
         mutex: *std.atomic.Mutex,
+        copying: *std.atomic.Value(u64),
+        group_id: u64,
+
+        fn beginSplitCopy(self: Lease) void {
+            std.debug.assert(self.group_id != 0);
+            self.copying.store(self.group_id, .release);
+        }
 
         pub fn deinit(self: *Lease) void {
+            self.copying.store(0, .release);
             self.mutex.unlock();
             self.* = undefined;
         }
     };
 
-    fn tryAcquire(self: *TransitionActionLanes, group_id: u64) ?Lease {
+    fn slot(group_id: u64) usize {
         comptime std.debug.assert(std.math.isPowerOfTwo(transition_action_lane_count));
         const mixed = group_id ^ (group_id >> 33) ^ (group_id >> 17);
-        const index: usize = @intCast(mixed & (transition_action_lane_count - 1));
+        return @intCast(mixed & (transition_action_lane_count - 1));
+    }
+
+    fn copyingSource(self: *const TransitionActionLanes, group_id: u64) bool {
+        return group_id != 0 and self.copying[slot(group_id)].load(.acquire) == group_id;
+    }
+
+    fn tryAcquire(self: *TransitionActionLanes, group_id: u64) ?Lease {
+        const index = slot(group_id);
         const mutex = &self.mutexes[index];
         if (!mutex.tryLock()) return null;
-        return .{ .mutex = mutex };
+        return .{ .mutex = mutex, .copying = &self.copying[index], .group_id = group_id };
     }
 };
 
@@ -22560,14 +22582,16 @@ pub const DataServer = struct {
                 quepaxa_work = work;
             },
         }
+        const document_control = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.documentControlAdmissionHint(command);
+        if (document_control and self.replicated_transition_action_lanes.copyingSource(group_id))
+            return error.ArtifactPublicationPending;
         const scheduled = if (route == .mounted and authored_work == null) route.mounted.deferArtifactControl(group_id) catch return error.NotLeader else null;
         const require_control = authored_work == null and (route == .mounted or raft_work != null);
         const class = try artifactPublicationClass(self.alloc, namespace, command, require_control);
         // One sweep can enqueue hundreds of independent completion controls
         // under a single producer token. They share the fenced retry interval
         // with ledger rediscovery. Provider results still enter immediately.
-        if (quepaxa_work != null and class == .control and
-            @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.documentControlAdmissionHint(command) and
+        if (quepaxa_work != null and class == .control and document_control and
             route.mounted.deferAuthoredDocumentControl(group_id)) return error.ArtifactPublicationPending;
         const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;
         const proposal = (try self.artifact_publication_queue.reserveForWork(io, self.alloc, group_id, namespace, command, class, attempt_work, receipt)) orelse return;
@@ -22946,6 +22970,11 @@ pub const DataServer = struct {
         const self = job.server;
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        // A sweep already queued before the copy can also invalidate
+        // the captured prefix. No acknowledgement is issued on deferral.
+        if (self.replicated_transition_action_lanes.copyingSource(job.proposal.group_id) and
+            @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.documentControlAdmissionHint(job.proposal.command))
+            return error.ArtifactPublicationPending;
         if (job.scheduled != null and job.work_token == null) {
             // Owner open and catalog reconciliation can enqueue this work.
             // A quorum read here may need that same owner to finish replay.
@@ -35381,11 +35410,7 @@ pub const DataServer = struct {
         const indexes = try std.json.parseFromSliceLeaky(std.json.Value, a, descriptor.indexes_json, .{});
         if (indexes != .object) return error.InvalidIndexConfig;
         const incarnation = route.fence.metadata_incarnation orelse return error.TopologyChanged;
-        var identity_hash = std.crypto.hash.sha2.Sha256.init(.{});
-        identity_hash.update("antfly/dag/table/v1");
-        identity_hash.update(&incarnation);
-        identity_hash.update(route.namespace[0..8]);
-        const table_id = identity_hash.finalResult()[0..16].*;
+        const table_id = dagTableIdentity(incarnation, route.namespace);
         var entries = indexes.object.iterator();
         while (entries.next()) |entry| {
             try budget.checkpoint();
@@ -35568,6 +35593,14 @@ pub const DataServer = struct {
         const sources = try scratch.dupe(DagActivationRoute, plan.source_routes);
         for (sources) |*source| source.fence.catalog_revision = route.fence.catalog_revision;
         return self.advanceDagActivationJob(alloc, table_name, manifest, route, sources, plan.catalog, plan.targets, progress, work);
+    }
+
+    fn dagTableIdentity(incarnation: [32]u8, namespace: [24]u8) [16]u8 {
+        var identity_hash = std.crypto.hash.sha2.Sha256.init(.{});
+        identity_hash.update("antfly/dag/table/v1");
+        identity_hash.update(&incarnation);
+        identity_hash.update(namespace[0..8]);
+        return identity_hash.finalResult()[0..16].*;
     }
 
     fn dagRemoteBindings(a: std.mem.Allocator, manifest: DagEffects.ScanManifest, catalog: DagInventory.Command, targets: []const DagInventory.DagActivationTarget) !DagAuthority.SourceFenceCommand.RemoteBindings {
@@ -40592,6 +40625,14 @@ pub const DataServer = struct {
             // may be forwarded with its original authority. Retirement
             // requires the captured work lease, checked again at append.
             var topology_profile: ?TopologyReaderProof = null;
+            const dag_copy = if (req.split_replication) |binding| binding.operation == .dag_checkpoint else false;
+            if (dag_copy and preflighted_local_leader) {
+                const until = platform_time.monotonicNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
+                var budget = StatementBudget.init(until);
+                budget.cancellation = route.visibility_cancellation;
+                topology_profile = .{ .unanimous = try self.preflightStatementInstall(alloc, group_id, budget) };
+                try ensureDataRaftBatchRouteActive(route);
+            }
             var proposal_fence: ?antfly.metadata_api.CatalogRouteFence = topology_control: {
                 if (linked_storage and preflighted_local_leader and req.sql_lock != null) {
                     // SQL locks use the private transaction lane. Capture the
@@ -41070,7 +41111,7 @@ pub const DataServer = struct {
                     if (req.split_replication) |replication| {
                         if (req.restore_staging_scope != null or route.initial_child_bootstrap != null or route.write_route_fence != null)
                             return error.InvalidBatchRequest;
-                        storage_owner_descriptor = try self.loadSplitRaftDestinationDescriptor(try self.ensureKernelOwnerSource(), alloc, group_id, table_name, replication, route.visibility_cancellation);
+                        storage_owner_descriptor = try self.loadSplitRaftDestinationDescriptor(try self.ensureKernelOwnerSource(), alloc, group_id, table_name, replication, req.split_checkpoint, route.visibility_cancellation);
                     }
                 } else if (req.split_replication) |replication| {
                     if (replication.operation == .bootstrap_vectors) {
@@ -41290,11 +41331,11 @@ pub const DataServer = struct {
                         }
                         // A change to any applying voter or learner invalidates
                         // the attempt before a protocol barrier or control append.
-                        if (stamped != null and req.relational_topology != null) {
+                        if (dag_copy or (stamped != null and req.relational_topology != null)) {
                             const proof = topology_profile orelse return error.UnsupportedRaftBatchProtocolVersion;
                             switch (proof) {
                                 .unanimous => |checked| try checked.requireStatementInstall(dataRaftConfStateFingerprint(status.conf_state)),
-                                .backup => |pin| if (req.relational_topology.?.fence.role != .backup_snapshot or
+                                .backup => |pin| if (dag_copy or req.relational_topology.?.fence.role != .backup_snapshot or
                                     !pin.current(raft.host.http_host.host)) return error.TopologyChanged,
                             }
                         }
@@ -44145,12 +44186,10 @@ pub const DataServer = struct {
             binding: antfly.db.types.SplitReplicationContext,
             sequence: u64,
             kind: antfly.db.types.SplitReplicationCheckpoint.Kind,
-            history_policy: ?@import("antfly_local_sources").storage_committed_history.Policy,
+            metadata: SplitSourceMetadata,
         ) !void {
             const record = self.record;
-            var scope = binding;
-            scope.operation = .checkpoint;
-            scope.sequence = sequence;
+            const scope = metadata.checkpoint(binding, sequence);
             try self.send(.{ .table = record.table_contract.table_name, .catalog = self.identity, .replication = scope, .checkpoint = .{
                 .kind = kind,
                 .transition_id = record.transition_id,
@@ -44160,7 +44199,7 @@ pub const DataServer = struct {
                 .range_start = record.split_key orelse return error.TopologyChanged,
                 .range_end = record.source_range_end orelse "",
                 .delta_sequence = sequence,
-                .history_policy = history_policy,
+                .history_policy = metadata.history_policy,
             } });
         }
 
@@ -44265,7 +44304,7 @@ pub const DataServer = struct {
             const binding = try self.replication(sequence);
             if (try transitionHasCoordinatedConstraints(a, self.record.table_contract))
                 try self.transferIntegrity(binding, page.handoff.byte_range, sequence);
-            try self.checkpoint(binding, sequence, .destination_begin, null);
+            try self.checkpoint(binding, sequence, .destination_begin, .{});
             while (true) {
                 if (page.rows.entries.len != 0) {
                     var writes: [128]antfly.db.types.BatchWrite = undefined;
@@ -44284,8 +44323,10 @@ pub const DataServer = struct {
                 page.deinit(a);
                 page = next;
             }
-            const history = try self.server.splitSourceHistoryPolicy(self.record.source_group_id, self.record.table_contract);
-            try self.checkpoint(binding, sequence, .destination_complete, history);
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const metadata = try self.server.splitSourceMetadata(arena.allocator(), binding, self.record.table_contract);
+            try self.checkpoint(binding, sequence, .destination_complete, metadata);
             try self.acknowledge(sequence);
         }
 
@@ -44361,7 +44402,7 @@ pub const DataServer = struct {
                     cursor = delta.sequence;
                 }
                 if (cursor == page.through) {
-                    try self.checkpoint(binding, cursor, .destination_complete, null);
+                    try self.checkpoint(binding, cursor, .destination_complete, .{});
                     return self.acknowledge(cursor);
                 }
                 if (cursor == page.after) return error.SplitReplicationSequenceGap;
@@ -44501,6 +44542,7 @@ pub const DataServer = struct {
         }
 
         fn runAction(self: *@This()) !void {
+            self.lane.beginSplitCopy();
             if (try self.server.quepaxaSplitSource(self.source_group_id)) |mount|
                 return self.server.transferQuePaxaSplit(self, mount);
             try self.server.requireReplicatedTransitionActionActive(self.source_group_id);
@@ -44960,7 +45002,7 @@ pub const DataServer = struct {
             baseline,
             .destination_begin,
             .catalog,
-            null,
+            .{},
         );
 
         phase.* = "destination_document_copy";
@@ -44994,15 +45036,14 @@ pub const DataServer = struct {
             after_key = next_after;
             if (page.exhausted) break;
         }
-        phase.* = "source_history_policy";
-        const history_policy = self.splitSourceHistoryPolicy(source_group_id, table_contract) catch |err| {
-            std.log.debug("split history policy read failed group_id={} err={s}", .{ source_group_id, @errorName(err) });
-            return err;
-        };
+        phase.* = "source_metadata";
+        var metadata_arena = std.heap.ArenaAllocator.init(work_alloc);
+        defer metadata_arena.deinit();
+        const metadata = try self.splitSourceMetadata(metadata_arena.allocator(), replication, table_contract);
         try self.requireReplicatedTransitionActionActive(source_group_id);
         phase.* = "destination_completion_checkpoint";
         std.log.debug("split completion history policy transition_id={} destination_group_id={} inherited={}", .{
-            transition_id, destination_group_id, history_policy != null,
+            transition_id, destination_group_id, metadata.history_policy != null,
         });
         try self.replicateSplitDestinationCheckpoint(
             destination_group_id,
@@ -45012,7 +45053,7 @@ pub const DataServer = struct {
             baseline,
             .destination_complete,
             .cached,
-            history_policy,
+            metadata,
         );
         try self.requireReplicatedTransitionActionActive(source_group_id);
         phase.* = "source_acknowledgement";
@@ -45244,7 +45285,7 @@ pub const DataServer = struct {
             source_seq,
             .destination_complete,
             destination_discovery,
-            null,
+            .{},
         );
         try self.requireReplicatedTransitionActionActive(source_group_id);
         try self.replicateSplitSourceAcknowledgement(
@@ -45256,8 +45297,24 @@ pub const DataServer = struct {
         );
     }
 
-    fn splitSourceHistoryPolicy(self: *DataServer, group: u64, contract: antfly.metadata.TransitionTableContract) !?@import("antfly_local_sources").storage_committed_history.Policy {
-        if (comptime !linked_storage) return null;
+    const SplitSourceMetadata = struct {
+        history_policy: ?@import("antfly_local_sources").storage_committed_history.Policy = null,
+        dag_bindings: ?antfly.db.types.SplitReplicationContext.DagBindings = null,
+
+        fn checkpoint(self: @This(), binding: antfly.db.types.SplitReplicationContext, sequence: u64) antfly.db.types.SplitReplicationContext {
+            var scope = binding;
+            scope.operation = if (self.dag_bindings != null) .dag_checkpoint else .checkpoint;
+            scope.dag_bindings = self.dag_bindings;
+            scope.sequence = sequence;
+            return scope;
+        }
+    };
+
+    fn splitSourceMetadata(self: *DataServer, a: std.mem.Allocator, binding: antfly.db.types.SplitReplicationContext, contract: antfly.metadata.TransitionTableContract) !SplitSourceMetadata {
+        const has_dag = try antfly.metadata.table_manager.indexSetDeclaresDag(a, contract.indexes_json);
+        if (comptime !linked_storage) return if (has_dag) error.StorageKernelOwnerUnavailable else .{};
+        const group = binding.source_group_id;
+        var result: SplitSourceMetadata = .{};
         // Qualify the applied source before taking an owner lease. The
         // ordered split job already owns the source transition lane.
         if (try self.quepaxaSplitSource(group)) |mount|
@@ -45267,7 +45324,17 @@ pub const DataServer = struct {
         const policy = policy: {
             var source = try self.leaseReplicatedTransitionOwner(group, contract, .source, .exact);
             defer source.release();
-            break :policy try source.owner.splitHistoryPolicy() orelse return null;
+            if (has_dag) {
+                const namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(binding.identity_namespace);
+                var roster = try source.owner.splitDagBindings(a, binding.identity_namespace);
+                if (roster.source_group != DagAuthority.SourceIdentity.override(namespace, group))
+                    return error.GraphConstraintOwnerChanged;
+                // The original authority remains in place. Only the
+                // producer identity changes for rows in the new range.
+                roster.source_group = DagAuthority.SourceIdentity.override(namespace, binding.destination_group_id);
+                result.dag_bindings = roster;
+            }
+            break :policy try source.owner.splitHistoryPolicy() orelse return result;
         };
         var snapshot = (try self.status_source.linearizableSnapshot(.{})) orelse return error.CatalogRoutingUnavailable;
         defer self.status_source.freeAdminSnapshot(&snapshot);
@@ -45276,7 +45343,8 @@ pub const DataServer = struct {
         if (try self.quepaxaSplitSource(group) == null) try self.requireReplicatedTransitionActionActive(group);
         var initial_policy = policy;
         initial_policy.previous_revision = 0;
-        return initial_policy;
+        result.history_policy = initial_policy;
+        return result;
     }
 
     fn replicateSplitDestinationCheckpoint(
@@ -45288,12 +45356,10 @@ pub const DataServer = struct {
         delta_sequence: u64,
         kind: antfly.db.types.SplitReplicationCheckpoint.Kind,
         discovery: DataRaftMutationDiscovery,
-        history_policy: ?@import("antfly_local_sources").storage_committed_history.Policy,
+        metadata: SplitSourceMetadata,
     ) !void {
         if (kind == .source_ack) return error.InvalidBatchRequest;
-        var checkpoint_replication = replication;
-        checkpoint_replication.operation = .checkpoint;
-        checkpoint_replication.sequence = delta_sequence;
+        const checkpoint_replication = metadata.checkpoint(replication, delta_sequence);
         try self.replicateSplitDestinationBatch(destination_group_id, table_name, checkpoint_replication, .{
             .sync_level = .write,
             .split_checkpoint = .{
@@ -45305,7 +45371,7 @@ pub const DataServer = struct {
                 .range_start = byte_range.start,
                 .range_end = byte_range.end,
                 .delta_sequence = delta_sequence,
-                .history_policy = history_policy,
+                .history_policy = metadata.history_policy,
             },
         }, discovery);
     }
@@ -45347,6 +45413,7 @@ pub const DataServer = struct {
         group_id: u64,
         table_name: []const u8,
         replication: antfly.db.types.SplitReplicationContext,
+        checkpoint: ?antfly.db.types.SplitReplicationCheckpoint,
         cancellation: antfly.db.types.CancellationToken,
     ) !antfly.public_api.ProvisionedKernelOwnerSource.LoadedDescriptor {
         if (replication.destination_group_id != group_id) return error.TopologyChanged;
@@ -45366,7 +45433,50 @@ pub const DataServer = struct {
         const table = findTableById(snapshot.tables, contract.table_id) orelse return error.TopologyChanged;
         if (table.storage.engine != .local or !std.mem.eql(u8, table.name, table_name)) return error.TopologyChanged;
         if (transition.split_key == null) return error.TopologyChanged;
+        try validateSplitDagCatalog(alloc, replication, checkpoint, contract, table.statement_timeline != null, snapshot.status.metadata_incarnation);
         return owners.loadSplitDestinationDescriptor(alloc, group_id, contract, table.storage);
+    }
+
+    /// A bare completion on a table with a declared DAG would leave an
+    /// apparently ready child unable to participate in cycle checks. Verify
+    /// the exact physical definitions, incarnation and generations before
+    /// either engine admits the private checkpoint.
+    pub fn validateSplitDagCatalog(alloc: std.mem.Allocator, replication: antfly.db.types.SplitReplicationContext, checkpoint: ?antfly.db.types.SplitReplicationCheckpoint, contract: antfly.metadata.TransitionTableContract, timeline: bool, incarnation: ?[32]u8) !void {
+        try replication.validateDagCheckpoint(checkpoint);
+        if (replication.bootstrap_sequence == null or checkpoint == null or checkpoint.?.kind != .destination_complete) return;
+        if (!try antfly.metadata.table_manager.indexSetDeclaresDag(alloc, contract.indexes_json)) {
+            if (replication.dag_bindings != null) return error.GraphConstraintRevisionChanged;
+            return;
+        }
+        if (!timeline) return error.GraphConstraintNotReady;
+        const roster = replication.dag_bindings orelse return error.GraphConstraintNotReady;
+        const local = @import("antfly_local_sources");
+        const namespace = local.storage_db_online_source_contract.namespaceBytes(replication.identity_namespace);
+        if (!replication.identity_namespace.eql(identityNamespaceFromTransitionContract(contract, .target))) return error.IdentityNamespaceMismatch;
+        const table_identity = dagTableIdentity(incarnation orelse return error.TopologyChanged, namespace);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const indexes = try std.json.parseFromSliceLeaky(std.json.Value, a, contract.indexes_json, .{});
+        if (indexes != .object) return error.InvalidIndexConfig;
+        var count: usize = 0;
+        var entries = indexes.object.iterator();
+        while (entries.next()) |entry| {
+            const value = entry.value_ptr.*;
+            if (!local.api_index_metadata.declaresDag(value)) continue;
+            const name = entry.key_ptr.*;
+            const config = try local.metadata_local_index_reconcile.extractIndexConfigJsonForKind(a, name, .graph, value);
+            const generation = local.api_coverage_policy.incarnation(value) orelse local.storage_internal_keys.derivedCoverageGeneration(config);
+            for (roster.producers) |producer| {
+                if (!std.mem.eql(u8, producer.name, name)) continue;
+                if (producer.generation != generation or !std.meta.eql(producer.table_identity, table_identity) or
+                    !std.mem.eql(u8, producer.config_json.?, config)) return error.GraphConstraintRevisionChanged;
+                try local.storage_db_artifact_publication.LocalDagBinding.requireSplitProducerConfig(a, producer);
+                count += 1;
+                break;
+            } else return error.GraphConstraintNotReady;
+        }
+        if (count != roster.producers.len) return error.GraphConstraintRevisionChanged;
     }
 
     pub fn requireSplitVectorReaders(snapshot: antfly.metadata_api.AdminSnapshot, group: u64) !void {
@@ -71997,6 +72107,11 @@ fn consumerTests() type {
             var lanes = TransitionActionLanes{};
             var first = lanes.tryAcquire(100) orelse return error.TestUnexpectedResult;
             try std.testing.expect(lanes.tryAcquire(100) == null);
+            try std.testing.expect(!lanes.copyingSource(100));
+            first.beginSplitCopy();
+            try std.testing.expect(lanes.copyingSource(100));
+            try std.testing.expect(!lanes.copyingSource(100 + transition_action_lane_count));
+            try std.testing.expect(!lanes.copyingSource(101));
 
             var independent: ?TransitionActionLanes.Lease = null;
             for (101..101 + transition_action_lane_count) |group_id| {
@@ -72007,6 +72122,7 @@ fn consumerTests() type {
             defer other.deinit();
 
             first.deinit();
+            try std.testing.expect(!lanes.copyingSource(100));
             var reacquired = lanes.tryAcquire(100) orelse return error.TestUnexpectedResult;
             defer reacquired.deinit();
         }
@@ -94488,6 +94604,49 @@ fn implementationTests() type {
                 .free_admin_snapshot = CatalogProbe.free,
                 .admin_snapshot_with_budget = CatalogProbe.adminWithBudget,
             };
+            {
+                // A split can start between enqueue and submit. Exercise
+                // both admissions and prove the durable sweep may retry
+                // once the copy releases its lane.
+                const local = @import("antfly_local_sources");
+                const publication = local.storage_db_artifact_publication;
+                const codec = local.storage_db_artifact_publication_transport_codec;
+                var control: publication.Command = .{
+                    .mode = .complete_streams,
+                    .namespace = @splat(1),
+                    .authority_epoch = 2,
+                    .catalog_digest = @splat(3),
+                    .producer_name = "",
+                    .producer_generation = 0,
+                    .sources = &.{},
+                    .mutations = &.{},
+                    .publication_digest = @splat(0),
+                    .completion = .{ .document_key = "doc", .visits = 3, .bytes = 4096, .before = @splat(4), .after = @splat(5) },
+                };
+                control.publication_digest = control.digest();
+                const completion = try codec.encodeAlloc(alloc, control);
+                defer alloc.free(completion);
+
+                try DataServer.enqueueArtifactPublication(&server, 17, control.namespace, completion);
+                {
+                    var copying = server.replicated_transition_action_lanes.tryAcquire(17) orelse return error.TestUnexpectedResult;
+                    defer copying.deinit();
+                    copying.beginSplitCopy();
+                    const before = lane.pending.?;
+                    lane.pending = null;
+                    defer before.deinit(before.ptr);
+                    try std.testing.expectError(error.ArtifactPublicationPending, before.run(before.ptr));
+                    try std.testing.expectError(error.ArtifactPublicationPending, DataServer.enqueueArtifactPublication(&server, 17, control.namespace, completion));
+                    try std.testing.expect(lane.pending == null);
+                    try std.testing.expectEqual(0, probe.calls);
+                }
+                try std.testing.expectEqual(0, server.artifact_publication_queue.jobs);
+                try DataServer.enqueueArtifactPublication(&server, 17, control.namespace, completion);
+                const retry_job = lane.pending.?;
+                lane.pending = null;
+                retry_job.deinit(retry_job.ptr);
+                try std.testing.expectEqual(0, server.artifact_publication_queue.jobs);
+            }
             {
                 // Only one worker is available. A selection must follow its
                 // own append without occupying a second worker or overtaking

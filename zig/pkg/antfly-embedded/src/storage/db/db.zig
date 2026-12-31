@@ -10735,7 +10735,10 @@ pub const DB = struct {
             .already_applied => return,
             .apply => {},
         };
-        try self.requireDagRangeTransferSupported();
+        // SourceRebase.install verifies the sealed parent and producer
+        // roster in both the admission and application paths. A bare
+        // finalization has no matching child or timeline proof.
+        if (successor == null) try self.requireDagRangeTransferSupported();
         const current = self.core.byteRange();
         if (transition.transition_id == 0 or transition.attempt_epoch == 0 or
             transition.destination_group_id == 0 or transition.split_key.len == 0 or
@@ -11078,12 +11081,14 @@ pub const DB = struct {
         return self.installOrderedTimeline(entry, bounds, .{ .initial = instant });
     }
 
-    fn retireTimelineCutsLocked(self: *DB) void {
+    fn retireTimelineCutsLocked(self: *DB, catalog: enum { acquire, held }) void {
         // Replay can publish pending primary cuts outside apply admission.
         // Drain those publishers before removing the old domain.
         const manager = self.core.index_manager;
-        manager.catalog_mutex.lockExclusive();
-        defer manager.catalog_mutex.unlockExclusive();
+        // Split destinations already hold this non-reentrant lock
+        // across the binding commit and catalog reader publication.
+        if (catalog == .acquire) manager.catalog_mutex.lockExclusive();
+        defer if (catalog == .acquire) manager.catalog_mutex.unlockExclusive();
         manager.releaseTextCuts();
     }
 
@@ -11128,6 +11133,11 @@ pub const DB = struct {
         const binding = self.statementBinding();
         const domain = binding.domain() orelse return error.InvalidTimelineOwner;
         if (!std.meta.eql(domain, entry.owner.incarnation)) return error.InvalidTimelineOwner;
+        const child = install == .successor and install.successor.receiver == .split_destination;
+        const indexes = self.core.index_manager;
+        if (child) indexes.catalog_mutex.lockExclusive();
+        defer if (child) indexes.catalog_mutex.unlockExclusive();
+        var publishes_catalog = false;
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         const prior_drain = if (install == .seal and install.seal.action == .freeze and install.seal.value.drain == null) blk: {
@@ -11164,6 +11174,7 @@ pub const DB = struct {
                     const copied = (try range_state_mod.readSplitImportProgress(&txn, active)) orelse return error.SplitBootstrapIncomplete;
                     if (!std.meta.eql(copied.marker, expected.marker)) return error.ConflictingSplitTransition;
                     if (copied.sequence != expected.sequence) return error.StaleSplitBootstrap;
+                    publishes_catalog = try @import("artifact_inventory.zig").installSplitDag(self.alloc, &txn, binding.namespace, copied.marker, copied.sequence, entry.index);
                 },
                 .retained => {},
                 .merge_producer => |scope| try TimelineDag.install(self.alloc, &txn, binding.namespace, scope, null),
@@ -11172,11 +11183,17 @@ pub const DB = struct {
         }
         const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
         if (disposition == .apply and !checking) {
+            const stamp = if (publishes_catalog) try indexes.readCatalogReaderStamp(&txn) else null;
             try txn.commit();
+            if (stamp) |current| {
+                indexes.publishCatalogReaderStamp(current);
+                indexes.invalidateWritePlanSnapshot();
+                self.local_execution.producer_catalog_generation.store(0, .release);
+            }
             // A baseline changes the primary visibility domain without
             // advancing the document sequence. Drop only the owner's cuts
             // under apply exclusion. Existing reader forks remain valid.
-            if (install != .seal) self.retireTimelineCutsLocked();
+            if (install != .seal) self.retireTimelineCutsLocked(if (child) .held else .acquire);
         } else txn.abort();
         return .{ .binding = binding, .progress = progress };
     }
@@ -31027,8 +31044,8 @@ pub const DB = struct {
         return shadow.indexes_path;
     }
 
-    // Range copies do not transfer the table-wide authority or enroll the new
-    // source namespace. Check the durable catalog even before projection opens.
+    // Uncoordinated range copies cannot enroll a producer or transfer
+    // authority. Check the durable catalog even before projection opens.
     fn requireDagRangeTransferSupported(self: *DB) !void {
         var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
@@ -41544,7 +41561,7 @@ pub const DB = struct {
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try record_reader.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_pending, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, alias_index_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, dag_artifact_upload_format, context_maintenance, context_read, artifact_upload_format, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_pending, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, alias_index_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_split_bindings, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, dag_artifact_upload_format, context_maintenance, context_read, artifact_upload_format, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             alias_target: ?struct { namespace: doc_identity.Namespace, name: []const u8 } = null,
             dag_index: ?@import("dag_activation_contract.zig").IndexStatusRequest = null,
@@ -41579,7 +41596,7 @@ pub const DB = struct {
         if (request.value.dag_index != null and request.value.dag_indexes != null) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_index_status) != (request.value.dag_index != null or request.value.dag_indexes != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_candidate) != (request.value.dag_candidate != null)) return error.InvalidBatchRequest;
-        if ((request.value.mode == .dag_active_domains or request.value.mode == .dag_bound_domains) != (request.value.dag_active_namespace != null)) return error.InvalidBatchRequest;
+        if ((request.value.mode == .dag_active_domains or request.value.mode == .dag_bound_domains or request.value.mode == .dag_split_bindings) != (request.value.dag_active_namespace != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_accepted_votes) != (request.value.dag_accepted_votes != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_accepted_vote) != (request.value.dag_accepted != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_authority_receipt) != (request.value.dag_receipt != null)) return error.InvalidBatchRequest;
@@ -41857,7 +41874,7 @@ pub const DB = struct {
                 defer alloc.free(encoded);
                 try stream.write(encoder.encode(encoded, packet));
             },
-            .dag_active_domains, .dag_bound_domains => {
+            .dag_active_domains, .dag_bound_domains, .dag_split_bindings => {
                 const namespace = request.value.dag_active_namespace.?;
                 if (!std.mem.eql(u8, &namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
                     return error.GraphConstraintRevisionChanged;
@@ -41869,6 +41886,8 @@ pub const DB = struct {
                 const json = @import("relational/integrity/json.zig");
                 if (request.value.mode == .dag_active_domains) {
                     try json.write(try inventory.activeDagDomains(scratch.allocator(), &read, namespace), &stream);
+                } else if (request.value.mode == .dag_split_bindings) {
+                    try json.writeCompact(try inventory.splitDagBindings(scratch.allocator(), &read, namespace), &stream);
                 } else {
                     try json.write(try inventory.boundDagDomains(scratch.allocator(), &read, namespace), &stream);
                 }
@@ -90982,13 +91001,14 @@ const SourceRebase = struct {
             } else {
                 if (!std.mem.eql(u8, active.end, source.end) or
                     !std.meta.eql(self.parents[0].seal.?.bounds, digest(active.start, active.end))) return error.InvalidTimelineOwner;
+                try @import("artifact_inventory.zig").requireSplitDagSource(db.alloc, &probe, @import("online_source_contract.zig").namespaceBytes(binding.namespace), source.cut.marker);
             }
             if (checking or disposition == .already_applied)
                 return .{ .binding = binding, .progress = try apply_receipts.visibility.Progress.load(&probe, self.entry.owner) };
         }
         const marker = source.cut.marker;
         try db.finalizeRangeLocked(.{ .kind = .finalize, .transition_id = marker.transition_id, .attempt_epoch = marker.attempt_epoch, .destination_group_id = marker.destination_group_id, .split_key = source.key }, .{ .term = self.entry.term, .index = self.entry.index }, null, null, self);
-        db.retireTimelineCutsLocked();
+        db.retireTimelineCutsLocked(.acquire);
         return .{ .binding = binding, .progress = self.progress.? };
     }
 
@@ -91036,7 +91056,7 @@ const SourceRebase = struct {
         // after commit, keeping existing pinned cuts valid on the old range.
         copy.state.merged_range = null;
         db.core.adoptRangeInMemoryOwned(@constCast(range.start), @constCast(range.end));
-        db.retireTimelineCutsLocked();
+        db.retireTimelineCutsLocked(.acquire);
         replay.publish();
         db.noteGeneratedRangeCut() catch |err| std.log.warn("dense merge projection discovery deferred err={s}", .{@errorName(err)});
         return .{ .binding = binding, .progress = self.progress.? };
@@ -224346,6 +224366,18 @@ fn testDagFieldActivation(origin: enum { empty, populated, split_child, promotio
         defer read.abort();
         try std.testing.expect(try inventory.awaitingDagProjection(&read));
     }
+    if (origin == .split_child) {
+        // Split an already split range. The original identity remains
+        // (1,2,2), the ledger is at group 4 and the new child is group 5.
+        const roster = blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            break :blk try inventory.splitDagBindings(a, &read, ns);
+        };
+        try std.testing.expectEqual(child, roster.source_group);
+        try std.testing.expectEqual(dag.SourceIdentity.key(ns, child), roster.authority_namespace);
+        try testSplitDagInstall(a, dir.path(), options, roster);
+    }
     const replay_tip = db.core.store.lastReplaySequence(0);
     if (promote) {
         // The same physical graph now enforces an additional constraint.
@@ -224596,6 +224628,143 @@ fn testDagFieldActivation(origin: enum { empty, populated, split_child, promotio
         try std.testing.expectError(error.GraphCycle, replica.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 104 }, .{ .term = 3, .index = next_position + 4 }, false));
         try replica.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "n", .value = "{}" } }, .timestamp_ns = 105 }, .{ .term = 3, .index = next_position + 5 }, false);
     }
+}
+
+fn testSplitDagInstall(a: Allocator, root: []const u8, options: OpenOptions, parent: types.SplitReplicationContext.DagBindings) !void {
+    const inventory = @import("artifact_inventory.zig");
+    const ranges = @import("range_state.zig");
+    const t = std.testing;
+    const binding = @import("artifact_publication.zig").LocalDagBinding;
+    const producer = parent.producers[0];
+    try binding.requireSplitProducerConfig(t.allocator, producer);
+    var wrong_domain = producer;
+    wrong_domain.edge_types = &.{"unrelated"};
+    wrong_domain.fields = null;
+    try t.expectError(error.InvalidDagDomain, binding.requireSplitProducerConfig(t.allocator, wrong_domain));
+    var wrong_field = producer;
+    wrong_field.fields = &.{.{ .edge_type = "broader", .field_name = "unrelated" }};
+    try t.expectError(error.InvalidDagDomain, binding.requireSplitProducerConfig(t.allocator, wrong_field));
+
+    const path = try std.fs.path.join(a, &.{ root, "split-child" });
+    var db = try DB.open(t.allocator, path, options);
+    var open = true;
+    defer if (open) db.close();
+    const identity = db.core.identity_namespace;
+    const namespace = @import("online_source_contract.zig").namespaceBytes(identity);
+    var replication: types.SplitReplicationContext = .{
+        .transition_id = 8,
+        .attempt_epoch = 2,
+        .source_group_id = 4,
+        .destination_group_id = 5,
+        .identity_namespace = identity,
+        .bootstrap_sequence = 0,
+        .operation = .checkpoint,
+    };
+    var checkpoint: types.SplitReplicationCheckpoint = .{
+        .kind = .destination_begin,
+        .transition_id = 8,
+        .attempt_epoch = 2,
+        .source_group_id = 4,
+        .destination_group_id = 5,
+        .range_start = "m",
+        .delta_sequence = 0,
+    };
+    try db.applyOrderedCommittedMutation(.{ .split_replication = replication, .split_checkpoint = checkpoint }, .{ .term = 1, .index = 1 }, false);
+    checkpoint.kind = .destination_complete;
+    replication.operation = .dag_checkpoint;
+    replication.dag_bindings = parent;
+    replication.dag_bindings.?.source_group = 5;
+    const complete: types.BatchRequest = .{ .split_replication = replication, .split_checkpoint = checkpoint };
+    try db.applyOrderedCommittedMutation(complete, .{ .term = 1, .index = 2 }, false);
+    db.close();
+    open = false;
+    db = try DB.open(t.allocator, path, options);
+    open = true;
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        defer txn.abort();
+        const copied = (try ranges.readSplitBootstrapMarker(&txn)).?;
+        try t.expect((try ranges.pendingSplitDag(&txn)) != null);
+        try txn.delete(ranges.split_dag_key);
+        try t.expectError(error.SplitBootstrapIncomplete, inventory.installSplitDag(t.allocator, &txn, identity, copied, 0, 3));
+    }
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        defer txn.abort();
+        const copied = (try ranges.readSplitBootstrapMarker(&txn)).?;
+        var marker: [33]u8 = undefined;
+        try txn.put(ranges.split_bootstrap_marker_key, ranges.encodeSplitBootstrapMarker(copied, &marker));
+        try t.expectError(error.ConflictingSplitTransition, inventory.installSplitDag(t.allocator, &txn, identity, copied, 0, 3));
+    }
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try t.expectEqual(0, (try inventory.boundDagDomains(a, &txn, namespace)).len);
+        const copied = (try ranges.readSplitBootstrapMarker(&txn)).?;
+        var wrong = copied;
+        wrong.attempt_epoch += 1;
+        try t.expectError(error.InvalidBatchRequest, inventory.installSplitDag(t.allocator, &txn, identity, wrong, 0, 3));
+        try t.expect(try inventory.installSplitDag(t.allocator, &txn, identity, copied, 0, 3));
+        // A failed successor probe must leave no published producer.
+        txn.abort();
+    }
+    // Commit through the public ordered successor path. The caller
+    // retains the catalog lock while publishing the new reader stamp
+    // and retiring earlier cuts. Neither step can acquire it again.
+    const vis = apply_receipts.visibility;
+    const digest = @import("../statement_read_fence.zig").RankedRead.rangeDigest;
+    const bounds = digest("m", "");
+    const copied = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try t.expectEqual(0, (try inventory.boundDagDomains(a, &read, namespace)).len);
+        break :blk (try ranges.readSplitImportProgress(&read, db.getRange())) orelse return error.TestUnexpectedResult;
+    };
+    const entry: vis.Entry = .{
+        .owner = .{ .lineage = @splat(7), .incarnation = db.statementBinding().domain().? },
+        .term = 1,
+        .index = 3,
+        .predecessor = 2,
+    };
+    const instant = @import("../statement_timeline.zig").Time.tick(5);
+    const parents = [_]vis.Progress{.{
+        .owner = .{ .lineage = entry.owner.lineage, .incarnation = @splat(8) },
+        .position = .{ .term = 2, .index = 17 },
+        .last = instant,
+        .closed = instant,
+        .seal = .{ .plan = @splat(9), .bounds = digest("", ""), .copy = try vis.SourceSeal.splitCopy(bounds, copied) },
+    }};
+    const receiver: vis.Receiver = .{ .split_destination = copied };
+    try db.checkOrderedTimelineSuccessor(entry, bounds, &parents, receiver);
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try t.expect((try ranges.pendingSplitDag(&read)) != null);
+        try t.expectEqual(0, (try inventory.boundDagDomains(a, &read, namespace)).len);
+    }
+    const receipt = try db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver);
+    try t.expectEqual(entry.index, receipt.progress.position.index);
+    db.close();
+    open = false;
+    db = try DB.open(t.allocator, path, options);
+    open = true;
+    try t.expectEqualDeep(receipt, try db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try t.expectEqual(@as(?[]const u8, null), try ranges.pendingSplitDag(&read));
+    const installed = try inventory.splitDagBindings(a, &read, namespace);
+    try t.expectEqualDeep(replication.dag_bindings.?, installed);
+    try t.expectEqual(0, (try inventory.activeDagDomains(a, &read, namespace)).len);
+
+    // A nested split may retain this binding on group 5 only. Neither
+    // the parent nor an uncoordinated copy has that authority.
+    const prior = (try ranges.readSplitBootstrapMarker(&read)).?;
+    try t.expectError(error.GraphConstraintOwnerChanged, inventory.requireSplitDagSource(t.allocator, &read, namespace, prior));
+    var next = prior;
+    next.source_group_id = 5;
+    next.destination_group_id = 6;
+    try inventory.requireSplitDagSource(t.allocator, &read, namespace, next);
+    try t.expectError(error.CoordinatedConstraintTopologyUnsupported, db.requireDagRangeTransferSupported());
 }
 
 test "db DAG catalog activation rejects uncertified native creation and replacement before reserving the index" {

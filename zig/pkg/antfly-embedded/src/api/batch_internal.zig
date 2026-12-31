@@ -731,6 +731,7 @@ pub const OwnedBatchRequest = struct {
     merge_range_start: ?[]u8 = null,
     merge_range_end: ?[]u8 = null,
     split_vectors: ?std.json.Parsed([]const db_types.SplitReplicationContext.embeddings.Row) = null,
+    split_dag: ?std.json.Parsed(db_types.SplitReplicationContext.DagBindings) = null,
     merge_artifacts: ?std.json.Parsed([]const db_types.BatchWrite) = null,
     merge_page: ?std.json.Parsed(merge_pages.Command) = null,
     merge_page_effects: ?std.json.Parsed(MergePageEffects) = null,
@@ -830,6 +831,7 @@ pub const OwnedBatchRequest = struct {
         if (self.merge_range_end) |value| alloc.free(value);
         if (self.prepared_domain_rows) |*value| value.deinit();
         if (self.split_vectors) |*value| value.deinit();
+        if (self.split_dag) |*value| value.deinit();
         if (self.merge_artifacts) |*value| value.deinit();
         if (self.merge_page) |*value| value.deinit();
         if (self.merge_source_catalogs) |*value| value.deinit();
@@ -1773,6 +1775,10 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         const operation = std.meta.stringToEnum(db_types.SplitReplicationContext.Operation, operation_value.string) orelse
             return error.InvalidBatchRequest;
         if ((operation == .bootstrap_vectors) != (out.split_vectors != null)) return error.InvalidBatchRequest;
+        if (object.get("dag_bindings")) |roster| {
+            if (operation != .dag_checkpoint or roster != .object) return error.InvalidBatchRequest;
+            out.split_dag = try record_reader.parseFromValue(db_types.SplitReplicationContext.DagBindings, alloc, roster, .{ .allocate = .alloc_always });
+        }
         if (transition_id == 0 or attempt_epoch == 0 or source_group_id == 0 or destination_group_id == 0 or table_id == 0 or shard_id == 0 or range_id == 0) return error.InvalidBatchRequest;
         if (previous_sequence) |previous| {
             if (operation != .delta or sequence == 0 or previous >= sequence)
@@ -1793,6 +1799,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             .previous_sequence = previous_sequence,
             .bootstrap_sequence = bootstrap_sequence,
             .vectors = if (out.split_vectors) |rows| rows.value else &.{},
+            .dag_bindings = if (out.split_dag) |roster| roster.value else null,
         };
     };
 
@@ -2540,6 +2547,7 @@ noinline fn finishBatchRequest(alloc: std.mem.Allocator, root: std.json.ObjectMa
     if (out.req.split_replication) |replication| {
         if (replication.operation == .bootstrap_vectors)
             try db_types.SplitReplicationContext.embeddings.validate(alloc, out.req.writes, replication.vectors);
+        try replication.validateDagCheckpoint(out.req.split_checkpoint);
     }
     if (atomic_owner) try out.req.requireAtomicIntentShape();
     try validateRowPolicyPublicationRequest(out.req);
@@ -3294,6 +3302,10 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
             replication.sequence,
         });
         if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0)) return error.InvalidBatchRequest;
+        try replication.validateDagCheckpoint(req.split_checkpoint);
+        if (replication.dag_bindings) |bindings| {
+            try writer.print(",\"dag_bindings\":{f}", .{std.json.fmt(bindings, .{ .emit_strings_as_arrays = true })});
+        }
         if (replication.vectors.len != 0) {
             try db_types.SplitReplicationContext.embeddings.validate(alloc, req.writes, replication.vectors);
             try writer.print(",\"vectors\":{f}", .{std.json.fmt(replication.vectors, .{})});
@@ -4307,6 +4319,74 @@ fn consumerTests() type {
                 \\{"inserts":{"doc:a":{"raw_payload":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
             ;
             try std.testing.expectError(error.ValueTooLong, parseBatchRequestWithOptions(std.testing.allocator, body, .{ .allocate = .alloc_always, .max_value_len = 64 }, false, false));
+        }
+
+        test "internal batch topology control binds the split DAG roster to a complete private bootstrap" {
+            const a = std.testing.allocator;
+            const identity = db_types.SplitReplicationContext;
+            const ns = @import("../storage/db/online_source_contract.zig").namespaceBytes(.{ .table_id = 7, .shard_id = 41, .range_id = 10 });
+            var request: db_types.BatchRequest = .{
+                .split_checkpoint = .{
+                    .kind = .destination_complete,
+                    .transition_id = 40,
+                    .attempt_epoch = 1,
+                    .source_group_id = 41,
+                    .destination_group_id = 42,
+                    .range_start = "m",
+                    .delta_sequence = 7,
+                },
+                .split_replication = .{
+                    .transition_id = 40,
+                    .attempt_epoch = 1,
+                    .source_group_id = 41,
+                    .destination_group_id = 42,
+                    .identity_namespace = .{ .table_id = 7, .shard_id = 41, .range_id = 10 },
+                    .operation = .dag_checkpoint,
+                    .bootstrap_sequence = 7,
+                    .sequence = 7,
+                    .dag_bindings = .{
+                        .authority_namespace = ns,
+                        .source_group = 42,
+                        .producers = &.{.{
+                            .name = "graph",
+                            .generation = 11,
+                            .table_identity = @splat(0xfa),
+                            .edge_types = &.{"link"},
+                            .config_json = "{}",
+                            .fields = &.{.{ .edge_type = "link", .field_name = "parents" }},
+                        }},
+                    },
+                },
+            };
+            const encoded = try encodeBatchRequest(a, request);
+            defer a.free(encoded);
+            try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, encoded));
+            var decoded = try parseInternalBatchRequest(a, encoded);
+            defer decoded.deinit(a);
+            try std.testing.expectEqualDeep(request.split_replication.?, decoded.req.split_replication.?);
+            const original: identity = request.split_replication.?;
+            var producers = [_]@TypeOf(original.dag_bindings.?.producers[0]){original.dag_bindings.?.producers[0]};
+            request.split_replication.?.dag_bindings.?.producers = &producers;
+            producers[0].edge_types = &.{ "link", "link" };
+            try std.testing.expectError(error.InvalidDagAuthority, encodeBatchRequest(a, request));
+            producers[0].edge_types = &.{"link"};
+            const config = try a.alloc(u8, identity.max_dag_bytes / 2);
+            defer a.free(config);
+            @memset(config, 'a');
+            producers[0].config_json = config;
+            try std.testing.expectError(error.GraphConstraintCapacity, encodeBatchRequest(a, request));
+            request.split_replication = original;
+            request.split_replication.?.dag_bindings.?.source_group = 43;
+            try std.testing.expectError(error.IdentityNamespaceMismatch, encodeBatchRequest(a, request));
+            request.split_replication = original;
+            request.split_checkpoint.?.kind = .destination_begin;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+            request.split_checkpoint.?.kind = .destination_complete;
+            request.split_replication.?.bootstrap_sequence = null;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+            request.split_replication = original;
+            request.split_replication.?.operation = .checkpoint;
+            try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
         }
 
         test "internal batch parser owns and round trips split checkpoint" {

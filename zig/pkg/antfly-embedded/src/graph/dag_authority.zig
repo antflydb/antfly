@@ -436,6 +436,23 @@ pub const SourceFenceCommand = struct {
         generation: u64,
         table_identity: [16]u8,
         edge_types: []const []const u8,
+
+        pub fn requireDomains(edges: []const []const u8, assignments: ?[]const Field) !void {
+            if (edges.len == 0 or edges.len > 64) return error.InvalidDagAuthority;
+            if (assignments) |fields| {
+                if (fields.len == 0 or fields.len > edges.len) return error.InvalidDagAuthority;
+                for (fields, 0..) |field, i| {
+                    if (i != 0 and !Field.before({}, fields[i - 1], field)) return error.InvalidDagAuthority;
+                    for (edges) |name| {
+                        if (std.mem.eql(u8, name, field.edge_type)) break;
+                    } else return error.InvalidDagAuthority;
+                }
+            }
+            for (edges, 0..) |edge_type, i| {
+                if (edge_type.len == 0) return error.InvalidDagAuthority;
+                if (i != 0 and std.mem.order(u8, edges[i - 1], edge_type) != .lt) return error.InvalidDagAuthority;
+            }
+        }
     };
 
     pub const Scan = struct {

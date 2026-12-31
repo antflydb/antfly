@@ -52,6 +52,7 @@ pub fn isLookupMode(mode: []const u8) bool {
         dag_accepted_votes,
         dag_active_domains,
         dag_bound_domains,
+        dag_split_bindings,
     }, mode) != null;
 }
 

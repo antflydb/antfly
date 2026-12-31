@@ -4250,12 +4250,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var split_history_origin: [history.SplitOrigin.encoded_size]u8 = undefined;
             var split_sequence_buf: [8]u8 = undefined;
             var split_marker_buf: [4 * @sizeOf(u64) + 1]u8 = undefined;
+            var split_dag: ?[]u8 = null;
+            defer if (split_dag) |bytes| S.ownerField(self, "alloc").*.free(bytes);
             var persisted_range: ?types.ByteRange = null;
             var persisted_range_start_owned: ?[]u8 = null;
             defer if (persisted_range_start_owned) |value| S.ownerField(self, "alloc").*.free(value);
             var persisted_range_end_owned: ?[]u8 = null;
             defer if (persisted_range_end_owned) |value| S.ownerField(self, "alloc").*.free(value);
             if (req.split_replication) |replication| {
+                if (replication.operation == .dag_checkpoint) {
+                    if (opts.ordered_apply_receipt == null) return error.InvalidBatchRequest;
+                    try replication.validateDagCheckpoint(req.split_checkpoint);
+                    const a = S.ownerField(self, "alloc").*;
+                    split_dag = try std.json.Stringify.valueAlloc(a, replication, .{ .emit_strings_as_arrays = true });
+                    if (split_dag.?.len > types.SplitReplicationContext.max_dag_bytes) return error.GraphConstraintCapacity;
+                    try write_buffers.store_writes.append(a, .{ .key = range_state_mod.split_dag_key, .value = split_dag.? });
+                }
                 if (replication.operation == .delta) {
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
                         .key = range_state_mod.split_delta_final_seq_key,
@@ -4315,13 +4325,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 });
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
                     .key = range_state_mod.split_bootstrap_marker_key,
-                    .value = range_state_mod.encodeSplitBootstrapMarker(.{
+                    .value = range_state_mod.encodeSplitBootstrapRecord(.{
                         .transition_id = checkpoint.transition_id,
                         .attempt_epoch = checkpoint.attempt_epoch,
                         .source_group_id = checkpoint.source_group_id,
                         .destination_group_id = checkpoint.destination_group_id,
                         .bootstrap_complete = checkpoint.kind == .destination_complete,
-                    }, &split_marker_buf),
+                    }, split_dag != null, &split_marker_buf),
                 });
             }
             if (req.merge_checkpoint) |checkpoint| {
@@ -7603,6 +7613,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return error.InvalidBatchRequest;
                 }
                 const marker = try S.ownerField(self, "core").*.loadSplitBootstrapMarker(S.ownerField(self, "alloc").*);
+                try replication.validateDagCheckpoint(req.split_checkpoint);
                 if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0))
                     return error.InvalidBatchRequest;
                 switch (replication.operation) {
@@ -7633,7 +7644,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             return error.SplitReplicationSequenceGap;
                         }
                     },
-                    .checkpoint => {
+                    .checkpoint, .dag_checkpoint => {
                         const checkpoint = req.split_checkpoint orelse return error.MissingSplitReplicationCheckpoint;
                         if (checkpoint.kind == .source_ack or
                             checkpoint.transition_id != replication.transition_id or
