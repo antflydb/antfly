@@ -79,73 +79,45 @@ test "a round's verify never takes more rows than its products are row-invariant
 /// Roles of a round's inputs, which are new tensors every round.
 const newest_role: u64 = 1;
 const activation_role: u64 = 2;
-const host_drafts_role: u64 = 3;
 
 /// Host drafts (prompt lookup) verified as one planned forward: `ids` are
 /// the newest token, at `start` (its row not yet written), and the drafts
 /// after it; row `i` is a one-row decode step at `start + i`
-/// (`plain_kv_batch` over copies of the views), so on a backend whose wide
-/// rows compute what its single rows do, each row's logits are the planned
-/// step's. The forward writes every row's keys and values. Returns the
-/// rows' logits (`ids.len * vocab_size`, final softcap applied), the
-/// caller's to free.
-pub fn verifyHostDrafts(plan: *plan_mod.PlanCompute, target: *const ComputeBackend, allocator: std.mem.Allocator, config: *const gpt_mod.Config, cache: *const gpt_arch.PlainKvCache, ids: []const i64, start: usize) ![]f32 {
+/// (`plain_kv_batch` over copies of the views, as the scheduler's planned
+/// batch runs its sequences), so on a backend whose wide rows compute what
+/// its single rows do, each row's logits are the planned step's. The
+/// forward writes every row's keys and values. Returns the rows' logits
+/// (`ids.len * vocab_size`), the caller's to free.
+pub fn verifyHostDrafts(plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, config: *const gpt_mod.Config, cache: *const gpt_arch.PlainKvCache, ids: []const i64, start: usize) ![]f32 {
     const rows = ids.len;
     if (rows == 0 or rows > max_rows) return error.InvalidSpeculativeK;
     var positions: [max_rows]u64 = undefined;
-    var values: [max_rows]i32 = undefined;
+    var copies: [max_rows]gpt_arch.PlainKvCache = undefined;
+    var views: [max_rows]*const gpt_arch.PlainKvCache = undefined;
     for (0..rows) |i| {
         positions[i] = start + i;
-        values[i] = std.math.cast(i32, ids[i]) orelse return error.InvalidTokenId;
+        copies[i] = cache.*;
+        copies[i].positions = start + i;
+        views[i] = &copies[i];
     }
-    const uploaded = (try target.fromConstantBytes(std.mem.sliceAsBytes(values[0..rows]), .i32, &.{@intCast(rows)})) orelse return error.UnsupportedBackend;
-    defer target.free(uploaded);
+    const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views[0..rows] };
     var backend = plan.backend();
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         plan.beginDynamic(plan_mod.key("host-drafts-verify", &.{rows}), positions[0..rows]);
         const failure: anyerror = blk: {
-            const logits = hostDraftsForward(&backend, plan, allocator, config.*, cache, uploaded, start, rows) catch |err| break :blk err;
-            const kept = plan.detach(logits) catch |err| break :blk err;
+            const out = gpt_arch.forward(&backend, allocator, config.*, ids, rows, 1, &ctx) catch |err| break :blk err;
             plan.end() catch |err| {
-                target.free(kept);
+                allocator.free(out);
                 break :blk err;
             };
-            defer target.free(kept);
-            const host = try target.toFloat32(kept, allocator);
-            gpt_arch.applyFinalLogitSoftcapInPlace(config.*, host);
-            return host;
+            return out;
         };
         plan.abandon();
         if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
         if (failure == error.PlanDiverged and attempt == 0) continue;
         return failure;
     }
-}
-
-fn hostDraftsForward(backend: *const ComputeBackend, plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, config: gpt_mod.Config, cache: *const gpt_arch.PlainKvCache, uploaded: CT, start: usize, rows: usize) !CT {
-    const hidden_size: usize = config.hidden_size;
-    const embed_w = try gpt_arch.getEmbeddingWeight(backend, config);
-    defer backend.free(embed_w);
-    const tokens = try plan.adoptAs(uploaded, host_drafts_role);
-    defer backend.free(tokens);
-    const input = (try gpt_arch.lookupScaledTokenEmbeddingsTensor(backend, allocator, config, embed_w, tokens, rows, hidden_size)) orelse return error.UnsupportedBackend;
-    defer backend.free(input);
-    const ple = try gpt_arch.computePleVectorsFromTokenTensor(backend, allocator, config, tokens, input, rows);
-    defer if (ple) |t| backend.free(t);
-    var copies: [max_rows]gpt_arch.PlainKvCache = undefined;
-    var views: [max_rows]*const gpt_arch.PlainKvCache = undefined;
-    for (0..rows) |i| {
-        copies[i] = cache.*;
-        copies[i].positions = start + i;
-        views[i] = &copies[i];
-    }
-    const ctx = gpt_arch.DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = views[0..rows] };
-    const hidden = try gpt_arch.forwardFinalHiddenRowsFromEmbeddings(backend, allocator, config, input, rows, 1, &ctx, ple);
-    defer backend.free(hidden);
-    const lm_w = try gpt_arch.getLmHeadWeight(backend, config);
-    defer backend.free(lm_w);
-    return backend.linearNoBias(hidden, lm_w, rows, hidden_size, config.vocab_size);
 }
 
 /// The name prefix the drafter's weights are served under.

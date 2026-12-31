@@ -5928,7 +5928,7 @@ pub const NativeGenerationPipeline = struct {
             try decoder.appendGenerated(state, proposal.len);
             const plain = try self.plainKvState(state, start);
             plain.drain(&self.cb);
-            const values = try planned_speculation.verifyHostDrafts(plain.plan, &self.cb, self.allocator, &self.gpt_config, &plain.cache, tokens[start - 1 .. start + proposal.len], start - 1);
+            const values = try planned_speculation.verifyHostDrafts(plain.plan, self.allocator, &self.gpt_config, &plain.cache, tokens[start - 1 .. start + proposal.len], start - 1);
             break :planned .{ .logits = .{ .allocator = self.allocator, .values = values, .query_rows = proposal.len + 1, .vocabulary_size = self.gpt_config.vocab_size } };
         } else try decoder.verifyTarget(tokens, start + proposal.len, proposal.len, state, true);
         stats.rounds += 1;
