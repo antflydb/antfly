@@ -2320,20 +2320,21 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
 /// run as planned forwards over its paged KV views: where the backend
-/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 text
-/// takes them (E2B, E4B and 26B-A4B), the models whose planned chunks were
-/// measured at least as fast as their gated or resident prefill with the
-/// same tokens (GB10, served); other models and media prompts keep their
+/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4
+/// (E2B, E4B and 26B-A4B, text and media) takes them, the models whose
+/// planned chunks were measured at least as fast as their gated or resident
+/// prefill with the same tokens (GB10, served); other models keep their
 /// prefill there until they are measured.
 pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKind, config: *const gpt_mod.Config, media: bool) bool {
+    _ = media;
     if (!traits.planned_prefill) return false;
     if (backend != .cuda) return true;
-    if (media or config.family != .gemma) return false;
+    if (config.family != .gemma) return false;
     if (config.usesMoe()) return gemma4_runtime.hasQualifiedA4bDecoder(config.*);
     return config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null;
 }
 
-test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4 E2B and E4B text" {
+test "planned prompt chunks follow the backend trait, and on CUDA only Gemma 4" {
     const llama: gpt_mod.Config = .{ .family = .llama, .hidden_size = 64, .num_hidden_layers = 1, .num_attention_heads = 1, .intermediate_size = 128, .vocab_size = 2 };
     const metal = ops.BackendTraits.forKind(.metal);
     const cuda = ops.BackendTraits.forKind(.cuda);

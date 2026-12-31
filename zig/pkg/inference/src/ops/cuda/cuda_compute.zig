@@ -23911,6 +23911,17 @@ fn cacheAttentionOp(ctx: *anyopaque, q: CT, k_cache: CT, v_cache: CT, length: us
 /// the step's rows and attends, as `gqaPagedAttention` does. Dense caches
 /// decline, for the write-then-attend fallback.
 fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize) anyerror!?CT {
+    return cacheAppendAttentionVisibleOp(ctx, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window, null);
+}
+
+/// `cacheAppendAttentionOp` whose sliding-window prefill applies visible
+/// spans (an image's soft tokens attending each other): paged attention
+/// takes them with the call (`AttentionContext.visible_spans`).
+fn cacheAppendAttentionSpansOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, spans: []const [2]u32) anyerror!?CT {
+    return cacheAppendAttentionVisibleOp(ctx, q, k, v, k_cache, v_cache, row, rows, heads, kv_heads, head_dim, window, spans);
+}
+
+fn cacheAppendAttentionVisibleOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_cache: CT, row: usize, rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, spans: ?[]const [2]u32) anyerror!?CT {
     const binding = tensorFromCt(k_cache).paged_kv orelse return null;
     const values = tensorFromCt(v_cache).paged_kv orelse return error.InvalidShape;
     if (!binding.samePlace(values)) return error.InvalidShape;
@@ -23926,6 +23937,7 @@ fn cacheAppendAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, k_cache: CT, v_c
         .kv_manager = request.manager,
         .kv_storage = request.kv_storage,
         .sliding_window = window,
+        .visible_spans = spans,
     };
     return try gqaPagedAttentionWithHostKv(ctx, q, k, v, null, attention, 1, heads, kv_heads, head_dim);
 }
@@ -37542,6 +37554,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .interleavedGateProjection = &@import("gated_projection.zig").interleavedGateProjectionOp,
     .kvCacheWrite = &kvCacheWriteOp,
     .cacheAppendAttention = &cacheAppendAttentionOp,
+    .cacheAppendAttentionSpans = &cacheAppendAttentionSpansOp,
     .pagedKvView = &pagedKvViewOp,
     .cacheAttention = &cacheAttentionOp,
     .cacheAppendAttentionRows = &cacheAppendAttentionRowsOp,
