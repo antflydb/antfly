@@ -20542,6 +20542,14 @@ pub const ApiHttpServer = struct {
             error.InvalidSchemaUpdateRequest, error.InvalidTableIndexMetadata => return error.InvalidQueryRequest,
             else => return err,
         };
+        if (row_filter_json) |value| {
+            // Even a vector-only query can consult a text index to resolve
+            // a mandatory predicate. Admit producers and fence incarnations
+            // against the complete filter, as in query-builder preflight.
+            // A previous primary-only cursor cannot admit a new predicate.
+            if (query_req.req.native_query_cut) |cut| if (cut.indexes != null) return error.RetainedQuerySnapshotUnavailable;
+            injectRowFilterIntoSearchRequest(alloc, &query_req.req, value) catch return error.InvalidQueryRequest;
+        }
         const source_grant = if (authenticated_identity) |identity|
             try self.requireContextIndexQueryRead(resolver, source, table_name, &query_req.req, identity)
         else
@@ -20551,12 +20559,6 @@ pub const ApiHttpServer = struct {
             error.InvalidSchemaUpdateRequest => return error.InvalidQueryRequest,
             else => return err,
         };
-        if (row_filter_json) |value| {
-            // Row authorization is attached after schema binding. A previous
-            // primary-only cursor cannot admit a new predicate plan.
-            if (query_req.req.native_query_cut) |cut| if (cut.indexes != null) return error.RetainedQuerySnapshotUnavailable;
-            injectRowFilterIntoSearchRequest(alloc, &query_req.req, value) catch return error.InvalidQueryRequest;
-        }
         var graph_binding = CatalogGraphReadContext{
             .reads = source,
             .server = self,
@@ -44333,6 +44335,63 @@ test "api http plain public query preserves outer absolute request deadline" {
     );
     defer response.deinit(alloc);
     try std.testing.expectEqualStrings("{\"hits\":[],\"total\":0}", response.json);
+}
+
+test "api http mandatory row filters admit vector query text producers before dispatch" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture = StatementReadFixture{};
+    var declaration = try @import("antfly_local_sources").storage_db_enrichment_context_sources.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"orgs","key_from":"/peer"},"fields":["body"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:9";
+    const stored = try declaration.canonicalJsonAlloc(a);
+    fixture.tables[0].indexes_json = try std.fmt.allocPrint(a,
+        \\{{"vectors":{{"type":"embeddings","dimension":2}},
+        \\"terms":{{"type":"full_text","artifact_name":"summary","_index_incarnation":17}},
+        \\"enrichments":[{{"name":"summary","kind":"asset","field":"body","context_sources_json":{f}}}]}}
+    , .{std.json.fmt(stored, .{})});
+    const Probe = struct {
+        calls: usize = 0,
+        fn query(ptr: *anyopaque, inner: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) anyerror!?query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expect(req.recorded_context_audience == null);
+            try std.testing.expectEqualStrings("", req.filter_query_json);
+            return .{ .json = try inner.dupe(u8, "{\"hits\":[],\"total\":0}") };
+        }
+    };
+    var probe = Probe{};
+    const reads = table_reads.TableReadSource{ .ptr = &probe, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = Probe.query } };
+    var server = ApiHttpServer.init(t.allocator, .{ .auth_enabled = true }, .{
+        .ptr = &fixture,
+        .vtable = &.{ .status = StatementReadFixture.status, .admin_snapshot = StatementReadFixture.snapshot, .free_admin_snapshot = StatementReadFixture.release },
+    }, reads, null);
+    defer server.deinit();
+    var permissions = [_]usermgr.Permission{try usermgr.Permission.initOwned(a, .table, "people", .read)};
+    var identity = AuthenticatedIdentity{ .username = @constCast("reader"), .permissions = &permissions };
+    const scope = ApiHttpServer.queryEmbeddingSecurityScope(identity);
+    const body =
+        \\{"embeddings":{"vectors":[1.0,0.0]},"indexes":["vectors"],"fields":["body"],"limit":2}
+    ;
+    // An ordinary vector read has no dependency on the generated text index.
+    var response = try server.executePlainPublicTableQuery(t.allocator, reads, "people", body, null, identity, null, scope, null, null, null);
+    defer response.deinit(t.allocator);
+    try t.expectEqual(1, probe.calls);
+
+    // Only the credential adds a predicate. Its fallback text index reads
+    // summary, whose orgs producer the caller cannot read.
+    const policy =
+        \\{"term":{"tenant":"acme"}}
+    ;
+    try validateAuthRowFilterJson(t.allocator, policy);
+    var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(a, "people", policy)};
+    identity.row_filter = &filters;
+    try t.expectError(error.Forbidden, server.executePlainPublicTableQuery(t.allocator, reads, "people", body, policy, identity, null, scope, null, null, null));
+    try t.expectEqual(1, probe.calls);
 }
 
 test "api http plain public timeline counts and first ID pages use the cached primary definition" {

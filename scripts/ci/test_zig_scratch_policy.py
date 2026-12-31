@@ -10429,7 +10429,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         flow = "".join(t.value for t in tokens(source[start:end]))
         parse = flow.index("query_api.parsePublicQueryRequestWithDeadline(")
         self.assertLess(flow.index("semantic_resolver.source_access="), parse)
-        self.assertGreater(flow.index("tryself.requireContextIndexQueryRead("), parse)
+        attach = flow.index("injectRowFilterIntoSearchRequest(")
+        self.assertGreater(attach, parse)
+        self.assertLess(attach, flow.index("tryself.requireContextIndexQueryRead("))
 
     def test_semantic_template_downloads_inherit_the_query_admission(self):
         root = ROOT / "antfly-embedded/src"

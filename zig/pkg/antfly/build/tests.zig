@@ -4010,6 +4010,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "statement SQL corpus",
         "Cypher context footprint",
         "ranked generated source",
+        "api http mandatory row filters admit vector query text producers before dispatch",
         "ranked private worker admits every selected producer",
         "context host preserves physical source identity",
         "context host withholds changed statement images",
