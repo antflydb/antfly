@@ -816,7 +816,7 @@ pub const ApiHttpClient = struct {
         return switch (response.status) {
             200 => .{ .body = try self.alloc.dupe(u8, response.body) },
             404 => error.NotFound,
-            409 => error.CatalogChanged,
+            409 => if (std.mem.eql(u8, response.body, backup_contract.backup_wal_budget_body)) error.BackupSealWalBudgetExceeded else error.CatalogChanged,
             408, 504 => error.Timeout,
             503 => error.BackupRepositoryBusy,
             else => error.UnexpectedHttpStatus,
@@ -1099,6 +1099,7 @@ pub const ApiHttpClient = struct {
                 ) catch return error.UnexpectedHttpStatus;
                 defer conflict.deinit();
                 if (std.mem.eql(u8, conflict.value.code, "backup_already_exists")) return error.BackupAlreadyExists;
+                if (std.mem.eql(u8, conflict.value.code, "backup_seal_wal_budget_exceeded")) return error.BackupSealWalBudgetExceeded;
                 if (std.mem.eql(u8, conflict.value.code, "table_catalog_changed")) return error.CatalogChanged;
                 if (std.mem.eql(u8, conflict.value.code, "backup_outcome_ambiguous")) return error.BackupOutcomeAmbiguous;
             }
@@ -1159,6 +1160,7 @@ pub const ApiHttpClient = struct {
             .body = body,
         });
         defer resp.deinit(self.alloc);
+        if (resp.status == 409 and std.mem.eql(u8, resp.body, backup_contract.backup_wal_budget_body)) return error.BackupSealWalBudgetExceeded;
         if (resp.status != 200) return error.UnexpectedHttpStatus;
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
     }
@@ -1186,6 +1188,7 @@ pub const ApiHttpClient = struct {
                 .body = body,
             });
             defer resp.deinit(self.alloc);
+            if (resp.status == 409 and std.mem.eql(u8, resp.body, backup_contract.backup_wal_budget_body)) return error.BackupSealWalBudgetExceeded;
             if (resp.status == 200) {
                 return .{
                     .body = try self.alloc.dupe(u8, resp.body),

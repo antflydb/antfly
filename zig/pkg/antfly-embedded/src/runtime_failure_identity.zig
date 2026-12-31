@@ -335,6 +335,7 @@ const mappings = [_]Mapping{
     .{ .status = .integrity_record_too_large, .err = error.IntegrityRecordTooLarge },
     .{ .status = .invalid_range, .err = error.InvalidRange },
     .{ .status = .backup_seal_backend_unsupported, .err = error.BackupSealBackendUnsupported },
+    .{ .status = .backup_seal_wal_budget_exceeded, .err = error.BackupSealWalBudgetExceeded },
     .{ .status = .relational_topology_migration_unsupported, .err = error.RelationalTopologyMigrationUnsupported },
     .{ .status = .foreign_key_coordination_required, .err = error.ForeignKeyCoordinationRequired },
     .{ .status = .constraint_not_found, .err = error.ConstraintNotFound },
@@ -1139,6 +1140,9 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 }
 
 test "registered storage-kernel errors are unique and round trip without losing identity" {
+    const budget = failureFromError(error.BackupSealWalBudgetExceeded, .storage_owner, abi.abi_version, 0);
+    try std.testing.expectEqual(@as(u32, 1244), @backingInt(budget.status));
+    try std.testing.expectError(error.BackupSealWalBudgetExceeded, statusToError(budget.status));
     // A stale FK attachment must remain a semantic rejection across the
     // storage-owner ABI. Collapsing it to StorageKernelFailure can poison a
     // replicated apply entry and stall every later proposal on that owner.
