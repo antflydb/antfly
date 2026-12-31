@@ -1587,9 +1587,10 @@ class HybridProofPolicy(unittest.TestCase):
                 ("signRowPolicySqlRolesAuthorized", "authority", 6, 1),
             ],
             server + "api/http_server.zig": [
-                ("rowPolicyWriteProofForPurpose", "provider", 7, 1),
-                ("signRowPolicyPrincipal", "authority", 6, 1),
-                ("signRowPolicyPrincipal", "row_policy_authority", 6, 1),
+                # Write admissions keep the original signing time with each proof.
+                ("rowPolicyWriteAdmission", "provider", 7, 1),
+                ("signRowPolicyPrincipalAt", "authority", 6, 1),
+                ("signRowPolicyPrincipalAt", "row_policy_authority", 6, 1),
             ],
             server + "api/httpx_handler.zig": [
                 ("internalReplicationSnapshotAttestation", "driver.proof", 3, 1),
@@ -4998,6 +4999,99 @@ class HybridProofPolicy(unittest.TestCase):
         # after the read and retain the exact term and voter configuration.
         self.assertIn("group_incarnations.get(group_id)", admission[check:grant])
         self.assertIn("group.admitSnapshotTransfer(term,conf)", admission)
+
+    def test_backup_reader_evidence_only_admits_existing_installs(self):
+        data = ROOT / "antfly/src/data"
+        runtime = (data / "runtime.zig").read_text()
+        preflight = function_flow(runtime, "preflightBackupControl")
+        for check in (
+            "protocol.supportsStatementDecoder(",
+            "caps.artifact_effect_protocol<protocol.statement_audience_protocol",
+            "affirmative<scope.voters/2",
+            "store.installedStatementRoute(",
+            "store.committedNormalEntry(",
+        ):
+            self.assertLess(
+                preflight.index(check), preflight.index("BackupControl.verify(")
+            )
+        attempt = function_flow(runtime, "proposeRaftBatchGroupAttempt")
+        self.assertIn(
+            "if(control.fence.role==.backup_snapshot)tryself.preflightBackupControl(",
+            attempt,
+        )
+        self.assertIn(
+            "req.relational_topology.?.fence.role!=.backup_snapshotor"
+            "!pin.current(raft.host.http_host.host)",
+            attempt,
+        )
+        self.assertLess(
+            attempt.index("switch(proof){.unanimous"),
+            attempt.index("proposeWithReceipt(group_id,barrier,"),
+        )
+        install = function_flow(runtime, "preflightStatementInstall")
+        self.assertNotIn("BackupControl", install)
+        self.assertIn("self.dataRaftBatchProtocolPreflight(", install)
+        source = (data / "context_reader_admission.zig").read_text()
+        control = source.split("pub const BackupControl = struct", 1)[1]
+        verify = function_flow(control, "verify")
+        for check in (
+            "!protocol.isMountedStatementFloor(",
+            "installed.replacement!=null",
+            "installed.intent.usesQuePaxa()",
+            "!std.mem.eql(u8,expected,actual)",
+        ):
+            self.assertIn(check, verify)
+        current = function_flow(control, "matches")
+        for check in (
+            "!self.install.matches(history)",
+            "protocol.changesStatementRoute(",
+            "entry.index<self.install.index",
+            "self.barrier_digest",
+        ):
+            self.assertIn(check, current)
+
+    def test_learner_compaction_keeps_the_suffix_until_promotion(self):
+        sources = ROOT.parent / "lib/raft/src/runtime"
+        group = (sources / "group.zig").read_text()
+        limit = function_flow(group, "learnerCompactionLimit")
+        self.assertIn("!self.snapshotTransferAdmitted()", limit)
+        self.assertIn("@max(floor,peer.match_index)", limit)
+        ready = function_flow(group, "learnerReadyForPromotion")
+        for condition in (
+            "state.applied_index!=through",
+            "state.conf_state.learners[0]!=node",
+            "peer.recent_active",
+            "peer.pending_snapshot_attempt==null",
+            "peer.match_index>=through",
+        ):
+            self.assertIn(condition, ready)
+        host = (sources / "multi_raft.zig").read_text()
+        dispatch = function_flow(host, "dispatchNextSnapshotCompaction")
+        self.assertIn("grp.learnerCompactionLimit(),selected.learner_refresh", dispatch)
+        publish = function_flow(host, "publishCompletedSnapshotCompaction")
+        self.assertLess(
+            publish.index("grp.learnerCompactionLimit()"),
+            publish.index("completed.compact_index>limit"),
+        )
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        prepare = function_flow(runtime, "prepareStatementAddition")
+        self.assertLess(
+            prepare.index(
+                "live.learnerReadyForPromotion(incoming,observed.applied_index)"
+            ),
+            prepare.index("self.dataRaftBatchProtocolPreflight("),
+        )
+        addition = runtime.split("const StatementAddition = struct", 1)[1]
+        self.assertIn(
+            "self.permit.promotionand!group.learnerReadyForPromotion("
+            "self.permit.incoming,self.permit.applied)",
+            function_flow(addition, "current"),
+        )
+        ladder = (ROOT.parents[1] / "scripts/ci/zig-statement-ladder.sh").read_text()
+        self.assertIn(
+            "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion",
+            ladder,
+        )
 
     def test_statement_replacement_rechecks_directory_authority_around_decoders(self):
         root = ROOT / "antfly/src"
@@ -10641,9 +10735,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                         "testPerShardSnapshotsAcrossGraphPhases",
                     ): 1,
                     ("table_writes.zig", "implementationTests"): 3,
-                    # Includes hierarchy and vector routing fixtures and
-                    # the per-operation graph anchor grant test.
-                    ("table_reads.zig", "consumerTests"): 37,
+                    # Includes hierarchy, vector routing, graph anchor grants
+                    # and the refused projection worker / lagging voter fixture.
+                    ("table_reads.zig", "consumerTests"): 38,
                     ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,
                     ("local_search_cohort_test.zig", "checkOwnerPair"): 2,
