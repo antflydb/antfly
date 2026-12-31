@@ -128,10 +128,14 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_rel
 ```
 
 The auditor checks the original input digests, reparses the component
-log, and verifies all five drills in order. They cover migration,
-controller takeover, rolling QuePaxa enrollment, remote reads and
-standby promotion. The oldest start time determines freshness. A
-`consistent` result preserves the original observation window. It
+log, and verifies all six drills in order. They cover migration,
+controller takeover, rolling QuePaxa enrollment, remote reads,
+standby promotion and rotation of a compacted QuePaxa catalog.
+The last drill requires distinct journals and snapshot envelopes
+on three voters. Each post-rotation snapshot receipt must match
+the one from its cold reopen. The oldest start time determines
+freshness. A `consistent` result preserves the original observation
+window. It
 cannot extend that window or qualify a changed binary, a different
 enrollment driver, partial results or a hosted deployment.
 
@@ -1520,7 +1524,7 @@ path with its deployed clients and identities.
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, both directions of each adjacency index, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. The native public document path covers policy-selected CREATE, point lookup, single-range batch and DELETE in the default namespace. A six-process packaged test exercised cold recovery, voter outage during deletion, and background reclamation alongside a same-name successor. [Managed directory primaries](#managed-directory-primaries) QuePaxa replacement recovered document and relational tables and their qualified indexes after coordinator takeover. Linux arm64 and macOS arm64 packages also recovered split successor groups and cross-range index updates. [Replacement drill](#replacing-an-encrypted-quepaxa-data-voter) | Repeat packaged cold recovery and reclamation across platforms and larger fleets. Extend qualification to the remaining membership, retained history, secondary index, artifact and temporary storage paths. |
 | Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. Embedded and six-process tests verified independent decryption roles for nested document fields and binary columns. They exercised archive restore, prepared SQL reads after grant revocation, and mixed-version enrollment. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The cluster also supports multiple protected relational columns under one shared policy. Tests verified selective writes and receipt recovery across data-leader failover after upgrading an older metadata voter and data replica. The tests scan each enrolled data replica for the raw and base64-encoded private values. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches, public SQL and opt-in SQL over granted binary columns through C and Python. An embedded public equality index can require its own read role. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) Packaged cluster tests checked source grants and row images on artifact projections, dependency reports and reverse impact. [Context source authorization](e2e/antfly/test_context_sources_auth.py) | Qualify larger managed SQL range results and joins. Extend coordinated reads to additional storage backends and more complex protected query plans. Extend inherited row authorization qualification across remaining graph traversal, search and embedding paths. |
-| Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog, agent, and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Check deployed clients, proxies, storage and KMS connections. Verify activation on each deployed voter set and recover signed artifacts from additional released versions under their original enrollment. The [proof inventory](../docs/plans/encryption-follow-up.md#december-28-utc-proof-inventory-and-activation) distinguishes domain checks from released test vectors. |
+| Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog, agent, and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Check deployed clients, proxies, storage and KMS connections. Verify activation on each deployed voter set and recover the v0.3.12 signed fixtures under their original enrollment. The [proof inventory](../docs/plans/encryption-follow-up.md#december-28-utc-proof-inventory-and-activation) distinguishes domain checks from released test vectors. |
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. A QuePaxa native restore with overwrite replaces the primary and change-journal data keys on all three voters while retaining the table name. [Named table rotation](#rotating-a-named-tables-wrapping-keys) · [QuePaxa table rotation](#rotating-quepaxa-table-data-keys) | Qualify live IAM recovery and fleet-wide rotation. Extend managed-field migration to larger datasets and clustered owners and reconcile retained copies before retiring a key. |
 
 Packaged cold-recovery cases passed with the complete-image
@@ -15257,11 +15261,53 @@ an in-flight connection.
 
 Use [rewrap_stopped_metadata.py](../scripts/rewrap_stopped_metadata.py)
 on one exclusively offline epoch-one catalog or agent root. Fence the
-service first. The advisory directory lock only coordinates cooperating
-rotation commands. Keep the plan, executable and four private single-key
+service first. The rotation tool takes the runtime and replica locks in
+startup order and rechecks their identities before publication.
+Keep the plan, executable and four private single-key
 rings outside that root. Use distinct IDs and material for the current
 and successor WAL and projection keys. Add `--agent-group "$agent_group"`
 and use the agent incarnation when operating on an agent voter.
+
+If the catalog has a `quepaxa-voter-wal.v1` selector, verify and rewrap
+its checkpoint **before** planning the WAL and projection changes. The
+checkpoint has its own envelope. The metadata projection can switch
+wrapping keys without changing the selected checkpoint.
+
+Use the stopped voter's approved catalog incarnation, ordered membership,
+local node and selected generation. The native command accepts the 64 hex
+digits encoding the 32 ASCII bytes of the catalog incarnation. The WAL
+selector ID is a separate 32-digit hex value. Neither value is the optional
+transport generation. Supply `ANTFLY_QUEPAXA_PEER_KEY` through the protected
+runtime environment. Use the original enrollment on a retained disk.
+
+```bash
+catalog_args=(--catalog-node "$voter_id" --catalog-voters "$sorted_csv")
+if [[ -n "${voter_generation:-}" ]]; then
+  catalog_args+=(--voter-generation "$voter_generation")
+fi
+verify=("$ANTFLY_BINARY" storage verify-quepaxa-compaction "$replica"
+  "$incarnation_hex" "$catalog_application" "$catalog_group" 1)
+"${verify[@]}" "${catalog_args[@]}" --catalog-keyring "$metadata_current"
+"$ANTFLY_BINARY" storage rewrap-quepaxa-catalog "$replica" \
+  "$incarnation_hex" "$selector_id" "$metadata_current" "$metadata_next" \
+  "${catalog_args[@]}"
+"${verify[@]}" "${catalog_args[@]}" --catalog-keyring "$metadata_next"
+```
+
+Verify the selected cut, snapshot index, owner, payload digest and
+ciphertext digest across the change. The wrapping key and whole-file
+digest should change on the first rewrap. Retrying the same command
+authenticates the installed file and returns `changed=false`. A snapshot
+can predate the selected WAL cut. Confirm replay through the approved
+position by cold recovery before retiring a key.
+
+For the directory rotation below, append `--catalog-voters 1 2 3` with
+the actual sorted three- or five-voter roster and
+`--catalog-keyring "$metadata_next"` to `rotate` before **every** invocation,
+including plan creation. Keep the verified selector and package unchanged.
+Stop and resume the original rebuild if a selected journal contains
+`quepaxa-rebuild.pending`. Mixing sender generations or deleting that
+marker can leave the voter without an authenticated replay path.
 
 After a catalog rebuild, supply `--voter-generation "$voter_generation"`
 at planning time and on every retry. Take this value from the approved
@@ -15399,6 +15445,16 @@ Every live disk must carry that approved generation. Older disks remain
 eligible for `--retained` with their original markers. Strict replay
 checks the native WAL and metadata projection as a pair on each disk.
 They must agree on the incarnation, application, group, epoch and node.
+
+A selected WAL also pins its selector, the encrypted checkpoint bytes,
+the signing roster and the transport generation. The collector defaults
+to the metadata recovery profile for this checkpoint. Supply
+`--catalog-snapshot-profile "$replica" "$profile"` if a rewrap or retained
+copy uses another key. Use `--retained-catalog-voters "$previous" 1,2,3`
+when the original roster differs. Independent physical copies each count
+toward retirement, even when their selectors match. Unclaimed journals,
+partial transfers, pending rebuilds and abandoned rewrap files block the
+inventory. Stop the voter and complete its operation before collecting again.
 
 ```sh
 python3.12 scripts/collect_quepaxa_catalog_inventory.py \

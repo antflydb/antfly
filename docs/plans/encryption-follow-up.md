@@ -40,6 +40,32 @@ The separate 4,096-range tests below measure proof size and recovery.
 The earlier CLI predates the changes to staged WAL publication and
 graph authorization on this branch.
 
+The installed Darwin arm64 wheel built against that library passed
+115 cases in 69.67 seconds, including the v0.3.12 fixtures. The SHA-256
+of the local development wheel starts with `1fed2706ef03`. A separate
+signed restore test took 173.69 seconds. It checked portable encrypted
+backup, restore admission and replay with Go, npm (CJS and ESM), Python,
+Rust and the Zig CLI. Neither result qualifies a published package.
+
+All six plaintext migrations passed in 1,085.82 seconds, each with an
+encrypted APFS remount. The four v0.3.12 Raft verifier cases passed in
+260.12 seconds. These results use the same `330ff341ff1e` CLI.
+
+### Rebuilding the checkpoint
+
+An unavailable historical Raft activation returned an optional value
+after its caller changed to require a boolean. This prevented a fresh
+CLI build at the #2300 checkpoint. Commit `7c518fb739` returns a negative
+decision and the CI statement job now builds the CLI. Use a corrected
+build for recovery exercises.
+
+The stripped Debug CLI `fcf2b598145e` built from `fb617bd79f` passed
+the compacted QuePaxa catalog test in 57.28 seconds. The drill rotated
+three independent voter envelopes at positions 290, 406 and 504, retried
+each rewrap and matched each receipt after a cold reopen. It included
+an encrypted APFS remount. The later change to catch up a lagging
+survivor has separate coverage in the interrupted rebuild test.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -64,7 +90,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-164 engine regressions. They include separate 4,096-range proof recovery
+172 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -73,7 +99,9 @@ common public filters across aggregates, interrupted QuePaxa learner
 transfers, graph filters with row grants and active table replacement
 fences. The gates also cover voter journal and checkpoint publication,
 rewrap cleanup, graph denials at cutover, canceled point reads and
-native restore evidence across cold reopen.
+native restore evidence across cold reopen. The sixth packaged drill
+covers encrypted catalog checkpoint rewrap on a fixed QuePaxa roster.
+It requires one verified post-rotation and cold-reopen receipt per voter.
 The scale fixture bounds preparation validation to 256 KiB of
 scratch at 4,096 ranges. This limit applies to checking for duplicate
 groups and storage domains. The encoded commands, proof pages and retained
