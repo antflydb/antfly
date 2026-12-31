@@ -21,6 +21,7 @@ import json
 import secrets
 import zlib
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -108,8 +109,10 @@ def case(tmp_path, request, monkeypatch):
         ),
     )
 
-    def post(expected, payload, deadline, *, auth=None):
+    def post(expected, payload, deadline, *, auth=None, before_send=None):
         assert deadline > time.monotonic() and expected["origin"] == target["origin"]
+        if before_send is not None:
+            before_send()
         assert tuple(payload[k] for k in rotation._REQUEST) == (
             5,
             1,
@@ -221,12 +224,16 @@ def test_rotation_connect_spends_parent_deadline_before_sending(monkeypatch):
         rotation._post(target, {}, 30, auth=("operator", "test"))
 
 
-@pytest.mark.parametrize("stop", ["connect", "reply"])
-def test_rotation_withdrawal_reconciles_exactly_one_dispatch(case, monkeypatch, stop):
-    case.ready()
+@contextmanager
+def _rotation_transport(case, monkeypatch, deadline, events, *, expire=None):
     server = rotation._post
-    events = []
-    deadline = time.monotonic() + 30
+    later = time.monotonic_ns() + 2 * rotation.SAMPLE_NS
+
+    def event(name):
+        if expire == name and name not in events:
+            patch.setattr(time, "monotonic_ns", lambda: later)
+            patch.setattr(time, "monotonic", lambda: later / 1e9)
+        events.append(name)
 
     class Reply(io.BytesIO):
         status = 202
@@ -235,7 +242,7 @@ def test_rotation_withdrawal_reconciles_exactly_one_dispatch(case, monkeypatch, 
             return self.closed
 
         def read1(self, size):
-            events.append("reply")
+            event("reply")
             return self.read(1)
 
     class Connection:
@@ -243,7 +250,7 @@ def test_rotation_withdrawal_reconciles_exactly_one_dispatch(case, monkeypatch, 
             self.sock = self
 
         def connect(self):
-            events.append("connect")
+            event("connect")
 
         def settimeout(self, timeout):
             assert 0 < timeout <= 30
@@ -259,14 +266,27 @@ def test_rotation_withdrawal_reconciles_exactly_one_dispatch(case, monkeypatch, 
         def close(self):
             events.append("closed")
 
-    def post(target, payload, deadline, *, auth=None):
+    def post(target, payload, deadline, *, auth=None, before_send=None):
         if payload["inspect_only"]:
+            assert before_send is None
             return server(target, payload, deadline, auth=auth)
-        return case.transport(target, payload, deadline, auth=auth)
+        assert callable(before_send)
+        return case.transport(
+            target, payload, deadline, auth=auth, before_send=before_send
+        )
 
     with monkeypatch.context() as patch:
         patch.setattr(rotation.http.client, "HTTPConnection", Connection)
         patch.setattr(rotation, "_post", post)
+        yield
+
+
+@pytest.mark.parametrize("stop", ["connect", "reply"])
+def test_rotation_withdrawal_reconciles_exactly_one_dispatch(case, monkeypatch, stop):
+    case.ready()
+    events = []
+    deadline = time.monotonic() + 30
+    with _rotation_transport(case, monkeypatch, deadline, events):
         with (
             pytest.raises(operations.OperationFailed) as failed,
             operation_control.admitted(
@@ -281,6 +301,30 @@ def test_rotation_withdrawal_reconciles_exactly_one_dispatch(case, monkeypatch, 
     assert len(case.mutate) == int(stop == "reply")
     state = json.loads(case.checkpoint.read_bytes())["state"]
     assert state["data"][operations._DISPATCH]["member"] == case.plan["operation_id"]
+    assert case.turn()["phase"] == "publish" and len(case.mutate) == 1
+
+
+@pytest.mark.parametrize("expire", ["connect", "reply"])
+def test_rotation_observer_expires_before_send_or_after_admission(
+    case, monkeypatch, expire
+):
+    case.ready()
+    events = []
+    deadline = time.monotonic() + 30
+    with _rotation_transport(case, monkeypatch, deadline, events, expire=expire):
+        if expire == "connect":
+            with pytest.raises(operations.OperationFailed) as failed:
+                case.turn(deadline=deadline)
+            assert failed.value.report["error"] == "observation_unavailable"
+            assert "stale rotation admission" in str(failed.value.__cause__)
+            assert events == ["connect", "closed"] and not case.mutate
+            state = json.loads(case.checkpoint.read_bytes())["state"]
+            intent = state["data"][operations._DISPATCH]
+            assert intent["member"] == case.plan["operation_id"]
+        else:
+            assert case.turn(deadline=deadline)["phase"] == "publish"
+            assert "reply" in events and len(case.mutate) == 1
+    # A fresh turn reconciles an unsent intent or observes the accepted one.
     assert case.turn()["phase"] == "publish" and len(case.mutate) == 1
 
 
@@ -626,11 +670,12 @@ def test_rotation_admission_cannot_expire_while_syncing_dispatch(case, monkeypat
     with monkeypatch.context() as patch:
 
         def slow_sync():
-            patch.setattr(time, "monotonic", lambda: now + 11)
+            patch.setattr(time, "monotonic_ns", lambda: int((now + 11) * 1e9))
 
         after_receipt_sync(patch, "publish", slow_sync, dispatch=True)
         with pytest.raises(operations.OperationFailed) as failed:
             case.turn(deadline=now + 30)
+        assert failed.value.report["error"] == "observation_unavailable"
         assert "stale rotation admission" in str(failed.value.__cause__)
     state = json.loads(case.checkpoint.read_bytes())["state"]
     assert operations._DISPATCH not in state["data"] and not case.mutate

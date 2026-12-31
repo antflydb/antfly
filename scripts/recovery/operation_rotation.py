@@ -54,9 +54,9 @@ from .key_dependency import (
     valid_nonempty_pin,
 )
 from .native import native_report
-from .operation_observer import Observer, plan_digest
+from .operation_observer import SAMPLE_NS, Observer, plan_digest
 from .operation_replica import _roots, _submitter, _url
-from .operations import Step, require
+from .operations import ObservationUnavailable, Step, require
 from .replica_roster import voter_set_fingerprint
 from .retained_bindings import RAFT_DIRECTORY_SCANS
 from .retained_dependencies import retained_dependencies
@@ -98,7 +98,7 @@ def _origin(url):
     return endpoint
 
 
-def _post(target, payload, deadline, *, auth=None):
+def _post(target, payload, deadline, *, auth=None, before_send=None):
     endpoint = _origin(target["origin"])
     if auth is None:
         _submitter()
@@ -121,9 +121,12 @@ def _post(target, payload, deadline, *, auth=None):
     )
     try:
         # Direct origin only. No redirects, proxy environment, or implicit retries.
-        # A stop during connect must not dispatch an already journaled POST.
+        # A stop or expired observer during connect must prevent a POST
+        # even if its dispatch intent was already journaled.
         connection.connect()
         transport = connection.sock
+        if before_send is not None:
+            before_send()
         transport.settimeout(remaining())
         connection.request(
             "POST",
@@ -150,7 +153,7 @@ def _post(target, payload, deadline, *, auth=None):
         connection.close()
 
 
-def _request(target, deadline, *, inspect=True, auth=None):
+def _request(target, deadline, *, inspect=True, auth=None, before_send=None):
     nonce = secrets.token_bytes(32)
     payload = dict(
         **{name: target[name] for name in _REQUEST},
@@ -159,8 +162,11 @@ def _request(target, deadline, *, inspect=True, auth=None):
     )
     if "binding" in target:
         payload["expected_binding"] = list(bytes.fromhex(target["binding"]))
-    require(inspect or "expected_binding" in payload, "unbound publication")
-    status = _post(target, payload, deadline, auth=auth)
+    require(
+        inspect or ("expected_binding" in payload and callable(before_send)),
+        "unbound publication",
+    )
+    status = _post(target, payload, deadline, auth=auth, before_send=before_send)
     file_id = _hex(status["file_id"], 16)
     phase = status["phase"]
     require(phase in _ORDER and file_id == target.get("file_id", file_id), "wrong file")
@@ -625,8 +631,8 @@ class ManagedReplicaRotationAdapter:
             digest(self.target) == self.identity and self.principal == _submitter(),
             "rotation authority changed",
         )
-        if self.submitting:
-            require(time.monotonic() - self.started < 10, "stale rotation admission")
+        if self.submitting and time.monotonic_ns() >= self.admission_deadline:
+            raise ObservationUnavailable("stale rotation admission")
 
     def check_limits(self, *, max_bytes, max_rows, **_):
         require(
@@ -651,12 +657,15 @@ class ManagedReplicaRotationAdapter:
             data.get("principal", self.principal) == self.principal, "principal changed"
         )
         self.submitting = False
-        self.started = time.monotonic()
+        self.admission_deadline = min(
+            int(ctx.deadline * 1e9), time.monotonic_ns() + SAMPLE_NS
+        )
         self.sample = _OBSERVER.sample(
             self,
             ctx,
             observe=self.observe,
             approved=self.approved,
+            deadline=self.admission_deadline,
         )
         self._admission(ctx, data)
         yield self
@@ -778,14 +787,16 @@ class ManagedReplicaRotationAdapter:
             require(status["phase"] == "installed", "sequence already taken")
             return Step(dict(self._progress(data), source=source), done=False)
         if status["phase"] == "installed":
-            # Recheck the observer freshness while syncing dispatch intent.
-            # A slow journal cannot turn a stale sample into POST authority.
+            # Keep the same observation through journal sync and connection
+            # setup. Once dispatched, the writer keeps the turn deadline.
             self.submitting = True
             try:
                 ctx.before_dispatch()
+                _request(
+                    self.target, ctx.deadline, inspect=False, before_send=ctx.check
+                )
             finally:
                 self.submitting = False
-            _request(self.target, ctx.deadline, inspect=False)
             # A POST reply, even a terminal one, is never recovery evidence.
             ctx.check()
             status = _request(self.target, ctx.deadline)
