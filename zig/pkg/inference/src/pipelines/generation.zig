@@ -2303,6 +2303,11 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
     // the gated decoder (GB10, 4k and 18k: E2B 7.94 vs 8.07 and 9.10 vs 9.25
     // ms a token, E4B 14.51 vs 14.55 and 16.55 vs 16.57, same tokens).
     if (backend == .cuda and config.family == .gemma and !config.usesMoe() and !std.mem.eql(u8, choice, "0")) return true;
+    // On native E2B decodes 34.9 tok/s planned against 30.5 through the
+    // eager decoder at 55 tokens and 24.4 against 22.0 at 1k, same tokens
+    // (M4 Max CPU; plan-execution.md, "Gemma 4 E2B and E4B on native plans").
+    if (backend == .native and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null) and
+        !std.mem.eql(u8, choice, "0")) return true;
     return config.family != .gemma or
         std.mem.eql(u8, choice, "1") or
         (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
@@ -9264,10 +9269,9 @@ pub const NativeGenerationPipeline = struct {
         return self.cb.kind() == .cuda and self.gpt_config.family == .qwen3_5;
     }
 
-    /// Whether this model decodes through planned steps by default. Gemma 4's
-    /// step decodes at its gated decoder's speed and pays its first recording
-    /// in every new process (about 9 ms on E2B), so it runs only when asked
-    /// for (`ANTFLY_GPT_PLAIN_KV=1`).
+    /// Whether this model decodes through planned steps by default
+    /// (`plannedStepsRequested`). A Gemma 4 step's first recording costs
+    /// about 9 ms (E2B) once per process.
     fn plannedStepServes(self: *const NativeGenerationPipeline) bool {
         const gemma_requested = plannedStepsRequested(self.cb.kind(), &self.gpt_config);
         // Qwen 3.5's step (LightOnOCR-3) is the default on Metal, where it
