@@ -423,16 +423,17 @@ const State = struct {
                 break;
             }
         }
-        if (bound.scalars.predicate) |*program| try self.prepareProgram(self.relation.root, null, null, program, bound.scalars.columns);
+        if (bound.scalars.predicate) |*program| try self.prepareProgram(self.relation.root, null, null, program, bound.scalars.columns, .predicate);
+        try self.prepareReductionFilter(bound);
         for (self.graph.entries, 0..) |entry, index| {
             try checkpoint(self);
             switch (entry.node.operation) {
-                .query => |*query| if (query.binding.scalars.predicate) |*program| try self.prepareProgram(query.source, @intCast(index), null, program, query.binding.scalars.columns),
+                .query => |*query| if (query.binding.scalars.predicate) |*program| try self.prepareProgram(query.source, @intCast(index), null, program, query.binding.scalars.columns, .predicate),
                 // ON predicates are pre-extension. Inner joins permit either
                 // input; one-sided outer joins permit only the nonpreserved input.
                 inline .join, .apply => |*join| if (join.condition) |*program| {
                     if (join.kind == .full) continue;
-                    try self.prepareProgram(entry.node, @intCast(index), entry.node, program, try scalarColumns(self.a, entry.node.columns));
+                    try self.prepareProgram(entry.node, @intCast(index), entry.node, program, try scalarColumns(self.a, entry.node.columns), .predicate);
                 },
                 else => {},
             }
@@ -695,7 +696,43 @@ const State = struct {
         }
     }
 
-    fn prepareProgram(self: *@This(), source: *const Node, owner: ?u32, on: ?*const Node, program_: *const scalar.Program, columns: []const scalar.Column) !void {
+    // A global reduction can skip rows excluded from every input. Require
+    // a single consumer directly over its managed scan. A second reference
+    // to the same materialized producer could still share one physical scan.
+    fn prepareReductionFilter(self: *@This(), bound: *const @import("describe.zig").BoundStatement) !void {
+        if (self.relation.scans.len != 1 or self.join_inputs.len != 1) return;
+        const scan = self.relation.scans[0];
+        if (!eligibleScan(scan) or scan.table.managed_private_projections.len == 0 or
+            scan.request.conditions.len != 0 or scan.request.row_goal != null or scan.request.managed_candidates != null) return;
+
+        var source = self.relation.root;
+        if (source.restrictsPushdown()) return;
+        if (source.operation == .materialized_ref) {
+            source = source.operation.materialized_ref;
+            if (source.restrictsPushdown() or source.operation != .query) return;
+        }
+        var frame = bound;
+        var statement = &self.relation.statement;
+        if (source.operation == .query) {
+            const query = &source.operation.query;
+            if (query.constant_refs.len != 0) return;
+            frame = &query.binding;
+            statement = &query.statement;
+            source = query.source;
+        }
+        if (source.operation != .scan or source.operation.scan.index != 0 or source.restrictsPushdown() or
+            statement.predicate != null or statement.limit != null or statement.offset != null or
+            statement.scalar_cardinality_limit or frame.window != null) return;
+        const aggregate = frame.aggregate orelse return;
+        if (aggregate.input.predicate != null or aggregate.constant_count != 0) return;
+        const guard = aggregate.commonInputFilter() orelse return;
+        for (aggregate.input.projections) |optional| if (optional) |*program| {
+            if (program.externalEffects() or !program.repeatable()) return;
+        };
+        try self.prepareProgram(source, null, null, &guard, aggregate.input.columns, .aggregate_filter);
+    }
+
+    fn prepareProgram(self: *@This(), source: *const Node, owner: ?u32, on: ?*const Node, program_: *const scalar.Program, columns: []const scalar.Column, purpose: enum { predicate, aggregate_filter }) !void {
         const lineage = try self.a.alloc(?Graph.Lineage, columns.len);
         @memset(lineage, null);
         var targets: u64 = 0;
@@ -732,12 +769,22 @@ const State = struct {
             const facts = try access.prepareAccess(self.a, self.backing, scan.table, program_, canonical, self.parameters, .{
                 .include_conditions = true,
                 .public_operands_only = self.join_inputs.len != 0 or scan.table.managed_relational != null,
-                .join_terms = if (self.join_inputs.len != 0) &self.join_inputs[index].terms else null,
+                .join_terms = if (purpose == .predicate and self.join_inputs.len != 0) &self.join_inputs[index].terms else null,
                 .null_extended_columns = nullable,
                 .ptr = self,
                 .checkpoint = checkpoint,
                 .clock_values = self.backend.clock_values,
             });
+            if (purpose == .aggregate_filter) {
+                // Keep the SQL FILTER or CASE and the original grants intact.
+                // A partial predicate cannot prune reducer inputs, confer a
+                // top-K proof, or seed join bounds.
+                if (!facts.complete_public_conditions or facts.primary_interval or facts.primary_key != null or
+                    facts.conditions.len > 256 -| self.conditions[index].items.len) return;
+                for (facts.conditions) |condition| if ((try scan.table.column(condition.column)).read_type_guard) return;
+                try self.conditions[index].appendSlice(self.a, facts.conditions);
+                return;
+            }
             if (owner == null and on == null and self.relation.scans.len == 1 and
                 facts.complete_public_conditions and scan.request.conditions.len == 0 and
                 self.conditions[index].items.len == 0 and self.canNarrowId(.{ .scan = index, .column = "_id" }))
@@ -1071,6 +1118,8 @@ test "SQL relation access authorizes each alias before projecting live managed f
         .{ .sql = "SELECT d.visits FROM (SELECT DISTINCT ON (balance) visits FROM reports ORDER BY balance, visits) d", .grants = &.{2}, .distinct_path = "amount" },
         .{ .sql = "SELECT sum(visits) FILTER (WHERE balance > 0) FROM reports", .grants = &.{2} },
         .{ .sql = "SELECT count(notes) FILTER (WHERE visits = 128) FROM reports", .grants = &.{1} },
+        .{ .sql = "SELECT d.n FROM (SELECT count(notes) FILTER (WHERE visits=3) AS n FROM reports) d", .grants = &.{1} },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT count(CASE WHEN visits=3 THEN notes END) AS n FROM reports) SELECT n FROM q", .grants = &.{1} },
         .{ .sql = "SELECT count(CASE WHEN visits = 128 THEN notes END) FROM reports", .grants = &.{1} },
         .{ .sql = "SELECT count(CASE WHEN balance > 0 THEN notes END) FROM reports", .grants = &.{3} },
         .{ .sql = "SELECT sum(balance) FILTER (WHERE visits = 3),count(notes) FILTER (WHERE visits = 3) FROM reports", .grants = &.{3} },
@@ -1566,6 +1615,83 @@ test "SQL relation access retains managed input provenance across expression and
         try std.testing.expectEqualSlices(u64, case.outputs, plan.protection.outputs);
         try std.testing.expectEqual(case.rows, plan.protection.rows);
         try std.testing.expect(bound.projectsManagedPlaintext());
+    }
+}
+
+test "SQL relation access narrows only a single managed aggregate input before decryption" {
+    const t = std.testing;
+    const a = t.allocator;
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const reduce = "count(notes) FILTER (WHERE visits=3) AS n";
+    const Case = struct { sql: []const u8, narrow: bool = false };
+    for ([_]Case{
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records) d", .narrow = true },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT " ++ reduce ++ " FROM records) SELECT n FROM q", .narrow = true },
+        .{ .sql = "SELECT d.n FROM (SELECT count(CASE WHEN visits=3 THEN notes END) AS n FROM records) d", .narrow = true },
+        .{ .sql = "SELECT d.n,d.m FROM (SELECT " ++ reduce ++ ",sum(visits) FILTER (WHERE visits=3) AS m FROM records) d", .narrow = true },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records GROUP BY active) d" },
+        .{ .sql = "SELECT d.n,d.m FROM (SELECT " ++ reduce ++ ",count(*) AS m FROM records) d" },
+        .{ .sql = "SELECT d.n,d.m FROM (SELECT " ++ reduce ++ ",sum(visits) FILTER (WHERE visits=4) AS m FROM records) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT count(notes) FILTER (WHERE visits=3 AND balance>0) AS n FROM records) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT count(notes) FILTER (WHERE visits=3 AND gen_random_uuid() IS NOT NULL) AS n FROM records) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records WHERE octet_length(notes)>0) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records LIMIT 1) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM (SELECT visits,notes FROM records LIMIT 1) page) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records) d JOIN scores s ON d.n=s.score" },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT " ++ reduce ++ " FROM records) SELECT l.n,r.n FROM q l JOIN q r ON l.n=r.n" },
+    }) |case| {
+        errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const owned = arena.allocator();
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        const bound = try @import("describe.zig").bind(owned, backend, &compiled, &.{});
+        const relation = bound.relation orelse return error.ExpectedBoundRelation;
+        const plan = try preparePlan(owned, a, backend, &bound, &.{});
+        try t.expect(!plan.exact_filter);
+        try t.expectEqual(relation.scans.len, plan.scans.len);
+        for (relation.scans, plan.scans) |original, prepared| {
+            try t.expectEqual(0, original.request.conditions.len);
+            try t.expectEqualDeep(original.request.fields, prepared.request.fields);
+            try t.expectEqualDeep(original.table.managed_private_projections, prepared.table.managed_private_projections);
+            try t.expect(prepared.request.primary_key == null);
+            try t.expectEqual(@as(usize, @intFromBool(case.narrow)), prepared.request.conditions.len);
+            if (case.narrow) {
+                const term = prepared.request.conditions[0];
+                try t.expectEqualStrings("visits", term.column);
+                try t.expectEqual(catalog.Condition.Op.eq, term.op);
+                try t.expectEqual(3, term.value.integer);
+            }
+        }
+    }
+}
+
+test "SQL relation access binds managed aggregate filters to each parameter frame" {
+    const t = std.testing;
+    const a = t.allocator;
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var compiled = try @import("compiler.zig").compile(a, "SELECT d.n FROM (SELECT count(notes) FILTER (WHERE visits=$1) AS n FROM records) d", .{});
+    defer compiled.deinit();
+    var previous: ?[]const catalog.Condition = null;
+    for ([_]i64{ 3, 8 }) |visits| {
+        const bound = try @import("describe.zig").bind(owned, backend, &compiled, &.{.integer});
+        const invocation = bound.parameter_invocation.?;
+        try invocation.prepareJson(a, &.{.{ .integer = visits }}, .{});
+        defer invocation.deinitFrame();
+        const scans = try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        try t.expectEqual(0, bound.relation.?.scans[0].request.conditions.len);
+        try t.expectEqual(1, scans[0].request.conditions.len);
+        const term = scans[0].request.conditions[0];
+        try t.expectEqualStrings("visits", term.column);
+        try t.expectEqual(visits, term.value.integer);
+        if (previous) |first| try t.expectEqual(3, first[0].value.integer);
+        previous = scans[0].request.conditions;
     }
 }
 
