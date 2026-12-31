@@ -22,7 +22,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-116 engine regressions. They include separate 4,096-range proof recovery
+130 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -79,6 +79,29 @@ must all appear in the cold inventory. Both voter profiles must account
 for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
+
+### December 31 UTC encrypted statement and controller checks
+
+The release checks now cover enrolled schema and index receipts, read
+ownership during publication, the managed range request limit and
+cancellation during storage operations. Keep the [statement CI ladder](../../scripts/ci/zig-statement-ladder.sh)
+and release checks aligned when adding a new engine requirement.
+
+- The live QuePaxa page boundary case passed in 66.16 seconds with
+  stripped Debug CLI `acbd24010bdf` from `cdcdc26907`. It exercised
+  65 ranges on three voters, including all 195 enrollments. Placement
+  admission now drains up to eight committed placements per request.
+- With a separate encrypted controller volume, the QuePaxa document
+  migration passed in 287.12 seconds using CLI `b9cf009667b6`. The test
+  kept its controller identity through the data volume remount.
+- Stripped Debug CLI `91950e1d59aa` and library `247cbe1867f7` passed
+  16 PostgreSQL 18.7 checks, 140 Python embedded tests, 18 TypeScript
+  lifecycle tests and 56 packaged recovery and inventory tests. The
+  cloud cases used offline fixtures.
+- The same CLI failed the 384 KiB public SQL predicate case at the
+  compiled storage owner. The [updated limit](../../zig/ENCRYPTION.md#how-managed-queries-select-and-decrypt-values)
+  accounts for all conditions together and bounds the complete request.
+  The earlier package results do not qualify that change.
 
 ### December 31 UTC reporter recovery and retained authority
 

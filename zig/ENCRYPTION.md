@@ -64,9 +64,15 @@ Each case uses one replication mode throughout. Raft, QuePaxa and hot
 standby each run a document workload and a relational workload. Released
 writers have their own fixtures for the modes supported by that release.
 
+Each run needs two disposable encrypted APFS or LUKS2 volumes. Keep the
+1 GiB controller volume mounted while the 8 GiB data volume is offline.
+The controller holds the operation lock and progress record. Reattaching
+a data disk can change its device number. The fixture checks that the
+controller's device and inode stay fixed across that change.
+
 The fixture stops the processes and closes their logs before detaching
-the disposable APFS or LUKS2 volume. It checks that the data paths
-disappear, then reopens the same volume. Voters reopen restored data
+the data volume. It checks that the data paths disappear, then reopens
+the same volume. Voters reopen restored data
 before replacement and rejoin. Hot standby reopens the promoted writer
 with the old primary offline and checks the original acknowledgement,
 promotion fence, rows and index. The subsequent archive inventory still
@@ -9354,6 +9360,13 @@ all referenced protected inputs, including hidden join keys, sort keys,
 aggregate arguments and filters. Aliases share the authorization check.
 After binding, each scan requests the subset its expressions actually need.
 A filter that happens to match no rows cannot substitute for a grant.
+
+A [managed range request](pkg/antfly/src/api/managed_range_operations.zig)
+can carry up to 256 public conditions. All column names, collations and
+string values share a 2 MiB allowance. The complete encoded request,
+including the signed grant, routing information and JSON escapes, must
+also fit in 2 MiB. The sender measures large requests before allocating
+the wire buffer. An oversized request fails with SQLSTATE `54000`.
 
 - [Access planning](pkg/antfly-embedded/src/sql/relation_access.zig) maps
   public comparisons to the owning scan through transparent aliases. A row
