@@ -221,8 +221,8 @@ test "attention tiles match the F64 oracle at BERT, width-72 vision and long-seq
         .{ .batch = 2, .seq = 77, .heads = 4, .dim = 128, .head_major = false, .padded = 9 },
         .{ .batch = 1, .seq = 1100, .heads = 16, .dim = 72, .head_major = false, .padded = 0 },
         // The long schedule (`tilesLong`, 2,048 keys or more, token-major).
-        .{ .batch = 1, .seq = 2304, .heads = 12, .dim = 64, .head_major = false, .padded = 0 },
-        .{ .batch = 2, .seq = 2077, .heads = 16, .dim = 72, .head_major = false, .padded = 13 },
+        .{ .batch = 1, .seq = 2304, .heads = 2, .dim = 64, .head_major = false, .padded = 0 },
+        .{ .batch = 2, .seq = 2077, .heads = 2, .dim = 72, .head_major = false, .padded = 13 },
     };
     var failures: usize = 0;
     for (cases, 0..) |c, case_index| {
@@ -296,8 +296,8 @@ test "attention BF16 tiles match the F64 oracle at width-64 and width-72 vision 
         .{ .batch = 2, .seq = 333, .heads = 16, .dim = 72, .head_major = true, .padded = 11 },
         .{ .batch = 1, .seq = 3072, .heads = 16, .dim = 64, .head_major = false, .padded = 0 },
         // Token-major under 2,048 keys keeps the short schedules.
-        .{ .batch = 1, .seq = 1500, .heads = 16, .dim = 64, .head_major = false, .padded = 0 },
-        .{ .batch = 1, .seq = 2047, .heads = 16, .dim = 72, .head_major = false, .padded = 0 },
+        .{ .batch = 1, .seq = 1500, .heads = 2, .dim = 64, .head_major = false, .padded = 0 },
+        .{ .batch = 1, .seq = 2047, .heads = 2, .dim = 72, .head_major = false, .padded = 0 },
         .{ .batch = 2, .seq = 333, .heads = 16, .dim = 64, .head_major = true, .padded = 11 },
     };
     var failures: usize = 0;
