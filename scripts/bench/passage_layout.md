@@ -3371,7 +3371,8 @@ Reading bytes into the kernel cache confers no integrity or visibility
 proof. Ordinary scoring still verifies the posting and applies filters.
 Require positive singleton read counts before crediting this switch.
 
-For a separate comparison, disable lookup sampling in all arms and try
+For a separate comparison, disable lookup sampling in all arms and set
+`ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=1` together with
 `ANTFLY_EXPERIMENT_WINDOW_POSTING_READS=1`. The existing ordered reader
 plans at most 256 probes ahead. Each later batch starts after the current
 stopping proof, within the original admitted frontier. The test leaves
@@ -3488,5 +3489,37 @@ The first pass used 4.4% fewer reads with mapped access. Its p95 fell
 Each policy ran once. The 68-query subset has a different mix of cold
 and warm accesses and gives a different estimate of the tail. Treat
 it as a screen. These measurements do not include writes, API arrival
-scheduling or post-ingestion reclamation. Keep the existing default
-pending repeatable evidence on those workloads.
+scheduling or post-ingestion reclamation.
+
+### Linux base posting policy after ingestion
+
+Linux now uses mapped base posting reads by default. Use
+`ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=1` to restore the previous
+ordered policy before opening a generation. For a fixed tree run
+`--trace-stages --arms control shipping mapped control`. The control
+and its single-factor variants explicitly enable ordered reads, mapped
+forces them off, and shipping inherits the binary's default. Check that
+the last two policies reach scan admission without ordered windows or
+ordered I/O, and compare the full ordered results.
+
+Two fresh v0.3.x runs at `6ab8a77a0f` used the same Linux ARM64 binary,
+4 vCPUs, 8 GiB of RAM and a 6,000 read IOPS cap. Each run reached
+3,901,463 searchable rows, skipped no scheduled searches and reproduced
+its own 408 dense rankings in each of three passes after restart.
+
+| Metric | Ordered | Mapped |
+|---|---:|---:|
+| First dense p95 / p99, ms | 2,511 / 4,392 | 1,121 / 1,701 |
+| Dense phase device reads including background work | 1,689,594 | 900,370 |
+| Dense recall@20 | 26.96% | 26.21% |
+| Concurrent search p95 during ingestion, ms | 251 | 293 |
+| Rows/s through readiness | 908 | 929 |
+
+The choice favors the lower dense p95 on both the fixed tree and the
+fresh runs. Concurrent p95 was higher on the fresh mapped run, and the
+fixed tree's first-pass p99 also rose. The fresh trees matched only
+53 of 408 ordered dense page lists across builds. A full checkpoint
+overlapped the start of the ordered dense pass, while the mapped run's
+last checkpoint was a delta that finished earlier. These differences
+limit causal attribution. Neither fresh run met the 795 ms dense p95
+target. Keep ingestion and steady-state latency as separate gates.

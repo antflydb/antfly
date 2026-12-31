@@ -213,6 +213,13 @@ const PostingReadPolicy = struct {
         };
     }
 
+    // Ordinary base reads fault in just the postings reached by scoring.
+    // The selected and adaptive experiments need the ordered reader's
+    // claims. An explicit zero still wins over both experiments.
+    fn useOrderedBase(self: @This(), linux: bool, override: ?bool) bool {
+        return linux and (override orelse (self.selected or self.adaptive));
+    }
+
     fn configure(self: @This(), directory: *vectorindex_quantized_directory.VerifiedReader, mapped: bool) void {
         directory.mapped_checksum_reads = mapped;
         directory.refill_evicted = mapped and self.refill;
@@ -234,6 +241,19 @@ const PostingReadPolicy = struct {
         }
     }
 };
+
+test "checkpoint patch window mapped base reads keep refill independent and ordered reads opt-in" {
+    const mapped: PostingReadPolicy = .{ .refill = true };
+    try std.testing.expect(!mapped.useOrderedBase(true, null));
+    try std.testing.expect(!mapped.useOrderedBase(true, false));
+    try std.testing.expect(mapped.useOrderedBase(true, true));
+    try std.testing.expect(!mapped.useOrderedBase(false, true));
+    for ([_]PostingReadPolicy{ .{ .selected = true }, .{ .adaptive = true } }) |policy| {
+        try std.testing.expect(policy.useOrderedBase(true, null));
+        try std.testing.expect(!policy.useOrderedBase(true, false));
+        try std.testing.expect(!policy.useOrderedBase(false, null));
+    }
+}
 
 test "checkpoint patch window ordered posting refill defaults on for Linux and sampling stays opt-in" {
     const perf = @import("dense_perf_experiments.zig");
@@ -19381,7 +19401,8 @@ pub const HBCIndex = struct {
             }
             if (quantized_directory) |*directory| {
                 posting_policy.configure(directory, true);
-                if (builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", true)) {
+                const ordered = @import("dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS");
+                if (posting_policy.useOrderedBase(builtin.os.tag == .linux, ordered)) {
                     // Only reserve claims for mappings that support positional reads.
                     // Optional acceleration must never fail generation open.
                     if (opened.segments[0].borrowMapping()) |mapping| {
