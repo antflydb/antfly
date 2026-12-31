@@ -21722,3 +21722,43 @@ Peak RSS of our E2B runs: 8.0 GiB at 55 tokens, 8.7 at 1k, 10.6 at 4k,
   points at its Q4_K path; not attributed.
 - The 128k maximum context was not run (16k prefill already takes 5.6
   minutes on native).
+
+## Whisper encoder on native plans, 2026-12-30
+
+The resident incremental encoder (`archRunIncrementalEncoderResident`, which
+transcription takes on every backend) ran `whisper.encoderForwardTensor`
+eagerly. Its forward is ComputeBackend ops end to end, so it now runs
+through a plan kept per input shape (`plannedWhisperEncoder`, detached back
+to the request's backend). The helper takes any backend; only native uses
+it by default, so Metal and CUDA keep the eager encoder until they are
+measured. The planned forward is one segment of 129 nodes (small: 12 SDPA
+layers, 60 linears, conv1d, GELU, fused add-norms).
+
+### Results (wolfspider M4 Max, CPU, ReleaseFast pruned `whisper` dev CLI)
+
+`whisper transcribe --backend native`, interleaved, two rounds of three
+passes (warm medians), under the wolfspider lock and the timing slot.
+whisper.cpp CPU is `whisper-cli -ng -t 10 -l en -nt` with the ggml F16
+models. Transcripts are identical between our arms and match whisper.cpp's.
+
+| Model / audio | Eager (ms) | Planned encoder (ms) | whisper.cpp CPU (ms) | whisper.cpp encode (ms) | Our / whisper.cpp RSS (MiB) |
+|---|---|---|---|---|---|
+| small / 10 s | 904.7 | 898.4 | 793.8 | 324.3 | 1,148 / 859 |
+| small / 60 s | 1,679.1 | 1,679.2 | 2,201.1 | 635.7 | 1,161 / 1,051 |
+| large-v3-turbo / 10 s | 2,556.6 | 2,575.1 | 1,997.0 | 1,407.5 | 4,846 / 1,946 |
+| large-v3-turbo / 60 s | 3,092.2 | 3,117.3 | 4,613.5 | 2,837.3 | 4,850 / 2,246 |
+
+Encoder alone (the dev CLI's `encoder_ms`, large-v3-turbo, 10 s, three
+interleaved rounds of three warm passes): eager 2,083 to 2,112 ms, planned
+2,074 to 2,144 (two rounds at 2,074 to 2,081, one at 2,133 to 2,144). Small:
+397 to 403 against 397 to 406.
+
+### Not done
+
+- One 30 s window: our encoder is slower than whisper.cpp's (small 400
+  against 324 ms, turbo 2,080 against 1,407), and turbo holds 2.5x
+  whisper.cpp's memory (F32 encoder weights against ggml's F16). The
+  encoder's time is its 12 or 32 attention layers over 1,500 frames
+  (`scaledDotProductAttention`, 252 of about 400 ms on small).
+- Metal and CUDA: the same planned encoder, measured against their eager
+  resident encoders.
