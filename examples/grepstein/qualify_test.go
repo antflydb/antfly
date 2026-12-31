@@ -834,7 +834,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
 	record := corpusRecord{ID: "pdf", Document: map[string]any{"mime_type": "application/pdf", "url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0, "original_pages": 48.0}}}
 	profile, _ := processingProfile("pdf")
-	for _, problem := range []string{"", "solid_panel", "hybrid", "rejected", "rejected_complete", "inherited_rejected", "moving_rejection", "two_bad_pages", "retryable", "changed", "bad_page", "unexpected_failure", "inherited", "inherited_changed", "inherited_partial", "inherited_late_loss"} {
+	for _, problem := range []string{"", "expired_review", "solid_panel", "hybrid", "rejected", "rejected_complete", "inherited_rejected", "moving_rejection", "two_bad_pages", "retryable", "changed", "bad_page", "unexpected_failure", "inherited", "inherited_changed", "inherited_partial", "inherited_late_loss"} {
 		t.Run(problem, func(t *testing.T) {
 			loads := 0
 			inherited := strings.HasPrefix(problem, "inherited")
@@ -843,6 +843,13 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				failed, selected = 2, 1
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if problem == "expired_review" {
+					r.URL.Path = strings.TrimPrefix(r.URL.Path, "/tables/pdf_table")
+				}
+				if problem == "expired_review" && r.URL.Query().Get("fields") == "version,metadata,mime_type,url" {
+					http.Error(w, "expired", http.StatusUnauthorized)
+					return
+				}
 				switch {
 				case r.URL.Path == "/documents/pdf":
 					json.NewEncoder(w).Encode(record.Document)
@@ -928,7 +935,18 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 			}))
 			defer srv.Close()
 			var issues []literalIssue
-			q, err := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, nil, false, corpusUnits, &issues)
+			tableURL := srv.URL
+			if problem == "expired_review" {
+				t.Setenv("GREPSTEIN_REVIEW_TABLE", "journal")
+				tableURL += "/tables/pdf_table"
+			}
+			q, err := scanRecord(t.Context(), srv.Client(), tableURL, record, profile, correctedUnits, nil, false, corpusUnits, &issues)
+			if problem == "expired_review" {
+				if !qualificationUnauthorized(err) || loads != 1 {
+					t.Fatalf("continued past expired journal access: %d artifact reads, %v", loads, err)
+				}
+				return
+			}
 			if problem == "rejected" || problem == "moving_rejection" || problem == "rejected_complete" || problem == "inherited_rejected" {
 				doc := reviewSource{URL: source, Version: digest + ":123", Mime: "application/pdf"}
 				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48

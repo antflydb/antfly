@@ -958,7 +958,14 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if issues != nil {
 		check := review
 		review = func(n int, text, reason string, proof reviewProof) error {
-			if check == nil || check(n, text, reason, proof) != nil {
+			var checkErr error
+			if check != nil {
+				checkErr = check(n, text, reason, proof)
+				if qualificationUnauthorized(checkErr) {
+					return checkErr
+				}
+			}
+			if check == nil || checkErr != nil {
 				pendingVerification++
 				if reason == "" {
 					reason = "review_state"
