@@ -3672,6 +3672,11 @@ pub const CudaCompute = struct {
     training_upload_generation: u64 = 0,
     async_i32_scalar_download: AsyncI32ScalarDownload = .{},
     temp_ids_masks: scratch_mod.DeviceScratch = .{},
+    /// `ropePerItem`'s lengths and offsets when every item has the full
+    /// length and one offset (a right-padded batch), one buffer per
+    /// (batch, length, offset), kept for the backend's life: the call then
+    /// copies nothing from the host, so a CUDA graph records it.
+    uniform_rope_params: std.AutoHashMapUnmanaged(u64, buffer_mod.DeviceBuffer) = .empty,
     // A BERT forward shares one attention mask across every transformer
     // block. Keep that mask in a dedicated scratch allocation so padded
     // device-resident encodes make one H2D upload per request rather than one
@@ -6106,6 +6111,11 @@ pub const CudaCompute = struct {
         }
         self.deferred_device_frees.deinit(self.allocator);
         self.temp_ids_masks.deinit(&self.ctx);
+        {
+            var params = self.uniform_rope_params.valueIterator();
+            while (params.next()) |buffer| _ = buffer.freeChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+            self.uniform_rope_params.deinit(self.allocator);
+        }
         self.attention_mask_scratch.deinit(&self.ctx);
         self.attention_command_scratch.deinit(&self.ctx);
         self.attention_mask_cache_host.deinit(self.allocator);
@@ -34016,6 +34026,28 @@ fn ropeScaled(ctx: *anyopaque, input: CT, scale: f32, seq_len: usize, head_dim: 
     return output.intoTensor();
 }
 
+/// The kept lengths and offsets of a uniform right-padded batch
+/// (`CudaCompute.uniform_rope_params`), uploaded the first time outside a
+/// capture. Null for any other batch, or inside a capture before the first
+/// upload.
+fn uniformRopeParams(self: *CudaCompute, lengths: []const u32, offsets: []const u32, max_seq_len: usize) !?TempBufferPair {
+    if (lengths.len == 0 or lengths.len > 4096) return null;
+    for (lengths, offsets) |length, offset| if (length != max_seq_len or offset != offsets[0]) return null;
+    const key = std.hash.Wyhash.hash(0x726f7065, std.mem.asBytes(&[_]u64{ lengths.len, max_seq_len, offsets[0] }));
+    const bytes = try checkedMul(lengths.len, @sizeOf(u32));
+    const buffer = self.uniform_rope_params.get(key) orelse made: {
+        if (try self.ctx.streamCaptureActive()) return null;
+        var device = try buffer_mod.DeviceBuffer.alloc(&self.ctx, try checkedMul(bytes, 2));
+        errdefer device.free(&self.ctx);
+        try self.uniform_rope_params.ensureUnusedCapacity(self.allocator, 1);
+        try copyFromHostTracked(self, .{ .ptr = device.ptr, .len = bytes }, std.mem.sliceAsBytes(lengths));
+        try copyFromHostTracked(self, .{ .ptr = device.ptr + bytes, .len = bytes }, std.mem.sliceAsBytes(offsets));
+        self.uniform_rope_params.putAssumeCapacity(key, device);
+        break :made device;
+    };
+    return .{ .first = .{ .ptr = buffer.ptr, .len = bytes }, .second = .{ .ptr = buffer.ptr + bytes, .len = bytes } };
+}
+
 fn ropePerItem(ctx: *anyopaque, input: CT, batch: usize, max_seq_len: usize, head_dim: usize, rope_dim: usize, theta: f32, freq_scale: f32, query_lengths: []const usize, position_offsets: []const usize, consecutive_pairs: bool) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input_tensor = tensorFromCt(input);
@@ -34037,7 +34069,8 @@ fn ropePerItem(ctx: *anyopaque, input: CT, batch: usize, max_seq_len: usize, hea
     // Both arrays remain live for the same launch. Two uploadTempU32 calls
     // would alias temp_ids_masks and the second upload would overwrite the
     // query lengths, collapsing every rotary position to zero.
-    const params_device = try uploadTempU32Pair(self, query_lengths_u32, position_offsets_u32);
+    const params_device = (try uniformRopeParams(self, query_lengths_u32, position_offsets_u32, max_seq_len)) orelse
+        try uploadTempU32Pair(self, query_lengths_u32, position_offsets_u32);
 
     var output = try OwnedF32Output.alloc(self, input_tensor.shape, input_tensor.elem_count);
     defer output.deinit();
