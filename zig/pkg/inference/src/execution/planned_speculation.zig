@@ -87,8 +87,11 @@ const activation_role: u64 = 2;
 /// batch runs its sequences), so on a backend whose wide rows compute what
 /// its single rows do, each row's logits are the planned step's. The
 /// forward writes every row's keys and values. Returns the rows' logits
-/// (`ids.len * vocab_size`), the caller's to free.
-pub fn verifyHostDrafts(plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, config: *const gpt_mod.Config, cache: *const gpt_arch.PlainKvCache, ids: []const i64, start: usize) ![]f32 {
+/// (`ids.len * vocab_size`), the caller's to free. A forward that diverged
+/// from the plan reruns up to `diverged_retries` times: it writes the same
+/// rows (a plan whose steps assume optional answers can diverge once per
+/// entry it guessed).
+pub fn verifyHostDrafts(plan: *plan_mod.PlanCompute, allocator: std.mem.Allocator, config: *const gpt_mod.Config, cache: *const gpt_arch.PlainKvCache, ids: []const i64, start: usize, diverged_retries: usize) ![]f32 {
     const rows = ids.len;
     if (rows == 0 or rows > max_rows) return error.InvalidSpeculativeK;
     var positions: [max_rows]u64 = undefined;
@@ -115,7 +118,7 @@ pub fn verifyHostDrafts(plan: *plan_mod.PlanCompute, allocator: std.mem.Allocato
         };
         plan.abandon();
         if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
-        if (failure == error.PlanDiverged and attempt == 0) continue;
+        if (failure == error.PlanDiverged and attempt < diverged_retries) continue;
         return failure;
     }
 }

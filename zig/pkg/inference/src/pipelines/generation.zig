@@ -5928,7 +5928,7 @@ pub const NativeGenerationPipeline = struct {
             try decoder.appendGenerated(state, proposal.len);
             const plain = try self.plainKvState(state, start);
             plain.drain(&self.cb);
-            const values = try planned_speculation.verifyHostDrafts(plain.plan, self.allocator, &self.gpt_config, &plain.cache, tokens[start - 1 .. start + proposal.len], start - 1);
+            const values = try planned_speculation.verifyHostDrafts(plain.plan, self.allocator, &self.gpt_config, &plain.cache, tokens[start - 1 .. start + proposal.len], start - 1, plain_kv_assumed_retries);
             break :planned .{ .logits = .{ .allocator = self.allocator, .values = values, .query_rows = proposal.len + 1, .vocabulary_size = self.gpt_config.vocab_size } };
         } else try decoder.verifyTarget(tokens, start + proposal.len, proposal.len, state, true);
         stats.rounds += 1;
@@ -17822,6 +17822,9 @@ test "prompt lookup and model verification errors restore the exact entry pages"
     const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 2, .num_kv_heads = 1, .head_dim = 4 });
     var target = NativeDecodeState.initPaged(a, &manager, pool, null);
     defer target.deinit();
+    // A native round verifies through planned steps, whose state the
+    // pipeline keeps until it ends.
+    defer pipeline.deinit();
     target.cuda_request_replay_capacity = 8;
     try std.testing.expectEqualStrings("cuda_graph_replay", pipeline.promptLookupFallback(.{ .temperature = 0 }, &target, 8, false, false).?);
     target.cuda_request_replay_capacity = null;
