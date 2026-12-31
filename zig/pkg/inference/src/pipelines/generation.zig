@@ -2322,21 +2322,23 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
 /// run as planned forwards over its paged KV views: where the backend
 /// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B
-/// and E4B text take them, the models whose planned chunks were
+/// and E4B (text and media) take them, the models whose planned chunks were
 /// measured at least as fast as their gated prefill with the same tokens
 /// (GB10, served); other models keep their prefill there until they are
 /// measured.
 pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKind, config: *const gpt_mod.Config, media: bool) bool {
     if (!traits.planned_prefill) return false;
     if (backend != .cuda) return true;
-    // Media prompts keep their CUDA prefill until the served image and audio
-    // A/B shows planned chunks no slower.
-    if (media or config.family != .gemma) return false;
+    if (config.family != .gemma) return false;
     // 26B-A4B keeps its resident prefill on CUDA: from a server's second
     // long prompt on, its planned chunks ran without frames (31,772 tokens:
     // 16.1 s against 8.7 s; plan-execution.md, "Gemma 4 26B-A4B planned
     // decode on CUDA").
     if (config.usesMoe()) return false;
+    // E2B and E4B media prompts: planned chunks give the gated prefill's text
+    // at its speed or faster (GB10, served, image and 5 s audio: E2B 112.7
+    // against 113.0 ms, E4B 133.2 against 142.3 ms to the first token).
+    _ = media;
     return config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null;
 }
 
