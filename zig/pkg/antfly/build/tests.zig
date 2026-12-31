@@ -3925,6 +3925,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "context statement issuer",
         "statement SQL corpus",
         "Cypher context footprint",
+        "agent graph description",
+        "agent rejections cover",
         "ranked generated source",
         "ranked private worker admits every selected producer",
         "context host preserves physical source identity",
