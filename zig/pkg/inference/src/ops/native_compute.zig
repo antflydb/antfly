@@ -7933,15 +7933,15 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
     return storage.raw_bytes.len + prepared_bytes + group_cache_bytes;
 }
 
-/// ARM Q4_K and Q6_K build no prepared copies: their projections read the
+/// ARM Q4_K, Q5_K and Q6_K build no prepared copies: their projections read the
 /// GGUF blocks (`KRawQ8K`). Packed experts keep theirs.
 fn kReadsGgufBlocks(storage: *const QuantizedStorage) bool {
     if (builtin.is_test and q4k_prepared_copies_for_test) return false;
     return builtin.cpu.arch == .aarch64 and storage.packed_expert == null and
-        (storage.tensor_type.eql(.{ .known = .Q4_K }) or storage.tensor_type.eql(.{ .known = .Q6_K }));
+        (storage.tensor_type.eql(.{ .known = .Q4_K }) or storage.tensor_type.eql(.{ .known = .Q5_K }) or storage.tensor_type.eql(.{ .known = .Q6_K }));
 }
 
-/// Tests of the prepared Q4_K/Q6_K programs (still the x86 route) build and
+/// Tests of the prepared Q4_K/Q5_K/Q6_K programs (still the x86 route) build and
 /// dispatch the prepared copies on ARM too.
 var q4k_prepared_copies_for_test = false;
 pub fn preparedQ4KCopiesForTest() PreparedQ4KCopiesForTest {
@@ -15053,7 +15053,7 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
     }
     // Q4_0 builds no prepared copy: it reads the GGUF blocks (`Q4_0Raw`);
     // nor does
-    // ARM Q4_K and Q6_K (`kReadsGgufBlocks`).
+    // ARM Q4_K, Q5_K and Q6_K (`kReadsGgufBlocks`).
     if (kReadsGgufBlocks(storage)) return;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return;
@@ -27276,107 +27276,120 @@ inline fn kRawQ8Bsum(x: *const [292]u8, comptime group16: usize) i32 {
     return std.mem.readInt(i16, x[260 + 2 * group16 ..][0..2], .little);
 }
 
-const Q4KRawFormat = struct {
-    const block_bytes: usize = 144;
-    const ScaleMins = struct { sc: [8]i32, m: [8]i32 };
+const Q4KRawFormat = Q4Q5KRawFormat(false);
+const Q5KRawFormat = Q4Q5KRawFormat(true);
 
-    /// The six-bit sub-block scales and minimums (llama.cpp's get_scale_min_k4).
-    inline fn scaleMins(scales: *const [12]u8) ScaleMins {
-        var out: ScaleMins = undefined;
-        inline for (0..4) |j| {
-            out.sc[j] = scales[j] & 63;
-            out.m[j] = scales[j + 4] & 63;
-        }
-        inline for (4..8) |j| {
-            out.sc[j] = @as(i32, scales[j + 4] & 0x0f) | (@as(i32, scales[j - 4] >> 6) << 4);
-            out.m[j] = @as(i32, scales[j + 4] >> 4) | (@as(i32, scales[j] >> 6) << 4);
-        }
-        return out;
-    }
+/// Q4_K (144 bytes) and Q5_K (176 bytes) share the six-bit scales and
+/// minimums and the per-block program; Q5_K adds a fifth bit per value from
+/// `qh` (bit `s` of byte `l` for value `l` of sub-block `s`), as llama.cpp's
+/// dequantize_row_q5_K.
+fn Q4Q5KRawFormat(comptime high_bit: bool) type {
+    return struct {
+        const block_bytes: usize = if (high_bit) 176 else 144;
+        const qs_offset: usize = if (high_bit) 48 else 16;
+        const ScaleMins = struct { sc: [8]i32, m: [8]i32 };
 
-    /// The 16 values of 32-value sub-block `s` starting at value `half * 16`.
-    inline fn values(block: *const [144]u8, comptime s: usize, comptime half: usize) U8x16 {
-        const qs: U8x16 = block[16 + (s / 2) * 32 + half * 16 ..][0..16].*;
-        return if (s % 2 == 0) qs & @as(U8x16, @splat(0x0f)) else qs >> @as(@Vector(16, u3), @splat(4));
-    }
-
-    inline fn bsum32(x: *const [292]u8, comptime s: usize) i32 {
-        return kRawQ8Bsum(x, 2 * s) + kRawQ8Bsum(x, 2 * s + 1);
-    }
-
-    inline fn fold(acc: f32, block: *const [144]u8, x: *const [292]u8) f32 {
-        const sm = scaleMins(block[4..16]);
-        var sumi: i32 = 0;
-        var summ: i32 = 0;
-        inline for (0..8) |s| {
-            var dot: I32x4 = @splat(0);
-            inline for (0..2) |half| dot = kRawDot16(dot, x[4 + s * 32 + half * 16 ..][0..16].*, values(block, s, half));
-            sumi += sm.sc[s] * @reduce(.Add, dot);
-            summ += sm.m[s] * bsum32(x, s);
-        }
-        const dx = readF32Le(x[0..4]);
-        const folded = @mulAdd(f32, -(dx * decodeFp16Le(block[2], block[3])), @floatFromInt(summ), acc);
-        return @mulAdd(f32, dx * decodeFp16Le(block[0], block[1]), @floatFromInt(sumi), folded);
-    }
-
-    /// One column pair's operands for one block: chunks
-    /// [c k8j..8j+8 | c+1 k8j..8j+8], scales and minimums as [c, c+1, c, c+1].
-    const Pair = struct {
-        w: [8][4]U8x16,
-        sc: [8]I32x4,
-        m: [8]I32x4,
-        d: F32x4,
-        dmin: F32x4,
-    };
-
-    fn buildPair(dst: *Pair, b0: *const [144]u8, b1: *const [144]u8) void {
-        const s0 = scaleMins(b0[4..16]);
-        const s1 = scaleMins(b1[4..16]);
-        inline for (0..8) |s| {
-            inline for (0..2) |half| {
-                const v0 = values(b0, s, half);
-                const v1 = values(b1, s, half);
-                dst.w[s][half * 2] = interleaveHalves(true, v0, v1);
-                dst.w[s][half * 2 + 1] = interleaveHalves(false, v0, v1);
+        /// The six-bit sub-block scales and minimums (llama.cpp's get_scale_min_k4).
+        inline fn scaleMins(scales: *const [12]u8) ScaleMins {
+            var out: ScaleMins = undefined;
+            inline for (0..4) |j| {
+                out.sc[j] = scales[j] & 63;
+                out.m[j] = scales[j + 4] & 63;
             }
-            dst.sc[s] = .{ s0.sc[s], s1.sc[s], s0.sc[s], s1.sc[s] };
-            dst.m[s] = .{ s0.m[s], s1.m[s], s0.m[s], s1.m[s] };
+            inline for (4..8) |j| {
+                out.sc[j] = @as(i32, scales[j + 4] & 0x0f) | (@as(i32, scales[j - 4] >> 6) << 4);
+                out.m[j] = @as(i32, scales[j + 4] >> 4) | (@as(i32, scales[j] >> 6) << 4);
+            }
+            return out;
         }
-        const d0 = decodeFp16Le(b0[0], b0[1]);
-        const d1 = decodeFp16Le(b1[0], b1[1]);
-        const m0 = decodeFp16Le(b0[2], b0[3]);
-        const m1 = decodeFp16Le(b1[2], b1[3]);
-        dst.d = .{ d0, d1, d0, d1 };
-        dst.dmin = .{ m0, m1, m0, m1 };
-    }
 
-    /// Several column pairs against one row pair's block.
-    inline fn foldPairs(comptime pairs: usize, acc: *[pairs]F32x4, ops_: *const [pairs]Pair, xb0: *const [292]u8, xb1: *const [292]u8) void {
-        var sumi: [pairs]I32x4 = @splat(@splat(0));
-        var summ: [pairs]I32x4 = @splat(@splat(0));
-        inline for (0..8) |s| {
-            const a0 = kRawRowPair(xb0, xb1, s * 32);
-            const a1 = kRawRowPair(xb0, xb1, s * 32 + 16);
-            const a = [4]U8x16{ a0[0], a0[1], a1[0], a1[1] };
-            const b0s = bsum32(xb0, s);
-            const b1s = bsum32(xb1, s);
-            const bs: I32x4 = .{ b0s, b0s, b1s, b1s };
-            inline for (0..pairs) |p| {
+        /// The 16 values of 32-value sub-block `s` starting at value `half * 16`.
+        inline fn values(block: *const [block_bytes]u8, comptime s: usize, comptime half: usize) U8x16 {
+            const qs: U8x16 = block[qs_offset + (s / 2) * 32 + half * 16 ..][0..16].*;
+            const low = if (s % 2 == 0) qs & @as(U8x16, @splat(0x0f)) else qs >> @as(@Vector(16, u3), @splat(4));
+            if (comptime !high_bit) return low;
+            const qh: U8x16 = block[16 + half * 16 ..][0..16].*;
+            return low | (((qh >> @as(@Vector(16, u3), @splat(@as(u3, s)))) & @as(U8x16, @splat(1))) << @as(@Vector(16, u3), @splat(4)));
+        }
+
+        inline fn bsum32(x: *const [292]u8, comptime s: usize) i32 {
+            return kRawQ8Bsum(x, 2 * s) + kRawQ8Bsum(x, 2 * s + 1);
+        }
+
+        inline fn fold(acc: f32, block: *const [block_bytes]u8, x: *const [292]u8) f32 {
+            const sm = scaleMins(block[4..16]);
+            var sumi: i32 = 0;
+            var summ: i32 = 0;
+            inline for (0..8) |s| {
                 var dot: I32x4 = @splat(0);
-                inline for (0..4) |k| dot = aarch64Smmla(dot, a[k], ops_[p].w[s][k]);
-                sumi[p] += ops_[p].sc[s] * dot;
-                summ[p] += ops_[p].m[s] * bs;
+                inline for (0..2) |half| dot = kRawDot16(dot, x[4 + s * 32 + half * 16 ..][0..16].*, values(block, s, half));
+                sumi += sm.sc[s] * @reduce(.Add, dot);
+                summ += sm.m[s] * bsum32(x, s);
+            }
+            const dx = readF32Le(x[0..4]);
+            const folded = @mulAdd(f32, -(dx * decodeFp16Le(block[2], block[3])), @floatFromInt(summ), acc);
+            return @mulAdd(f32, dx * decodeFp16Le(block[0], block[1]), @floatFromInt(sumi), folded);
+        }
+
+        /// One column pair's operands for one block: chunks
+        /// [c k8j..8j+8 | c+1 k8j..8j+8], scales and minimums as [c, c+1, c, c+1].
+        const Pair = struct {
+            w: [8][4]U8x16,
+            sc: [8]I32x4,
+            m: [8]I32x4,
+            d: F32x4,
+            dmin: F32x4,
+        };
+
+        fn buildPair(dst: *Pair, b0: *const [block_bytes]u8, b1: *const [block_bytes]u8) void {
+            const s0 = scaleMins(b0[4..16]);
+            const s1 = scaleMins(b1[4..16]);
+            inline for (0..8) |s| {
+                inline for (0..2) |half| {
+                    const v0 = values(b0, s, half);
+                    const v1 = values(b1, s, half);
+                    dst.w[s][half * 2] = interleaveHalves(true, v0, v1);
+                    dst.w[s][half * 2 + 1] = interleaveHalves(false, v0, v1);
+                }
+                dst.sc[s] = .{ s0.sc[s], s1.sc[s], s0.sc[s], s1.sc[s] };
+                dst.m[s] = .{ s0.m[s], s1.m[s], s0.m[s], s1.m[s] };
+            }
+            const d0 = decodeFp16Le(b0[0], b0[1]);
+            const d1 = decodeFp16Le(b1[0], b1[1]);
+            const m0 = decodeFp16Le(b0[2], b0[3]);
+            const m1 = decodeFp16Le(b1[2], b1[3]);
+            dst.d = .{ d0, d1, d0, d1 };
+            dst.dmin = .{ m0, m1, m0, m1 };
+        }
+
+        /// Several column pairs against one row pair's block.
+        inline fn foldPairs(comptime pairs: usize, acc: *[pairs]F32x4, ops_: *const [pairs]Pair, xb0: *const [292]u8, xb1: *const [292]u8) void {
+            var sumi: [pairs]I32x4 = @splat(@splat(0));
+            var summ: [pairs]I32x4 = @splat(@splat(0));
+            inline for (0..8) |s| {
+                const a0 = kRawRowPair(xb0, xb1, s * 32);
+                const a1 = kRawRowPair(xb0, xb1, s * 32 + 16);
+                const a = [4]U8x16{ a0[0], a0[1], a1[0], a1[1] };
+                const b0s = bsum32(xb0, s);
+                const b1s = bsum32(xb1, s);
+                const bs: I32x4 = .{ b0s, b0s, b1s, b1s };
+                inline for (0..pairs) |p| {
+                    var dot: I32x4 = @splat(0);
+                    inline for (0..4) |k| dot = aarch64Smmla(dot, a[k], ops_[p].w[s][k]);
+                    sumi[p] += ops_[p].sc[s] * dot;
+                    summ[p] += ops_[p].m[s] * bs;
+                }
+            }
+            const dx0 = readF32Le(xb0[0..4]);
+            const dx1 = readF32Le(xb1[0..4]);
+            const dx: F32x4 = .{ dx0, dx0, dx1, dx1 };
+            inline for (0..pairs) |p| {
+                const folded = @mulAdd(F32x4, -(dx * ops_[p].dmin), @floatFromInt(summ[p]), acc[p]);
+                acc[p] = @mulAdd(F32x4, dx * ops_[p].d, @floatFromInt(sumi[p]), folded);
             }
         }
-        const dx0 = readF32Le(xb0[0..4]);
-        const dx1 = readF32Le(xb1[0..4]);
-        const dx: F32x4 = .{ dx0, dx0, dx1, dx1 };
-        inline for (0..pairs) |p| {
-            const folded = @mulAdd(F32x4, -(dx * ops_[p].dmin), @floatFromInt(summ[p]), acc[p]);
-            acc[p] = @mulAdd(F32x4, dx * ops_[p].d, @floatFromInt(sumi[p]), folded);
-        }
-    }
-};
+    };
+}
 
 const Q6KRawFormat = struct {
     const block_bytes: usize = 210;
@@ -27600,12 +27613,12 @@ fn linearNoBiasQ6KRawQ8KActivation(allocator: std.mem.Allocator, io: ?std.Io, in
     return linearNoBiasKRawQ8KActivation(Q6KRawFormat, allocator, io, input, raws, outputs, rows, in_dim, out_dim, activation_workspace);
 }
 
-/// ARM Q4_K and Q6_K projections read the GGUF blocks: any row count, no
+/// ARM Q4_K, Q5_K and Q6_K projections read the GGUF blocks: any row count, no
 /// packed experts, the automatic activation policy.
 fn useKRawQ8K(storage: *const QuantizedStorage, policy: QuantizedActivationPolicy, rows: usize, in_dim: usize, out_dim: usize) bool {
     if (policy != .automatic or !kReadsGgufBlocks(storage)) return false;
     if (storage.shape.len != 2 or storage.shape[0] != out_dim or storage.shape[1] != in_dim) return false;
-    const block_bytes: usize = if (storage.tensor_type.eql(.{ .known = .Q4_K })) Q4KRawFormat.block_bytes else Q6KRawFormat.block_bytes;
+    const block_bytes: usize = if (storage.tensor_type.eql(.{ .known = .Q4_K })) Q4KRawFormat.block_bytes else if (storage.tensor_type.eql(.{ .known = .Q5_K })) Q5KRawFormat.block_bytes else Q6KRawFormat.block_bytes;
     return rows > 0 and in_dim % 256 == 0 and storage.raw_bytes.len == out_dim * (in_dim / 256) * block_bytes;
 }
 
@@ -27619,7 +27632,10 @@ fn linearNoBiasKRawQ8KRoute(allocator: std.mem.Allocator, io: ?std.Io, input: []
         @import("../execution/runtime_observation.zig").nativeDispatchFamily(@as(enum { q6_k_q8k_activation }, .q6_k_q8k_activation), .successful_return);
         return;
     }
-    try linearNoBiasQ4KRawQ8KActivation(allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace);
+    if (storages[0].tensor_type.eql(.{ .known = .Q5_K }))
+        try linearNoBiasKRawQ8KActivation(Q5KRawFormat, allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace)
+    else
+        try linearNoBiasQ4KRawQ8KActivation(allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace);
     noteNativeQuantOuterDispatch(switch (storages.len) {
         1 => .q4_q5_k_q8k_activation,
         2 => .q4_q5_k_q8k_activation_pair,
@@ -47586,15 +47602,24 @@ test "K-quant GGUF-block q8_K rows match their one-row form and llama.cpp's prod
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4b1d);
     const random = prng.random();
-    inline for (.{ gguf_tensor_types.KnownTensorType.Q4_K, gguf_tensor_types.KnownTensorType.Q6_K }) |known| {
+    inline for (.{ gguf_tensor_types.KnownTensorType.Q4_K, gguf_tensor_types.KnownTensorType.Q5_K, gguf_tensor_types.KnownTensorType.Q6_K }) |known| {
         const tt: gguf_tensor_types.TensorType = .{ .known = known };
+        const F = switch (known) {
+            .Q4_K => Q4KRawFormat,
+            .Q5_K => Q5KRawFormat,
+            else => Q6KRawFormat,
+        };
         // 1,048 columns: whole eight-column panels; 1,051: a tail.
         for ([_][2]usize{ .{ 1024, 1048 }, .{ 2048, 1051 }, .{ 3072, 64 } }) |shape| {
             const k, const n = shape;
             const weights = try a.alloc(f32, k * n);
             defer a.free(weights);
             for (weights) |*v| v.* = (random.float(f32) * 2 - 1) / 16.0;
-            const raw = if (known == .Q4_K) try quant_codec.quantizeQ4_KFromF32(a, weights) else try quant_codec.quantizeQ6_KFromF32(a, weights);
+            const raw = switch (known) {
+                .Q4_K => try quant_codec.quantizeQ4_KFromF32(a, weights),
+                .Q5_K => try quant_codec.quantizeQ5_KFromF32(a, weights),
+                else => try quant_codec.quantizeQ6_KFromF32(a, weights),
+            };
             defer a.free(raw);
             try quant_codec.dequantizeToFloat32(tt, raw, weights);
             for ([_]usize{ 2, 3, 7, 66 }) |m| {
@@ -47603,12 +47628,12 @@ test "K-quant GGUF-block q8_K rows match their one-row form and llama.cpp's prod
                 for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 89 == 7) @as(f32, 12) else 1);
                 const all = try a.alloc(f32, m * n);
                 defer a.free(all);
-                try linearNoBiasKRawQ8KActivation(if (known == .Q4_K) Q4KRawFormat else Q6KRawFormat, a, null, input, &.{raw}, &.{all}, m, k, n, null);
+                try linearNoBiasKRawQ8KActivation(F, a, null, input, &.{raw}, &.{all}, m, k, n, null);
                 if (m == 7) try expectQ8KActivationProductMatches(a, input, weights, all, m, k, n);
                 const one = try a.alloc(f32, n);
                 defer a.free(one);
                 for (0..m) |r| {
-                    try linearNoBiasKRawQ8KActivation(if (known == .Q4_K) Q4KRawFormat else Q6KRawFormat, a, null, input[r * k ..][0..k], &.{raw}, &.{one}, 1, k, n, null);
+                    try linearNoBiasKRawQ8KActivation(F, a, null, input[r * k ..][0..k], &.{raw}, &.{one}, 1, k, n, null);
                     try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(one)), @as([]const u32, @ptrCast(all[r * n ..][0..n])));
                 }
             }
@@ -60224,7 +60249,7 @@ fn quantizedSingleRecipeForGeometry(self: *NativeCompute, tensor: CT, descriptor
     const blocks = @as(usize, linear.in_dim) / (if (q8) @as(usize, 32) else 256);
     const raw = gguf_tensor_types.byteLen(storage.tensor_type, &.{ linear.out_dim, linear.in_dim }) orelse return null;
     if (storage.raw_bytes.len != raw) return null;
-    // ARM Q4_K and Q6_K read their GGUF blocks through the ordinary dispatch.
+    // ARM Q4_K, Q5_K and Q6_K read their GGUF blocks through the ordinary dispatch.
     if (useKRawQ8K(storage, self.quantized_activation_policy, linear.rows, linear.in_dim, linear.out_dim)) return null;
     const row_major = storage.preparedBytes(.row_major_blocks) orelse return null;
     if (q8) {
