@@ -34,6 +34,7 @@ import requests
 from replication_matrix import (
     CATALOG_CAPABILITY_FIELDS,
     CATALOG_DISPATCH,
+    MANAGED_ENROLLMENT,
     publish_report,
 )
 
@@ -277,14 +278,22 @@ class Recorder:
         # Scaling fixtures start both roles from one backend setting.
         data_backend = cluster.backend if scaling else cluster.data_backend
         backend = f"{cluster.backend}/{data_backend}"
-        # Preserve the other fixture IDs. Two workloads with different
-        # durability options must not qualify as the same scenario.
-        scenario = re.sub(
-            r"(?<=[\[-])" + re.escape(cluster.backend) + r"(?=[\]-])",
-            "{engine}",
-            item.nodeid,
-            count=1,
-        )
+        # Managed enrollment keeps the unsuffixed Raft IDs used by the
+        # transport runner. Only the full QuePaxa deployment has this suffix.
+        # Preserve the cipher, checkpoint mode and every other fixture ID.
+        if (
+            backend == "quepaxa/quepaxa"
+            and item.nodeid.startswith(f"{MANAGED_ENROLLMENT}[")
+            and item.nodeid.endswith("-quepaxa-host]")
+        ):
+            scenario = item.nodeid.removesuffix("-quepaxa-host]") + "]"
+        else:
+            scenario = re.sub(
+                r"(?<=[\[-])" + re.escape(cluster.backend) + r"(?=[\]-])",
+                "{engine}",
+                item.nodeid,
+                count=1,
+            )
 
         def current_binaries():
             return tuple(

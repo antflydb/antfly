@@ -88,10 +88,8 @@ _DROP_REPLY = (
     + "test_lost_drop_reply_cannot_retire_a_same_name_successor[drop_reply-{engine}]"
 )
 _INTEGRITY = "test_relational_integrity_recovery.py::"
-_MANAGED_HANDOFF = (
-    "test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect"
-    "[relational-handoff-{engine}]"
-)
+MANAGED_ENROLLMENT = "test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect"
+_MANAGED_HANDOFF = MANAGED_ENROLLMENT + "[relational-handoff-{engine}]"
 _ABORT_REPLY = _DISCOVERY + "test_dag_abort_recovers_lost_metadata_reply"
 _BATCH = f"POST {_TABLE}/batch"
 
