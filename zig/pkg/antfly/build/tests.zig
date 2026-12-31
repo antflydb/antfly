@@ -285,6 +285,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "posting vector WAL",
             "encrypted vector WAL idle publication",
             "encrypted vector WAL rollover",
+            "vector block reuse binds retained readers",
             "backup rotates only oversized vector WALs",
             "vector block rebuild fence survives encrypted",
             "vector block startup recognizes only its own unpublished files",

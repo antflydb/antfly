@@ -107,6 +107,7 @@ STORAGE_TESTS = (
     "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers",
     "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry",
     "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls",
+    "vector block reuse binds retained readers staged blocks and WAL to the storage owner",
 )
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.

@@ -6438,6 +6438,7 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers",
             "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry",
             "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls",
+            "vector block reuse binds retained readers staged blocks and WAL to the storage owner",
             "antfly-storage-hot-standby-test",
             "antfly-api-ranked-cohort-test",
             "statement hybrid scale authenticates 4096 placements across a cold checkpoint",
@@ -13966,6 +13967,7 @@ class StorageKeyPolicy(unittest.TestCase):
                 "protected_posting_segment": ["derive"],
                 "protected_text_segment": ["directorySegmentProtection"],
                 "rewrite_tail_spool": ["receiveScoped"],
+                "vector_block_store": ["readerOwner"],
             },
             "hbcCompatibility": {
                 "hbc_adapter": ["openWithLsmOptions"],
