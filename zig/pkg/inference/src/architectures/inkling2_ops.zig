@@ -721,6 +721,22 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, arena: std
 const Group = kv.Group;
 
 /// One sequence's KV pages, histories and residual stack.
+/// Zeroed BF16 tensors for a sequence: views of one zeroed allocation where
+/// the backend has one (`parent`), else each its own (`zerosBf16`).
+const SharedZeros = struct {
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    parent: ?CT = null,
+    offset: usize = 0,
+
+    fn take(self: *SharedZeros, rows: usize, cols: usize) !CT {
+        const parent = self.parent orelse return zerosBf16(self.cb, self.allocator, rows, cols);
+        const view = (try self.cb.elementView(&.{ .tensor = parent, .first = self.offset, .rows = @intCast(rows), .cols = @intCast(cols) })) orelse return error.UnsupportedOperation;
+        self.offset += rows * cols;
+        return view;
+    }
+};
+
 pub const Sequence = struct {
     allocator: std.mem.Allocator,
     config: kv.BankConfig,
@@ -769,6 +785,9 @@ pub const Sequence = struct {
     token_rows: CT,
     /// The last upload, kept until the next step's so its copy completes.
     token_upload: ?CT = null,
+    /// The one zeroed allocation the planes, histories, blocks and windows
+    /// above view, where the backend fills zeros on the device (`initAppend`).
+    zero_parent: ?CT = null,
 
     /// Device bytes `initAppend` allocates for these sizes: the KV planes,
     /// histories, stack, prelude, bank and token rows, and for several-row
@@ -846,25 +865,35 @@ pub const Sequence = struct {
         var made: std.ArrayList(CT) = .empty;
         defer made.deinit(allocator);
         errdefer for (made.items) |t| cb.free(t);
+        // Every zeroed tensor below is a view of one zeroed allocation where
+        // the backend fills zeros on the device: one allocation a request
+        // instead of about six hundred, the larger of which missed the
+        // allocation cache (the KV planes: 0.5 to 30 ms a served request).
+        const total_elements = (try deviceBytes(text, max_tokens, max_rows, max_append_rows)) / 2;
+        var shared: SharedZeros = .{ .cb = cb, .allocator = allocator };
+        if (cb.vtable.zerosBf16 != null) {
+            shared.parent = (try cb.zerosBf16(std.math.cast(u32, total_elements) orelse return error.InvalidInkling2Context, 1)) orelse null;
+            if (shared.parent) |parent| try made.append(allocator, parent);
+        }
         for (&self.planes, [_]Group{ .full, .sliding }) |*group_planes, group| {
             const rows = try config.layout.pageCapacity(group) * page_tokens;
             group_planes.* = try allocator.alloc([2]CT, config.slots(group));
             for (group_planes.*) |*pair| for (pair) |*plane| {
-                plane.* = try zerosBf16(cb, allocator, rows, kv_width);
+                plane.* = try shared.take(rows, kv_width);
                 try made.append(allocator, plane.*);
             };
         }
         for (&self.histories) |*kinds| for (kinds, [_]usize{ kv_width, kv_width, hidden, hidden }) |*history, cols| {
-            history.* = try zerosBf16(cb, allocator, 3, cols);
+            history.* = try shared.take(3, cols);
             try made.append(allocator, history.*);
         };
-        self.stack = try zerosBf16(cb, allocator, block_slots * block_rows, hidden);
+        self.stack = try shared.take(block_slots * block_rows, hidden);
         try made.append(allocator, self.stack);
-        self.prelude = try zerosBf16(cb, allocator, block_rows, hidden);
+        self.prelude = try shared.take(block_rows, hidden);
         try made.append(allocator, self.prelude);
-        self.bank = try zerosBf16(cb, allocator, 2 * block_rows, hidden);
+        self.bank = try shared.take(2 * block_rows, hidden);
         try made.append(allocator, self.bank);
-        self.token_rows = try zerosBf16(cb, allocator, block_rows, hidden);
+        self.token_rows = try shared.take(block_rows, hidden);
         try made.append(allocator, self.token_rows);
         self.token_upload = null;
         self.windows = @splat(@splat(@splat(null)));
@@ -872,15 +901,15 @@ pub const Sequence = struct {
         self.attention_rows = null;
         self.lane_rows = .{ null, null };
         if (max_rows > 1) {
-            self.attention_rows = try zerosBf16(cb, allocator, max_rows, @as(usize, text.num_attention_heads) * text.head_dim);
+            self.attention_rows = try shared.take(max_rows, @as(usize, text.num_attention_heads) * text.head_dim);
             try made.append(allocator, self.attention_rows.?);
             for (&self.lane_rows) |*rows| {
-                rows.* = try zerosBf16(cb, allocator, max_rows, hidden);
+                rows.* = try shared.take(max_rows, hidden);
                 try made.append(allocator, rows.*.?);
             }
         }
         if (max_rows > 1) for (&self.windows) |*side| for (side) |*kinds| for (kinds, [_]usize{ kv_width, kv_width, hidden, hidden }) |*window, cols| {
-            window.* = try zerosBf16(cb, allocator, 3 + @as(usize, max_rows), cols);
+            window.* = try shared.take(3 + @as(usize, max_rows), cols);
             try made.append(allocator, window.*.?);
         };
         // Both page tables are made here, outside any forward: a table made
@@ -888,6 +917,8 @@ pub const Sequence = struct {
         // device arena (on CUDA every allocation of an open forward is
         // planned, whichever backend handle asks), which later forwards
         // reused while the sequence still read its page ids there.
+        if (shared.parent != null and shared.offset != total_elements) return error.InvalidInkling2Context;
+        self.zero_parent = shared.parent;
         const table_capacity = try config.layout.pageCapacity(.full);
         {
             const zeros = try allocator.alloc(i32, table_capacity);
@@ -915,6 +946,7 @@ pub const Sequence = struct {
         cb.free(self.token_rows);
         if (self.token_upload) |t| cb.free(t);
         for (self.lane_rows) |maybe| if (maybe) |t| cb.free(t);
+        if (self.zero_parent) |t| cb.free(t);
         for (&self.page_tables, &self.page_ids) |table, *ids| {
             if (table) |t| cb.free(t);
             ids.deinit(self.allocator);
