@@ -51106,7 +51106,7 @@ pub const DB = struct {
             try ensureSnapshotActive(options.cancellation);
             return;
         }
-        if (options.cancellation.ptr != null and options.follow_new_targets) {
+        if (options.cancellation.ptr != null and options.follow_new_targets and options.no_progress_timeout_ns == 0) {
             return try self.runDerivedUntilWithVisibilityWait(sequence, .{
                 .cancellation = options.cancellation,
             });
@@ -51125,13 +51125,16 @@ pub const DB = struct {
             // checkpoint so the guard interrupts the wait it is meant to
             // bound; a transient interrupt (the stuck record cleared between
             // firing and re-check) resumes waiting.
-            var guard = TargetAdvanceStallGuard{ .db = self, .timeout_ns = options.no_progress_timeout_ns };
+            var guard = TargetAdvanceStallGuard{ .db = self, .timeout_ns = options.no_progress_timeout_ns, .cancellation = options.cancellation };
             while (true) {
                 const outcome = self.executor.waitForAllWithVisibilityWait(sequence, .{
                     .cancellation = guard.token(),
                 });
                 outcome catch |err| switch (err) {
                     error.EnrichmentWaitCanceled => {
+                        // The wait erases the reason for its interruption. Never
+                        // retry a caller cancellation as a transient stall.
+                        if (guard.caller_interrupted.load(.acquire)) return error.Canceled;
                         try self.checkTargetAdvanceNoProgress(options.no_progress_timeout_ns);
                         continue;
                     },
@@ -51153,6 +51156,8 @@ pub const DB = struct {
     const TargetAdvanceStallGuard = struct {
         db: *DB,
         timeout_ns: u64,
+        cancellation: types.CancellationToken = .none,
+        caller_interrupted: @import("antfly_platform").atomic.Value(bool) = .init(false),
         last_check_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
         const recheck_interval_ns: u64 = 250 * std.time.ns_per_ms;
@@ -51163,6 +51168,10 @@ pub const DB = struct {
 
         fn check(ptr: *const anyopaque) anyerror!void {
             const self: *TargetAdvanceStallGuard = @ptrCast(@alignCast(@constCast(ptr)));
+            self.cancellation.check() catch |err| {
+                self.caller_interrupted.store(true, .release);
+                return err;
+            };
             const now_ns = monotonicTimeNs();
             if (now_ns -| self.last_check_ns.load(.monotonic) < recheck_interval_ns) return;
             self.last_check_ns.store(now_ns, .monotonic);
@@ -51357,20 +51366,21 @@ pub const DB = struct {
     /// execution instead changed observable enrichment-worker ownership
     /// behavior (see the `TestLiteHostedPauseResumeGeneratedEnrichment`
     /// regression this scoping fixes).
-    fn runEnrichmentUntilForDrainUnbounded(self: *DB, sequence: u64) !void {
+    fn runEnrichmentUntilForDrainUnbounded(self: *DB, sequence: u64, cancellation: types.CancellationToken) !void {
         if (sequence == 0) return;
         const runtime = self.enrichment_runtime orelse return;
         runtime.notifySequence(sequence);
-        try runtime.catchUpUntilForDrain(sequence);
+        try runtime.catchUpUntilForDrainWithCancellation(sequence, cancellation);
     }
 
     fn runEnrichmentUntilForDrain(self: *DB, sequence: u64, options: ReplayDrainOptions) !void {
         while (true) {
+            if (options.unbounded_enrichment_wait) try options.cancellation.check();
             if (options.restore_cancel) |check| if (check.requested()) return error.Canceled;
             const outcome = if (!options.follow_new_targets)
                 self.runEnrichmentUntilWithVisibilityDeadline(sequence, options.cancellation, options.deadline_ns)
-            else if (options.unbounded_enrichment_wait and options.cancellation.ptr == null)
-                self.runEnrichmentUntilForDrainUnbounded(sequence)
+            else if (options.unbounded_enrichment_wait)
+                self.runEnrichmentUntilForDrainUnbounded(sequence, options.cancellation)
             else
                 self.runEnrichmentUntilWithCancellation(sequence, options.cancellation);
             outcome catch |err| switch (err) {
@@ -53712,10 +53722,22 @@ pub const DB = struct {
         return self.runUntilIdleWithGroupSourceState(self.borrowed_group_source_state orelse &self.group_source_owner.state);
     }
 
+    /// Preserve explicit foreground replay, enrichment retries and journal
+    /// retirement while honoring the owner's budget for every drain pass.
+    pub fn runUntilIdleWithCancellation(self: *DB, cancellation: types.CancellationToken) !void {
+        try cancellation.check();
+        if (comptime storage_engine.enabled) return storage_engine.call("runUntilIdleWithCancellation", .{ self, cancellation });
+        return self.runUntilIdleControlled(self.borrowed_group_source_state orelse &self.group_source_owner.state, cancellation);
+    }
+
     /// A connection's explicit drain borrows the same cursor/lease identity as
     /// its background turns, rather than competing with an owner it has paused.
     pub fn runUntilIdleWithGroupSourceState(self: *DB, state: *GroupSourceMaintenanceState) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("runUntilIdleWithGroupSourceState", .{ self, state });
+        return self.runUntilIdleControlled(state, .none);
+    }
+
+    fn runUntilIdleControlled(self: *DB, state: *GroupSourceMaintenanceState, cancellation: types.CancellationToken) !void {
         const started_ns = platform_time.monotonicNs();
         const before = self.enrichmentThroughputSnapshot();
         defer self.logRunUntilIdleSummary(started_ns, before);
@@ -53724,7 +53746,14 @@ pub const DB = struct {
             .unbounded_enrichment_wait = true,
             .no_progress_timeout_ns = self.run_until_idle_no_progress_timeout_ns,
             .group_source_state = state,
+            .cancellation = cancellation,
         }) catch |err| {
+            // Visibility waits can map the caller's deadline to cancellation.
+            // Keep the original deadline visible to the command owner.
+            switch (err) {
+                error.Canceled, error.Cancelled, error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout, error.CatchUpDeadlineExceeded => try cancellation.check(),
+                else => {},
+            }
             // Embedded callers only see the mapped C ABI code (most of these
             // collapse to ANTFLY_INTERNAL), so name the error here where the
             // process log is the only diagnostic left.
@@ -53734,7 +53763,7 @@ pub const DB = struct {
             });
             return err;
         };
-        try self.drainReplayJournalRetirementToCompletion();
+        try self.drainReplayJournalRetirementToCompletion(cancellation);
     }
 
     /// WS5: an explicit drain must not return with avoidable retirement debt
@@ -53751,8 +53780,9 @@ pub const DB = struct {
     /// helpers (`runBackgroundMaintenanceWithCancellation` and friends),
     /// which stay bounded and rely on the independent-maintenance worker's
     /// own `.replay_retirement` slice instead.
-    fn drainReplayJournalRetirementToCompletion(self: *DB) !void {
+    fn drainReplayJournalRetirementToCompletion(self: *DB, cancellation: types.CancellationToken) !void {
         while (true) {
+            try cancellation.check();
             const more = self.advanceReplayJournalRetirement() catch |err| switch (err) {
                 error.NotLeader, error.ReadOnly => return,
                 else => return err,
@@ -60299,14 +60329,21 @@ pub const DB = struct {
     }
 
     pub fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace, source_sha256: ?[32]u8) !void {
-        if (comptime storage_engine.enabled) return storage_engine.call("importEncryptedPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, keyring_path, max_wire, max_plain, target_identity, source_sha256 });
+        return self.importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation(alloc, io, file, keyring_path, max_wire, max_plain, target_identity, source_sha256, .none);
+    }
+
+    pub fn importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace, source_sha256: ?[32]u8, cancellation: types.CancellationToken) !void {
+        try cancellation.check();
+        if (comptime storage_engine.enabled) return storage_engine.call("importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation", .{ self, alloc, io, file, keyring_path, max_wire, max_plain, target_identity, source_sha256, cancellation });
         var source = @import("../../common/backup_files.zig").openIndexed(alloc, io, file, keyring_path, max_wire, max_plain, .{ .portable_import = .{
             .expected = if (source_sha256) |pin| .{ .size_bytes = (try file.stat(io)).size, .sha256 = pin } else null,
+            .cancellation = cancellation,
         } }) catch |err| switch (err) {
             error.BackupArtifactIntegrityMismatch => return error.SourceFileChanged,
             else => return err,
         };
         defer source.deinit();
+        try cancellation.check();
         var companion_arena = std.heap.ArenaAllocator.init(alloc);
         defer companion_arena.deinit();
         const context_producers = if (source.manifest.bytes.len != 0) names: {
@@ -60318,7 +60355,7 @@ pub const DB = struct {
             break :names try @import("../../system_catalog/index_metadata.zig").contextProducerNamesFromIndexesJson(companion_arena.allocator(), companion.indexes_json);
         } else &.{};
         var reader = @import("../backup_codec.zig").FileReader.initEncrypted(&source);
-        try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, .none, &reader, context_producers);
+        try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, cancellation, &reader, context_producers);
         try source.checkUnchanged();
     }
 
@@ -60329,9 +60366,11 @@ pub const DB = struct {
 
     fn importPortableLogicalSourceFile(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, target_identity: doc_identity.Namespace, cohort: ?portable_backup.CohortProof, cancellation: types.CancellationToken, reader: ?*@import("../backup_codec.zig").FileReader, context_producers: []const []const u8) !void {
         if (self.open_mode == .status_only or self.open_mode == .query_readonly) return error.UnsupportedOperation;
+        try cancellation.check();
 
         lockApply(self);
         defer self.core.unlockApply();
+        try cancellation.check();
         if (!(try self.portableImportTargetEmptyLocked(alloc))) return error.LiteImportTargetNotEmpty;
         const opts: portable_backup.ImportOptions = .{
             .cohort = cohort,
@@ -60345,7 +60384,9 @@ pub const DB = struct {
         if (reader) |source| {
             try portable_backup.importUnpublishedPortableReader(alloc, self.core.store, source, opts);
         } else try portable_backup.importPortableFileWithOptions(alloc, self.core.store, io, file, file_size, opts);
+        try cancellation.check();
         try self.finishPortableImportLocked(alloc, target_identity, cohort);
+        try cancellation.check();
     }
 
     /// Atomically adopts a prepared portable generation into a pristine live
@@ -124977,6 +125018,15 @@ test "runUntilIdle stall guard checkpoint fires on a stuck index and stays quiet
     // Under the recheck throttle the checkpoint stays quiet even while stuck.
     guard.last_check_ns.store(monotonicTimeNs(), .monotonic);
     try token.check();
+
+    // A command interruption must wake even a throttled wait and must not
+    // be retried as a transient stuck-index notification.
+    var cancelled = std.atomic.Value(bool).init(true);
+    guard.cancellation = .fromAtomic(&cancelled);
+    try std.testing.expectError(error.Canceled, token.check());
+    try std.testing.expect(guard.caller_interrupted.load(.acquire));
+    try std.testing.expectError(error.Canceled, db.runUntilIdleWithCancellation(guard.cancellation));
+    cancelled.store(false, .release);
 
     // Stuck record cleared: the guard goes quiet again (a transient interrupt
     // resumes the wait).

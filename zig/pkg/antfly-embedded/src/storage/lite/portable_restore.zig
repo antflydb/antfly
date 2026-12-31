@@ -18,6 +18,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform_time = @import("antfly_platform").time;
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 pub const max_afb_file_bytes: usize = 16 * 1024 * 1024 * 1024;
 
@@ -102,6 +103,11 @@ pub fn isImportTargetEmpty(allocator: Allocator, db: *db_mod.DB) !bool {
 }
 
 pub fn finalizeRestoredLiteDb(allocator: Allocator, db: *db_mod.DB) !void {
+    return finalizeRestoredLiteDbControlled(allocator, db, .none);
+}
+
+pub fn finalizeRestoredLiteDbControlled(allocator: Allocator, db: *db_mod.DB, cancellation: CancellationToken) !void {
+    try cancellation.check();
     var profile = RestoreWorkProfile.init();
     // A live owner can quarantine an index and keep serving other work.
     // A private restore must never publish that partial catalog, even if a
@@ -109,22 +115,29 @@ pub fn finalizeRestoredLiteDb(allocator: Allocator, db: *db_mod.DB) !void {
     if (db.core.index_manager.hasLoadFailures()) return error.RestoreIndexLoadIncomplete;
     _ = try db.rebuildDenseIndexesForTargetCoverage(allocator);
     profile.mark(db, "rebuildDenseIndexesForTargetCoverage");
+    try cancellation.check();
     _ = try db.rebuildSparseIndexesForTargetCoverage(allocator);
     profile.mark(db, "rebuildSparseIndexesForTargetCoverage");
+    try cancellation.check();
     try db.rebuildGraphIndexesForTargetCoverage(allocator);
     profile.mark(db, "rebuildGraphIndexesForTargetCoverage");
+    try cancellation.check();
     _ = try db.replayGeneratedEnrichmentsFromStoredDocs(allocator);
     profile.mark(db, "replayGeneratedEnrichmentsFromStoredDocs");
     {
         defer profile.mark(db, "runUntilIdle");
-        try db.runUntilIdle();
+        try db.runUntilIdleWithCancellation(cancellation);
     }
+    try cancellation.check();
     if (db.core.index_manager.hasLoadFailures() or db.core.index_manager.hasRepairUnavailableIndexes() or
         try db.hasPendingIndexRepairIntents(allocator)) return error.RestoreIndexLoadIncomplete;
+    try cancellation.check();
     try db.sync(true);
     profile.mark(db, "sync");
+    try cancellation.check();
     try db.syncIndexes(true);
     profile.mark(db, "syncIndexes");
+    try cancellation.check();
 }
 
 /// Populates a disposable Lite generation. All archive writes are bounded by
@@ -144,15 +157,27 @@ pub fn populateUnpublishedLiteDbFromPortableFile(
     file: std.Io.File,
     file_size: u64,
 ) !void {
+    return populateUnpublishedLiteDbFromPortableFileControlled(allocator, db, io, file, file_size, .none);
+}
+
+pub fn populateUnpublishedLiteDbFromPortableFileControlled(
+    allocator: Allocator,
+    db: *db_mod.DB,
+    io: std.Io,
+    file: std.Io.File,
+    file_size: u64,
+    cancellation: CancellationToken,
+) !void {
+    try cancellation.check();
     try db.importPortableFileIntoUnpublishedEmpty(
         allocator,
         io,
         file,
         file_size,
         connection.embeddedRootIdentity(),
-        .none,
+        cancellation,
     );
-    try finalizeRestoredLiteDb(allocator, db);
+    try finalizeRestoredLiteDbControlled(allocator, db, cancellation);
 }
 
 /// Builds and finalizes a complete sibling generation, then atomically adopts

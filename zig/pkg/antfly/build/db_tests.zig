@@ -783,6 +783,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "whole OCR recovery attributes the accepted bytes of each crop",
         "db dense index consuming a chunk-then-embed source via plural sources config converges its target counter",
         "runUntilIdle no-progress guard fails fast with a named stuck-index diagnostic",
+        "runUntilIdle stall guard checkpoint fires on a stuck index and stays quiet otherwise",
         "target advance stuck tracking records first-seen time and clears on success",
         "db durable replay notification",
         "WS5 hosted replay retirement is leader-gated: the leader bounds the journal, a non-leader never retires",

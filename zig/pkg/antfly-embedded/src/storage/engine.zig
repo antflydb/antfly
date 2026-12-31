@@ -211,7 +211,7 @@ pub const VTable = struct {
     beginRestoreStaging: *const fn (self: *DB, alloc: std.mem.Allocator, scope: @import("db/restore_staging.zig").Scope) Outcome(void),
     finishRestoreStaging: *const fn (self: *DB, alloc: std.mem.Allocator, scope: @import("db/restore_staging.zig").Digest, phase: @import("db/restore_staging.zig").Phase) Outcome(@import("db/restore_staging.zig").Digest),
     importPortableRestoreFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, options: PortableRestoreImportOptions) Outcome(void),
-    importEncryptedPortableFileIntoUnpublishedEmpty: *const fn (*DB, Allocator, native.IoBorrow, std.Io.File, []const u8, u64, u64, @import("db/doc_identity.zig").Namespace, ?[32]u8) Outcome(void),
+    importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation: *const fn (*DB, Allocator, native.IoBorrow, std.Io.File, []const u8, u64, u64, @import("db/doc_identity.zig").Namespace, ?[32]u8, types.CancellationToken) Outcome(void),
     importPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace, cancellation: types.CancellationToken) Outcome(void),
     importCohortPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) Outcome(void),
     openRelationalReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
@@ -489,6 +489,7 @@ pub const VTable = struct {
     enrichmentResumeFrom: *const fn (self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64, target_sequence: u64) Outcome(void),
     enrichmentWaitForAppliedWithVisibilityDeadline: *const fn (self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64, cancellation: types.CancellationToken, deadline_ns: ?u64) Outcome(void),
     enrichmentCatchUpUntil: *const fn (self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64) Outcome(void),
+    enrichmentCatchUpUntilForDrainWithCancellation: *const fn (self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64, cancellation: types.CancellationToken) Outcome(void),
     enrichmentCatchUpUntilWithVisibilityDeadline: *const fn (self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64, cancellation: types.CancellationToken, deadline_ns: ?u64) Outcome(void),
     applyDerivedBatchToIndexAsync: *const fn (*@import("db/execution_resources.zig").AsyncContext, @import("db/derived/derived_types.zig").DerivedBatch, @import("db/catalog/index_manager.zig").ManagedIndexRef, @import("db/derived/derived_executor.zig").CatchUpSessionToken) Outcome(bool),
     createDetachedEnrichmentRuntime: *const fn (self: *DB, enrichment_cfg: *@import("db/enrichment/enrichment_runtime.zig").Config) Outcome(?DB.DetachedEnrichmentRuntime),
@@ -605,6 +606,7 @@ pub const VTable = struct {
     addIndex: *const fn (*DB, types.IndexConfig) Outcome(void),
     deleteIndex: *const fn (*DB, []const u8) Outcome(bool),
     runUntilIdle: *const fn (*DB) Outcome(void),
+    runUntilIdleWithCancellation: *const fn (*DB, types.CancellationToken) Outcome(void),
     runUntilIdleWithGroupSourceState: *const fn (*DB, *DB.GroupSourceMaintenanceState) Outcome(void),
     runUntilIdleWithoutWaitingForEnrichmentRetriesWithCancellation: *const fn (*DB, types.CancellationToken) Outcome(void),
     finishBackgroundGraphReplacement: *const fn (*DB, []const u8, u64) Outcome(bool),
@@ -728,7 +730,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 112 carries the caller cancellation token through portable staging.
 /// Version 113 admits per-page primary end checks and metered hydration.
 /// A retained index choice carries its authorized names and order requirement.
-pub const descriptor_version: u32 = 113;
+/// Version 114 carries cancellation through encrypted portable imports and full replay drains.
+pub const descriptor_version: u32 = 114;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

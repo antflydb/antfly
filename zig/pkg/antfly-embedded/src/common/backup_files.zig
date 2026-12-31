@@ -1589,7 +1589,11 @@ test "encrypted backup stream cleanup leaves an unrelated file at a replaced sta
 
 pub const IndexedUse = union(enum) {
     /// Acquire and own the shared lock. Descriptor-only imports have no path.
-    portable_import: struct { path: ?[]const u8 = null, expected: ?codec.IndexedFile.CiphertextIdentity = null },
+    portable_import: struct {
+        path: ?[]const u8 = null,
+        expected: ?codec.IndexedFile.CiphertextIdentity = null,
+        cancellation: Publication.CancellationToken = .none,
+    },
     /// The caller holds the shared lock through deinit.
     restore_locked: struct { path: []const u8, expected: ?codec.IndexedFile.CiphertextIdentity },
     inspect_locked: struct { path: []const u8, cancellation: @import("antfly_cancellation").CancellationToken },
@@ -1607,7 +1611,7 @@ pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path
     }, key);
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key };
     var view = switch (use) {
-        .portable_import => |options| try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain, options.expected),
+        .portable_import => |options| try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain, options.expected, options.cancellation),
         .restore_locked => |options| try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, .none, options.expected),
         .inspect_locked => |options| try codec.IndexedFile.initForKeyInspection(alloc, io, file, ring.provider(), max_wire, max_plain, options.cancellation),
     };

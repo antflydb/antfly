@@ -66,10 +66,12 @@ pub const failNextPublishedFileDirectorySyncForTest = @import("portable_restore.
 pub const isImportTargetEmpty = @import("portable_restore.zig").isImportTargetEmpty;
 
 pub const finalizeRestoredLiteDb = @import("portable_restore.zig").finalizeRestoredLiteDb;
+pub const finalizeRestoredLiteDbControlled = @import("portable_restore.zig").finalizeRestoredLiteDbControlled;
 
 pub const populateUnpublishedLiteDb = @import("portable_restore.zig").populateUnpublishedLiteDb;
 
 pub const populateUnpublishedLiteDbFromPortableFile = @import("portable_restore.zig").populateUnpublishedLiteDbFromPortableFile;
+pub const populateUnpublishedLiteDbFromPortableFileControlled = @import("portable_restore.zig").populateUnpublishedLiteDbFromPortableFileControlled;
 
 pub const importPortableIntoLiteDb = @import("portable_restore.zig").importPortableIntoLiteDb;
 

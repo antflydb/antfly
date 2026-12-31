@@ -840,6 +840,7 @@ pub const IndexedFile = struct {
     file: std.Io.File,
     initial_stat: std.Io.File.Stat,
     owns_lock: bool = false,
+    import_cancellation: CancellationToken = .none,
     binding: ?@import("../common/backup_generation.zig").Binding = null,
     header: Header,
     manifest: record.SecretBytes,
@@ -853,25 +854,29 @@ pub const IndexedFile = struct {
     resident: ?record.SecretBytes = null,
 
     pub fn init(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64) !IndexedFile {
-        return initLocked(alloc, io, file, provider, max_wire, max_plain, .{});
+        return initLocked(alloc, io, file, provider, max_wire, max_plain, .none, .{});
     }
 
     /// Restore uses the full-body SHA-256 only to validate a companion
     /// manifest. Without a companion, frame authentication, the terminal
     /// marker and the sparse reread pins still cover the entire stream.
-    pub fn initForPortableImport(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, expected: ?CiphertextIdentity) !IndexedFile {
-        return initLocked(alloc, io, file, provider, max_wire, max_plain, .{
+    /// The caller retains the cancellation owner through deinit, including
+    /// authenticated rereads of groups that did not fit in the resident cache.
+    pub fn initForPortableImport(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, expected: ?CiphertextIdentity, cancellation: CancellationToken) !IndexedFile {
+        return initLocked(alloc, io, file, provider, max_wire, max_plain, cancellation, .{
             .cache = .retain_small_body,
             .digest_without_manifest = false,
             .expected_ciphertext = expected,
         });
     }
 
-    fn initLocked(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, options: ScanOptions) !IndexedFile {
+    fn initLocked(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: CancellationToken, options: ScanOptions) !IndexedFile {
+        try cancellation.check();
         if (!try file.tryLock(io, .shared)) return error.WriterLocked;
         errdefer file.unlock(io);
-        var result = try scan(alloc, io, file, provider, max_wire, max_plain, .none, options);
+        var result = try scan(alloc, io, file, provider, max_wire, max_plain, cancellation, options);
         result.owns_lock = true;
+        result.import_cancellation = cancellation;
         return result;
     }
 
@@ -921,6 +926,7 @@ pub const IndexedFile = struct {
         const input = if (options.expected_ciphertext != null or options.capture_ciphertext) &hashed.reader else &reader.interface;
         var header = try Header.read(alloc, provider, input, null);
         errdefer header.deinit(alloc);
+        try cancellation.check();
         var manifest = try readManifest(alloc, &header, input, null, max_plain);
         errdefer manifest.deinit(alloc);
         const frame_buffer = try alloc.alloc(u8, chunk_bytes);
@@ -980,6 +986,7 @@ pub const IndexedFile = struct {
             }
         }
         if (reader.logicalPos() != stat.size) return error.SourceFileChanged;
+        try cancellation.check();
         try self.checkUnchanged();
         if (options.expected_ciphertext) |expected| {
             if (!std.crypto.timing_safe.eql([32]u8, expected.sha256, hashed.hasher.finalResult()))
@@ -1022,6 +1029,7 @@ pub const IndexedFile = struct {
     }
 
     pub fn checkUnchanged(self: *const IndexedFile) !void {
+        try self.import_cancellation.check();
         try self.checkDescriptor();
         if (self.binding) |*binding| try binding.check(self.io, self.initial_stat);
     }
@@ -1052,6 +1060,7 @@ pub const IndexedFile = struct {
     }
 
     pub fn readAt(self: *IndexedFile, out: []u8, offset: u64) !usize {
+        try self.import_cancellation.check();
         const n: usize = @intCast(@min(out.len, self.size -| offset));
         if (n == 0) return 0;
         if (self.resident) |body| {
@@ -1068,6 +1077,7 @@ pub const IndexedFile = struct {
         }
         var written: usize = 0;
         while (written < n) : (low += 1) {
+            if (written != 0) try self.import_cancellation.check();
             try self.loadGroup(low);
             const group = groups[low];
             const start: usize = @intCast(offset + written - group.logical);
@@ -1124,9 +1134,28 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         }
         var wrong = identity;
         wrong.sha256[0] ^= 1;
-        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, wrong));
+        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, wrong, .none));
+        if (!small) {
+            const Probe = struct {
+                calls: usize = 0,
+                fn checkpoint(ptr: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    self.calls += 1;
+                    // Expire after checks for the descriptor and header,
+                    // during the authenticated scan of the larger archive.
+                    if (self.calls == 5) return error.DeadlineExceeded;
+                }
+            };
+            var probe: Probe = .{};
+            try std.testing.expectError(error.DeadlineExceeded, IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, identity, .{ .ptr = &probe, .check_fn = Probe.checkpoint }));
+            const other = try tmp.dir.openFile(io, "input", .{ .mode = .read_write });
+            defer other.close(io);
+            try std.testing.expect(try other.tryLock(io, .exclusive));
+            other.unlock(io);
+        }
         for ([_]?IndexedFile.CiphertextIdentity{ null, identity }) |pin| {
-            var view = try IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, pin);
+            var cancelled = std.atomic.Value(bool).init(false);
+            var view = try IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, pin, .fromAtomic(&cancelled));
             defer view.deinit();
             try std.testing.expect(view.dependency().eql(try sealer.completedDependency()));
             try std.testing.expect(view.ciphertext_identity == null);
@@ -1138,6 +1167,10 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
             }
             try std.testing.expectEqual(small, view.resident != null);
             var restored: [32]u8 = undefined;
+            cancelled.store(true, .release);
+            try std.testing.expectError(error.Canceled, view.readAt(&restored, len - restored.len));
+            try std.testing.expectError(error.Canceled, view.checkUnchanged());
+            cancelled.store(false, .release);
             try std.testing.expectEqual(restored.len, try view.readAt(&restored, len - restored.len));
             try std.testing.expectEqualSlices(u8, payload[len - restored.len ..], &restored);
         }
