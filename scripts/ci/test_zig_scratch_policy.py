@@ -3403,7 +3403,13 @@ class HybridProofPolicy(unittest.TestCase):
             "self.validateStatementPreparationTxn(&txn,group,table,bytes,expected,budget)",
             pending,
         )
-        install = function_flow(local, "installPreparedStatement")
+        entry = function_flow(local, "installPreparedStatement")
+        self.assertIn(
+            "returnself.installPreparedStatementAtPhase(reader,table,table_id,group,budget,&phase)catch|err|{",
+            entry,
+        )
+        self.assertIn("returnerr;", entry)
+        install = function_flow(local, "installPreparedStatementAtPhase")
         self.assertIn("deferpreparation.release();", install)
         self.assertEqual(install.count("tryreader.load("), 2)
         before, after = install.split("varcurrent=tryreader.load(", 1)
