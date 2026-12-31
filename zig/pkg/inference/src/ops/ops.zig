@@ -3638,6 +3638,12 @@ pub const ComputeBackend = struct {
         /// order, and whether the plan frees each one inside the segment.
         inputs: []const CT = &.{},
         dying: []const bool = &.{},
+        /// Inputs that are new tensors every run (a one-shot encoder's rows,
+        /// `Options.foreign_by_order`) and that the segment only reads: it
+        /// neither frees nor writes them. A backend may record the frame
+        /// over its own copy of each and, to relaunch, copy the new one in.
+        /// Empty, or one flag per input.
+        staged: []const bool = &.{},
     };
 
     pub const PlanSegmentRegion = struct {
@@ -3678,6 +3684,32 @@ pub const ComputeBackend = struct {
         /// `end_temporaries`.
         begin_temporaries: ?*const fn (ctx: *anyopaque) bool = null,
         end_temporaries: ?*const fn (ctx: *anyopaque) void = null,
+        /// Forward replay (`plan.compute.PlanCompute.replay`): a verified
+        /// forward relaunches its recorded frames in order without running
+        /// its calls. `begin_sequence` saves the planned arena's whole
+        /// position (inside `begin_forward`); `end_sequence(false)` puts it
+        /// back, undoing every place, release and escape the relaunched
+        /// frames made, so a replay that a later frame refuses can run the
+        /// forward guided without waiting for the device.
+        begin_sequence: ?*const fn (ctx: *anyopaque) bool = null,
+        end_sequence: ?*const fn (ctx: *anyopaque, keep: bool) void = null,
+        /// The arena's position (`layout.Planner.state` and escapes), or
+        /// null outside a replayed forward: a replay must end where its
+        /// recording ended.
+        arena_state: ?*const fn (ctx: *anyopaque) ?u64 = null,
+        /// Hold a model-resident tensor (a model constant whose storage no
+        /// cache can retire or move) for a replay program: a token, never
+        /// 0, that `pinned_input` answers with the held tensor until
+        /// `unpin_input`, or null when `tensor` is not model-resident.
+        /// Tokens are unique across backend instances: another instance
+        /// answers null. The backend owns the held tensor; it goes with the
+        /// backend.
+        pin_input: ?*const fn (ctx: *anyopaque, tensor: CT) ?u64 = null,
+        pinned_input: ?*const fn (ctx: *anyopaque, token: u64) ?CT = null,
+        unpin_input: ?*const fn (ctx: *anyopaque, token: u64) void = null,
+        /// Bumped whenever the backend drops its model constants: a
+        /// program pinned under another generation is stale.
+        constant_generation: ?*const fn (ctx: *anyopaque) u64 = null,
     };
 
     pub const CommandSubmissionRegion = struct {

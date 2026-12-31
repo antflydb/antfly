@@ -4902,6 +4902,8 @@ pub const CudaCompute = struct {
     resident_steps: std.ArrayListUnmanaged(?ResidentStep) = .empty,
     /// The device arena of plan forwards (`plan_arena.zig`).
     plan_arena: @import("plan_arena.zig").State = .{},
+    /// Model constants held for forward replay programs (`plan_pins.zig`).
+    plan_pins: @import("plan_pins.zig").State = .{},
     debug_cuda_graph_capture_disabled: bool = false,
     debug_cuda_graph_capture_inhibit_once: bool = false,
     debug_cuda_graph_slots: [max_cuda_graph_replay_slots]CudaGraphReplaySlot = @as([max_cuda_graph_replay_slots]CudaGraphReplaySlot, @splat(.{})),
@@ -7099,6 +7101,7 @@ pub const CudaCompute = struct {
     fn deinitUsing(self: *CudaCompute, current: CacheCleanup, require_owner_empty: bool) void {
         if (self.companion_weights) |companion| self.allocator.free(companion.prefix);
         self.companion_weights = null;
+        @import("plan_pins.zig").deinit(self);
         @import("plan_frame.zig").deinit(self);
         releaseKvStatePool(self);
         if (self.rms_q8_ring.ptr != 0) releaseDeviceBuffer(self, &self.rms_q8_ring);
@@ -37300,6 +37303,13 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .forget_forward = &@import("plan_arena.zig").forgetForward,
             .begin_temporaries = &@import("plan_arena.zig").beginTemporaries,
             .end_temporaries = &@import("plan_arena.zig").endTemporaries,
+            .begin_sequence = &@import("plan_arena.zig").beginSequence,
+            .end_sequence = &@import("plan_arena.zig").endSequence,
+            .arena_state = &@import("plan_arena.zig").arenaState,
+            .pin_input = &@import("plan_pins.zig").pinInput,
+            .pinned_input = &@import("plan_pins.zig").pinnedInput,
+            .unpin_input = &@import("plan_pins.zig").unpinInput,
+            .constant_generation = &@import("plan_pins.zig").constantGeneration,
         },
         .replay = .{
             .requested = &debugCudaGraphReplayRequested,
@@ -65679,4 +65689,331 @@ test "CUDA shared decode scratch covers a layer that grows after its step was ca
         try std.testing.expectEqual(first.ptr, scratch.ptr);
         try std.testing.expect(scratch.len >= kernels_mod.KernelModule.sharedDecodeScratchBytes(heads, head_dim, capacity));
     }
+}
+
+test "CUDA plan frames relaunch with staged inputs at new addresses and record again for a new size" {
+    const a = std.testing.allocator;
+    var owned = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer owned.deinit();
+    const cb = owned.computeBackend();
+    const plan_mod = @import("../../plan/root.zig");
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    if (!options.frames) return error.SkipZigTest;
+    const plan = try plan_mod.PlanCompute.create(a, cb, options);
+    defer plan.destroy();
+    const forward = plan.backend();
+    const Forward = struct {
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, x: ops.CT, w: ops.CT) ![]f32 {
+            const sum = try backend.add(x, w);
+            defer backend.free(sum);
+            const product = try backend.multiply(sum, w);
+            defer backend.free(product);
+            return backend.toFloat32(product, allocator);
+        }
+        /// One request through the plan, rerun as `plan_mod.runDetachedWith`
+        /// reruns a forward that diverged or whose frame declined.
+        fn request(planned: *plan_mod.PlanCompute, backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, key: u64, x: ops.CT, w: ops.CT) ![]f32 {
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                planned.begin(key);
+                const failure: anyerror = blk: {
+                    const result = run(backend, allocator, x, w) catch |err| break :blk err;
+                    planned.end() catch |err| {
+                        allocator.free(result);
+                        break :blk err;
+                    };
+                    planned.unbind();
+                    return result;
+                };
+                planned.abandon();
+                if (attempt < 8 and (planned.takeFrameDeclined() or failure == error.PlanDiverged)) continue;
+                return failure;
+            }
+        }
+    };
+    const relaunched_before = owned.plan_frame.stats.relaunched;
+    // Each request's input is a new tensor of the same size, made while the
+    // last one is still held so it lands at another address.
+    var held: ?ops.CT = null;
+    defer if (held) |tensor| cb.free(tensor);
+    for (0..6) |request| {
+        const base: f32 = @floatFromInt(request + 1);
+        const values = [_]f32{ base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7 };
+        const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&values, &.{ 2, 4 }));
+        const w = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([8]f32, @splat(2)), &.{ 2, 4 }));
+        defer cb.free(w);
+        const got = try Forward.request(plan, &forward, a, plan_mod.key("staged-inputs", &.{8}), x, w);
+        defer a.free(got);
+        for (got, values) |value, input| try std.testing.expectEqual((input + 2) * 2, value);
+        if (held) |previous| cb.free(previous);
+        held = x;
+    }
+    const relaunched = owned.plan_frame.stats.relaunched;
+    try std.testing.expect(relaunched > relaunched_before);
+    // An input of another size records the frame again: no relaunch, the
+    // right result.
+    const wide_values = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const wide = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&wide_values, &.{ 3, 4 }));
+    defer cb.free(wide);
+    const wide_w = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([12]f32, @splat(2)), &.{ 3, 4 }));
+    defer cb.free(wide_w);
+    const got = try Forward.request(plan, &forward, a, plan_mod.key("staged-inputs", &.{8}), wide, wide_w);
+    defer a.free(got);
+    for (got, wide_values) |value, input| try std.testing.expectEqual((input + 2) * 2, value);
+    try std.testing.expectEqual(relaunched, owned.plan_frame.stats.relaunched);
+}
+
+/// Forward replay tests (`plan.compute.PlanCompute.replay`): requests of
+/// `x + w, * w` (and `+ w, * w` again when `long`), each over new rows `x`
+/// and a model-constant `w`, through `runDetachedReplayable`.
+const ForwardReplayTest = struct {
+    const plan_mod = @import("../../plan/root.zig");
+
+    const Forward = struct {
+        x: CT,
+        w: CT,
+        long: bool = false,
+        /// Read an intermediate to the host mid-forward (an eager call).
+        read_mid: bool = false,
+        /// Ask a state-dependent optional entry mid-forward.
+        residency: bool = false,
+
+        pub fn run(f: @This(), b: *ops.ComputeBackend) !CT {
+            var h = try b.add(f.x, f.w);
+            if (f.read_mid) {
+                const values = try b.toFloat32(h, std.testing.allocator);
+                std.testing.allocator.free(values);
+            }
+            if (f.residency) if (try b.ensureDeviceResident(h)) |copy| {
+                b.free(h);
+                h = copy;
+            };
+            const p = try b.multiply(h, f.w);
+            b.free(h);
+            if (!f.long) return p;
+            const q = try b.add(p, f.w);
+            b.free(p);
+            const r = try b.multiply(q, f.w);
+            b.free(q);
+            return r;
+        }
+    };
+
+    fn expected(value: f32, long: bool) f32 {
+        var result = (value + 2) * 2;
+        if (long) result = (result + 2) * 2;
+        return result;
+    }
+
+    const Outcome = struct { values: []f32, stats: plan_mod.Stats };
+
+    /// One request over new rows made from `base`, `shape` [rows, 4].
+    fn request(cb: *const ops.ComputeBackend, cache: *plan_mod.Cache, w: CT, base: f32, rows: usize, forward: Forward) !Outcome {
+        const a = std.testing.allocator;
+        var options = plan_mod.optionsFor(cb);
+        options.adopt_foreign = true;
+        options.foreign_by_order = true;
+        const values = try a.alloc(f32, rows * 4);
+        defer a.free(values);
+        for (values, 0..) |*value, index| value.* = base + @as(f32, @floatFromInt(index));
+        const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ @intCast(rows), 4 }));
+        defer cb.free(x);
+        var f = forward;
+        f.x = x;
+        f.w = w;
+        const inputs = [_]CT{x};
+        const result = (try plan_mod.runDetachedReplayable(cb.*, cache, plan_mod.key("forward-replay", &.{rows}), options, Forward, f, .{ .inputs = &inputs, .host = 0 })) orelse return error.TestUnexpectedResult;
+        defer cb.free(result);
+        const got = try cb.toFloat32(result, a);
+        errdefer a.free(got);
+        for (got, values) |value, input| try std.testing.expectEqual(expected(input, forward.long), value);
+        return .{ .values = got, .stats = cache.idle.items[cache.idle.items.len - 1].plan.stats };
+    }
+
+    /// A model constant `[rows, 4]` of twos, as the backend's caches make
+    /// them: the request's pin holds it.
+    fn constant(cb: *const ops.ComputeBackend, rows: usize) !CT {
+        const twos = try std.testing.allocator.alloc(f32, rows * 4);
+        defer std.testing.allocator.free(twos);
+        @memset(twos, 2);
+        const w = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(twos, &.{ @intCast(rows), 4 }));
+        tensorFromCt(w).model_constant = true;
+        return w;
+    }
+
+    /// Free a `constant` as the plain tensor it was made as; the pins'
+    /// views keep its storage until the backend goes.
+    fn release(cb: *const ops.ComputeBackend, w: CT) void {
+        tensorFromCt(w).model_constant = false;
+        cb.free(w);
+    }
+
+    fn open(a: std.mem.Allocator) !?*CudaCompute {
+        const owned = try a.create(CudaCompute);
+        owned.* = CudaCompute.init(a) catch |err| {
+            a.destroy(owned);
+            return switch (err) {
+                error.CudaUnavailable, error.NoCudaDevices => null,
+                else => err,
+            };
+        };
+        const cb = owned.computeBackend();
+        if (!plan_mod.optionsFor(&cb).frames) {
+            owned.deinit();
+            a.destroy(owned);
+            return null;
+        }
+        return owned;
+    }
+
+    fn close(a: std.mem.Allocator, owned: *CudaCompute) void {
+        owned.deinit();
+        a.destroy(owned);
+    }
+};
+
+test "CUDA forward replay relaunches a verified forward's frames bit for bit and falls back at a new shape" {
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    const cb = owned.computeBackend();
+    var cache = T.plan_mod.Cache.init(a, .{});
+    defer cache.deinit();
+    const w = try T.constant(&cb, 2);
+    defer T.release(&cb, w);
+    var guided: ?[]f32 = null;
+    defer if (guided) |values| a.free(values);
+    var replays: u64 = 0;
+    for (0..10) |index| {
+        const outcome = try T.request(&cb, &cache, w, 1, 2, .{ .x = undefined, .w = undefined });
+        defer a.free(outcome.values);
+        if (outcome.stats.replays == 0 and guided == null and index > 0) guided = try a.dupe(f32, outcome.values);
+        // A replay is the guided forward's frames: the same bits.
+        if (guided) |values| try std.testing.expectEqualSlices(u32, @ptrCast(values), @ptrCast(outcome.values));
+        replays += outcome.stats.replays;
+        try std.testing.expectEqual(@as(u64, 0), outcome.stats.replay_misses);
+    }
+    try std.testing.expect(replays >= 3);
+    // Rows of another shape under the same key fall back before anything
+    // launched, to a correct guided forward.
+    const wide_w = try T.constant(&cb, 3);
+    defer T.release(&cb, wide_w);
+    const wide = try T.request(&cb, &cache, wide_w, 5, 3, .{ .x = undefined, .w = undefined });
+    defer a.free(wide.values);
+    try std.testing.expectEqual(@as(u64, 0), wide.stats.replays);
+}
+
+test "CUDA forward replay keeps no program for a forward with an eager call, and a declined optional entry falls back to the same rows" {
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    const real = owned.computeBackend();
+    // ensureDeviceResident answers by residency: it declines every other
+    // call, as for a tensor that is resident already.
+    const State = struct {
+        var calls: usize = 0;
+        var inner: ops.ComputeBackend = undefined;
+        fn ensureDeviceResident(_: *anyopaque, tensor: CT) anyerror!?CT {
+            calls += 1;
+            if (calls % 2 == 0) return null;
+            // A copy, as for a tensor that was not resident (the rows are
+            // positive, so relu copies them unchanged).
+            return try inner.relu(tensor);
+        }
+    };
+    State.calls = 0;
+    State.inner = real;
+    var residency_vtable = real.vtable.*;
+    residency_vtable.ensureDeviceResident = State.ensureDeviceResident;
+    const cb: ops.ComputeBackend = .{ .ptr = real.ptr, .vtable = &residency_vtable };
+    const w = try T.constant(&real, 2);
+    defer T.release(&real, w);
+    {
+        // A host read mid-forward is an eager call: never a program.
+        var cache = T.plan_mod.Cache.init(a, .{});
+        defer cache.deinit();
+        var refused: u64 = 0;
+        for (0..8) |_| {
+            const outcome = try T.request(&real, &cache, w, 3, 2, .{ .x = undefined, .w = undefined, .read_mid = true });
+            defer a.free(outcome.values);
+            try std.testing.expectEqual(@as(u64, 0), outcome.stats.replay_programs);
+            try std.testing.expectEqual(@as(u64, 0), outcome.stats.replays);
+            refused += outcome.stats.replay_refused;
+        }
+        try std.testing.expect(refused > 0);
+    }
+    {
+        // An optional entry whose answers change: a guided forward takes
+        // the recorded answer (a declined entry is no node, the model's
+        // fallback runs), and a replay is that forward's frames. Every
+        // request, replayed or not, gives the guided forward's rows
+        // (`request` checks each value), and no frame holding the entry
+        // itself (state-dependent) is ever replayed.
+        var cache = T.plan_mod.Cache.init(a, .{});
+        defer cache.deinit();
+        for (0..14) |_| {
+            const outcome = try T.request(&cb, &cache, w, 3, 2, .{ .x = undefined, .w = undefined, .residency = true });
+            a.free(outcome.values);
+            try std.testing.expectEqual(@as(u64, 0), outcome.stats.replay_misses);
+        }
+    }
+}
+
+test "CUDA forward replay whose second frame refuses after the first launched leaves the output right and the arena undiverged" {
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    const cb = owned.computeBackend();
+    // Two nodes a segment: the long forward is two frames, the second
+    // reading (and freeing) the first's result.
+    var cache = T.plan_mod.Cache.init(a, .{ .segment_nodes = 2 });
+    defer cache.deinit();
+    const w = try T.constant(&cb, 2);
+    defer T.release(&cb, w);
+    const forward: T.Forward = .{ .x = undefined, .w = undefined, .long = true };
+    var replays: u64 = 0;
+    for (0..10) |_| {
+        const outcome = try T.request(&cb, &cache, w, 1, 2, forward);
+        a.free(outcome.values);
+        replays += outcome.stats.replays;
+    }
+    try std.testing.expect(replays >= 3);
+    const plan = cache.idle.items[0].plan;
+    try std.testing.expectEqual(@as(u32, 1), plan.replay_programs.count());
+    var programs = plan.replay_programs.valueIterator();
+    const program = programs.next().?.*;
+    try std.testing.expectEqual(@as(usize, 2), program.frames.len);
+    // Refuse the second frame: its executable goes, as an eviction would.
+    var refused: usize = 0;
+    var entries = owned.plan_frame.relaunchable.valueIterator();
+    while (entries.next()) |entry| if (entry.log.key == program.frames[1].key and entry.exec != null) {
+        owned.ctx.destroyGraphExec(entry.exec);
+        entry.exec = null;
+        refused += 1;
+    };
+    try std.testing.expect(refused > 0);
+    const diverged = @import("plan_arena.zig").divergence(owned).count;
+    const outcome = try T.request(&cb, &cache, w, 7, 2, forward);
+    defer a.free(outcome.values);
+    try std.testing.expectEqual(@as(u64, 1), outcome.stats.replay_misses);
+    try std.testing.expectEqual(@as(u64, 0), outcome.stats.replays);
+    try std.testing.expectEqual(diverged, @import("plan_arena.zig").divergence(owned).count);
+    // The program goes with the refusal; a later verified forward records
+    // it again and replays.
+    var again: u64 = 0;
+    for (0..8) |_| {
+        const next = try T.request(&cb, &cache, w, 2, 2, forward);
+        a.free(next.values);
+        again += next.stats.replays;
+    }
+    try std.testing.expect(again > 0);
+    try std.testing.expectEqual(diverged, @import("plan_arena.zig").divergence(owned).count);
 }

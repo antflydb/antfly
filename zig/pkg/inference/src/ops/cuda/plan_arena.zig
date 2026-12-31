@@ -66,6 +66,17 @@ pub const State = struct {
     /// (index * 2 + side): a release looks one up for every buffer it frees.
     escape_slots: std.AutoHashMapUnmanaged([2]u64, u32) = .empty,
     escape_addresses: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// A forward replay's whole position (`beginSequence`): the planner and
+    /// the escapes' liveness, apart from the per-frame checkpoints that
+    /// `relaunchFrame` takes inside it (they reuse `saved_live`).
+    sequence: ?layout.Planner.Checkpoint = null,
+    sequence_live: [max_escapes][2]bool = @splat(@splat(false)),
+    sequence_escapes: usize = 0,
+    sequence_hash: u64 = 0,
+    /// Replays whose arena could not be put back as saved (an escape made
+    /// during the sequence, or escapes that disagree after the restore):
+    /// the forward's layout was forgotten, so the next one records anew.
+    sequence_untrusted: u64 = 0,
 };
 
 const Escape = struct {
@@ -327,6 +338,11 @@ pub fn endForward(ctx: *anyopaque, keep: bool) void {
     platform.sync.lockYielding(&state.lock);
     defer state.lock.unlock();
     const planner = if (state.planner) |*planner| planner else return;
+    // A sequence the replay never ended is kept as it stands.
+    if (state.sequence) |saved| {
+        state.sequence = null;
+        planner.drop(saved);
+    }
     const key = planner.key;
     const recorded = planner.recording();
     noteEscapeEvent(if (keep) "forward ends" else "forward ends, failed", key, std.math.maxInt(usize), 0);
@@ -503,6 +519,54 @@ pub fn replayKeep(self: *CudaCompute, saved: layout.Planner.Checkpoint) void {
     self.plan_arena.planner.?.drop(saved);
 }
 
+/// Save a replayed forward's whole position for a forward replay
+/// (`regions.plan_segment.begin_sequence`). False outside a replayed
+/// forward, or when one is already saved.
+pub fn beginSequence(ctx: *anyopaque) bool {
+    const self = compute(ctx);
+    const state = &self.plan_arena;
+    const planner = if (state.planner) |*planner| planner else return false;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    if (state.sequence != null or planner.idle() or planner.recording()) return false;
+    state.sequence = planner.checkpoint() catch return false;
+    for (state.escapes[0..state.escape_count], 0..) |escape, index| state.sequence_live[index] = escape.live;
+    state.sequence_escapes = state.escape_count;
+    state.sequence_hash = escapesHash(state);
+    return true;
+}
+
+/// Keep the replay's position, or put back the one `beginSequence` saved:
+/// every place, release and escape take or release the relaunched frames
+/// made is undone, without waiting for the device (their kernels run
+/// before whatever reuses the places, on the one stream).
+pub fn endSequence(ctx: *anyopaque, keep: bool) void {
+    const self = compute(ctx);
+    const state = &self.plan_arena;
+    platform.sync.lockYielding(&state.lock);
+    defer state.lock.unlock();
+    const saved = state.sequence orelse return;
+    state.sequence = null;
+    const planner = &state.planner.?;
+    if (keep) return planner.drop(saved);
+    // Escapes made after the save (none should be, while replaying) keep
+    // their liveness; the rest go back as they were.
+    const escapes = @min(state.escape_count, state.sequence_escapes);
+    for (state.escapes[0..escapes], 0..) |*escape, index| escape.live = state.sequence_live[index];
+    planner.restore(saved);
+    if (state.escape_count != state.sequence_escapes or escapesHash(state) != state.sequence_hash) {
+        // What the frames did is not fully undone: the layout is not to be
+        // trusted, so the next forward under this key records a new one.
+        state.sequence_untrusted += 1;
+        planner.forget(planner.key);
+    }
+}
+
+/// `plannerState` as `regions.plan_segment.arena_state`.
+pub fn arenaState(ctx: *anyopaque) ?u64 {
+    return plannerState(compute(ctx));
+}
+
 /// Take the next planned place, as `place` would, without noting it.
 pub fn replayPlace(self: *CudaCompute, len: usize) ?u64 {
     const state = &self.plan_arena;
@@ -527,6 +591,8 @@ pub fn deinit(self: *CudaCompute) void {
     const state = &self.plan_arena;
     var busy = false;
     if (state.planner) |*planner| {
+        if (state.sequence) |saved| planner.drop(saved);
+        state.sequence = null;
         busy = planner.busy();
         planner.deinit();
         state.planner = null;

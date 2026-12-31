@@ -509,7 +509,66 @@ pub const Stats = struct {
     /// each node (results produced, inputs released, scratch reset).
     pre_ns: u64 = 0,
     post_ns: u64 = 0,
+    /// Forward replay (`PlanCompute.replay`): replay programs recorded,
+    /// forwards replayed whole without running their calls, and replays
+    /// that fell back to the guided forward (a frame refused or evicted, a
+    /// stale pin, the arena ending elsewhere); their program is dropped.
+    replay_programs: u64 = 0,
+    replays: u64 = 0,
+    replay_misses: u64 = 0,
+    /// Guided forwards offered for recording that kept no program, and the
+    /// last reason (`replay_refusal`).
+    replay_refused: u64 = 0,
 };
+
+/// A forward replay program: what a verified forward did, frame by frame,
+/// so that the next forward with the same key and host data relaunches the
+/// recorded frames in order without running a call (`PlanCompute.replay`).
+const ReplayProgram = struct {
+    arena: std.heap.ArenaAllocator,
+    /// The backend instance whose frames and pins it names.
+    inner: *anyopaque,
+    generation: u64,
+    inputs: []const InputFacts,
+    frames: []const Frame,
+    steps: []const Step,
+    outputs: u32,
+    result: u32,
+    /// The device arena's position when the recorded forward ended.
+    end_state: ?u64,
+    /// Tokens of the model constants the frames read (`pin_input`).
+    pins: []const u64,
+    used: u64 = 0,
+
+    const InputFacts = struct { dtype: @import("../backends/tensor.zig").DType, shape: []const i64 };
+    /// Where a frame input comes from: a replay input, a model constant
+    /// held by the backend, or an earlier frame's result (numbered across
+    /// the program).
+    const Binding = union(enum) { input: u32, pin: u64, output: u32 };
+    const Frame = struct { key: u64, bindings: []const Binding, dying: []const bool, staged: []const bool, first_output: u32, outputs: u32 };
+    /// Relaunch frame `frame`, or free result `free`: frees run where the
+    /// recorded forward freed them, so the arena sees one release order.
+    const Step = union(enum) { frame: u32, free: u32 };
+};
+
+/// The program being recorded by a guided forward (`PlanCompute.replay`).
+const ReplayRecorder = struct {
+    arena: std.heap.ArenaAllocator,
+    frames: std.ArrayList(ReplayProgram.Frame) = .empty,
+    steps: std.ArrayList(ReplayProgram.Step) = .empty,
+    /// Live frame results by their tensor's address.
+    outputs: std.AutoHashMapUnmanaged(usize, u32) = .empty,
+    output_count: u32 = 0,
+    pins: std.AutoHashMapUnmanaged(usize, u64) = .empty,
+    pin_order: std.ArrayList(u64) = .empty,
+    end_state: ?u64 = null,
+    complete: bool = false,
+};
+
+/// What the next forward replays with (`PlanCompute.setReplayInputs`).
+const ReplayRequest = struct { key: u64, inputs: []const CT };
+
+const max_replay_programs = 8;
 
 /// What a backend adds to the generic call-by-call replay. A CUDA graph
 /// capture, a Metal frame or a WebGPU command batch brackets a segment here;
@@ -846,6 +905,18 @@ pub const PlanCompute = struct {
     lifetimes: memory.Recorder = .{},
     listing_text: std.ArrayList(u8) = .empty,
 
+    /// Forward replay programs by `replayKey` (`replay`), the program the
+    /// current forward records, the inputs the next forward is given
+    /// (`setReplayInputs`), and why the last recording kept no program.
+    replay_programs: std.AutoHashMapUnmanaged(u64, *ReplayProgram) = .empty,
+    replay_recorder: ?*ReplayRecorder = null,
+    replay_request: ?ReplayRequest = null,
+    replay_refusal: []const u8 = "",
+    replay_clock: u64 = 0,
+    /// Bound to a request's backend (checked out, not yet unbound): only
+    /// then may the plan call into `inner` to drop a program's pins.
+    bound: bool = true,
+
     pub fn create(allocator: std.mem.Allocator, inner: ComputeBackend, options: Options) !*PlanCompute {
         const self = try allocator.create(PlanCompute);
         self.* = .{
@@ -874,6 +945,9 @@ pub const PlanCompute = struct {
     pub fn destroy(self: *PlanCompute) void {
         const allocator = self.allocator;
         self.abandon();
+        self.dropReplayRecorder();
+        self.dropReplayPrograms();
+        self.replay_programs.deinit(allocator);
         var it = self.plans.valueIterator();
         while (it.next()) |trace| allocator.free(trace.*);
         self.plans.deinit(allocator);
@@ -932,6 +1006,9 @@ pub const PlanCompute = struct {
         self.foreign.clearRetainingCapacity();
         self.readback = null;
         self.token_stage_len = 0;
+        self.dropReplayRecorder();
+        self.replay_request = null;
+        self.bound = false;
     }
 
     /// Bind an unbound plan to the backend of a new request. `inner` must
@@ -947,8 +1024,11 @@ pub const PlanCompute = struct {
         if (inner.ptr != self.inner.ptr) {
             self.dropWeights();
             self.weights.clearRetainingCapacity();
+            // Their pins are the old instance's; it frees them itself.
+            self.dropReplayPrograms();
         }
         self.inner = inner;
+        self.bound = true;
         self.unsupported = null;
         self.deferred_error = null;
         self.stats = .{};
@@ -1248,6 +1328,12 @@ pub const PlanCompute = struct {
         self.trace.clearRetainingCapacity();
         self.guide = self.getPlan(key);
         self.guide_ok = self.guide != null;
+        // A guided forward given replay inputs records a replay program
+        // unless one exists; it keeps it only if every segment relaunches.
+        self.dropReplayRecorder();
+        if (self.replay_request) |request| {
+            if (self.guide != null and self.replayRegions() and !self.replay_programs.contains(request.key)) self.startReplayRecorder();
+        }
         self.epoch_base = self.next_id;
         self.segment_ordinal = 0;
         self.frame_declined = false;
@@ -1296,6 +1382,10 @@ pub const PlanCompute = struct {
         };
         const key = self.key orelse return;
         self.key = null;
+        if (self.replay_recorder) |recorder| {
+            recorder.complete = self.guide_ok and self.guide != null and self.guide.?.len == self.trace.items.len;
+            recorder.end_state = if (self.inner.vtable.regions.plan_segment.arena_state) |arena_state| arena_state(self.inner.ptr) else null;
+        }
         self.endArenas(true);
         self.endTemporaries();
         const complete = self.guide_ok and self.guide.?.len == self.trace.items.len;
@@ -1315,6 +1405,7 @@ pub const PlanCompute = struct {
     /// Drop a failed forward: pending nodes are discarded without running.
     pub fn abandon(self: *PlanCompute) void {
         defer self.endForwardParallelRows();
+        self.replayBreak("the forward failed");
         if (self.carried_frame) self.cancelFrame();
         for (self.nodes.items) |node| self.discard(node);
         self.nodes.clearRetainingCapacity();
@@ -1369,6 +1460,328 @@ pub const PlanCompute = struct {
             self.guide = null;
             self.guide_ok = false;
         }
+    }
+
+    /// The key of a forward replay program: the forward's key and a hash of
+    /// every host value the forward reads that the key does not cover. A
+    /// replay never sees host data, so programs must not be shared across
+    /// it.
+    pub fn replayKey(key: u64, host: u64) u64 {
+        return std.hash.Wyhash.hash(host ^ 0x7265706c6179, std.mem.asBytes(&key));
+    }
+
+    /// Give the next forward its replay inputs: every tensor of the wrapped
+    /// backend it reads that changes between requests (rows, masks), in an
+    /// order the caller keeps. A guided forward whose every segment
+    /// relaunches records a program over them (`replay`). Cleared by
+    /// `clearReplayInputs` or `unbind`.
+    pub fn setReplayInputs(self: *PlanCompute, key: u64, inputs: []const CT) void {
+        self.replay_request = .{ .key = key, .inputs = inputs };
+    }
+
+    pub fn clearReplayInputs(self: *PlanCompute) void {
+        self.replay_request = null;
+    }
+
+    fn replayRegions(self: *const PlanCompute) bool {
+        const region = &self.inner.vtable.regions.plan_segment;
+        return region.relaunch != null and region.begin_sequence != null and region.end_sequence != null and
+            region.pin_input != null and region.pinned_input != null and region.unpin_input != null and region.constant_generation != null;
+    }
+
+    fn startReplayRecorder(self: *PlanCompute) void {
+        const recorder = self.allocator.create(ReplayRecorder) catch return;
+        recorder.* = .{ .arena = .init(self.allocator) };
+        self.replay_recorder = recorder;
+    }
+
+    fn dropReplayRecorder(self: *PlanCompute) void {
+        const recorder = self.replay_recorder orelse return;
+        self.replay_recorder = null;
+        // Pins of a recording that kept no program go back now.
+        if (self.bound) for (recorder.pin_order.items) |token| self.inner.vtable.regions.plan_segment.unpin_input.?(self.inner.ptr, token);
+        recorder.arena.deinit();
+        self.allocator.destroy(recorder);
+    }
+
+    /// The recorded forward did something a replay cannot repeat: it keeps
+    /// no program.
+    fn replayBreak(self: *PlanCompute, why: []const u8) void {
+        if (self.replay_recorder == null) return;
+        self.replay_refusal = why;
+        self.stats.replay_refused += 1;
+        if (relaunchDiagEnabled()) std.log.info("plan: forward keeps no replay program: {s}", .{why});
+        self.dropReplayRecorder();
+    }
+
+    fn dropReplayProgram(self: *PlanCompute, program: *ReplayProgram) void {
+        if (self.bound and program.inner == self.inner.ptr) {
+            for (program.pins) |token| self.inner.vtable.regions.plan_segment.unpin_input.?(self.inner.ptr, token);
+        }
+        program.arena.deinit();
+        self.allocator.destroy(program);
+    }
+
+    fn dropReplayPrograms(self: *PlanCompute) void {
+        var it = self.replay_programs.valueIterator();
+        while (it.next()) |program| self.dropReplayProgram(program.*);
+        self.replay_programs.clearRetainingCapacity();
+    }
+
+    fn forgetReplayProgram(self: *PlanCompute, key: u64) void {
+        const removed = self.replay_programs.fetchRemove(key) orelse return;
+        self.dropReplayProgram(removed.value);
+    }
+
+    /// Note a relaunched segment in the program being recorded: its key,
+    /// where each input comes from, and the results it makes. Before its
+    /// inputs are released, so frees inside it follow it.
+    fn recordReplayFrame(self: *PlanCompute, nodes: []*Node, frame: *const ops.ComputeBackend.PlanSegmentFrame, survivors: []*Handle) void {
+        const recorder = self.replay_recorder orelse return;
+        const request = self.replay_request orelse return self.replayBreak("no replay inputs");
+        if (frame.step != null) return self.replayBreak("a decode step's frame");
+        // A frame that writes outside its own places (in place, into a
+        // cache or a foreign tensor, an accumulation) changes state a
+        // replay would not see the forward ask for.
+        for (nodes) |node| if (!node.done and mutatesOperands(node.op)) return self.replayBreak(@tagName(node.op));
+        const arena = recorder.arena.allocator();
+        const region = &self.inner.vtable.regions.plan_segment;
+        // Every input is tried before a refusal, so the backend's diagnostics
+        // name each one that cannot be pinned.
+        var unbound: usize = 0;
+        const recorded = record: {
+            const bindings = arena.alloc(ReplayProgram.Binding, frame.inputs.len) catch break :record false;
+            for (frame.inputs, bindings) |tensor, *binding| {
+                const address = @intFromPtr(tensor);
+                if (recorder.outputs.get(address)) |output| {
+                    binding.* = .{ .output = output };
+                    continue;
+                }
+                if (std.mem.indexOfScalar(CT, request.inputs, tensor)) |index| {
+                    binding.* = .{ .input = @intCast(index) };
+                    continue;
+                }
+                if (recorder.pins.get(address)) |token| {
+                    binding.* = .{ .pin = token };
+                    continue;
+                }
+                const token = region.pin_input.?(self.inner.ptr, tensor) orelse {
+                    unbound += 1;
+                    continue;
+                };
+                recorder.pin_order.append(arena, token) catch {
+                    region.unpin_input.?(self.inner.ptr, token);
+                    break :record false;
+                };
+                recorder.pins.put(arena, address, token) catch break :record false;
+                binding.* = .{ .pin = token };
+            }
+            if (unbound != 0) {
+                if (relaunchDiagEnabled()) std.log.info("plan: {d} of {d} frame inputs are neither replay inputs, earlier results nor model constants", .{ unbound, frame.inputs.len });
+                self.replayBreak("a frame input that is neither a replay input, an earlier result nor a model constant");
+                return;
+            }
+            const first_output = recorder.output_count;
+            for (survivors) |handle| {
+                const tensor = handle.inner orelse break :record false;
+                recorder.outputs.put(arena, @intFromPtr(tensor), recorder.output_count) catch break :record false;
+                recorder.output_count += 1;
+            }
+            recorder.frames.append(arena, .{
+                .key = frame.key,
+                .bindings = bindings,
+                .dying = arena.dupe(bool, frame.dying) catch break :record false,
+                .staged = arena.dupe(bool, frame.staged) catch break :record false,
+                .first_output = first_output,
+                .outputs = @intCast(survivors.len),
+            }) catch break :record false;
+            recorder.steps.append(arena, .{ .frame = @intCast(recorder.frames.items.len - 1) }) catch break :record false;
+            break :record true;
+        };
+        if (!recorded) self.replayBreak("out of memory");
+    }
+
+    /// Note a frame result freed on the wrapped backend.
+    fn recordReplayFree(self: *PlanCompute, tensor: CT) void {
+        const recorder = self.replay_recorder orelse return;
+        const removed = recorder.outputs.fetchRemove(@intFromPtr(tensor)) orelse return;
+        recorder.steps.append(recorder.arena.allocator(), .{ .free = removed.value }) catch self.replayBreak("out of memory");
+    }
+
+    /// Keep the program a finished forward recorded, whose detached result
+    /// is `result` (`root.runDetachedReplayable`).
+    pub fn finishReplayRecording(self: *PlanCompute, result: CT) void {
+        const recorder = self.replay_recorder orelse return;
+        const request = self.replay_request orelse return self.replayBreak("no replay inputs");
+        if (!recorder.complete) return self.replayBreak("the forward diverged from its guide");
+        if (recorder.frames.items.len == 0) return self.replayBreak("no frames");
+        const result_id = recorder.outputs.fetchRemove(@intFromPtr(result)) orelse return self.replayBreak("the result is not a frame result");
+        if (recorder.outputs.count() != 0) return self.replayBreak("frame results outlive the forward");
+        const program = self.allocator.create(ReplayProgram) catch return self.replayBreak("out of memory");
+        program.* = .{
+            .arena = recorder.arena,
+            .inner = self.inner.ptr,
+            .generation = self.inner.vtable.regions.plan_segment.constant_generation.?(self.inner.ptr),
+            .inputs = &.{},
+            .frames = recorder.frames.items,
+            .steps = recorder.steps.items,
+            .outputs = recorder.output_count,
+            .result = result_id.value,
+            .end_state = recorder.end_state,
+            .pins = recorder.pin_order.items,
+        };
+        // The program owns the recorder's arena (and its pins) from here.
+        self.allocator.destroy(recorder);
+        self.replay_recorder = null;
+        const kept = keep: {
+            const arena = program.arena.allocator();
+            const facts = arena.alloc(ReplayProgram.InputFacts, request.inputs.len) catch break :keep false;
+            for (request.inputs, facts) |tensor, *fact| {
+                fact.* = .{
+                    .dtype = self.inner.tensorDType(tensor) catch break :keep false,
+                    .shape = self.inner.tensorShape(tensor, arena) catch break :keep false,
+                };
+            }
+            program.inputs = facts;
+            if (self.replay_programs.count() >= max_replay_programs and !self.replay_programs.contains(request.key)) {
+                var oldest: ?u64 = null;
+                var oldest_used: u64 = std.math.maxInt(u64);
+                var it = self.replay_programs.iterator();
+                while (it.next()) |entry| if (entry.value_ptr.*.used < oldest_used) {
+                    oldest_used = entry.value_ptr.*.used;
+                    oldest = entry.key_ptr.*;
+                };
+                if (oldest) |old| self.forgetReplayProgram(old);
+            }
+            self.forgetReplayProgram(request.key);
+            self.replay_clock += 1;
+            program.used = self.replay_clock;
+            self.replay_programs.put(self.allocator, request.key, program) catch break :keep false;
+            break :keep true;
+        };
+        if (!kept) {
+            self.dropReplayProgram(program);
+            self.replay_refusal = "out of memory";
+            self.stats.replay_refused += 1;
+            return;
+        }
+        self.stats.replay_programs += 1;
+        if (relaunchDiagEnabled()) std.log.info("plan: replay program kept: {d} frames, {d} steps, {d} results, {d} pins, {d} inputs", .{ program.frames.len, program.steps.len, program.outputs, program.pins.len, program.inputs.len });
+    }
+
+    /// Whether the forward `replayKey(key, host)` has a replay program.
+    pub fn hasReplayProgram(self: *const PlanCompute, key: u64, host: u64) bool {
+        return self.replay_programs.contains(replayKey(key, host));
+    }
+
+    /// Run the forward `key` by relaunching its program's frames over
+    /// `inputs` (the forward's replay inputs, as `setReplayInputs` named
+    /// them when it was recorded), without running a call. The result is
+    /// the wrapped backend's tensor, for the caller to free there. Null
+    /// when there is no program for `key` and `host`, an input changed
+    /// type or shape, or a frame refused to relaunch: then nothing of the
+    /// replay is left (the arena is where it was) and the caller runs the
+    /// forward guided. A refusal drops the program; a later verified
+    /// forward records it again.
+    pub fn replay(self: *PlanCompute, key: u64, host: u64, inputs: []const CT) !?CT {
+        const program_key = replayKey(key, host);
+        const program = self.replay_programs.get(program_key) orelse return null;
+        const region = &self.inner.vtable.regions.plan_segment;
+        if (!self.replayRegions() or program.inner != self.inner.ptr or region.constant_generation.?(self.inner.ptr) != program.generation) {
+            self.forgetReplayProgram(program_key);
+            self.stats.replay_misses += 1;
+            return null;
+        }
+        // A new shape or type falls back before anything ran; the program
+        // stays for inputs like the recorded ones.
+        if (inputs.len != program.inputs.len) return null;
+        for (inputs, program.inputs) |tensor, fact| {
+            if ((self.inner.tensorDType(tensor) catch return null) != fact.dtype) return null;
+            if (!((self.inner.tensorShapeMatches(tensor, fact.shape) catch return null) orelse false)) return null;
+        }
+        std.debug.assert(self.key == null and self.nodes.items.len == 0);
+        const outputs = try self.allocator.alloc(?CT, program.outputs);
+        defer self.allocator.free(outputs);
+        @memset(outputs, null);
+        const started = if (self.options.profile) monotonicNs() else 0;
+        defer if (self.options.profile) {
+            self.stats.forward_ns += monotonicNs() -| started;
+        };
+        if (!self.temporaries_open) if (region.begin_temporaries) |begin_temporaries| {
+            self.temporaries_open = begin_temporaries(self.inner.ptr);
+        };
+        defer self.endTemporaries();
+        self.key = key;
+        defer self.key = null;
+        self.frames_ready = region.begin_forward == null;
+        self.beginArenas(key);
+        if (!self.frames_ready or !region.begin_sequence.?(self.inner.ptr)) {
+            self.endArenas(false);
+            return null;
+        }
+        const replayed = run: {
+            var frame_inputs: std.ArrayList(CT) = .empty;
+            defer frame_inputs.deinit(self.allocator);
+            var made: std.ArrayList(CT) = .empty;
+            defer made.deinit(self.allocator);
+            for (program.steps) |step| switch (step) {
+                .free => |id| {
+                    const tensor = outputs[id] orelse break :run false;
+                    outputs[id] = null;
+                    self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+                },
+                .frame => |index| {
+                    const frame = program.frames[index];
+                    frame_inputs.clearRetainingCapacity();
+                    frame_inputs.ensureTotalCapacity(self.allocator, frame.bindings.len) catch break :run false;
+                    for (frame.bindings) |binding| frame_inputs.appendAssumeCapacity(switch (binding) {
+                        .input => |at| inputs[at],
+                        .pin => |token| region.pinned_input.?(self.inner.ptr, token) orelse break :run false,
+                        .output => |id| outputs[id] orelse break :run false,
+                    });
+                    made.resize(self.allocator, frame.outputs) catch break :run false;
+                    const segment: ops.ComputeBackend.PlanSegmentFrame = .{
+                        .key = frame.key,
+                        .relaunchable = true,
+                        .inputs = frame_inputs.items,
+                        .dying = frame.dying,
+                        .staged = frame.staged,
+                    };
+                    const launched = region.relaunch.?(self.inner.ptr, &segment, made.items) catch break :run false;
+                    if (!launched) break :run false;
+                    for (made.items, frame.first_output..) |tensor, id| outputs[id] = tensor;
+                    self.stats.relaunched += 1;
+                    self.stats.frames += 1;
+                },
+            };
+            if (program.end_state) |expected| {
+                const now = if (region.arena_state) |arena_state| arena_state(self.inner.ptr) else null;
+                if (now != expected) break :run false;
+            }
+            break :run outputs[program.result] != null;
+        };
+        if (!replayed) {
+            // Headers the relaunches made go first; then the arena goes back
+            // to where the replay began, undoing what freeing them did too.
+            for (outputs) |slot| if (slot) |tensor| self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+            region.end_sequence.?(self.inner.ptr, false);
+            self.endArenas(false);
+            self.forgetReplayProgram(program_key);
+            self.stats.replay_misses += 1;
+            if (relaunchDiagEnabled()) std.log.info("plan: replay of {x} fell back to the guided forward", .{key});
+            return null;
+        }
+        const result = outputs[program.result].?;
+        outputs[program.result] = null;
+        // Every other result was freed where the recorded forward freed it.
+        for (outputs) |slot| std.debug.assert(slot == null);
+        region.end_sequence.?(self.inner.ptr, true);
+        self.endArenas(true);
+        self.replay_clock += 1;
+        program.used = self.replay_clock;
+        self.stats.replays += 1;
+        self.stats.forwards += 1;
+        return result;
     }
 
     /// Wrap a tensor of the wrapped backend so planned calls can read it.
@@ -1761,6 +2174,7 @@ pub const PlanCompute = struct {
     /// the schedule escapes.
     fn runBorrowedAttention(self: *PlanCompute, comptime op: Op, args: Wrapper(op).Arguments) !?CT {
         self.flush_cause = @tagName(op);
+        self.replayBreak("a borrowed call");
         self.flush_for_borrowed = op != .gqaPagedAttention;
         defer self.flush_for_borrowed = false;
         try self.flush();
@@ -1852,6 +2266,7 @@ pub const PlanCompute = struct {
         const hoist_uploads = self.options.frames and self.key != null and self.options.executor.begin_segment == null;
         if (hoist_uploads) for (nodes) |node| {
             if (node.done or node.inputs.len != 0 or node.extra.len != 0 or !isUpload(node.op)) continue;
+            self.replayBreak("an upload inside the forward");
             self.runNode(node) catch |err| {
                 for (nodes) |other| if (!other.done) self.discard(other);
                 return err;
@@ -1888,6 +2303,8 @@ pub const PlanCompute = struct {
                 }
             }
         }
+        // A segment run by its calls cannot be replayed without them.
+        self.replayBreak("a segment that did not relaunch");
         const continued = self.carried_frame;
         if (continued) {
             // The carried frame takes this segment; its compute scope was
@@ -2130,6 +2547,14 @@ pub const PlanCompute = struct {
         var dying: std.ArrayList(bool) = .empty;
         var seen: std.AutoHashMapUnmanaged(*Handle, void) = .empty;
         var kept: std.ArrayList(*Handle) = .empty;
+        var staged: std.ArrayList(bool) = .empty;
+        // Operands of entries that mutate or depend on residency are never
+        // staged: their writes must land in the tensor itself.
+        var touched: std.AutoHashMapUnmanaged(*Handle, void) = .empty;
+        if (self.options.foreign_by_order) for (nodes) |node| {
+            if (node.done or !mutatesOperands(node.op)) continue;
+            for (node.inputs) |input| try touched.put(arena, input, {});
+        };
         for (nodes) |node| {
             if (node.done) continue;
             for (node.inputs) |input| {
@@ -2137,7 +2562,9 @@ pub const PlanCompute = struct {
                 if ((try seen.getOrPut(arena, input)).found_existing) continue;
                 const tensor = input.inner orelse return false;
                 try inputs.append(arena, tensor);
-                try dying.append(arena, input.freed and !input.external and !input.persistent);
+                const dies = input.freed and !input.external and !input.persistent;
+                try dying.append(arena, dies);
+                try staged.append(arena, self.options.foreign_by_order and input.external and !input.persistent and !dies and !touched.contains(input));
             }
             if (!node.out.freed) try kept.append(arena, node.out);
             for (node.extra) |other| if (!other.freed) try kept.append(arena, other);
@@ -2145,8 +2572,32 @@ pub const PlanCompute = struct {
         frame.relaunchable = true;
         frame.inputs = inputs.items;
         frame.dying = dying.items;
+        if (self.options.foreign_by_order) frame.staged = staged.items;
         survivors.* = kept.items;
         return true;
+    }
+
+    /// Whether `op` may write an operand or answers by its residency, so a
+    /// frame must read that operand in place (`PlanSegmentFrame.staged`).
+    fn mutatesOperands(op: Op) bool {
+        const table = comptime blk: {
+            @setEvalBranchQuota(400_000);
+            const all = std.enums.values(Op);
+            var flags: [all.len]bool = undefined;
+            for (all, 0..) |each, index| {
+                const name = @tagName(each);
+                const behavior = traits.entry(each).behavior;
+                // Entries that reuse or fill an operand's storage say so in
+                // their names.
+                const named = std.mem.indexOf(u8, name, "Consume") != null or std.mem.indexOf(u8, name, "InPlace") != null or
+                    std.mem.indexOf(u8, name, "Into") != null or std.mem.indexOf(u8, name, "Write") != null or
+                    std.mem.indexOf(u8, name, "write") != null or std.mem.indexOf(u8, name, "copy") != null or
+                    std.mem.indexOf(u8, name, "Copy") != null or std.mem.indexOf(u8, name, "Cache") != null;
+                flags[index] = (behavior != .pure and behavior != .ordinary) or named;
+            }
+            break :blk flags;
+        };
+        return table[@backingInt(op)];
     }
 
     /// The tensors of `survivors` after the segment ran, or null when one
@@ -2165,6 +2616,7 @@ pub const PlanCompute = struct {
         const launch = self.inner.vtable.regions.plan_segment.relaunch.?;
         if (!try launch(self.inner.ptr, frame, outputs)) return false;
         for (survivors, outputs) |handle, tensor| handle.inner = tensor;
+        self.recordReplayFrame(nodes, frame, survivors);
         self.stageSubmittedToken();
         for (nodes, 0..) |node, index| {
             const early = index + 1 < nodes.len;
@@ -2782,6 +3234,7 @@ pub const PlanCompute = struct {
         if (handle.inner) |tensor| {
             if (!handle.external) {
                 const free_start = if (self.options.profile) monotonicNs() else 0;
+                self.recordReplayFree(tensor);
                 self.inner.vtable.freeTensor(self.inner.ptr, tensor);
                 if (self.options.profile) self.stats.free_ns += monotonicNs() -| free_start;
             }
@@ -3846,6 +4299,7 @@ fn Wrapper(comptime op: Op) type {
             };
             self.stats.eager_calls += 1;
             if (!settled) self.eager_by_op[@backingInt(op)] += 1;
+            if (!settled) self.replayBreak("a call that ran eagerly");
             const raw = @call(.auto, innerFn(self), call_args);
             const value = if (fallible) try raw else raw;
             if (comptime Payload(R) == CT or Payload(R) == ?CT) {

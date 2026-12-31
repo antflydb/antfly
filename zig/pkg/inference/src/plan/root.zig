@@ -292,7 +292,42 @@ pub fn runDetachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64
             forward.free(result);
         }
     };
-    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish);
+    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish, null);
+}
+
+/// What a forward replays with (`runDetachedReplayable`).
+pub const Replay = struct {
+    /// Every tensor of the wrapped backend the forward reads that changes
+    /// between requests, in an order the caller keeps.
+    inputs: []const ops.CT,
+    /// A hash of every host value the forward reads that `plan_key` does
+    /// not cover (span lengths, mask contents): a replay never sees them.
+    host: u64,
+};
+
+/// `runDetachedWith` for a forward that can be replayed whole
+/// (`PlanCompute.replay`): once a guided forward with every segment
+/// relaunched has recorded a program under `plan_key` and `replay.host`,
+/// later requests relaunch its frames over `replay.inputs` without running
+/// `Forward.run`. The forward must read nothing per request but
+/// `replay.inputs`, host data `replay.host` covers, and model constants.
+pub fn runDetachedReplayable(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype, replay: Replay) !?ops.CT {
+    const Finish = struct {
+        fn keep(plan: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: ops.CT) !ops.CT {
+            _ = ctx;
+            const inner = plan.detach(result) catch |err| {
+                forward.free(result);
+                return err;
+            };
+            plan.finishReplayRecording(inner);
+            return inner;
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: ops.CT) void {
+            _ = ctx;
+            forward.free(result);
+        }
+    };
+    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish, replay);
 }
 
 fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
@@ -318,10 +353,10 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     // entries the model answered at every other shape.
     options.share_entry_outcomes = true;
     if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
-    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish);
+    return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish, null);
 }
 
-fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, options: compute.Options, comptime Forward: type, context: anytype, comptime Finish: type, replay: ?Replay) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     const timed = stats_requested();
     var marks: [4]u64 = @splat(0);
     if (timed) marks[0] = platform.time.monotonicNs();
@@ -338,6 +373,17 @@ fn runCachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, opti
             std.log.info("plan request us: checkout={d} forward={d} end={d} checkin={d}", .{ (marks[1] -| marks[0]) / 1000, (marks[2] -| marks[1]) / 1000, (marks[3] -| marks[2]) / 1000, (now -| before_checkin) / 1000 });
         }
     }
+    if (comptime @typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload == ops.CT) if (replay) |given| {
+        if (try plan.replay(plan_key, given.host, given.inputs)) |result| {
+            if (timed) marks[2] = platform.time.monotonicNs();
+            if (timed) marks[3] = marks[2];
+            if (stats_requested()) logStats(plan);
+            keep = true;
+            return result;
+        }
+        plan.setReplayInputs(PlanCompute.replayKey(plan_key, given.host), given.inputs);
+    };
+    defer plan.clearReplayInputs();
     var forward = plan.backend();
     forward.execution_control = backend.execution_control;
     var attempt: usize = 0;
@@ -386,6 +432,8 @@ pub fn stats_requested() bool {
 pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
     std.log.info("plan: {d} forwards ({d} guided, {d} diverged), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined, {d} shared answers", .{ stats.forwards, stats.guided_forwards, stats.divergences, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames, stats.shared_answers });
+    if (stats.replay_programs != 0 or stats.replays != 0 or stats.replay_misses != 0 or stats.replay_refused != 0)
+        std.log.info("plan replay: {d} programs, {d} replays, {d} misses, {d} refused (last: {s})", .{ stats.replay_programs, stats.replays, stats.replay_misses, stats.replay_refused, plan.replay_refusal });
     std.log.info("plan ML IR compiled={d} reused={d} tensor={d} groups={d} opaque={d}", .{ stats.ir_compilations, stats.ir_reuses, stats.ir_tensor_calls, stats.ir_group_calls, stats.ir_backend_calls });
     if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d} record={d} exec={d} free={d} relaunch={d} frame_begin={d} pre={d} post={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000, stats.record_ns / 1000, stats.exec_ns / 1000, stats.free_ns / 1000, stats.relaunch_ns / 1000, stats.frame_begin_ns / 1000, stats.pre_ns / 1000, stats.post_ns / 1000 });
     if (plan.declined_error) |err| {

@@ -5784,6 +5784,12 @@ const AudioLayerInputs = struct {
                     const compute: *ProjectorAudioParameters.Cuda = @ptrCast(@alignCast(cb.ptr));
                     if (compute.projector_audio_prepared) break :identity weights.owner.?.cache_identity;
                 }
+                // A store whose projector weights are CUDA model constants
+                // keeps these tables beside them, so a request does not
+                // compute and upload them again (a planned forward replays
+                // over them as it does over its weights).
+                if (weights.gguf != null and weights.owner != null and cb.isDirect(.cuda) and (cudaProjectorResidency(cb) or cudaNativePlanSelected(cb)))
+                    break :identity weights.owner.?.cache_identity;
             }
             break :identity @as(u64, 0);
         } else @as(u64, 0);
@@ -7669,6 +7675,16 @@ fn depthwiseConvWeightCt(
             const key = try AudioCacheRecipe.depthwiseKey(&key_buf, self.name, self.kernel_size, self.hidden);
             const cache = self.store.huggingface and !audioHostOps().resident and (self.cb.kind() == .metal or self.cb.kind() == .cuda);
             if (cache) if (try self.cb.modelConstant(key, null)) |hit| return hit;
+            // A GGUF store on CUDA keeps the converted weight as a model
+            // constant under its projector identity, as its linear weights
+            // are, instead of reading and uploading it every request.
+            var gguf_layout: [64]u8 = undefined;
+            var gguf_key_buf: [256]u8 = undefined;
+            const gguf_key = if (!self.store.huggingface and !audioHostOps().resident)
+                self.store.cudaWeightKey(&gguf_key_buf, try std.fmt.bufPrint(&gguf_layout, "depthwise:{d}:{d}", .{ self.kernel_size, self.hidden }), self.name)
+            else
+                null;
+            if (gguf_key) |constant_key| if (try self.cb.modelConstant(constant_key, null)) |hit| return hit;
             if (cache and self.cb.kind() == .cuda) {
                 if (self.store.residentWeight(self.name)) |resident| {
                     defer self.cb.free(resident);
@@ -7718,10 +7734,11 @@ fn depthwiseConvWeightCt(
             const geometry = try AudioCacheRecipe.depthwiseSource(weight.shape, self.kernel_size, self.hidden, self.store.gguf == null);
             if (weight.data.len != geometry.elements) return error.InvalidTensorShape;
             const shape = [_]i32{ @intCast(self.kernel_size), @intCast(self.hidden) };
-            if (geometry.layout == .kernel_first) return self.finish(weight.data, &shape, key, cache);
-            const transposed = try transposeMatrix(self.allocator, weight.data, self.hidden, self.kernel_size);
-            defer self.allocator.free(transposed);
-            return self.finish(transposed, &shape, key, cache);
+            const transposed = if (geometry.layout == .kernel_first) null else try transposeMatrix(self.allocator, weight.data, self.hidden, self.kernel_size);
+            defer if (transposed) |values| self.allocator.free(values);
+            const data = transposed orelse weight.data;
+            if (gguf_key) |constant_key| return self.store.publishCudaWeight(constant_key, try deviceResidentFromFloat32(self.cb, data, &shape));
+            return self.finish(data, &shape, key, cache);
         }
     };
     return store.cached(name, Load{ .cb = store.cb, .allocator = allocator, .store = store, .name = name, .kernel_size = kernel_size, .hidden = hidden });
@@ -14727,7 +14744,19 @@ const SandwichTowerWeights = struct {
 
     fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config, all_layers: bool) !SandwichTowerWeights {
         const cb = store.cb;
-        const unit_norm = try unitNormWeight(cb, allocator, cfg.vision_hidden / cfg.head_count);
+        // A CUDA store keeps the head norm's ones beside its weights (the
+        // key `unitNormWeight` uses is EmbeddingGemma 2's), so a replayed
+        // tower reads it as a model constant.
+        const unit_norm = unit: {
+            var key_buf: [256]u8 = undefined;
+            const dim = cfg.vision_hidden / cfg.head_count;
+            const key = store.cudaWeightKey(&key_buf, "ones", "v.head_unit_norm") orelse break :unit try unitNormWeight(cb, allocator, dim);
+            if (try cb.modelConstant(key, null)) |hit| break :unit hit;
+            const ones = try allocator.alloc(f32, dim);
+            defer allocator.free(ones);
+            @memset(ones, 1.0);
+            break :unit try store.publishCudaWeight(key, try deviceResidentFromFloat32(cb, ones, &.{@intCast(dim)}));
+        };
         errdefer cb.free(unit_norm);
         const layers = try allocator.alloc(vision_encoder.SandwichLayer, if (all_layers) cfg.block_count else 0);
         errdefer allocator.free(layers);
@@ -14749,7 +14778,139 @@ const SandwichTowerInput = struct {
     positioned: CT,
     geometry: Geometry,
     batch: usize,
+    /// What the planned tower's spatial pool reads besides its rows; null
+    /// for the source path (`prepareSpatialProjector`).
+    pool: ?*const TowerPool = null,
 };
+
+/// The planned tower's spatial pool inputs, made on the store's backend
+/// before the forward: each merge tap's source rows as a device index
+/// table and the standardization bias and scale. On CUDA they are model
+/// constants (one per geometry), so a replayed tower reads them as it reads
+/// its weights; the forward itself then makes no upload and asks no shape.
+const TowerPool = struct {
+    indices: []CT,
+    bias: ?CT = null,
+    scale: ?CT = null,
+    /// `[vision_hidden]` ones, the weight of the unit RMS norm before the
+    /// input projection (`rmsNormNoScaleCt` makes it under a key only
+    /// EmbeddingGemma 2's backends keep).
+    ones: ?CT = null,
+
+    fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config, geometry: Geometry, batch: usize) !TowerPool {
+        const cb = store.cb;
+        const merge = cfg.spatial_merge_size;
+        const tokens = geometry.tokenCount();
+        // Metal's fused pool takes every F32 tower; CUDA's declines it
+        // (`spatialPoolPrepareOp` pools F32 for EmbeddingGemma 2 only), so
+        // only there are the taps gathered.
+        const gathered = cb.kind() == .cuda;
+        const indices = try allocator.alloc(CT, if (gathered) merge * merge else 0);
+        var made: usize = 0;
+        errdefer {
+            for (indices[0..made]) |tensor| cb.free(tensor);
+            allocator.free(indices);
+        }
+        const rows = try allocator.alloc(f32, batch * tokens);
+        defer allocator.free(rows);
+        if (gathered) for (0..merge) |dy| for (0..merge) |dx| {
+            // As `averagePoolSpatialBatchTensor` takes them, tap by tap.
+            for (0..batch) |b| for (0..geometry.pooled_y) |py| for (0..geometry.pooled_x) |px| {
+                rows[b * tokens + py * geometry.pooled_x + px] = @floatFromInt(b * geometry.grid_x * geometry.grid_y + (py * merge + dy) * geometry.grid_x + px * merge + dx);
+            };
+            var layout: [96]u8 = undefined;
+            var key_buf: [256]u8 = undefined;
+            const key = store.cudaWeightKey(&key_buf, try std.fmt.bufPrint(&layout, "pool-index:{d}:{d}:{d}:{d}:{d}:{d}", .{ geometry.grid_x, geometry.grid_y, geometry.pooled_x, geometry.pooled_y, batch, dy * merge + dx }), "v.pool");
+            const hit = if (key) |name| try cb.modelConstant(name, null) else null;
+            indices[made] = hit orelse try store.publishCudaWeight(key, try deviceResidentFromFloat32(cb, rows, &.{@intCast(rows.len)}));
+            made += 1;
+        };
+        var pool: TowerPool = .{ .indices = indices };
+        errdefer pool.deinit(cb, allocator);
+        {
+            const ones = try allocator.alloc(f32, cfg.vision_hidden);
+            defer allocator.free(ones);
+            @memset(ones, 1.0);
+            pool.ones = try standardizationConstant(store, "v.unit_norm_ones", ones);
+        }
+        if (store.gguf) |gguf| {
+            var bias = try loadOptionalTensorF32(gguf, "v.std_bias");
+            defer if (bias) |*value| value.deinit();
+            var scale = try loadOptionalTensorF32(gguf, "v.std_scale");
+            defer if (scale) |*value| value.deinit();
+            if (bias != null or scale != null) {
+                if (bias == null or scale == null or bias.?.data.len != cfg.vision_hidden or scale.?.data.len != cfg.vision_hidden) return error.InvalidStandardizationTensorShape;
+                pool.bias = try standardizationConstant(store, "v.std_bias", bias.?.data);
+                pool.scale = try standardizationConstant(store, "v.std_scale", scale.?.data);
+            }
+        }
+        return pool;
+    }
+
+    fn standardizationConstant(store: *ProjectorWeights, name: []const u8, values: []const f32) !CT {
+        var key_buf: [256]u8 = undefined;
+        const key = store.cudaWeightKey(&key_buf, "standardize", name);
+        if (key) |constant_key| if (try store.cb.modelConstant(constant_key, null)) |hit| return hit;
+        return store.publishCudaWeight(key, try deviceResidentFromFloat32(store.cb, values, &.{@intCast(values.len)}));
+    }
+
+    /// The tensors a replayed tower reads from the pool.
+    fn appendTensors(self: *const TowerPool, allocator: std.mem.Allocator, list: *std.ArrayList(CT)) !void {
+        try list.appendSlice(allocator, self.indices);
+        if (self.bias) |tensor| try list.append(allocator, tensor);
+        if (self.scale) |tensor| try list.append(allocator, tensor);
+        if (self.ones) |tensor| try list.append(allocator, tensor);
+    }
+
+    fn deinit(self: *TowerPool, cb: *const ComputeBackend, allocator: std.mem.Allocator) void {
+        for (self.indices) |tensor| cb.free(tensor);
+        allocator.free(self.indices);
+        if (self.bias) |tensor| cb.free(tensor);
+        if (self.scale) |tensor| cb.free(tensor);
+        if (self.ones) |tensor| cb.free(tensor);
+        self.* = undefined;
+    }
+};
+
+/// `prepareSpatialProjector` for the planned tower: the backend's fused
+/// pool where it takes the rows, otherwise the same merge-tap sum, scale
+/// and standardization as `averagePoolSpatialBatchTensor` and
+/// `standardizeSpatialTensor`, with each tap gathered through its device
+/// index table (the same copy `takeRows` makes from host indices, which a
+/// CUDA graph cannot record).
+fn towerSpatialPool(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, input: CT, cfg: Config, geometry: Geometry, batch: usize, pool: *const TowerPool) !CT {
+    if (cb.vtable.spatialPoolPrepare != null) {
+        if (try cb.spatialPoolPrepare(input, pool.bias, pool.scale, .{ .batch = @intCast(batch), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .merge = @intCast(cfg.spatial_merge_size), .dim = @intCast(cfg.vision_hidden), .publication = .full_f32, .physical_rows = 0, .batched_source_gemm = false })) |result| return result;
+    }
+    if (pool.indices.len == 0) return prepareSpatialProjector(cb, allocator, store, input, cfg, geometry, batch, false, null);
+    const source_rows = batch * geometry.grid_x * geometry.grid_y;
+    const source_shape = [_]i64{ @intCast(source_rows), @intCast(cfg.vision_hidden) };
+    const source = try cb.primReshape(input, &source_shape);
+    defer cb.free(source);
+    var sum: ?CT = null;
+    defer if (sum) |tensor| cb.free(tensor);
+    for (pool.indices) |indices| {
+        const rows = try cb.primGather(source, indices, 0, &source_shape);
+        if (sum) |previous| {
+            defer cb.free(rows);
+            const next = try cb.add(previous, rows);
+            cb.free(previous);
+            sum = next;
+        } else sum = rows;
+    }
+    const scale = @sqrt(@as(f32, @floatFromInt(cfg.vision_hidden))) / @as(f32, @floatFromInt(cfg.spatial_merge_size * cfg.spatial_merge_size));
+    const pooled = (try cb.multiplyScalar(sum orelse return error.InvalidPatchEmbeddingShape, scale)) orelse return error.UnsupportedResidentGemma4Vision;
+    defer cb.free(pooled);
+    const target = [_]i64{ @intCast(batch * geometry.tokenCount()), @intCast(cfg.vision_hidden) };
+    const bias = pool.bias orelse return cb.primReshape(pooled, &target);
+    const bias_rows = try cb.primBroadcastInDim(bias, &target, &.{1}, &.{@intCast(cfg.vision_hidden)});
+    defer cb.free(bias_rows);
+    const scale_rows = try cb.primBroadcastInDim(pool.scale.?, &target, &.{1}, &.{@intCast(cfg.vision_hidden)});
+    defer cb.free(scale_rows);
+    const centered = try cb.primSubtract(pooled, bias_rows);
+    defer cb.free(centered);
+    return cb.multiply(centered, scale_rows);
+}
 
 /// The tower from positioned rows to projected tokens on the shared block:
 /// its RMS sandwich layers, then the spatial pool, standardization, unit
@@ -14788,11 +14949,15 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
     };
     const standardized = blk: {
         defer if (encoded != input.positioned) cb.free(encoded);
+        if (input.pool) |pool| break :blk try towerSpatialPool(cb, allocator, store, encoded, cfg, geometry, batch, pool);
         break :blk try prepareSpatialProjector(cb, allocator, store, encoded, cfg, geometry, batch, false, null);
     };
     defer cb.free(standardized);
     const tokens = batch * geometry.tokenCount();
-    const normed = try rmsNormNoScaleCt(cb, allocator, standardized, tokens, cfg.vision_hidden, cfg.layer_norm_eps);
+    const normed = if (input.pool) |pool|
+        try cb.rmsNorm(standardized, pool.ones.?, cfg.vision_hidden, cfg.layer_norm_eps)
+    else
+        try rmsNormNoScaleCt(cb, allocator, standardized, tokens, cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normed);
     const projection = if (weights.layers.len != 0) weights.projection else try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
     return cb.linearNoBias(normed, projection, tokens, cfg.vision_hidden, cfg.text_hidden);
@@ -14820,7 +14985,6 @@ fn sandwichTowerPlans() *plan_mod.Cache {
 /// (consumed), projected tokens `[batch * tokens, text_hidden]` out.
 fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     defer cb.free(positioned);
-    const input: SandwichTowerInput = .{ .positioned = positioned, .geometry = geometry, .batch = batch };
     // Native runs the ops eagerly, one layer's converted weights at a time:
     // planned it was 2.0 against 1.9 s for a 280-token E2B image on an M4 Max
     // CPU, the same tokens (plan-execution.md, "Gemma 4 E2B and E4B on
@@ -14828,6 +14992,9 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     const planned = plan_mod.requested() and cb.kind() != .native;
     var weights = try SandwichTowerWeights.load(store, allocator, cfg, planned);
     defer weights.deinit(cb, allocator);
+    var pool: ?TowerPool = if (planned) try TowerPool.load(store, allocator, cfg, geometry, batch) else null;
+    defer if (pool) |*value| value.deinit(cb, allocator);
+    const input: SandwichTowerInput = .{ .positioned = positioned, .geometry = geometry, .batch = batch, .pool = if (pool) |*value| value else null };
     const Forward = struct {
         store: *ProjectorWeights,
         weights: *const SandwichTowerWeights,
@@ -14851,8 +15018,16 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67347674);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.text_hidden, geometry.grid_x, geometry.grid_y, geometry.pooled_x, geometry.pooled_y, batch, @intFromBool(cfg.video_batch_after_first), @backingInt(cb.kind()) }));
+    // A replayed tower reads the request's positioned rows and the model's
+    // weights (model constants) and nothing else per request; the key
+    // holds every host value its calls take.
+    var replay_inputs: std.ArrayList(CT) = .empty;
+    defer replay_inputs.deinit(allocator);
+    try replay_inputs.append(allocator, positioned);
+    if (pool) |*value| try value.appendTensors(allocator, &replay_inputs);
+    const replay: plan_mod.Replay = .{ .inputs = replay_inputs.items, .host = 0 };
     const projected = if (planned)
-        (try plan_mod.runDetachedWith(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
+        (try plan_mod.runDetachedReplayable(cb.*, sandwichTowerPlans(), hasher.final(), options, Forward, forward, replay)) orelse try sandwichTowerForward(cb, allocator, store, &weights, cfg, input)
     else
         try sandwichTowerForward(cb, allocator, store, &weights, cfg, input);
     return .{ .embeddings = projected, .tokens = geometry.tokenCount() };
@@ -14967,5 +15142,21 @@ fn plannedAudioEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67346175);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.audio_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.output_hidden, cfg.text_hidden, inputs.valid_mask.len, segments.len, @backingInt(cb.kind()) }));
-    return (try plan_mod.runDetachedWith(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward)) orelse forward.run(cb);
+    // A replayed forward reads the request's rows and masks (and the
+    // inputs' tables, model constants or not) and nothing else per
+    // request; the host values its calls take are the mask and the spans.
+    var replay_inputs: std.ArrayList(CT) = .empty;
+    defer replay_inputs.deinit(allocator);
+    try replay_inputs.appendSlice(allocator, &.{ hidden, inputs.valid_ct, inputs.rel_in, inputs.ones });
+    if (inputs.segment_starts) |tensor| try replay_inputs.append(allocator, tensor);
+    if (inputs.segment_valid) |tensor| try replay_inputs.append(allocator, tensor);
+    try replay_inputs.appendSlice(allocator, inputs.scales);
+    try replay_inputs.appendSlice(allocator, inputs.relative_keys);
+    var host = std.hash.Wyhash.init(0x67346168);
+    host.update(std.mem.sliceAsBytes(inputs.valid_mask));
+    host.update(std.mem.sliceAsBytes(segments));
+    host.update(std.mem.sliceAsBytes(inputs.segments));
+    host.update(std.mem.asBytes(&[_]usize{ rows, inputs.relative_key_start, @intFromBool(inputs.segment_starts != null), @intFromBool(inputs.segment_valid != null), inputs.relative_keys.len }));
+    const replay: plan_mod.Replay = .{ .inputs = replay_inputs.items, .host = host.final() };
+    return (try plan_mod.runDetachedReplayable(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward, replay)) orelse forward.run(cb);
 }
