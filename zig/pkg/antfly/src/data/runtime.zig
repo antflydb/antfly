@@ -28379,7 +28379,12 @@ pub const DataServer = struct {
                 try self.check();
                 return .{ .intent = known.intent, .digest = known.digest };
             }
-            const bytes = try store.getStatementPreparationWithBudget(alloc, svc.metadata_group_id, table_id, budget) orelse return error.MissingStatementPreparation;
+            const bytes = try store.getStatementPreparationForInstall(alloc, svc.metadata_group_id, .{
+                .table = table_id,
+                .name = self.name,
+                .digest = self.digest,
+            }, budget) orelse return error.MissingStatementPreparation;
+            defer alloc.free(bytes);
             const intent = try ActivationControl.decode(alloc, ActivationControl.Intent, bytes);
             const prepared = try Preparation.checked(alloc, intent, self.digest);
             try self.check();
@@ -89724,19 +89729,23 @@ fn consumerTests() type {
                 try t.expectEqualDeep(ranges[4095], plan.intent.ranges[4095]);
                 if (i == 0) {
                     try t.expect(plan.owner == .response);
+                    var same = try load(&reader, a, 7, budget, &plan);
+                    defer same.release();
+                    try t.expect(same.owner == .borrowed);
+                    try t.expectEqual(plan.intent.ranges.ptr, same.intent.ranges.ptr);
                 } else {
                     try t.expect(plan.owner == .cached);
                     try t.expectEqual(source.statement_plan.?.intent.ranges.ptr, plan.intent.ranges.ptr);
                     try t.expectEqual(2, source.statement_plan.?.references.load(.acquire));
                 }
                 try t.expectEqual(1, stub.full);
-                try t.expectEqual(i, stub.checks);
+                try t.expectEqual(i + 1, stub.checks);
             }
             // Only an actual availability miss may use the other voter.
             stub.failure = .transient;
             var retried = try load(&reader, a, 7, budget, null);
             defer retried.release();
-            try t.expectEqual(4, stub.checks);
+            try t.expectEqual(5, stub.checks);
             const rejections = [_]Failure{ .changed, .group, .incarnation, .table, .digest, .oversized, .transport_limit, .unknown, .forbidden };
             for (rejections) |failure| {
                 stub.failure = failure;
@@ -89770,14 +89779,22 @@ fn consumerTests() type {
             try t.expect(confirmed.owner == .borrowed);
             try t.expectEqual(retried.intent.ranges.ptr, confirmed.intent.ranges.ptr);
             try t.expectEqual(1, retried.owner.cached.references.load(.acquire));
+            // This different full preparation is internally consistent but
+            // belongs to a different incarnation. Reject after parsing, keep
+            // the old cached plan, and release the unadmitted response.
+            stub.plan.incarnation = @splat('2');
+            var foreign = reader;
+            foreign.digest = try stub.plan.digest(a);
+            try t.expectError(error.MetadataIncarnationMismatch, load(&foreign, a, 7, budget, null));
+            try t.expectEqual(next.table, source.statement_plan.?.intent.table);
             var stopped: std.atomic.Value(bool) = .init(true);
             var canceled = budget;
             canceled.cancellation = .fromAtomic(&stopped);
             try t.expectError(error.Canceled, load(&reader, a, 7, canceled, &retried));
             clock.monotonic_ns += std.time.ns_per_s;
             try t.expectError(error.DeadlineExceeded, load(&reader, a, 7, budget, &retried));
-            try t.expectEqual(1, stub.full);
-            try t.expectEqual(5 + 2 * rejections.len, stub.checks);
+            try t.expectEqual(2, stub.full);
+            try t.expectEqual(6 + 2 * rejections.len, stub.checks);
         }
 
         test "remote metadata source pins one cluster incarnation across cache invalidation" {

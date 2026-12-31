@@ -7797,6 +7797,21 @@ test "selected owner readiness compiled timeline preparation survives store repl
             .incarnation = incarnation,
             .digest = digest,
         };
+        const selection = @import("../metadata/storage/raft_apply_contract.zig").StatementPreparationSelection{
+            .table = confirmation.table,
+            .name = confirmation.name,
+            .digest = confirmation.digest,
+        };
+        const exact = try store.getStatementPreparationForInstall(a, group, selection, .{}) orelse return error.MissingStatementPreparation;
+        defer a.free(exact);
+        try std.testing.expectEqualSlices(u8, encoded, exact);
+        var wrong_selection = selection;
+        wrong_selection.name = "other";
+        try std.testing.expectError(error.InvalidTableTransitionFence, store.getStatementPreparationForInstall(a, group, wrong_selection, .{}));
+        wrong_selection = selection;
+        wrong_selection.digest[0] ^= 1;
+        try std.testing.expectError(error.InvalidTableTransitionFence, store.getStatementPreparationForInstall(a, group, wrong_selection, .{}));
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.getStatementPreparationForInstall(a, group, selection, .{ .deadline_ns = 0 }));
         try std.testing.expect(try store.statementPreparationMatches(group, confirmation, .{}));
         var changed = confirmation;
         changed.incarnation[0] ^= 1;

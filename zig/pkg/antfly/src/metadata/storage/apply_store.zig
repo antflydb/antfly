@@ -49851,6 +49851,20 @@ pub const ApplyStore = struct {
     /// The logical cut must still match. A stale placement is deliberately
     /// visible so the successor can CAS a rebind before collecting receipts.
     pub fn getStatementPreparationWithBudget(self: *ApplyStore, a: std.mem.Allocator, group: u64, table: u64, budget: StatementBudget) !?[]u8 {
+        return self.readPendingPreparation(a, group, table, null, budget);
+    }
+
+    const ExpectedPreparation = struct {
+        name: []const u8,
+        digest: [32]u8,
+        incarnation: ?[32]u8 = null,
+    };
+
+    pub fn getStatementPreparationForInstall(self: *ApplyStore, a: std.mem.Allocator, group: u64, select: apply_contract.StatementPreparationSelection, budget: StatementBudget) !?[]u8 {
+        return self.readPendingPreparation(a, group, select.table, .{ .name = select.name, .digest = select.digest }, budget);
+    }
+
+    fn readPendingPreparation(self: *ApplyStore, a: std.mem.Allocator, group: u64, table: u64, expected: ?ExpectedPreparation, budget: StatementBudget) !?[]u8 {
         try budget.checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
@@ -49859,7 +49873,7 @@ pub const ApplyStore = struct {
         if (try StatementActivationReceipt.read(value) != null) return null;
         const bytes = try a.dupe(u8, value);
         errdefer a.free(bytes);
-        if (!try self.validateStatementPreparationTxn(&txn, group, table, bytes, null, budget)) return error.InvalidTableTransitionFence;
+        if (!try self.validateStatementPreparationTxn(&txn, group, table, bytes, expected, budget)) return error.InvalidTableTransitionFence;
         return bytes;
     }
 
@@ -49932,19 +49946,20 @@ pub const ApplyStore = struct {
         var buf: [192]u8 = undefined;
         const value = try stagingGet(&txn, try statementActivationKey(&buf, group, check.table)) orelse return false;
         if (try StatementActivationReceipt.read(value) != null) return false;
-        if (!try self.validateStatementPreparationTxn(&txn, group, check.table, value, check, budget)) return false;
+        if (!try self.validateStatementPreparationTxn(&txn, group, check.table, value, .{ .name = check.name, .digest = check.digest, .incarnation = check.incarnation }, budget)) return false;
         if (view) |key| self.preparation_confirmation.remember(key, group, check);
         return true;
     }
 
-    fn validateStatementPreparationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, table: u64, bytes: []const u8, expected: ?apply_contract.StatementPreparationCheck, budget: StatementBudget) !bool {
+    fn validateStatementPreparationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, table: u64, bytes: []const u8, expected: ?ExpectedPreparation, budget: StatementBudget) !bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const intent = try statement_activation.decode(arena.allocator(), statement_activation.Intent, bytes);
         if (intent.table != table or intent.metadata_group != group) return error.InvalidTableTransitionFence;
         const digest = try intent.digest(arena.allocator());
         if (expected) |check| {
-            if (!std.meta.eql(check.incarnation, intent.incarnation) or !std.meta.eql(check.digest, digest)) return false;
+            if (!std.meta.eql(check.digest, digest)) return false;
+            if (check.incarnation) |incarnation| if (!std.meta.eql(incarnation, intent.incarnation)) return false;
             var buf: [192]u8 = undefined;
             const raw = try stagingGet(txn, try tableKeyForGroup(&buf, group, table)) orelse return false;
             const record = try decodeTableRecord(arena.allocator(), raw);

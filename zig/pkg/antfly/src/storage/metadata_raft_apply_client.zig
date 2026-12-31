@@ -590,6 +590,16 @@ pub const RaftApplyStore = struct {
         return self.controlledProjection(bool, self.alloc, group, .{ .statement_preparation_matches = check }, budget);
     }
 
+    pub fn getStatementPreparationForInstall(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, selection: contract.StatementPreparationSelection, budget: ProjectionBudget) !?[]u8 {
+        // Already validated inside one projection. Return the original bytes
+        // without JSON-escaping the full range vector across the owner ABI.
+        var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_preparation_for_install = selection }, budget);
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        if (response.len > @import("../metadata/storage/statement_activation.zig").max_encoded_bytes) return error.StorageKernelFailure;
+        return try alloc.dupe(u8, response.slice());
+    }
+
     pub fn getStatementPreparationWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();

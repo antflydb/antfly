@@ -2479,8 +2479,10 @@ pub const Activation = struct {
     }
 };
 
+pub const max_encoded_bytes = Split.Decision.limit;
+
 pub fn decode(a: std.mem.Allocator, comptime T: type, bytes: []const u8) !T {
-    if (bytes.len == 0 or bytes.len > Split.Decision.limit) return error.InvalidTableTransitionFence;
+    if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidTableTransitionFence;
     if (comptime T == Split.Publication or T == Split.Retirement or T == Activation) {
         if (!std.mem.startsWith(u8, bytes, T.magic)) return error.InvalidTableTransitionFence;
         var r: std.Io.Reader = .fixed(bytes[T.magic.len..]);
