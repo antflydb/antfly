@@ -2148,6 +2148,25 @@ def test_released_proof_inventory_matches_pytest_collection(module):
     assert cases == sorted(local.expected_cases(matrix))
 
 
+def test_enrollment_runbook_matches_verifier_inputs():
+    guide = (local.ROOT / "zig/ENCRYPTION.md").read_text()
+    enrollment = guide.split("#### Offline enrollment recovery\n", 1)[1]
+    section = enrollment.split("\n#### ", 1)[0]
+    version = f"v{local.RELEASED_CLI_VERSION}"
+    assert f"/metadata/testdata/{version}/README.md)" in section
+    rows = re.findall(
+        r"^\| *\[[^]]+\]\(e2e/antfly/(test_\w+)\.py\) *\| *(\S+) *\| *(\d+) *\|$",
+        section,
+        re.MULTILINE,
+    )
+    expected = []
+    for module, tests in local.FOCUSED[local.VERIFIER_FOCUS].items():
+        released = any(name.startswith("test_released_") for name in tests)
+        cases = local.expected_cases({module: tests})
+        expected.append((module, version if released else "Generated", str(len(cases))))
+    assert sorted(rows) == sorted(expected)
+
+
 def test_released_roll_inventory_matches_pytest_collection(monkeypatch):
     monkeypatch.delenv("ANTFLY_QUALIFY_MIXED_FORWARDING", raising=False)
     matrix = local.FOCUSED[local.ROLL_UPGRADE_FOCUS]

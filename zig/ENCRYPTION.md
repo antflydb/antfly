@@ -14756,19 +14756,27 @@ ranked snapshot projections.
 
 #### Offline enrollment recovery
 
-Both local server suites require the six packaged checkpoint verifier
-cases, the released v0.3.10 store-root status case and three enrollment
-cases. The latter verify that the Raft hybrid pin survives restart,
-standalone startup refuses a missing enrolled signer and SQL boot
-preserves the verifier through a clean restart and a crash.
-Run them separately from the repository root with the following command.
+The full local server suite and the `checkpoint-verifier-archive` focus
+require the same checks. Use the candidate CLI with the frozen public
+proofs and [released catalog fixtures](pkg/antfly/src/metadata/testdata/v0.3.12/README.md).
+This focus runs without a separate release executable.
+
+| Fixture | Input | Cases |
+| --- | --- | ---: |
+| [Checkpoint archives, promotion and verifier rotation](e2e/antfly/test_checkpoint_verifier_archive.py) | Generated | 11 |
+| [Raft and standalone enrollment across restart and crash](e2e/antfly/test_sql_boot_enrollment.py) | Generated | 3 |
+| [Store-root signature accepted only for status](e2e/antfly/test_cli.py) | v0.3.12 | 1 |
+| [Child and foreign-key receipts bound to the original enrollment](e2e/antfly/test_released_root_proofs.py) | v0.3.12 | 2 |
+| [Archived enrollments and their hybrid successors](e2e/antfly/test_released_enrollment_archive.py) | v0.3.12 | 2 |
+
+Run these checks separately from the repository root.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus checkpoint-verifier-archive --binary zig/zig-out/bin/antfly
 ```
 
-Stripped Debug CLI `ba371f7ed1e8` passed all ten cases on macOS.
+Stripped Debug CLI `ba371f7ed1e8` passed the ten cases then available on macOS.
 CLI `8e15385819ce` passed the seven archive and status cases.
 Earlier CLIs `52d48993609d` and `6abe72794353` passed the six checkpoint cases.
 The cases reconstruct synthetic enrollment checkpoints, verify the original
@@ -14778,8 +14786,8 @@ or supply evidence of an encrypted volume.
 
 #### Upgrade from released root identities
 
-Use a trusted SHA-256 for the extracted release executable, supplied
-independently of the executable under test. The runner requires distinct
+Set `RELEASED_ANTFLY` to the extracted v0.3.12 executable and
+`RELEASED_SHA256` to its independently verified SHA-256. The runner requires distinct
 release and candidate bytes and checks file generations through completion.
 These checks require disposable encrypted volumes and loopback listeners.
 
