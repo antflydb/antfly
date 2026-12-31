@@ -349,7 +349,7 @@ pub const PreparedVoteV1 = struct {
         pub fn required(input: types.BatchRequest) bool {
             return input.graph_writes.len != 0 or input.graph_deletes.len != 0 or
                 input.range_guards.len != 0 or input.normalized_graph_rows or input.graph_preparation != null or
-                input.trigger_receipts.len != 0 or input.row_policy_principal_proof.len != 0;
+                input.trigger_receipts.len != 0 or input.schema_version != null or input.row_policy_principal_proof.len != 0;
         }
 
         fn take(input: *types.BatchRequest) Guarded {
@@ -402,22 +402,27 @@ pub const PreparedVoteV1 = struct {
         }
     };
 
-    /// Predicates are durable PREPARE inputs even on a shard with no
-    /// postimages. They never authorize a standalone row or an empty vote.
     pub fn hasPolicy(self: *const PreparedVoteV1) bool {
         const proof = self.guarded orelse return false;
         return proof.row_policy_principal_proof.len != 0;
     }
 
+    /// SQL describes the operation to apply even on a table with policies
+    /// disabled. A column binding is not evidence of an authenticated user.
+    pub fn hasSqlBinding(self: *const PreparedVoteV1) bool {
+        const binding = self.guarded orelse return false;
+        return binding.schema_version != null or self.hasPolicy();
+    }
+
+    /// Predicates are durable PREPARE inputs even on a shard with no
+    /// postimages. They never authorize a standalone row or an empty vote.
     pub fn hasInput(writes: usize, deletes: usize, prepared: ?PreparedVoteV1) bool {
         const vote = prepared orelse return writes != 0 or deletes != 0;
         if (vote.guarded) |guarded| {
             const rows = writes != 0 or deletes != 0 or vote.transforms.len != 0;
             const edges = guarded.graph_writes.len != 0 or guarded.graph_deletes.len != 0;
-            // A reindex guards the source rows and writes only the postings
-            // participant. Keep the authenticated source predicates in the vote.
-            const policy = guarded.row_policy_principal_proof.len != 0 and (rows or vote.predicates.len != 0);
-            if (!edges and guarded.range_guards.len == 0 and !policy and
+            const fenced = vote.hasSqlBinding() and (rows or vote.predicates.len != 0);
+            if (!edges and guarded.range_guards.len == 0 and !fenced and
                 !(rows and (guarded.normalized_graph_rows or guarded.trigger_receipts.len != 0))) return false;
             if (vote.document_version_scheme != .revision_v1 and (rows or vote.document_version_scheme != .legacy)) return false;
             if (vote.prepared_enrichments_json) |packet| return packet.len != 0 and rows;
@@ -442,8 +447,8 @@ pub const PreparedVoteV1 = struct {
             try evidence.validate();
             try MetadataReceipt.requireEnvelope(&literal);
         } else try MetadataReceipt.requireLiteralInput(&literal, origin);
-        // Only an admitted PREPARE can carry a policy proof. Guarded.take
-        // has moved the complete binding, including a zero schema version.
+        // Only a participant PREPARE can bind a schema or policy. Guarded.take
+        // moves the complete binding, including a zero schema version.
         if (literal.source_producer != .ordinary or literal.schema_version != null or
             literal.row_policy_principal_proof.len != 0 or literal.row_policy_database.len != 0 or
             literal.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;

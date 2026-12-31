@@ -572,7 +572,10 @@ pub const Participant = struct {
                 if (revision == 0 or predicate.expected_content_digest == null) return error.InvalidTimelineVote;
             const requirement = predicate.row_policy_requirement;
             if (requirement == .native and !predicate.unique_absence) continue;
-            if (!prepared.hasPolicy()) return error.InvalidTimelineVote;
+            // SQL supplies the mutation kind for both protected and
+            // unprotected tables. The storage owner checks its policy gate
+            // against the original principal proof when applying this vote.
+            if (!prepared.hasSqlBinding()) return error.InvalidTimelineVote;
             const effect = keys.getPtr(predicate.key) orelse return error.InvalidTimelineVote;
             if (effect.* == .guarded or requirement.isDelete() != (effect.* == .delete) or
                 (requirement != .native and requirement.isInsert() != predicate.unique_absence) or
@@ -745,8 +748,11 @@ pub const Participant = struct {
                             error.VersionConflict, error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return .version_conflict,
                             else => {},
                         }
-                        if (prepared.hasPolicy()) {
-                            if (visibility.Rejection.policyDecision(err)) |denied| return denied;
+                        // A policy may become active between admission and
+                        // ordered apply. Persist the refusal before advancing
+                        // the log even if the caller supplied no principal.
+                        if (visibility.Rejection.policyDecision(err)) |denied| {
+                            if (canRecordPolicyRefusal(prepared, denied)) return denied;
                         }
                     }
                     return err;
@@ -795,11 +801,15 @@ pub fn proposeParticipant(a: std.mem.Allocator, target: Target, before: Proof, p
     return encodeParticipant(a, target, command);
 }
 
+fn canRecordPolicyRefusal(vote: visibility.PreparedVoteV1, reason: visibility.Rejection) bool {
+    return vote.hasPolicy() or (vote.hasSqlBinding() and reason == .row_policy_authentication_required);
+}
+
 pub fn encodeParticipant(a: std.mem.Allocator, target: Target, command: Participant) ![]u8 {
     // Raw participant commands prove no session or policy admission.
     if (command.operation == .begin and command.operation.begin.retention != null) return error.InvalidSourceAdmission;
     if (command.operation == .prepare) if (command.operation.prepare.prepared_v1) |vote| {
-        if (vote.hasPolicy()) return error.InvalidSourceAdmission;
+        if (vote.hasSqlBinding()) return error.InvalidSourceAdmission;
     };
     if (command.operation == .decision or command.operation == .complete or command.operation == .purge) return error.InvalidTimelineDecision;
     return encodeCommand(a, target, command);
@@ -921,7 +931,7 @@ pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: [
         },
         else => {
             const prepared = parsed.value.operation.prepare.prepared_v1 orelse return error.InvalidTimelineRecord;
-            if (!prepared.hasPolicy()) return error.InvalidTimelineRecord;
+            if (!canRecordPolicyRefusal(prepared, reason)) return error.InvalidTimelineRecord;
             return reason.policyFailure();
         },
     }
@@ -2920,6 +2930,13 @@ fn checkPrepareRejection(a: std.mem.Allocator, target: Target, probe: visibility
         var unsigned = Owner{ .current = probe, .failure = error.RowPolicyDenied };
         try std.testing.expectError(error.RowPolicyDenied, applyParticipantWithAdmission(a, &unsigned, target.table, target.fence, receipt, stamp, body, true));
         try std.testing.expectEqual(0, unsigned.size);
+        if (parsed.value.operation.prepare.prepared_v1.?.hasSqlBinding()) {
+            unsigned.failure = error.RowPolicyAuthenticationRequired;
+            try std.testing.expectError(error.TimelineRowPolicyAuthenticationRequired, applyParticipantWithAdmission(a, &unsigned, target.table, target.fence, receipt, stamp, body, true));
+            var restored = Owner{ .current = unsigned.current, .bytes = unsigned.bytes, .size = unsigned.size, .failure = null };
+            try std.testing.expectError(error.TimelineRowPolicyAuthenticationRequired, applyParticipantWithAdmission(a, &restored, target.table, target.fence, receipt, stamp, body, true));
+            try std.testing.expectEqual(0, restored.votes);
+        }
     }
 
     for ([_]anyerror{ error.EnrichmentSourceChanged, error.ArtifactCatalogDrift, error.VersionConflict, error.IntentConflict }) |cause| {
@@ -3529,6 +3546,58 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
             try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, .{ .rows = clock }, plain));
         }
     }
+    // The SQL column binding belongs to the ordered PREPARE even if
+    // no policy, trigger or graph guard accompanies the document.
+    for ([_]u32{ 0, 7 }) |version| {
+        var document = req;
+        document.writes = &.{.{ .key = "x", .value = "{}" }};
+        document.transforms = &.{};
+        document.schema_version = version;
+        document.predicates = &.{.{ .key = "x", .expected_version = 7, .row_policy_requirement = .update_select }};
+        var frozen = packet;
+        frozen.seed_only_documents = &.{};
+        frozen.request_digest = try Packet.requestDigest(a, document);
+        const postimage = try std.json.Stringify.valueAlloc(a, frozen, .{});
+        defer a.free(postimage);
+        document.prepared_enrichments_json = postimage;
+
+        var staged = try StagedPrepare.init(a, target, proof, probe, clock, document, observed);
+        defer staged.deinit(a);
+        const catalog = try target.catalogDigest(a);
+        var changed = document;
+        changed.schema_version = version + 1;
+        try std.testing.expectError(error.InvalidTimelineVote, staged.take(target, ready, 7, changed, catalog));
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, changed, observed));
+        changed.schema_version = null;
+        try std.testing.expectError(error.InvalidTimelineVote, staged.take(target, ready, 7, changed, catalog));
+
+        const bytes = try staged.take(target, ready, 7, document, catalog);
+        defer a.free(bytes);
+        var decoded_document = try decode(a, target, bytes);
+        defer decoded_document.deinit(a);
+        const hash = (try Stamp.decode(&decoded_document.stamp, target.fence)).participant;
+        const parsed = try Participant.parse(a, target.fence, hash, decoded_document.participant_body.?);
+        defer parsed.deinit();
+        const vote = parsed.value.operation.prepare.prepared_v1.?;
+        try std.testing.expect(vote.hasSqlBinding() and !vote.hasPolicy());
+        try std.testing.expectError(error.InvalidSourceAdmission, encodeParticipant(a, target, parsed.value));
+        try checkPrepareRejection(a, target, probe, &decoded_document.stamp, decoded_document.participant_body.?);
+        var intent: local.storage_db_types.TransactionIntentRequest = .{ .writes = &.{.{ .key = "x", .value = "{}" }} };
+        try vote.restore(&intent);
+        try std.testing.expectEqual(@as(?u32, version), intent.schema_version);
+        try std.testing.expectEqualDeep(document.predicates, intent.predicates);
+        try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.captureFrozenRow(try literalEnvelope(document)));
+
+        document.prepared_enrichments_json = null;
+        document.writes = &.{};
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, document, observed));
+        document.predicates = req.predicates;
+        const guarded = try encodePrepare(a, target, probe, clock, document, observed);
+        defer a.free(guarded.bytes);
+        try std.testing.expectEqual(@as(?u32, version), guarded.input.?.guarded.?.schema_version);
+        document.predicates = &.{};
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, document, observed));
+    }
     {
         // A tenant data participant can share a decision with an ordinary
         // grant and stream participant. Rebuild the exact policy-bearing
@@ -3564,7 +3633,9 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, altered, observed));
         altered = secured;
         altered.row_policy_principal_proof = "";
-        try std.testing.expectError(error.UnsupportedTimelineEffect, encodePrepare(a, target, probe, clock, altered, observed));
+        // The schema alone can be encoded. An incomplete principal binding
+        // is still invalid even if it has a valid schema version.
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, altered, observed));
         altered = secured;
         altered.transaction.?.prepare.ordinary_producer = false;
         try std.testing.expectError(error.InvalidSourceAdmission, encodePrepare(a, target, probe, clock, altered, observed));
