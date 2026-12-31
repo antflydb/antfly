@@ -27752,6 +27752,38 @@ pub const DataServer = struct {
         };
     }
 
+    // A read owns the immutable range vector until the installation or
+    // drain ends. A borrowed read is nested inside a longer-lived owner
+    // (the activation round, installation arena, or earlier confirmation).
+    // A snapshot of the bytes is never authority to propose a baseline.
+    const Preparation = struct {
+        intent: ActivationControl.Intent,
+        digest: [32]u8,
+        owner: union(enum) {
+            borrowed,
+            response: std.json.Parsed(ActivationControl.Intent),
+            cached: *RemoteMetadataSource.StatementPlan,
+        } = .borrowed,
+
+        fn checked(a: std.mem.Allocator, intent: ActivationControl.Intent, expected: [32]u8) !Preparation {
+            if (!std.meta.eql(try intent.digest(a), expected)) return error.InvalidTableTransitionFence;
+            return .{ .intent = intent, .digest = expected };
+        }
+
+        fn require(self: *const Preparation, table: u64, digest: [32]u8) !void {
+            if (self.intent.table != table or !std.meta.eql(self.digest, digest)) return error.InvalidTableTransitionFence;
+        }
+
+        fn release(self: *Preparation) void {
+            switch (self.owner) {
+                .borrowed => {},
+                .response => |*parsed| parsed.deinit(),
+                .cached => |plan| plan.release(),
+            }
+            self.* = undefined;
+        }
+    };
+
     // A forwarded install never conveys authority. Read the preparation
     // independently, including after the data-group protocol preflight.
     const RemoteInstallation = struct {
@@ -27759,53 +27791,58 @@ pub const DataServer = struct {
         name: []const u8,
         digest: [32]u8,
 
-        fn read(self: *const @This(), client: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, table: u64, cached: ?*RemoteMetadataSource.StatementPlan, budget: antfly.metadata_http_client.RequestBudget) !?std.json.Parsed(ActivationControl.Intent) {
+        fn read(self: *const @This(), client: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, table: u64, cached: ?*const ActivationControl.Intent, budget: antfly.metadata_http_client.RequestBudget) !?std.json.Parsed(ActivationControl.Intent) {
             if (cached) |plan| {
                 try client.confirmStatementPreparation(uri, .{
                     .table = table,
                     .name = self.name,
                     .digest = self.digest,
-                    .confirm = .{ .metadata_group = plan.intent.metadata_group, .incarnation = plan.intent.incarnation },
+                    .confirm = .{ .metadata_group = plan.metadata_group, .incarnation = plan.incarnation },
                 }, budget);
                 return null;
             }
             return try client.fetchStatementPreparation(uri, table, self.name, self.digest, budget);
         }
 
-        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, table_id: u64, caller: StatementBudget) anyerror!ActivationControl.Intent {
+        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, table_id: u64, caller: StatementBudget, prior: ?*const Preparation) anyerror!Preparation {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const request = statementInstallRequest(caller);
             const remote = self.source;
             const local_deadline = try RemoteMetadataSource.requestDeadlineOnClock(request, remote.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
             const cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(caller.cancellation);
             const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = local_deadline, .io = remote.io, .cancellation = &cancellation };
-            const cached = try remote.retainStatementPlan(table_id, self.digest, budget);
-            defer if (cached) |plan| plan.release();
+            if (prior) |before| try before.require(table_id, self.digest);
+            const cached = if (prior == null) try remote.retainStatementPlan(table_id, self.digest, budget) else null;
+            errdefer if (cached) |plan| plan.release();
+            const candidate = if (prior) |before| &before.intent else if (cached) |plan| &plan.intent else null;
             var last_error: anyerror = error.MissingMetadataApi;
             const endpoints = remote.metadataAuthorityOrder();
             for (0..endpoints.count) |attempt| {
                 try request.ensureActive();
                 const index = endpoints.index(attempt);
                 var client = remote.metadataClient(alloc);
-                var response = self.read(&client, remote.base_uris[index], table_id, cached, budget) catch |err| {
+                var response = self.read(&client, remote.base_uris[index], table_id, candidate, budget) catch |err| {
                     if (terminalStatementAuthorityFailure(err)) return err;
                     last_error = err;
                     continue;
                 };
-                defer if (response) |*full| full.deinit();
+                errdefer if (response) |*full| full.deinit();
                 // A compact response is useful only after a successful
                 // confirmation of this exact immutable vector. A rejection
                 // or timeout must never admit an installation from cache.
-                const intent = if (response) |full| full.value else cached.?.intent;
+                const intent = if (response) |full| full.value else if (prior) |before| before.intent else cached.?.intent;
                 try remote.acceptMetadataIdentityWithBudget(intent.metadata_group, intent.incarnation, budget);
                 try request.ensureActive();
                 remote.noteMetadataAuthoritySuccess(index);
-                if (cached == null) remote.rememberStatementPlan(self.digest, intent);
-                var owned = intent;
-                owned.ranges = try alloc.dupe(ActivationControl.Range, intent.ranges);
-                errdefer alloc.free(owned.ranges);
+                // fetchStatementPreparation verifies the canonical digest
+                // before returning a full response. Cache only those bytes.
+                if (response != null) remote.rememberStatementPlan(self.digest, intent);
                 try request.ensureActive();
-                return owned;
+                return .{
+                    .intent = intent,
+                    .digest = self.digest,
+                    .owner = if (response) |full| .{ .response = full } else if (cached) |plan| .{ .cached = plan } else .borrowed,
+                };
             }
             return last_error;
         }
@@ -27847,17 +27884,17 @@ pub const DataServer = struct {
         return .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation };
     }
 
-    fn loadDrainPreparation(self: *DataServer, a: std.mem.Allocator, table: []const u8, table_id: u64, digest: [32]u8, budget: StatementBudget) !ActivationControl.Intent {
+    fn loadDrainPreparation(self: *DataServer, a: std.mem.Allocator, table: []const u8, table_id: u64, digest: [32]u8, budget: StatementBudget) !Preparation {
         if (self.metadata_http_service) |svc| {
             const request = statementInstallRequest(budget);
             if (svc.statementLeaderTerm(request)) |term| {
-                var local = LocalInstallation{ .service = svc, .term = term, .digest = digest, .request = request };
-                return LocalInstallation.load(&local, a, table_id, budget);
+                var local = LocalInstallation{ .service = svc, .term = term, .name = table, .digest = digest, .request = request };
+                return LocalInstallation.load(&local, a, table_id, budget, null);
             } else |err| if (err != error.NotLeader) return err;
         }
         const source = self.remote_metadata orelse return error.MissingMetadataApi;
         var authority = RemoteInstallation{ .source = source, .name = table, .digest = digest };
-        return RemoteInstallation.load(&authority, a, table_id, budget);
+        return RemoteInstallation.load(&authority, a, table_id, budget, null);
     }
 
     // Only a validated PREPARE can raise the floor. Serialize against the
@@ -27991,7 +28028,9 @@ pub const DataServer = struct {
                 } else if (stage == .uninstalled and !drain)
                     try mounted.inspectInitialOwner(read, digest, &identity)
                 else blk: {
-                    const prepared = try self.loadDrainPreparation(a, table, table_id, digest, budget);
+                    var preparation = try self.loadDrainPreparation(a, table, table_id, digest, budget);
+                    defer preparation.release();
+                    const prepared = preparation.intent;
                     if (prepared.table != table_id) return error.InvalidTimelineOwner;
                     switch (stage) {
                         .uninstalled => break :blk try mounted.prepareDrain(read, prepared, digest, &identity),
@@ -28143,7 +28182,7 @@ pub const DataServer = struct {
         if (server.metadata_http_service) |svc| {
             const request = statementInstallRequest(budget);
             if (svc.statementLeaderTerm(request)) |term| {
-                var local = LocalInstallation{ .service = svc, .term = term, .digest = digest, .request = request };
+                var local = LocalInstallation{ .service = svc, .term = term, .name = table, .digest = digest, .request = request };
                 const ack = try server.installPreparedStatement(.{ .ptr = &local, .load = LocalInstallation.load }, table, table_id, group, budget);
                 try local.check();
                 return ack;
@@ -28309,26 +28348,42 @@ pub const DataServer = struct {
 
         service: *antfly.metadata_service.MetadataHttpService,
         term: u64,
+        name: []const u8,
         digest: [32]u8,
         request: antfly.public_api.operation.RequestContext,
+        captured: ?*const Preparation = null,
 
         fn check(self: *const @This()) !void {
             try self.request.ensureActive();
             if (try self.service.statementLeaderTerm(self.request) != self.term) return error.NotLeader;
         }
 
-        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, table_id: u64, budget: StatementBudget) anyerror!ActivationControl.Intent {
+        fn load(ptr: *anyopaque, alloc: std.mem.Allocator, table_id: u64, budget: StatementBudget, prior: ?*const Preparation) anyerror!Preparation {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try self.check();
             if (self.request.deadline_ns != budget.deadline_ns) return error.InvalidTableTransitionFence;
             const svc = self.service;
             try svc.ensureLinearizableReadWithContext(self.request);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            // The owner of a known vector pins it across this new read
+            // barrier. Confirm every binding against a single catalog cut.
+            if (prior orelse self.captured) |known| {
+                try known.require(table_id, self.digest);
+                if (known.intent.metadata_group != svc.metadata_group_id) return error.InvalidTableTransitionFence;
+                if (!try store.statementPreparationMatches(svc.metadata_group_id, .{
+                    .table = table_id,
+                    .name = self.name,
+                    .incarnation = known.intent.incarnation,
+                    .digest = self.digest,
+                }, budget)) return error.MissingStatementPreparation;
+                try self.check();
+                return .{ .intent = known.intent, .digest = known.digest };
+            }
             const bytes = try store.getStatementPreparationWithBudget(alloc, svc.metadata_group_id, table_id, budget) orelse return error.MissingStatementPreparation;
             const intent = try ActivationControl.decode(alloc, ActivationControl.Intent, bytes);
-            if (!std.meta.eql(try intent.digest(alloc), self.digest)) return error.InvalidTableTransitionFence;
+            const prepared = try Preparation.checked(alloc, intent, self.digest);
             try self.check();
-            return intent;
+            return prepared;
         }
 
         fn deliver(ptr: *anyopaque, intent: ActivationControl.Intent, digest: [32]u8, range: ActivationControl.Range, request: antfly.public_api.operation.RequestContext) anyerror!ActivationControl.Ack {
@@ -28339,16 +28394,20 @@ pub const DataServer = struct {
                 .io = request.deadline_io,
                 .cancellation = request.cancellation,
             };
-            var authority = @This(){ .service = svc, .term = try svc.statementLeaderTerm(request), .digest = digest, .request = request };
-            var scratch = std.heap.ArenaAllocator.init(server.alloc);
-            defer scratch.deinit();
-            const alloc = scratch.allocator();
-            _ = try load(&authority, alloc, intent.table, budget);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const current = try store.getTable(alloc, svc.metadata_group_id, intent.table) orelse return error.TableNotFound;
+            // Forwarding sends only identifiers. The receiving authority
+            // must independently load the preparation at its own barrier.
             if (server.store_registration == null or server.store_registration.?.node_id != range.placement.node or
                 server.store_registration.?.store_id != range.placement.store)
                 return antfly.metadata_service.MetadataHttpService.deliverRemoteStatement(svc, intent, digest, range, request);
+
+            const term = try svc.statementLeaderTerm(request);
+            var scratch = std.heap.ArenaAllocator.init(server.alloc);
+            defer scratch.deinit();
+            const alloc = scratch.allocator();
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const current = try store.getTable(alloc, svc.metadata_group_id, intent.table) orelse return error.TableNotFound;
+            const captured = try Preparation.checked(alloc, intent, digest);
+            var authority = @This(){ .service = svc, .term = term, .name = current.name, .digest = digest, .request = request, .captured = &captured };
             const ack = try server.installPreparedStatement(.{ .ptr = &authority, .load = load }, current.name, intent.table, range.group, budget);
             try authority.check();
             return ack;
@@ -28359,7 +28418,8 @@ pub const DataServer = struct {
     // must read the pending command at the current metadata leader.
     pub const PreparationReader = struct {
         ptr: *anyopaque,
-        load: *const fn (*anyopaque, std.mem.Allocator, u64, StatementBudget) anyerror!ActivationControl.Intent,
+        // The caller holds prior until this call and any nested borrow finish.
+        load: *const fn (*anyopaque, std.mem.Allocator, u64, StatementBudget, ?*const Preparation) anyerror!Preparation,
     };
 
     pub fn installPreparedStatement(self: *DataServer, reader: PreparationReader, table: []const u8, table_id: u64, group: u64, budget: StatementBudget) !ActivationControl.Ack {
@@ -28372,9 +28432,11 @@ pub const DataServer = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
         try checkStatementInstall(budget);
-        const intent = try reader.load(reader.ptr, alloc, table_id, budget);
+        var preparation = try reader.load(reader.ptr, alloc, table_id, budget, null);
+        defer preparation.release();
+        const intent = preparation.intent;
         if (intent.table != table_id) return error.InvalidTimelineOwner;
-        const digest = try intent.digest(alloc);
+        const digest = preparation.digest;
         const range = for (intent.ranges) |r| {
             if (r.group == group) break r;
         } else return error.InvalidTimelineOwner;
@@ -28470,8 +28532,9 @@ pub const DataServer = struct {
             const bytes = try @import("statement_route.zig").encodeInstall(alloc, intent, digest, target, predecessor);
             const preflight = observed orelse try self.preflightStatementInstall(alloc, group, budget);
             const local_deadline = StatementBudget.initIo(null, self.dataRaftIo()).deadlineFrom(budget) orelse return error.Timeout;
-            const current = try reader.load(reader.ptr, alloc, table_id, budget);
-            if (!std.meta.eql(try current.digest(alloc), digest)) return error.InvalidTableTransitionFence;
+            var current = try reader.load(reader.ptr, alloc, table_id, budget, &preparation);
+            defer current.release();
+            try current.require(table_id, digest);
             phase = .propose;
             const token = proposed: {
                 if (!try statementLock(&self.data_raft_mutex, budget)) return error.ReadUnavailable;
@@ -84724,7 +84787,7 @@ fn consumerTests() type {
             }
             try std.testing.expectError(error.MissingMetadataStore, server.installLocalStatementSplit(1, "docs", 1, 21, @splat(0), .{}));
             const authority: DataServer.PreparationReader = .{ .ptr = &fake, .load = struct {
-                fn load(_: *anyopaque, _: std.mem.Allocator, _: u64, budget: StatementBudget) anyerror!DataServer.ActivationControl.Intent {
+                fn load(_: *anyopaque, _: std.mem.Allocator, _: u64, budget: StatementBudget, _: ?*const DataServer.Preparation) anyerror!DataServer.Preparation {
                     if (budget.io == null or budget.deadline_ns != 8 * std.time.ns_per_s or budget.nowNs() != 7 * std.time.ns_per_s)
                         return error.InvalidInstallRequest;
                     return error.MissingStatementPreparation;
@@ -84758,9 +84821,10 @@ fn consumerTests() type {
                 var ordered = route;
                 ordered.quepaxa = try DataServer.ActivationControl.QuePaxaConfig.init(1, 42, &.{ 1, 7, 9 });
                 const prepared_reader: DataServer.PreparationReader = .{ .ptr = &ordered, .load = struct {
-                    fn load(ptr: *anyopaque, _: std.mem.Allocator, id: u64, _: StatementBudget) anyerror!DataServer.ActivationControl.Intent {
+                    fn load(ptr: *anyopaque, a: std.mem.Allocator, id: u64, _: StatementBudget, _: ?*const DataServer.Preparation) anyerror!DataServer.Preparation {
                         const item: *const DataServer.ActivationControl.Range = @ptrCast(@alignCast(ptr));
-                        return .{ .metadata_group = 1, .incarnation = @splat('1'), .table = id, .generation = 1, .definition = @splat(4), .baseline = 1, .ranges = @as(*const [1]DataServer.ActivationControl.Range, @ptrCast(item)) };
+                        const intent: DataServer.ActivationControl.Intent = .{ .metadata_group = 1, .incarnation = @splat('1'), .table = id, .generation = 1, .definition = @splat(4), .baseline = 1, .ranges = @as(*const [1]DataServer.ActivationControl.Range, @ptrCast(item)) };
+                        return .{ .intent = intent, .digest = try intent.digest(a) };
                     }
                 }.load };
                 server.quepaxa_shards = null;
@@ -89638,34 +89702,66 @@ fn consumerTests() type {
             const load = DataServer.RemoteInstallation.load;
             const budget = StatementBudget.initIo(std.time.ns_per_s, clock.io());
             for (0..3) |i| {
-                const plan = try load(&reader, a, 7, budget);
-                defer a.free(plan.ranges);
-                try t.expectEqual(4096, plan.ranges.len);
-                try t.expectEqualDeep(ranges[4095], plan.ranges[4095]);
+                var plan = try load(&reader, a, 7, budget, null);
+                defer plan.release();
+                try t.expectEqual(4096, plan.intent.ranges.len);
+                try t.expectEqualDeep(ranges[4095], plan.intent.ranges[4095]);
+                if (i == 0) {
+                    try t.expect(plan.owner == .response);
+                } else {
+                    try t.expect(plan.owner == .cached);
+                    try t.expectEqual(source.statement_plan.?.intent.ranges.ptr, plan.intent.ranges.ptr);
+                    try t.expectEqual(2, source.statement_plan.?.references.load(.acquire));
+                }
                 try t.expectEqual(1, stub.full);
                 try t.expectEqual(i, stub.checks);
             }
             // Only an actual availability miss may use the other voter.
             stub.failure = .transient;
-            const retried = try load(&reader, a, 7, budget);
-            defer a.free(retried.ranges);
+            var retried = try load(&reader, a, 7, budget, null);
+            defer retried.release();
             try t.expectEqual(4, stub.checks);
             const rejections = [_]Failure{ .changed, .group, .incarnation, .table, .digest, .oversized, .transport_limit, .unknown, .forbidden };
             for (rejections) |failure| {
                 stub.failure = failure;
                 const before = stub.checks;
                 const expected = if (failure == .forbidden) error.Forbidden else error.InvalidTableTransitionFence;
-                try t.expectError(expected, load(&reader, a, 7, budget));
+                try t.expectError(expected, load(&reader, a, 7, budget, null));
                 try t.expectEqual(before + 1, stub.checks);
             }
+            // Another installation evicts this vector during preflight.
+            // Its last reader must still own the exact bytes. Neither that
+            // reference nor a replacement cache entry can grant authority.
+            var next = stub.plan;
+            next.table += 1;
+            source.rememberStatementPlan(try next.digest(a), next);
+            try t.expectEqual(1, retried.owner.cached.references.load(.acquire));
+            try t.expectEqualDeep(ranges[4095], retried.intent.ranges[4095]);
+            try t.expectError(error.InvalidTableTransitionFence, load(&reader, a, 8, budget, &retried));
+            var wrong = reader;
+            wrong.digest[0] ^= 1;
+            try t.expectError(error.InvalidTableTransitionFence, load(&wrong, a, 7, budget, &retried));
+            for (rejections) |failure| {
+                stub.failure = failure;
+                const before = stub.checks;
+                const expected = if (failure == .forbidden) error.Forbidden else error.InvalidTableTransitionFence;
+                try t.expectError(expected, load(&reader, a, 7, budget, &retried));
+                try t.expectEqual(before + 1, stub.checks);
+            }
+            stub.failure = .none;
+            var confirmed = try load(&reader, a, 7, budget, &retried);
+            defer confirmed.release();
+            try t.expect(confirmed.owner == .borrowed);
+            try t.expectEqual(retried.intent.ranges.ptr, confirmed.intent.ranges.ptr);
+            try t.expectEqual(1, retried.owner.cached.references.load(.acquire));
             var stopped: std.atomic.Value(bool) = .init(true);
             var canceled = budget;
             canceled.cancellation = .fromAtomic(&stopped);
-            try t.expectError(error.Canceled, load(&reader, a, 7, canceled));
+            try t.expectError(error.Canceled, load(&reader, a, 7, canceled, &retried));
             clock.monotonic_ns += std.time.ns_per_s;
-            try t.expectError(error.DeadlineExceeded, load(&reader, a, 7, budget));
+            try t.expectError(error.DeadlineExceeded, load(&reader, a, 7, budget, &retried));
             try t.expectEqual(1, stub.full);
-            try t.expectEqual(4 + rejections.len, stub.checks);
+            try t.expectEqual(5 + 2 * rejections.len, stub.checks);
         }
 
         test "remote metadata source pins one cluster incarnation across cache invalidation" {
