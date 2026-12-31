@@ -200,7 +200,9 @@ test "Gemmarilla neural CUDA update learns a lower ranked span and preserves ser
     const states = [_]f32{ 0, 0, 1, 2, -1, -1 };
     var x: [12]f32 = undefined;
     try net.poolInputs(&x, 2, &states, pool);
-    const initial = try t.network.rerank(tmp, &states, pool);
+    var cache = @import("../plan/root.zig").Cache.init(a, .{});
+    defer cache.deinit();
+    const initial = try t.network.rerank(&cache, tmp, &states, pool);
     try std.testing.expectEqual(1, initial.winner(0).?.rank);
     var loss: f64 = 0;
     for (0..8) |_| loss = try t.batch(a, &x, &.{ 0.2, 0 }, &.{.{ .first = 0, .end = 2, .gold = 1 }}, 0.01);
@@ -211,8 +213,8 @@ test "Gemmarilla neural CUDA update learns a lower ranked span and preserves ser
     try std.testing.expect(!std.mem.eql(f32, before.output, after.output));
     const reloaded = try net.Network.init(&cb, after);
     defer reloaded.deinit();
-    const predicted = try t.network.rerank(tmp, &states, pool);
-    const served = try reloaded.rerank(tmp, &states, pool);
+    const predicted = try t.network.rerank(&cache, tmp, &states, pool);
+    const served = try reloaded.rerank(&cache, tmp, &states, pool);
     try std.testing.expectEqual(2, served.winner(0).?.rank);
     for (predicted.docs[0], served.docs[0]) |p, s| try std.testing.expectApproxEqAbs(p.rerank_score.?, s.rerank_score.?, 1e-5);
 }
@@ -369,7 +371,9 @@ test "Gemmarilla CUDA verifier learns independent support for two fixed passage 
     const weights = try set.fitVerifier(a, arena.allocator(), &cb);
     const network = try net.Network.init(&cb, weights);
     defer network.deinit();
-    const scores = try network.forward(a, set.rows.items[0 .. width * 2]);
+    var cache = @import("../plan/root.zig").Cache.init(a, .{});
+    defer cache.deinit();
+    const scores = try network.forward(&cache, a, set.rows.items[0 .. width * 2]);
     defer a.free(scores);
     try std.testing.expect(scores[0] > 0 and scores[1] < 0);
 }

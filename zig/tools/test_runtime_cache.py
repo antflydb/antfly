@@ -1840,11 +1840,12 @@ class RuntimeCacheTest(unittest.TestCase):
         )
 
     def test_host_generator_cache_contracts(self):
-        names = ("openapi-zig", "antfly-quant-kernel-codegen", "protoc-zig", "yacc-zig")
+        names = ("openapi-zig", "antfly-tile-kernel-codegen", "protoc-zig", "yacc-zig")
+        modes = {"antfly-tile-kernel-codegen": "debug"}
         # Establish the fixture paths before warming the cache so the two
         # edits below change only file contents, never symlink identities.
         httpx = self.own("zig/lib/httpx/src/httpx.zig")
-        source = self.own("zig/pkg/inference/src/quant_kernel_codegen_main.zig")
+        source = self.own("zig/pkg/inference/src/tile/codegen_main.zig")
         # Both the cold baseline and the intentional generator rebuild run LLVM.
         # The intervening cache hits use the ordinary warm deadline.
         compile_timeout = 600
@@ -1857,23 +1858,25 @@ class RuntimeCacheTest(unittest.TestCase):
             with self.subTest(settings=settings):
                 output = self.build("cache-host-tools", settings=settings)
                 for name in names:
-                    self.assertRegex(output, rf"compile exe {name} safe \S+ cached")
+                    mode = modes.get(name, "safe")
+                    self.assertRegex(output, rf"compile exe {name} {mode} \S+ cached")
 
         # HTTPX is a dependency of generated consumers, not of the host compiler.
         httpx.write_bytes(httpx.read_bytes() + b"\n// unrelated HTTP runtime edit\n")
         output = self.build("cache-host-tools")
         for name in names:
-            self.assertRegex(output, rf"compile exe {name} safe \S+ cached")
+            mode = modes.get(name, "safe")
+            self.assertRegex(output, rf"compile exe {name} {mode} \S+ cached")
 
         # Real generator source remains an input despite independence from the
         # product profile, target, and inactive backend settings.
         source.write_bytes(source.read_bytes() + b"\n// generator cache regression\n")
         output = self.build("cache-host-tools", timeout=compile_timeout)
         self.assertRegex(
-            output, r"compile exe antfly-quant-kernel-codegen safe \S+ success"
+            output, r"compile exe antfly-tile-kernel-codegen debug \S+ success"
         )
         for name in names:
-            if name != "antfly-quant-kernel-codegen":
+            if name != "antfly-tile-kernel-codegen":
                 self.assertRegex(output, rf"compile exe {name} safe \S+ cached")
 
     def test_unrelated_targets_do_not_require_snowball_generator_inputs(self):
@@ -2026,8 +2029,8 @@ class RuntimeCacheTest(unittest.TestCase):
                 self.assert_compile(output, "cli", "cached")
                 if backend == "cuda":
                     for header in (
-                        "gemma4_q4_prefill.cuh",
-                        "gemma4_vision_norm_rope.cuh",
+                        "q4_0_raw_bf16_prefill.cuh",
+                        "head_rms_rope_two_axis.cuh",
                     ):
                         before_header = self.probe(output, label).split()
                         header_source = self.own(

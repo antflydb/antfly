@@ -139,21 +139,21 @@ fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example
         const tmp = arena.allocator();
         const texts = try std.mem.concat(tmp, []const u8, &.{ &.{example.question}, example.documents });
         const vectors = try svc.trainingVectors(tmp, texts);
-        const input = try copy.prepareInputs(tmp, loaded, &svc.sp, &svc.enc.cb, cfg, texts, vectors);
+        const input = try copy.prepareInputs(tmp, &svc.enc.plan_cache, loaded, &svc.sp, &svc.enc.cb, cfg, texts, vectors);
         const bounds = try span.docBounds(tmp, input.counts);
         switch (mode) {
             .rank => |set| {
-                var scores = try loaded.device.?.forwardWithContext(tmp, &loaded.head, input.features, input.counts, set.hidden != null);
+                var scores = try loaded.device.?.forwardWithContext(&svc.enc.plan_cache, tmp, &loaded.head, input.features, input.counts, set.hidden != null);
                 defer scores.deinit();
                 const pool = try candidates.extract(tmp, &svc.sp, texts, vectors, input, bounds, scores, set.top_k, null);
                 try set.add(a, example, pool, scores.context);
             },
             .calibrate => |cal| {
-                var scores = try loaded.device.?.forwardWithContext(tmp, &loaded.head, input.features, input.counts, cal.network != null or cal.evidence != null);
+                var scores = try loaded.device.?.forwardWithContext(&svc.enc.plan_cache, tmp, &loaded.head, input.features, input.counts, cal.network != null or cal.evidence != null);
                 defer scores.deinit();
                 if (cal.model) |model| {
                     const proposals = try candidates.extract(tmp, &svc.sp, texts, vectors, input, bounds, scores, model.top_k, model);
-                    const pool = if (cal.network) |net| try net.rerank(tmp, scores.context.?, proposals) else proposals;
+                    const pool = if (cal.network) |net| try net.rerank(&svc.enc.plan_cache, tmp, scores.context.?, proposals) else proposals;
                     if (cal.evidence) |set| {
                         try set.add(a, example, try support.prepare(tmp, set.hidden, scores.context.?, pool));
                         continue;
@@ -176,7 +176,7 @@ fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example
             },
             .readout => |model| {
                 const target = try train.targets(tmp, &svc.sp, example, input, bounds);
-                const states = try loaded.device.?.states(tmp, &loaded.head, input.features, input.counts);
+                const states = try loaded.device.?.states(&svc.enc.plan_cache, tmp, &loaded.head, input.features, input.counts);
                 defer svc.enc.cb.free(states);
                 var scores = try model.predict(tmp, states, input.ids.len + 1);
                 defer scores.deinit();

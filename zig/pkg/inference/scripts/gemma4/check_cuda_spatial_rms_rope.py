@@ -28,7 +28,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from benchmark_cuda_gqa_decode_fused_prototype import Cuda, ptr, u32
+from cuda_driver import Cuda, ptr, u32
 
 CASES = [
     (1, 1, 1, 100, 3),

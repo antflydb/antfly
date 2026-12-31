@@ -40,7 +40,7 @@ const admission_memory = @import("../../runtime/tier/memory.zig");
 const Control = @import("../../execution_control.zig").InferenceExecutionControl;
 const HardCancellationWatchdog = @import("../../hard_cancellation_watchdog.zig").HardCancellationWatchdog;
 
-const disable_fused_ffn_env = "ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN";
+const boundary_math = @import("boundary_device_math.zig");
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern fn unsetenv(name: [*:0]const u8) c_int;
 
@@ -165,11 +165,9 @@ fn parity(comptime checkpoint: pipeline.FamilyCheckpoint) !void {
 /// tensor-core boundary attention and TF32 projections
 /// (`cuda_weights.zig`), whose outputs differ past these tolerances.
 fn exactF32CudaSession(a: std.mem.Allocator, directory: []const u8) !@import("../../backends/session.zig").Session {
-    const names = [_][*:0]const u8{ "ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", "ANTFLY_INFERENCE_CUDA_GLINER_TF32" };
-    for (names) |name| if (setenv(name, "0", 1) != 0) return error.EnvironmentUpdateFailed;
-    defer for (names) |name| {
-        _ = unsetenv(name);
-    };
+    const weights = @import("../../models/cuda_weights.zig");
+    weights.test_exact_f32_gliner_boundary = true;
+    defer weights.test_exact_f32_gliner_boundary = false;
     return @import("../session_factory.zig").createGlinerCudaSessionWithPrecision(a, directory, .fp32);
 }
 
@@ -313,9 +311,7 @@ fn optimizedClassificationArm(
     var hard_cancellation = try control.enterUninterruptible(session.interruption());
     defer hard_cancellation.deinit();
 
-    if (disable_fused_ffn) {
-        if (setenv(disable_fused_ffn_env, "1", 1) != 0) return error.EnvironmentUpdateFailed;
-    } else if (unsetenv(disable_fused_ffn_env) != 0) return error.EnvironmentUpdateFailed;
+    boundary_math.test_disable_fused_ffn = disable_fused_ffn;
 
     var compiled = try schema_mod.compile(a, request.native_schema_json, .{});
     defer compiled.deinit();
@@ -391,8 +387,7 @@ fn expectWatchdogIdle(watchdog: *HardCancellationWatchdog) !void {
 fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckpoint) !void {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-    if (std.c.getenv(disable_fused_ffn_env) != null) return error.SkipZigTest;
-    defer _ = unsetenv(disable_fused_ffn_env);
+    defer boundary_math.test_disable_fused_ffn = false;
     const directory = platform.env.getenv(checkpoint.environment_prefix ++ "_MODEL_DIR") orelse return error.SkipZigTest;
     const capture_environment = (checkpoint.capture_environment_prefix orelse checkpoint.environment_prefix) ++ "_CAPTURE";
     const a = std.testing.allocator;

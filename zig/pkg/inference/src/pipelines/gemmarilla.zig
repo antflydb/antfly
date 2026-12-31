@@ -65,7 +65,7 @@ pub const Reader = enum {
     }
 
     /// Single unpadded query. Inputs and result are row-major F32.
-    pub fn readTensor(self: Reader, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) !ops.CT {
+    pub fn readTensor(self: Reader, cache: *@import("../plan/root.zig").Cache, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) !ops.CT {
         const cfg = self.config();
         const d = cfg.embedding_dim;
         const n = docs.len / d;
@@ -80,18 +80,18 @@ pub const Reader = enum {
         const mask = try a.alloc(bool, n);
         defer a.free(mask);
         @memset(mask, false);
-        return pipeline.forward(cb, a, cfg, .{
+        return pipeline.read(cache, cb, a, cfg, .{
             .documents = x,
             .question = q,
             .padding_mask = mask,
             .batch = 1,
             .num_documents = n,
-        }, null);
+        });
     }
 
-    pub fn read(self: Reader, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) ![]f32 {
+    pub fn read(self: Reader, cache: *@import("../plan/root.zig").Cache, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) ![]f32 {
         const cfg = self.config();
-        const y = try self.readTensor(cb, a, docs, question);
+        const y = try self.readTensor(cache, cb, a, docs, question);
         defer cb.free(y);
         const result = try cb.toFloat32(y, a);
         errdefer a.free(result);
@@ -203,12 +203,10 @@ pub fn prefill(cb: *const ops.ComputeBackend, a: A, cfg: gpt.Config, ids: []cons
     defer cb.free(weights);
     const text = try gpt.lookupScaledTokenEmbeddings(cb, a, cfg, weights, identity, ids.len, cfg.hidden_size);
     defer cb.free(text);
-    const rows = try cb.toFloat32(text, a);
-    defer a.free(rows);
-    @memcpy(rows[start * cfg.hidden_size ..][0..memory.len], memory);
-    // The decoder uses flat [tokens, hidden] matrices. CUDA fused residual
-    // addition requires the attention output and residual to have identical ranks.
-    const hidden = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(rows, &.{ @intCast(ids.len), 2560 }));
+    const memory_rows = try cb.fromFloat32Shape(memory, &.{ 16, 2560 });
+    defer cb.free(memory_rows);
+    const combined = try @import("memorilla_generation.zig").spliceRows(cb, a, text, memory_rows, ids.len, start, 16, cfg.hidden_size);
+    const hidden = try cb.ensureDeviceResidentOwned(combined);
     const ple = gpt.computePleVectors(cb, a, cfg, identity, hidden, ids.len) catch |err| {
         cb.free(hidden);
         return err;
@@ -218,4 +216,37 @@ pub fn prefill(cb: *const ops.ComputeBackend, a: A, cfg: gpt.Config, ids: []cons
     };
     defer cb.free(ple);
     return gpt.forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(cb, a, cfg, hidden, .{}, 1, ids.len, ctx, ple);
+}
+
+test "Gemmarilla plan splices memory while preserving text and PLE pad identities" {
+    const a = std.testing.allocator;
+    const plans = @import("../plan/root.zig");
+    var cpu = try plans.TestBackend.init(a);
+    defer cpu.deinit(a);
+    const plan = try plans.PlanCompute.create(a, cpu.cb, .{ .regions = .hidden });
+    defer plan.destroy();
+    const cb = plan.backend();
+    for ([_]usize{ 0, 1, 2 }) |start| {
+        var ids: [18]i64 = @splat(7);
+        @memset(ids[start..][0..16], 258880);
+        const identities = try promptIdentities(a, &ids);
+        defer a.free(identities);
+        plan.begin(plans.key("gemma-test-splice", &.{start}));
+        {
+            const base = try cb.fromFloat32Shape(&@as([36]f32, @splat(1.5)), &.{ 18, 2 });
+            defer cb.free(base);
+            const memory = try cb.fromFloat32Shape(&@as([32]f32, @splat(-0.25)), &.{ 16, 2 });
+            defer cb.free(memory);
+            const hidden = try @import("memorilla_generation.zig").spliceRows(&cb, a, base, memory, 18, start, 16, 2);
+            defer cb.free(hidden);
+            const rows = try cb.toFloat32(hidden, a);
+            defer a.free(rows);
+            for (identities, 0..) |id, i| {
+                const replaced = i >= start and i < start + 16;
+                try std.testing.expectEqual(@as(i64, if (replaced) 0 else 7), id);
+                try std.testing.expect(std.mem.allEqual(f32, rows[2 * i ..][0..2], if (replaced) -0.25 else 1.5));
+            }
+        }
+        try plan.end();
+    }
 }

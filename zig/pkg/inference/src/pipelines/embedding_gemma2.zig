@@ -1709,7 +1709,6 @@ const CohortReady = struct {
             entered = true;
         };
         for (ready[0..ready_count]) |index| self.done[index] = true;
-        if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-ready items={d} indexes={any}\n", .{ ready_count, ready[0..ready_count] });
         var rows: [4]PreparedGroup = undefined;
         var owners: [4]usize = undefined;
         var prepared: usize = 0;
@@ -2058,11 +2057,10 @@ fn projectCohortParts(a: std.mem.Allocator, session: Session, cb: *const Compute
         if (end < count) {
             waves[next] = .{ .session = session, .groups = groups, .refs = refs[end..mixedWaveEnd(refs[0..count], end)], .control = control, .image = refs[end].image, .max_audio_decode_working_bytes = options.max_audio_decode_working_bytes };
             live[next] = true;
-            const spawned = if (options.prepare_ahead) waves[next].start() else blk: {
+            _ = if (options.prepare_ahead) waves[next].start() else blk: {
                 waves[next].run();
                 break :blk false;
             };
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-prepare overlap={}\n", .{spawned});
         }
         if (wave.count != 0) {
             if (cb.embedding_stage) |stage| try stage.acquire();
@@ -2087,7 +2085,6 @@ fn projectCohortParts(a: std.mem.Allocator, session: Session, cb: *const Compute
             var projected = if (image) try projectPreparedImages(true, cb, a, wave.images[0..wave.count], scratch, base, control, options.timings, null, scheduler.retained, scheduler.lane.credit(), scheduler.lane) else try projector.encodePreparedEmbeddingGemma2AudioBatchResident(cb, a, audio[0..wave.count]);
             var projection_owned = true;
             defer if (projection_owned) projected.deinit() else projected.allocator.free(projected.tokens_per_image);
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-tower kind={s} items={d}\n", .{ if (image) "image" else "audio", projected.max_batch_executed });
             var first: usize = 0;
             for (projected.tokens_per_image, wave.indexes[0..wave.count]) |tokens, slot| {
                 const ref = wave.refs[slot];
@@ -2328,13 +2325,6 @@ fn embedVideo(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer, byte
     };
     try stage.enterInitial(a, control);
     const cb = stage.backend();
-    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    defer if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_STATS", false)) {
-        const physical = compute.ctx.device_allocations.snapshot();
-        std.log.info("embeddinggemma2 CUDA video memory frames={d} sequence={d} workspace_bytes={d} device_live_bytes={d} device_peak_bytes={d} device_limit_bytes={d} decoder_cache_bytes={d}", .{
-            inspected.frames, request.sequence, request.workspace_bytes, physical.live, physical.peak, physical.limit, compute.ctx.video_cache_budget.bytes,
-        });
-    };
     const scope = @import("antfly_image").work_control.Scope.enter(effective.imageWorkControl());
     defer scope.deinit();
     const before = MediaTransferSnapshot.init(cb);
@@ -4550,6 +4540,18 @@ pub fn preparedTexts(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encod
 /// `preparedTexts` through the model's plans when `cache` is set: the
 /// forward is recorded once per cohort shape and later cohorts replay it.
 pub fn preparedTextsPlanned(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*plan_mod.Cache) ![][]f32 {
+    return preparedTextsImpl(cb, a, cfg, ids, mask, batch, sequence, dimensions, cache, false);
+}
+
+/// Single text under a required plan. Memory readers own their plan cache
+/// and cannot switch to an eager region on a plan miss.
+pub fn preparedTextOnPlan(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, dimensions: usize, cache: *plan_mod.Cache) ![]f32 {
+    const vectors = try preparedTextsImpl(cb, a, cfg, ids, mask, 1, ids.len, dimensions, cache, true);
+    defer a.free(vectors);
+    return vectors[0];
+}
+
+fn preparedTextsImpl(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*plan_mod.Cache, comptime required: bool) ![][]f32 {
     if (!encoder.validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
     const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidEmbeddingInputLength;
     var compact_input = encoder.compactRowsEnabled(cb.kind() == .metal) or (cb.kind() == .cuda and encoder.compactRowsOn(cb));
@@ -4579,8 +4581,16 @@ pub fn preparedTextsPlanned(cb: *const ComputeBackend, a: std.mem.Allocator, cfg
         planned_cfg.layer_scalars = &scalars;
     }
     const text = PooledText{ .a = a, .cfg = planned_cfg, .ids = selected orelse ids, .mask = mask, .batch = batch, .sequence = sequence, .dimensions = dimensions, .compact_input = compact_input };
-    const planned = if (cache) |plans| try plan_mod.runDetachedWith(cb.*, plans, text.planKey(), PooledText.options(cb), PooledText, text) else null;
-    const output = planned orelse try (PooledText{ .a = a, .cfg = cfg, .ids = text.ids, .mask = mask, .batch = batch, .sequence = sequence, .dimensions = dimensions, .compact_input = compact_input }).run(cb);
+    const output = if (required)
+        try plan_mod.runDetached(a, cb.*, cache.?, text.planKey(), .hidden, PooledText, text) orelse return error.PlanUnsupportedOp
+    else blk: {
+        if (cache) |plans| {
+            if (try plan_mod.runDetachedWith(cb.*, plans, text.planKey(), PooledText.options(cb), PooledText, text)) |output| break :blk output;
+        }
+        var eager = text;
+        eager.cfg = cfg;
+        break :blk try eager.run(cb);
+    };
     defer cb.free(output);
     return readPooledBatch(a, a, cb, output, batch, dimensions);
 }
@@ -6986,7 +6996,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
     var audio_observation = @import("../execution/runtime_observation.zig").Scope.init();
     defer audio_observation.deinit();
     const audio_before = try AudioWitness.read(session, control);
-    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM");
+    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and false;
     stage = "prepare first audio cohort";
     const first_audio = try embedAudios(a, session, hf.tokenizer(), clips, options, session.execution_gate, control, null);
     defer {

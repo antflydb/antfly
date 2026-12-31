@@ -248,7 +248,7 @@ test "Gemmarilla full CUDA reverse pass updates early and late weights and reloa
     var rows: [3 * p.input]f32 = undefined;
     var prng = std.Random.DefaultPrng.init(71);
     for (&rows) |*v| v.* = (prng.random().float(f32) - 0.5) * 0.125;
-    const frozen = try base.reader.read(cb, a, rows[p.input..], rows[0..p.input]);
+    const frozen = try base.reader.read(&base.plan_cache, cb, a, rows[p.input..], rows[0..p.input]);
     defer a.free(frozen);
     var tape = try m.forward(&rows);
     defer tape.deinit();
@@ -256,7 +256,7 @@ test "Gemmarilla full CUDA reverse pass updates early and late weights and reloa
     const captured = try cb.toFloat32(prediction, a);
     defer a.free(captured);
     for (frozen, captured) |x, y| try std.testing.expectApproxEqAbs(x, y, 0.001);
-    const g = try train.distill(a, cb, base.reader, &rows, &.{1}, prediction);
+    const g = try train.distill(a, &base.plan_cache, cb, base.reader, &rows, &.{1}, prediction);
     defer cb.free(g.dy);
     const norm = try m.update(&tape, "second", g, 1e-5);
     try std.testing.expect(norm > 0);
@@ -280,14 +280,14 @@ test "Gemmarilla full CUDA reverse pass updates early and late weights and reloa
     defer a.free(saved);
     const served = try Weights.createWithAdapter(io, path, true, null, saved);
     defer served.destroy();
-    const reloaded = try served.reader.read(&served.cb, a, rows[p.input..], rows[0..p.input]);
+    const reloaded = try served.reader.read(&served.plan_cache, &served.cb, a, rows[p.input..], rows[0..p.input]);
     defer a.free(reloaded);
     var second = try m.forward(&rows);
     defer second.deinit();
     const trained = try cb.toFloat32(try second.logits(0), a);
     defer a.free(trained);
     for (reloaded, trained) |x, y| try std.testing.expectApproxEqAbs(x, y, 0.001);
-    const next = try train.distill(a, cb, base.reader, &rows, &.{1}, try second.logits(0));
+    const next = try train.distill(a, &base.plan_cache, cb, base.reader, &rows, &.{1}, try second.logits(0));
     defer cb.free(next.dy);
     try std.testing.expect(next.loss < g.loss);
 }

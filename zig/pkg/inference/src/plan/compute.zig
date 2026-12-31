@@ -266,6 +266,23 @@ const StaticKey = struct { last: u64, changes: u8 = 0 };
 /// once. At most `max_plans` sequences are kept; the least recently used
 /// goes first. Each forward key is one input shape, so a model serving many
 /// shapes keeps the latest ones, not all of them.
+/// The row extent of a forward, for what its optional entries learn
+/// (`PlanCompute.band`): an entry that declines at a prefill chunk's rows
+/// (Metal's triple norm at 896 rows) can answer at a decode step's one, so
+/// outcomes learned in one band predict only that band.
+pub const RowBand = enum(u2) {
+    /// One row: a decode step.
+    one,
+    /// 2 to 32 rows: speculative verifies and batched rows.
+    few,
+    /// More rows, or a forward that declares none: prompt chunks, encoders.
+    many,
+
+    pub fn of(rows: usize) RowBand {
+        return if (rows <= 1) .one else if (rows <= 32) .few else .many;
+    }
+};
+
 pub const Guides = struct {
     allocator: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
@@ -278,8 +295,40 @@ pub const Guides = struct {
     // Immutable, pointer-free schedules can be shared even while a plan
     // is running. A topology miss stays local once the cache fills.
     schedules: std.AutoHashMapUnmanaged(u64, call_ir.Schedule) = .empty,
+    /// What each optional entry has answered at any shape, in any plan of
+    /// the model (`EntryOutcome`), for plans that opt in with
+    /// `Options.share_entry_outcomes`.
+    /// Kept per row band (`RowBand`): a prefill chunk's decline does not
+    /// stop a decode step's prediction.
+    entry_outcomes: [entry_count * row_band_count]std.atomic.Value(u8) = @splat(.init(@backingInt(EntryOutcome.unknown))),
 
     pub const default_max_plans = 64;
+    const entry_count = @typeInfo(Op).@"enum".field_names.len;
+    const row_band_count = @typeInfo(RowBand).@"enum".field_names.len;
+
+    /// `unknown` until the entry is first asked; `answered` while every ask
+    /// at every shape answered; `declined` once one declined. An entry that
+    /// declined is asked again at each new shape.
+    pub const EntryOutcome = enum(u8) { unknown, answered, declined };
+
+    pub fn entryOutcome(self: *const Guides, op: Op, band: RowBand) EntryOutcome {
+        return @fromBackingInt(@intCast(self.entry_outcomes[outcomeSlot(op, band)].load(.monotonic)));
+    }
+
+    fn outcomeSlot(op: Op, band: RowBand) usize {
+        return @as(usize, @backingInt(op)) * row_band_count + @backingInt(band);
+    }
+
+    /// Record one ask of `op` by a forward of `band`. A decline is final; an
+    /// answer only sets an entry that has never declined.
+    pub fn noteEntry(self: *Guides, op: Op, band: RowBand, declined: bool) void {
+        const slot = &self.entry_outcomes[outcomeSlot(op, band)];
+        if (declined) {
+            slot.store(@backingInt(EntryOutcome.declined), .monotonic);
+            return;
+        }
+        _ = slot.cmpxchgStrong(@backingInt(EntryOutcome.unknown), @backingInt(EntryOutcome.answered), .monotonic, .monotonic);
+    }
 
     const Recorded = struct { records: []CallRecord, last_use: u64 };
 
@@ -408,6 +457,9 @@ pub const Stats = struct {
     eager_calls: u64 = 0,
     /// Optional operators answered from the recorded outcome.
     predicted_null: u64 = 0,
+    /// Optional entries deferred on the model's record at other shapes
+    /// (`Options.share_entry_outcomes`).
+    shared_answers: u64 = 0,
     dead_nodes: u64 = 0,
     fused_nodes: u64 = 0,
     /// Nodes run inside a backend rewrite, and rewrites that declined.
@@ -497,6 +549,12 @@ pub const Options = struct {
     /// frames a Decider forward). Only with `frames`, for backends whose
     /// frames batch submissions (Metal).
     carry_frames: bool = false,
+    /// `evalTensor` neither ends the pending segment nor reaches the
+    /// backend: a forward's per-layer materialization hint (the eager
+    /// prefill bounds its lazy graph with it) would otherwise submit and
+    /// wait once per layer. The plan's own segments order the device work
+    /// and every host read still flushes.
+    absorb_eval_tensor: bool = false,
     /// A Metal frame lets single rows and short row counts take the
     /// parallel row kernels (`decoderRuntimeSetParallelRowKernels`). An
     /// encoder whose eager forward runs without them turns this off, so its
@@ -524,6 +582,12 @@ pub const Options = struct {
     /// default: then a tensor that is not the plan's is an error, which
     /// also catches tensors of a destroyed plan.
     adopt_foreign: bool = false,
+    /// With `adopt_foreign`: name each adopted tensor by the order the
+    /// forward first reads it, not by its address. A forward that takes new
+    /// tensors of the wrapped backend every request (its input rows, weights
+    /// a request loads) then reads the same calls each time, so one recorded
+    /// plan guides them all and its frames can relaunch.
+    foreign_by_order: bool = false,
     /// Defer an optional entry nothing has answered yet as if it will answer
     /// (instead of ending the segment to ask it), and plan the device memory
     /// of a key's first forward. The first forward then makes the calls and
@@ -534,6 +598,14 @@ pub const Options = struct {
     /// entries the backend takes (shapes that never repeat, such as prompt
     /// chunks, then pay one recording instead of two).
     assume_optional_answers: bool = false,
+    /// With `guides`: an optional entry nothing has answered at these exact
+    /// operands is expected to answer when it has answered at every shape
+    /// any plan of the model asked it (`Guides.entryOutcome`), so a forward
+    /// at a new shape defers it instead of ending its segment to ask. A
+    /// wrong guess surfaces as `error.PlanDiverged`, the entry is asked from
+    /// then on, and the caller retries the forward once (`root.runCached`
+    /// does). Off for callers that cannot retry.
+    share_entry_outcomes: bool = false,
     /// What architecture code sees of the wrapped backend's
     /// `VTable.regions`. `hidden`: nothing, so it takes its generic
     /// fallbacks (for models converted to plans). `fallback`: the regions
@@ -747,6 +819,10 @@ pub const PlanCompute = struct {
     /// What optional entries answered, by operator and plain operands, so
     /// an unguided forward need not end a segment to ask again.
     outcomes: std.AutoHashMapUnmanaged(u64, Outcome) = .empty,
+    /// The current forward's row band: what its optional entries learn and
+    /// predict (`outcomeKey`). `begin` sets `many`; the step and dynamic
+    /// forms derive it from their extent; `setBand` overrides.
+    band: RowBand = .many,
 
     opaque_by_op: [op_count]u64 = @splat(0),
     eager_by_op: [op_count]u64 = @splat(0),
@@ -1007,6 +1083,13 @@ pub const PlanCompute = struct {
         @memcpy(self.dynamic[0..count], dynamic[0..count]);
         self.dynamic_len = @intCast(count);
         self.host_inputs = true;
+        self.band = .of(dynamic.len);
+    }
+
+    /// The row band of the forward just begun, where its extent is not
+    /// the one the `begin` form derives.
+    pub fn setBand(self: *PlanCompute, band: RowBand) void {
+        self.band = band;
     }
 
     /// `beginDynamic` for a decode step that writes cache row `position`
@@ -1028,6 +1111,8 @@ pub const PlanCompute = struct {
             self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
             self.step = .{ .position = position, .length = length, .rope_position = @intCast(shifted) };
         }
+        // The step writes rows [position, length).
+        self.band = .of(length -| position);
     }
 
     /// A batched decode step of up to `max_step_lanes` sequences, each with
@@ -1040,6 +1125,7 @@ pub const PlanCompute = struct {
         var buf: [4 * 3]u64 = undefined;
         for (lanes, 0..) |lane, i| buf[3 * i ..][0..3].* = .{ lane.position, lane.length, lane.window_start };
         self.beginDynamic(key, buf[0 .. 3 * lanes.len]);
+        self.band = .of(lanes.len);
         self.lane_stride = 3;
         var step: ops.ComputeBackend.PlanStep = .{ .position = lanes[0].position, .length = lanes[0].length, .lane_count = @intCast(lanes.len) };
         for (lanes, 0..) |lane, i| step.lanes[i] = lane;
@@ -1072,6 +1158,7 @@ pub const PlanCompute = struct {
         }
         self.beginDynamic(key, buf[0..n]);
         self.step = .{ .position = position, .length = length };
+        self.band = .of(length -| position);
     }
 
     /// One plain scalar of a call's signature. Only an operand its entry
@@ -1146,6 +1233,7 @@ pub const PlanCompute = struct {
 
     pub fn begin(self: *PlanCompute, key: u64) void {
         if (self.options.profile) self.forward_start = monotonicNs();
+        self.band = .many;
         self.dynamic_len = 0;
         self.host_inputs = false;
         self.step = null;
@@ -1919,17 +2007,12 @@ pub const PlanCompute = struct {
     }
 
     /// How many calls a command frame encodes before the device is handed
-    /// them. `ANTFLY_INFERENCE_PLAN_STREAM_NODES` overrides it; 0 keeps each
-    /// frame whole until it is submitted.
+    /// them; 0 keeps each frame whole until it is submitted.
     fn streamInterval(self: *PlanCompute) usize {
         if (self.stream_interval) |interval| return interval;
         const default_interval: usize = 32;
-        const interval = if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STREAM_NODES")) |value|
-            std.fmt.parseInt(usize, value, 10) catch default_interval
-        else
-            default_interval;
-        self.stream_interval = interval;
-        return interval;
+        self.stream_interval = default_interval;
+        return default_interval;
     }
 
     /// `ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS=<n>` logs each segment of the
@@ -1943,6 +2026,8 @@ pub const PlanCompute = struct {
         const forward = self.trace_segments_forward.?;
         return forward != 0 and self.stats.forwards == forward;
     }
+
+    var blocked_diag_logged: u8 = 0;
 
     fn relaunchDiagEnabled() bool {
         const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
@@ -1966,6 +2051,10 @@ pub const PlanCompute = struct {
         for (nodes) |node| {
             if (node.done) continue;
             if (node.opaque_host or (node.steps and (self.step == null or !self.step_ops.contains(node.op)))) {
+                if (relaunchDiagEnabled() and self.relaunch_blocked != node.op and blocked_diag_logged < 8) {
+                    blocked_diag_logged += 1;
+                    std.log.info("plan: segment kept from relaunch by {s} ({s})", .{ @tagName(node.op), if (node.opaque_host) "host data" else if (self.step == null) "step values outside a step" else "step values, not a step op" });
+                }
                 self.relaunch_blocked = node.op;
                 return false;
             }
@@ -2243,7 +2332,8 @@ pub const PlanCompute = struct {
 
     fn requirePredicted(self: *PlanCompute, comptime op: Op, stored: *const Wrapper(op).Arguments, result: ?CT) !CT {
         return result orelse {
-            self.outcomes.put(self.allocator, Wrapper(op).shapeKey(stored), .mixed) catch {};
+            self.outcomes.put(self.allocator, self.outcomeKey(Wrapper(op).shapeKey(stored)), .mixed) catch {};
+            if (self.options.guides) |guides| guides.noteEntry(op, self.band, true);
             return error.PlanDiverged;
         };
     }
@@ -2748,8 +2838,9 @@ pub const PlanCompute = struct {
             if (self.foreign.get(address)) |handle| return handle;
             const handle = try self.allocator.create(Handle);
             errdefer self.allocator.destroy(handle);
+            const name: usize = if (self.options.foreign_by_order) self.foreign.count() else address;
             handle.* = .{
-                .id = (std.hash.Wyhash.hash(0x61646f7074, std.mem.asBytes(&address)) >> 2) | (@as(u64, 1) << 62),
+                .id = (std.hash.Wyhash.hash(if (self.options.foreign_by_order) 0x6f72646572 else 0x61646f7074, std.mem.asBytes(&name)) >> 2) | (@as(u64, 1) << 62),
                 .inner = tensor,
                 .external = true,
                 .fixed_identity = true,
@@ -2777,18 +2868,35 @@ pub const PlanCompute = struct {
     /// forwards. Null when it has to be asked. A wrong `true` only sends the
     /// caller down its fallback; a wrong `false` surfaces as `PlanDiverged`
     /// when the node runs and is not predicted again.
-    fn expectNull(self: *PlanCompute, sig: u64, shape: u64) ?bool {
+    fn expectNull(self: *PlanCompute, sig: u64, shape: u64, op: Op) ?bool {
         if (self.guard(sig)) |recorded| return recorded;
         if (self.key == null) return null;
-        return switch (self.outcomes.get(shape) orelse return if (self.options.assume_optional_answers) false else null) {
+        return switch (self.outcomes.get(self.outcomeKey(shape)) orelse return self.expectUnseen(op)) {
             .declined => true,
             .answered => false,
             .mixed => null,
         };
     }
 
-    fn learn(self: *PlanCompute, shape: u64, declined: bool) void {
-        const entry = self.outcomes.getOrPut(self.allocator, shape) catch return;
+    /// An optional entry never asked at these operands.
+    fn expectUnseen(self: *PlanCompute, op: Op) ?bool {
+        if (self.options.assume_optional_answers) return false;
+        if (!self.options.share_entry_outcomes) return null;
+        const guides = self.options.guides orelse return null;
+        if (guides.entryOutcome(op, self.band) != .answered) return null;
+        self.stats.shared_answers += 1;
+        return false;
+    }
+
+    /// An optional entry's outcome key: its plain operands in this
+    /// forward's row band.
+    fn outcomeKey(self: *const PlanCompute, shape: u64) u64 {
+        return shape ^ ((@as(u64, @backingInt(self.band)) +% 1) *% 0x9e3779b97f4a7c15);
+    }
+
+    fn learn(self: *PlanCompute, shape: u64, op: Op, declined: bool) void {
+        if (self.options.guides) |guides| guides.noteEntry(op, self.band, declined);
+        const entry = self.outcomes.getOrPut(self.allocator, self.outcomeKey(shape)) catch return;
         const seen: Outcome = if (declined) .declined else .answered;
         if (!entry.found_existing) {
             entry.value_ptr.* = seen;
@@ -3659,7 +3767,7 @@ fn Wrapper(comptime op: Op) type {
         fn ask(self: *PlanCompute, args: *const Args, sig: u64) R {
             const result = eager(self, args, sig);
             if (comptime fallible and @typeInfo(Payload(R)) == .optional and traits.entry(op).behavior != .stateful) {
-                if (result) |value| self.learn(shapeKey(args), value == null) else |_| {}
+                if (result) |value| self.learn(shapeKey(args), op, value == null) else |_| {}
             }
             return result;
         }
@@ -3738,7 +3846,8 @@ fn Wrapper(comptime op: Op) type {
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
                 // Synchronous borrowed calls may decline on any invocation.
                 if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
-                self.outcomes.put(self.allocator, shapeKey(stored), .mixed) catch {};
+                self.outcomes.put(self.allocator, self.outcomeKey(shapeKey(stored)), .mixed) catch {};
+                if (self.options.guides) |guides| guides.noteEntry(op, self.band, true);
                 return error.PlanDiverged;
             } else result;
             if (comptime @TypeOf(value) == CT) {
@@ -3883,7 +3992,7 @@ fn Wrapper(comptime op: Op) type {
                 logDivergeIfPending(self, args);
             }
             if (nullable) {
-                const predicted = self.expectNull(sig, shapeKey(args));
+                const predicted = self.expectNull(sig, shapeKey(args), op);
                 logDivergeIfPending(self, args);
                 const null_result = predicted orelse return ask(self, args, sig);
                 if (null_result) {
@@ -3952,6 +4061,12 @@ fn Wrapper(comptime op: Op) type {
                 return zero();
             }
             const self: *PlanCompute = @ptrCast(@alignCast(args[0]));
+            if (comptime op == .evalTensor) {
+                if (self.options.absorb_eval_tensor) {
+                    _ = try self.operandHandle(args[1]);
+                    return;
+                }
+            }
             if (comptime (class == .lazy or class == .effect) and borrowsHost()) {
                 if (self.options.preserve_host_identity) {
                     const sig = try signature(self, &args);
@@ -4005,7 +4120,7 @@ fn Wrapper(comptime op: Op) type {
                     // without ending the segment. Its caller takes the same
                     // fallback either way.
                     if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
-                        if (self.expectNull(sig, shapeKey(&args)) orelse false) {
+                        if (self.expectNull(sig, shapeKey(&args), op) orelse false) {
                             self.stats.predicted_null += 1;
                             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
                             return null;

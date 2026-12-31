@@ -259,6 +259,15 @@ def run_logged(command: list[str], log_path: Path) -> None:
         )
 
 
+def logical_shape(shape: Any) -> list[int]:
+    """A GGUF tensor shape without the trailing unit dimensions newer gguf-py
+    readers report (llama.cpp 1.2 lists a 2-D tensor as [n0, n1, 1, 1])."""
+    values = [int(value) for value in shape]
+    while len(values) > 1 and values[-1] == 1:
+        values.pop()
+    return values
+
+
 def required_decoder_tensors(block_count: int) -> set[str]:
     names = {"cls.output.weight", "output_norm.weight", "token_embd.weight"}
     suffixes = (
@@ -297,7 +306,7 @@ def validate_decoder(path: Path, quantization: str) -> dict[str, Any]:
     missing = required_decoder_tensors(block_count) - tensors.keys()
     if missing:
         raise ConversionError(f"decoder is missing required tensors: {sorted(missing)}")
-    classifier_shape = [int(value) for value in tensors["cls.output.weight"].shape]
+    classifier_shape = logical_shape(tensors["cls.output.weight"].shape)
     if classifier_shape != [2048, 2]:
         raise ConversionError(f"classifier tensor shape mismatch: {classifier_shape}")
     classifier_type = tensors["cls.output.weight"].tensor_type.name

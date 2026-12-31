@@ -4,7 +4,7 @@ Use [the inference server](README.md#use-the-inference-server) for requests thro
 readers. It accepts text, JSONL requests or precomputed vectors. Run the following from the repository root.
 
 ```sh
-(cd zig && ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" zig build inference-gemmarilla -Doptimize=ReleaseSmall -Dcuda=true -Dmetal=false)
+(cd zig && ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" python3 tools/run_bounded_zig_build.py -- build inference-gemmarilla -Doptimize=ReleaseSmall -Dcuda=true -Dmetal=false)
 RUN=zig/zig-out/bin/antfly-gemmarilla
 ```
 
@@ -50,13 +50,20 @@ For pooled generation use `--ask` and omit the head. For literal extraction with
 "$RUN" --cuda --serve --extract-verified "$ENCODER" "$VERIFIED_HEAD"
 ```
 
-The CUDA path uses the EmbeddingGemma 2 BF16 encoder, the FP32 pooled reader, the FP32 span transformer when enabled, and the Gemma 4 decoder with F16 KV. The span head reads back token states for normalization and rounding. Tokenization, retrieval ranking, span selection, the final acceptance decision and greedy token choice run on the host. Optional neural reranking and verification use the compute backend. Token-state readbacks bypass pooled graph replay.
+The CUDA path uses the EmbeddingGemma 2 BF16 encoder, the FP32 pooled reader, the FP32 span transformer when enabled, and the Gemma 4 decoder with F16 KV. The encoder uses separate cached plans for pooled vectors and token states. The span head reads back token states for normalization and rounding. Tokenization, retrieval ranking, span selection, the final acceptance decision and greedy token choice run on the host. Optional neural reranking and verification use the compute backend.
 
 ### Fine-tune span extraction and fit an evidence verifier
 
 Use a local span bundle as `HEAD` and its matching EmbeddingGemma 2
-snapshot as `ENCODER`. Build the CUDA dev CLI with
-`-Ddev-architectures=gpt,embedding_gemma2`. This workflow runs without
+snapshot as `ENCODER`. Build the CUDA dev CLI from `zig/pkg/inference`.
+
+```sh
+ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" python3 ../../tools/run_bounded_zig_build.py -- \
+  build dev-cli -Ddev-architectures=gpt,embedding_gemma2 -Dcuda=true -Dmetal=false
+DEV=zig-out/bin/antfly-inference-dev
+```
+
+This workflow runs without
 Gemma 4 or a pooled reader. The output is a new directory suitable for
 `--ask-copy` and `--extract-verified`.
 
@@ -351,10 +358,13 @@ output path. `--resume support.projection` loads the learned parameters
 and starts fresh optimizer moments. The evidence teacher stays on the
 original released weights.
 
-To serve, keep `reader` pointing to the matching released file and set
-`projection_adapter` to the absolute path of the output file on the
-`gemmarilla` worker profile. Restart the worker. Omit the field to return
-to the base reader. The adapter contains a format identifier, the base
+To serve a projection, package the matching released weights as
+`module/model.safetensors` and the trained file as `module/reader.projection`.
+Set `reader_tuning` to `"projection"` in the installed memory module's
+root `config.json`. Omit the field for the base reader. Publish each
+configuration as its own immutable module using the
+[checkpoint layout](../../../../../docs/design/inference/memory-modules.md#publishing-a-checkpoint).
+The adapter contains a format identifier, the base
 reader SHA-256, a payload SHA-256 and the row-major F32 weight followed by
 the bias in little-endian order. Checksums detect mismatches and accidental
 corruption. Load adapters only from trusted training jobs.
@@ -447,9 +457,10 @@ and shapes. The trainer rejoins the three attention projections and their
 biases when saving. Use `--resume` with the same training mode and released
 base. This restores weights and starts Adam with fresh moments.
 
-To serve a full checkpoint, set `reader_checkpoint` to its absolute path on
-the Gemmarilla worker and keep `reader` set to the original release. Omit
-`projection_adapter`. Restart the worker. The loader checks the original
+To serve a full checkpoint, keep the original release at
+`module/model.safetensors` and place the output at
+`module/reader.safetensors`. Set `reader_tuning` to `"full"` in the
+memory module's root `config.json`. The loader checks the original
 header and verifies the SHA-256 hashes of the base and the trained payload
 in the metadata. Rewriting the file with a different serializer can change
 its header and invalidate it. Only use trusted checkpoints.
@@ -860,6 +871,16 @@ For the CUDA training regression test, set
 Gemmarilla tests compare training and serving logits before and after
 a checkpoint round trip, vary document boundaries at constant sequence
 length, exercise both attention blocks and check the null target.
+Also set `ANTFLY_TEST_GEMMARILLA_ENCODER` to the EmbeddingGemma 2
+directory to exercise pooled and token attention together on two
+successive passages using the same CUDA service. Run from `zig/pkg/inference`
+with both architectures enabled.
+
+```sh
+ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" python3 ../../tools/run_bounded_zig_build.py -- \
+  build test-inference -Dtest-architectures=gpt,embedding_gemma2 -Dcuda=true \
+  -Dmetal=false -Dtest-filter=Gemmarilla
+```
 
 ### Top-K candidates on GB10
 
@@ -1071,3 +1092,55 @@ the passages with the question took 12.94 ms. The span head took
 0.030 ms (0.033 ms p95). These are independent medians. Reusing
 compatible retrieval vectors is the first optimization to measure
 when integrating this path with Antfly.
+
+#### Regression check with the planned CUDA encoder
+
+We repeated extraction on GB10 after integrating the inference plans from
+`c7cef69957`. The span reader requests every token state, including the
+layer 16 residual for the dual head. CUDA ranged attention now receives
+device ranges for these requests just as it does for pooled embeddings.
+We kept the same dual head, neural K=8 ranker, contextual verifier,
+0.5 cutoff and held-out data. No checkpoint was refitted.
+
+| Supplied passages | Gold in top 8 | Exact proposal | Accepted correct | Accepted wrong | Missing opened |
+|---|---:|---:|---:|---:|---:|
+| Natural, before | 185/288 | 91/288 | 18 | 23 | 5/288 |
+| Natural, planned | 183/288 | 91/288 | 19 | 22 | 4/288 |
+| Synthetic, before | 96/96 | 93/96 | 93 | 0 | 0/96 |
+| Synthetic, planned | 96/96 | 93/96 | 93 | 0 | 0/96 |
+
+Both synthetic runs rejected all 24 known conflicts. On the natural
+split the candidate order changed for some questions, and three of
+576 accept or reject decisions changed. The small differences do not
+establish a quality improvement. Verified extraction remains opt-in.
+
+We compared the first warm pass of each build on answerable rows,
+with eight warm-up requests and no other GPU process observed during
+either measured run. The pre-merge numbers here use one pass from
+the two-pass experiment above.
+
+| Extraction p50 / p95 in ms | Before | Planned |
+|---|---:|---:|
+| Natural | 36.70 / 47.28 | 36.60 / 46.74 |
+| Synthetic | 24.95 / 26.07 | 21.23 / 38.88 |
+
+The synthetic median fell while p95 rose. The synthetic run also
+logged CUDA graph capture warnings about temporary allocations. Their
+contribution to tail latency needs profiling. Other GPU jobs overlapped
+the post-merge repeat, so we used it only to check that candidates
+and decisions reproduced exactly.
+
+We also repeated generation with the same released and answer-tuned
+readers and the original learned excerpt gate. Each cell counts exact
+answers out of 48 before and after the merge.
+
+| Reader | Fresh pairs | SQuAD |
+|---|---:|---:|
+| Released pooled | 4 → 4 | 7 → 7 |
+| Answer-tuned pooled | 7 → 7 | 8 → 7 |
+| Released with excerpt | 37 → 36 | 20 → 21 |
+| Answer-tuned with excerpt | 38 → 37 | 21 → 21 |
+
+Both readers lost the same fresh example when the span head selected
+the distractor document. The standalone verifier did not participate
+in generation. Other GPU jobs overlapped the generation runs.

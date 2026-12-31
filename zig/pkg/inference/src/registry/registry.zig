@@ -53,6 +53,7 @@ pub const ModelKind = enum {
     classifier,
     rewriter,
     reader,
+    memory_module,
     transcriber,
     /// GLiNER-style entity/relation/classification extraction models. Also
     /// the discovery hint for the legacy `extractors/` subdirectory layout
@@ -552,6 +553,7 @@ pub const ModelRegistry = struct {
             .{ .dir = "classifiers", .kind = .classifier },
             .{ .dir = "rewriters", .kind = .rewriter },
             .{ .dir = "readers", .kind = .reader },
+            .{ .dir = "memory_modules", .kind = .memory_module },
             .{ .dir = "transcribers", .kind = .transcriber },
             .{ .dir = "extractors", .kind = .extractor },
         };
@@ -664,6 +666,9 @@ pub const ModelRegistry = struct {
         var labeler = ProgressLabeler{ .inner = caller_sink, .model = ref_str };
         const progress_sink = labeler.sink();
         const ref = try parsePullModelRef(ref_str);
+        if (hub_config.memory_module and (tasks_csv != null or capabilities_csv != null or
+            !std.mem.eql(u8, (try download.parseVariantRevision(ref.variant)).variant, "auto") or projector_selection != .auto))
+            return error.InvalidModelVariant;
         const resolved_models_dir = try resolveModelsDirForWriteAlloc(self.allocator, io, self.models_dir);
         defer self.allocator.free(resolved_models_dir);
 
@@ -841,7 +846,12 @@ pub const ModelRegistry = struct {
         if (lightonocr3.isHubSource(ref.owner, ref.name, variant_revision.variant)) {
             try download.writeManagedArtifactAndUpdatePlan(self.allocator, io, transaction.staging, "model_manifest.json", lightonocr3.manifest_json);
         }
-        try self.writePulledModelManifest(io, transaction.staging, tasks_csv, capabilities_csv);
+        if (store_config.memory_module) {
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            _ = try @import("memory_module.zig").load(scratch.allocator(), io, transaction.staging);
+            try download.writeManagedArtifactAndUpdatePlan(self.allocator, io, transaction.staging, "model_manifest.json", @import("memory_module.zig").manifest);
+        } else try self.writePulledModelManifest(io, transaction.staging, tasks_csv, capabilities_csv);
         try download.validateManagedDownloadLimits(self.allocator, io, transaction.staging, store_config);
         try download.completeManagedDownload(self.allocator, io, transaction.staging);
 
@@ -1244,6 +1254,7 @@ pub fn isLegacyTaskDir(name: []const u8) bool {
         std.mem.eql(u8, name, "generators") or
         std.mem.eql(u8, name, "classifiers") or
         std.mem.eql(u8, name, "rewriters") or
+        std.mem.eql(u8, name, "memory_modules") or
         std.mem.eql(u8, name, "readers") or
         std.mem.eql(u8, name, "transcribers") or
         std.mem.eql(u8, name, "extractors");
@@ -1259,6 +1270,7 @@ fn modelKindFromManifestType(model_type: manifest_mod.ModelType) ModelKind {
         .classifier => .classifier,
         .rewriter => .rewriter,
         .reader => .reader,
+        .memory_module => .memory_module,
         .transcriber => .transcriber,
     };
 }
@@ -1273,6 +1285,7 @@ fn inferModelKindFromPath(path: []const u8) ModelKind {
         if (std.mem.eql(u8, component, "generators")) return .generator;
         if (std.mem.eql(u8, component, "classifiers")) return .classifier;
         if (std.mem.eql(u8, component, "rewriters")) return .rewriter;
+        if (std.mem.eql(u8, component, "memory_modules")) return .memory_module;
         if (std.mem.eql(u8, component, "readers")) return .reader;
         if (std.mem.eql(u8, component, "transcribers")) return .transcriber;
         if (std.mem.eql(u8, component, "extractors")) return .extractor;
@@ -1302,6 +1315,7 @@ fn modelTypeName(model_type: manifest_mod.ModelType) []const u8 {
         .classifier => "classifier",
         .rewriter => "rewriter",
         .reader => "reader",
+        .memory_module => "memory_module",
         .transcriber => "transcriber",
     };
 }
@@ -1622,6 +1636,7 @@ fn appendManifestTasks(
         .extractor => if (!manifest.laya_declared) try appendUniqueOwnedString(allocator, tasks, "extract"),
         .classifier => if (!manifest.laya_declared) try appendUniqueOwnedString(allocator, tasks, "classify"),
         .rewriter => try appendUniqueOwnedString(allocator, tasks, "rewrite"),
+        .memory_module => try appendUniqueOwnedString(allocator, tasks, "memory_module"),
         .reader => try appendUniqueOwnedString(allocator, tasks, "read"),
         .transcriber => {
             try appendUniqueOwnedString(allocator, tasks, "transcribe");
@@ -1914,6 +1929,7 @@ fn appendInferredInputs(
                 try appendUniqueOwnedString(allocator, inputs, "audio");
             }
         },
+        .memory_module => try appendUniqueOwnedString(allocator, inputs, "text"),
         .reader => try appendUniqueOwnedString(allocator, inputs, "image"),
         .transcriber => try appendUniqueOwnedString(allocator, inputs, "audio"),
     }
@@ -3502,6 +3518,55 @@ test "resolveVariant ignores empty and incomplete legacy candidates" {
     const path = (try resolveVariant(a, io, root, "owner/model")).?;
     defer a.free(path);
     try std.testing.expect(std.mem.endsWith(u8, path, "model-q4"));
+}
+
+test "memory module pull discovers a user checkpoint with no built-in model entry" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const local_http = @import("httpx");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "server.py", .data = @embedFile("testdata/hub_snapshot_server.py") });
+    const address = local_http.socket.Address{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var listener = try local_http.TcpListener.init(address, io);
+    const port = listener.getLocalAddress().ip4.port;
+    listener.deinit();
+    var port_buf: [16]u8 = undefined;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "server.py", try std.fmt.bufPrint(&port_buf, "{d}", .{port}), "memory-module" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    defer child.kill(io);
+    try io.sleep(std.Io.Duration.fromMilliseconds(200), .awake);
+    const temporary = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(temporary);
+    const root = try std.fs.path.join(a, &.{ temporary, "models" });
+    defer a.free(root);
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(base_url);
+    var registry = ModelRegistry.init(a, root);
+    defer registry.deinit();
+    try registry.pullWithProgress(io, "hf:owner/model", .{ .base_url = base_url, .memory_module = true }, null, null, .auto, .{});
+    const selected = (try resolveInstalledModelSelector(a, io, root, "owner/model", "memory_modules")) orelse return error.ModelNotFound;
+    defer a.free(selected);
+    var dir = try std.Io.Dir.cwd().openDir(io, selected, .{});
+    defer dir.close(io);
+    try dir.access(io, "module/memory.safetensors", .{});
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "unrelated.safetensors", .{}));
+    const entries = try registry.discover(io);
+    defer {
+        for (entries) |entry| {
+            a.free(entry.name);
+            a.free(entry.path);
+        }
+        a.free(entries);
+    }
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    if (entries[0].load_error) |err| return err;
+    try std.testing.expectEqual(ModelKind.memory_module, entries[0].kind);
 }
 
 test "model selection registry pull publishes catalog generations and recovers cancellation" {

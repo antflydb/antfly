@@ -44,13 +44,7 @@ if [[ "${ANTFLY_METAL_DISABLE_SPLIT_SWA_KV_RING:-0}" != "0" ]]; then
   ring_gate_active=0
 fi
 hd512_flash_gate_active=1
-if [[ "${ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512:-0}" != "0" ]]; then
-  hd512_flash_gate_active=0
-fi
 local_flash_gate_active=1
-if [[ "${ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED:-0}" != "0" ]]; then
-  local_flash_gate_active=0
-fi
 trace_kv="${ANTFLY_METAL_TRACE_KV_GATHER:-0}"
 if (( ring_gate_active )); then
   trace_kv=1

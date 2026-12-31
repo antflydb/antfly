@@ -132,7 +132,7 @@ pub fn resolveCudaA4bGptInferenceConfig(
     else
         0;
     // The mirrors exist only without the int8 activation tiles.
-    const mirrors_mb: u32 = if (@import("../execution/gemma4_native_plan.zig").quantizedProjections()) 0 else backend_contracts.resident_expert_prefill_weights_mb;
+    const mirrors_mb: u32 = 0;
     const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse mirrors_mb + planes_mb, 64 * 1024));
     const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb, prefill_weights_mb);
     return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
@@ -182,6 +182,12 @@ pub fn cudaProfileForArch(
             else if (task == .generic and model_manifest.model_type == .generator and
                 (((model_manifest.nativeWeightArtifactKind() == .safetensors or model_manifest.usesGgufWeights()) and
                     denseCausalTransformerGeometrySupported(cfg)) or cudaQwen3GenerationEligible(cfg, model_manifest)))
+                .causal_transformer
+            else if (task == .classifier and model_manifest.isQwen3TextReranker() and
+                (model_manifest.nativeWeightArtifactKind() == .safetensors or model_manifest.usesGgufWeights()) and
+                denseCausalTransformerGeometrySupported(cfg))
+                // The generative yes/no reranker is the causal decoder's
+                // prefill with a two-row head on the final active row.
                 .causal_transformer
             else
                 null,
@@ -502,24 +508,22 @@ fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2se
     // GEMV, F16 tensor-core encoder attention and a half cross cache) unless
     // a switch says otherwise: `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` (or the
     // older `ANTFLY_CUDA_WHISPER_F16_WEIGHTS=0`) keeps every stage F32.
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") == null) {
+    {
         const enabled = if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null)
             platform.env.getenvBool("ANTFLY_CUDA_WHISPER_F16_WEIGHTS")
         else
             whisperReducedByDefault(architecture.whisper);
         policy.projections = if (enabled) .f16 else .f32;
         policy.residual_sum = enabled;
-        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") == null) policy.im2col = enabled;
+        policy.im2col = enabled;
         policy.projection_schedule = if (enabled) .rowpair_epilogue else .legacy;
         policy.cross_kv = if (enabled) .f16 else .f32;
         policy.cross_schedule = if (enabled) .split_kv_128 else .legacy;
         policy.encoder_attention = if (enabled) .f16 else .f32;
     }
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_CUDNN") == null and
-        platform.env.getenv("ANTFLY_CUDA_WHISPER_CUDNN") != null)
-    {
+    if (platform.env.getenv("ANTFLY_CUDA_WHISPER_CUDNN") != null) {
         policy.vendor_attention = platform.env.getenvBool("ANTFLY_CUDA_WHISPER_CUDNN");
-        if (policy.vendor_attention and platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") == null)
+        if (policy.vendor_attention)
             policy.encoder_attention = .f16;
     }
     return policy;
@@ -718,9 +722,8 @@ pub const LoadOptions = struct {
 pub fn nativeExecutionPlan(prepared: *const host_weights.PreparedWeights, options: LoadOptions) ?@import("../execution/gemma4_native_plan.zig").Plan {
     if (std.meta.activeTag(prepared.architecture) != .gpt) return null;
     const policy = @import("../execution/gemma4_native_plan.zig");
-    const explicit = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") != null;
     const automatic = options.allow_automatic_plan and policy.automaticArtifact(prepared.architecture.gpt, if (prepared.weights.tensor_store) |store| store.ggufFile() else null);
-    return if (explicit or automatic) policy.Plan.resolve(prepared.architecture.gpt) else null;
+    return if (automatic) policy.Plan.resolve(prepared.architecture.gpt) else null;
 }
 
 pub fn prepare(
@@ -736,6 +739,11 @@ pub fn prepare(
 ) !PreparedCudaWeights {
     return prepareWithOptions(allocator, requested_model_path, override, config, load_context, a4b_request, required_profile_override, gliner_precision, selected_manifest, .{});
 }
+
+/// Test-only precision oracle: F32 GLiNER boundary parity tests keep F32
+/// boundary attention and projections instead of the F16 tensor-core boundary
+/// attention and TF32 projections that serving uses.
+pub var test_exact_f32_gliner_boundary: bool = false;
 
 pub fn prepareWithOptions(
     allocator: std.mem.Allocator,
@@ -848,8 +856,6 @@ pub fn prepareWithOptions(
         }
     }
 
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
-    if (debug_cuda_session) std.log.info("cuda-session: prepare host weights start path={s}", .{model_path});
     // Every load drops the artifact from the file cache when it finishes, so
     // a start reads the weights from storage. The A4B load reads its sources
     // through its own staged pipeline.
@@ -868,7 +874,6 @@ pub fn prepareWithOptions(
     defer host_weights_owner.deinit();
     const source_task = sessionTaskForModelType(loaded_model.manifest.model_type, override);
     std.log.info("inference_model_load backend=cuda phase=host_prepare elapsed_ms={d}", .{(platform.time.monotonicNs() -| host_prepare_started_ns) / std.time.ns_per_ms});
-    if (debug_cuda_session) std.log.info("cuda-session: prepare host weights done path={s}", .{model_path});
     if (a4b_inference) |a4b| {
         try cuda_compute_mod.CudaCompute.preflightA4bPreparedPackInventory(
             allocator,
@@ -927,7 +932,6 @@ pub fn prepareWithOptions(
         &host_weights_owner.weights.resident_weights,
     );
 
-    if (debug_cuda_session) std.log.info("cuda-session: init cuda compute start path={s}", .{model_path});
     const device_init_started_ns = platform.time.monotonicNs();
     const cuda_compute = try backend_factory.createCuda(
         allocator,
@@ -942,9 +946,7 @@ pub fn prepareWithOptions(
         slot.* = null;
     }
     std.log.info("inference_model_load backend=cuda phase=device_init elapsed_ms={d}", .{(platform.time.monotonicNs() -| device_init_started_ns) / std.time.ns_per_ms});
-    if (debug_cuda_session) std.log.info("cuda-session: init cuda compute done path={s}", .{model_path});
 
-    if (debug_cuda_session) std.log.info("cuda-session: require profile {s}", .{@tagName(cuda_profile)});
     try cuda_compute.requireProfile(cuda_profile);
     if (cuda_profile == .causal_transformer and (model_manifest.memorilla_profile != null or required_profile_override == .causal_transformer) and
         !cuda_compute.kernels.hasQwen3GenerationPrimitives()) return error.UnsupportedCudaArchitecture;
@@ -966,7 +968,7 @@ pub fn prepareWithOptions(
             // SM89 keeps explicit experimental admission until measured there;
             // other targets retain their original attention schedule.
             const qualified_warp = cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
-            const requested_sm89 = cuda_compute.ctx.info.compute_major == 8 and cuda_compute.ctx.info.compute_minor == 9 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_WARP_DECODE");
+            const requested_sm89 = cuda_compute.ctx.info.compute_major == 8 and cuda_compute.ctx.info.compute_minor == 9 and false;
             if (qualified_warp and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true)) {
                 cuda_compute.gemma4.temp_lru = true;
                 cuda_compute.configureBoundedTemporaryReuse();
@@ -975,23 +977,20 @@ pub fn prepareWithOptions(
             const mqa = host_weights_owner.architecture.gpt.num_key_value_heads == 1;
             const automatic_mqa = mqa and plan.automatic and qualified_warp;
             if (automatic_mqa) {
-                if (cuda_compute.kernels.gqa_prefill_profile == .automatic and
-                    platform.env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE") == null)
-                {
+                if (cuda_compute.kernels.gqa_prefill_profile == .automatic) {
                     cuda_compute.kernels.gqa_prefill_profile = .mma;
                     cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
                     cuda_compute.kernels.single_kv_flash_min_keys = @import("../ops/cuda/kernels.zig").singleKvFlashMinKeys();
                 } else if (cuda_compute.kernels.gqa_prefill_profile == .flash_f16_sm89 or cuda_compute.kernels.gqa_prefill_profile == .required_flash_f16_sm89) {
                     cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
                 }
-                if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX") == null)
-                    cuda_compute.tuned_route_gates.lm_head_q8_1_argmax = true;
+                cuda_compute.tuned_route_gates.lm_head_q8_1_argmax = true;
             }
             plan.warp_decode = plan.warp_decode and (qualified_warp or requested_sm89);
             if (plan.warp_decode) {
                 cuda_compute.kernels.f16_gqa_warp_split_enabled = true;
                 cuda_compute.kernels.f16_mqa_warp_split_enabled = qualified_warp and
-                    mqa and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F16_MQA_WARP_SPLIT", automatic_mqa);
+                    mqa and automatic_mqa;
                 cuda_compute.kernels.gqa_score_prework_mode = @import("../ops/cuda/kernels.zig").scorePreworkModeForPartitionedDecode(
                     cuda_compute.kernels.gqa_score_prework_mode,
                     cuda_compute.kernels.gqa_score_prework_consumer_mode,
@@ -1021,12 +1020,12 @@ pub fn prepareWithOptions(
     // Readout requests reuse their per-layer temporaries under their own
     // in-use peak (`request_high_water.zig`).
     cuda_compute.request_high_water.enabled = model_manifest.decider_declared and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
+        true;
     cuda_compute.decider.grouped_chunk16 = model_manifest.decider_declared and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
     cuda_compute.decider.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.decider_declared and !decider_fp32;
     if (model_manifest.memorilla_profile != null and
-        (cuda_compute.kernels.gqa_decode_profile != .off or cuda_compute.kernels.gqa_prefill_profile != .automatic or cuda_compute.kernels.gqa_attention_decode_splitk_online_workspace.ptr != 0 or
+        (cuda_compute.kernels.gqa_prefill_profile != .automatic or
             cuda_compute.kernels.attention_match_repeat_scratch.ptr != 0)) return error.UnsupportedMemorillaCudaPolicy;
     if (model_manifest.memorilla_profile != null and
         (cuda_compute.ctx.info.compute_major != 12 or cuda_compute.ctx.info.compute_minor != 1))
@@ -1035,10 +1034,6 @@ pub fn prepareWithOptions(
     // The qualified managed path owns fresh KV and eager request state. The
     // generic SM121 capture defaults are for other serving profiles.
     if (model_manifest.memorilla_profile != null) cuda_compute.capture_gates = .{};
-    if (model_manifest.memorilla_profile != null and memorilla_qualification.researchFastPrefill()) {
-        cuda_compute.kernels.memorilla_research_fast_prefill = true;
-        std.log.info("memorilla_research_attention: cooperative f32 prefill (not a qualified identity) path={s}", .{model_path});
-    }
     if (model_manifest.memorilla_profile == .qwen3_decoder_f32_kv_f32_v1) {
         if (cuda_compute.cublaslt) |*blas| blas.memorilla_f32_prefill = true;
     }
@@ -1073,17 +1068,17 @@ pub fn prepareWithOptions(
     const reduced_boundary = cuda_compute.gliner.boundary_inference and
         host_weights_owner.decision_identity == null and !cuda_compute.qualified_span_fp32 and !cuda_compute.qualified_decide_fp32 and
         cuda_compute.ctx.info.compute_major >= 8;
-    cuda_compute.gliner.tensor_core_boundary_attention = reduced_boundary and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", true);
-    if (reduced_boundary and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLINER_TF32", true)) cuda_compute.tf32_projections = true;
+    const reduced_arithmetic = reduced_boundary and !(@import("builtin").is_test and test_exact_f32_gliner_boundary);
+    cuda_compute.gliner.tensor_core_boundary_attention = reduced_arithmetic;
+    if (reduced_arithmetic) cuda_compute.tf32_projections = true;
     if (cuda_compute.gliner.boundary_inference) std.log.info("gliner_boundary_cuda_arithmetic tensor_core_attention={any} tf32_projections={any}", .{ cuda_compute.gliner.tensor_core_boundary_attention, cuda_compute.tf32_projections });
     cuda_compute.gliner.q8_f16_mirrors = cuda_compute.qualified_decide_q8 or (cuda_compute.gliner.encoder_attention and
         host_weights_owner.decision_identity != null and !host_weights_owner.decision_identity.?.inventory.all_f32 and
-        platform.env.getenvBool("ANTFLY_CUDA_GLINER_1B_Q8_F16_MIRRORS"));
+        false);
     cuda_compute.gliner.q8_f16_attention = cuda_compute.gliner.q8_f16_mirrors and
-        platform.env.getenvBoolDefault("ANTFLY_CUDA_GLINER_1B_Q8_F16_ATTENTION", true);
-    cuda_compute.laya_optimizations = (cuda_profile == .laya or cuda_profile == .gliner25_modern_bert) and platform.env.getenvBoolDefault("ANTFLY_CUDA_LAYA_OPTIMIZATIONS", true);
-    cuda_compute.laya_fusion = cuda_compute.laya_optimizations and platform.env.getenvBoolDefault("ANTFLY_CUDA_LAYA_FUSION", true);
+        true;
+    cuda_compute.laya_optimizations = (cuda_profile == .laya or cuda_profile == .gliner25_modern_bert);
+    cuda_compute.laya_fusion = cuda_compute.laya_optimizations;
     if (a4b_inference != null and !cuda_compute.kernels.hasGemma4A4BResidentQ4_0Primitives()) {
         return error.A4bCudaKernelUnavailable;
     }
@@ -1107,10 +1102,10 @@ pub fn prepareWithOptions(
         a4b_inference != null,
         cuda_compute.ctx.info.compute_major,
         cuda_compute.ctx.info.compute_minor,
-        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT") != null) platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT") else null,
+        null,
     );
     cuda_compute.kernels.f16_gqa16_warp_split_enabled = a4b_partitioned or
-        (dense_q16 and gb10 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT"));
+        (dense_q16 and gb10 and false);
     if (a4b_partitioned) cuda_compute.kernels.gqa_score_prework_mode = @import("../ops/cuda/kernels.zig").scorePreworkModeForPartitionedDecode(
         cuda_compute.kernels.gqa_score_prework_mode,
         cuda_compute.kernels.gqa_score_prework_consumer_mode,
@@ -1150,13 +1145,7 @@ pub fn prepareWithOptions(
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
         try uploadPackedDeciderWeights(cuda_compute, resident_uploads.items);
     if (packed_decider) std.log.info("inference_model_load backend=cuda phase=packed_dense_weights weights={d} bytes={d}", .{ resident_uploads.items.len, cuda_compute.packed_dense_weight_storage.len });
-    const packed_q4_mirrors = if (!packed_decider and !model_manifest.decider_declared and
-        (gliner_precision == .auto or gliner_precision == .fp32) and
-        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PACKED_DENSE_Q4_MIRROR_UPLOAD") and
-        cuda_compute.canPackMappedQ4MirrorUploads())
-        try uploadPackedMappedQ4Mirrors(cuda_compute, resident_uploads.items)
-    else
-        false;
+    const packed_q4_mirrors = false;
     if (packed_q4_mirrors) std.log.info("cuda_a4b: packed dense Q4 and BF16 mirrors bytes={d} weights={d}", .{
         cuda_compute.packed_dense_weight_storage.len,
         cuda_compute.resident_weights.count(),
@@ -1236,7 +1225,6 @@ pub fn prepareWithOptions(
             }
         }
     }
-    if (debug_cuda_session) std.log.info("cuda-session: uploaded resident weights count={d}", .{resident_uploads.items.len});
     if (cuda_compute.gliner.q8_f16_mirrors) {
         std.log.info("cuda: attached {d} decoded Q8 FP16 projection mirrors; raw Q8 and F32 heads retained; original_decide={any}", .{ cuda_compute.gliner.boundary_f16_mirrors.count(), cuda_compute.qualified_decide_q8 });
     }
@@ -1474,6 +1462,13 @@ test "CUDA causal transformer profile distinguishes generation from embedding an
     var cfg = gpt_mod.Config{ .family = .qwen3, .hidden_size = 1024, .num_hidden_layers = 28, .num_attention_heads = 16, .num_key_value_heads = 8, .attention_head_dim = 128, .intermediate_size = 3072, .vocab_size = 151936, .position_encoding = .rope, .norm_type = .rms_norm, .activation = .silu };
     try std.testing.expectEqual(CudaCapabilityProfile.causal_transformer, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .classifier, &manifest) == null);
+    // A Qwen3 generative reranker (reranker manifest, qwen3 config) scores
+    // through the same causal profile as a classifier session.
+    manifest.model_type = .reranker;
+    manifest.config_model_arch = "qwen3";
+    try std.testing.expectEqual(CudaCapabilityProfile.causal_transformer, cudaProfileForArch(.{ .gpt = cfg }, .classifier, &manifest).?);
+    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+    manifest.config_model_arch = "";
     manifest.model_type = .embedder;
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
     manifest.model_type = .generator;
@@ -1642,8 +1637,8 @@ test "A4B decode attention is partitioned by key range on the GB10 unless it is 
 
 test "CUDA Whisper takes the reduced seq2seq route unless a switch keeps F32" {
     try built.skipUnlessPayload(.whisper);
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") != null or platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
-        platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") != null) return error.SkipZigTest;
+    if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
+        false) return error.SkipZigTest;
     const Config = @import("whisper.zig").Config;
     const cfg = Config{ .d_model = 384, .encoder_layers = 4, .decoder_layers = 4, .encoder_attention_heads = 6, .decoder_attention_heads = 6, .encoder_ffn_dim = 1536, .decoder_ffn_dim = 1536 };
     const policy = resolveSeq2seqPolicy(.{ .whisper = cfg }, .{});

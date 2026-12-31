@@ -14,7 +14,8 @@
 // limitations under the License.
 
 //! Greedy transducer decoding (`lib/tile` `transducer_step`) on CUDA:
-//! `lstmStepMasked`, `transducerJointInput` and `transducerGreedyAdvance`
+//! `lstmStepMasked`, `transducerJointInput`, `transducerGreedyAdvance`,
+//! `transducerBiasedAdvance` and `transducerCheckpointRows`
 //! from the standalone `transducer_step` image. Written state is the
 //! caller's F32 device tensors, updated in place.
 
@@ -126,6 +127,55 @@ pub fn lstmStepMaskedOp(ctx: *anyopaque, request: *const ops.LstmStepMaskedReque
     try self.transducer_step.init(&self.ctx);
     var args = [_]?*anyopaque{ &input, &input_weight, &state_weight, &bias, &cell, &hidden_in, &hidden_out, &state, &params };
     try self.transducer_step.launch(&self.ctx, if (half) .step_f16 else .step, @intCast(h * batch), 1, 32, &args);
+    return true;
+}
+
+pub fn biasedAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerBiasedAdvanceRequest) anyerror!bool {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const batch = request.batch;
+    const capacity = request.phrase_capacity;
+    const D = transducer_step.Dictionary;
+    if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
+        batch == 0 or batch > transducer_step.max_batch or capacity == 0 or capacity > D.max_phrases) return error.InvalidTensorShape;
+    var logits = (try f32Tensor(request.logits, batch * request.window * request.outputs)).buffer.ptr;
+    const half = halfTensor(request.table);
+    var table = (try weightTensor(request.table, request.vocab * request.width, half)).buffer.ptr;
+    var state = (try f32Tensor(request.state, batch * transducer_step.State.len)).buffer.ptr;
+    var log = (try f32Tensor(request.log, batch * request.log_capacity * transducer_step.log_stride)).buffer.ptr;
+    var input = (try f32Tensor(request.input, batch * request.width)).buffer.ptr;
+    var phrases = (try f32Tensor(request.phrases, batch * capacity * D.stride)).buffer.ptr;
+    var block = (try f32Tensor(request.block, batch * D.blockLen(capacity))).buffer.ptr;
+    var params = transducer_step.BiasedAdvanceParams{ .advance = .{
+        .window = @intCast(request.window),
+        .vocab = @intCast(request.vocab),
+        .outputs = @intCast(request.outputs),
+        .blank = @intCast(request.blank),
+        .max_symbols = @intCast(request.max_symbols),
+        .duration_count = @intCast(request.duration_count),
+        .width = @intCast(request.width),
+        .log_capacity = @intCast(request.log_capacity),
+        .batch = @intCast(batch),
+        .durations = request.durations,
+    }, .phrase_capacity = @intCast(capacity) };
+    try self.transducer_step.init(&self.ctx);
+    var args = [_]?*anyopaque{ &logits, &table, &state, &log, &input, &phrases, &block, &params };
+    try self.transducer_step.launch(&self.ctx, if (half) .biased_f16 else .biased, @intCast(batch), 1, transducer_step.advance_threads, &args);
+    return true;
+}
+
+pub fn checkpointRowsOp(ctx: *anyopaque, request: *const ops.TransducerCheckpointRowsRequest) anyerror!bool {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const w = request.width;
+    const batch = request.batch;
+    if (w == 0 or batch == 0 or batch > transducer_step.max_batch) return error.InvalidTensorShape;
+    var hidden = (try f32Tensor(request.hidden, batch * w)).buffer.ptr;
+    var cell = (try f32Tensor(request.cell, batch * w)).buffer.ptr;
+    var saved = (try f32Tensor(request.saved, batch * 2 * w)).buffer.ptr;
+    var state = (try f32Tensor(request.state, batch * transducer_step.State.len)).buffer.ptr;
+    var params = transducer_step.CheckpointParams{ .width = @intCast(w), .batch = @intCast(batch) };
+    try self.transducer_step.init(&self.ctx);
+    var args = [_]?*anyopaque{ &hidden, &cell, &saved, &state, &params };
+    try self.transducer_step.launch(&self.ctx, .checkpoint, @intCast(batch), 1, transducer_step.advance_threads, &args);
     return true;
 }
 

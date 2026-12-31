@@ -77,6 +77,11 @@ pub fn tilesBf16(comptime head_dim: u32, comptime layout: attention.Layout) atte
     d.storage.k = .bf16;
     d.storage.v = .bf16;
     d.storage.out = .bf16;
+    // Width 64 (the Inkling 2 tower): eight warps of two 16-row tiles share
+    // each staged key tile, and the next one is loaded while the current is
+    // multiplied. Each row's arithmetic is unchanged (output bits equal to the
+    // one-tile schedule); 246 to 144 ms at 42,437 rows on a GB10.
+    if (head_dim == 64) d.schedule = .{ .matrix_tile = .{ .query_rows = 256, .key_cols = 64, .warps = 8, .skew = 8, .accumulate = .warp_rows, .vector = 4, .ldmatrix = true, .row_tiles = 2, .prefetch = true } };
     return d;
 }
 
@@ -255,7 +260,7 @@ pub const exact_source = blk: {
 /// Row softmax over materialized scores (between the vendor score and value
 /// GEMMs), F32 round-to-nearest subtract/add/divide, precise exponential,
 /// halving shuffles; one warp or 1,024 threads per row
-/// (`antfly_embedding_gemma2_training_softmax_f32` as the inference row
+/// (`antfly_attention_softmax_training_f32` as the inference row
 /// softmax).
 pub fn scoreSoftmax(comptime threads: u32) attention.ScoreSoftmax {
     return .{ .name = @import("std").fmt.comptimePrint("antfly_attention_score_softmax_f32_t{d}", .{threads}), .threads = threads };

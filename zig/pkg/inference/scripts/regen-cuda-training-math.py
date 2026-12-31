@@ -14,7 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regenerate the isolated CUDA 12.8 training math profile (no GPU needed)."""
+"""Regenerate the isolated CUDA training math profile with NVRTC 13.0 (no GPU needed).
+
+Every checked-in PTX is built with CUDA 13.0 (PTX ISA 9.0).
+"""
 
 import argparse
 import ctypes as c
@@ -34,7 +37,7 @@ OPTIONS = (
     b"--prec-div=true",
     b"--prec-sqrt=true",
 )
-COMPILER = b"Cuda compilation tools, release 12.8, V12.8.93"
+COMPILER = b"Cuda compilation tools, release 13.0, V13.0.88"
 
 
 def compile_ptx(library, source, include=None):
@@ -46,8 +49,8 @@ def compile_ptx(library, source, include=None):
 
     major, minor = c.c_int(), c.c_int()
     check(nvrtc.nvrtcVersion(c.byref(major), c.byref(minor)))
-    if (major.value, minor.value) != (12, 8):
-        raise RuntimeError("training math requires NVRTC 12.8")
+    if (major.value, minor.value) != (13, 0):
+        raise RuntimeError("training math requires NVRTC 13.0")
     program = c.c_void_p()
     check(
         nvrtc.nvrtcCreateProgram(
@@ -55,7 +58,7 @@ def compile_ptx(library, source, include=None):
         )
     )
     try:
-        # The include path locates the CUDA 12.8 headers (cuda_bf16.h). It is
+        # The include path locates the CUDA 13.0 headers (cuda_bf16.h). It is
         # machine-specific, so it is not part of the recorded options.
         flags = OPTIONS + (
             (b"--include-path=" + str(include).encode(),) if include else ()
@@ -76,10 +79,10 @@ def compile_ptx(library, source, include=None):
         ptx = output.raw.rstrip(b"\0")
         if (
             COMPILER not in ptx
-            or b".version 8.7" not in ptx
+            or b".version 9.0" not in ptx
             or b".target sm_75" not in ptx
         ):
-            raise RuntimeError("expected NVRTC 12.8.93, PTX 8.7, compute_75")
+            raise RuntimeError("expected NVRTC 13.0.88, PTX 9.0, compute_75")
         return ptx
     finally:
         check(nvrtc.nvrtcDestroyProgram(c.byref(program)))
@@ -99,7 +102,7 @@ def artifacts(
     source,
     ptx,
     stem="gliner25_training_math",
-    profile="gliner25_training_norm_cuda128_v15",
+    profile="gliner25_training_norm_v16",
 ):
     metadata = {
         "profile": profile,
@@ -179,12 +182,12 @@ def main():
     mode.add_argument("--write", action="store_true")
     mode.add_argument("--check", action="store_true")
     parser.add_argument(
-        "--nvrtc", default=os.environ.get("ANTFLY_CUDA128_NVRTC", "libnvrtc.so.12")
+        "--nvrtc", default=os.environ.get("ANTFLY_CUDA_PTX_NVRTC", "libnvrtc.so.13")
     )
     parser.add_argument(
         "--include",
-        default=os.environ.get("ANTFLY_CUDA128_INCLUDE"),
-        help="CUDA 12.8 include directory containing cuda_bf16.h",
+        default=os.environ.get("ANTFLY_CUDA_PTX_INCLUDE"),
+        help="CUDA 13.0 include directory containing cuda_bf16.h",
     )
     args = parser.parse_args()
     entries = loader_entries()
@@ -202,11 +205,11 @@ def main():
             row_source,
             row_ptx,
             "reduce_contiguous_rows_f32",
-            "vec4_descending_cuda128_v1",
+            "vec4_descending_v2",
         )
     )
     publish(ARTIFACTS, outputs, args.write)
-    print("CUDA 12.8 training math artifacts " + ("written" if args.write else "match"))
+    print("CUDA 13.0 training math artifacts " + ("written" if args.write else "match"))
 
 
 if __name__ == "__main__":

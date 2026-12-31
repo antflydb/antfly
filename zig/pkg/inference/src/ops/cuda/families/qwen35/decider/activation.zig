@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const standalone_catalog = @import("../../../../../tile/cuda_standalone.zig");
+const standalone_image = @import("../../../embedded_module.zig").profile;
 const context = @import("../../../context.zig");
 const driver = @import("../../../driver.zig");
 pub const Module = struct {
@@ -29,11 +31,11 @@ pub const Module = struct {
         try ctx.makeCurrent();
         if (self.module == null) {
             var module: driver.CUmodule = null;
-            const image = @embedFile("activation.ptx") ++ "\x00";
+            const image = standalone_image(standalone_catalog.silu_product_f16).image;
             try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&module, image.ptr, 0, null, null));
             errdefer _ = ctx.driver.fns.cuModuleUnload(module);
             var function: driver.CUfunction = null;
-            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&function, module, "silu_up_f16"));
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&function, module, standalone_catalog.silu_product_f16_entries.product));
             self.module = module;
             self.function = function;
         }

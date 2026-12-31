@@ -100,8 +100,6 @@ def cuda_numerical_overrides(env):
     prefixes = (
         "ANTFLY_INFERENCE_CUDA_Q4_0_",
         "ANTFLY_INFERENCE_CUDA_Q6_K_",
-        "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0",
-        "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0",
     )
     names = {
         "ANTFLY_CUDA_DISABLE_FUSED_QKV",
@@ -118,7 +116,6 @@ def cuda_numerical_overrides(env):
         "ANTFLY_INFERENCE_CUDA_GATED_TOKEN_TENSOR_DECODE",
         "ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL",
         "ANTFLY_INFERENCE_CUDA_GEMMA4_SMALL_DECODE_TILES",
-        "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
         "ANTFLY_INFERENCE_CUDA_GREEDY_DEVICE_TOKEN_HANDOFF",
         "ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR",
         "ANTFLY_INFERENCE_CUDA_RMS_NORM_BF16_MIRROR",
@@ -126,7 +123,6 @@ def cuda_numerical_overrides(env):
         "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16",
         "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16",
         "ANTFLY_INFERENCE_CUDA_PLE_RMS_EMBED_FUSION",
-        "ANTFLY_INFERENCE_CUDA_DISABLE_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE",
     }
     return {
         key: env[key] for key in sorted(env) if key in names or key.startswith(prefixes)

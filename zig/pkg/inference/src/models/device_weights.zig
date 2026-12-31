@@ -63,24 +63,14 @@ const MetalJitRouteScope = if (build_options.enable_metal) metal_runtime.MetalJi
 const directQuantEnabled = host_weights.directQuantEnabled;
 
 pub fn gpuHostedQuantExecutionMode(direct_quant_enabled: bool) GpuHostedQuantExecutionMode {
-    if (!direct_quant_enabled) return .prefer_backend_dense;
-
-    const slice = platform.env.getenv("ANTFLY_METAL_QUANT_MODE") orelse return .device_native;
-    if (std.ascii.eqlIgnoreCase(slice, "dense") or std.ascii.eqlIgnoreCase(slice, "prefer_backend_dense")) {
-        return .prefer_backend_dense;
-    }
-    if (std.ascii.eqlIgnoreCase(slice, "wrapper") or std.ascii.eqlIgnoreCase(slice, "wrapper_direct_quant")) {
-        return .wrapper_direct_quant;
-    }
-    if (std.ascii.eqlIgnoreCase(slice, "device") or std.ascii.eqlIgnoreCase(slice, "device_native")) {
-        return .device_native;
-    }
-    return .device_native;
+    return if (direct_quant_enabled) .device_native else .prefer_backend_dense;
 }
 
+/// Weight bytes up to which a Metal-hosted model loads densely and eagerly.
+const gpu_hosted_eager_dense_max_bytes: u64 = 1024 * 1024 * 1024;
+
 fn gpuHostedEagerDenseMaxBytes() u64 {
-    const mb = platform.env.getenvUsize("ANTFLY_METAL_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
-    return mb * 1024 * 1024;
+    return gpu_hosted_eager_dense_max_bytes;
 }
 
 fn shouldUseMetalHostedEagerDenseLoad(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifest, arch_config: ArchConfig) bool {
@@ -886,9 +876,6 @@ fn prepareMetalReaderPageSources(
 pub fn prepareMetalReaderTemporalPatch(data: *gpu_hosted_store_mod.WeightStore, cfg: @import("gpt.zig").Config) !void {
     if (data.reader_page_source_bytes == 0 or cfg.vision_patch_size != 16 or cfg.vision_temporal_patch_size != 2 or
         (cfg.vision_hidden_size != 768 and cfg.vision_hidden_size != 1024)) return;
-    const env = @import("antfly_platform").env;
-    if (env.getenvBool("ANTFLY_METAL_UPLOAD_FLOAT32_INPUTS") or env.getenvBool("ANTFLY_METAL_PREFER_HOST_LOADED_WEIGHTS") or
-        env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS") or env.getenvBool("ANTFLY_METAL_DISABLE_PREPARED_TEMPORAL_PATCH")) return;
     try gpu_hosted_store_mod.prepareTemporalPatch(data, .{ .kernel = "model.visual.patch_embed.proj.weight", .bias = "model.visual.patch_embed.proj.bias", .patch_size = cfg.vision_patch_size, .output_dim = cfg.vision_hidden_size });
 }
 
@@ -1220,7 +1207,6 @@ pub fn prepare(
     const memorilla_generation = if (mf.memorilla_profile) |profile| blk: {
         if (backend_type != .metal or override != null or a4b_request != null or std.meta.activeTag(arch_config) != .gpt or arch_config.gpt.family != .qwen3)
             return error.UnsupportedMemorillaArtifact;
-        if (memorilla_qualification.researchFastPrefill()) return error.UnsupportedMemorillaPrecision;
         if ((memorilla_metal_q4 or memorilla_qualification.researchBf16Matrices()) and
             (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)) return error.UnsupportedMemorillaDevice;
         const before = try memorilla_qualification.artifactGeneration(allocator, std.Options.debug_io, model_path, profile, control);

@@ -56,7 +56,7 @@
 //! | kernel  | buffers                                 | grid               | threads   |
 //! |---------|-----------------------------------------|--------------------|-----------|
 //! | partial | q, k, v, pages, out, scratch, steps     | chunks, heads      | `threads` |
-//! | combine | scratch, out                            | 1, heads           | `threads` |
+//! | combine | scratch, out (CUDA: scratch, out, steps)| 1, heads           | `threads` |
 //!
 //! `q` and `out` are f32 [heads * head_dim]. Key `j` of key head `g`,
 //! element `e`, is at `row(j) * key_row + g * head_dim + e` (values the
@@ -67,7 +67,10 @@
 //! (head_dim + 2)` floats when `chunks > 1`. With `device_len` set, the
 //! partial kernel reads the length from `steps[2]` instead of `kv_len` (a
 //! relaunched step's words); the grid may then hold more chunks than the
-//! length fills, and the extra chunks add exact zeros.
+//! length fills, and the extra chunks add exact zeros. On CUDA a chunk with
+//! no live key returns at once and the combine (which reads the length the
+//! same way) folds only the live chunks, so a step's cost follows its live
+//! length rather than the reserved capacity, with the same bits.
 
 const std = @import("std");
 
@@ -957,7 +960,7 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
         \\    {[begin_let]s}
         \\    {[end_let]s}
         \\    {[n_let]s}
-        \\    {[qi]s}sq[e] = q[h0 * hd + e]; }}
+        \\{[skip]s}    {[qi]s}sq[e] = q[h0 * hd + e]; }}
         \\    {[bar]s}
         \\{[scores]s}
         \\    {[bar]s}
@@ -970,6 +973,10 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
         .begin_let = d.let(u, "begin", fmt("max(chunk * {d}u, lo)", .{C})),
         .end_let = d.let(u, "end", fmt("min((chunk + 1u) * {d}u, kv_len)", .{C})),
         .n_let = d.let(u, "n", d.pick("end > begin ? end - begin : 0u", "end > begin ? end - begin : 0u", "select(0u, end - begin, end > begin)")),
+        // A chunk past the live keys (the grid covers the reserved capacity
+        // when the length is on the device) returns before touching Q, K or
+        // V; the CUDA combine reads only the live chunks.
+        .skip = if (lang == .cuda) "    if (n == 0u) return;\n" else "",
         .qi = switch (lang) {
             .wgsl => fmt("for (var e: u32 = tid; e < hg * hd; e = e + {d}u) {{ ", .{T}),
             else => fmt("for (unsigned int e = tid; e < hg * hd; e += {d}u) {{ ", .{T}),
@@ -989,7 +996,7 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
             \\
         , .{ .n = desc.name, .mc = desc.max_chunks }),
         .cuda => fmt(
-            \\extern "C" __global__ void __launch_bounds__({[t]d}) {[n]s}_combine(const float *__restrict__ scratch, float *out, AntflyDecodeParams p) {{
+            \\extern "C" __global__ void __launch_bounds__({[t]d}) {[n]s}_combine(const float *__restrict__ scratch, float *out, const unsigned int *__restrict__ steps, AntflyDecodeParams p) {{
             \\    __shared__ float cm[{[mc]d}];
             \\    __shared__ float cs[{[mc]d}];
             \\    const unsigned int h = blockIdx.y, tid = threadIdx.x;
@@ -1018,7 +1025,7 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
     const combine = fmt(
         \\    {[hd_let]s}
         \\    {[stride_let]s}
-        \\    {[fill_loop]s} cm[c] = {[sc]s}[base + c * (hd + 2u) + hd]; cs[c] = {[sc]s}[base + c * (hd + 2u) + hd + 1u]; }}
+        \\{[live]s}    {[fill_loop]s} cm[c] = {[sc]s}[base + c * (hd + 2u) + hd]; cs[c] = {[sc]s}[base + c * (hd + 2u) + hd + 1u]; }}
         \\    {[bar]s}
         \\    {[big0]s}
         \\    {[c_loop]s} big = {[big_join]s}; }}
@@ -1037,8 +1044,18 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
     , .{
         .hd_let = d.let(u, "hd", pc ++ ".head_dim"),
         .stride_let = d.let(u, "base", fmt("h * {s}.chunks * ({s}.head_dim + 2u)", .{ pc, pc })),
+        // CUDA folds only the chunks holding live keys, [first, last); the
+        // others are empty (maximum lowest, sum and values zero), so skipping
+        // them leaves every sum and the maximum unchanged.
+        .live = if (lang == .cuda) fmt(
+            \\    const unsigned int kv_len = p.device_len != 0u ? steps[2] : p.kv_len;
+            \\    const unsigned int lo = (p.window != 0u && kv_len > p.window) ? kv_len - p.window : 0u;
+            \\    const unsigned int first = lo / {0d}u, last = min(p.chunks, (kv_len + {0d}u - 1u) / {0d}u);
+            \\
+        , .{C}) else "",
         .fill_loop = switch (lang) {
             .wgsl => fmt("for (var c: u32 = tid; c < {s}.chunks; c = c + {d}u) {{", .{ pc, T }),
+            .cuda => fmt("for (unsigned int c = first + tid; c < last; c += {d}u) {{", .{T}),
             else => fmt("for (unsigned int c = tid; c < {s}.chunks; c += {d}u) {{", .{ pc, T }),
         },
         .sc = sc,
@@ -1046,6 +1063,7 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
         .big0 = d.variable(f, "big", d.lowest()),
         .c_loop = switch (lang) {
             .wgsl => fmt("for (var c: u32 = 0u; c < {s}.chunks; c = c + 1u) {{", .{pc}),
+            .cuda => "for (unsigned int c = first; c < last; ++c) {",
             else => fmt("for (unsigned int c = 0u; c < {s}.chunks; ++c) {{", .{pc}),
         },
         .big_join = d.max("big", "cm[c]"),
@@ -1065,6 +1083,7 @@ fn renderParts(comptime desc: DecodeAttention, comptime lang: Lang, comptime bef
             else => fmt("{s} value = {s}; }}", .{
                 switch (lang) {
                     .wgsl => fmt("for (var c: u32 = 0u; c < {s}.chunks; c = c + 1u) {{", .{pc}),
+                    .cuda => "for (unsigned int c = first; c < last; ++c) {",
                     else => fmt("for (unsigned int c = 0u; c < {s}.chunks; ++c) {{", .{pc}),
                 },
                 d.fma(fmt("{s}[base + c * (hd + 2u) + e]", .{sc}), "cm[c]", "value"),

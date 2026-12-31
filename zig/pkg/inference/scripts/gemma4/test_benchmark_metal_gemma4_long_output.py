@@ -396,17 +396,8 @@ if Path(sys.argv[0]).name == "antfly":
 tokens = int(args[args.index("--max-tokens") + 1])
 split_enable = os.environ.get("ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT")
 split_gqa = split_enable in (None, "1") and os.environ.get("ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT") != "1"
-def env_true(name):
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-prefill_direct = (
-    env_true("ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD")
-    and not env_true("ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD")
-)
-fast_prepared = (
-    os.environ.get("ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME") != "1"
-    and os.environ.get("ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS") != "1"
-)
+prefill_direct = False
+fast_prepared = os.environ.get("ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS") != "1"
 decode_frames = tokens - 1
 attention_calls = decode_frames * 42
 flash_local = 35
@@ -476,8 +467,7 @@ print(
     f"generated_decode_1x=0 generated_flash_prefill={flash_local} "
     f"generated_flash_prefill_hd512={flash_hd512} "
     f"prefill_direct_kv={flash_local + flash_hd512 if prefill_direct else 0} "
-    f"prefill_paged_kv={0 if prefill_direct else flash_local + flash_hd512} "
-    "generated_rms_norm=0"
+    f"prefill_paged_kv={0 if prefill_direct else flash_local + flash_hd512}"
 )
 print(
     "metal_decode_gqa_split_schedule: "
@@ -595,13 +585,8 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
             ):
                 env.pop(name)
         for name in (
-            "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
             "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-            "ANTFLY_METAL_Q4_0_MMV_VARIANT",
-            "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
             "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
-            "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
-            "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
             "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
             "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
             "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
@@ -867,13 +852,8 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         self.assertEqual(
             set(metadata["metal_policy_env"]),
             {
-                "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
                 "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-                "ANTFLY_METAL_Q4_0_MMV_VARIANT",
-                "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
                 "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
-                "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
-                "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
                 "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
                 "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
                 "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
@@ -946,14 +926,10 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         env.update(
             {
                 "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD": "1",
-                "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO": "1",
-                "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP": "1",
-                "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME": "1",
                 "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS": "1",
                 "EXPECT_PREFILL_DIRECT_KV": "0",
                 "EXPECT_FAST_PREPARED_FRAME": "0",
                 "EXPECT_Q4_0_MMV_VARIANT": "any",
-                "EXPECT_SWA_SCAN_CLAMP": "0",
             }
         )
         self.run_harness(out, env)
@@ -965,27 +941,18 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         self.assertEqual(row["prefill_paged_kv_calls"], 42)
         self.assertEqual(row["prepared_frame_fast_path_calls"], 0)
         self.assertEqual(row["prepared_frame_fallback_calls"], 299)
-        self.assertFalse(row["swa_scan_clamp_enabled"])
+        self.assertTrue(row["swa_scan_clamp_enabled"])
         self.assertFalse(summary["policy_route_expectations"]["prefill_direct_kv"])
         self.assertFalse(summary["policy_route_expectations"]["fast_prepared_frame"])
-        self.assertFalse(summary["policy_route_expectations"]["q4_0_mmv_portfolio"])
+        self.assertTrue(summary["policy_route_expectations"]["q4_0_mmv_portfolio"])
         self.assertEqual(
             summary["policy_route_expectations"]["q4_0_mmv_variant"], "any"
         )
-        self.assertFalse(summary["policy_route_expectations"]["swa_scan_clamp"])
+        self.assertTrue(summary["policy_route_expectations"]["swa_scan_clamp"])
         policy_env = summary["metadata"]["metal_policy_env"]
-        self.assertEqual(policy_env["ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"], "1")
-
-    def test_direct_kv_route_requires_explicit_enable(self) -> None:
-        out = self.tmp / "explicit-direct-route"
-        env = self.environment(out)
-        env["ALLOW_NONCANONICAL_POLICY"] = "1"
-        env["ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
-        env["EXPECT_PREFILL_DIRECT_KV"] = "1"
-        self.run_harness(out, env)
-        row = json.loads((out / "summary.json").read_text())["rows"][0]
-        self.assertEqual(row["prefill_direct_kv_calls"], 42)
-        self.assertEqual(row["prefill_paged_kv_calls"], 0)
+        self.assertEqual(
+            policy_env["ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS"], "1"
+        )
 
     def test_explicit_direct_kv_expectation_rejects_paged_route(self) -> None:
         out = self.tmp / "wrong-direct-route"
@@ -1052,11 +1019,11 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         with self.assertRaisesRegex(BenchmarkContractError, "Q4_0 MMV one-hot route"):
             build_result(out, 2, OUTPUT_TOKENS, 1.10, 0.90, 0.01)
 
-    def test_swa_scan_clamp_requires_explicit_rollback_expectation(self) -> None:
+    def test_swa_scan_clamp_expectation_must_be_on(self) -> None:
         out = self.tmp / "unexpected-swa-rollback"
         env = self.environment(out)
         env["ALLOW_NONCANONICAL_POLICY"] = "1"
-        env["ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"] = "1"
+        env["EXPECT_SWA_SCAN_CLAMP"] = "0"
         completed = subprocess.run(
             ["bash", str(BENCHMARK)],
             env=env,
@@ -1305,7 +1272,7 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
                 "noncanonical benchmark policy environment",
             ),
             (
-                "ANTFLY_METAL_QUANT_MODE",
+                "ANTFLY_METAL_UNKNOWN_POLICY",
                 "eager",
                 "noncanonical benchmark policy environment",
             ),

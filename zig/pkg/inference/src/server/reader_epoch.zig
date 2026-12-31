@@ -374,7 +374,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const policy = session.run_admission orelse return;
                 const model = session.model_lifetime orelse return;
                 if (self.control.native_call_policy == .require_supervision and model.close_protection == null) return;
-                const config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (session.backend() == .cuda) .cuda else .metal, dtype, &self.cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }));
+                const config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (session.backend() == .cuda) .cuda else .metal, dtype, &self.cfg, .{ .force_sliding_trim = false }));
                 // Cyclic/selected stores require separate proven owners. This
                 // path describes only full-history ordinary request storage.
                 if (config.sliding_window_size != null) return;
@@ -734,8 +734,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     std.debug.print("LIGHTONOCR3 stream_forward_splits={d} stream_first_layers={d}\n", .{ stream_splits, ctx.features.stream_first_layers });
                     const prefill_splits = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnPrefillStreamSplits(&cb) else 0;
                     std.debug.print("LIGHTONOCR3 prefill_stream_layers={d} prefill_stream_splits={d}\n", .{ ctx.features.prefill_stream_layers, prefill_splits });
-                    const prefill_ffn_calls = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnPrefillFfnCalls(&cb) else 0;
-                    std.debug.print("LIGHTONOCR3 prefill_fused_ffn_calls={d}\n", .{prefill_ffn_calls});
                     const core_weights = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnSharedCoreWeightStats(&cb) else @as([3]usize, @splat(0));
                     std.debug.print("LIGHTONOCR3 shared_core_weight_hits={d} shared_core_weight_misses={d} shared_core_weight_bytes={d}\n", .{ core_weights[0], core_weights[1], core_weights[2] });
                     const wide_mpp = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnWideMppStats(&cb) else @as([2]u64, @splat(0));
@@ -1816,71 +1814,8 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             return error.PreparedCachePlanChanged;
         }
 
-        /// Before any forward work, prepare the optional external producer's
-        /// exact values-only storage. Like graph admission this borrows the
-        /// actual step, restores every owner on error, and binds only fresh B.
-        fn prepareExternalPrefill(raw: *anyopaque, cb: *const ops.ComputeBackend, phase: *@import("../ops/cuda/prefill_phase.zig").Phase, control: InferenceExecutionControl) !void {
-            if (comptime !build_options.enable_cuda) return;
-            const ctx: *LightOnStreamContext = @ptrCast(@alignCast(raw));
-            const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-            const actual = if (ctx.cb) |*value| value else return error.UnsupportedReaderEpochBackend;
-            if (cb.ptr != actual.ptr or cb.vtable != actual.vtable or actual.kind() != .cuda) return error.ForeignReaderEpochBackend;
-            const model = ctx.model.session.model_lifetime orelse return error.MissingCacheRetirementModel;
-            const preparation = ctx.norm_preparation orelse return error.UnsupportedReaderEpochBackend;
-            try preparation.validateForCohort(ctx.model.session, &ctx.cohort_waiter);
-            if (@as(*anyopaque, @ptrCast(preparation.expectedCudaCompute())) != cb.ptr) return error.ForeignReaderEpochBackend;
-            const descriptor = phase.descriptor;
-            for (0..8) |_| {
-                try control.check();
-                const current = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                switch (try Cuda.inspectExternalPrefillPhase(cb, phase, current)) {
-                    .ready, .unavailable => return,
-                    .outside => {},
-                }
-                var parked = ctx.parkWithOwnedStep(control) catch |err| {
-                    // No ownership transferred on a busy outside window. Only
-                    // optional query/funding work may decline here; raw
-                    // ownership upgrade/geometry authority is never fabricated.
-                    if (err == error.ResourceTemporarilyUnavailable and (phase.mode == .query or phase.mode == .fund)) {
-                        phase.declined = true;
-                        return switch (try Cuda.inspectExternalPrefillPhase(cb, phase, current)) {
-                            .ready => {},
-                            else => error.PreparedCachePlanChanged,
-                        };
-                    }
-                    return err;
-                };
-                phase.prepareOutside(model) catch |err| {
-                    const optional = phase.mode == .fund and switch (err) {
-                        error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => true,
-                        else => false,
-                    };
-                    phase.destroyOutside(); // all lanes and old B are gone
-                    if (optional) phase.declined = true;
-                    parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-                    if (optional) continue; // inspect binds managed decline under fresh B
-                    return err;
-                };
-                parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-                const now = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                const bound = Cuda.bindExternalPrefillPhase(cb, phase, now) catch |err| {
-                    try phase.close(now);
-                    if (err != error.PreparedCachePlanChanged) return err;
-                    try phase.initInto(descriptor);
-                    continue;
-                };
-                if (bound) return; // actual backing published, Funding closed before math
-                // A metadata query keeps its exact values in this synchronous
-                // phase. A raw upgrade already consumed its pure Node under B.
-                // Inspect again; do not discard the successful query and replay it.
-                try phase.close(now);
-            }
-            return error.PreparedCachePlanChanged;
-        }
-
-        /// Mandatory packed CPU arrays precede ALL packet KV mutation/math,
-        /// regardless of whether an optional external DSO exists or declines.
-        /// This is the SAME actual owned-step outside window as graph/DSO
+        /// Mandatory packed CPU arrays precede ALL packet KV mutation/math.
+        /// This is the SAME actual owned-step outside window as graph
         /// preparation. Window contention is retryable before dispatch.
         fn preparePackedHost(raw: *anyopaque, cb: *const ops.ComputeBackend, bytes: usize, control: InferenceExecutionControl) !@import("../execution/packed_host_loan.zig").Loan {
             if (comptime !build_options.enable_cuda) return error.UnsupportedReaderEpochBackend;
@@ -1919,7 +1854,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             executor.batch_diagnostics = ctx.model.session.invocation_diagnostics;
             executor.context.before_owned_forward = if (comptime build_options.enable_cuda) .{ .ptr = ctx, .prepare_fn = preparePackedHost } else null;
             executor.context.graph_preparation = if (comptime build_options.enable_cuda) .{ .ptr = ctx, .prepare_fn = prepareCapturedGraph } else null;
-            executor.context.external_prefill_preparation = if (comptime build_options.enable_cuda) .{ .ptr = ctx, .prepare_fn = prepareExternalPrefill } else null;
         }
 
         pub fn runExecutor(ctx: *LightOnStreamContext) void {
@@ -2024,7 +1958,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             }
             // The device hook owns CUDA KV bytes. Both epoch pools retain
             // logical pages without allocating a second pair of host mirrors.
-            var config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }));
+            var config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = false }));
             // The device owns a Metal page's KV. Its host mirrors are read
             // only by fallbacks, so they are mapped and left untouched rather
             // than allocated and cleared for every page of every request.
@@ -2179,9 +2113,9 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
     defer if (ctx_live) Context.destroy(raw);
     try std.testing.expect(!cancel_after_reserve);
     {
-        // The actual cold Reader installs both synchronous callbacks through
+        // The actual cold Reader installs its synchronous callbacks through
         // its one worker/harness configuration seam. With no actual backend
-        // yet, the prefill callback must refuse before touching phase/Model
+        // yet, the packed host callback must refuse before touching Model
         // metadata, reserving anything, or changing the active epoch.
         var configured: @import("../execution/decoder_step_executor.zig").Executor = undefined;
         ctx.configureGraphAdmission(&configured);
@@ -2189,23 +2123,16 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
         try std.testing.expect(configured.batch_diagnostics.?.diagnostics == &diagnostics);
         if (comptime build_options.enable_cuda) {
             const graph_hook = configured.context.graph_preparation orelse return error.MissingReaderGraphPreparation;
-            const prefill_hook = configured.context.external_prefill_preparation orelse return error.MissingReaderPrefillPreparation;
             const host_hook = configured.context.before_owned_forward orelse return error.MissingPackedHostPreparation;
-            try std.testing.expect(graph_hook.ptr == @as(*anyopaque, @ptrCast(ctx)) and prefill_hook.ptr == @as(*anyopaque, @ptrCast(ctx)));
-            const F = @import("../ops/cuda/prefill_phase.zig");
-            var phase: F.Phase = undefined;
-            try phase.initInto(.{});
+            try std.testing.expect(graph_hook.ptr == @as(*anyopaque, @ptrCast(ctx)) and host_hook.ptr == @as(*anyopaque, @ptrCast(ctx)));
             const before = controller.snapshot();
             const epoch_nonce = ctx.cleanup_owner.epoch().?.nonce;
             var no_backend: ops.ComputeBackend = undefined; // refusal precedes any read
-            try std.testing.expectError(error.UnsupportedReaderEpochBackend, prefill_hook.prepare_fn(prefill_hook.ptr, &no_backend, &phase, .{}));
             try std.testing.expectError(error.UnsupportedReaderEpochBackend, host_hook.prepare_fn(host_hook.ptr, &no_backend, 35028, .{}));
-            try std.testing.expect(phase.cold == null and !phase.bound and !phase.declined and phase.mode == .none);
             try std.testing.expectEqual(epoch_nonce, ctx.cleanup_owner.epoch().?.nonce);
             try std.testing.expectEqualDeep(before, controller.snapshot());
         } else {
             try std.testing.expect(configured.context.graph_preparation == null);
-            try std.testing.expect(configured.context.external_prefill_preparation == null);
             try std.testing.expect(configured.context.before_owned_forward == null);
         }
     }

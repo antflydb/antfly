@@ -955,10 +955,10 @@ pub fn forwardCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: C
 
 const Tap = struct { layer: usize, rows: []f32 };
 
-/// Native span readers use the pre-projection, final-normalized states and
+/// Span readers use the pre-projection, final-normalized states and
 /// one intermediate residual stream (one-based layer number).
 pub fn tokenStatesCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, layer: usize, intermediate: []f32) !CT {
-    if (cb.kind() != .native or layer == 0 or layer > cfg.num_hidden_layers or
+    if ((cb.kind() != .native and cb.kind() != .cuda) or layer == 0 or layer > cfg.num_hidden_layers or
         intermediate.len != try std.math.mul(usize, ids.len, cfg.hidden_size)) return error.InvalidInputShape;
     return forwardText(cb, allocator, cfg, ids, mask, 1, ids.len, .{ .layer = layer, .rows = intermediate });
 }
@@ -1078,7 +1078,9 @@ pub fn forwardPooledEmbeddingsCT(cb: *const ComputeBackend, allocator: std.mem.A
             if (value != 0 and value != 1) return error.InvalidAttentionMask;
             active += @intFromBool(value != 0);
         }
-        if (active < mask.len) return forwardCompactPooled(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions);
+        // CUDA's text forward is the compact one (its head preparation, segment
+        // means and truncating normalize); a cohort without padding runs it too.
+        if (active < mask.len or cb.kind() == .cuda) return forwardCompactPooled(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions);
     }
     return forwardEmbeddingsImpl(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions, null);
 }
@@ -1393,7 +1395,10 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
             for (vis.gather, ids) |id, *dest| dest.* = @intCast(id);
             vis.device_gather = (try cb.fromInt32Shape(ids, &.{@intCast(ids.len)})) orelse return error.EmbeddingGemma2OperationUnavailable;
         }
-        if (cb.kind() == .metal) {
+        // Token-state forwards keep every row. CUDA's ranged attention
+        // needs the same device ranges here as on the compact pooled path.
+        if (cb.kind() == .metal or cb.kind() == .cuda) {
+            errdefer if (vis.device_gather) |tensor| cb.free(tensor);
             vis.global_metadata = try visibilityMetadata(cb, allocator, vis, vis.ranges);
             vis.window_metadata = visibilityMetadata(cb, allocator, vis, vis.windowed.?) catch |err| {
                 if (vis.global_metadata) |tensor| cb.free(tensor);
@@ -1565,17 +1570,30 @@ fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: 
     return result;
 }
 
+/// Mean rows per segment. Where the backend takes device bounds they are
+/// uploaded here, outside any captured frame.
+fn segmentMeans(cb: *const ComputeBackend, input: CT, offsets: []const usize, width: usize) !CT {
+    if (cb.vtable.maskedMeanSegmentsDevice) |mean| if (offsets.len >= 2 and offsets.len <= 65) {
+        var bounds: [65]i32 = undefined;
+        for (offsets, bounds[0..offsets.len]) |value, *dest| dest.* = std.math.cast(i32, value) orelse return error.InvalidEmbeddingInputLength;
+        const device = (try cb.fromInt32Shape(bounds[0..offsets.len], &.{@intCast(offsets.len)})) orelse return error.EmbeddingGemma2OperationUnavailable;
+        defer cb.free(device);
+        if (try mean(cb.ptr, input, device, offsets.len - 1, width)) |pooled| return pooled;
+    };
+    const mean = cb.vtable.maskedMeanSegments orelse return error.EmbeddingGemma2OperationUnavailable;
+    return (try mean(cb.ptr, input, offsets, width)) orelse error.EmbeddingGemma2OperationUnavailable;
+}
+
 fn poolCompactProjectNormalize(cb: *const ComputeBackend, cfg: Config, normalized: CT, projection: CT, offsets: []const usize, dimensions: usize) !CT {
     if (cb.arithmetic_publication_dtype == .bf16 or cb.arithmetic_publication_dtype == .f16) {
         const projected = try cb.linearNoBias(normalized, projection, offsets[offsets.len - 1], cfg.hidden_size, cfg.embedding_dim);
         defer cb.free(projected);
-        const mean = cb.vtable.maskedMeanSegments orelse return error.EmbeddingGemma2OperationUnavailable;
-        const pooled = (try mean(cb.ptr, projected, offsets, cfg.embedding_dim)) orelse return error.EmbeddingGemma2OperationUnavailable;
+        const pooled = try segmentMeans(cb, projected, offsets, cfg.embedding_dim);
         defer cb.free(pooled);
         const normalize = cb.vtable.maskedMeanBatch orelse return error.EmbeddingGemma2OperationUnavailable;
         return (try normalize(cb.ptr, pooled, null, offsets.len - 1, 1, cfg.embedding_dim, dimensions, true)) orelse error.EmbeddingGemma2OperationUnavailable;
     }
-    const pooled = (try cb.vtable.maskedMeanSegments.?(cb.ptr, normalized, offsets, cfg.hidden_size)) orelse return error.EmbeddingGemma2OperationUnavailable;
+    const pooled = try segmentMeans(cb, normalized, offsets, cfg.hidden_size);
     defer cb.free(pooled);
     const projected = try cb.linearNoBias(pooled, projection, offsets.len - 1, cfg.hidden_size, cfg.embedding_dim);
     defer cb.free(projected);

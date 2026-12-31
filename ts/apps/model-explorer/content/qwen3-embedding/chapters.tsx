@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { CodeLink } from "@/components/code/code-link";
-import { EnvFlagChip, QuantChip } from "@/components/primitives/chips";
+import { QuantChip } from "@/components/primitives/chips";
 import { Scene, ScrollyChapter } from "@/components/scrollytelling/scrolly";
 import { L } from "@/lib/links";
 import type { ChaptersProps } from "../registry";
@@ -168,16 +168,6 @@ export function Qwen3EmbeddingChapters({ spec }: ChaptersProps) {
             <CodeLink link={L("kernel-q8-mm-sg")} /> ·{" "}
             <CodeLink link={L("kernel-sg-q16-f16kv-gqa2")} /> ·{" "}
             <CodeLink link={L("embed-baseline")} />
-          </p>
-          <p>
-            <EnvFlagChip
-              name="ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16"
-              defaultOn={false}
-            />{" "}
-            <EnvFlagChip
-              name="ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV"
-              defaultOn={false}
-            />
           </p>
           <p className="text-xs">
             Kernel selection depends on matrix rows (batch × token positions), precision and output

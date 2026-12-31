@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from ..models.chain_link import ChainLink
     from ..models.chat_tools_config import ChatToolsConfig
     from ..models.generator_config import GeneratorConfig
+    from ..models.memory_module_config import MemoryModuleConfig
     from ..models.retrieval_navigation_config import RetrievalNavigationConfig
 
 
@@ -25,6 +26,11 @@ class ResearchRetrievalStepConfig:
     top-level tools policy and cannot widen it.
 
         Attributes:
+            memory_module (MemoryModuleConfig | Unset): Use a trained memory module for the final answer from ranked
+                passages.
+                The step generator selects the Antfly decoder. The module and embedder
+                must be installed on the same inference worker.
+                The field must contain the original passage text on the authorized hits.
             generator (GeneratorConfig | Unset): A unified configuration for a generative AI provider.
                  Example: {'provider': 'openai', 'model': 'gpt-4.1', 'temperature': 0.7, 'max_tokens': 2048}.
             chain (list[ChainLink] | Unset): Chain of generators for researchers.
@@ -47,6 +53,7 @@ class ResearchRetrievalStepConfig:
                 All reads enforce mandatory predicates and authenticated row filters.
     """
 
+    memory_module: MemoryModuleConfig | Unset = _attrs_field(default=UNSET, kw_only=True)
     generator: GeneratorConfig | Unset = UNSET
     chain: list[ChainLink] | Unset = UNSET
     instructions: str | Unset = UNSET
@@ -55,6 +62,10 @@ class ResearchRetrievalStepConfig:
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        memory_module: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.memory_module, Unset):
+            memory_module = self.memory_module.to_dict()
+
         generator: dict[str, Any] | Unset = UNSET
         if not isinstance(self.generator, Unset):
             generator = self.generator.to_dict()
@@ -79,6 +90,8 @@ class ResearchRetrievalStepConfig:
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
+        if memory_module is not UNSET:
+            field_dict["memory_module"] = memory_module
         if generator is not UNSET:
             field_dict["generator"] = generator
         if chain is not UNSET:
@@ -97,9 +110,17 @@ class ResearchRetrievalStepConfig:
         from ..models.chain_link import ChainLink
         from ..models.chat_tools_config import ChatToolsConfig
         from ..models.generator_config import GeneratorConfig
+        from ..models.memory_module_config import MemoryModuleConfig
         from ..models.retrieval_navigation_config import RetrievalNavigationConfig
 
         d = dict(src_dict)
+        _memory_module = d.pop("memory_module", UNSET)
+        memory_module: MemoryModuleConfig | Unset
+        if isinstance(_memory_module, Unset):
+            memory_module = UNSET
+        else:
+            memory_module = MemoryModuleConfig.from_dict(_memory_module)
+
         _generator = d.pop("generator", UNSET)
         generator: GeneratorConfig | Unset
         if isinstance(_generator, Unset):
@@ -133,6 +154,7 @@ class ResearchRetrievalStepConfig:
             navigation = RetrievalNavigationConfig.from_dict(_navigation)
 
         research_retrieval_step_config = cls(
+            memory_module=memory_module,
             generator=generator,
             chain=chain,
             instructions=instructions,

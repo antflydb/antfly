@@ -18,6 +18,7 @@
 const std = @import("std");
 const candidates = @import("gemmarilla_candidates.zig");
 const ops = @import("../ops/ops.zig");
+const plans = @import("../plan/root.zig");
 const safe = @import("../models/safetensors.zig");
 const digest = @import("../models/memorilla.zig").digest;
 const A = std.mem.Allocator;
@@ -130,13 +131,13 @@ pub const Network = struct {
 
     /// Return a request-owned pool. Preserve original order, ranks and raw
     /// scores so oracle evaluation remains independent of learned corrections.
-    pub fn rerank(self: Network, a: A, states: []const f32, pool: candidates.Pool) !candidates.Pool {
+    pub fn rerank(self: Network, cache: *plans.Cache, a: A, states: []const f32, pool: candidates.Pool) !candidates.Pool {
         const rows = pool.docs[0].len + pool.docs[1].len;
         if (rows == 0) return pool;
         const inputs = try a.alloc(f32, rows * self.width);
         defer a.free(inputs);
         try poolInputs(inputs, self.width / 3, states, pool);
-        const deltas = try self.forward(a, inputs);
+        const deltas = try self.forward(cache, a, inputs);
         defer a.free(deltas);
         var result = pool;
         var i: usize = 0;
@@ -152,13 +153,37 @@ pub const Network = struct {
         return result;
     }
 
-    pub fn forward(self: Network, a: A, inputs: []const f32) ![]f32 {
+    pub fn forward(self: Network, cache: *plans.Cache, a: A, inputs: []const f32) ![]f32 {
         if (inputs.len == 0 or inputs.len % self.width != 0) return error.InvalidSpanReranker;
-        const rows = inputs.len / self.width;
-        const x = try self.cb.fromFloat32Shape(inputs, &.{ @intCast(rows), @intCast(self.width) });
-        defer self.cb.free(x);
-        const act = try self.activate(x, rows);
-        defer self.cb.free(act);
-        return self.predict(a, act, rows);
+        const Forward = struct {
+            network: Network,
+            allocator: A,
+            features: []const f32,
+
+            pub fn run(f: @This(), cb: *const CB) ![]f32 {
+                const plan = plans.PlanCompute.fromBackend(cb).?;
+                var net = f.network;
+                net.cb = cb;
+                net.input = try plan.adopt(net.input);
+                defer cb.free(net.input);
+                net.bias = try plan.adopt(net.bias);
+                defer cb.free(net.bias);
+                net.output = try plan.adopt(net.output);
+                defer cb.free(net.output);
+                const rows = f.features.len / net.width;
+                const x = try cb.fromFloat32Shape(f.features, &.{ @intCast(rows), @intCast(net.width) });
+                defer cb.free(x);
+                const act = try net.activate(x, rows);
+                defer cb.free(act);
+                return net.predict(f.allocator, act, rows);
+            }
+
+            pub fn discard(f: @This(), result: []f32) void {
+                f.allocator.free(result);
+            }
+        };
+        const key = plans.key("gemma-span-scorer", &.{ inputs.len, self.width });
+        const f = Forward{ .network = self, .allocator = a, .features = inputs };
+        return try plans.runOnce(a, self.cb.*, cache, key, .hidden, Forward, f) orelse error.PlanUnsupportedOp;
     }
 };

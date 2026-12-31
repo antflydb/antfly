@@ -354,12 +354,8 @@ pub fn build(b: *std.Build) void {
     kernel_jit_package_step.dependOn(&run_kernel_jit_package.step);
 
     const codegen = workflows_checks.createCodegen(workflow_ctx);
-    const quant_kernel_codegen_exe = codegen.quant_kernel_codegen_exe;
-    const quant_kernel_codegen_check = codegen.quant_kernel_codegen_check;
-    const quant_kernel_codegen_test_check = codegen.quant_kernel_codegen_test_check;
-
-    const quant_kernel_codegen_step = b.step("quant-kernel-codegen", "Verify dev-generated quant kernel sources are fresh");
-    quant_kernel_codegen_step.dependOn(&quant_kernel_codegen_check.step);
+    const tile_kernel_codegen_exe = codegen.tile_kernel_codegen_exe;
+    const tile_kernel_codegen_check = codegen.tile_kernel_codegen_check;
 
     // Shared Tile kernels (lib/tile), with inference adapters in src/tile:
     // one Zig description lowered to
@@ -384,27 +380,15 @@ pub fn build(b: *std.Build) void {
     const tile_tests_step = b.step("test-tile-kernels", "Check tile kernel lowerings against the scalar reference");
     tile_tests_step.dependOn(&b.addRunArtifact(tile_kernel_tests).step);
     tile_tests_step.dependOn(&shared_tile_tests_run.step);
-    const tile_kernel_codegen_exe = b.addExecutable(.{
-        .name = "antfly-tile-kernel-codegen",
-        .root_module = b.createModule(.{
-            .root_source_file = workflow_ctx.path("src/tile/codegen_main.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-    tile_kernel_codegen_exe.root_module.addImport("antfly_tile", tileModule(b, tile_source, b.graph.host, .debug));
     const tile_kernel_codegen_run = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
     tile_kernel_codegen_run.addPassthruArgs();
     b.step("tile-kernel-codegen", "Verify (or --write) sources rendered from tile kernels").dependOn(&tile_kernel_codegen_run.step);
     // Keep ownership reporting a consumed contract, using the same registries
     // and the source freshness checks rather than another dispatch list.
-    const ownership_inventory = workflow_ctx.addRunArtifact(quant_kernel_codegen_exe);
+    const ownership_inventory = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
     ownership_inventory.addArg("--inventory");
     const ownership_input = ownership_inventory.addOutputFileArg("kernel-ownership-inputs.json");
-    ownership_inventory.step.dependOn(&quant_kernel_codegen_test_check.step);
-    const ownership_tile_check = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
-    ownership_tile_check.addArg("--check");
-    ownership_inventory.step.dependOn(&ownership_tile_check.step);
+    ownership_inventory.step.dependOn(&tile_kernel_codegen_check.step);
     const ownership_verify = b.addSystemCommand(&.{ "python3", "-B" });
     ownership_verify.addFileArg(workflow_ctx.path("scripts/kernel_ownership_inventory.py"));
     ownership_verify.addArgs(&.{ "--root", "../../..", "--inventory" });
@@ -448,13 +432,9 @@ pub fn build(b: *std.Build) void {
     const quant_kernel_metal_check_step = b.step("quant-kernel-metal-check", "Compile generated and promoted Metal quant kernels");
     var quant_kernel_metal_artifact_check_step: ?*std.Build.Step = null;
     var quant_kernel_metal_unavailable_step: ?*std.Build.Step = null;
-    if (target.result.os.tag == .macos) {
-        const quant_kernel_metal_artifact_check = b.addRunArtifact(quant_kernel_codegen_exe);
-        quant_kernel_metal_artifact_check.addArg("--check-metal");
-        quant_kernel_metal_artifact_check.step.dependOn(&quant_kernel_codegen_test_check.step);
-        quant_kernel_metal_artifact_check_step = &quant_kernel_metal_artifact_check.step;
-        quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_artifact_check.step);
-    } else {
+    // The macOS offline compile check is attached where the Metal runtime
+    // check executable is defined.
+    if (target.result.os.tag != .macos) {
         const quant_kernel_metal_unavailable = b.addFail(metal_unavailable_message);
         quant_kernel_metal_unavailable_step = &quant_kernel_metal_unavailable.step;
         quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_unavailable.step);
@@ -635,6 +615,11 @@ pub fn build(b: *std.Build) void {
         quant_kernel_metal_runtime_check_exe.root_module.addImport("antfly_tile", workflow_ctx.graph.tile_mod);
         configureMetal(b, quant_kernel_metal_runtime_check_exe.root_module, target, true);
         quant_kernel_metal_runtime_check_exe.root_module.link_libc = true;
+        // Offline xcrun compile of every generated Metal artifact, rendered in memory.
+        const quant_kernel_metal_artifact_check = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
+        quant_kernel_metal_artifact_check.addArg("--offline-compile");
+        quant_kernel_metal_artifact_check_step = &quant_kernel_metal_artifact_check.step;
+        quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_artifact_check.step);
         const run_quant_kernel_metal_runtime_check = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
         run_quant_kernel_metal_runtime_check.addPassthruArgs();
         if (quant_kernel_metal_artifact_check_step) |metal_artifact_check_step| {
@@ -661,7 +646,6 @@ pub fn build(b: *std.Build) void {
         // exposing an independently reproducible device conformance target.
         const run_quant_recipe_runtime = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
         run_quant_recipe_runtime.addArg("--v2-conformance");
-        run_quant_recipe_runtime.step.dependOn(&quant_kernel_codegen_test_check.step);
         b.step("quant-kernel-metal-runtime-conformance", "Run generated Metal device conformance using runtime compilation").dependOn(&run_quant_recipe_runtime.step);
 
         const run_quant_kernel_metal_sweep = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
@@ -796,33 +780,6 @@ pub fn build(b: *std.Build) void {
     metal_artifacts_inputs_check.has_side_effects = true;
     b.step("metal-artifacts-inputs-check", "Verify precompiled Metal libraries match their runtime inputs (no GPU)").dependOn(&metal_artifacts_inputs_check.step);
 
-    const quant_kernel_cuda_attention_diff_step = b.step(
-        "quant-kernel-cuda-attention-diff",
-        "Run raw handwritten-vs-generated CUDA decode-attention differential checks",
-    );
-    if (enable_cuda and targetRunsOnBuildHost(b, target)) {
-        const quant_kernel_cuda_attention_diff_exe = b.addExecutable(.{
-            .name = "antfly-quant-kernel-cuda-attention-diff",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/quant_kernel_cuda_attention_diff.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
-        });
-        quant_kernel_cuda_attention_diff_exe.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
-        runtime_graph.identities.addImports(quant_kernel_cuda_attention_diff_exe.root_module);
-        quant_kernel_cuda_attention_diff_exe.root_module.link_libc = true;
-        const run_quant_kernel_cuda_attention_diff = b.addRunArtifact(quant_kernel_cuda_attention_diff_exe);
-        run_quant_kernel_cuda_attention_diff.addPassthruArgs();
-        run_quant_kernel_cuda_attention_diff.step.dependOn(&cuda_artifact_source_policy_check.step);
-        quant_kernel_cuda_attention_diff_step.dependOn(&run_quant_kernel_cuda_attention_diff.step);
-    } else {
-        const cuda_attention_diff_unavailable = b.addFail(
-            "quant-kernel-cuda-attention-diff requires a host CUDA build; pass -Dcuda=true",
-        );
-        quant_kernel_cuda_attention_diff_step.dependOn(&cuda_attention_diff_unavailable.step);
-    }
-
     const quant_kernel_cuda_paged_attention_diff_step = b.step(
         "quant-kernel-cuda-paged-attention-diff",
         "Run raw production-vs-generated paged CUDA decode-attention differential checks",
@@ -832,14 +789,18 @@ pub fn build(b: *std.Build) void {
             "bash",
             "scripts/compile-generated-cuda-candidate.sh",
         });
-        compile_score_prework_hd256.addFileArg2(b.path("src/ops/cuda/generated/attention_decode_score_prework_hd256.cu"), .{ .make_absolute = true });
+        const emit_score_prework_hd256 = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
+        emit_score_prework_hd256.addArgs(&.{ "--emit-cuda-attention", "gqa_decode_score_prework_hd256_f32" });
+        compile_score_prework_hd256.addFileArg2(emit_score_prework_hd256.addOutputFileArg("attention_decode_score_prework_hd256.cu"), .{ .make_absolute = true });
         const score_prework_hd256_cubin = compile_score_prework_hd256.addOutputFileArg2("attention_decode_score_prework_hd256.sm89.cubin", .{ .make_absolute = true });
 
         const compile_score_prework_hd512 = b.addSystemCommand(&.{
             "bash",
             "scripts/compile-generated-cuda-candidate.sh",
         });
-        compile_score_prework_hd512.addFileArg2(b.path("src/ops/cuda/generated/attention_decode_score_prework_hd512.cu"), .{ .make_absolute = true });
+        const emit_score_prework_hd512 = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
+        emit_score_prework_hd512.addArgs(&.{ "--emit-cuda-attention", "gqa_decode_score_prework_hd512_f32" });
+        compile_score_prework_hd512.addFileArg2(emit_score_prework_hd512.addOutputFileArg("attention_decode_score_prework_hd512.cu"), .{ .make_absolute = true });
         const score_prework_hd512_cubin = compile_score_prework_hd512.addOutputFileArg2("attention_decode_score_prework_hd512.sm89.cubin", .{ .make_absolute = true });
 
         const quant_kernel_cuda_paged_attention_diff_exe = b.addExecutable(.{
@@ -931,33 +892,6 @@ pub fn build(b: *std.Build) void {
         quant_kernel_cuda_paged_prefill_diff_step.dependOn(&cuda_paged_prefill_diff_unavailable.step);
     }
 
-    const quant_kernel_cuda_ffn_diff_step = b.step(
-        "quant-kernel-cuda-ffn-diff",
-        "Run raw handwritten-vs-generated CUDA exact F32 E2B FFN differential checks",
-    );
-    if (enable_cuda and targetRunsOnBuildHost(b, target)) {
-        const quant_kernel_cuda_ffn_diff_exe = b.addExecutable(.{
-            .name = "antfly-quant-kernel-cuda-ffn-diff",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/quant_kernel_cuda_ffn_diff.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
-        });
-        quant_kernel_cuda_ffn_diff_exe.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
-        runtime_graph.identities.addImports(quant_kernel_cuda_ffn_diff_exe.root_module);
-        quant_kernel_cuda_ffn_diff_exe.root_module.link_libc = true;
-        const run_quant_kernel_cuda_ffn_diff = b.addRunArtifact(quant_kernel_cuda_ffn_diff_exe);
-        run_quant_kernel_cuda_ffn_diff.addPassthruArgs();
-        run_quant_kernel_cuda_ffn_diff.step.dependOn(&cuda_artifact_source_policy_check.step);
-        quant_kernel_cuda_ffn_diff_step.dependOn(&run_quant_kernel_cuda_ffn_diff.step);
-    } else {
-        const cuda_ffn_diff_unavailable = b.addFail(
-            "quant-kernel-cuda-ffn-diff requires a host CUDA build; pass -Dcuda=true",
-        );
-        quant_kernel_cuda_ffn_diff_step.dependOn(&cuda_ffn_diff_unavailable.step);
-    }
-
     const quant_kernel_local_check_step = b.step("quant-kernel-local-check", "Run local quant kernel compiler readiness checks");
     const quant_kernel_metal_local_check_step = b.step("quant-kernel-metal-local-check", "Run local Metal quant kernel compiler readiness checks");
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_check_step);
@@ -968,7 +902,7 @@ pub fn build(b: *std.Build) void {
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_production_regression_step);
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_blocker_evidence_step);
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_blocker_strict_step);
-    quant_kernel_local_check_step.dependOn(&quant_kernel_codegen_test_check.step);
+    quant_kernel_local_check_step.dependOn(&tile_kernel_codegen_check.step);
     quant_kernel_local_check_step.dependOn(&cuda_artifact_source_policy_check.step);
     if (enable_metal and target.result.os.tag == .macos and targetRunsOnBuildHost(b, target)) {
         quant_kernel_local_check_step.dependOn(quant_kernel_metal_local_check_step);
@@ -1024,7 +958,7 @@ pub fn build(b: *std.Build) void {
     metal_gemma4_prefill_frame_test.addFileArg2(exe.getEmittedBin(), .{ .make_absolute = true });
     const metal_gemma4_prefill_frame_test_step = b.step(
         "test-metal-gemma4-prefill-frame",
-        "Run the local Metal Gemma4 handwritten/generated stage-sync parity smoke test",
+        "Run the local Metal Gemma4 generated/stage-sync parity smoke test",
     );
     metal_gemma4_prefill_frame_test_step.dependOn(&metal_gemma4_prefill_frame_test.step);
 
@@ -1039,7 +973,7 @@ pub fn build(b: *std.Build) void {
     );
     const metal_gemma4_prefill_frame_generated_q8_test_step = b.step(
         "test-metal-gemma4-prefill-frame-generated-q8",
-        "Run the local Metal Gemma4 generated-Q8_0 parity smoke against handwritten",
+        "Run the local Metal Gemma4 generated-Q8_0 parity smoke",
     );
     metal_gemma4_prefill_frame_generated_q8_test_step.dependOn(&metal_gemma4_prefill_frame_generated_q8_test.step);
 
@@ -1054,7 +988,7 @@ pub fn build(b: *std.Build) void {
     );
     const metal_gemma4_prefill_frame_e4b_test_step = b.step(
         "test-metal-gemma4-prefill-frame-e4b",
-        "Run the local Metal Gemma4 E4B handwritten/generated stage-sync parity smoke",
+        "Run the local Metal Gemma4 E4B generated/stage-sync parity smoke",
     );
     metal_gemma4_prefill_frame_e4b_test_step.dependOn(&metal_gemma4_prefill_frame_e4b_test.step);
 
@@ -1068,7 +1002,7 @@ pub fn build(b: *std.Build) void {
     metal_gemma4_prefill_frame_e4b_generated_q8_test.addFileArg2(exe.getEmittedBin(), .{ .make_absolute = true });
     const metal_gemma4_prefill_frame_e4b_generated_q8_test_step = b.step(
         "test-metal-gemma4-prefill-frame-e4b-generated-q8",
-        "Run the local Metal Gemma4 E4B generated-Q8_0 parity smoke against handwritten",
+        "Run the local Metal Gemma4 E4B generated-Q8_0 parity smoke",
     );
     metal_gemma4_prefill_frame_e4b_generated_q8_test_step.dependOn(&metal_gemma4_prefill_frame_e4b_generated_q8_test.step);
 
@@ -1087,7 +1021,7 @@ pub fn build(b: *std.Build) void {
     metal_gemma4_prefill_frame_e4b_generated_q8_q4_0_test.addFileArg2(exe.getEmittedBin(), .{ .make_absolute = true });
     const metal_gemma4_prefill_frame_e4b_generated_q8_q4_0_test_step = b.step(
         "test-metal-gemma4-prefill-frame-e4b-generated-q8-q4-0",
-        "Run the local Metal Gemma4 E4B generated-Q8_0/Q4_0 parity smoke against handwritten",
+        "Run the local Metal Gemma4 E4B generated-Q8_0/Q4_0 parity smoke",
     );
     metal_gemma4_prefill_frame_e4b_generated_q8_q4_0_test_step.dependOn(&metal_gemma4_prefill_frame_e4b_generated_q8_q4_0_test.step);
 
@@ -1152,25 +1086,12 @@ pub fn build(b: *std.Build) void {
     );
     metal_gemma4_ab_benchmark_contract_test_step.dependOn(&metal_gemma4_ab_benchmark_contract_test.step);
 
-    const metal_gemma4_lm_head_repack_quality_contract_test = b.addSystemCommand(&.{
-        "python3",
-        "scripts/gemma4/test_benchmark_metal_gemma4_lm_head_repack_quality.py",
-    });
-    const metal_gemma4_lm_head_repack_quality_contract_test_step = b.step(
-        "test-metal-gemma4-lm-head-repack-quality",
-        "Test the fail-closed Gemma4 Metal LM-head repack quality contract",
-    );
-    metal_gemma4_lm_head_repack_quality_contract_test_step.dependOn(
-        &metal_gemma4_lm_head_repack_quality_contract_test.step,
-    );
-
     const metal_gemma4_benchmark_contracts_test_step = b.step(
         "test-metal-gemma4-benchmark-contracts",
-        "Test the Gemma4 Metal comparison, A/B, and LM-head quality contracts",
+        "Test the Gemma4 Metal comparison and A/B contracts",
     );
     metal_gemma4_benchmark_contracts_test_step.dependOn(metal_gemma4_long_output_benchmark_contract_test_step);
     metal_gemma4_benchmark_contracts_test_step.dependOn(metal_gemma4_ab_benchmark_contract_test_step);
-    metal_gemma4_benchmark_contracts_test_step.dependOn(metal_gemma4_lm_head_repack_quality_contract_test_step);
 
     const qwen3vl_python_contracts = b.addSystemCommand(&.{
         "python3",
@@ -1434,144 +1355,36 @@ pub fn build(b: *std.Build) void {
     const q4_mm_aligned_tail_route_check = b.addRunArtifact(metal_bench_exe);
     q4_mm_aligned_tail_route_check.addArgs(&.{ "--mode", "linear", "--rows", "31", "--in", "2560", "--out", "512", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "eb66cbc058bfed68" });
     q4_mm_aligned_tail_route_check.step.dependOn(&q4_mm_aligned_route_check.step);
-    // Pin the aligned-tail oracle even on devices with Metal 4 TensorOps.
-    // The packed projection check exercises the default tiled route.
-    const q4_mm_ragged_tail_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mm_ragged_tail_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION", "1");
-    q4_mm_ragged_tail_route_check.addArgs(&.{ "--mode", "linear", "--rows", "2003", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "96347637560a304a" });
-    q4_mm_ragged_tail_route_check.step.dependOn(&q4_mm_aligned_tail_route_check.step);
-    const q4_mm_ragged_tail_down_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mm_ragged_tail_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION", "1");
-    q4_mm_ragged_tail_down_route_check.addArgs(&.{ "--mode", "linear", "--rows", "2003", "--in", "10240", "--out", "2560", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "56067182fae278a" });
-    q4_mm_ragged_tail_down_route_check.step.dependOn(&q4_mm_ragged_tail_route_check.step);
     const q4_mm_unrolled_route_check = b.addRunArtifact(metal_bench_exe);
     q4_mm_unrolled_route_check.addArgs(&.{ "--mode", "linear", "--rows", "32", "--in", "2048", "--out", "2560", "--warmup", "1", "--iters", "1", "--expect-q4-route", "unrolled", "--expect-output-hash", "cb1571d002d961f3" });
-    q4_mm_unrolled_route_check.step.dependOn(&q4_mm_ragged_tail_down_route_check.step);
+    q4_mm_unrolled_route_check.step.dependOn(&q4_mm_aligned_tail_route_check.step);
     const q4_mm_route_check_step = b.step(
         "test-metal-q4-0-mm-routes",
-        "Run on-device assertions for aligned, ragged-tail, and unrolled Q4_0 MM routes",
+        "Run on-device assertions for aligned, aligned-tail, and unrolled Q4_0 MM routes",
     );
     q4_mm_route_check_step.dependOn(&q4_mm_unrolled_route_check.step);
     if (target.result.os.tag == .macos and targetRunsOnBuildHost(b, target)) {
         quant_kernel_metal_local_check_step.dependOn(&q4_mm_unrolled_route_check.step);
     }
 
-    const q4_mmv_nr4_nsg2_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg2");
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
-    q4_mmv_nr4_nsg2_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
-    const q4_mmv_nr8_nsg2_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg2");
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
-    q4_mmv_nr8_nsg2_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
-    q4_mmv_nr8_nsg2_route_check.step.dependOn(&q4_mmv_nr4_nsg2_route_check.step);
-    const q4_mmv_nr4_nsg4_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
-    q4_mmv_nr4_nsg4_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg4", "--expect-output-hash", "72bd43f1b2aa7f8e" });
-    q4_mmv_nr4_nsg4_route_check.step.dependOn(&q4_mmv_nr8_nsg2_route_check.step);
-    const q4_mmv_nr8_nsg4_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
-    q4_mmv_nr8_nsg4_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "72bd43f1b2aa7f8e" });
-    q4_mmv_nr8_nsg4_route_check.step.dependOn(&q4_mmv_nr4_nsg4_route_check.step);
     const q4_mmv_auto_gate_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_auto_gate_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-auto", "--expect-output-hash", "b4826b6e363a4695" });
-    q4_mmv_auto_gate_route_check.step.dependOn(&q4_mmv_nr8_nsg4_route_check.step);
     const q4_mmv_auto_down_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_auto_down_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "10240", "--out", "2560", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-auto", "--expect-output-hash", "2b8a37cc63efcfec" });
     q4_mmv_auto_down_route_check.step.dependOn(&q4_mmv_auto_gate_route_check.step);
-    const q4_mmv_kill_switch_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "1");
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
-    q4_mmv_kill_switch_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
-    q4_mmv_kill_switch_route_check.step.dependOn(&q4_mmv_auto_down_route_check.step);
-    const q4_mmv_fallback_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
-    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "1");
-    q4_mmv_fallback_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg2", "--expect-q4-mmv-fallbacks", "1", "--expect-output-hash", "72bd43f1b2aa7f8e" });
-    q4_mmv_fallback_route_check.step.dependOn(&q4_mmv_kill_switch_route_check.step);
-    const q4_mmv_ffn_workload_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT", "nr8-nsg4");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT", "nr8-nsg4");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_mmv_ffn_workload_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "5ec3b176f182de" });
-    q4_mmv_ffn_workload_route_check.step.dependOn(&q4_mmv_fallback_route_check.step);
     const q4_mmv_route_check_step = b.step(
         "test-metal-q4-0-mmv-routes",
-        "Run on-device assertions for the Q4_0 row-one MMV portfolio, workload policy, kill switch, and fallback",
+        "Run on-device assertions for the Q4_0 row-one MMV auto selection",
     );
-    q4_mmv_route_check_step.dependOn(&q4_mmv_ffn_workload_route_check.step);
+    q4_mmv_route_check_step.dependOn(&q4_mmv_auto_down_route_check.step);
     if (target.result.os.tag == .macos and targetRunsOnBuildHost(b, target)) {
-        quant_kernel_metal_local_check_step.dependOn(&q4_mmv_ffn_workload_route_check.step);
+        quant_kernel_metal_local_check_step.dependOn(&q4_mmv_auto_down_route_check.step);
     }
 
-    const q4_pair_mmv_variants = [_]struct { name: []const u8, hash: []const u8 }{
-        .{ .name = "nr4-nsg2", .hash = "578c27c76c7b17d5" },
-        .{ .name = "nr8-nsg2", .hash = "578c27c76c7b17d5" },
-        .{ .name = "nr4-nsg4", .hash = "578c27c76c7b17d5" },
-        .{ .name = "nr8-nsg4", .hash = "578c27c76c7b17d5" },
-    };
-    var q4_pair_route_tail: *std.Build.Step = undefined;
-    for (q4_pair_mmv_variants, 0..) |variant, variant_index| {
-        const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
-        check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", variant.name);
-        check.addArg("--skip-unless-apple-simdgroup");
-        check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", variant.name, "--expect-output-hash", variant.hash });
-        if (variant_index != 0) check.step.dependOn(q4_pair_route_tail);
-        q4_pair_route_tail = &check.step;
-    }
     const q4_pair_mmv_auto_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "auto");
     q4_pair_mmv_auto_route_check.addArg("--skip-unless-apple-simdgroup");
     q4_pair_mmv_auto_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", "nr4-nsg2", "--expect-output-hash", "578c27c76c7b17d5" });
-    q4_pair_mmv_auto_route_check.step.dependOn(q4_pair_route_tail);
-
-    const q4_pair_mmv_kill_switch_check = b.addRunArtifact(metal_bench_exe);
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "nr8-nsg2");
-    q4_pair_mmv_kill_switch_check.addArg("--skip-unless-apple-simdgroup");
-    q4_pair_mmv_kill_switch_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-output-hash", "5ec3b176f182de" });
-    q4_pair_mmv_kill_switch_check.step.dependOn(&q4_pair_mmv_auto_route_check.step);
-
-    const q4_pair_mm_cases = [_]struct { variant: []const u8, rows: []const u8, route: []const u8, hash: []const u8 }{
-        .{ .variant = "m32-n64", .rows = "32", .route = "m32-n64-aligned", .hash = "4adc384530e4faa3" },
-        .{ .variant = "m32-n32", .rows = "32", .route = "m32-n32-aligned", .hash = "4adc384530e4faa3" },
-        .{ .variant = "m32-n64", .rows = "31", .route = "m32-n64-tail", .hash = "b14573b8a0ef3073" },
-        .{ .variant = "m32-n32", .rows = "31", .route = "m32-n32-tail", .hash = "b14573b8a0ef3073" },
-        .{ .variant = "m32-n64", .rows = "2003", .route = "m32-n64-tail", .hash = "27483fa90beee10c" },
-    };
-    q4_pair_route_tail = &q4_pair_mmv_kill_switch_check.step;
-    for (q4_pair_mm_cases) |case| {
-        const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM", "1");
-        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM", "0");
-        check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT", case.variant);
-        check.addArg("--skip-unless-apple-simdgroup");
-        check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mm-route", case.route, "--expect-output-hash", case.hash });
-        check.step.dependOn(q4_pair_route_tail);
-        q4_pair_route_tail = &check.step;
-    }
+    const q4_pair_route_tail = &q4_pair_mmv_auto_route_check.step;
     const q4_pair_route_check_step = b.step(
         "test-metal-q4-0-pair-activation-routes",
         "Run exact-output Metal assertions for the Apple SIMD-group Q4_0 pair activation portfolios",
@@ -1596,7 +1409,7 @@ pub fn build(b: *std.Build) void {
         check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED", "1");
         check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED", "0");
         check.addArg("--skip-unless-apple-simdgroup");
-        check.addArgs(&.{ "--mode", "linear", "--rows", case.rows, "--in", case.in_dim, "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-route", case.route });
+        check.addArgs(&.{ "--mode", "linear", "--rows", case.rows, "--in", case.in_dim, "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--expect-q4-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
         e2b_prefill_route_tail = &check.step;
     }
@@ -1611,7 +1424,7 @@ pub fn build(b: *std.Build) void {
         check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "1");
         check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "0");
         check.addArg("--skip-unless-apple-simdgroup");
-        check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "1536", "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-pair-mm-route", case.route });
+        check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "1536", "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--expect-q4-pair-mm-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
         e2b_prefill_route_tail = &check.step;
     }
@@ -1621,7 +1434,6 @@ pub fn build(b: *std.Build) void {
     );
     e2b_prefill_route_check_step.dependOn(e2b_prefill_route_tail.?);
 
-    workflows_benches.addCudaFlashPrefill(workflow_ctx);
     workflows_benches.addPagedAttention(workflow_ctx);
     if (workflow_ctx.backend.enable_cuda) workflows_benches.addPlanInference(workflow_ctx);
 
@@ -1800,7 +1612,7 @@ pub fn build(b: *std.Build) void {
             else if (std.mem.eql(u8, suite[0], "decider-metal"))
                 &.{ suite[1], "Metal packed depthwise gated delta" }
             else if (std.mem.eql(u8, suite[0], "lightonocr3"))
-                &.{ suite[1], "Qwen3-VL", "media residency Qwen3 VL", "plan compute", "a plan segment", "PlannedBatch", "Qwen 3.5 decode RoPE" }
+                &.{ suite[1], "Qwen3-VL", "media residency Qwen3 VL", "plan compute", "a plan segment", "PlannedBatch", "Qwen 3.5 decode RoPE", "CUDA argmaxTokenTensor", "CUDA shared decode" }
             else
                 &.{suite[1]},
             .root_module = b.createModule(.{
@@ -2131,7 +1943,7 @@ pub fn build(b: *std.Build) void {
         quant_kernel_local_check_step.dependOn(&run_quant_kernel_cuda_microbench_tests.step);
     }
     const default_test_step = workflows_tests.addDefault(workflow_ctx, suite, .{
-        .codegen = quant_kernel_codegen_test_check,
+        .codegen = tile_kernel_codegen_check,
         .cuda_source = cuda_artifact_source_policy_check,
         .metal_runtime = run_quant_kernel_metal_runtime_check_tests,
         .bge_benchmark = run_bge_m3_e2e_bench_tests,

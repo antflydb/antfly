@@ -23,7 +23,7 @@ const install_layout = @import("install_layout.zig");
 const catalog_publication = @import("catalog_publication.zig");
 pub const ResolvedModel = @import("model_selection.zig").ResolvedModel;
 
-pub const tasks = [_][]const u8{ "embedders", "rerankers", "chunkers", "generators", "extractors", "deciders", "rewriters", "readers", "transcribers", "classifiers" };
+pub const tasks = [_][]const u8{ "embedders", "rerankers", "chunkers", "generators", "extractors", "deciders", "rewriters", "readers", "transcribers", "classifiers", "memory_modules" };
 
 pub fn scopes(task: []const u8) []const []const u8 {
     if (std.mem.eql(u8, task, "readers")) return &.{ "readers", "transcribers", "generators" };

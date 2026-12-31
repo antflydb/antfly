@@ -9183,6 +9183,9 @@ test "native compatibility rejects unsupported companion GGUF tensor types" {
 }
 
 test "DiffusionGemma vision admission checks the GGUF backbone width" {
+    // The compatibility summary also probes the BERT family's admission.
+    try @import("../architectures/built.zig").skipUnless(.diffusion_gemma);
+    try @import("../architectures/built.zig").skipUnless(.bert);
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13398,11 +13401,23 @@ fn checkManagedPackedProjectionHead(comptime count: usize, comptime rows: usize,
             outputs[0] = pair.first;
             outputs[1] = pair.second;
         } else {
-            // Metal intentionally leaves this generic hook absent: its public
-            // fallback is Q + a KV pair, which does NOT read the triple pack.
-            try std.testing.expect(target.cb.vtable.linearNoBiasQkv == null);
+            try std.testing.expect(target.cb.vtable.linearNoBiasQkv != null);
             generic_qkv = try target.cb.linearNoBiasQkv(resident, weights[0], weights[1], weights[2], rows, width, width, width);
-            try std.testing.expectEqual(owner_references, cached.owner.references);
+            if (comptime rows < 128) {
+                // Below 128 rows Metal's generic hook projects through the
+                // weights' linear slots as the slot region's fused triple, so
+                // it reads the same triple pack: the frame retains the packed
+                // owner once, here (ce9ce5d99a).
+                try std.testing.expect(generic_qkv != null);
+                try std.testing.expectEqual(owner_references + 1, cached.owner.references);
+            } else {
+                // At 128 rows or more Metal's hook declines and the generic
+                // call projects Q/K/V as separate tiled projections
+                // (e9f1432edd), which do not retain the triple pack; the
+                // grouped call below does.
+                try std.testing.expect(generic_qkv != null);
+                try std.testing.expectEqual(owner_references, cached.owner.references);
+            }
             // This is the actual grouped-QKV compatibility consumer used by
             // the production Metal partition executor, with its real slots.
             const triple = (try target.cb.decoderRuntimeApplyLinearQkv(&.{
@@ -13421,6 +13436,8 @@ fn checkManagedPackedProjectionHead(comptime count: usize, comptime rows: usize,
         defer for (outputs[0..count]) |output| target.cb.free(output);
         try frame.finish();
         try operation.finish();
+        // Either the generic hook (below 128 rows) or the grouped
+        // compatibility call (at 128 rows or more) retained the pack once.
         try std.testing.expectEqual(owner_references + 1, cached.owner.references);
         guard.finish();
         try std.testing.expectEqual(owner_references, cached.owner.references);
@@ -13655,6 +13672,9 @@ test "managed Imported Metal packed pair cold service owns direct reduce roots o
 }
 test "managed Imported Metal packed QKV cold service owns direct tiled roots outputs and Model close" {
     try checkManagedPackedProjectionHead(3, 128, false);
+}
+test "managed Imported Metal packed QKV below the tiled-row threshold retains the triple pack in the generic hook" {
+    try checkManagedPackedProjectionHead(3, 3, false);
 }
 
 test "managed Imported Metal packed mixed bias pair retains the original affine outputs" {

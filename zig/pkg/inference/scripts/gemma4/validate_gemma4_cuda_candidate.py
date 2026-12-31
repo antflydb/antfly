@@ -67,8 +67,8 @@ STRICT_RUNTIME_ENVIRONMENT_SCHEMA = "antfly.cuda_candidate.runtime_environment.v
 ARTIFACT_FRESHNESS_SCHEMA = "antfly.gemma4_cuda_candidate.artifact_freshness.v1"
 RUNTIME_GUARD_SCHEMA = "antfly.gemma4_cuda_candidate.runtime_guard.v1"
 REQUIRED_CUDA_ARTIFACTS = (
-    "generated_manifest",
     "renderer_source",
+    "renderer_templates",
     "compiler_source",
     "runtime_bundle_source",
     "runtime_ptx",
@@ -91,12 +91,7 @@ STRICT_ZIG_GLOBAL_CACHE_DIR = pathlib.Path("/tmp/antfly-releasefast-global-cache
 
 
 class CandidateKind(enum.Enum):
-    GENERATED_ATTENTION = "generated-attention"
     Q4_0_Q8_1_LM_HEAD_ARGMAX = "q4-0-q8-1-lm-head-argmax"
-    Q6_K_Q8_1_LM_HEAD_ARGMAX = "q6-k-q8-1-lm-head-argmax"
-    Q4_0_Q8_1_E2B_FFN = "q4-0-q8-1-e2b-ffn"
-    Q4_0_Q8_1_E2B_FFN_PAIR_ONLY = "q4-0-q8-1-e2b-ffn-pair-only"
-    Q4_0_E2B_FFN_EXACT = "q4-0-e2b-ffn-exact"
 
     def __str__(self) -> str:
         return self.value
@@ -312,7 +307,6 @@ class TimingMetadata:
 DEFAULT_TIMING_METADATA = TimingMetadata()
 
 
-GENERATED_ATTENTION_KERNEL_ID = "cuda.attention.gqa.decode.generated"
 SCORE_PREWORK_ATTENTION_KERNEL_ID = "cuda.attention.gqa.decode.score_prework"
 SCORE_PREWORK_TILED64_ATTENTION_KERNEL_ID = (
     "cuda.attention.gqa.decode.score_prework.tiled64"
@@ -320,22 +314,10 @@ SCORE_PREWORK_TILED64_ATTENTION_KERNEL_ID = (
 GQA_PREFILL_TILED_F16_EXACT_KERNEL_ID = "cuda.attention.gqa.prefill.tiled_f16_exact"
 GQA_PREFILL_TILED_F16_WARP_KERNEL_ID = "cuda.attention.gqa.prefill.tiled_f16_warp"
 GQA_PREFILL_FLASH_F16_SM89_KERNEL_ID = "cuda.attention.gqa.prefill.flash_f16_sm89"
-GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID = "cuda.attention.gqa.decode.splitk_online_sm89"
 Q4_0_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID = "cuda.quant.q4_0-q8_1.lm_head.argmax"
-Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID = "cuda.quant.q6_k-q8_1.lm_head.argmax"
-Q4_0_Q8_1_FFN_KERNEL_ID = "cuda.quant.q4_0-q8_1.ffn.generated"
-Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID = "cuda.quant.q4_0-q8_1.ffn.e2b.pair_only"
-Q4_0_E2B_FFN_EXACT_KERNEL_ID = "cuda.quant.q4_0.ffn.e2b.f32_exact"
-Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID = "cuda.decode.q4_0.ggml_q8_1_e2b_ffn"
 CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID = "cuda.cublaslt.bf16.prefill.sm89"
 PLE_GATE_BF16_MIRROR_FIRST_SM89_E2B_KERNEL_ID = (
     "cuda.ple.gate.prefill.bf16_mirror_first.sm89_e2b"
-)
-GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV = (
-    "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS"
-)
-GENERATED_ATTENTION_SPLIT_KV_SPLITS_ENV = (
-    "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_SPLITS"
 )
 DEFAULT_CAPTURE_KV_PROMPT_HEADROOM = 1024
 SUPPORTED_CACHE_DTYPES = ("f16", "f32", "int8", "fp8", "int4", "polar4", "turbo3")
@@ -439,46 +421,10 @@ QUALIFICATION_PROFILES = {
     },
 }
 
-# The normal Gemma QAT tuning profile enables Q8_1 pair/down paths. This
-# candidate instead mirrors the raw-Q4_0 F32 pair-activation and tile4 down
-# kernels, so both validator arms must use that same F32 route.
-EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT = (
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_DP4A", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_GATED_DOWN_Q8_1_DP4A", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_TILE8", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_TILE4_W4", "0"),
-    ("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MMV", "1"),
-    ("ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16", "0"),
-    ("ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS", "0"),
-)
-
-E2B_FFN_COUPLED_COMPARISON_ENVIRONMENT = (
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY", "0"),
-)
-
-# The pair-only candidate changes exactly one boundary: generated gate/up
-# activation writes the same Q8_1 bytes as the staged F32 pair + quantize path,
-# while the existing handwritten Q8_1 down projection remains fixed in both
-# arms. Lock competing E2B candidate routes out of the comparison.
-E2B_FFN_PAIR_ONLY_COMPARISON_ENVIRONMENT = (
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8", "0"),
-)
-
 SCORE_PREWORK_ATTENTION_COMPARISON_ENVIRONMENT = (
     ("ANTFLY_CUDA_DISABLE_TURBOQUANT_COMPRESSED_V", "1"),
     ("ANTFLY_INFERENCE_CUDA_TURBOQUANT_MIN_TOKENS", "0"),
     ("ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE", "0"),
 )
 
 SCORE_PREWORK_TILED64_ATTENTION_COMPARISON_ENVIRONMENT = (
@@ -486,20 +432,6 @@ SCORE_PREWORK_TILED64_ATTENTION_COMPARISON_ENVIRONMENT = (
     ("ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK", "1"),
 )
 
-# Both arms use the exact versioned E2B/L4 tuning contract. The only changing
-# value is the typed split-K decode gate owned by CandidateSpec.
-SPLITK_ONLINE_SM89_COMPARISON_ENVIRONMENT = tuple(
-    warm_server_provenance.GEMMA4_E2B_SM89_FLASH_COMMON_ENV.items()
-)
-
-GGML_Q8_1_E2B_FFN_COMPARISON_ENVIRONMENT = (
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY", "0"),
-    ("ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL", "0"),
-)
 
 CUBLASLT_BF16_PREFILL_COMPARISON_ENVIRONMENT = (
     ("ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16", "0"),
@@ -507,27 +439,16 @@ CUBLASLT_BF16_PREFILL_COMPARISON_ENVIRONMENT = (
     ("ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS", "0"),
 )
 
-# Both arms retain the locked E2B Flash-prefill + split-K decode contract and
-# hybrid Q4/BF16 residency. The only changed boundary is whether the PLE gate
-# consumes its already-admitted BF16 mirror through the generic cuBLASLt
-# fallback or keeps the fused Q8_1 + Q4_0 path.
-PLE_GATE_BF16_MIRROR_FIRST_COMPARISON_ENVIRONMENT = (
-    *SPLITK_ONLINE_SM89_COMPARISON_ENVIRONMENT,
-    ("ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE", "required-splitk-online-sm89"),
+# Both arms retain the locked E2B Flash-prefill contract and hybrid Q4/BF16
+# residency. The only changed boundary is whether the PLE gate consumes its
+# already-admitted BF16 mirror through the generic cuBLASLt fallback or keeps
+# the fused Q8_1 + Q4_0 path.
+PLE_GATE_BF16_MIRROR_FIRST_COMPARISON_ENVIRONMENT = tuple(
+    warm_server_provenance.GEMMA4_E2B_SM89_FLASH_COMMON_ENV.items()
 )
 
 
 CANDIDATE_CATALOG = {
-    GENERATED_ATTENTION_KERNEL_ID: CandidateSpec(
-        kernel_id=GENERATED_ATTENTION_KERNEL_ID,
-        environment_variable="ANTFLY_GENERATED_ATTENTION_DECODE",
-        required_route_counters=(
-            RouteCounter(
-                "launch_attention_gqa_decode_generated", "generated attention"
-            ),
-        ),
-        legacy_kind=CandidateKind.GENERATED_ATTENTION,
-    ),
     SCORE_PREWORK_ATTENTION_KERNEL_ID: CandidateSpec(
         kernel_id=SCORE_PREWORK_ATTENTION_KERNEL_ID,
         environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK",
@@ -709,88 +630,6 @@ CANDIDATE_CATALOG = {
             ),
         ),
     ),
-    GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID: CandidateSpec(
-        kernel_id=GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE",
-        required_route_counters=(
-            RouteCounter(
-                "launch_attention_gqa_decode_splitk_online_sm89",
-                "SM89 split-K online GQA decode route",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_splitk_online_sm89_hd256",
-                "SM89 split-K online GQA decode HD256 route",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_splitk_online_sm89_hd512",
-                "SM89 split-K online GQA decode HD512 route",
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "launch_attention_gqa_decode_splitk_online_sm89_fallbacks",
-                "SM89 split-K online GQA decode fallbacks",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks",
-                "SM89 split-K online GQA decode eligibility fallbacks",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks",
-                "SM89 split-K online GQA decode symbol fallbacks",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes",
-                "SM89 split-K online GQA decode forbidden routes",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_score_prework",
-                "score-prework route while split-K is active",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_score_prework_tiled64_hd256",
-                "tiled64 score-prework HD256 route while split-K is active",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_score_prework_tiled64_hd512",
-                "tiled64 score-prework HD512 route while split-K is active",
-            ),
-        ),
-        required_baseline_route_counters=(
-            RouteCounter(
-                "launch_attention_gqa_decode_score_prework_tiled64_hd256",
-                "baseline tiled64 score-prework HD256 route",
-            ),
-            RouteCounter(
-                "launch_attention_gqa_decode_score_prework_tiled64_hd512",
-                "baseline tiled64 score-prework HD512 route",
-            ),
-        ),
-        fixed_comparison_environment=SPLITK_ONLINE_SM89_COMPARISON_ENVIRONMENT,
-        baseline_gate_value="off",
-        candidate_gate_value="required-splitk-online-sm89",
-        route_phase="decode",
-        qualification_workload=GEMMA4_LONG_CONTEXT_WORKLOAD,
-        # A fresh CLI generation performs four host-visible decode evaluations
-        # while constructing the persistent graph. Route counters record those
-        # launches; the remaining decode iterations increment the independent
-        # persistent-replay counter instead.
-        qualification_route_counts=(
-            RouteCountExpectation(
-                "launch_attention_gqa_decode_splitk_online_sm89",
-                140,
-            ),
-            RouteCountExpectation(
-                "launch_attention_gqa_decode_splitk_online_sm89_hd256",
-                112,
-            ),
-            RouteCountExpectation(
-                "launch_attention_gqa_decode_splitk_online_sm89_hd512",
-                28,
-            ),
-        ),
-        require_persistent_replay=True,
-    ),
     Q4_0_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID: CandidateSpec(
         kernel_id=Q4_0_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
         environment_variable="ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX",
@@ -806,124 +645,6 @@ CANDIDATE_CATALOG = {
             ),
         ),
         legacy_kind=CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX,
-    ),
-    Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID: CandidateSpec(
-        kernel_id=Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-        required_route_counters=(
-            RouteCounter(
-                "lm_head_argmax_generated_q6_k_q8_1_hits",
-                "generated Q6_K x Q8_1 LM-head argmax",
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "lm_head_argmax_generated_q6_k_q8_1_fallbacks",
-                "generated Q6_K x Q8_1 LM-head argmax fallbacks",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX,
-        requires_explicit_model=True,
-    ),
-    Q4_0_Q8_1_FFN_KERNEL_ID: CandidateSpec(
-        kernel_id=Q4_0_Q8_1_FFN_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN",
-        required_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_pair_q8_hits",
-                "Q4_0 x Q8_1 generated E2B FFN pair route",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_down_q8_hits",
-                "Q4_0 x Q8_1 generated E2B FFN down route",
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_pair_q8_fallbacks",
-                "Q4_0 x Q8_1 generated E2B FFN pair fallbacks",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_down_q8_fallbacks",
-                "Q4_0 x Q8_1 generated E2B FFN down fallbacks",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q4_0_Q8_1_E2B_FFN,
-        fixed_comparison_environment=E2B_FFN_COUPLED_COMPARISON_ENVIRONMENT,
-    ),
-    Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID: CandidateSpec(
-        kernel_id=Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY",
-        required_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_pair_only_hits", "generated E2B FFN pair-only route"
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_pair_only_fallbacks",
-                "generated E2B FFN pair-only fallbacks",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_pair_q8_hits",
-                "coupled generated E2B FFN pair route",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_down_q8_hits", "generated E2B FFN down route"
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_exact_pair_f32_hits",
-                "exact F32 generated E2B FFN pair route",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_exact_down_f32_hits",
-                "exact F32 generated E2B FFN down route",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q4_0_Q8_1_E2B_FFN_PAIR_ONLY,
-        fixed_comparison_environment=E2B_FFN_PAIR_ONLY_COMPARISON_ENVIRONMENT,
-    ),
-    Q4_0_E2B_FFN_EXACT_KERNEL_ID: CandidateSpec(
-        kernel_id=Q4_0_E2B_FFN_EXACT_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT",
-        required_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_exact_pair_f32_hits",
-                "exact F32 generated E2B FFN pair route",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_exact_down_f32_hits",
-                "exact F32 generated E2B FFN down route",
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_exact_pair_f32_fallbacks",
-                "exact F32 generated E2B FFN pair fallbacks",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_exact_down_f32_fallbacks",
-                "exact F32 generated E2B FFN down fallbacks",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q4_0_E2B_FFN_EXACT,
-        fixed_comparison_environment=EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT,
-    ),
-    Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID: CandidateSpec(
-        kernel_id=Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_SM89_Q4_0_Q8_1",
-        required_route_counters=(
-            RouteCounter("q4_0_ggml_q8_1_e2b_ffn_hits", "SM89 GGML Q8_1 E2B FFN route"),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "q4_0_ggml_q8_1_e2b_ffn_fallbacks",
-                "SM89 GGML Q8_1 E2B FFN fallbacks",
-            ),
-        ),
-        fixed_comparison_environment=GGML_Q8_1_E2B_FFN_COMPARISON_ENVIRONMENT,
-        baseline_gate_value="off",
-        candidate_gate_value="ggml-ffn-v1",
     ),
     CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID: CandidateSpec(
         kernel_id=CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID,
@@ -983,26 +704,22 @@ CANDIDATE_SPECS = {
     if spec.legacy_kind is not None
 }
 
-DEFAULT_CANDIDATE = CANDIDATE_SPECS[CandidateKind.GENERATED_ATTENTION]
+DEFAULT_CANDIDATE = CANDIDATE_SPECS[CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX]
 
 
 def parse_args() -> argparse.Namespace:
     repo = pathlib.Path(__file__).resolve().parents[5]
     inference = repo / "zig/pkg/inference"
     parser = argparse.ArgumentParser(description=__doc__)
-    candidate_group = parser.add_mutually_exclusive_group()
+    candidate_group = parser.add_mutually_exclusive_group(required=True)
     candidate_group.add_argument(
         "--candidate",
         type=CandidateKind,
         choices=tuple(CandidateKind),
         default=None,
         help=(
-            "legacy candidate alias; generated-attention remains the default, "
-            "q4-0-q8-1-lm-head-argmax tests the generated E2B LM-head route, and "
-            "q6-k-q8-1-lm-head-argmax tests generated Q6_K LM-head stage 1, and "
-            "q4-0-q8-1-e2b-ffn tests the generated Q8-intermediate E2B FFN pair and down routes, and "
-            "q4-0-q8-1-e2b-ffn-pair-only tests the byte-exact generated E2B pair with handwritten down, and "
-            "q4-0-e2b-ffn-exact tests the exact F32 E2B FFN pair and down routes"
+            "legacy candidate alias (one of --candidate or --kernel-id is required); "
+            "q4-0-q8-1-lm-head-argmax tests the generated E2B LM-head route"
         ),
     )
     candidate_group.add_argument(
@@ -1027,9 +744,7 @@ def parse_args() -> argparse.Namespace:
         metavar="NAME=VALUE",
         help=(
             "candidate-only runtime environment override; repeatable. The selected candidate gate "
-            "cannot be overridden. Use this to pin experimental schedules such as "
-            f"{GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV}=512 or "
-            f"{GENERATED_ATTENTION_SPLIT_KV_SPLITS_ENV}=4"
+            "cannot be overridden. Use this to pin experimental schedules."
         ),
     )
     parser.add_argument(
@@ -1248,13 +963,7 @@ def parse_args() -> argparse.Namespace:
     args.qualification_fixed_samples = profile["samples"]
     args.qualification_focus = profile["focus"]
     args.require_locked_prompt_fixture = profile["require_locked_prompt_fixture"]
-    if args.candidate is None and args.kernel_id is None:
-        args.candidate = CandidateKind.GENERATED_ATTENTION
-    q6_selected = (
-        args.candidate == CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX
-        or args.kernel_id == Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID
-    )
-    if args.model is None and not q6_selected:
+    if args.model is None:
         args.model = (
             repo
             / ".models/unsloth/gemma-4-E2B-it-qat-GGUF/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf"
@@ -1406,13 +1115,18 @@ def _valid_sha256(value: object) -> bool:
 
 def _required_file_provenance(path: pathlib.Path) -> dict:
     resolved = path.resolve()
-    if not resolved.is_file():
+    if not resolved.is_file() and not resolved.is_dir():
         return {"path": str(resolved), "exists": False}
     return {"exists": True, **input_path_provenance(resolved)}
 
 
 def candidate_cuda_artifact_provenance(repo: pathlib.Path | None = None) -> dict:
-    """Hash the release-gate artifact set plus its generator sources."""
+    """Hash the release-gate artifact set plus its generator sources.
+
+    Generated kernels have no checked-in copies: they are rendered in memory
+    from the renderer, its templates and the compiler registry, and
+    `tile-kernel-codegen --check` proves the shipped regions match that render.
+    """
     repo = (
         pathlib.Path(__file__).resolve().parents[5] if repo is None else repo.resolve()
     )
@@ -1422,7 +1136,10 @@ def candidate_cuda_artifact_provenance(repo: pathlib.Path | None = None) -> dict
     files.update(
         {
             "renderer_source": _required_file_provenance(
-                graph / "quant_kernel_cuda_renderer.zig"
+                repo / "zig/lib/tile/src/quant_cuda_renderer.zig"
+            ),
+            "renderer_templates": _required_file_provenance(
+                repo / "zig/lib/tile/src/templates"
             ),
             "compiler_source": _required_file_provenance(
                 graph / "quant_kernel_compiler.zig"
@@ -1915,11 +1632,7 @@ def run_artifact_freshness_checks(
     source_command = [
         str(zig_path or "zig"),
         "build",
-        "quant-kernel-codegen",
-        "-Dcuda=true",
-        "-Dmetal=false",
-        "-Dcuda-artifacts=sm89",
-        "-Doptimize=fast",
+        "tile-kernel-codegen",
         "--",
         "--check",
     ]
@@ -2260,45 +1973,12 @@ def candidate_environment_metadata(
 ) -> dict:
     configured_candidate = dict(candidate_overrides)
     configured_common = dict(common_overrides)
-
-    def schedule_override_metadata(environment_variable: str) -> dict:
-        if environment_variable in configured_candidate:
-            return {
-                "environment_variable": environment_variable,
-                "value": configured_candidate[environment_variable],
-                "source": "candidate-env",
-            }
-        if environment_variable in configured_common:
-            return {
-                "environment_variable": environment_variable,
-                "value": configured_common[environment_variable],
-                "source": "common-env",
-            }
-        inherited = os.environ.get(environment_variable)
-        if inherited is not None:
-            return {
-                "environment_variable": environment_variable,
-                "value": inherited,
-                "source": "inherited-environment",
-            }
-        return {
-            "environment_variable": environment_variable,
-            "value": None,
-            "source": "binary-default",
-        }
-
     return {
         "baseline_gate": {spec.environment_variable: spec.baseline_gate_value},
         "candidate_gate": {spec.environment_variable: spec.candidate_gate_value},
         "fixed_comparison_overrides": dict(spec.fixed_comparison_environment),
         "common_overrides": configured_common,
         "candidate_overrides": configured_candidate,
-        "generated_attention_split_kv_min_tokens": schedule_override_metadata(
-            GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV
-        ),
-        "generated_attention_split_kv_splits": schedule_override_metadata(
-            GENERATED_ATTENTION_SPLIT_KV_SPLITS_ENV
-        ),
     }
 
 

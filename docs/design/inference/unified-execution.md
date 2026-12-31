@@ -136,10 +136,11 @@ The reusable CUDA operation bindings are `resident_structured.zig`; numerical
 programs, deterministic profiles and F32/BF16 gates remain unchanged.
 
 LightOnOCR and Qwen hybrid execution use operation-named retained native owners:
-`bounded_decode_graph.zig`, `recurrent_prefill.zig`,
-`paged_prefill_attention.zig` and `recurrent_device_policy.zig`. These own their
+`bounded_decode_graph.zig` and `recurrent_device_policy.zig`. These own their
 existing graph/SDK/storage lifetimes and admitted schedules. Historical device
-exports, optional-library ABI names and telemetry remain compatibility names.
+exports and telemetry remain compatibility names. (The optional FlashInfer
+prefill DSO owners `recurrent_prefill.zig` and `paged_prefill_attention.zig`
+were removed on 2026-12-29.)
 The migration does not apply Gemma4's shared-KV policy to other architectures.
 Whisper keeps encoder-decoder/cross-attention state; Qwen keeps its own dense or
 recurrent state, rotary geometry and cache contracts.
@@ -1076,8 +1077,7 @@ The 64-token prefill took 1,312.42 ms versus 2,089.60 ms for four ungrouped
 vectors. All 84 tests passed with grouping enabled. The final two warm
 decode steps took about 62 ms wall time and 59–60 ms of GPU time, so most
 decode latency is on the device. The exact grouped path is enabled inside
-the opt-in Metal backend and can be disabled with
-`ANTFLY_METAL_GROUPED_ROUTED_PREFILL=0`. Text and device-resident image rows
+the opt-in Metal backend. Text and device-resident image rows
 now share the same prefill batch. The combined exact path passed all 84
 tests and took 1.18 s for the 64-token prefill, with identical logits to
 the four ungrouped chunks. Grouped-query attention also shares one K/V load
@@ -2175,8 +2175,8 @@ starts differed by 10 and 20 ms, and the last phrase end differed by
 matched one another exactly on this fixture.
 
 Whisper Small's owned encoder frames now prefer the existing Metal MPS
-dense matrix-multiply path. The preference is scoped to encoder execution
-and respects `ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR`. With packed decoder
+dense matrix-multiply path. The preference is scoped to encoder execution.
+With packed decoder
 prefill enabled on both arms and the same five-phase schedule, the
 disabled/default warm p50 was 1378.75/1132.22 ms. All 30 publications
 matched the previous route exactly, including phrase boundaries.
@@ -2573,9 +2573,8 @@ fell from 89.64 to 83.83 s and median command-buffer GPU time fell from
 full-vocabulary continuation logits and all eight greedy tokens matched
 exactly across the four runs.
 
-`ANTFLY_METAL_NVFP4_GROUPED_GATE_UP=1` opts into the specialization for
-2,016 to 2,048 routes with a 2,304-wide NVFP4 projection, 128 experts and
-eight routes per token. The flag defaults to off.
+The specialization for 2,016 to 2,048 routes with a 2,304-wide NVFP4
+projection, 128 experts and eight routes per token stays off.
 
 The follow-up compared the exact same 6,396 input token IDs on the same
 M4 Max. llama.cpp b12776 (`e38ea719b`) with the NVFP4 GGUF and a 512-token
@@ -2685,9 +2684,8 @@ weights to decode with one E4M3 scale. The isolated eight-route
 projection took 0.251 ms versus 0.837 ms for the scalar kernel.
 The trial at 32K returned the same three greedy token IDs. Its next
 two decode steps took 100.65 ms versus 168.06 ms for the earlier
-Antfly run and 93.78 ms for llama.cpp. The vector schedule is
-available for small aligned NVFP4 projections through
-`ANTFLY_METAL_NVFP4_VECTOR_DECODE=1`.
+Antfly run and 93.78 ms for llama.cpp. The vector schedule for small
+aligned NVFP4 projections stays off.
 
 In a same-process 256-token repeat with sparse routing, three scalar
 and three vector samples were interleaved. Median two-step decode time

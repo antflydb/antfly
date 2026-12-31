@@ -22,7 +22,7 @@ from pathlib import Path
 from statistics import median
 
 import torch
-from benchmark_cuda_gqa_decode_splitk_online_prototype import Cuda, ptr
+from cuda_driver import Cuda, ptr
 
 
 def stream_cases(check):
@@ -295,7 +295,7 @@ def main():
     options = parser.parse_args()
     root = Path(__file__).resolve().parents[1] / "src/ops/cuda"
     specs = json.loads((root / "generated/standalone_programs.json").read_text())
-    cuda = Cuda(require_sm89=False)
+    cuda = Cuda()
     checks = 0
     try:
         functions = {}

@@ -67,7 +67,7 @@ if variant not in ("baseline", "candidate"):
 if variant == "baseline" and os.environ.get("CANDIDATE_ONLY") is not None:
     raise SystemExit("candidate environment leaked into baseline")
 for inherited_policy in (
-    "ANTFLY_METAL_QUANT_MODE",
+    "ANTFLY_METAL_UNKNOWN_POLICY",
     "ANTFLY_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY",
     "ANTFLY_GPU_EAGER_DENSE_MAX_MB",
     "ANTFLY_INFERENCE_METAL_DISABLE_GEMMA_FUSED_QKV",
@@ -80,12 +80,8 @@ if order_log:
         stream.write(label + "\n")
 
 stage_enabled = os.environ.get("ANTFLY_METAL_STAGE_TIMING") == "1"
-pair_decode = os.environ.get("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION") == "1"
-pair_prefill = os.environ.get("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM") == "1"
-lm_head_repack = os.environ.get("ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK") == "q4_k"
-concurrent = os.environ.get("ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") == "1"
-if concurrent and os.environ.get("ANTFLY_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH") == "1":
-    raise SystemExit("concurrent dispatch simultaneously enabled and disabled")
+# The fake build under test takes the fused pair decode route when asked.
+pair_decode = os.environ.get("FAKE_PAIR_DECODE") == "1"
 
 model_topology = os.environ.get("FAKE_GEMMA4_TOPOLOGY", "e4b")
 decode_frames = tokens
@@ -139,43 +135,18 @@ if gqa_swa_variant not in ("s8", "s16", "s24", "s32"):
 if gqa_global_variant not in ("s8", "s16", "s24", "s32"):
     raise SystemExit(f"invalid global GQA split variant: {gqa_global_variant}")
 decode_pairs = pair_count * decode_frames if pair_decode else 0
-prefill_pairs = pair_count if pair_prefill else 0
 q4_row_one = logical_decode_q4 * decode_frames - 2 * decode_pairs
-q4_prefill_dispatches = logical_prefill_q4 - 2 * prefill_pairs
+q4_prefill_dispatches = logical_prefill_q4
 q4_prefill_rows = [0, 0, 0, 0]
 q4_prefill_bucket = 0 if prompt_tokens == 1 else 1 if prompt_tokens <= 8 else 2 if prompt_tokens <= 64 else 3
 q4_prefill_rows[q4_prefill_bucket] = q4_prefill_dispatches
 q4_rows = [q4_row_one + q4_prefill_rows[0], *q4_prefill_rows[1:]]
 
 q4_variant_names = ("nr4-nsg2", "nr8-nsg2", "nr4-nsg4", "nr8-nsg4")
-q4_workload_env = {
-    "attention": "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT",
-    "ffn_gate_up": "ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT",
-    "ffn_down": "ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT",
-}
-q4_workload_calls = {
-    "generic": 18 * decode_frames,
-    "attention": 66 * decode_frames,
-    "ffn_gate_up": 0 if pair_decode else 84 * decode_frames,
-    "ffn_down": 42 * decode_frames,
-}
-q4_global = os.environ.get("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto")
-q4_workload_policy = {}
 q4_variant_counts = {name: 0 for name in q4_variant_names}
-for workload in ("generic", "attention", "ffn_gate_up", "ffn_down"):
-    environment_name = q4_workload_env.get(workload)
-    role_override = os.environ.get(environment_name, "auto") if environment_name else "auto"
-    override = q4_global if q4_global != "auto" else role_override
-    if override in q4_variant_names:
-        selected = override
-    elif override == "legacy":
-        selected = "nr4-nsg2" if workload in ("generic", "attention") else "nr8-nsg2"
-    else:
-        selected = "nr4-nsg2"
-    q4_workload_policy[workload] = (override, selected)
-    q4_variant_counts[selected] += q4_workload_calls[workload]
+q4_variant_counts["nr4-nsg2"] = q4_row_one + q4_prefill_rows[0]
 if model_topology == "e2b":
-    if not pair_decode or pair_prefill or gqa_split_schedule:
+    if not pair_decode or gqa_split_schedule:
         raise SystemExit("fake E2B only supports the qualified decode-pair topology")
     q4_variant_counts = {
         "nr4-nsg2": 70 * decode_frames,
@@ -297,7 +268,7 @@ payload = {
         },
         "prepared_frame": {"fast_path": decode_frames, "fallback": 0},
         "lm_head_q4_q6_refine": {
-            "dispatches": tokens if lm_head_repack else 0,
+            "dispatches": 0,
             "resident_sampling_rejections": 0,
         },
         "stage_timing_ns": stage,
@@ -322,8 +293,7 @@ print(
     f"decode_gqa_split={split_attention} "
     f"generated_decode_1x=0 generated_flash_prefill={generated_flash_prefill} "
     f"generated_flash_prefill_hd512={generated_flash_prefill_hd512} "
-    f"prefill_direct_kv=0 prefill_paged_kv={prefill_paged_kv} "
-    "generated_rms_norm=0"
+    f"prefill_direct_kv=0 prefill_paged_kv={prefill_paged_kv}"
 )
 print(
     "metal_decode_gqa_split_policy: "
@@ -360,7 +330,7 @@ print(f"metal_prepared_frame: fast_path={decode_frames} fallback=0")
 print("metal_runtime_memory: total_mb=5718 frame_retained_mb=209")
 print(
     f"metal_q4_0_dispatch: linear_reduce_rows={q4_rows[0]}/{q4_rows[1]}/{q4_rows[2]}/{q4_rows[3]} "
-    f"pair_act_reduce={decode_pairs + prefill_pairs}"
+    f"pair_act_reduce={decode_pairs}"
 )
 print(
     f"metal_q4_0_policy: mmv_nr4_nsg2={q4_variant_counts['nr4-nsg2']} "
@@ -369,35 +339,19 @@ print(
     f"mmv_nr8_nsg4={q4_variant_counts['nr8-nsg4']} mmv_variant_fallbacks=0 "
     "mm_sg_aligned=342 mm_sg_aligned_tail=265 mm_sg_unrolled=0"
 )
-if os.environ.get("ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT") == "1":
-    q4_shapes = {
-        "generic": (2560, 2048),
-        "attention": (2560, 2048),
-        "ffn_gate_up": (2560, 10240),
-        "ffn_down": (10240, 2560),
-    }
-    for workload in ("generic", "attention", "ffn_gate_up", "ffn_down"):
-        override, selected = q4_workload_policy[workload]
-        in_dim, out_dim = q4_shapes[workload]
-        print(
-            f"metal-q4-0-mmv apple_family=9 workload={workload} global={q4_global} "
-            f"override={override} shape={in_dim}x{out_dim} selected={selected} fallback=0"
-        )
 print(
     f"metal_q4_0_pair_activation_policy: "
     f"mmv_nr4_nsg2={decode_pairs if model_topology == 'e4b' else 0} "
     f"mmv_nr8_nsg2=0 mmv_nr4_nsg4={decode_pairs if model_topology == 'e2b' else 0} "
     "mmv_nr8_nsg4=0 mmv_variant_fallbacks=0 "
-    f"mm_m32_n64_aligned=0 mm_m32_n64_tail={prefill_pairs} "
+    "mm_m32_n64_aligned=0 mm_m32_n64_tail=0 "
     "mm_m32_n32_aligned=0 mm_m32_n32_tail=0 mm_variant_fallbacks=0"
 )
-if lm_head_repack:
-    print("info: lm_head Q4_K repack: slot=350 refine_slot=352 rows=262144 cols=2560")
 print(
     "metal_q4_q6_k_dispatch: "
-    f"q4_linear_reduce_rows={tokens if lm_head_repack else 0}/0/0/0 "
-    f"q6_linear_reduce_rows={1 if lm_head_repack else tokens + 1}/0/0/0 "
-    f"lm_head_q4_q6_refine_dispatches={tokens if lm_head_repack else 0} "
+    "q4_linear_reduce_rows=0/0/0/0 "
+    f"q6_linear_reduce_rows={tokens + 1}/0/0/0 "
+    "lm_head_q4_q6_refine_dispatches=0 "
     "lm_head_q4_resident_sampling_rejections=0"
 )
 p = stage["prefill"]
@@ -425,25 +379,15 @@ class RouteFormulaTests(unittest.TestCase):
                 gqa = _route_expectations("gqa_split_schedule", tokens)
                 self.assertEqual(gqa["attention"], 42 * tokens)
                 self.assertEqual(gqa["decode_pairs"], 0)
-                paired = _route_expectations("pair_decode_prefill", tokens)
-                self.assertEqual(paired["q4_rows"], (126 * tokens, 0, 258, 0))
+                paired = _route_expectations("pair_decode", tokens)
+                self.assertEqual(paired["q4_rows"], (126 * tokens, 0, 342, 0))
                 self.assertEqual(paired["decode_pairs"], 42 * tokens)
-                self.assertEqual(paired["prefill_pairs"], 42)
+                self.assertEqual(paired["prefill_pairs"], 0)
                 self.assertEqual(
                     paired["q4_decode_row_one"] + 2 * paired["decode_pairs"],
                     paired["logical_decode_q4"],
                 )
-                self.assertEqual(
-                    sum(paired["q4_rows"])
-                    - paired["q4_decode_row_one"]
-                    + 2 * paired["prefill_pairs"],
-                    paired["logical_prefill_q4"],
-                )
-                repack = _route_expectations("lm_head_repack", tokens)
-                self.assertEqual(repack["q4_decode_row_one"], 126 * tokens)
-                self.assertEqual(repack["decode_pairs"], 42 * tokens)
-                self.assertEqual(repack["prefill_pairs"], 0)
-                e2b = _route_expectations("lm_head_repack", tokens, "e2b")
+                e2b = _route_expectations("pair_decode", tokens, "e2b")
                 below_floor = min(tokens, 192 - 24)
                 self.assertEqual(
                     e2b["attention_routes"],
@@ -569,11 +513,11 @@ class HarnessTests(unittest.TestCase):
         environment = os.environ.copy()
         environment["STAGE_TIMING_RUNS"] = "1"
         environment["CANDIDATE_ONLY"] = "inherited-value"
-        environment["ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"] = "1"
+        environment["ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
         environment["ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"] = "1"
         environment["ANTFLY_METAL_ENABLE_A4B_DAG_SCHEDULER"] = "1"
         environment["ANTFLY_METAL_STAGE_TIMING_ROOFLINE"] = "1"
-        environment["ANTFLY_METAL_QUANT_MODE"] = "eager"
+        environment["ANTFLY_METAL_UNKNOWN_POLICY"] = "eager"
         environment["ANTFLY_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY"] = "1"
         environment["ANTFLY_GPU_EAGER_DENSE_MAX_MB"] = "4096"
         environment["ANTFLY_INFERENCE_METAL_DISABLE_GEMMA_FUSED_QKV"] = "1"
@@ -600,7 +544,7 @@ class HarnessTests(unittest.TestCase):
         completed = self.run_paired(out)
         self.assertIn("passed=True", completed.stdout)
         summary = json.loads((out / "summary.json").read_text())
-        self.assertEqual(summary["schema"], "antfly.gemma4_metal_ab.v8")
+        self.assertEqual(summary["schema"], "antfly.gemma4_metal_ab.v9")
         self.assertTrue(summary["passed"])
         self.assertEqual(len(summary["performance_samples"]), 4)
         self.assertEqual(len(summary["stage_timing_samples"]), 2)
@@ -641,7 +585,6 @@ class HarnessTests(unittest.TestCase):
                     "ANTFLY_GEN_STAGE_DEBUG",
                     "ANTFLY_METAL_STAGE_TIMING",
                     "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
-                    "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
                 ],
                 "runner_owned_values": {
                     "ANTFLY_GEN_STAGE_DEBUG": "1",
@@ -651,9 +594,6 @@ class HarnessTests(unittest.TestCase):
                     "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": (
                         "1 only for gqa_split_schedule route profile, otherwise 0"
                     ),
-                    "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT": (
-                        "1 only for q4_mmv_workload route profile, otherwise 0"
-                    ),
                 },
             },
         )
@@ -662,7 +602,7 @@ class HarnessTests(unittest.TestCase):
         )
         self.assertIsNone(
             summary["metadata"]["effective_baseline_env"][
-                "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"
+                "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD"
             ]
         )
         self.assertIsNone(
@@ -830,9 +770,9 @@ class HarnessTests(unittest.TestCase):
                 "--common-env",
                 "FAKE_GEMMA4_TOPOLOGY=e2b",
                 "--baseline-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "FAKE_PAIR_DECODE=1",
                 "--candidate-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "FAKE_PAIR_DECODE=1",
                 "--candidate-env",
                 "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT=1",
             )
@@ -944,278 +884,6 @@ class HarnessTests(unittest.TestCase):
         ):
             build_summary(out)
 
-    def test_pair_decode_and_prefill_route_profile_is_exact(self) -> None:
-        out = self.tmp / "pair-routes"
-        command = self.paired_command(out)
-        command.extend(
-            (
-                "--candidate-route-profile",
-                "pair_decode_prefill",
-                "--candidate-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
-                "--candidate-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM=1",
-            )
-        )
-        environment = os.environ.copy()
-        environment["STAGE_TIMING_RUNS"] = "0"
-        environment["CANDIDATE_ONLY"] = "inherited-value"
-        completed = subprocess.run(
-            command,
-            env=environment,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertIn("passed=True", completed.stdout)
-        summary = json.loads((out / "summary.json").read_text())
-        candidate = next(
-            sample
-            for sample in summary["performance_samples"]
-            if sample["variant"] == "candidate"
-        )
-        routes = candidate["routes"]
-        self.assertEqual(routes["q4_linear_reduce_rows"], [16_128, 0, 258, 0])
-        self.assertEqual(routes["q4_pair_activation_decode"], 5_376)
-        self.assertEqual(routes["q4_pair_activation_policy"]["mmv_nr4_nsg2"], 5_376)
-        self.assertEqual(routes["q4_pair_activation_policy"]["mm_m32_n64_tail"], 42)
-        self.assertEqual(routes["q4_pair_activation_total"], 5_418)
-
-    def test_lm_head_repack_profile_attests_q4_nomination_and_q6_refine(self) -> None:
-        out = self.tmp / "lm-head-repack"
-        command = self.paired_command(out)
-        command.extend(
-            (
-                "--baseline-route-profile",
-                "pair_decode",
-                "--candidate-route-profile",
-                "lm_head_repack",
-                "--baseline-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
-                "--candidate-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
-                "--candidate-env",
-                "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k",
-            )
-        )
-        completed = subprocess.run(command, text=True, capture_output=True, check=True)
-        self.assertIn("passed=True", completed.stdout)
-        summary = json.loads((out / "summary.json").read_text())
-        by_variant = {
-            sample["variant"]: sample
-            for sample in summary["performance_samples"]
-            if sample["index"] == 1
-        }
-        self.assertEqual(
-            by_variant["baseline"]["routes"]["q4_k_linear_reduce_rows"], [0, 0, 0, 0]
-        )
-        self.assertEqual(
-            by_variant["baseline"]["routes"]["q6_linear_reduce_rows"], [129, 0, 0, 0]
-        )
-        candidate = by_variant["candidate"]["routes"]
-        self.assertEqual(candidate["q4_k_linear_reduce_rows"], [128, 0, 0, 0])
-        self.assertEqual(candidate["q6_linear_reduce_rows"], [1, 0, 0, 0])
-        self.assertEqual(candidate["lm_head_q4_q6_refine_dispatches"], 128)
-        self.assertEqual(candidate["lm_head_q4_k_repack_count"], 1)
-
-        log_path = out / "performance-candidate-01.log"
-        log_path.write_text(
-            log_path.read_text().replace(
-                "lm_head_q4_q6_refine_dispatches=128",
-                "lm_head_q4_q6_refine_dispatches=127",
-            )
-        )
-        with self.assertRaisesRegex(BenchmarkContractError, "lm-head Q4_K/Q6_K routes"):
-            build_summary(out)
-
-    def test_e2b_lm_head_repack_profile_uses_explicit_topology(self) -> None:
-        out = self.tmp / "lm-head-repack-e2b"
-        command = self.paired_command(out)
-        command.extend(
-            (
-                "--model-topology",
-                "e2b",
-                "--baseline-route-profile",
-                "pair_decode",
-                "--candidate-route-profile",
-                "lm_head_repack",
-                "--expected-pair-mmv-variant",
-                "nr4-nsg4",
-                "--common-env",
-                "FAKE_GEMMA4_TOPOLOGY=e2b",
-                "--baseline-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
-                "--candidate-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
-                "--candidate-env",
-                "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k",
-            )
-        )
-        completed = subprocess.run(command, text=True, capture_output=True, check=True)
-        self.assertIn("passed=True", completed.stdout)
-        summary = json.loads((out / "summary.json").read_text())
-        self.assertEqual(summary["metadata"]["model_topology"], "e2b")
-        candidate = next(
-            sample
-            for sample in summary["performance_samples"]
-            if sample["variant"] == "candidate" and sample["index"] == 1
-        )
-        routes = candidate["routes"]
-        self.assertEqual(routes["paged_1x"], 4_508)
-        self.assertEqual(routes["decode_gqa_split"], 0)
-        self.assertEqual(routes["q4_linear_reduce_rows"], [13_440, 0, 275, 0])
-        self.assertEqual(routes["q4_mmv_variants"], [8_960, 4_480, 0, 0])
-        self.assertEqual(routes["q4_pair_activation_decode"], 4_480)
-        self.assertEqual(routes["q4_pair_activation_policy"]["mmv_nr4_nsg4"], 4_480)
-        self.assertEqual(routes["lm_head_q4_q6_refine_dispatches"], 128)
-
-    def test_q4_mmv_workload_profile_proves_role_specific_override(self) -> None:
-        out = self.tmp / "q4-mmv-workload"
-        command = self.paired_command(out)
-        command.extend(
-            (
-                "--baseline-route-profile",
-                "q4_mmv_workload",
-                "--candidate-route-profile",
-                "q4_mmv_workload",
-                "--candidate-env",
-                "ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT=nr8-nsg4",
-            )
-        )
-        environment = os.environ.copy()
-        environment["STAGE_TIMING_RUNS"] = "0"
-        completed = subprocess.run(
-            command,
-            env=environment,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertIn("passed=True", completed.stdout)
-        summary = json.loads((out / "summary.json").read_text())
-        candidate = next(
-            sample
-            for sample in summary["performance_samples"]
-            if sample["variant"] == "candidate"
-        )
-        routes = candidate["routes"]
-        self.assertEqual(routes["q4_mmv_variants"], [21_504, 0, 0, 5_376])
-        policy = routes["q4_mmv_workload_policy"]
-        self.assertEqual(policy["attention"]["selected"], "nr4-nsg2")
-        self.assertEqual(policy["ffn_gate_up"]["selected"], "nr4-nsg2")
-        self.assertEqual(policy["ffn_down"]["override"], "nr8-nsg4")
-        self.assertEqual(policy["ffn_down"]["selected"], "nr8-nsg4")
-
-    def test_q4_mmv_workload_profile_reconciles_attention_and_gate_up(self) -> None:
-        out = self.tmp / "q4-mmv-attention-gate-up"
-        command = self.paired_command(out)
-        command.extend(
-            (
-                "--baseline-route-profile",
-                "q4_mmv_workload",
-                "--candidate-route-profile",
-                "q4_mmv_workload",
-                "--candidate-env",
-                "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT=nr8-nsg4",
-                "--candidate-env",
-                "ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT=nr8-nsg4",
-            )
-        )
-        environment = os.environ.copy()
-        environment["STAGE_TIMING_RUNS"] = "0"
-        completed = subprocess.run(
-            command,
-            env=environment,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertIn("passed=True", completed.stdout)
-        summary = json.loads((out / "summary.json").read_text())
-        candidate = next(
-            sample
-            for sample in summary["performance_samples"]
-            if sample["variant"] == "candidate"
-        )
-        routes = candidate["routes"]
-        decode_frames = OUTPUT_TOKENS
-        self.assertEqual(
-            routes["q4_mmv_variants"],
-            [60 * decode_frames, 0, 0, 150 * decode_frames],
-        )
-        policy = routes["q4_mmv_workload_policy"]
-        self.assertEqual(policy["generic"]["selected"], "nr4-nsg2")
-        self.assertEqual(policy["attention"]["selected"], "nr8-nsg4")
-        self.assertEqual(policy["ffn_gate_up"]["selected"], "nr8-nsg4")
-        self.assertEqual(policy["ffn_down"]["selected"], "nr4-nsg2")
-        self.assertEqual(
-            summary["metadata"]["q4_mmv_workload_contract"][
-                "dispatches_per_decode_frame"
-            ],
-            {"generic": 18, "attention": 66, "ffn_gate_up": 84, "ffn_down": 42},
-        )
-
-    def test_q4_mmv_workload_override_requires_route_profile(self) -> None:
-        out = self.tmp / "q4-mmv-workload-missing-profile"
-        command = self.paired_command(out)
-        command.extend(
-            (
-                "--candidate-env",
-                "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT=nr8-nsg2",
-            )
-        )
-        completed = subprocess.run(command, text=True, capture_output=True, check=False)
-        self.assertEqual(completed.returncode, 1)
-        self.assertIn("without route profile q4_mmv_workload", completed.stderr)
-
-    def test_q4_mmv_workload_profile_rejects_unobservable_role(self) -> None:
-        out = self.tmp / "q4-mmv-unobservable-role"
-        command = self.paired_command(out)
-        command.extend(
-            (
-                "--candidate-route-profile",
-                "q4_mmv_workload",
-                "--candidate-env",
-                "ANTFLY_METAL_Q4_0_MMV_PLE_VARIANT=nr8-nsg4",
-            )
-        )
-        completed = subprocess.run(command, text=True, capture_output=True, check=False)
-        self.assertEqual(completed.returncode, 1)
-        self.assertIn("no observable row-one ple dispatches", completed.stderr)
-        self.assertFalse(out.exists())
-
-    def test_pair_prefill_route_profile_counts_the_shared_pair_counter(self) -> None:
-        out = self.tmp / "pair-prefill-routes"
-        command = self.paired_command(out)
-        command.extend(
-            (
-                "--target-phase",
-                "prefill",
-                "--candidate-route-profile",
-                "pair_prefill",
-                "--candidate-env",
-                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM=1",
-                "--max-prefill-latency-ratio",
-                "1.0",
-                "--max-decode-latency-ratio",
-                "1.0",
-                "--min-decode-throughput-ratio",
-                "1.0",
-            )
-        )
-        completed = subprocess.run(command, text=True, capture_output=True, check=True)
-        self.assertIn("passed=True", completed.stdout)
-        summary = json.loads((out / "summary.json").read_text())
-        candidate = next(
-            sample
-            for sample in summary["performance_samples"]
-            if sample["variant"] == "candidate"
-        )
-        routes = candidate["routes"]
-        self.assertEqual(routes["q4_pair_activation_decode"], 0)
-        self.assertEqual(routes["q4_pair_activation_total"], 42)
-        self.assertEqual(routes["q4_pair_activation_policy"]["mm_m32_n64_tail"], 42)
-
     def test_regression_and_cv_gates_use_only_performance_samples(self) -> None:
         out = self.tmp / "regression"
         self.run_paired(out)
@@ -1242,58 +910,6 @@ class HarnessTests(unittest.TestCase):
         (out / "unexpected.json").unlink()
         self.binary.write_text(self.binary.read_text() + "\n# changed\n")
         with self.assertRaisesRegex(BenchmarkContractError, "antfly_binary_sha256"):
-            build_summary(out)
-
-    def test_short_concurrency_determinism_gate(self) -> None:
-        out = self.tmp / "determinism"
-        command = [
-            sys.executable,
-            str(BENCHMARK),
-            "run",
-            "--out-dir",
-            str(out),
-            "--experiment-id",
-            "concurrency-short",
-            "--mode",
-            "determinism",
-            "--model",
-            str(self.model),
-            "--antfly-bin",
-            str(self.binary),
-            "--prompt",
-            "fixture prompt",
-            "--expected-prompt-tokens",
-            str(PROMPT_TOKENS),
-            "--expected-prompt-token-ids-sha256",
-            token_digest(PROMPT_TOKENS),
-            "--output-tokens",
-            "64",
-            "--expected-token-ids-sha256",
-            token_digest(64),
-            "--runs",
-            "3",
-            "--warmups",
-            "0",
-            "--cooldown-seconds",
-            "0",
-            "--candidate-route-profile",
-            "concurrent_split",
-            "--candidate-env",
-            "BENCH_VARIANT=candidate",
-            "--candidate-env",
-            "ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1",
-        ]
-        completed = subprocess.run(command, text=True, capture_output=True, check=True)
-        self.assertIn("digests=1 passed=True", completed.stdout)
-        summary = json.loads((out / "summary.json").read_text())
-        self.assertEqual(len(summary["determinism_samples"]), 3)
-        self.assertEqual(summary["unique_output_token_digests"], [token_digest(64)])
-
-        log_path = out / "determinism-candidate-02.log"
-        log_path.write_text(
-            log_path.read_text().replace("token_ids: 0 1 2", "token_ids: 9 1 2")
-        )
-        with self.assertRaisesRegex(BenchmarkContractError, "output token digest"):
             build_summary(out)
 
     def test_short_gqa_schedule_determinism_is_not_concurrency_specific(self) -> None:

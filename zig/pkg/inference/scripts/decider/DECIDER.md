@@ -658,13 +658,13 @@ precomputation took 1.033 ms versus 1.005 ms and staging took 1.002 ms versus
 2.417 ms at 48 heads and 2,048 tokens. These pilots used CUDA events on a
 shared device and are separate from the wall-clock comparison above.
 
-To regenerate the compute-80 PTX with NVRTC 12.8.93, point `CUDA12` at the
-CUDA 12.8 toolkit and run from the inference package.
-
-```sh
-python3 tools/cuda/generate_decider_ptx.py --kernel decider_delta \
-    --nvrtc "$CUDA12/lib64/libnvrtc.so.12" --include "$CUDA12/include"
-```
+The kernels are the `lib/tile` families `segment_attention`,
+`grouped_delta_chunk` and `silu_product_f16` (standalone images of the same
+names, NVCC 13.0.88, compute_80). Regenerate them with
+`python3 -B zig/pkg/inference/scripts/regen_cuda_standalone.py --write
+--family segment_attention --family grouped_delta_chunk --family silu_product_f16`
+after `zig build tile-kernel-codegen -- --write`. The image sizes below were
+measured on the earlier NVRTC images.
 
 The shipped image grew from 459,492 bytes at `2cb34699d2` to 690,292 for
 the two-head fallback and 835,949 with both fused entries. The source

@@ -1161,7 +1161,7 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
     // ------------------------------------------------------------------
     var estimated_peak_bytes: u64 = 0;
     {
-        const reuse_preflight = selected_backend == .metal and metalBufferReuseEnabledForPreflight();
+        const reuse_preflight = selected_backend == .metal;
         const span_objective = opts.objective == .span_start or opts.objective == .gliner2_total_loss;
         // The upstream batch builder allocates one word row per token, making
         // this the exact fixed-shape span-row count for the selected graph.
@@ -5510,13 +5510,6 @@ test "CUDA memory preflight separates resident weights from incremental peak" {
     const free_vram: u64 = 20 * 1024 * 1024 * 1024;
     const total_vram: u64 = 24 * 1024 * 1024 * 1024;
     try std.testing.expectEqual(@as(u64, 18_897_856_103), free_vram - total_vram / 10);
-}
-
-fn metalBufferReuseEnabledForPreflight() bool {
-    const raw = std.c.getenv("ANTFLY_METAL_BUFFER_REUSE") orelse return true;
-    const value = std.mem.span(raw);
-    if (value.len == 0) return true;
-    return !(value[0] == '0' or value[0] == 'f' or value[0] == 'F');
 }
 
 fn printUsage() void {

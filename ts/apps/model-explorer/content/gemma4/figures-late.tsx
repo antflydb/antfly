@@ -26,7 +26,7 @@ export function CompilerPipelineFigure({ routedSourceFiles }: { routedSourceFile
     { label: "renderer", sub: "one MSL skeleton", color: "var(--kfam-fusion)" },
     {
       label: "generated .metal",
-      sub: `${routedSourceFiles} routed source files`,
+      sub: `${routedSourceFiles} routes rendered in memory`,
       color: "var(--kfam-mmsg)",
     },
   ];
@@ -34,7 +34,7 @@ export function CompilerPipelineFigure({ routedSourceFiles }: { routedSourceFile
     <Figure
       viewBox="0 0 480 230"
       title="the build-time kernel pipeline"
-      caption="Static generation: zig build quant-kernel-codegen -- --check detects source drift. The optional runtime JIT is a separate subsystem."
+      caption="Static generation: zig build tile-kernel-codegen -- --check detects source drift. The optional runtime JIT is a separate subsystem."
     >
       {stages.map((s, i) => {
         const x = 20 + i * 160;
@@ -88,7 +88,7 @@ export function CompilerPipelineFigure({ routedSourceFiles }: { routedSourceFile
         />
       ))}
       <text x={240} y={170} textAnchor="middle" fontSize={9} className="fill-foreground font-mono">
-        zig build quant-kernel-codegen -- --check
+        zig build tile-kernel-codegen -- --check
       </text>
       <text x={240} y={188} textAnchor="middle" fontSize={9} className="fill-primary font-mono">
         byte-identical on regen, enforced

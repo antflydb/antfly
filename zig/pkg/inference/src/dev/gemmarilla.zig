@@ -139,7 +139,7 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
                 const rows = sample.rows;
                 var tape = if (full) |*m| try m.forward(rows) else null;
                 defer if (tape) |*t| t.deinit();
-                const x = if (head != null) try trainer.features(temp, cb, base.reader, rows) else null;
+                const x = if (head != null) try trainer.features(temp, &base.plan_cache, cb, base.reader, rows) else null;
                 defer if (x) |v| cb.free(v);
                 const y = if (tape) |*t| try t.logits(0) else try head.?.project(x.?);
                 defer if (tape == null) cb.free(y);
@@ -148,7 +148,7 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
                     break :blk try supervision.gradient(a, d, factory.getGptConfig(dec.?) orelse return error.ExpectedGemma, cb, y, item.prompt_ids, item.answer_ids, sample.rival);
                 } else blk: {
                     if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) return error.UnexpectedAnswer;
-                    break :blk try trainer.distill(temp, cb, base.reader, rows, item.evidence, y);
+                    break :blk try trainer.distill(temp, &base.plan_cache, cb, base.reader, rows, item.evidence, y);
                 };
                 defer cb.free(g.dy);
                 if (!std.math.isFinite(g.loss)) return error.NonfiniteLoss;

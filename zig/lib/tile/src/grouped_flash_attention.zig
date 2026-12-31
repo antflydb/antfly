@@ -18,7 +18,7 @@
 //! key/value conversion that feeds it.
 //!
 //! Tile codegen writes this source into the regions of
-//! `pkg/inference/src/ops/cuda/unmasked_gqa_flash.cu`; the PTX beside it is
+//! `pkg/inference/src/ops/cuda/prototypes/unmasked_gqa_flash.cu`; its standalone image is
 //! rebuilt from that file (CUDA 13.0, compute_80) and carries its SHA-256.
 //! Both widths take F16 operands with F32 accumulation and an online
 //! softmax; the comments in the source give the schedules.
@@ -161,6 +161,11 @@ pub const cuda_source =
     \\    const unsigned first_upper = ranged ? ranges[range_upper * 6u] : 0u, end_upper = ranged ? ranges[range_upper * 6u + 1u] : keys;
     \\    const unsigned first_lower = ranged ? ranges[range_lower * 6u] : 0u, end_lower = ranged ? ranges[range_lower * 6u + 1u] : keys;
     \\    const unsigned inner_first = ranged ? ranges[cta_last * 6u] : 0u, inner_end = ranged ? ranges[cta_first * 6u + 1u] : keys;
+    \\    // A warp's 16 rows see keys from its first row's start to its last
+    \\    // row's end; compact items packed in one CTA reach past them, so the
+    \\    // warp skips the CTA's key tiles outside its own interval (their scores
+    \\    // would all be masked: no change to the warp's maxima, sums or output).
+    \\    const unsigned warp_first = ranged ? ranges[min(row0, rows - 1) * 6u] : 0u, warp_end = ranged ? ranges[min(row0 + 15u, rows - 1) * 6u + 1u] : keys;
     \\    auto fetch = [&](unsigned tile) {
     \\        if (tile < key_tiles_count) {
     \\            const unsigned stage = tile & 1u;
@@ -184,6 +189,8 @@ pub const cuda_source =
     \\        asm volatile("cp.async.wait_group 0;\n" ::);
     \\        __syncthreads();
     \\        fetch(tile + 1);
+    \\        // Warp-uniform; every warp still reaches the next barrier and fetch.
+    \\        if (ranged && ((tile + 1) * kKeyTile <= warp_first || tile * kKeyTile >= warp_end)) continue;
     \\        const half* key_tile = key_tiles + (tile & 1u) * kKeyTile * kPitch;
     \\        const half* value_tile = value_tiles + (tile & 1u) * kKeyTile * kPitch;
     \\        float score[kKeyTile / 8][4];

@@ -178,7 +178,7 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
             try trainer.validateRows(base.reader, rows);
             try split.check(a, rows, item.prompt_ids);
             const q = rows[0..width];
-            const target = if (item.evidence.len != 0) try base.reader.read(&base.cb, tmp, try trainer.evidenceRows(tmp, rows, item.evidence), q) else null;
+            const target = if (item.evidence.len != 0) try base.reader.read(&base.plan_cache, &base.cb, tmp, try trainer.evidenceRows(tmp, rows, item.evidence), q) else null;
             const gold = if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) blk: {
                 if (decoder == null) decoder = try service.PooledDecoder.init(opts.decoder orelse return error.MissingDecoder, true);
                 break :blk try reference(tmp, decoder.?.tok, item);
@@ -187,7 +187,7 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
             var baseline: metrics.Result = undefined;
             for (models[0..count], 0..) |*model, i| {
                 const w = model.weights;
-                const predicted = try w.reader.read(&w.cb, tmp, rows[width..], q);
+                const predicted = try w.reader.read(&w.plan_cache, &w.cb, tmp, rows[width..], q);
                 var result = metrics.Result{};
                 if (target) |memory| result.evidence_mse = metrics.mse(predicted, memory);
                 if (gold) |text| {

@@ -43,7 +43,7 @@ pub const ComptimeWriter = struct {
 
 /// The compiled-in native projection schedules (column, two-column, packed
 /// Q4_0 tile, K-family register tile, simdgroup matrix). Written as a whole
-/// file to `src/graph/templates/metal_projection_native.metal`.
+/// file to `lib/tile/src/templates/metal_projection_native.metal`.
 pub const projection_native =
     \\// Copyright 2026 Antfly, Inc.
     \\// SPDX-License-Identifier: Apache-2.0

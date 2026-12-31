@@ -127,11 +127,8 @@ const BreakdownTrigger = struct {
     }
 
     fn read(self: *BreakdownTrigger) bool {
-        const env = @import("antfly_platform").env;
-        const on = env.getenvBool("ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN");
-        if (env.getenvUsize("ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN_STEP_MB")) |mb| self.step = std.math.mul(u64, @max(mb, 1), 1 << 20) catch self.step;
-        self.state.store(if (on) 2 else 1, .release);
-        return on;
+        self.state.store(1, .release);
+        return false;
     }
 };
 

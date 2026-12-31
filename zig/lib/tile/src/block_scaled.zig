@@ -702,6 +702,95 @@ pub const cuda_combine_header =
 /// `prototypes/routed_block_scaled_projection.cu`; the quantize, route,
 /// combine and training/VJP entries in that file are unrelated mechanisms
 /// and stay there.
+/// Routed projections over Q8_0 expert banks (`BlockScaledFormat.q8_0`:
+/// values `[experts * n, k]` INT8, scales `[experts * n, k / 32]` F16) with
+/// BF16 activations (`routedQ8Reference` is the host form, bit for bit).
+/// One warp computes one output of one route. Lane `l` takes blocks `l`,
+/// `l + 32`, ...: each block's 32 products of the activation and the code
+/// accumulate in order from zero through `fma`, and the block joins the
+/// lane's total through one `fma` with its scale. The warp then adds its
+/// lanes' totals by an exchange butterfly (offsets 16, 8, 4, 2, 1). A route's
+/// outputs never depend on the other routes, so a row's bits are the same
+/// at any row count. Route `r` reads input row `r / repeat`; an expert id
+/// past `experts` writes zeros.
+///
+/// | buffers | grid | threads |
+/// |---------|------|---------|
+/// | out, input, values, scales, expert_ids | (ceil(n / 4), routes) | 128 |
+pub const cuda_routed_q8_header =
+    \\#pragma once
+    \\
+    \\#include <cuda_bf16.h>
+    \\#include <cuda_fp16.h>
+    \\#include <stdint.h>
+    \\
+    \\extern "C" __global__ void __launch_bounds__(128) antfly_routed_q8_0_projection_bf16(
+    \\    __nv_bfloat16* out, const __nv_bfloat16* input, const int8_t* values, const __half* scales,
+    \\    const uint32_t* expert_ids, unsigned k, unsigned n, unsigned experts, unsigned repeat
+    \\) {
+    \\    const unsigned lane = threadIdx.x % 32;
+    \\    const unsigned column = blockIdx.x * 4 + threadIdx.x / 32;
+    \\    const unsigned route = blockIdx.y;
+    \\    if (column >= n) return;
+    \\    const unsigned expert = expert_ids[route];
+    \\    float total = 0.0f;
+    \\    if (expert < experts) {
+    \\        const size_t weight_row = (size_t)expert * n + column;
+    \\        const uint4* codes = reinterpret_cast<const uint4*>(values + weight_row * k);
+    \\        const __half* row_scales = scales + weight_row * (k / 32);
+    \\        const uint4* x = reinterpret_cast<const uint4*>(input + (size_t)(route / repeat) * k);
+    \\        for (unsigned block = lane; block < k / 32; block += 32) {
+    \\            const uint4 c0 = __ldg(codes + 2 * block), c1 = __ldg(codes + 2 * block + 1);
+    \\            const uint32_t c[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+    \\            float sum = 0.0f;
+    \\            #pragma unroll
+    \\            for (unsigned v = 0; v < 4; ++v) {
+    \\                const uint4 a = __ldg(x + 4 * block + v);
+    \\                const uint32_t w[4] = {a.x, a.y, a.z, a.w};
+    \\                #pragma unroll
+    \\                for (unsigned i = 0; i < 8; ++i) {
+    \\                    const float activation = __uint_as_float(i % 2 == 0 ? w[i / 2] << 16 : w[i / 2] & 0xffff0000u);
+    \\                    const unsigned index = v * 8 + i;
+    \\                    const float code = static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(c[index / 4] >> (8 * (index % 4)))));
+    \\                    sum = __fmaf_rn(activation, code, sum);
+    \\                }
+    \\            }
+    \\            total = __fmaf_rn(__half2float(__ldg(row_scales + block)), sum, total);
+    \\        }
+    \\    }
+    \\    #pragma unroll
+    \\    for (unsigned offset = 16; offset; offset >>= 1) total += __shfl_xor_sync(0xffffffffu, total, offset);
+    \\    if (lane == 0) out[(size_t)route * n + column] = __float2bfloat16_rn(total);
+    \\}
+    \\
+;
+
+/// `cuda_routed_q8_header`'s arithmetic on the host: route `route`'s output
+/// `column` before the BF16 rounding.
+pub fn routedQ8Reference(input_row: []const u16, codes: []const i8, scales: []const u16) f32 {
+    const blocks = codes.len / 32;
+    var lanes: [32]f32 = @splat(0);
+    for (&lanes, 0..) |*total, lane| {
+        var block = lane;
+        while (block < blocks) : (block += 32) {
+            var sum: f32 = 0;
+            for (0..32) |i| {
+                const activation: f32 = @bitCast(@as(u32, input_row[block * 32 + i]) << 16);
+                sum = @mulAdd(f32, activation, @floatFromInt(codes[block * 32 + i]), sum);
+            }
+            const scale: f16 = @bitCast(scales[block]);
+            total.* = @mulAdd(f32, @floatCast(scale), sum, total.*);
+        }
+    }
+    var offset: usize = 16;
+    while (offset != 0) : (offset >>= 1) {
+        var next: [32]f32 = undefined;
+        for (&next, 0..) |*value, lane| value.* = lanes[lane] + lanes[lane ^ offset];
+        lanes = next;
+    }
+    return lanes[0];
+}
+
 pub const cuda_routed_activate_header =
     \\#pragma once
     \\

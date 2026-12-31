@@ -60,7 +60,7 @@ pub fn checkMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const
 }
 
 fn isCheckFlag(arg: []const u8) bool {
-    const flags = [_][]const u8{ "--e4b-q8-prefill-smoke", "--gguf-meta", "--gemma4-parity", "--gemma4-hf-parity", "--gemma4-cross-parity", "--gemma4-cross-rmse", "--gemma4-cross-layer0" };
+    const flags = [_][]const u8{ "--gguf-meta", "--gemma4-parity", "--gemma4-hf-parity", "--gemma4-cross-parity", "--gemma4-cross-rmse", "--gemma4-cross-layer0" };
     for (flags) |flag| if (std.mem.eql(u8, arg, flag)) return true;
     return false;
 }
@@ -96,7 +96,6 @@ fn run(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8, mode: 
     }
     var smoke = false;
     var artifact_identity = false;
-    var e4b_q8_prefill_smoke = false;
     var gemma4_parity_path: ?[]const u8 = null;
     var gemma4_hf_parity_path: ?[]const u8 = null;
     var gemma4_cross_gguf_path: ?[]const u8 = null;
@@ -113,8 +112,6 @@ fn run(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8, mode: 
             smoke = true;
         } else if (std.mem.eql(u8, arg, "--artifact-identity")) {
             artifact_identity = true;
-        } else if (std.mem.eql(u8, arg, "--e4b-q8-prefill-smoke")) {
-            e4b_q8_prefill_smoke = true;
         } else if (std.mem.eql(u8, arg, "--gguf-meta")) {
             i += 1;
             if (i >= args.len) {
@@ -312,14 +309,6 @@ fn run(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8, mode: 
             }
         }
 
-        if (e4b_q8_prefill_smoke) {
-            cuda_kernels.smokeQ4_0E4BPairActivationQ8_1Rows(allocator) catch |err| {
-                print("smoke: e4b_q8_prefill_rows failed\nreason: {s}\n", .{@errorName(err)});
-                std.process.exit(1);
-            };
-            print("smoke: e4b_q8_prefill_rows ok\n", .{});
-        }
-
         if (gemma4_parity_path) |path| {
             runGemma4Parity(allocator, path) catch |err| {
                 print("gemma4_parity: failed\nreason: {s}\n", .{@errorName(err)});
@@ -428,8 +417,6 @@ fn printCheckUsage() void {
         \\usage: antfly-inference-dev cuda-check <check>...
         \\
         \\  Probes the CUDA device as cuda-info does, then runs each requested check.
-        \\  --e4b-q8-prefill-smoke
-        \\            Run the Gemma 4 E4B row-aware Q4_0 gate/up Q8_1 prefill kernel smoke check.
         \\  --gguf-meta <gguf>
         \\            Dump raw GGUF header metadata and reconstructed GPT config.
         \\  --gemma4-parity <gguf>

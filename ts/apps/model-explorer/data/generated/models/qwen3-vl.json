@@ -390,10 +390,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
-      "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": []
     },
@@ -500,9 +497,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": [
       "gate",
@@ -1513,10 +1508,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
-      "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": []
     },
@@ -1623,9 +1615,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": [
       "gate",

@@ -16,7 +16,7 @@
 const std = @import("std");
 
 // Keep default execution disjoint from the focused ownership roots.
-const execution_batch_filters = [_][]const u8{ "ops.execution_scope.test.", "ops.execution_batch.test.execution batch", "pipelines.generation.test.cooperative decode publication", "pipelines.generation.test.execution batch", "ops.cuda.cuda_compute.test.cooperative decode batches", "runtime.scheduler.native_generate.test.", "ops.cuda.gemma_decode_head.test.cooperative decode batches", "server.server.test.generation cooperative execution", "runtime.scheduler.generation_admission.test.generation admission work", "runtime.kv.prompt_cache.test.prompt cache", "pipelines.generation.test.execution scope", "pipelines.generation.test.prompt cache" };
+const execution_batch_filters = [_][]const u8{ "ops.execution_scope.test.", "ops.execution_batch.test.execution batch", "pipelines.generation.test.cooperative decode publication", "pipelines.generation.test.execution batch", "ops.cuda.cuda_compute.test.cooperative decode batches", "runtime.scheduler.native_generate.test.", "ops.cuda.q6_k_pair_head.test.cooperative decode batches", "server.server.test.generation cooperative execution", "runtime.scheduler.generation_admission.test.generation admission work", "runtime.kv.prompt_cache.test.prompt cache", "pipelines.generation.test.execution scope", "pipelines.generation.test.prompt cache" };
 const cuda_lifecycle_filters = [_][]const u8{ "ops.cuda.buffer.test.CUDA physical OOM", "ops.cuda.buffer.test.CUDA quarantine", "ops.cuda.allocation_ledger.test.CUDA ", "ops.cuda.allocation_budget.test.CUDA boundary physical allocation budget", "test_cuda_allocation_lifecycle.test.CUDA quarantine" };
 const executor_microbatch_filters = [_][]const u8{ "gliner microbatch", "executor microbatch", "executor_microbatch.test.", "embedding text batch", "gliner span v2 batch admission", "tensor microbatch" };
 const Context = @import("context.zig").Context;
@@ -345,7 +345,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const selected_test_filters = suite.selected_test_filters;
     const run_tests = suite.run_tests;
     const run_cli_tests = suite.run_cli_tests;
-    const quant_kernel_codegen_test_check = checks.codegen;
+    const tile_kernel_codegen_check = checks.codegen;
     const cuda_artifact_source_policy_check = checks.cuda_source;
     const run_quant_kernel_metal_runtime_check_tests = checks.metal_runtime;
     const run_bge_m3_e2e_bench_tests = checks.bge_benchmark;
@@ -479,7 +479,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         paged_relative_root.link_libc = true;
         const paged_relative_test = b.addTest(.{
             .root_module = paged_relative_root,
-            .filters = &.{ "CUDA paged relative attention", "CUDA four-tap convolution", "CUDA reference L2 clipping", "CUDA row-of-eight residual" },
+            .filters = &.{ "CUDA paged relative attention", "CUDA four-tap convolution", "CUDA reference L2 clipping" },
             .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
         });
         const run_paged_relative = ctx.addRunArtifact(paged_relative_test);
@@ -617,7 +617,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         cancellation_e2e_step.dependOn(integration);
         if (selected_test_filters.len == 0) test_step.dependOn(cancellation_e2e_step);
     }
-    test_step.dependOn(&quant_kernel_codegen_test_check.step);
+    test_step.dependOn(&tile_kernel_codegen_check.step);
     test_step.dependOn(&cuda_artifact_source_policy_check.step);
     test_step.dependOn(&run_quant_kernel_metal_runtime_check_tests.step);
     test_step.dependOn(&run_tests.step);
@@ -647,7 +647,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     run_gliner25_cuda_tests.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
     const cuda_step = ctx.step("test-gliner25-cuda", "Run required-hardware GLiNER2.5 CUDA parity, optimizer and lifecycle tests");
     cuda_step.dependOn(&run_gliner25_cuda_tests.step);
-    cuda_step.dependOn(&quant_kernel_codegen_test_check.step);
+    cuda_step.dependOn(&tile_kernel_codegen_check.step);
     cuda_step.dependOn(&cuda_artifact_source_policy_check.step);
     // Serving qualification is separate from the optimizer/kernel gate above.
     // A passing run requires real pinned artifacts and the production policy;

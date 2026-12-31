@@ -203,7 +203,10 @@ __device__ __forceinline__ void tile(
     #pragma unroll
     for (unsigned r = 0; r < 2; ++r) {
         if (!valid[r]) continue;
-        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : 0.0f;
+        // A NaN score among the row's visible keys reached its sum: the row is
+        // NaN, as in SDPA (bit test, safe under fast math). A row with no
+        // visible key keeps its zero.
+        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : ((__float_as_uint(denom[r]) & 0x7fffffffu) > 0x7f800000u ? denom[r] : 0.0f);
         #pragma unroll
         for (unsigned d = 0; d < HeadDim / 8; ++d) {
             const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
@@ -386,7 +389,10 @@ __device__ __forceinline__ void shared_query_tile(
     #pragma unroll
     for (unsigned r = 0; r < 2; ++r) {
         if (!valid[r]) continue;
-        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : 0.0f;
+        // A NaN score among the row's visible keys reached its sum: the row is
+        // NaN, as in SDPA (bit test, safe under fast math). A row with no
+        // visible key keeps its zero.
+        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : ((__float_as_uint(denom[r]) & 0x7fffffffu) > 0x7f800000u ? denom[r] : 0.0f);
         #pragma unroll
         for (unsigned d = 0; d < HeadDim / 8; ++d) {
             const size_t idx = query_head[r] * HeadDim + d * 8 + pair;

@@ -197,7 +197,6 @@
             "antfly_disentangled_relative_attention_f32",
             "antfly_disentangled_relative_attention_f32_flash4"
           ],
-          "envFlagNames": ["ANTFLY_METAL_DISABLE_DEBERTA_FLASH_ATTENTION"],
           "attrs": {
             "scale": "1/√(3·head_dim)",
             "note": "Schematic fused graph node: packed Q/K/V, packed relative Q/K and additive padding mask. Scores combine all three terms; no causal mask."

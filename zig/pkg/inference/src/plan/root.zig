@@ -45,29 +45,17 @@ pub const Stats = compute.Stats;
 pub var test_override: ?bool = null;
 
 /// Set by hosts without an environment (the browser build's
-/// `inference_set_plans`); takes precedence over ANTFLY_INFERENCE_PLAN.
+/// `inference_set_plans`).
 pub var host_override: ?bool = null;
 
-/// Whether models that support plan execution use it. On by default;
-/// `ANTFLY_INFERENCE_PLAN=0` runs their forwards eagerly.
+/// Whether models that support plan execution use it. On unless a test or a
+/// host turns it off.
 pub fn requested() bool {
     if (@import("builtin").is_test) {
         if (test_override) |value| return value;
     }
     if (host_override) |value| return value;
-    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return true;
-    return !std.mem.eql(u8, value, "0");
-}
-
-/// Frames on a backend whose frames hold buffers until submission (Metal).
-/// A segment then is one command buffer, as a Metal encoder frame is; an
-/// entry the frame refuses fails the segment, which reruns unframed. On by
-/// default; `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` runs segments unframed.
-/// `ANTFLY_INFERENCE_PLAN_CARRY_FRAMES=0` ends a command frame at every
-/// borrowed attention call again.
-fn carryFramesDisabled() bool {
-    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CARRY_FRAMES") orelse return false;
-    return std.mem.eql(u8, value, "0");
+    return true;
 }
 
 fn holdingFrames() bool {
@@ -264,7 +252,27 @@ pub fn runOnceUncaptured(allocator: std.mem.Allocator, backend: ops.ComputeBacke
             Forward.discard(ctx, result);
         }
     };
-    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false);
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, false);
+}
+
+/// `runOnceUncaptured` for one long forward (a prefill of many layers):
+/// besides carrying command frames across borrowed attention, it absorbs
+/// the forward's `evalTensor` hints (`Options.absorb_eval_tensor`), so the
+/// forward streams to the device instead of submitting and waiting per
+/// layer.
+pub fn runOnceStreamed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+    const Finish = struct {
+        fn keep(_: *PlanCompute, ctx: anytype, forward: *ops.ComputeBackend, result: anytype) !@TypeOf(result) {
+            _ = ctx;
+            _ = forward;
+            return result;
+        }
+        fn drop(ctx: anytype, forward: *ops.ComputeBackend, result: anytype) void {
+            _ = forward;
+            Forward.discard(ctx, result);
+        }
+    };
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, false, true);
 }
 
 /// `runDetached` with options the caller chose (from `optionsFor`): a
@@ -288,23 +296,27 @@ pub fn runDetachedWith(backend: ops.ComputeBackend, cache: *Cache, plan_key: u64
 }
 
 fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
-    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true);
+    return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true, false);
 }
 
-fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool, streamed: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     _ = allocator;
     var options = optionsFor(&backend);
     if (!frames and backend.vtable.regions.plan_segment.begin != null) options.frames = false;
     // Without recorded segment frames, command frames carry across borrowed
     // attention (Metal): one frame streams the forward instead of one each
     // way around every attention layer.
-    if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = !carryFramesDisabled();
+    if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = true;
     options.regions = regions;
+    options.absorb_eval_tensor = streamed;
     // The resident encoders run here, and their eager forwards take no
     // parallel row kernels: a planned one-text all-MiniLM-L6-v2 request on
     // Metal (15 rows) otherwise took the four-row GEMV and differed from the
     // eager embedding in the last bits.
     options.parallel_row_kernels = false;
+    // A forward retries once after a wrong guess, so a new shape may defer
+    // entries the model answered at every other shape.
+    options.share_entry_outcomes = true;
     if (regions == .hidden) options.rewrites = rewrites.forConverted(&backend);
     return runCachedWith(backend, cache, plan_key, options, Forward, context, Finish);
 }
@@ -373,7 +385,7 @@ pub fn stats_requested() bool {
 
 pub fn logStats(plan: *const PlanCompute) void {
     const stats = plan.stats;
-    std.log.info("plan: {d} forwards ({d} guided, {d} diverged), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined", .{ stats.forwards, stats.guided_forwards, stats.divergences, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames });
+    std.log.info("plan: {d} forwards ({d} guided, {d} diverged), {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} rewritten, {d} dead, {d} as one submission ({d} relaunched), {d} declined, {d} shared answers", .{ stats.forwards, stats.guided_forwards, stats.divergences, stats.segments, stats.nodes, stats.eager_calls, stats.fused_nodes, stats.rewritten_nodes, stats.dead_nodes, stats.frames, stats.relaunched, stats.declined_frames, stats.shared_answers });
     std.log.info("plan ML IR compiled={d} reused={d} tensor={d} groups={d} opaque={d}", .{ stats.ir_compilations, stats.ir_reuses, stats.ir_tensor_calls, stats.ir_group_calls, stats.ir_backend_calls });
     if (plan.options.profile) std.log.info("plan host us: forward={d} flush={d} prepare={d} match={d} rewrite={d} (slots {d}) submit={d} record={d} exec={d} free={d} relaunch={d} frame_begin={d} pre={d} post={d}", .{ stats.forward_ns / 1000, stats.flush_ns / 1000, stats.prepare_ns / 1000, stats.match_ns / 1000, stats.rewrite_ns / 1000, stats.slot_ns / 1000, stats.submit_ns / 1000, stats.record_ns / 1000, stats.exec_ns / 1000, stats.free_ns / 1000, stats.relaunch_ns / 1000, stats.frame_begin_ns / 1000, stats.pre_ns / 1000, stats.post_ns / 1000 });
     if (plan.declined_error) |err| {
@@ -2600,6 +2612,43 @@ test "plan compute takes the wrapped backend's tensors with adopt_foreign" {
     }
 }
 
+test "plan compute names adopted tensors by first use with foreign_by_order" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const Forward = struct {
+        fn run(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, x: ops.CT, w: ops.CT) ![]f32 {
+            const sum = try cb.add(x, w);
+            defer cb.free(sum);
+            const product = try cb.multiply(sum, w);
+            defer cb.free(product);
+            return cb.toFloat32(product, allocator);
+        }
+    };
+    // Each request brings new tensors (new addresses) under one key. Named by
+    // address, every forward diverges from the recorded one; named by first
+    // use, the second and third follow it.
+    for ([_]bool{ false, true }) |by_order| {
+        const plan = try PlanCompute.create(a, native.cb, .{ .adopt_foreign = true, .foreign_by_order = by_order });
+        defer plan.destroy();
+        const cb = plan.backend();
+        for (0..3) |request| {
+            const base: f32 = @floatFromInt(request + 1);
+            const x = try native.cb.fromFloat32Shape(&.{ base, base + 1, base + 2, base + 3 }, &.{ 2, 2 });
+            defer native.cb.free(x);
+            const w = try native.cb.fromFloat32Shape(&.{ 2, 2, 2, 2 }, &.{ 2, 2 });
+            defer native.cb.free(w);
+            plan.begin(key("foreign-order", &.{}));
+            const got = try Forward.run(&cb, a, x, w);
+            defer a.free(got);
+            try plan.end();
+            plan.unbind();
+            try std.testing.expectEqualSlices(f32, &.{ (base + 2) * 2, (base + 3) * 2, (base + 4) * 2, (base + 5) * 2 }, got);
+        }
+        try std.testing.expectEqual(@as(u64, if (by_order) 2 else 0), plan.stats.guided_forwards);
+    }
+}
+
 test "plan compute guides decode steps whose position is a dynamic input" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
@@ -3139,6 +3188,132 @@ test "plan compute reuses recorded outcomes of optional operators" {
     try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
 }
 
+test "plan compute defers an optional entry at a new shape when the model's plans always saw it answer" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    // zeroTensor answers at two rows and declines at four.
+    const Entry = struct {
+        var inner: ops.ComputeBackend = undefined;
+        var calls: usize = 0;
+        fn zeroTensor(ctx: *anyopaque, rows: usize, dim: usize) anyerror!?ops.CT {
+            calls += 1;
+            if (rows == 4) return null;
+            const zeros = try std.testing.allocator.alloc(f32, rows * dim);
+            defer std.testing.allocator.free(zeros);
+            @memset(zeros, 0);
+            return try inner.vtable.fromFloat32Shape(ctx, zeros, &.{ @intCast(rows), @intCast(dim) });
+        }
+    };
+    Entry.inner = native.cb;
+    Entry.calls = 0;
+    var vtable = native.cb.vtable.*;
+    vtable.zeroTensor = Entry.zeroTensor;
+    const wrapped: ops.ComputeBackend = .{ .ptr = native.cb.ptr, .vtable = &vtable };
+    var guides = compute.Guides.init(a);
+    defer guides.deinit();
+    const Forward = struct {
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, rows: usize) ![]f32 {
+            const values = try allocator.alloc(f32, rows * 2);
+            defer allocator.free(values);
+            for (values, 0..) |*value, i| value.* = @floatFromInt(i + 1);
+            const ones = try backend.fromFloat32Shape(values, &.{ @intCast(rows), 2 });
+            defer backend.free(ones);
+            const zeros = (try backend.zeroTensor(rows, 2)) orelse try backend.fromFloat32Shape(values, &.{ @intCast(rows), 2 });
+            defer backend.free(zeros);
+            const sum = try backend.add(zeros, ones);
+            defer backend.free(sum);
+            return backend.toFloat32(sum, allocator);
+        }
+    };
+    const options: compute.Options = .{ .guides = &guides, .share_entry_outcomes = true };
+    // Two rows, unguided: the entry is asked and answers.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("shape", &.{2}));
+        const out = try Forward.run(&cb, a, 2);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, out);
+        try std.testing.expectEqual(@as(u64, 2), plan.stats.eager_calls);
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.answered, guides.entryOutcome(.zeroTensor, .many));
+    }
+    // Three rows in a new plan: deferred on the model's record, one fewer
+    // eager call, same values.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("shape", &.{3}));
+        const out = try Forward.run(&cb, a, 3);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6 }, out);
+        try std.testing.expectEqual(@as(u64, 1), plan.stats.eager_calls);
+        try std.testing.expectEqual(@as(u64, 1), plan.stats.shared_answers);
+    }
+    // Four rows: the guess is wrong, the forward diverges, the entry is
+    // marked and asked on the retry, which takes the fallback.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("shape", &.{4}));
+        try std.testing.expectError(error.PlanDiverged, Forward.run(&cb, a, 4));
+        plan.abandon();
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.declined, guides.entryOutcome(.zeroTensor, .many));
+        plan.begin(key("shape", &.{4}));
+        const out = try Forward.run(&cb, a, 4);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8, 10, 12, 14, 16 }, out);
+    }
+    // Off by default: a plan without the option asks at a new shape.
+    {
+        var fresh = compute.Guides.init(a);
+        defer fresh.deinit();
+        fresh.noteEntry(.zeroTensor, .many, false);
+        const plan = try PlanCompute.create(a, wrapped, .{ .guides = &fresh });
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("shape", &.{5}));
+        const out = try Forward.run(&cb, a, 5);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqual(@as(u64, 2), plan.stats.eager_calls);
+        try std.testing.expectEqual(@as(u64, 0), plan.stats.shared_answers);
+    }
+}
+
+test "plan compute absorbs evalTensor hints of a streamed forward" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var segments: [2]u64 = undefined;
+    for ([_]bool{ false, true }, &segments) |absorb, *count| {
+        const plan = try PlanCompute.create(a, native.cb, .{ .absorb_eval_tensor = absorb });
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(key("eval", &.{@intFromBool(absorb)}));
+        const x = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+        defer cb.free(x);
+        const once = try cb.add(x, x);
+        defer cb.free(once);
+        try cb.evalTensor(once);
+        const twice = try cb.add(once, x);
+        defer cb.free(twice);
+        const out = try cb.toFloat32(twice, a);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 3, 6, 9, 12 }, out);
+        count.* = plan.stats.segments;
+    }
+    // Absorbed, the hint ends no segment: one fewer than without.
+    try std.testing.expectEqual(segments[0] - 1, segments[1]);
+}
+
 test "plan compute releases a failed segment's tensors once, after their last reader" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
@@ -3169,6 +3344,87 @@ test "plan compute releases a failed segment's tensors once, after their last re
     defer cb.free(joined);
     // Running the segment fails; every handle is released exactly once.
     try std.testing.expectError(error.TestInjectedFailure, cb.toFloat32(joined, a));
+}
+
+test "plan compute learns an optional entry's outcome per row band" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var guides = Guides.init(a);
+    defer guides.deinit();
+    try std.testing.expectEqual(compute.RowBand.one, compute.RowBand.of(1));
+    try std.testing.expectEqual(compute.RowBand.few, compute.RowBand.of(32));
+    try std.testing.expectEqual(compute.RowBand.many, compute.RowBand.of(33));
+    // A fused triple norm that, like Metal's, takes a decode row and
+    // declines a prompt chunk's rows: its plain operands (dim, eps) are the
+    // same for both.
+    const Triple = struct {
+        var base: ops.ComputeBackend = undefined;
+        var decline = false;
+        var asked: usize = 0;
+        fn triple(ctx: *anyopaque, input: ops.CT, _: ops.CT, _: ops.CT, _: ops.CT, _: usize, _: f32) anyerror!?ops.RmsNormTripleResult {
+            asked += 1;
+            if (decline) return null;
+            return .{ .first = try base.vtable.relu(ctx, input), .second = try base.vtable.relu(ctx, input), .third = try base.vtable.relu(ctx, input) };
+        }
+    };
+    Triple.base = native.cb;
+    Triple.asked = 0;
+    var vtable = native.cb.vtable.*;
+    vtable.rmsNormTriple = Triple.triple;
+    const wrapped: ops.ComputeBackend = .{ .ptr = native.cb.ptr, .vtable = &vtable };
+    const Forward = struct {
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator) !bool {
+            const x = try backend.fromFloat32Shape(&.{ 1, -2, 3 }, &.{ 1, 3 });
+            defer backend.free(x);
+            const fused = (try backend.rmsNormTriple(x, x, x, x, 3, 1e-6)) orelse return false;
+            defer backend.free(fused.second);
+            defer backend.free(fused.third);
+            defer backend.free(fused.first);
+            const values = try backend.toFloat32(fused.first, allocator);
+            allocator.free(values);
+            return true;
+        }
+    };
+    const options: compute.Options = .{ .guides = &guides, .share_entry_outcomes = true };
+    // One sequence's plan: its prompt chunk (896 rows) learns the entry
+    // declines, and its decode step (one row) asks again and takes it.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        Triple.decline = true;
+        plan.beginStep(key("chunk", &.{896}), 0, 896);
+        try std.testing.expect(!try Forward.run(&cb, a));
+        try plan.end();
+        try std.testing.expectEqual(@as(usize, 1), Triple.asked);
+        Triple.decline = false;
+        plan.beginStep(key("step", &.{}), 896, 897);
+        try std.testing.expect(try Forward.run(&cb, a));
+        try plan.end();
+        try std.testing.expectEqual(@as(usize, 2), Triple.asked);
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.declined, guides.entryOutcome(.rmsNormTriple, .many));
+        try std.testing.expectEqual(compute.Guides.EntryOutcome.answered, guides.entryOutcome(.rmsNormTriple, .one));
+    }
+    // Another sequence's plan, at keys no plan recorded (so no guide
+    // answers): its chunk's band recorded a decline, so the chunk asks; its
+    // decode step defers the entry on the one-row band's record and still
+    // takes it.
+    {
+        const plan = try PlanCompute.create(a, wrapped, options);
+        defer plan.destroy();
+        const cb = plan.backend();
+        Triple.decline = true;
+        plan.beginStep(key("chunk", &.{1024}), 0, 1024);
+        try std.testing.expect(!try Forward.run(&cb, a));
+        try plan.end();
+        try std.testing.expectEqual(@as(u64, 0), plan.stats.shared_answers);
+        Triple.decline = false;
+        plan.beginStep(key("step", &.{1}), 1024, 1025);
+        try std.testing.expect(try Forward.run(&cb, a));
+        try plan.end();
+        try std.testing.expectEqual(@as(u64, 1), plan.stats.shared_answers);
+    }
 }
 
 test "plan compute asks state-dependent optional entries every time" {

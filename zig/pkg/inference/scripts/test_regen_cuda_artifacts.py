@@ -38,14 +38,27 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             zig = root / "zig"
             zig.write_text("#!/bin/sh\nexit 0\n")
             zig.chmod(0o755)
-            nvcc = root / "nvcc-86"
-            nvcc.write_text(
-                "#!/bin/sh\n"
-                'if [ "$1" = "--version" ]; then echo "release 13.2, V13.2.86"; exit 0; fi\n'
-                'echo "canonical compilation reached" >&2\nexit 2\n'
-            )
-            nvcc.chmod(0o755)
-            env = {**os.environ, "ZIG_BIN": str(zig), "NVCC": str(nvcc)}
+
+            def fake(name: str, release: str) -> pathlib.Path:
+                tool = root / name
+                tool.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "--version" ]; then echo "'
+                    + release
+                    + '"; exit 0; fi\n'
+                    'echo "canonical compilation reached" >&2\nexit 2\n'
+                )
+                tool.chmod(0o755)
+                return tool
+
+            native = fake("nvcc-native", "release 13.5, V13.5.79")
+            ptx = fake("nvcc-ptx", "release 13.0, V13.0.88")
+            env = {
+                **os.environ,
+                "ZIG_BIN": str(zig),
+                "NVCC_NATIVE": str(native),
+                "NVCC_PTX": str(ptx),
+            }
             for mode in ("--all", "--sm89", "--portable"):
                 with self.subTest(mode=mode):
                     result = subprocess.run(
@@ -268,7 +281,8 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             environment = os.environ.copy()
             environment.update(
                 ZIG_BIN=str(fake_zig),
-                NVCC=str(pathlib.Path(temporary) / "nvcc-must-not-run"),
+                NVCC_NATIVE=str(pathlib.Path(temporary) / "nvcc-must-not-run"),
+                NVCC_PTX=str(pathlib.Path(temporary) / "nvcc-must-not-run"),
             )
             completed = subprocess.run(
                 [str(SCRIPT), "--check", "--portable"],
@@ -280,7 +294,7 @@ class RegenCudaArtifactsTest(unittest.TestCase):
 
         self.assertEqual(37, completed.returncode)
         self.assertIn(
-            "zig-args:build quant-kernel-codegen tile-kernel-codegen -- --check",
+            "zig-args:build tile-kernel-codegen -- --check",
             completed.stdout,
         )
         self.assertNotIn("nvcc not found", completed.stderr)
@@ -349,16 +363,29 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             scratch = root / "nvcc-scratch"
             zig = root / "zig"
             zig.write_text("#!/bin/sh\nexit 0\n")
-            compiler = root / "nvcc"
-            compiler.write_text(
-                '#!/bin/sh\nif [ "$1" = --version ]; then echo "release 13.2, V13.2.86"; exit 0; fi\n'
-                + 'printf "%s\\n" "$@" > "'
+
+            def fake_nvcc(directory: pathlib.Path, release: str) -> pathlib.Path:
+                directory.mkdir()
+                tool = directory / "nvcc"
+                tool.write_text(
+                    '#!/bin/sh\nif [ "$1" = --version ]; then echo "'
+                    + release
+                    + '"; exit 0; fi\n'
+                    + 'printf "%s\\n" "$TMPDIR" > "'
+                    + str(scratch)
+                    + '"\n'
+                    + 'while [ "$#" -gt 0 ]; do if [ "$1" = -o ]; then shift; printf opaque > "$1"; exit 0; fi; shift; done\n'
+                )
+                return tool
+
+            native = fake_nvcc(root / "native", "release 13.5, V13.5.79")
+            ptx = fake_nvcc(root / "ptx", "release 13.0, V13.0.88")
+            fatbinary = root / "native" / "fatbinary"
+            fatbinary.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$@" > "'
                 + str(capture)
                 + '"\n'
-                + 'printf "%s\\n" "$TMPDIR" > "'
-                + str(scratch)
-                + '"\n'
-                + 'while [ "$#" -gt 0 ]; do if [ "$1" = -o ]; then shift; printf opaque > "$1"; exit 0; fi; shift; done\n'
+                + 'for arg in "$@"; do case "$arg" in --create=*) printf opaque > "${arg#--create=}" ;; esac; done\n'
             )
             dump = root / "cuobjdump"
             table = "\n".join(
@@ -366,7 +393,7 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             )
             arches = "\n".join(
                 "ELF sm_" + arch
-                for arch in ("75", "80", "89", "90", "100", "110", "120")
+                for arch in ("75", "80", "89", "90", "100", "110", "120", "121")
             )
             dump.write_text(
                 '#!/bin/sh\ncase "$1" in\n--dump-elf-symbols) cat <<EOF\n'
@@ -375,10 +402,15 @@ class RegenCudaArtifactsTest(unittest.TestCase):
                 + arches
                 + '\nEOF\n;;\n--list-ptx) echo "PTX sm_75" ;;\n*) exit 42 ;;\nesac\n'
             )
-            for tool in (zig, compiler, dump):
+            for tool in (zig, native, ptx, fatbinary, dump):
                 tool.chmod(0o755)
             env = os.environ.copy()
-            env.update(ZIG_BIN=str(zig), NVCC=str(compiler), CUOBJDUMP=str(dump))
+            env.update(
+                ZIG_BIN=str(zig),
+                NVCC_NATIVE=str(native),
+                NVCC_PTX=str(ptx),
+                CUOBJDUMP=str(dump),
+            )
             result = subprocess.run(
                 [str(SCRIPT), "--check", "--fatbin"],
                 capture_output=True,
@@ -389,15 +421,28 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             self.assertIn("fatbin artifact is stale", result.stderr)
             args = capture.read_text().splitlines()
             self.assertIn("--compress-mode=speed", args)
-            self.assertIn("-Xfatbin=-compress-all", args)
-            profiles = [arg for arg in args if arg.startswith("-gencode=")]
-            self.assertEqual(len(profiles), 8)
-            for arch in ("75", "80", "89", "90", "100", "110", "120"):
-                self.assertIn(f"-gencode=arch=compute_{arch},code=sm_{arch}", profiles)
-            self.assertIn("-gencode=arch=compute_75,code=compute_75", profiles)
+            self.assertIn("--compress-all", args)
+            images = [arg for arg in args if arg.startswith("--image3=")]
+            self.assertEqual(len(images), 9)
+            for arch in ("75", "80", "89", "90", "100", "110", "120", "121"):
+                self.assertTrue(
+                    any(f"kind=elf,sm={arch}," in image for image in images), arch
+                )
+            self.assertTrue(any("kind=ptx,sm=75," in image for image in images))
             pathlib.Path(scratch.read_text().strip()).relative_to(
                 SCRIPT.parents[4] / ".zig-cache" / "cuda-artifacts"
             )
+
+    def test_toolkit_versions_are_pinned_for_native_and_ptx_images(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('native_release="13.5.79"', source)
+        self.assertIn('ptx_release="13.0.88"', source)
+        self.assertIn("^\\.version 9\\.0", source)
+        contract = (
+            SCRIPT.parents[1] / "src" / "ops" / "cuda" / "driver_contract.zig"
+        ).read_text(encoding="utf-8")
+        self.assertIn('pub const native_toolkit = "13.5.79";', contract)
+        self.assertIn('pub const ptx_toolkit = "13.0.88";', contract)
 
     def test_default_zig_resolution_prefers_the_repo_pinned_toolchain(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")

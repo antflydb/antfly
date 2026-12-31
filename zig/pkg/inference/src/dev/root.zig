@@ -20,7 +20,8 @@
 //! (generate, check-rows, extract, transcribe, ...). Every subcommand opens the
 //! architecture's session directly, never through the server's model manager
 //! or loaded runtime, so `-Ddev-architectures=<families>` builds only those
-//! families. None of this is reachable from the `antfly` CLI or the serving
+//! families; `gpt generate` is the exception and runs `antfly inference
+//! generate` in-process. None of this is reachable from the `antfly` CLI or the serving
 //! library: only antfly-inference-dev's main dispatches here.
 
 const std = @import("std");
@@ -73,7 +74,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "generate", .summary = "<prompt> [--backend native|metal|cuda] [--max-tokens N] [--prefill-chunk N] [--image PATH]: ops-path decode with load/prefill/decode timing", .run = forward(@import("../native_qwen4_ops.zig"), &.{}) },
         },
         .diffusion_gemma => &.{
-            .{ .name = "generate", .summary = "<prompt | @file> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--bisect-layers]: ops path against the hand-built session", .run = forward(@import("../native_diffusiongemma_ops.zig"), &.{}) },
+            .{ .name = "generate", .summary = "<prompt | @file> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--max-tokens N]: planned prefill and refinement timing, or the full block loop", .run = forward(@import("../native_diffusiongemma_ops.zig"), &.{}) },
         },
         .gpt => &.{
             .{ .name = "train-gemmarilla-span", .summary = "<train.jsonl> <calibration.jsonl> <output-dir> --encoder DIR [--full-head] [--top-k K] [--neural-reranker] [--rank-epochs N] [--rank-lr F] [--epochs N] [--lr F]: CUDA span tuning, candidate reranking and verifier fitting (--model HEAD)", .run = @import("gemmarilla_span.zig").tune },
@@ -81,15 +82,18 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "eval-gemmarilla-span", .summary = "<train.jsonl> <calibration.jsonl> <heldout.jsonl> --encoder DIR [--verified] [--top-k K] [--warmup N]: CUDA extraction, oracle recall and abstention (--model HEAD)", .run = @import("gemmarilla_span.zig").evaluate },
             .{ .name = "eval-gemmarilla", .summary = "<train.jsonl> <heldout.jsonl> [--projection FILE] [--full-reader FILE] [--control-reader FILE] [--decoder DIR] [--max-tokens N] [--counterfactuals] [--span-head DIR --encoder DIR --prompts FILE --task NAME]: paired CUDA reader evaluation (--model reader.safetensors)", .run = @import("gemmarilla_eval.zig").evaluate },
             .{ .name = "train-gemmarilla", .summary = "<examples.jsonl> <output> [--epochs N] [--lr F] [--decoder DIR] [--resume FILE] [--full-reader] [--counterfactual-weight F]: CUDA reader tuning (--model reader.safetensors)", .run = @import("gemmarilla.zig").train },
-            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through the architecture session", .run = @import("gpt.zig").generate },
+            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--image|--audio|--video PATH]... [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through antfly inference generate in this process", .run = @import("gpt.zig").generate },
+            .{ .name = "rerank", .summary = "--input <file.json> [--batch B] [--repeat N] [--vary] [--eager|--compare] [--backend native|metal|cuda]: one query (--input repeats) against N documents through a Qwen3 generative reranker", .run = @import("gpt_rerank.zig").rerank },
             .{ .name = "pack", .summary = "[--output DIR] [--shards 1..8] [--verify]: create or verify a pre-sharded Gemma 4 A4B CUDA expert pack", .run = forward(@import("../native_a4b_pack.zig"), &.{}) },
             .{ .name = "mtp-pair", .summary = "<draft-model-dir>: GGUF coverage of both models and the Gemma 4 MTP target/assistant compatibility verdict", .run = mtpPair },
+            .{ .name = "vision", .summary = "--image PATH [--mmproj PATH] [--max-tokens N] [--evidence] [--repeat N] [--backend native|metal|cuda]: the Qwen3-VL vision tower on one image, timed, with row hashes", .run = @import("gpt_vision.zig").vision },
+            .{ .name = "gemma4-vision", .summary = "--mmproj PATH --image PATH [--batch N] [--max-tokens N] [--tower source|sandwich] [--repeat N] [--backend native|metal|cuda]: the Gemma 4 vision tower on N copies of one image, timed, with row hashes", .run = @import("gemma4_vision.zig").vision },
         },
         .gliner => &.{
             .{ .name = "extract", .summary = "<text> <label>... | --request <file.json> [--unqualified] [--backend native|metal|cuda] [--repeat N]: span extraction, or one extraction v2 request on a GLiNER2.5 boundary model", .run = @import("gliner.zig").extract },
         },
         .embedding_gemma2 => &.{
-            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident)", .run = @import("embedding_gemma2.zig").embed },
+            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--image PATH] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident), or one image's", .run = @import("embedding_gemma2.zig").embed },
         },
         .whisper => &.{
             .{ .name = "transcribe", .summary = "<audio> [--backend native|metal|cuda] [--language CODE] [--repeat N]: transcription through the architecture session", .run = @import("whisper.zig").transcribe },
@@ -196,4 +200,8 @@ pub fn printUsage(usage_name: []const u8) void {
         }
     }
     if (!built.all) std.debug.print("This build includes only the architectures above (-Ddev-architectures).\n", .{});
+}
+
+test {
+    _ = @import("gpt.zig");
 }

@@ -64,11 +64,7 @@ pub const Projection = struct {
 /// The plain projections: one output per column, f32 result.
 pub const plain = [_]Projection{
     .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4", .warps = 4 },
-    .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048", .warps = 4, .row_blocks = 64 },
-    .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096", .warps = 4, .row_blocks = 128 },
     .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w8", .warps = 8 },
-    .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down", .warps = 8, .row_blocks = 320 },
-    .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down", .warps = 10, .row_blocks = 320 },
     .{ .name = "antfly_linear_q4_0_q8_1_f32_tile8", .columns = 8, .warps = 4, .named_columns = true },
 };
 
@@ -798,10 +794,6 @@ test "q4 q8 projections render their schedule" {
     try std.testing.expect(std.mem.indexOf(u8, tile4, "warp_partial[4][8]") != null);
     try std.testing.expect(std.mem.indexOf(u8, tile4, "antfly_store_q4_0_cols_warp_sum_warps<4u, 8u>") != null);
     try std.testing.expect(std.mem.indexOf(u8, tile4, "col_tile + 3u < out_dim") != null);
-    const fixed = comptime renderCuda(find("antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down"));
-    try std.testing.expect(std.mem.indexOf(u8, fixed, "const unsigned int row_blocks = 320u;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fixed, "<4u, 10u, true, true>") != null);
-    try std.testing.expectEqual(@as(u32, 320), comptime threads(find("antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down")));
     try std.testing.expect(std.mem.indexOf(u8, cuda_rows_prefetch, "antfly_q4_0_q8_1_row_impl<8u, true>(dst, q8_input, weight_gate, weight_up") != null);
     try std.testing.expect(std.mem.indexOf(u8, cuda_rows_prefetch, "antfly_q4_0_q8_1_row_impl<4u, false>(dst, q8_input, weight, weight") != null);
 }

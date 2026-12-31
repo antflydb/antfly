@@ -414,14 +414,10 @@ def run_antfly(
             raise GateError(
                 f"A4B frame-owned split-GQA scratch rollback was not honored: {log_path}"
             )
-        flash_prefill_hd256 = (
-            env_flag_enabled(env_extra, "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256")
-            and not env_flag_enabled(
-                env_extra, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"
-            )
-            and not env_flag_enabled(
-                env_extra, "ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED"
-            )
+        flash_prefill_hd256 = env_flag_enabled(
+            env_extra, "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256"
+        ) and not env_flag_enabled(
+            env_extra, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"
         )
         flash_prefill_marker = "metal_a4b_flash_prefill_hd256: enabled=1"
         if flash_prefill_hd256 and flash_prefill_marker not in log:

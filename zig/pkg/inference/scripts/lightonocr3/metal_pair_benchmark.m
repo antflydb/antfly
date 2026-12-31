@@ -503,12 +503,6 @@ static id<MTLComputePipelineState> pair_norm, pair_segment8, pair_segment16, pai
     pair_gate_reduce;
 void ocr_pair_set_variant(size_t variant) {
     pair_variant = variant;
-    if (variant == 50) setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS", "1", 1);
-    else unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS");
-    if (variant == 51) setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_MERGER_MPP", "1", 1);
-    else unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_MERGER_MPP");
-    if (variant == 63) setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS", "1", 1);
-    else unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS");
 }
 size_t ocr_pair_candidate_applies(void *handle) {
     OCRPairCase *c = (__bridge OCRPairCase *)handle;

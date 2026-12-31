@@ -344,7 +344,7 @@ fn assessWithRuntimeFacts(
             }
         },
         .reranker => {},
-        .chunker, .extractor, .transcriber => {},
+        .chunker, .extractor, .transcriber, .memory_module => {},
         .generator => unreachable,
     }
 

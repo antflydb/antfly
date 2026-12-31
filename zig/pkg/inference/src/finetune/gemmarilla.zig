@@ -29,7 +29,7 @@ pub fn validateRows(variant: Reader, rows: []const f32) !void {
     for (rows) |x| if (!std.math.isFinite(x)) return error.InvalidTrainingVectors;
 }
 
-pub fn features(a: A, cb: *const CB, variant: Reader, rows: []const f32) !CT {
+pub fn features(a: A, cache: *@import("../plan/root.zig").Cache, cb: *const CB, variant: Reader, rows: []const f32) !CT {
     try validateRows(variant, rows);
     const n = rows.len / p.input - 1;
     const q = try cb.fromFloat32Shape(rows[0..p.input], &.{ 1, p.input });
@@ -39,7 +39,7 @@ pub fn features(a: A, cb: *const CB, variant: Reader, rows: []const f32) !CT {
     const mask = try a.alloc(bool, n);
     defer a.free(mask);
     @memset(mask, false);
-    return reader.forwardSlots(cb, a, variant.config(), .{ .question = q, .documents = docs, .padding_mask = mask, .batch = 1, .num_documents = n }, null);
+    return reader.readSlots(cache, cb, a, variant.config(), .{ .question = q, .documents = docs, .padding_mask = mask, .batch = 1, .num_documents = n });
 }
 
 pub const Param = struct {
@@ -156,10 +156,10 @@ pub fn evidenceRows(a: A, rows: []const f32, gold: []const usize) ![]f32 {
 }
 
 /// Regress onto the same frozen reader's memory for just the labeled passages.
-pub fn distill(a: A, cb: *const CB, variant: Reader, rows: []const f32, gold: []const usize, prediction: CT) !Gradient {
+pub fn distill(a: A, cache: *@import("../plan/root.zig").Cache, cb: *const CB, variant: Reader, rows: []const f32, gold: []const usize, prediction: CT) !Gradient {
     const docs = try evidenceRows(a, rows, gold);
     defer a.free(docs);
-    const tensor = try variant.readTensor(cb, a, docs, rows[0..p.input]);
+    const tensor = try variant.readTensor(cache, cb, a, docs, rows[0..p.input]);
     defer cb.free(tensor);
     const dy = try cb.primSubtract(prediction, tensor);
     errdefer cb.free(dy);

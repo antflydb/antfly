@@ -14253,6 +14253,14 @@ export interface components {
              */
             document_renderer?: string;
         };
+        MemoryModuleCitation: {
+            /** @description Zero-based index into hits. */
+            hit_index: number;
+            field: string;
+            start_byte: number;
+            end_byte: number;
+            text: string;
+        };
         /** @description Result from the retrieval agent */
         RetrievalAgentResult: {
             /** @description Per-model-call preparation diagnostics, also emitted as context_management SSE events. */
@@ -14278,6 +14286,8 @@ export interface components {
             incomplete_details?: components["schemas"]["IncompleteDetails"];
             /** @description Token usage and resource statistics from this execution */
             usage?: components["schemas"]["RetrievalAgentUsage"];
+            /** @description Supporting UTF-8 spans in the returned source fields, with exclusive end offsets. */
+            memory_citations?: components["schemas"]["MemoryModuleCitation"][];
             /** @description Retrieved query hits */
             hits: components["schemas"]["QueryHit"][];
             /** @description Shared bounded-agent execution trace for this retrieval run. */
@@ -14413,6 +14423,8 @@ export interface components {
          *     top-level tools policy and cannot widen it.
          */
         ResearchRetrievalStepConfig: {
+            /** @description Generate each finding from ranked passages. Unsupported findings remain evidence gaps. */
+            memory_module?: components["schemas"]["MemoryModuleConfig"];
             /** @description Generator for researchers. Defaults to the top-level generator. */
             generator?: components["schemas"]["GeneratorConfig"];
             /** @description Chain of generators for researchers. */
@@ -24098,6 +24110,20 @@ export interface components {
             /** @description Override semantic query mode selection. */
             force_semantic_mode?: components["schemas"]["SemanticQueryMode"];
         };
+        /**
+         * @description Use a trained memory module for the final answer from ranked passages.
+         *     The step generator selects the Antfly decoder. The module and embedder
+         *     must be installed on the same inference worker.
+         *     The field must contain the original passage text on the authorized hits.
+         */
+        MemoryModuleConfig: {
+            model: string;
+            embedder: string;
+            field: string;
+            /** @enum {string} */
+            read_mode?: "none" | "narrow" | "wide" | "auto";
+            max_tokens?: number;
+        };
         /** @description Retry configuration for generator calls */
         RetryConfig: {
             /**
@@ -24145,6 +24171,8 @@ export interface components {
          *     response from retrieved documents using the reasoning as context.
          */
         GenerationStepConfig: {
+            /** @description Condition the Antfly generator on ranked passages. Incompatible with generator chains. */
+            memory_module?: components["schemas"]["MemoryModuleConfig"];
             /** @description Canonical generator configuration for this step. When omitted, the top-level request generator is used. */
             generator?: components["schemas"]["GeneratorConfig"];
             /** @description Chain of generators to try in order. Mutually exclusive with 'generator'. */
@@ -27478,6 +27506,10 @@ export interface components {
             rewriters: {
                 [key: string]: components["schemas"]["InferenceModelInfo"];
             };
+            /** @description Independently installed memory module checkpoints */
+            memory_modules?: {
+                [key: string]: components["schemas"]["InferenceModelInfo"];
+            };
             /** @description Available reader/OCR models from models_dir/readers/ */
             readers: {
                 [key: string]: components["schemas"]["InferenceModelInfo"];
@@ -27590,12 +27622,54 @@ export interface components {
              */
             enable_thinking?: boolean;
         };
+        InferenceMemoryModulePassage: {
+            /** @description Unique identifier for this passage and its revision within the request. */
+            id: string;
+            text?: string;
+            embedding?: number[];
+        };
+        /**
+         * @description Select a trained checkpoint and the installed embedder it was trained with.
+         *     The outer model selects the compatible generator. Supply exactly one user
+         *     message containing the question, with no tools, streaming, or sampling.
+         *     Supply text on every passage or none, and embeddings on every passage or
+         *     none. Stored vectors require their exact encoder execution identity.
+         *     Span reads require the original texts in the same order.
+         */
+        InferenceMemoryModuleOptions: {
+            model: string;
+            embedder: string;
+            passages: components["schemas"]["InferenceMemoryModulePassage"][];
+            /** @description Producer identity for all supplied embeddings. Omit for text alone. */
+            encoder_execution_identity?: string;
+            /**
+             * @description Optional span cascade policy on modules that support it.
+             * @enum {string}
+             */
+            read_mode?: "none" | "narrow" | "wide" | "auto";
+        };
+        InferenceMemoryModuleSpan: {
+            passage_id: string;
+            /** @description Inclusive UTF-8 byte offset. */
+            start_byte: number;
+            /** @description Exclusive UTF-8 byte offset. */
+            end_byte: number;
+            text: string;
+        };
+        InferenceMemoryModuleDiagnostics: {
+            model: string;
+            embedder: string;
+            abstained: boolean;
+            /** @description Whether the module used supplied documents, embeddings, or both. */
+            context_source: string;
+        };
         InferenceGenerateRequest: {
             /**
              * @description Name of the generator model from models_dir/generators/
              * @example google/gemma-3-1b-it
              */
             model: string;
+            memory_module?: components["schemas"]["InferenceMemoryModuleOptions"];
             /**
              * @description Conversation messages (OpenAI-compatible format). When
              *     `context_management.checkpoint` is supplied, this array is the active suffix;
@@ -27797,6 +27871,9 @@ export interface components {
             choices: components["schemas"]["InferenceGenerateChoice"][];
             /** @description Provider-reported token usage, or null when the provider does not supply it. */
             usage?: components["schemas"]["InferenceGenerateUsage"] | null;
+            /** @description Supporting spans in the original passages for memory-assisted generation. */
+            citations?: components["schemas"]["InferenceMemoryModuleSpan"][];
+            memory_diagnostics?: components["schemas"]["InferenceMemoryModuleDiagnostics"];
             speculation?: components["schemas"]["InferenceGenerateSpeculationStatus"] | null;
             context?: components["schemas"]["InferenceContextDiagnostics"];
             /**
@@ -28170,7 +28247,7 @@ export interface components {
          * @description Model registry kind.
          * @enum {string}
          */
-        InferenceModelKind: "generator" | "embedder" | "reranker" | "chunker" | "classifier" | "rewriter" | "reader" | "transcriber" | "extractor";
+        InferenceModelKind: "generator" | "embedder" | "reranker" | "chunker" | "classifier" | "rewriter" | "reader" | "memory_module" | "transcriber" | "extractor";
         /**
          * @description Optional backend preference for model loading or request execution.
          *     `auto` keeps the node default behavior.

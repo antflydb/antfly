@@ -22,11 +22,6 @@ const quant_matmul = @import("quant_dispatch.zig");
 pub const OpKind = enum(u8) {
     small_batch_matmul,
     attention,
-    microkernel,
-};
-
-pub const MicrokernelKind = enum {
-    rms_norm,
 };
 
 pub const AttentionKind = enum {
@@ -106,12 +101,6 @@ pub const AttentionSpecialization = struct {
     output: OutputEncoding = .f32,
 };
 
-pub const MicrokernelSpecialization = struct {
-    kind: MicrokernelKind,
-    input: ActivationEncoding = .f32,
-    output: OutputEncoding = .f32,
-};
-
 /// Canonical, model-neutral semantic identity for an AOT specialization.
 /// Runtime dimensions and backend schedules deliberately live outside this
 /// union so the same operation can be compiled for several exact shapes and
@@ -119,7 +108,6 @@ pub const MicrokernelSpecialization = struct {
 pub const SpecializationSignature = union(OpKind) {
     small_batch_matmul: MatmulSpecialization,
     attention: AttentionSpecialization,
-    microkernel: MicrokernelSpecialization,
 
     pub fn opKind(self: SpecializationSignature) OpKind {
         return std.meta.activeTag(self);
@@ -141,7 +129,6 @@ pub const SpecializationSignature = union(OpKind) {
                 }
             },
             .attention => {},
-            .microkernel => {},
         }
     }
 
@@ -164,12 +151,6 @@ pub const SpecializationSignature = union(OpKind) {
                     lhs.query == rhs.query and
                     lhs.key == rhs.key and
                     lhs.value == rhs.value and
-                    lhs.output == rhs.output;
-            },
-            .microkernel => |lhs| blk: {
-                const rhs = b.microkernel;
-                break :blk lhs.kind == rhs.kind and
-                    lhs.input == rhs.input and
                     lhs.output == rhs.output;
             },
         };
@@ -280,13 +261,6 @@ pub const RuntimeConstraints = struct {
         };
     }
 
-    pub fn exactMicrokernel(rows: u32, input_dim: u32) RuntimeConstraints {
-        return .{
-            .rows = .exact(rows),
-            .input_dim = .exact(input_dim),
-        };
-    }
-
     pub fn validate(self: RuntimeConstraints) !void {
         inline for (comptime std.meta.fieldNames(RuntimeConstraints)) |reflected_name| {
             try @field(self, reflected_name).validate();
@@ -313,11 +287,6 @@ pub const RuntimeConstraints = struct {
                     self.kv_heads.exactValue() == null)
                 {
                     return error.InexactAttentionRuntimeConstraint;
-                }
-            },
-            .microkernel => {
-                if (self.rows.exactValue() == null or self.input_dim.exactValue() == null) {
-                    return error.InexactMicrokernelRuntimeConstraint;
                 }
             },
         }
@@ -361,11 +330,6 @@ pub fn specializationSignatureFingerprint(signature: SpecializationSignature) u6
             hashU8(&hasher, @backingInt(op.query));
             hashU8(&hasher, @backingInt(op.key));
             hashU8(&hasher, @backingInt(op.value));
-            hashU8(&hasher, @backingInt(op.output));
-        },
-        .microkernel => |op| {
-            hashU8(&hasher, @backingInt(op.kind));
-            hashU8(&hasher, @backingInt(op.input));
             hashU8(&hasher, @backingInt(op.output));
         },
     }

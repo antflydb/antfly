@@ -23,7 +23,6 @@
 # Usage:
 #   scripts/perf_watchdog_experiment.sh <experiment-id> <command...>
 # Example:
-#   ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1 \
 #   scripts/perf_watchdog_experiment.sh concurrent-phaseA \
 #     ./zig-out/bin/antfly-inference-dev generate <model> "prompt" --backend metal ...
 #

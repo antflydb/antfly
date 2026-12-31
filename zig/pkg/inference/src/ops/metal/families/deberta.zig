@@ -31,7 +31,6 @@ const MetalTensor = metal_compute_mod.MetalTensor;
 const expectMetalRepeatsStable = metal_compute_mod.expectMetalRepeatsStable;
 const fillSignedUnit = metal_compute_mod.fillSignedUnit;
 const getenvBool = metal_compute_mod.getenvBool;
-const glinerDebertaSuppressPlannedComputeBarriers = metal_compute_mod.glinerDebertaSuppressPlannedComputeBarriers;
 const multi_simdgroup_head_dim = metal_compute_mod.multi_simdgroup_head_dim;
 const multi_simdgroup_num_heads = metal_compute_mod.multi_simdgroup_num_heads;
 const multi_simdgroup_repeats = metal_compute_mod.multi_simdgroup_repeats;
@@ -51,11 +50,6 @@ const layerNormOp = MetalCompute.layerNormOp;
 const metal_runtime = MetalCompute.metal_runtime;
 const monotonicNowNs = MetalCompute.monotonicNowNs;
 const toBuf = MetalCompute.toBuf;
-
-fn enableDebertaFusedEmbeddings() bool {
-    if (getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS")) return false;
-    return true;
-}
 
 pub fn debertaRelativeIndexDeviceTensor(
     self: *MetalCompute,
@@ -303,7 +297,6 @@ pub fn debertaEmbeddingsOp(ctx: *anyopaque, request: *const ops.DebertaEmbedding
     defer {
         if (!success) self.timing_stats.metal_runtime_deberta_embeddings_fallbacks += 1;
     }
-    if (!enableDebertaFusedEmbeddings()) return null;
     if (request.total == 0 or request.hidden_size == 0) return null;
     if (request.input_ids.len != request.total or request.attention_mask.len != request.total) return null;
 
@@ -483,7 +476,7 @@ pub fn debertaEncoderLayerOp(
     const rows = try std.math.mul(usize, request.batch, request.seq_len);
     const runtime = self.provider_impl.raw_decode_runtime;
     var suppress_planned_barriers = false;
-    if (glinerDebertaSuppressPlannedComputeBarriers() and metal_runtime.hasActiveFrame(runtime)) {
+    if (metal_runtime.hasActiveFrame(runtime)) {
         metal_runtime.pushPlannedComputeBarrierSuppression(runtime) catch return null;
         suppress_planned_barriers = true;
     }
@@ -801,25 +794,6 @@ test "metal_compute: disentangled relative attention forward matches native at m
     try built_architectures.skipUnless(.deberta);
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-
-    try expectStableDebertaForward(std.testing.allocator);
-}
-
-test "metal_compute: legacy threadgroup disentangled relative attention matches native at multi-simdgroup threadgroup width" {
-    try built_architectures.skipUnless(.deberta);
-    if (!build_options.enable_metal) return error.SkipZigTest;
-    if (!@import("../../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
-
-    // The `_tg` forward kernel is the only one of the three whose partials[]
-    // reduction no default dispatch reaches: flash4 wins for every shape it
-    // supports and uses a separate bests[] slot. Forcing it here is what gates
-    // its barrier — without it the kernel is ~10% off native at this shape.
-    const env = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    if (env.setenv("ANTFLY_METAL_FORCE_DEBERTA_TG", "1", 1) != 0) return error.SkipZigTest;
-    defer _ = env.unsetenv("ANTFLY_METAL_FORCE_DEBERTA_TG");
 
     try expectStableDebertaForward(std.testing.allocator);
 }

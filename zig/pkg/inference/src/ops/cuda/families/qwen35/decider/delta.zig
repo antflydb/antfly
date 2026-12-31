@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const standalone_catalog = @import("../../../../../tile/cuda_standalone.zig");
+const standalone_image = @import("../../../embedded_module.zig").profile;
 const context = @import("../../../context.zig");
 const driver = @import("../../../driver.zig");
 pub const Params = extern struct {
@@ -78,11 +80,14 @@ pub const Module = struct {
         try ctx.makeCurrent();
         if (self.module == null) {
             var module: driver.CUmodule = null;
-            const image = @embedFile("delta.ptx") ++ "\x00";
+            const image = standalone_image(standalone_catalog.grouped_delta_chunk).image;
             try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&module, image.ptr, 0, null, null));
             errdefer _ = ctx.driver.fns.cuModuleUnload(module);
             var functions: [6]driver.CUfunction = @splat(null);
-            for (&functions, [_][:0]const u8{ "grouped_delta_prepare_f16_k128_chunk32_g2", "grouped_delta_scan_f16_k128_chunk32_g2", "grouped_delta_prepare_f16_k128_chunk32_g3", "grouped_delta_scan_f16_k128_chunk32_g3", "grouped_delta_fused_f16_k128_chunk16_g2", "grouped_delta_fused_f16_k128_chunk16_g3" }) |*fun, name|
+            for (&functions, blk: {
+                const e = standalone_catalog.grouped_delta_chunk_entries;
+                break :blk [_][:0]const u8{ e.prepare_g2, e.scan_g2, e.prepare_g3, e.scan_g3, e.fused_g2, e.fused_g3 };
+            }) |*fun, name|
                 try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(fun, module, name));
             self.module = module;
             self.functions = functions;

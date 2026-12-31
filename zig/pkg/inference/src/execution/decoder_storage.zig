@@ -73,14 +73,16 @@ pub fn checkpointPool(dtype: pool.KvDType, config: Config) pool.KvPoolConfig {
     return result;
 }
 
-pub const Route = enum { standard, metal_whole_model, cuda_device };
+/// `metal_device`: a Metal request outside the whole-model route (planned
+/// and eager steps). Its paged storage keeps a sliding layer's window ring
+/// whenever the request is ring eligible (`prepareChunkWindow`), as the
+/// whole-model route's does, so both budget the same split ring.
+pub const Route = enum { standard, metal_whole_model, metal_device, cuda_device };
 
-/// CUDA keeps only the window's rows of a sliding layer for a request that
-/// owns its KV alone and never reads or shares its history: no prompt cache,
-/// compaction, speculation or draft. The rows it keeps are exact, so sampled
-/// and grammar requests qualify.
-pub fn cudaWindowEnabled() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KV_WINDOW", true);
+/// The storage route of a request that is not on the compiled whole-model
+/// route or CUDA's device route.
+pub fn pagedRoute(backend: pool.BackendKind) Route {
+    return if (backend == .metal) .metal_device else .standard;
 }
 
 /// A model whose sliding layers sit beside global ones: the predicate the
@@ -93,7 +95,7 @@ pub fn cudaWindowConfig(config: Config) bool {
 /// history, zero when the model or the process setting rules it out.
 pub fn cudaWindowRows(config: Config) usize {
     if (comptime !@import("build_options").enable_cuda) return 0;
-    return if (cudaWindowConfig(config) and !slidingTrimForced() and cudaWindowEnabled()) @intCast(config.sliding_window) else 0;
+    return if (cudaWindowConfig(config)) @intCast(config.sliding_window) else 0;
 }
 
 /// Whether a request of `prompt_rows` and `output_rows` may replay its decode
@@ -121,12 +123,12 @@ pub fn cudaWindowEligible(config: Config, request: Request, dtype: pool.KvDType)
     if (comptime !@import("build_options").enable_cuda) return false;
     return dtype == .f16 and cudaWindowConfig(config) and
         !request.prompt_cache and !request.compaction and !request.speculationReadsHistory() and
-        !slidingTrimForced() and cudaWindowEnabled();
+        true;
 }
 
 /// Task policy supplies request eligibility; execution owns the physical choice.
 pub fn capacityPolicy(route: Route, split_ring_eligible: bool) CapacityPolicy {
-    return if (route == .metal_whole_model and split_ring_eligible) .split_swa_ring else .full_history;
+    return if ((route == .metal_whole_model or route == .metal_device) and split_ring_eligible) .split_swa_ring else .full_history;
 }
 
 pub fn lazyDeviceReservation(config: Config) bool {
@@ -162,6 +164,10 @@ test "decoder storage preserves physical geometry and metadata-only CUDA owners"
     try std.testing.expectEqual(CapacityPolicy.full_history, capacityPolicy(.standard, true));
     try std.testing.expectEqual(CapacityPolicy.full_history, capacityPolicy(.metal_whole_model, false));
     try std.testing.expectEqual(CapacityPolicy.split_swa_ring, capacityPolicy(.metal_whole_model, true));
+    try std.testing.expectEqual(CapacityPolicy.split_swa_ring, capacityPolicy(.metal_device, true));
+    try std.testing.expectEqual(CapacityPolicy.full_history, capacityPolicy(.metal_device, false));
+    try std.testing.expectEqual(Route.metal_device, pagedRoute(.metal));
+    try std.testing.expectEqual(Route.standard, pagedRoute(.native));
 }
 
 /// Task semantics supplied before choosing a physical cache layout. This
@@ -185,18 +191,45 @@ pub const Request = struct {
 };
 
 /// The KV pool a generation request decodes with: `poolPlan`, with the
-/// device KV the only copy where a Metal model takes the prepared media
-/// runtime (as the server's resident Metal pools: a host mirror would read
+/// device KV the only copy where a Metal model's planned or prepared route
+/// owns it (as the server's resident Metal pools: a host mirror would read
 /// rows a planned frame has not run yet, and a pipelined step writes one row
-/// past the host's block table). The CLI and the dev CLI both take it.
+/// past the host's block table), or where it decodes through planned steps
+/// (`decoder_routes.plannedDecodeRequested`). The CLI and the dev CLI both
+/// take it.
 pub fn generationPoolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config: *const Config) pool.KvPoolConfig {
-    var plan = poolPlan(backend, dtype, config, .{ .force_sliding_trim = slidingTrimForced() });
-    if (backend == .metal and @import("decoder_routes.zig").prefersPreparedMediaRuntime(config.*, dtype)) plan.store_cpu_bytes = false;
+    var plan = poolPlan(backend, dtype, config, .{ .force_sliding_trim = false });
+    const routes = @import("decoder_routes.zig");
+    if (backend == .metal and (routes.metalDeviceOnlyKv(config.*, dtype) or routes.plannedDecodeRequested(config.*))) plan.store_cpu_bytes = false;
     return plan;
 }
 
-pub fn slidingTrimForced() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_KV_SLIDING_TRIM", false);
+/// A model's prompt-cache storage, charged for the layers that hold KV: a
+/// layer that reads an earlier layer's KV (Gemma 4's shared tail) stores
+/// none.
+pub fn ensurePromptCacheStorage(cache: *PrefixCache, config: pool.KvPoolConfig, model: *const Config) !?@import("../runtime/kv/prompt_cache.zig").StorageEnsureResult {
+    var stored: usize = 0;
+    for (0..model.num_hidden_layers) |layer| {
+        if (!model.layerSharesKv(layer)) stored += 1;
+    }
+    cache.setDeviceKvLayers(@intCast(@min(stored, config.num_layers_packed)));
+    return cache.ensureStorage(config);
+}
+
+test "a Metal pool keeps no host KV mirror for a request that decodes through planned steps" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    const env = @import("../backends/metal_runtime.zig").TestEnvOverride;
+    const config = Config{ .family = .qwen3, .num_hidden_layers = 2, .num_attention_heads = 2, .num_key_value_heads = 1, .hidden_size = 64, .position_encoding = .rope };
+    {
+        const unset = try env.set("ANTFLY_GPT_PLAIN_KV", "0");
+        defer unset.restore();
+        try std.testing.expect(generationPoolPlan(.metal, .f16, &config).store_cpu_bytes);
+    }
+    const planned = try env.set("ANTFLY_GPT_PLAIN_KV", "1");
+    defer planned.restore();
+    try std.testing.expect(!generationPoolPlan(.metal, .f16, &config).store_cpu_bytes);
+    // Other backends keep their own policy.
+    try std.testing.expect(generationPoolPlan(.native, .f16, &config).store_cpu_bytes);
 }
 
 pub fn ringRequestEligible(request: Request, sampled_qualified: bool) bool {
@@ -220,7 +253,6 @@ pub fn splitRingRequestEligible(config: Config, request: Request, sampled_qualif
         (!sampled_or_grammar or config.num_local_experts == 0) and
         !@import("../architectures/gemma4_runtime.zig").wholeFramePrefillExplicitlyDisabled() and
         ringRequestEligible(request, sampled_qualified) and
-        !slidingTrimForced() and
         @import("../backends/metal_kv_storage.zig").MetalKvStorage.splitSwaKvRingEnabled();
 }
 
@@ -238,7 +270,6 @@ pub fn routeCapacityPolicy(route: Route, config: Config, request: Request, dtype
 
 test "a CUDA request that owns its KV alone keeps a sliding layer's window, whatever its sampling" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    if (slidingTrimForced() or !cudaWindowEnabled()) return error.SkipZigTest;
     const config = Config{
         .family = .gemma,
         .hidden_size = 1536,
@@ -479,8 +510,7 @@ pub fn validateSelectedTokenBudget(selected: bool, max_tokens: usize, protected:
 /// Cooperative metadata scopes require a shared prefix cache and a provider
 /// that can drain its current batch without replacing the execution owner.
 pub fn kvMetadataPhase(backend: *const ComputeBackend, has_prefix_cache: bool) @import("../ops/execution_scope.zig").Phase {
-    return if (has_prefix_cache and backend.execution_batch_drain != null and
-        @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KV_METADATA_SCOPE", true)) .metadata else .step;
+    return if (has_prefix_cache and backend.execution_batch_drain != null) .metadata else .step;
 }
 
 /// Borrowed request lifetime, not a new execution engine. The loaded runtime
@@ -576,19 +606,50 @@ fn prefixReusable(backend: *const ComputeBackend, binding: ?*const NativePrefixB
 
 /// Cache hits become state-owned only after seeding succeeds. The temporary hit
 /// is rolled back on cancellation or seed refusal, preserving the reusable entry.
+/// `ANTFLY_GEN_STAGE_DEBUG=1`: why a prompt-cache lookup or store did not happen.
+fn tracePrefix(comptime what: []const u8, args: anytype) void {
+    if (!@import("antfly_platform").env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) return;
+    std.debug.print("prompt_prefix " ++ what ++ "\n", args);
+}
+
+fn traceReusable(comptime op: []const u8, backend: *const ComputeBackend, binding: ?*const NativePrefixBinding, state: *const DecodeState, owner: *PrefixCache, request: PrefixRequest) void {
+    tracePrefix(op ++ " declined enabled={} keyed={} media={} speculation={} compaction={} compiled={} paged={} same_manager={} same_pool={} shared_storage={} storage_matches={} binding={}", .{
+        request.enabled,            request.namespace != null,                            request.has_media,
+        request.speculation,        request.compaction,                                   request.compiled,
+        state.isPaged(),            state.kv_manager == owner.managerPtr(),               state.pool_id == owner.pool_id,
+        owner.storagePtr() != null, prefixStorageMatches(backend, binding, state, owner), binding != null,
+    });
+}
+
 pub fn attachPromptPrefix(backend: *const ComputeBackend, binding: ?*NativePrefixBinding, state: *DecodeState, model: *const Config, cache: ?*PrefixCache, request: PrefixRequest, tokens: []const i64, control: ?Control) !usize {
     const owner = cache orelse return 0;
-    if (!prefixReusable(backend, binding, state, model, owner, request) or state.sequence_id != null) return 0;
+    if (!prefixReusable(backend, binding, state, model, owner, request)) {
+        traceReusable("attach", backend, binding, state, owner, request);
+        return 0;
+    }
+    if (state.sequence_id != null) {
+        tracePrefix("attach declined: the state already has a sequence", .{});
+        return 0;
+    }
     const page_size = owner.pageSize() orelse return 0;
-    if (page_size == 0 or tokens.len <= page_size) return 0;
+    if (page_size == 0 or tokens.len <= page_size) {
+        tracePrefix("attach declined: prompt {d} tokens, page {d}", .{ tokens.len, page_size });
+        return 0;
+    }
     if (binding) |native| if (owner.storagePtr() == null) {
-        if (native.phase != .fresh or state.total_tokens != 0 or !emptyNativeMetadata(native.metadata, owner)) return 0;
+        if (native.phase != .fresh or state.total_tokens != 0 or !emptyNativeMetadata(native.metadata, owner)) {
+            tracePrefix("attach declined: native binding phase={s} total={d}", .{ @tagName(native.phase), state.total_tokens });
+            return 0;
+        }
     };
     if (control) |active| try active.check();
     const hit = (owner.attachLongestPrefix(request.namespace.?, tokens, tokens.len - page_size) catch |err| {
         std.log.warn("prompt cache lookup failed; continuing without reuse: {s}", .{@errorName(err)});
         return 0;
-    }) orelse return 0;
+    }) orelse {
+        tracePrefix("attach miss: no stored prefix over {d} tokens", .{tokens.len});
+        return 0;
+    };
     var seeded = false;
     defer if (!seeded) owner.releaseAttachedPrefix(hit);
     if (control) |active| try active.check();
@@ -615,8 +676,15 @@ pub fn attachPromptPrefix(backend: *const ComputeBackend, binding: ?*NativePrefi
 /// semantics may prohibit sharing even when the storage would otherwise match.
 pub fn storePromptPrefix(backend: *const ComputeBackend, binding: ?*const NativePrefixBinding, state: *const DecodeState, cache: ?*PrefixCache, request: PrefixRequest, tokens: []const i64) void {
     const owner = cache orelse return;
-    if (!request.enabled or request.namespace == null or request.has_media or !prefixStorageMatches(backend, binding, state, owner)) return;
-    const sequence = state.sequence_id orelse return;
+    if (!request.enabled or request.namespace == null or request.has_media or !prefixStorageMatches(backend, binding, state, owner)) {
+        traceReusable("store", backend, binding, state, owner, request);
+        return;
+    }
+    const sequence = state.sequence_id orelse {
+        tracePrefix("store declined: no sequence", .{});
+        return;
+    };
+    tracePrefix("store {d} tokens", .{tokens.len});
     owner.storeFromSequence(request.namespace.?, tokens, sequence) catch |err| {
         std.log.warn("prompt cache store failed; continuing without insertion: {s}", .{@errorName(err)});
     };

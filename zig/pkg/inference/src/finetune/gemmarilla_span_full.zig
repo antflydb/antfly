@@ -77,9 +77,9 @@ const Forward = struct {
         defer cb.free(offsets);
         const combined = try cb.add(positions, offsets);
         defer cb.free(combined);
-        const states = try device.contextualize(self.a, head, x, combined, self.rows);
+        const states = try device.contextualize(cb, self.a, head, x, combined, self.rows);
         defer cb.free(states);
-        return device.classify(states, self.rows + 1, h);
+        return device.classify(cb, states, self.rows + 1, h);
     }
 };
 
@@ -261,7 +261,9 @@ fn checkForward(model: *Full, expected: *const span.Head, features: []const f32,
     const a = model.a;
     var device = try DeviceHead.init(a, cb, expected);
     defer device.deinit();
-    var served = try device.forward(a, expected, features, counts);
+    var cache = @import("../plan/root.zig").Cache.init(a, .{});
+    defer cache.deinit();
+    var served = try device.forward(&cache, a, expected, features, counts);
     defer served.deinit();
     var tape = try model.forward(features, counts);
     defer tape.deinit();

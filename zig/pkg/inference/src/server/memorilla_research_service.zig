@@ -26,6 +26,7 @@ const research = @import("../models/memorilla_research_runtime.zig");
 const encoder = @import("../pipelines/memorilla_encoder.zig");
 const memory_pipeline = @import("../pipelines/memorilla.zig");
 const token_features = @import("../pipelines/memorilla_token_features.zig");
+const plans = @import("../plan/root.zig");
 const copy = @import("../pipelines/memorilla_copy.zig");
 const decode = @import("../pipelines/memorilla_generation.zig");
 const generation = @import("../pipelines/generation.zig");
@@ -41,7 +42,7 @@ const PhysicalBudgetScope = if (@import("build_options").enable_cuda) @import(".
 };
 const A = std.mem.Allocator;
 
-pub const Profile = common.Profile;
+pub const ResolvedModule = common.ResolvedModule;
 pub const Paths = common.Paths;
 pub const Options = common.Options;
 pub const encoder_profile: qualified.Profile = .qwen3_encoder_lora_research_f32_v1;
@@ -56,6 +57,11 @@ pub const max_rows_per_document: usize = 128;
 /// Reader scratch per uploaded row: the rows themselves, their norm, two
 /// cross-attention key/value projections and headroom.
 pub const reader_scratch_per_row: usize = qualified.width * @sizeOf(f32) * 6;
+pub fn copyHostScratch(rows: usize) !usize {
+    // Normalization, transpose and planned input staging of [sources, width].
+    return mul(rows, 8 * research.copy_head_width * @sizeOf(f32));
+}
+
 /// Decoder-side transients for the copy/snap stages: source rows, the
 /// 16 x vocab score matrix and the completed memory rows.
 pub const decoder_copy_scratch_bytes: usize = 32 * 1024 * 1024;
@@ -167,7 +173,7 @@ pub const OwnedResult = struct {
 
 /// Validate before model admission. Only policy and
 /// shape; no model, reader or GPU state is consulted.
-pub fn validateInputs(profile: Profile, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
+pub fn validateInputs(profile: ResolvedModule, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
     try profile.validate();
     if (profile.reader_kind != .encoder_lora_research) return error.UnsupportedMemorillaProfile;
     if (question.len > common.max_document_bytes) return error.MemorillaTextLimitExceeded;
@@ -223,7 +229,7 @@ fn preflightQuestion(a: A, io: std.Io, manager: *manager_mod.ModelManager, selec
     return ids.len + 1;
 }
 
-pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control, options_in: Options) !OwnedResult {
+pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control, options_in: Options) !OwnedResult {
     var options = options_in;
     options.request_limits = request_limits;
     var result = try generateImpl(a, io, manager, profile, paths, question, documents, identity, max_new_tokens, limits, control, options);
@@ -286,6 +292,29 @@ pub const Snapped = struct {
 };
 
 pub fn copyAndSnap(a: A, owner: *research.Owner, decoder_cb: *const ops.ComputeBackend, config: gpt.Config, tokenizer: @import("inference_tokenizer").Tokenizer, memories: []const f32, copy_ids: []const u32, control: Control) !Snapped {
+    const Snap = struct {
+        a: A,
+        owner: *research.Owner,
+        config: gpt.Config,
+        tokenizer: @import("inference_tokenizer").Tokenizer,
+        memories: []const f32,
+        ids: []const u32,
+        control: Control,
+
+        pub fn run(self: @This(), cb: *const ops.ComputeBackend) !Snapped {
+            return copyAndSnapOps(self.a, self.owner, cb, self.config, self.tokenizer, self.memories, self.ids, self.control);
+        }
+        pub fn discard(_: @This(), result: Snapped) void {
+            var snapped = result;
+            snapped.deinit();
+        }
+    };
+    const ctx = Snap{ .a = a, .owner = owner, .config = config, .tokenizer = tokenizer, .memories = memories, .ids = copy_ids, .control = control };
+    const key = plans.key("memory-snap", &.{ config.vocab_size, config.hidden_size, copy_ids.len, @intFromBool(owner.table_norms == null) });
+    return try plans.runOnceUncaptured(a, decoder_cb.*, &owner.plan_cache, key, .hidden, Snap, ctx) orelse error.PlanUnsupportedOp;
+}
+
+fn copyAndSnapOps(a: A, owner: *research.Owner, decoder_cb: *const ops.ComputeBackend, config: gpt.Config, tokenizer: @import("inference_tokenizer").Tokenizer, memories: []const f32, copy_ids: []const u32, control: Control) !Snapped {
     const hidden = config.hidden_size;
     if (copy_ids.len == 0) return error.EmptyMemorillaCollection;
     const source_ids = try a.alloc(i32, copy_ids.len);
@@ -307,23 +336,13 @@ pub fn copyAndSnap(a: A, owner: *research.Owner, decoder_cb: *const ops.ComputeB
     };
     defer a.free(sources);
     try control.check();
-    var fwd = try copy.forward(a, &owner.copy_head, memories, slots, sources, copy_ids.len);
+    var fwd = try copy.forward(a, &owner.plan_cache, &owner.copy_head, memories, slots, sources, copy_ids.len);
     defer fwd.deinit();
     var runs = try copy.contiguousRunsForward(a, &fwd, memories, sources, copy.default_min_gate);
     defer runs.deinit();
-    const scores = blk: {
-        const output_ct = try decoder_cb.fromFloat32Shape(runs.output, &.{ @intCast(slots), @intCast(hidden) });
-        defer decoder_cb.free(output_ct);
-        const scores_ct = try decoder_cb.linearNoBias(output_ct, weight, slots, hidden, config.vocab_size);
-        defer decoder_cb.free(scores_ct);
-        break :blk try decoder_cb.toFloat32(scores_ct, a);
-    };
-    defer a.free(scores);
-    const output_norms = try copy.rowNorms(a, runs.output, slots, hidden);
-    defer a.free(output_norms);
     const cosines = try a.alloc(f32, slots);
     errdefer a.free(cosines);
-    const snapped = try copy.snapIdsWithCosines(a, scores, norms, output_norms, slots, config.vocab_size, cosines);
+    const snapped = try copy.snapRows(a, decoder_cb, weight, norms, runs.output, slots, hidden, cosines);
     defer a.free(snapped);
     const copy_spans = try a.dupe(copy.Span, runs.spans);
     errdefer a.free(copy_spans);
@@ -352,7 +371,7 @@ pub fn copyAndSnap(a: A, owner: *research.Owner, decoder_cb: *const ops.ComputeB
     return .{ .a = a, .completed_ids = completed_ids, .spans = completed.spans, .rows = rows, .copy_spans = copy_spans, .cosines = cosines };
 }
 
-fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
+fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
     try control.check();
     try validateInputs(profile, question, documents, identity, max_new_tokens);
     try common.validateRequestLimits(options.request_limits, documents.len, max_new_tokens);
@@ -387,7 +406,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     // row bound). Host scratch covers the two feature layers on the host.
     const max_rows = try mul(documents.len, max_rows_per_document);
     const reader_request = memory.AdmissionAmounts{
-        .host_scratch_bytes = try add(16 * 1024 * 1024, try mul(max_rows, qualified.width * @sizeOf(f32))),
+        .host_scratch_bytes = try add(try copyHostScratch(max_rows), try add(16 * 1024 * 1024, try mul(max_rows, qualified.width * @sizeOf(f32)))),
         .backend_scratch_bytes = try add(128 * 1024 * 1024, try mul(max_rows, reader_scratch_per_row)),
     };
     const copy_request = memory.AdmissionAmounts{ .backend_scratch_bytes = decoder_copy_scratch_bytes };
@@ -479,7 +498,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
             defer reader_backend.free(docs);
             const query = try reader_backend.fromFloat32Shape(features.features.query, &.{ 1, @intCast(qualified.width) });
             defer reader_backend.free(query);
-            const memories_ct = try memory_pipeline.forward(&reader_backend, backing, reader.bundle.config, .{ .documents = docs, .question = query, .padding_mask = mask, .batch = 1, .num_documents = rows, .max_document_rows = max_rows }, null);
+            const memories_ct = try memory_pipeline.read(&reader.plan_cache, &reader_backend, backing, reader.bundle.config, .{ .documents = docs, .question = query, .padding_mask = mask, .batch = 1, .num_documents = rows, .max_document_rows = max_rows });
             defer reader_backend.free(memories_ct);
             break :blk2 try reader_backend.toFloat32(memories_ct, backing);
         };
@@ -551,7 +570,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
 }
 
 test "Memorilla research validation rejects kind identity bounds and texts before models" {
-    const released = Profile{ .name = "stage3", .encoder = "encoder", .decoder = "decoder", .memory_module_path = "reader" };
+    const released = ResolvedModule{ .encoder = "encoder", .decoder = "decoder", .memory_module_path = "reader" };
     var p = released;
     p.reader_kind = .encoder_lora_research;
     const identity = qualified.executionIdentity(encoder_profile);
