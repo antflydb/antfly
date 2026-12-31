@@ -14798,6 +14798,13 @@ fn sandwichTowerForward(cb: *const ComputeBackend, allocator: std.mem.Allocator,
     return cb.linearNoBias(normed, projection, tokens, cfg.vision_hidden, cfg.text_hidden);
 }
 
+/// The process-wide tower and audio plan caches' heap: a plan allocates a
+/// handle and a node record per entry, which the page allocator made a
+/// system call each.
+fn planAllocator() std.mem.Allocator {
+    return if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+}
+
 /// Plans of the sandwich tower, one per image shape, kept between requests.
 var sandwich_tower_plans: ?plan_mod.Cache = null;
 var sandwich_tower_plans_lock: std.atomic.Mutex = .unlocked;
@@ -14805,7 +14812,7 @@ var sandwich_tower_plans_lock: std.atomic.Mutex = .unlocked;
 fn sandwichTowerPlans() *plan_mod.Cache {
     platform.sync.lockYielding(&sandwich_tower_plans_lock);
     defer sandwich_tower_plans_lock.unlock();
-    if (sandwich_tower_plans == null) sandwich_tower_plans = .init(std.heap.page_allocator, .fromEnv());
+    if (sandwich_tower_plans == null) sandwich_tower_plans = .init(planAllocator(), .fromEnv());
     return &sandwich_tower_plans.?;
 }
 
@@ -14814,7 +14821,10 @@ fn sandwichTowerPlans() *plan_mod.Cache {
 fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     defer cb.free(positioned);
     const input: SandwichTowerInput = .{ .positioned = positioned, .geometry = geometry, .batch = batch };
-    // Native runs the ops eagerly, one layer's converted weights at a time.
+    // Native runs the ops eagerly, one layer's converted weights at a time:
+    // planned it was 2.0 against 1.9 s for a 280-token E2B image on an M4 Max
+    // CPU, the same tokens (plan-execution.md, "Gemma 4 E2B and E4B on
+    // native plans").
     const planned = plan_mod.requested() and cb.kind() != .native;
     var weights = try SandwichTowerWeights.load(store, allocator, cfg, planned);
     defer weights.deinit(cb, allocator);
@@ -14899,7 +14909,7 @@ var audio_layer_plans_lock: std.atomic.Mutex = .unlocked;
 fn audioLayerPlans() *plan_mod.Cache {
     platform.sync.lockYielding(&audio_layer_plans_lock);
     defer audio_layer_plans_lock.unlock();
-    if (audio_layer_plans == null) audio_layer_plans = .init(std.heap.page_allocator, .fromEnv());
+    if (audio_layer_plans == null) audio_layer_plans = .init(planAllocator(), .fromEnv());
     return &audio_layer_plans.?;
 }
 
@@ -14928,7 +14938,7 @@ fn audioOutputProjection(cb: *const ComputeBackend, allocator: std.mem.Allocator
 }
 
 /// The audio encoder's layers (`runAudioLayers`) and output projection
-/// through a plan over `cb`, or eagerly on native. The caller keeps `hidden`.
+/// through a plan over `cb`. The caller keeps `hidden`.
 fn plannedAudioEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, inputs: *AudioLayerInputs, segments: []const usize, rows: usize) !CT {
     const Forward = struct {
         store: *ProjectorWeights,
@@ -14946,7 +14956,7 @@ fn plannedAudioEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
         }
     };
     const forward = Forward{ .store = store, .allocator = allocator, .cfg = cfg, .hidden = hidden, .inputs = inputs, .segments = segments, .rows = rows };
-    if (cb.kind() == .native or !plan_mod.requested()) return forward.run(cb);
+    if (!plan_mod.requested()) return forward.run(cb);
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
     // Its rows and the request's weight handles are new tensors each
