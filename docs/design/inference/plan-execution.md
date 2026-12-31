@@ -21712,6 +21712,15 @@ E4B planned steps at 55 tokens: 19.9 against 16.9 tok/s, same ids.
 Peak RSS of our E2B runs: 8.0 GiB at 55 tokens, 8.7 at 1k, 10.6 at 4k,
 13.8 at 16k (llama-server not measured).
 
+Media (E2B, three interleaved rounds, last of four passes, `multimodal_prepare`
+ms, same token ids in every arm): the Gemma 4 audio encoder planned on native
+478 to 494 against 483 to 493 eager for a 10 s clip, so it now runs through
+its plan on native as on Metal; the vision tower planned 1,954 to 2,038
+against 1,884 to 2,080 eager for the 280-token invoice image (40 MB more
+RSS), so native keeps the eager tower. Image prompts take the planned prompt
+chunks with the same token ids and time as the eager chunks (874 to 884
+against 876 to 892 ms prefill).
+
 ### Not done
 
 - Native is 3.6 to 5.1x behind llama.cpp's CPU decode and 4 to 16x behind
