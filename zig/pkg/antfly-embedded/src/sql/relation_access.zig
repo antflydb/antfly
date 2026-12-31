@@ -1105,6 +1105,8 @@ test "SQL relation access authorizes each alias before projecting live managed f
         .{ .sql = "WITH cached AS MATERIALIZED (SELECT octet_length(notes) AS n FROM reports WHERE visits=3) SELECT sum(n),count(*) FROM (SELECT n FROM cached UNION ALL SELECT n FROM cached) d", .grants = &.{1} },
         .{ .sql = "SELECT r.visits,(SELECT max(balance) FROM reports) FROM reports r", .grants = &.{ 0, 2 } },
         .{ .sql = "SELECT EXISTS(SELECT 1 FROM reports WHERE balance>0) FROM reports r", .grants = &.{ 0, 2 } },
+        .{ .sql = "SELECT q.* FROM (SELECT a.visits,EXISTS(SELECT 1 FROM reports b WHERE b.visits=a.balance) AS present FROM reports a) q", .grants = &.{ 2, 0 }, .public_star = true },
+        .{ .sql = "SELECT q.* FROM (SELECT a.visits,coalesce(b.visits,0) AS matched FROM reports a LEFT JOIN reports b ON a.balance=b.visits) q", .grants = &.{ 2, 0 }, .public_star = true },
         // Scalar membership binds a distinct-value scan and a second
         // count/non-null summary. Each reads the private balance column.
         .{ .sql = "SELECT visits FROM reports WHERE visits IN (SELECT balance FROM reports)", .grants = &.{ 0, 2, 2 } },
@@ -1459,6 +1461,45 @@ test "SQL relation access retains managed input provenance across expression and
             .sql = "SELECT a.visits,b.visits FROM records a JOIN records b ON a.balance=b.balance",
             .outputs = &.{ 0, 0 },
             .rows = 3,
+        },
+        .{
+            // The probe can be the only protected input. The generated
+            // match count is public until the outer join can replace it by NULL.
+            .sql = "SELECT a.visits,EXISTS(SELECT 1 FROM records b WHERE b.visits=a.balance) FROM records a",
+            .outputs = &.{ 0, 1 },
+            .rows = 1,
+        },
+        .{
+            .sql = "SELECT a.visits,(SELECT count(*) FROM records b WHERE b.visits=a.balance) FROM records a",
+            .outputs = &.{ 0, 1 },
+            .rows = 1,
+        },
+        .{
+            .sql = "SELECT a.visits,b.visits FROM records a LEFT JOIN records b ON a.balance=b.balance",
+            .outputs = &.{ 0, 3 },
+            .rows = 3,
+        },
+        .{
+            .sql = "SELECT a.visits,b.visits FROM records a RIGHT JOIN records b ON a.balance=b.balance",
+            .outputs = &.{ 3, 0 },
+            .rows = 3,
+        },
+        .{
+            .sql = "SELECT a.visits,b.visits FROM records a FULL JOIN records b ON a.balance=b.balance",
+            .outputs = &.{ 3, 3 },
+            .rows = 3,
+        },
+        .{
+            .sql = "SELECT visits,a.visits,b.visits FROM records a LEFT JOIN records b USING (visits,balance)",
+            .outputs = &.{ 0, 0, 3 },
+            .rows = 3,
+        },
+        .{
+            // A public equality still exposes protected row selection
+            // performed inside the optional input.
+            .sql = "SELECT a.visits,b.visits IS NULL FROM records a LEFT JOIN (SELECT visits FROM records WHERE balance>0) b ON a.visits=b.visits",
+            .outputs = &.{ 0, 2 },
+            .rows = 2,
         },
     }) |case| {
         errdefer std.debug.print("failed SQL {s}\n", .{case.sql});

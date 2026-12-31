@@ -134,6 +134,7 @@ AUTHORIZATION_TESTS = (
     "SQL relation access keeps only live ordered projections and every private sort input",
     "SQL relation access resolves protected grouping keys before authorizing aggregate consumers",
     "SQL relation access retains managed input provenance across expression and operator boundaries",
+    "managed read resource requirements follow nested producers and reset at every bind",
     "SQL relation access narrows a nullable managed leaf from a preserved mixed join",
     "SQL managed hash join skips decryption on public misses without exporting build keys",
     "SQL managed hash join weighs physical bounds, private frames and authenticated spill",

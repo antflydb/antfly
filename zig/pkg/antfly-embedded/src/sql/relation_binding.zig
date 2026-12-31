@@ -43,6 +43,9 @@ pub const Column = struct {
     /// the output name, never the underlying grant dependencies. A star
     /// expands only public values. Explicit references remain legal.
     private_sources: u64 = 0,
+    /// A public outer-join field stays in its original table's star. Its
+    /// possible NULL still depends on the protected inputs to the match.
+    private_match: u64 = 0,
     /// Original USING keys remain available to qualified names and stars.
     unqualified_visible: bool = true,
     read_type_guard: bool = false,
@@ -55,6 +58,10 @@ pub const Column = struct {
     outer_dependencies: u32 = 0,
     /// Diagnostic-only source domain, never a forwarded raw grouping row.
     grouped_scope: ?*const []const Column = null,
+
+    fn observedSources(self: *const Column) u64 {
+        return self.private_sources | self.private_match;
+    }
 };
 
 /// Lowering passes resolve against the complete authorized lexical domain
@@ -135,10 +142,8 @@ pub const Node = struct {
         left: *const Node,
         right: *const Node,
 
-        // INTERSECT ALL and EXCEPT ALL compare entire rows to compute
-        // multiplicity. Only UNION ALL can discard an unused output.
         pub fn comparesRows(self: Set) bool {
-            return self.kind != .@"union" or !self.all;
+            return self.kind.comparesRows(self.all);
         }
     };
 
@@ -1075,7 +1080,7 @@ const Builder = struct {
         // private fields by looking at its generated column names.
         if (operation == .query and (result.private_rows != 0 or privateColumns(columns) != 0)) {
             const outputs = try self.alloc.alloc(u64, columns.len);
-            for (outputs, columns) |*mask, column| mask.* = column.private_sources;
+            for (outputs, columns) |*mask, column| mask.* = column.observedSources();
             const protection: ProjectionProtection = .{ .rows = result.private_rows, .outputs = outputs };
             result.operation.query.binding.private_inputs = try protection.retain(self.alloc);
         }
@@ -1648,7 +1653,7 @@ const Builder = struct {
                         if (column.type != other.type or scalar.columnElementType(column.type, column.element_type) != scalar.columnElementType(other.type, other.element_type)) return error.SqlTypeMismatch;
                         column.element_type = scalar.columnElementType(column.type, column.element_type);
                     }
-                    column.private_sources |= other.private_sources;
+                    column.private_sources |= other.observedSources();
                     column.nullable = column.nullable or other.nullable;
                     column.untyped_null = column.untyped_null and other.untyped_null;
                 }
@@ -1701,12 +1706,12 @@ const Builder = struct {
                     if (!scalar.NumericModifier.eql(column.numeric_modifier, other.numeric_modifier)) column.numeric_modifier = null;
                 }
                 column.internal = try self.internal();
-                column.private_sources |= other.private_sources;
+                column.private_sources |= other.observedSources();
                 column.read_type_guard = column.read_type_guard or other.read_type_guard;
                 column.nullable = column.nullable or other.nullable;
                 column.untyped_null = column.untyped_null and other.untyped_null;
             }
-            if (!set.all or set.kind != .@"union") for (columns) |column| if (column.type == .void) return error.SqlUndefinedFunction;
+            if (set.kind.comparesRows(set.all)) for (columns) |column| if (column.type == .void) return error.SqlUndefinedFunction;
             return self.node(columns, .{ .set = .{ .kind = set.kind, .all = set.all, .left = left, .right = right } });
         }
         if (statement.source) |relation_node| return self.relation(relation_node, ctes, depth + 1);
@@ -2386,11 +2391,9 @@ const Builder = struct {
                 if (join.single_row) {
                     if (!lateral or join.kind != .left or apply_id == null or join.condition != null or join.membership != null) return error.InvalidSqlBackendResponse;
                     if (!self.shape_only) @constCast(result).operation.apply.single_row = true;
-                    demand_sources |= right.private_rows;
                 }
                 // Guarded Apply exposes a NULL when the producer was not
-                // demanded. A scalar lookup also exposes the missing-row
-                // case, even when its selected field is itself public.
+                // demanded, independently of the join's match predicate.
                 if (demand_sources != 0) for (@constCast(result.columns[left.columns.len..])) |*column| {
                     column.private_sources |= demand_sources;
                 };
@@ -2461,11 +2464,14 @@ const Builder = struct {
             column.* = .{ .name = name, .internal = try self.internal(), .qualifier = alias orelse "", .type = output.kind orelse .string, .element_type = output.element_type, .numeric_modifier = output.numeric_modifier, .enum_view = output.enum_view, .domain_view = scalar.domainViewOf(output), .temporal_kind = output.temporal_kind, .nullable = true, .origin = if (self.shape_only) symbolic else null };
             projection.* = .{ .expression = expression_, .alias = column.internal };
         }
-        for (source.columns, columns[names.len..], projections[names.len..]) |input, *column, *projection| {
+        for (source.columns, columns[names.len..], projections[names.len..], 0..) |input, *column, *projection, ordinal| {
             column.* = input;
             for (names, 0..) |name, i| if (std.mem.eql(u8, input.name, name)) {
-                // A merged key can return either side on an outer join.
-                if (input.unqualified_visible) columns[i].private_sources |= input.private_sources;
+                // USING coalesces the original keys. A missing match can
+                // make a qualified key NULL, but a different protected join
+                // key must not hide a public coalesced value.
+                const key = if (ordinal < left.columns.len) left.columns[ordinal] else right.columns[ordinal - left.columns.len];
+                if (input.unqualified_visible) columns[i].private_sources |= key.observedSources();
                 column.unqualified_visible = false;
                 break;
             };
@@ -2507,7 +2513,7 @@ const Builder = struct {
         columns[left.columns.len].private_sources = right.private_rows;
         for (probes, right.columns, 0..) |probe, right_column, index| {
             const left_expression = try self.expression(left.columns, probe, &.{});
-            columns[left.columns.len].private_sources |= right_column.private_sources | try Inputs.expressionSources(&provenance, left_expression);
+            columns[left.columns.len].private_sources |= right_column.observedSources() | try Inputs.expressionSources(&provenance, left_expression);
             const right_expression = try self.scalarNode(.{ .column = right_column.internal });
             if (self.shape_only) {
                 const comparison = try self.scalarNode(.{ .binary = .{ .op = .eq, .left = try self.inferenceExpression(left_expression, left.columns), .right = right_column.origin orelse return error.InvalidSqlBackendResponse } });
@@ -2533,6 +2539,11 @@ const Builder = struct {
         return self.nodeWithRows(columns, if (self.shape_only) .singleton else .{ .join = .{ .kind = .left, .left = left, .right = right, .condition = null, .left_keys = left_programs, .right_keys = right_programs, .membership = .{ .correlations = correlations } } }, left.private_rows);
     }
 
+    fn inheritMatch(columns: []Column, sources: u64) void {
+        if (sources == 0) return;
+        for (columns) |*column| column.private_match |= sources;
+    }
+
     fn joinNode(self: *Builder, left: *const Node, right: *const Node, kind: ast.JoinKind, expression_: ?*const ast.Scalar, apply_id: ?usize) !*const Node {
         const columns = try self.joinColumns(left, right, kind);
         const private_rows: u64 = if (expression_) |condition| condition_inputs: {
@@ -2540,6 +2551,11 @@ const Builder = struct {
             defer domain.deinit(self.alloc);
             break :condition_inputs try Inputs.expressionSources(&domain, condition);
         } else 0;
+        // NULL extension exposes whether a match existed, including for
+        // correlated EXISTS and scalar lookups lowered to a left join.
+        // Keep public identities on the preserved side independent.
+        if (kind == .right or kind == .full) inheritMatch(columns[0..left.columns.len], private_rows | left.private_rows);
+        if (kind == .left or kind == .full) inheritMatch(columns[left.columns.len..], private_rows | right.private_rows);
         if (self.shape_only) {
             if (expression_) |condition| try self.constraints.append(self.alloc, .{ .expression = try self.inferenceExpression(condition, columns), .expected = .boolean });
             return self.nodeWithRows(columns, .singleton, left.private_rows | right.private_rows | private_rows);
@@ -2712,14 +2728,15 @@ fn privateDomain(a: Allocator, columns: []const Column) !std.StringHashMapUnmana
     var domain: std.StringHashMapUnmanaged(u64) = .empty;
     errdefer domain.deinit(a);
     for (columns) |column| {
-        if (column.private_sources != 0) try domain.put(a, column.internal, column.private_sources);
+        const sources = column.observedSources();
+        if (sources != 0) try domain.put(a, column.internal, sources);
     }
     return domain;
 }
 
 fn privateColumns(columns: []const Column) u64 {
     var mask: u64 = 0;
-    for (columns) |column| mask |= column.private_sources;
+    for (columns) |column| mask |= column.observedSources();
     return mask;
 }
 

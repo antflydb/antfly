@@ -43,7 +43,7 @@ pub const ReadWork = struct {
     fn frame(self: *ReadWork, select: *const local.sql_ast.Select) void {
         if (select.group_by.len != 0 or select.distinct != null) self.retained_keys = true;
         if (select.set_operation) |op| {
-            if (!op.all) self.retained_keys = true;
+            if (op.kind.comparesRows(op.all)) self.retained_keys = true;
         }
         if (self.retained_keys or select.having != null or select.order_by.len != 0 or
             select.count_all or select.set_operation != null) self.buffers = true;
@@ -285,6 +285,14 @@ const ScalarInputs = struct {
                     std.mem.startsWith(u8, call.name, "$any_") or std.mem.startsWith(u8, call.name, "$all_")))
                     return error.Forbidden;
                 try visit(inputs, call.args[0], allow_aggregate, depth - 1);
+            }
+            // Admission precedes lowering. Membership and quantified reads
+            // can build distinct keys even without an explicit GROUP BY.
+            // A predicate can also become a correlated summary's group key.
+            if (!scalar or query.predicate != null) {
+                if (inputs) |binding| if (binding.work) |work| {
+                    work.retained_keys = true;
+                };
             }
             if (!readFrame(query, depth - 1, false, inputs)) return error.Forbidden;
             return;
@@ -547,6 +555,7 @@ fn directJoin(inputs: ?ScalarInputs, source: *const local.sql_ast.Relation, dept
         .join => |join| {
             if (inputs) |tracking| if (tracking.work) |work| {
                 work.joins = true;
+                if (join.membership != null) work.retained_keys = true;
             };
             if (!directJoin(inputs, join.left, depth - 1) or !directJoin(inputs, join.right, depth - 1)) return false;
             if (join.demand) |guard| ScalarInputs.visit(inputs, guard, false, depth) catch return false;
@@ -2084,9 +2093,20 @@ test "managed read resource requirements follow nested producers and reset at ev
         "SELECT count(*) FROM (SELECT DISTINCT payload FROM records) d",
         "SELECT (SELECT count(DISTINCT tag) FROM labels) FROM records",
         "SELECT _id FROM records WHERE _id IN (SELECT tag FROM labels GROUP BY tag)",
+        "SELECT _id FROM records WHERE _id IN (SELECT tag FROM labels)",
+        "SELECT _id = ANY (SELECT tag FROM labels) FROM records",
+        "SELECT EXISTS(SELECT 1 FROM labels l WHERE l.tag=r.payload) FROM records r",
+        "SELECT (SELECT count(*) FROM labels l WHERE l.tag=r.payload) FROM records r",
         "SELECT _id FROM records UNION SELECT tag FROM labels",
+        "SELECT payload FROM records INTERSECT SELECT tag FROM labels",
+        "SELECT payload FROM records EXCEPT SELECT tag FROM labels",
+        "SELECT payload FROM records INTERSECT ALL SELECT tag FROM labels",
+        "SELECT payload FROM records EXCEPT ALL SELECT tag FROM labels",
+        "SELECT count(*) FROM (SELECT payload FROM records INTERSECT ALL SELECT tag FROM labels) matched",
+        "WITH hidden AS MATERIALIZED (SELECT _id,payload FROM records EXCEPT ALL SELECT _id,tag FROM labels) SELECT _id FROM hidden",
         "SELECT length(string_agg(tag, ',' ORDER BY _id)) FROM labels",
     }) |sql| {
+        errdefer std.debug.print("failed SQL {s}\n", .{sql});
         var compiled = try local.sql_compiler.compile(t.allocator, sql, .{});
         defer compiled.deinit();
         try t.expect(configureRead(&adapter, compiled.statement));
@@ -2094,6 +2114,19 @@ test "managed read resource requirements follow nested producers and reset at ev
         try t.expect(!requiresInMemoryRead(&adapter));
         configureMaterializedRead(&adapter, compiled.statement);
         try t.expect(adapter.managed_read.work.retained_keys);
+    }
+    for ([_][]const u8{
+        "SELECT payload FROM records UNION ALL SELECT tag FROM labels",
+        "SELECT count(*) FROM (SELECT payload FROM records UNION ALL SELECT tag FROM labels) combined",
+        "SELECT (SELECT max(length(tag)) FROM labels) FROM records",
+    }) |sql| {
+        errdefer std.debug.print("failed SQL {s}\n", .{sql});
+        var compiled = try local.sql_compiler.compile(t.allocator, sql, .{});
+        defer compiled.deinit();
+        try t.expect(configureRead(&adapter, compiled.statement));
+        try t.expect(!adapter.managed_read.work.retained_keys);
+        configureMaterializedRead(&adapter, compiled.statement);
+        try t.expect(adapter.managed_read.bind_inputs and !adapter.managed_read.work.retained_keys);
     }
     var joined = try local.sql_compiler.compile(t.allocator, "WITH q AS (SELECT r._id FROM records r JOIN labels l ON r.payload = l.tag) SELECT * FROM q", .{});
     defer joined.deinit();
