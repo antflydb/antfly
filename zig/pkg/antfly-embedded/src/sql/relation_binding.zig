@@ -1068,31 +1068,35 @@ const Builder = struct {
         self.nodes += 1;
         if (self.nodes > self.node_limit) return error.SqlProgramLimitExceeded;
         const result = try self.alloc.create(Node);
-        const inherited: u64 = switch (operation) {
-            .scan, .singleton, .statement_cte, .recursive_ref, .outer_ref, .literal_rows, .prepared_rows => 0,
-            .materialized_ref => |producer| producer.private_rows,
-            .query => |query| query.source.private_rows,
-            .join => |join| join.left.private_rows | if (join.membership == null) join.right.private_rows else 0,
-            .apply => |apply| apply.left.private_rows | apply.right.private_rows,
-            .recursive => |part| part.seed.private_rows | part.step.private_rows | if (part.all) 0 else privateColumns(columns),
-            .unnest => |part| part.source.private_rows | privateColumns(columns),
-            .set => |part| part.left.private_rows | part.right.private_rows | if (part.comparesRows()) privateColumns(columns) else 0,
+        const Inherited = struct { private_rows: u64, selection_order: bool = false };
+        const inherited: Inherited = switch (operation) {
+            .scan, .singleton, .statement_cte, .recursive_ref, .outer_ref, .literal_rows, .prepared_rows => .{ .private_rows = 0 },
+            .materialized_ref => |producer| .{ .private_rows = producer.private_rows },
+            .query => |query| .{
+                .private_rows = query.source.private_rows,
+                .selection_order = query.preserve_scope and query.statement.order_by.len != 0,
+            },
+            .join => |join| .{
+                .private_rows = join.left.private_rows | if (join.membership == null) join.right.private_rows else 0,
+                .selection_order = join.left.selection_order,
+            },
+            .apply => |apply| .{
+                .private_rows = apply.left.private_rows | apply.right.private_rows,
+                .selection_order = apply.left.selection_order,
+            },
+            .recursive => |part| .{ .private_rows = part.seed.private_rows | part.step.private_rows | if (part.all) 0 else privateColumns(columns) },
+            .unnest => |part| .{ .private_rows = part.source.private_rows | privateColumns(columns) },
+            .set => |part| .{ .private_rows = part.left.private_rows | part.right.private_rows | if (part.comparesRows()) privateColumns(columns) else 0 },
             .values => |arms| blk: {
                 var mask: u64 = 0;
                 for (arms) |arm| mask |= arm.private_rows;
-                break :blk mask;
+                break :blk .{ .private_rows = mask };
             },
-        };
-        const selection_order = switch (operation) {
-            .query => |query| query.preserve_scope and query.statement.order_by.len != 0,
-            .apply => |apply| apply.left.selection_order,
-            .join => |join| join.left.selection_order,
-            else => false,
         };
         result.* = .{
             .columns = columns,
-            .private_rows = inherited | row_inputs,
-            .selection_order = selection_order,
+            .private_rows = inherited.private_rows | row_inputs,
+            .selection_order = inherited.selection_order,
             .operation = operation,
             .replay_policy = replayPolicy(operation),
         };
