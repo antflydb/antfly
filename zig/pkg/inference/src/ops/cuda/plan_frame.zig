@@ -74,6 +74,10 @@ const rope_words = 8;
 /// Words of one lane of a batched step (`PlanStep.lanes`): its own plain
 /// and rotary words, lane after lane.
 const lane_words = 2 * rope_words;
+/// Where a multi-row step (a prompt chunk's) keeps the words of its last
+/// row, as a one-row step's words read: the last lane's place, which only
+/// a batched step of decode rows uses.
+const last_row_words = (ops.ComputeBackend.max_step_lanes - 1) * lane_words;
 const max_relaunchable = 64;
 /// Moved inputs of one frame are staged together up to the larger of this
 /// and a quarter of the planned arena; beyond that they are read in place
@@ -661,8 +665,17 @@ pub fn stepWriteScalars(self: *CudaCompute, total_tokens: usize, suffix_tokens: 
 /// launch then passes one key at position 0.
 pub fn stepAttentionScalars(self: *CudaCompute, kv_tokens: usize, total_tokens: usize) ?buffer_mod.DeviceBuffer {
     const bank = stepBank(self) orelse return null;
-    const length = currentStep(self).?.length;
-    if (kv_tokens == length and total_tokens == length) return bank;
+    const step = currentStep(self).?;
+    const length = step.length;
+    if (kv_tokens == length and total_tokens == length) {
+        // The kernels read the query's row from the words' position, which
+        // is the step's own row only in a one-row step. A prompt chunk's
+        // last-row attention (a shared-KV layer's) reads the last-row words
+        // instead; with the chunk's first row there it attended from the
+        // wrong row.
+        if (step.position + 1 == length) return bank;
+        if (step.lane_count == 0) return bank.borrowRange(last_row_words * @sizeOf(u32), lane_words * @sizeOf(u32)) catch null;
+    }
     breakStepFor(self, "attention length");
     return null;
 }
@@ -753,6 +766,7 @@ fn uploadStep(self: *CudaCompute, step: ops.ComputeBackend.PlanStep) !void {
     state.step_words = @splat(0);
     state.step_words[0..5].* = .{ position, position, length, length, 0 };
     state.step_words[rope_words..][0..5].* = .{ rope, rope, length, length, 0 };
+    if (step.lane_count == 0 and length > position + 1) state.step_words[last_row_words..][0..5].* = .{ length - 1, length - 1, length, length, 0 };
     for (step.lanes[0..step.lane_count], 0..) |lane, index| {
         const lane_position = std.math.cast(u32, lane.position) orelse return error.InvalidCudaState;
         const lane_length = std.math.cast(u32, lane.length) orelse return error.InvalidCudaState;

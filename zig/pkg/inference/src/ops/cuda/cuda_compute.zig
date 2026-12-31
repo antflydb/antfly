@@ -16307,6 +16307,18 @@ test "CUDA plan rehearsal gives an unframed segment the step words and reserved 
     try std.testing.expect(plan_frame_mod.stepWriteScalars(&compute, 9, 1) != null);
     // Another length takes no step words, as in the frame.
     try std.testing.expectEqual(@as(?buffer_mod.DeviceBuffer, null), plan_frame_mod.stepAttentionScalars(&compute, 5, 9));
+    // A prompt chunk's step (rows 4 to 8 of 9) gives its last-row attention
+    // the last row's words, not the chunk's first row's.
+    try plan_frame_mod.rehearse(ctx, null);
+    try plan_frame_mod.rehearse(ctx, .{ .position = 4, .length = 9 });
+    const last_row = plan_frame_mod.stepAttentionScalars(&compute, 9, 9) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(last_row.ptr != bank.ptr);
+    var last_words: [5]u32 = undefined;
+    try compute.ctx.synchronize();
+    try last_row.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&last_words));
+    try std.testing.expectEqualSlices(u32, &.{ 8, 8, 9, 9, 0 }, &last_words);
+    try plan_frame_mod.rehearse(ctx, null);
+    try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = 9 });
     var words: [5]u32 = undefined;
     try compute.ctx.synchronize();
     try bank.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&words));
@@ -16339,7 +16351,7 @@ test "CUDA plan rehearsal gives an unframed segment the step words and reserved 
     try lane1.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&lane_words));
     try std.testing.expectEqualSlices(u32, &.{ 30, 30, 31, 31, 0, 14 }, &lane_words);
     try plan_frame_mod.rehearse(ctx, null);
-    try std.testing.expectEqual(@as(u64, 3), compute.plan_frame.stats.rehearsed);
+    try std.testing.expectEqual(@as(u64, 5), compute.plan_frame.stats.rehearsed);
 }
 
 test "a CUDA plan frame result that views a tensor of the frame, as its last reference, is made again over that tensor's place" {
