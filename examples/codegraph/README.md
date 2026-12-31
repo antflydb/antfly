@@ -75,22 +75,22 @@ The graph helped most on call-chain and impact questions (−37% to −51% token
 
 ## Cypher
 
-Cypher queries must start from a small set of nodes. Anchor on a document key, or seed from the name index:
+`load.py` creates the table in relational storage mode with relational indexes on `name`, `qual` and `path`. Cypher serves property predicates on those columns from the index:
 
 ```cypher
-MATCH (a:Node)-[:CALLS*1..3]->(b:Node)
-WHERE antfly.documentKey(b) = $key
-RETURN DISTINCT a.qual, a.path
-```
-
-```cypher
-CALL antfly.search("code", {filter_query: {term: {field: "name", value: $name}}, limit: 10})
-YIELD node AS s
-MATCH p = (a:Node)-[:CALLS*1..3]->(s)
+MATCH p = (a:Node {name: "HandleStripeWebhook"})-[:CALLS*1..3]->(b:Node {name: $name})
 RETURN [x IN nodes(p) | x.name] AS chain
 ```
 
-Both run in 10–500 ms on the full graph. A property filter such as `MATCH (n:Node {name: $name})` is not served from an index on a document table: it scans the table and fails with `CypherStateBudgetExceeded`, even at 26,000 nodes. Cypher also waits for the graph index to be current, so it returns `EnrichmentWaitTimeout` while a bulk load is still backfilling.
+On the full graph these run in 50–700 ms. Anchoring on a document key (`WHERE antfly.documentKey(b) = $key`) or seeding with `CALL antfly.search(...)` also works.
+
+Three limits found while building this, on Antfly v0.3.9-rc.2:
+
+- On a document-mode table, Cypher does not use the full-text index for property predicates. `MATCH (n:Node {name: $name})` scans every document and fails with `CypherStateBudgetExceeded`, even at 26,000 nodes, although `name` is keyword-mapped and the JSON `filter_query` finds it in milliseconds. The relational layout here works around that.
+- A predicate on a column with no relational index (`kind`, `lang`) still scans, and fails on the full 412,000-node table.
+- Cypher waits for the graph index to be current, so it returns `EnrichmentWaitTimeout` while a bulk load is still backfilling.
+
+A relational table has a closed schema, so the loader declares `_edges` as an object property; without that, writes carrying edges are rejected as `invalid batch request`.
 
 ## Loading notes
 

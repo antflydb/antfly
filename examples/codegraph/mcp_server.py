@@ -327,15 +327,15 @@ def codegraph_cypher(
     label `Node` and properties repo, path, kind, name, qual, start_line,
     end_line, signature. Relationships: CALLS, CONTAINS, IMPORTS, EXTENDS.
 
-    Always start from a small set of nodes. Either anchor on a key returned by
-    another codegraph tool:
-      MATCH (a:Node)-[:CALLS*1..3]->(b:Node) WHERE antfly.documentKey(b) = $key
+    Start every pattern from an indexed property: name, qual or path.
+      MATCH (a:Node)-[:CALLS*1..3]->(b:Node {name: $name})
       RETURN DISTINCT a.qual, a.path
-    or seed from the name index:
-      CALL antfly.search("code", {filter_query: {term: {field: "name", value: $name}}, limit: 10})
-      YIELD node AS s MATCH (a:Node)-[:CALLS]->(s) RETURN a.qual, s.qual
-    A bare property filter such as `MATCH (n:Node {name: $name})` scans the
-    whole table and is rejected with CypherStateBudgetExceeded."""
+      MATCH p = (a:Node {name: $from})-[:CALLS*1..4]->(b:Node {name: $to})
+      RETURN [x IN nodes(p) | x.name] AS chain
+    A key returned by another codegraph tool also works:
+      MATCH (a:Node)-[:CALLS]->(b:Node) WHERE antfly.documentKey(b) = $key ...
+    Predicates on other properties alone (kind, lang, repo) scan the whole
+    table and are rejected with CypherStateBudgetExceeded."""
     r = http.post(
         f"{URL}/graphs/{GRAPH}/query",
         json={"query": query_text, "parameters": parameters or {}},
@@ -343,7 +343,7 @@ def codegraph_cypher(
     body = r.json()
     if "error" in body:
         hint = (
-            " Anchor the pattern with antfly.documentKey(n) = $key or seed it with CALL antfly.search(...)."
+            " Anchor the pattern on name, qual, path or antfly.documentKey(n)."
             if body["error"] == "CypherStateBudgetExceeded"
             else ""
         )
