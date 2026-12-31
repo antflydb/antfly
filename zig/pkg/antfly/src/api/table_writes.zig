@@ -6587,6 +6587,50 @@ const DocumentChildRangeDispatchContext = struct {
 
 pub const BoundTableWriteSource = @import("antfly_local_sources").api_local_table_writes.BoundTableWriteSource;
 
+/// Session recovery can run on a gateway that hosts no coordinator replica.
+/// Follow the same participant route as commit and preserve a failed reply so
+/// the session cannot retire its acknowledgement before the coordinator does.
+fn coordinatorParticipantId(alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, lineage: ?[16]u8) ![]u8 {
+    if (lineage) |id| {
+        const Member = @import("antfly_local_sources").api_local_transaction_contract.StatementMember;
+        return (Member{ .group_id = group_id, .lineage = id }).allocId(alloc);
+    }
+    return distributed_txn.participantIdForGroup(alloc, table_name, group_id);
+}
+
+test "durable transaction sessions retain terminal commit coordinator handoff with an explicit statement roster" {
+    const a = std.testing.allocator;
+    const contract = @import("antfly_local_sources").api_local_transaction_contract;
+    const ordinary = try coordinatorParticipantId(a, 7001, "docs", null);
+    defer a.free(ordinary);
+    try std.testing.expectEqualStrings("table2:00000004:docs:7001", ordinary);
+    const typed = try coordinatorParticipantId(a, 7001, "docs", @splat(7));
+    defer a.free(typed);
+    try std.testing.expectEqualDeep(contract.StatementMember{ .group_id = 7001, .lineage = @splat(7) }, contract.StatementMember.parse(typed).?);
+    try std.testing.expectError(error.InvalidTimelineOwner, coordinatorParticipantId(a, 7001, "docs", @splat(0)));
+}
+
+fn acknowledgeHostedCoordinator(
+    worker: distributed_txn.ParticipantWorker,
+    alloc: std.mem.Allocator,
+    txn_id: db_mod.types.TxnId,
+    group_id: u64,
+    table_name: []const u8,
+    lineage: ?[16]u8,
+) !?void {
+    const participant = try coordinatorParticipantId(alloc, group_id, table_name, lineage);
+    defer alloc.free(participant);
+    if (lineage != null) {
+        try worker.acknowledgeManyGroup(alloc, group_id, table_name, .{ .txn_id = txn_id, .participants = &.{participant} });
+        return {};
+    }
+    try worker.acknowledgeGroup(alloc, group_id, table_name, .{
+        .txn_id = txn_id,
+        .participant = participant,
+    });
+    return {};
+}
+
 pub const ProvisionedTableWriteSource = struct {
     pub const DroppedTableRecoveryStatus = struct {
         pending_epochs: u64,
@@ -23627,9 +23671,15 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const participant = try distributed_txn.participantIdForGroup(alloc, coordinator_table_name, coordinator_group_id);
+        if (self.hosted_transaction_worker) |hosted| {
+            try enforceReplicationWriteGateOptional(self.replication_write_gate);
+            var worker = hosted;
+            return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage);
+        }
+        const participant = try coordinatorParticipantId(alloc, coordinator_group_id, coordinator_table_name, coordinator_lineage);
         defer alloc.free(participant);
         return try self.source().txnAcknowledgeGroupLocal(
             alloc,
@@ -28553,17 +28603,12 @@ pub const HostedProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const participant = try distributed_txn.participantIdForGroup(alloc, coordinator_table_name, coordinator_group_id);
-        defer alloc.free(participant);
         var worker = distributed_txn.HostedParticipantWorker.init(self.catalog, self.router, self.source(), self.executor);
         _ = worker.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
-        try worker.worker().acknowledgeGroup(alloc, coordinator_group_id, coordinator_table_name, .{
-            .txn_id = txn_id,
-            .participant = participant,
-        });
-        return {};
+        return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage);
     }
 
     fn commitHostedTransaction(
@@ -43202,9 +43247,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), generations.reservations);
         }
 
-        test "hosted remote batch prefers routed Raft protocol with safe legacy fallback" {
-            const alloc = std.testing.allocator;
-
+        const RemoteCoordinatorFixture = struct {
             const Catalog = struct {
                 fn iface() table_catalog.CatalogSource {
                     return .{
@@ -43279,7 +43322,79 @@ fn consumerTests() type {
                     return try allocator.dupe(u8, "http://data-node");
                 }
             };
+        };
 
+        test "provisioned recovery routes the final acknowledgement to an unmounted coordinator" {
+            const alloc = std.testing.allocator;
+            const Catalog = RemoteCoordinatorFixture.Catalog;
+            const Router = RemoteCoordinatorFixture.Router;
+            const Executor = struct {
+                requests: usize = 0,
+                lineage: ?[16]u8 = null,
+
+                fn rejectLocal(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.BatchRequest) !void {
+                    return error.CoordinatorNotMounted;
+                }
+
+                fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://data-node/"));
+                    const txn_id = try distributed_txn.parseTxnIdHex("00112233445566778899aabbccddeeff");
+                    if (self.lineage) |lineage| {
+                        try std.testing.expect(std.mem.endsWith(u8, req.uri, "/txn-acknowledge-many"));
+                        var ack = try distributed_txn.parseTxnAcknowledgeManyRequest(allocator, req.body);
+                        defer distributed_txn.freeTxnAcknowledgeManyRequest(allocator, &ack);
+                        try std.testing.expectEqual(txn_id, ack.txn_id);
+                        try std.testing.expectEqual(@as(usize, 1), ack.participants.len);
+                        const Member = @import("antfly_local_sources").api_local_transaction_contract.StatementMember;
+                        const expected = try (Member{ .group_id = 7001, .lineage = lineage }).allocId(allocator);
+                        defer allocator.free(expected);
+                        try std.testing.expectEqualStrings(expected, ack.participants[0]);
+                    } else {
+                        try std.testing.expect(std.mem.endsWith(u8, req.uri, "/txn-acknowledge"));
+                        var ack = try distributed_txn.parseTxnAcknowledgeRequest(allocator, req.body);
+                        defer distributed_txn.freeTxnAcknowledgeRequest(allocator, &ack);
+                        try std.testing.expectEqual(txn_id, ack.txn_id);
+                        const participant = try distributed_txn.participantIdForGroup(allocator, "docs", 7001);
+                        defer allocator.free(participant);
+                        try std.testing.expectEqualStrings(participant, ack.participant);
+                    }
+                    self.requests += 1;
+                    return .{ .status = if (self.requests == 1) 404 else 200, .body = try allocator.dupe(u8, "{}") };
+                }
+            };
+            var executor: Executor = .{};
+            var source = ProvisionedTableWriteSource.init("unused", Catalog.iface());
+            defer source.deinit();
+            source.replicated_batcher = .{ .ptr = &executor, .vtable = &.{
+                .batch_group = Executor.rejectLocal,
+                .batch_group_local = Executor.rejectLocal,
+            } };
+            source.hosted_transaction_worker = distributed_txn.HostedParticipantWorker.init(source.catalog, Router.iface(), source.source(), .{
+                .ptr = &executor,
+                .vtable = &.{ .execute = Executor.execute },
+            });
+
+            const txn_id = try distributed_txn.parseTxnIdHex("00112233445566778899aabbccddeeff");
+            // A lost route must leave the terminal receipt pending. The next
+            // maintenance pass retries the same participant and transaction.
+            try std.testing.expectError(error.UnknownGroup, source.source().acknowledgeTransactionCommit(alloc, txn_id, 7001, "docs"));
+            _ = (try source.source().acknowledgeTransactionCommit(alloc, txn_id, 7001, "docs")) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 2), executor.requests);
+
+            // A retained cross-table decision needs the original member
+            // even when we replay the acknowledgement from a new gateway.
+            executor = .{ .lineage = @splat(7) };
+            try std.testing.expectError(error.UnknownGroup, source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage));
+            _ = (try source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 2), executor.requests);
+        }
+
+        test "hosted remote batch prefers routed Raft protocol with safe legacy fallback" {
+            const alloc = std.testing.allocator;
+
+            const Catalog = RemoteCoordinatorFixture.Catalog;
+            const Router = RemoteCoordinatorFixture.Router;
             const Executor = struct {
                 reject_routed: bool = false,
                 requests: usize = 0,

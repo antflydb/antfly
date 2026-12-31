@@ -6981,11 +6981,12 @@ pub const ApiHttpServer = struct {
                     };
                 },
                 .acknowledge => |acknowledgement| {
-                    const acknowledged = source.acknowledgeTransactionCommit(
+                    const acknowledged = source.acknowledgeTransactionCommitWithLineage(
                         self.alloc,
                         acknowledgement.guard.id,
                         acknowledgement.coordinator_group_id,
                         acknowledgement.coordinator_table_name,
+                        acknowledgement.coordinator_lineage,
                     ) catch |err| {
                         std.log.warn("stable transaction coordinator acknowledgement maintenance deferred txn_id={x} err={s}", .{ acknowledgement.guard.id, @errorName(err) });
                         continue;
@@ -7082,13 +7083,13 @@ pub const ApiHttpServer = struct {
                                 committed.visibility_retry_pending,
                                 committed.visibility_repair_required,
                             );
-                            _ = (self.txn_sessions.recordTerminalCommitForMutation(
+                            _ = (self.txn_sessions.recordTerminalResult(
                                 self.alloc,
-                                commit.guard,
+                                txn_id,
                                 status,
                                 repair_required,
-                                committed.coordinator_group_id,
-                                committed.coordinator_table_name,
+                                committed,
+                                commit.guard,
                             ) catch |err| {
                                 std.log.warn("stable transaction terminal handoff persistence deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                                 continue;
@@ -7100,7 +7101,7 @@ pub const ApiHttpServer = struct {
                             if (status == .committed) {
                                 if (committed.coordinator_group_id) |group_id| {
                                     const table_name = committed.coordinator_table_name orelse continue;
-                                    const acknowledged = source.acknowledgeTransactionCommit(self.alloc, txn_id, group_id, table_name) catch |err| {
+                                    const acknowledged = source.acknowledgeTransactionCommitWithLineage(self.alloc, txn_id, group_id, table_name, committed.coordinator_lineage) catch |err| {
                                         std.log.warn("stable transaction recovered coordinator acknowledgement deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                                         continue;
                                     };
@@ -56779,9 +56780,10 @@ test "api http server retries stable terminal commits without replaying writes" 
                 sync_level,
             );
             return .{ .committed = .{
-                .participant_count = 1,
+                .participant_count = 2,
                 .coordinator_group_id = 7001,
                 .coordinator_table_name = "docs",
+                .coordinator_lineage = @splat(5),
                 .propagation_pending = self.commit_calls == 1,
             } };
         }
@@ -56792,7 +56794,9 @@ test "api http server retries stable terminal commits without replaying writes" 
             _: db_mod.types.TxnId,
             coordinator_group_id: u64,
             coordinator_table_name: []const u8,
+            lineage: ?[16]u8,
         ) anyerror!?void {
+            try std.testing.expectEqualDeep(@as([16]u8, @splat(5)), lineage orelse return error.TestUnexpectedResult);
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.acknowledge_calls += 1;
             try std.testing.expectEqual(@as(u64, 7001), coordinator_group_id);
@@ -56981,6 +56985,7 @@ test "api session maintenance recovers crash window after durable 2pc commit" {
             _: db_mod.types.TxnId,
             _: u64,
             _: []const u8,
+            _: ?[16]u8,
         ) anyerror!?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.acknowledge_calls += 1;
@@ -57100,6 +57105,7 @@ test "api session maintenance skips live commit execution and acknowledgement" {
             _: db_mod.types.TxnId,
             _: u64,
             _: []const u8,
+            _: ?[16]u8,
         ) anyerror!?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.acknowledge_calls += 1;

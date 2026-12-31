@@ -1314,7 +1314,13 @@ test "distributed txn acknowledgement windows bind cross-table identities and re
     defer freeTxnBeginRequest(a, &parsed);
     try std.testing.expectEqualStrings(second, parsed.participants[1]);
     begin.retain_terminal = true;
-    try std.testing.expectError(error.InvalidTxnRequest, encodeTxnBeginRequest(a, begin));
+    const retained_bytes = try encodeTxnBeginRequest(a, begin);
+    defer a.free(retained_bytes);
+    var retained = try parseTxnBeginRequest(a, retained_bytes);
+    defer freeTxnBeginRequest(a, &retained);
+    try std.testing.expect(retained.retain_terminal);
+    try std.testing.expectEqualStrings(first, retained.participants[0]);
+    try std.testing.expectEqualStrings(second, retained.participants[1]);
     begin.retain_terminal = false;
     begin.route_fence = (try statementReadbackFixture(2)).fence;
     begin.route_fence.?.requires_statement_timeline = true;
@@ -1449,7 +1455,7 @@ fn explicitStatementRoster(names: []const []const u8, allow_seal: bool) !bool {
 
 fn validateStatementBegin(req: TxnBeginRequest) !void {
     if (!try explicitStatementRoster(req.participants, false)) return;
-    if (req.external_decision_owner != null or req.source_producer != .ordinary or req.retain_terminal or
+    if (req.external_decision_owner != null or req.source_producer != .ordinary or
         req.restore_staging_scope != null or req.restore_staging_plan_id != null or
         req.document_revision_scope != null or req.sql_locks != null) return error.InvalidTxnRequest;
     const fence = req.route_fence orelse return error.InvalidTxnRequest;
@@ -5355,7 +5361,10 @@ fn executeMultiTableCommitOnce(
     // transaction still has exactly one decision and one ordered seal.
     const roster = try statementParticipants(participants.items);
     if (roster == .cross_table) {
-        if (special_routes or options.retain_terminal or worker.owned_prepare != null) return error.IncompatibleTimeline;
+        // The same ordered BEGIN can retain an explicit roster for a lost
+        // SQL reply. Its final acknowledgement must carry the coordinator's
+        // original lineage, including after a session reload or handoff.
+        if (special_routes or worker.owned_prepare != null) return error.IncompatibleTimeline;
         if (options.completion_context.batch_decision) |output| output.* = null;
     }
     const native_timeline = roster != .ordinary;
@@ -5862,6 +5871,7 @@ fn executeMultiTableCommitOnce(
             .participant_count = participants.items.len,
             .coordinator_group_id = first.group_id,
             .coordinator_table_name = first.table_name,
+            .coordinator_lineage = if (roster == .cross_table) first.route_fence.?.statement_timeline.?.lineage else null,
             .propagation_pending = true,
         } };
     }
@@ -5948,6 +5958,7 @@ fn executeMultiTableCommitOnce(
         .participant_count = participants.items.len,
         .coordinator_group_id = if (participants.items.len > 0) participants.items[0].group_id else null,
         .coordinator_table_name = if (participants.items.len > 0) participants.items[0].table_name else null,
+        .coordinator_lineage = if (roster == .cross_table) participants.items[0].route_fence.?.statement_timeline.?.lineage else null,
     };
     if (options.report_post_commit_failure) {
         // Recovery and retryable visibility remain live work even when a

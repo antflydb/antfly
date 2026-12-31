@@ -2563,6 +2563,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .name = "api-hosted-batch-tests",
         .root_module = api_table_writes_docid_test_mod,
         .filters = &.{
+            "provisioned recovery routes the final acknowledgement to an unmounted coordinator",
             "hosted remote batch prefers routed Raft protocol with safe legacy fallback",
             "range tracking activation uses a fenced owner-routed Raft command",
         },

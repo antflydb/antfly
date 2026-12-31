@@ -813,7 +813,9 @@ pub const BoundTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         _: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
+        if (coordinator_lineage != null) return error.InvalidTimelineOwner;
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, coordinator_table_name)) return null;
         const participant = try distributed_txn.participantIdForGroup(alloc, coordinator_table_name, 0);

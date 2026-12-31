@@ -9689,11 +9689,12 @@ pub const AntflyApiHandler = struct {
                 if (try self.acquirePublicOperation(ctx, "commitTransactionSession")) |response| return response;
                 defer self.releasePublicOperation("commitTransactionSession");
                 const coordinator_table_name = terminal.coordinator_table_name orelse return error.InvalidTransactionSessionRecord;
-                const acknowledged = source.acknowledgeTransactionCommit(
+                const acknowledged = source.acknowledgeTransactionCommitWithLineage(
                     alloc,
                     txn_id,
                     coordinator_group_id,
                     coordinator_table_name,
+                    terminal.coordinator_lineage,
                 ) catch |err| blk: {
                     std.log.warn("stable transaction coordinator acknowledgement retry deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                     break :blk null;
@@ -10102,13 +10103,13 @@ pub const AntflyApiHandler = struct {
                     committed.visibility_retry_pending,
                     committed.visibility_repair_required,
                 );
-                _ = (self.api_server.txn_sessions.recordTerminalCommitForMutation(
+                _ = (self.api_server.txn_sessions.recordTerminalResult(
                     alloc,
-                    guard,
+                    guard.id,
                     status,
                     committed.visibility_repair_required,
-                    committed.coordinator_group_id,
-                    committed.coordinator_table_name,
+                    committed,
+                    guard,
                 ) catch |err| {
                     std.log.err("failed to persist stable transaction terminal result txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                     _ = ctx.status(503);
@@ -10121,11 +10122,12 @@ pub const AntflyApiHandler = struct {
                 if (status == .committed) {
                     if (committed.coordinator_group_id) |coordinator_group_id| {
                         const coordinator_table_name = committed.coordinator_table_name orelse return error.InvalidTransactionSessionRecord;
-                        const acknowledged = source.acknowledgeTransactionCommit(
+                        const acknowledged = source.acknowledgeTransactionCommitWithLineage(
                             alloc,
                             txn_id,
                             coordinator_group_id,
                             coordinator_table_name,
+                            committed.coordinator_lineage,
                         ) catch |err| blk: {
                             std.log.warn("stable transaction coordinator acknowledgement deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                             break :blk null;
@@ -19834,6 +19836,7 @@ test "httpx stable transaction commit durably hands off recovery before acknowle
             _: db_mod.types.TxnId,
             coordinator_group_id: u64,
             coordinator_table_name: []const u8,
+            _: ?[16]u8,
         ) anyerror!?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.acknowledge_calls += 1;

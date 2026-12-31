@@ -305,7 +305,7 @@ test "index maintenance resumes partial acknowledgements and fences stale owners
             if (self.cancel_after_first) self.cancelled = true;
             return .{ .committed = .{ .participant_count = 1 } };
         }
-        fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, txn_id: [16]u8, _: u64, _: []const u8) !?void {
+        fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, txn_id: [16]u8, _: u64, _: []const u8, _: ?[16]u8) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.acknowledgements += 1;
             if (self.lose_ack) {
