@@ -92645,7 +92645,15 @@ test "metadata raft apply store atomically fences table replacement during a ran
     };
     var replacement = expected;
     replacement.description = "replacement";
-    replacement.schema_json = "{\"title\":{\"type\":\"text\"}}";
+    // Change a field in the transition contract without crossing the
+    // independent document timeline gate on this pre-activation table.
+    replacement.indexes_json = "{}";
+    var schema_change = expected;
+    schema_change.schema_json = "{\"title\":{\"type\":\"text\"}}";
+    const schema_cmd = try encodeTransitionCommand(std.testing.allocator, .{
+        .compare_and_replace_table = .{ .expected = expected, .replacement = schema_change },
+    });
+    defer std.testing.allocator.free(schema_cmd);
 
     const table_cmd = try encodeTransitionCommand(std.testing.allocator, .{ .upsert_table = expected });
     defer std.testing.allocator.free(table_cmd);
@@ -92701,6 +92709,7 @@ test "metadata raft apply store atomically fences table replacement during a ran
     var table = (try store.getTable(std.testing.allocator, 21, expected.table_id)).?;
     defer metadata_table_manager.freeTable(std.testing.allocator, table);
     try std.testing.expectEqualStrings("", table.description);
+    try std.testing.expectEqualStrings(expected.indexes_json, table.indexes_json);
     const active_fence = try store.getTableTransitionFence(21, expected.table_id);
     try std.testing.expectEqual(@as(u64, 2), active_fence.generation);
     try std.testing.expectEqual(@as(u32, 1), active_fence.active_count);
@@ -92719,18 +92728,23 @@ test "metadata raft apply store atomically fences table replacement during a ran
     defer std.testing.allocator.free(terminal_cmd);
     const terminal_entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 5, .entry_type = .normal, .data = terminal_cmd },
-        .{ .term = 1, .index = 6, .entry_type = .normal, .data = replace_cmd },
+        .{ .term = 1, .index = 6, .entry_type = .normal, .data = schema_cmd },
+        // Finalization lifts the range fence, but never authorizes an
+        // untracked schema change. The valid CAS still sees its preimage.
+        .{ .term = 1, .index = 7, .entry_type = .normal, .data = replace_cmd },
     });
     defer std.testing.allocator.free(terminal_entries);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 21,
-        .commit_index = 6,
+        .commit_index = 7,
         .entries_bytes = terminal_entries,
     });
 
     metadata_table_manager.freeTable(std.testing.allocator, table);
     table = (try store.getTable(std.testing.allocator, 21, expected.table_id)).?;
     try std.testing.expectEqualStrings("replacement", table.description);
+    try std.testing.expectEqualStrings(expected.schema_json, table.schema_json);
+    try std.testing.expectEqualStrings(replacement.indexes_json, table.indexes_json);
     const terminal_fence = try store.getTableTransitionFence(21, expected.table_id);
     try std.testing.expectEqual(@as(u64, 3), terminal_fence.generation);
     try std.testing.expectEqual(@as(u32, 0), terminal_fence.active_count);
@@ -92757,7 +92771,7 @@ test "metadata raft apply store atomically fences table replacement during a ran
             std.testing.allocator,
             &.{.{
                 .term = 1,
-                .index = 7,
+                .index = 8,
                 .entry_type = .normal,
                 .data = stale_admission_cmd,
             }},
@@ -92765,7 +92779,7 @@ test "metadata raft apply store atomically fences table replacement during a ran
     defer std.testing.allocator.free(stale_admission_entries);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 21,
-        .commit_index = 7,
+        .commit_index = 8,
         .entries_bytes = stale_admission_entries,
     });
 
@@ -92812,15 +92826,15 @@ test "metadata raft apply store atomically fences table replacement during a ran
     const stale_merge_entries = try replication_apply.encodeCommittedEntries(
         std.testing.allocator,
         &.{
-            .{ .term = 1, .index = 8, .entry_type = .normal, .data = donor_cmd },
-            .{ .term = 1, .index = 9, .entry_type = .normal, .data = receiver_cmd },
-            .{ .term = 1, .index = 10, .entry_type = .normal, .data = stale_merge_cmd },
+            .{ .term = 1, .index = 9, .entry_type = .normal, .data = donor_cmd },
+            .{ .term = 1, .index = 10, .entry_type = .normal, .data = receiver_cmd },
+            .{ .term = 1, .index = 11, .entry_type = .normal, .data = stale_merge_cmd },
         },
     );
     defer std.testing.allocator.free(stale_merge_entries);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 21,
-        .commit_index = 10,
+        .commit_index = 11,
         .entries_bytes = stale_merge_entries,
     });
     const merges = try store.listMergeTransitions(std.testing.allocator, 21);

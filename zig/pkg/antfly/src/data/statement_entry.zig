@@ -3149,17 +3149,17 @@ fn checkGraphReplayAdmission(a: std.mem.Allocator, target: Target, probe: visibi
         try std.testing.expectEqual(case.needs_indexes, entry.needsGraphReplayIndexes());
         var moved = target.fence.*;
         moved.metadata_incarnation = @splat('b');
-        try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+        try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, target.table, &moved));
         moved = target.fence.*;
         moved.topology_epoch += 1;
         if (case.tx == .resolve) {
-            try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+            try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, target.table, &moved));
             req.transaction.?.resolve.completion_votes = &.{encodeTime(Time.tick(3))};
             try std.testing.expectError(error.InvalidBatchRequest, RegistryCommand.encode(a, target, probe, clock, req));
         } else {
-            try std.testing.expect(!try RegistryCommand.validate(req, &moved));
+            try std.testing.expect(!try RegistryCommand.validate(req, target.table, &moved));
             moved.route.group_id += 1;
-            try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+            try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, target.table, &moved));
         }
     }
     for ([_]RegistryCase{
