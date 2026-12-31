@@ -15041,29 +15041,32 @@ fn sandwichTowerSelected(store: *const ProjectorWeights, cfg: Config) bool {
         !cfg.embedding_gemma2_f32_attention and !cfg.require_prepared_vision and !cfg.direct_unified;
 }
 
-/// Whether a backend runs the Gemma 4 audio encoder planned by default.
-/// CUDA keeps the captured projector-audio route until a planned forward
-/// relaunches its recorded graph: the plan re-records it every request, as
-/// a frame relaunches only with every input at its recorded address (E2B
-/// 63 tokens on a GB10: planned 31.7 ms against 22.5 ms captured, the same
-/// rows). Metal is at parity planned (15.4 against 15.6 ms).
+/// Whether a backend runs the Gemma 4 audio encoder planned by default:
+/// every backend. On CUDA the planned forward replays its recorded frame
+/// without running its calls (`plan.runDetachedReplayable`) and is no
+/// slower than the eager layers or the opt-in captured route (GB10,
+/// identical rows; see plan-execution.md, "Forward replay"). Metal is at
+/// parity planned (15.4 against 15.6 ms).
 fn plannedAudioDefault(kind: ops.BackendKind) bool {
-    return kind != .cuda;
+    _ = kind;
+    return true;
 }
 
-test "the Gemma 4 audio encoder is planned by default on Metal and native, captured on CUDA" {
+test "the Gemma 4 audio encoder is planned by default on every backend" {
     try built_architectures.skipUnless(.gpt);
     try std.testing.expect(plannedAudioDefault(.metal));
     try std.testing.expect(plannedAudioDefault(.native));
-    try std.testing.expect(!plannedAudioDefault(.cuda));
+    try std.testing.expect(plannedAudioDefault(.cuda));
     // A store takes the backend's default unless a caller chose an arm.
     try std.testing.expect(@FieldType(ProjectorStore, "planned_audio") == ?bool);
 }
 
 /// Whether a backend runs the Gemma 4 GGUF vision tower planned by default.
-/// CUDA keeps the source tower until a planned forward relaunches its
-/// recorded graph: the plan re-records it every request (270 tokens on a GB10: E2B 86.3 against 83.5 ms, E4B 85.6 against 83.7 ms, the same rows).
-/// Metal and native are at parity or faster planned.
+/// CUDA keeps the source tower for now: the planned tower replays its frame
+/// and is faster at 280 tokens (E2B 80.6 against 83.7 ms on a GB10, the same
+/// rows), but 1-4% slower at 1,120 tokens, where its device time inside the
+/// frame is longer (see plan-execution.md, "Forward replay"). Metal and
+/// native are at parity or faster planned.
 fn sandwichTowerDefault(kind: ops.BackendKind) bool {
     return kind != .cuda;
 }
