@@ -2299,12 +2299,14 @@ def rotation_window(
 def _cancel_rotation(
     table, plan, state, secret, pin_active, pin_predecessor, *, deadline
 ):
-    # This cleanup-only SDK method does not accept a copy window or timeout.
+    # Cleanup verifies the entire candidate before removal. Give it the
+    # remaining turn time, without authorizing another copy batch.
     check_deadline(deadline)
     result = table.rekey_field(
         **{k: plan[k] for k in _FIELDS["rotate"]},
         operator_secret=secret,
         cancel=True,
+        **_native_timeout(deadline),
     )
     check_deadline(deadline)
     _require(result["cancelled"] is True, "unexpected rotation cancellation")

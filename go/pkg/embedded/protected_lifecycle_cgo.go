@@ -254,8 +254,8 @@ func (t *ProtectedTable) RewrapKeyJSON(operatorSecret, requestJSON []byte) ([]by
 // and after_rows. Once staged_file_id appears, omit after_rows and pass
 // that ID and rows_copied in verified_successor. Keep stage_only for
 // verification or omit it to publish. Optional copy_limits use the same
-// timeout_ms and max_batch_bytes as StagePlaintextPageJSON. Omit copy_limits
-// entirely when cancelling.
+// timeout_ms and max_batch_bytes as StagePlaintextPageJSON. During cancellation
+// only timeout_ms applies. Retry deferred cleanup with the same operation ID.
 func (t *ProtectedTable) RekeyFieldJSON(operatorSecret, requestJSON []byte) ([]byte, error) {
 	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
 		return C.antfly_db_protected_rekey_field(db, name, secret, borrowInput(requestJSON), out)

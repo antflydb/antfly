@@ -797,8 +797,9 @@ antfly_error_code antfly_db_protected_rewrap_key(antfly_db *db, antfly_slice tab
  * A completed stage reports staged_file_id without publishing. To verify
  * the sealed copy or publish it, replace after_rows with verified_successor
  * containing that file_id and rows_copied. Omit stage_only to publish.
- * Outside cancellation, copy_limits can bound one call as documented
- * for antfly_db_protected_stage_plaintext_page. */
+ * Optional copy_limits follows antfly_db_protected_stage_plaintext_page.
+ * Cancellation accepts timeout_ms only. Retry deferred cleanup with the
+ * same operation ID, source and wrapping keys. */
 antfly_error_code antfly_db_protected_rekey_field(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_progress_json);
 /* Offline import from a detached single-table Lite file. Requires the operator
  * secret, a new protected table name and the source SHA-256 in hexadecimal. */

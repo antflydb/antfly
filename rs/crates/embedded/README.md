@@ -99,7 +99,9 @@ Both `stage_plaintext_page_json` and `rekey_field_json` accept an optional
 Supply either or both fields. A timeout is 1–4,294,967,295 milliseconds,
 checked at safe boundaries. The byte limit is 1–2,097,152 pending key and
 ciphertext bytes per batch. If the next row does not fit, repeat the same
-window with a larger budget. Omit `copy_limits` when cancelling a rekey.
+window with a larger budget. When cancelling a rekey, `copy_limits` accepts
+only `timeout_ms`. If cleanup returns `deferred`, retry cancellation with
+the same operation ID, source and wrapping keys.
 
 Use `rewrap_key_json` to replace a file or field wrapping key. For a staged
 file rewrap, generate a fresh operation ID and retain it through all steps.

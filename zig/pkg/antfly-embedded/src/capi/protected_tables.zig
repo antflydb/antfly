@@ -208,11 +208,11 @@ pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.
     return reclaimAuthorizedGeneration(handle, id, protection, retired, secret, work);
 }
 
-pub fn reclaimCancelledRekey(handle: *h.Handle, id: u64, protection: catalog.Protection, generation: catalog.RetiredGeneration, secret: []const u8) !bool {
+pub fn reclaimCancelledRekey(handle: *h.Handle, id: u64, protection: catalog.Protection, generation: catalog.RetiredGeneration, secret: []const u8, work: CopyWork) !bool {
     const retired = try findRetiredGeneration(protection, generation.version);
     if (retired.cancelled_rekey == null or !std.meta.eql(retired.cancelled_rekey, generation.cancelled_rekey))
         return error.InvalidProtectedFieldPolicy;
-    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret, .{});
+    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret, work);
 }
 
 fn reclaimAuthorizedGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, file: catalog.RetiredGeneration, secret: []const u8, work: CopyWork) !bool {

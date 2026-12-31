@@ -969,8 +969,10 @@ An optional `copy_limits` object can set `timeout_ms` (1 through 4,294,967,295)
 and `max_batch_bytes` (1 through 2,097,152). The latter covers pending keys
 and encoded records. One record must fit. These per-call limits can change
 on retry. They do not change the identity of a batch. Field rotation
-accepts the same object for copy and verification work. Omit it when
-cancelling.
+accepts the same object for copy and verification work. Cancellation
+accepts only `timeout_ms`. If the signed cancellation is durable and file
+verification runs out of time, `cleanup` is `deferred`. Retry cancellation
+with the same operation ID, source and wrapping keys to finish cleanup.
 
 `antfly_db_protected_pending_migrations` takes the operator secret and
 an output buffer. It returns a JSON array of authenticated catalog

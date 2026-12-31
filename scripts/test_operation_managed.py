@@ -37,6 +37,7 @@ from test_managed_lifecycle import (
     publish_rewrap,
     rewrap_plan,
     rotation,
+    rotation_job,
 )
 from test_managed_lifecycle import rewrap_table as rewrap_fixture
 
@@ -297,6 +298,117 @@ def test_managed_rotation_checks_batch_size_before_open(staged_copy):
         == inner["max_rows"]
     )
     assert not h.calls
+
+
+def test_rotation_cancel_resumes_deferred_cleanup_under_a_fresh_deadline(
+    staged_copy, monkeypatch
+):
+    h = staged_copy
+    inner = rotation()
+    spec = dict(h.plan["spec"], plan=inner)
+    plan = dict(
+        h.plan,
+        operation="rotate",
+        operation_id=inner["operation_id"],
+        spec=spec,
+        limits=dict(h.plan["limits"], max_rows=inner["max_rows"]),
+    )
+    checkpoint = h.source.parent / (plan["operation_id"] + ".json")
+    controller = os.urandom(32)
+    clock = [100.0]
+    windows = []
+    tables = Path(spec["directory"]) / "embedded/tables"
+    version = "ab" * 16
+    candidate = tables / managed._filename(4, version)
+    (tables / managed._filename(4, None)).write_bytes(b"source")
+    files = [dict(role="active", version=None, presence="file")]
+    policy = dict(policy=dict(table_id=4))
+    source = inner["expected_file_id"]
+
+    def inventory(**kwargs):
+        if candidate.exists():
+            clock[0] += 1  # Inspecting the staged generation spends turn time.
+        return dict(table_id=4, file_generations=deepcopy(files))
+
+    def rekey(**kw):
+        assert kw["operation_id"] == inner["operation_id"]
+        if not kw.get("cancel"):
+            assert kw["stage_only"] and not candidate.exists()
+            candidate.write_bytes(b"private")
+            policy["field_rekey"] = rotation_job(inner, version)
+            files.append(dict(role="pending", version=version, presence="file"))
+            return dict(file_id=source, complete=False, cancelled=False, rows_copied=1)
+        assert "max_batch_bytes" not in kw
+        windows.append(kw["timeout_ms"])
+        if len(windows) == 1:
+            job = policy.pop("field_rekey")
+            record = dict(
+                version=job["successor"]["file_id"],
+                keys=dict(
+                    file_id=job["successor"]["file_id"],
+                    file_wrapping_key_id=job["file_key_id"],
+                    field_wrapping_key_id=job["field_key_id"],
+                ),
+                cancelled_rekey=dict(
+                    operation_id=job["operation_id"],
+                    source_file_id=job["source_file_id"],
+                ),
+            )
+            policy["retired_generations"] = dict(files=[record])
+            files[1]["role"] = "cancelled"
+            clock[0] += kw["timeout_ms"] / 1000
+            cleanup = "deferred"
+        else:
+            assert files[1]["role"] == "cancelled"
+            candidate.unlink()
+            files[1]["presence"] = "missing"
+            cleanup = "removed"
+        return dict(
+            file_id=source,
+            cancelled=True,
+            complete=False,
+            rows_copied=0,
+            cleanup=cleanup,
+        )
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        table = SimpleNamespace(
+            key_dependencies=lambda **kw: dict(file_id=source),
+            policy=lambda: deepcopy(policy),
+            file_inventory=inventory,
+            rekey_field=rekey,
+        )
+        yield SimpleNamespace(protected_table=lambda name: table)
+
+    def turn(action="advance", *, seconds=5, expected=None):
+        return operations.run(
+            plan,
+            checkpoint,
+            operator_secret=controller,
+            adapter=Rotate(spec, checkpoint),
+            action=action,
+            deadline=clock[0] + seconds,
+            expected=expected,
+        )
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    advance_to(turn, "execute")
+    assert turn()["progress"]["rows"] == 1
+    with pytest.raises(operations.OperationFailed, match="deadline"):
+        turn("cancel", seconds=1)
+    assert not windows and files[1]["role"] == "pending"
+    with pytest.raises(operations.OperationFailed, match="deadline") as failed:
+        turn("cancel", seconds=2.125)
+    receipt = failed.value.report
+    assert receipt["phase"] == "cancel" and receipt["claimed"]
+    assert not receipt["evidence"] and candidate.exists()
+    done = turn("cancel", seconds=3, expected=receipt["checkpoint_sha256"])
+    assert done["evidence"]["cancel"]["cancelled_version"] == version
+    assert done["phase"] == "cancelled" and not candidate.exists()
+    assert turn("cancel") == done and windows == [1125, 2000]
+    assert "timeout_ms" not in checkpoint.read_text()
 
 
 def test_rotation_copy_verification_and_publication_share_one_deadline(

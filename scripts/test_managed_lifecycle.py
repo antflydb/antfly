@@ -1504,7 +1504,7 @@ def test_cancel_before_first_rotation_receipt_binds_reservation(
     table.rekey_field.assert_called_once()
 
 
-def test_rotate_checkpoint_and_cancel(tmp_path):
+def test_rotate_checkpoint_and_cancel(tmp_path, lifecycle_clock):
     db = Mock()
     table = db.protected_table.return_value
     secret = secrets.token_bytes(32)
@@ -1544,7 +1544,9 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         cancelled=True, complete=False, rows_copied=0, cleanup="deferred"
     )
     with pytest.raises(ValueError, match="deferred"):
-        run(cancel=True)
+        run(cancel=True, deadline=lifecycle_clock() + 1.125)
+    cleanup = table.rekey_field.call_args.kwargs
+    assert cleanup["timeout_ms"] == 1125 and "max_batch_bytes" not in cleanup
     with pytest.raises(ValueError, match="explicit cancellation"):
         run()
     with pytest.raises(ValueError, match="explicit cancellation"):
