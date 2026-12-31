@@ -9758,10 +9758,10 @@ recording leaves decode graph capture on`, the 16,384-token cap test and 50
 
 ### What is not done
 
-- The CUDA decode and prefill do not run planned. The reader route decodes
-  through the reader epoch's executor (`decoder_step_executor`,
-  `bounded_decode_graph`); Qwen 3.5's planned step
-  (`ANTFLY_GPT_PLAIN_KV_QWEN35=1`) serves only the generation pipeline. On
+- The CUDA prefill does not run planned. (CUDA single-page decode runs
+  through Qwen 3.5's planned step by default; the CUDA multi-page reader
+  cohort and its bounded decode graph were deleted on 2026-12-31, since the
+  cohort gave no throughput and ran 7% slower than the default.) On
   Metal the decode is the planned step but the prompt prefill is not
   planned either. Moving the reader's decode and prefill onto plans is the
   next piece of this model's work, and the 0.8B CUDA gap to vLLM (1.07 to

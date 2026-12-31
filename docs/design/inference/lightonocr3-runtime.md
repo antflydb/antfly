@@ -155,14 +155,11 @@ attention layers. Each recurrent layer retains its own state. Up to 128 physical
 rows use recurrent and attention packets of at most 64. Client concurrency,
 admitted live pages and physical GPU rows remain separate limits.
 
-The native CUDA runtime automatically selects bounded two-token graph replay
-inside the reader epoch when its driver, artifacts, libraries, arithmetic and
-ownership support capture. `ANTFLY_CUDA_ENABLE_LIGHTON_MODEL_GRAPH=0` disables
-that selection; the benchmark `--decode-graph` switch explicitly requests it. It supports 2–64 pages, or up to 128 when the
-physical-128 reader mode is enabled. Eligibility and available memory determine
-whether a claim replays a graph. It retains the precision of the selected profile
-and independently admits graph metadata and scratch under operator limits.
-Benchmark with `--require-lighton-model-graph` to require actual replay.
+As of 2026-12-31 CUDA reads each page through the planned decode step. The
+CUDA multi-page reader cohort (`ANTFLY_LIGHTONOCR3_CUDA_BATCH`) and its bounded
+two-token decode graph (`ANTFLY_CUDA_ENABLE_LIGHTON_MODEL_GRAPH`) were deleted:
+pages never batched and the cohort was 7% slower. The CUDA presets and graph
+switches described below are historical.
 
 Omitting the profile wrapper's graph option preserves runtime selection; use
 `--decode-graph` or `--no-decode-graph` for an explicit comparison. The concurrency

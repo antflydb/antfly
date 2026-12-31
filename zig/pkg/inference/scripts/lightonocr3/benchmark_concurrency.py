@@ -327,13 +327,12 @@ def run(args, model, label, mode, concurrency, output):
     env["ANTFLY_FLORENCE_CPU_PREPROCESS"] = "1" if args.florence_cpu_preprocess else "0"
     env["ANTFLY_LIGHTONOCR3_PHYSICAL32"] = "1" if args.physical32 else "0"
     env["ANTFLY_LIGHTONOCR3_PHYSICAL64"] = "1" if args.physical64 else "0"
-    env["ANTFLY_LIGHTONOCR3_PHYSICAL128"] = "1" if args.physical128 else "0"
     if args.compact_kv:
         env["ANTFLY_LIGHTONOCR3_COMPACT_KV"] = "1"
     env["ANTFLY_LIGHTONOCR3_SHARED_DECODER_SCRATCH"] = (
         "1" if args.share_decoder_scratch else "0"
     )
-    if args.physical32 or args.physical64 or args.physical128:
+    if args.physical32 or args.physical64:
         env["ANTFLY_LIGHTONOCR3_WIDE_DECODE"] = "1"
     if (
         args.require_small_tail_fusion
@@ -385,7 +384,6 @@ def run(args, model, label, mode, concurrency, output):
         ANTFLY_BENCH_LIGHTONOCR3="1",
         ANTFLY_INFERENCE_PREFERRED_BACKEND=args.backend,
         ANTFLY_INFERENCE_REQUIRED_BACKEND=args.backend,
-        ANTFLY_LIGHTONOCR3_CUDA_BATCH="1" if args.cuda_batch else "0",
     )
     # Omitted means exercise the serving default, not the old CPU baseline.
     # Clear inherited benchmark controls so the report's null records a real
@@ -436,7 +434,6 @@ def run(args, model, label, mode, concurrency, output):
             key: env.get(key)
             for key in (
                 "ANTFLY_CUDA_ENABLE_QWEN35_RECURRENT_CORE",
-                "ANTFLY_LIGHTONOCR3_CUDA_BATCH",
                 "ANTFLY_LIGHTONOCR3_PREPARED_DECODE",
                 "ANTFLY_LIGHTONOCR3_EXTENDED_EPOCH",
                 "ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE",
@@ -458,7 +455,6 @@ def run(args, model, label, mode, concurrency, output):
                 "ANTFLY_CUDA_ENABLE_LIGHTON_FFN_BLOCK",
                 "ANTFLY_CUDA_ENABLE_LIGHTON_FUSED_GDN_DECODE",
                 "ANTFLY_CUDA_PROFILE_OCR_TEMP_SCANS",
-                "ANTFLY_LIGHTONOCR3_PHYSICAL128",
                 "ANTFLY_LIGHTONOCR3_COMPACT_KV",
                 "ANTFLY_CUDA_ENABLE_FLORENCE_CANONICAL_DECODE_GEMM",
                 "ANTFLY_FLORENCE2_CUDA_CHECK_ENCODER_BATCH",
@@ -629,14 +625,6 @@ def run(args, model, label, mode, concurrency, output):
                     sample["model_graph_rebound_replays"] = len(rebound_rows)
                     max_rebound_rows = max(rebound_rows, default=0)
                     sample["model_graph_max_rebound_replay_rows"] = max_rebound_rows
-                    if (
-                        args.require_rebound_model_graph_replay_rows is not None
-                        and max_rebound_rows
-                        < args.require_rebound_model_graph_replay_rows
-                    ):
-                        result["status"] = (
-                            "missing_required_rebound_model_graph_replay_rows"
-                        )
 
                     if recordings := graph_recording_terminals(section):
                         sample["model_graph_recording_terminals"] = recordings
@@ -659,20 +647,6 @@ def run(args, model, label, mode, concurrency, output):
                         result["status"] = "missing_required_model_graph_replay_rows"
                     if args.require_lighton_model_graph and not replay_rows:
                         result["status"] = "missing_timed_model_graph_replay"
-                    if (
-                        args.require_lighton_model_graph
-                        and args.physical128
-                        and max(replay_rows, default=0) <= 64
-                    ):
-                        result["status"] = "missing_timed_wide_model_graph_replay"
-                    if (
-                        args.require_declared_model_graph_replay_rows is not None
-                        and max_declared_rows
-                        < args.require_declared_model_graph_replay_rows
-                    ):
-                        result["status"] = (
-                            "missing_required_declared_model_graph_replay_rows"
-                        )
                     sample["vision_batch_sizes"] = sorted(
                         {
                             int(v)
@@ -746,8 +720,6 @@ def run(args, model, label, mode, concurrency, output):
                         sample["packed_max_items"],
                         sample["model_graph_max_replay_rows"],
                     )
-                    if args.require_physical128 and sample["physical_max_items"] <= 64:
-                        result["status"] = "missing_timed_physical128_steps"
                     sample["packed_input_frames"] = sum(
                         int(value)
                         for value in re.findall(
@@ -896,14 +868,7 @@ def run(args, model, label, mode, concurrency, output):
                         or not all(
                             2 * int(groups)
                             <= int(rows)
-                            <= (
-                                128
-                                if args.backend == "cuda" and args.physical128
-                                else 64
-                                if args.backend == "cuda"
-                                else 16
-                            )
-                            * int(groups)
+                            <= (64 if args.backend == "cuda" else 16) * int(groups)
                             for groups, rows in recurrent_groups
                         )
                     ):
@@ -1023,10 +988,6 @@ def run(args, model, label, mode, concurrency, output):
                     if args.require_cuda_token_burst:
                         if not cuda_bursts:
                             result["status"] = "missing_timed_cuda_token_burst"
-                        elif args.physical128 and not any(
-                            rows > 64 for rows, _ in cuda_bursts
-                        ):
-                            result["status"] = "missing_timed_wide_cuda_token_burst"
                         elif max(steps for _, steps in cuda_bursts) < (
                             args.gpu_token_burst_width or 2
                         ):
@@ -1469,45 +1430,6 @@ def run(args, model, label, mode, concurrency, output):
             or any(q[2] for q in canonical)
         ):
             result["status"] = "missing_florence_canonical_gemm"
-        if args.require_physical128:
-            # These groups count model callbacks, each of which may partition
-            # into two already-qualified 64-page CUDA packets. Verify the
-            # actual backend packet count as well as the wider dense step.
-            claims = re.findall(
-                r"LIGHTONOCR3 packed_step_prefill_items=(\d+) packed_step_decode_items=(\d+) packed_step_query_rows=(\d+)",
-                text,
-            )
-            callbacks = re.findall(
-                r"LIGHTONOCR3 packed_recurrent_groups=(\d+) packed_recurrent_rows=(\d+)",
-                text,
-            )
-            shape_matches = len(claims) == len(callbacks) and all(
-                int(rows) == (int(prefill) + int(decode)) * int(groups)
-                for (prefill, decode, _), (groups, rows) in zip(claims, callbacks)
-            )
-            expected_packets = sum(
-                int(groups) * ((int(prefill) + int(decode) + 63) // 64)
-                for (prefill, decode, _), (groups, _) in zip(claims, callbacks)
-            )
-            # Graph replay skips host recording counters. Warm/learn/capture
-            # records carry their independently checked two-step packet count.
-            graph_recorded_packets = sum(
-                int(v)
-                for v in re.findall(
-                    r"LIGHTONOCR3 cuda_model_graph_recorded_ragged_packets=(\d+)", text
-                )
-            )
-            expected_packets += graph_recorded_packets
-            result["cuda_graph_recorded_ragged_packets"] = graph_recorded_packets
-            actual_packets = result["lighton_ragged_recurrent_calls"]
-            result["cuda_ragged_expected_packets"] = expected_packets
-            result["cuda_ragged_observed_packets"] = actual_packets
-            if (
-                not shape_matches
-                or not expected_packets
-                or actual_packets != expected_packets
-            ):
-                result["status"] = "wide_recurrent_packet_count_mismatch"
         result["lighton_parallel_prefix_calls"] = sum(
             int(n)
             for n in re.findall(r"LIGHTONOCR3 cuda_parallel_prefix_calls=(\d+)", text)
@@ -1736,10 +1658,7 @@ def run(args, model, label, mode, concurrency, output):
             if not any(n > max(64, args.batch_window) for n in sizes):
                 result["status"] = "missing_timed_extended_epoch"
             if any(n > 256 for n in sizes) or any(
-                row["registered_window_peak"]
-                > (args.batch_window if args.physical128 else 64)
-                or row["physical_rows_limit"]
-                > (args.batch_rows if args.physical128 else 64)
+                row["registered_window_peak"] > 64 or row["physical_rows_limit"] > 64
                 for row in result["registered_windows_including_untimed_warmup"]
             ):
                 result["status"] = "extended_epoch_window_limit_exceeded"
@@ -1781,7 +1700,6 @@ def main():
         action="store_true",
         help="Require matching model-load placement diagnostics for every CUDA recurrent session",
     )
-    parser.add_argument("--cuda-batch", action="store_true")
     parser.add_argument(
         "--model", action="append", required=True, help="LABEL=CHECKPOINT_DIRECTORY"
     )
@@ -1797,8 +1715,6 @@ def main():
     parser.add_argument("--batch-rows", type=int, default=8)
     parser.add_argument("--physical32", action="store_true")
     parser.add_argument("--physical64", action="store_true")
-    parser.add_argument("--physical128", action="store_true")
-    parser.add_argument("--require-physical128", action="store_true")
     parser.add_argument("--compact-kv", action="store_true")
     parser.add_argument("--require-compact-kv", action="store_true")
     parser.add_argument("--require-florence-canonical-gemm", action="store_true")
@@ -1980,20 +1896,6 @@ def main():
         metavar="ROWS",
         help="Require a timed graph replay at this exact cohort width",
     )
-    parser.add_argument(
-        "--require-declared-model-graph-replay-rows",
-        type=int,
-        choices=range(2, 129),
-        metavar="MIN_ROWS",
-        help="Require a timed replay using a declared workspace at or above this width",
-    )
-    parser.add_argument(
-        "--require-rebound-model-graph-replay-rows",
-        type=int,
-        choices=range(2, 129),
-        metavar="MIN_ROWS",
-        help="Require a completed replay after rebinding at or above this width",
-    )
     parser.add_argument("--require-wide-packed-prefill", action="store_true")
     parser.add_argument("--require-lighton-norm-weight-cache", action="store_true")
     parser.add_argument("--require-florence-bart-ffn", action="store_true")
@@ -2116,10 +2018,6 @@ def main():
         parser.error("--require-recurrent-placement requires --backend=cuda")
     if args.cuda_recurrent_core and args.backend != "cuda":
         parser.error("--cuda-recurrent-core requires --backend=cuda")
-    if args.cuda_batch and (
-        args.backend != "cuda" or args.cuda_recurrent_core is False
-    ):
-        parser.error("--cuda-batch requires the CUDA recurrent core")
     if args.bf16_projection_rounds and (
         not args.policy_rounds
         or len(args.bf16_projection_rounds) != len(args.policy_rounds)
@@ -2269,7 +2167,7 @@ def main():
         parser.error("requests must be positive; client concurrency must be 1..256")
     if args.admission_units < 1:
         parser.error("admission units must be positive")
-    if sum([args.physical32, args.physical64, args.physical128]) > 1:
+    if sum([args.physical32, args.physical64]) > 1:
         parser.error("choose only one physical row ceiling")
     if args.cuda_wide_microbatches and args.backend != "cuda":
         parser.error("wide microbatches require CUDA")
@@ -2290,65 +2188,16 @@ def main():
             )
         if args.require_model_graph_replay_rows > args.batch_rows:
             parser.error("--require-model-graph-replay-rows must fit --batch-rows")
-    if args.require_declared_model_graph_replay_rows is not None:
-        if not (
-            args.backend == "cuda"
-            and args.cuda_batch
-            and args.policy_rounds
-            and "batch" in args.modes
-        ):
-            parser.error(
-                "--require-declared-model-graph-replay-rows requires timed CUDA batch --policy-rounds"
-            )
-        if args.require_declared_model_graph_replay_rows > args.batch_rows:
-            parser.error(
-                "--require-declared-model-graph-replay-rows must fit --batch-rows"
-            )
-    if args.require_rebound_model_graph_replay_rows is not None:
-        if not (
-            args.backend == "cuda"
-            and args.cuda_batch
-            and args.policy_rounds
-            and "batch" in args.modes
-        ):
-            parser.error(
-                "--require-rebound-model-graph-replay-rows requires timed CUDA batch --policy-rounds"
-            )
-        if args.require_rebound_model_graph_replay_rows > args.batch_rows:
-            parser.error(
-                "--require-rebound-model-graph-replay-rows must fit --batch-rows"
-            )
-    if args.require_physical128 and not args.policy_rounds:
-        parser.error("--require-physical128 requires timed --policy-rounds")
-    if args.require_physical128 and not args.physical128:
-        parser.error("--require-physical128 requires --physical128")
-    if args.physical128 and not (
-        args.backend == "cuda"
-        and args.cuda_batch
-        and args.packed_mixed
-        and args.extended_epoch
-    ):
-        parser.error(
-            "--physical128 requires CUDA batching, packed mixed execution and an extended epoch"
-        )
-    if not 1 <= args.pages_per_request <= 64 or not 1 <= args.batch_rows <= (
-        128 if args.physical128 else 64
-    ):
-        parser.error(
-            "pages per request must be 1..64; batch rows may reach 128 with --physical128"
-        )
-    if args.batch_rows > 32 and not (args.physical64 or args.physical128):
+    if not 1 <= args.pages_per_request <= 64 or not 1 <= args.batch_rows <= 64:
+        parser.error("pages per request and batch rows must be 1..64")
+    if args.batch_rows > 32 and not args.physical64:
         parser.error("more than thirty-two physical rows requires --physical64")
-    if args.batch_rows > 16 and not (
-        args.physical32 or args.physical64 or args.physical128
-    ):
+    if args.batch_rows > 16 and not (args.physical32 or args.physical64):
         parser.error(
             "more than sixteen physical rows requires --physical32 or --physical64"
         )
-    if (args.physical32 or args.physical64 or args.physical128) and not (
-        args.continuous or args.cuda_batch
-    ):
-        parser.error("physical row overrides require --continuous or --cuda-batch")
+    if (args.physical32 or args.physical64) and not args.continuous:
+        parser.error("physical row overrides require --continuous")
     if args.share_decoder_scratch and (
         not args.device_recurrent_state or not args.continuous
     ):
@@ -2357,13 +2206,7 @@ def main():
         )
     if args.logical64 and not (args.physical32 or args.physical64):
         parser.error("--logical64 requires --physical32 or --physical64")
-    if (
-        not 1
-        <= args.batch_window
-        <= (
-            128 if args.physical128 else 64 if args.logical64 or args.physical64 else 32
-        )
-    ):
+    if not 1 <= args.batch_window <= (64 if args.logical64 or args.physical64 else 32):
         parser.error(
             "batch window must be 1..32, or 1..64 with --logical64 or --physical64"
         )
@@ -2424,7 +2267,6 @@ def main():
         "hardware": hardware(),
         "backend": args.backend,
         "cuda_recurrent_core": args.cuda_recurrent_core,
-        "cuda_batch": args.cuda_batch,
         "runtime_commit": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True
         ).strip(),

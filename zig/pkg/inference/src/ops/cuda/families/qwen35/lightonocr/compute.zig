@@ -81,7 +81,6 @@ const f32ToBf16BitsRoundNearestEven = cuda_compute.f32ToBf16BitsRoundNearestEven
 const freeTensor = cuda_compute.freeTensor;
 const isImmutableResidentWeight = cuda_compute.isImmutableResidentWeight;
 const lightOnDevice = cuda_compute.lightOnDevice;
-const lightOnOwnedDecodeCapture = cuda_compute.lightOnOwnedDecodeCapture;
 const linearNoBiasWithDestination = cuda_compute.linearNoBiasWithDestination;
 const makeRetainedTensorView = cuda_compute.makeRetainedTensorView;
 const metadataOnlyTestCompute = cuda_compute.metadataOnlyTestCompute;
@@ -97,7 +96,6 @@ const synchronizeAndDrainDeferredDeviceFreesUnlockedUsing = cuda_compute.synchro
 const takeLightOnDeferredBufferUnlocked = cuda_compute.takeLightOnDeferredBufferUnlocked;
 const tensorFromCt = cuda_compute.tensorFromCt;
 const validateAttentionWorkspaceAliases = cuda_compute.validateAttentionWorkspaceAliases;
-const validateFfnScratch = cuda_compute.validateFfnScratch;
 const vtable = cuda_compute.vtable;
 const CacheFunding = CudaCompute.CacheFunding;
 const DerivedWeightStorage = CudaCompute.DerivedWeightStorage;
@@ -147,10 +145,6 @@ pub const State = struct {
     ffn_bf16_inputs: bool = false,
     ffn_block_enabled: bool = false,
     physical128_enabled: bool = false,
-    cuda_burst_calls: u64 = 0,
-    cuda_burst_extra_steps: u64 = 0,
-    cuda_burst_extra_rows: u64 = 0,
-    cuda_burst_max_width: u64 = 0,
     activation: @import("../../../bf16_fusions.zig").Module = .{},
     fused_ffn_calls: usize = 0,
     cached_mrope_enabled: bool = false,
@@ -180,17 +174,11 @@ pub const State = struct {
     ragged_recurrent_enabled: bool = false,
     fused_gdn_decode_enabled: bool = false,
     burst_readback: @import("../../../burst_readback.zig").Slot = .{},
-    async_burst_downloads: usize = 0,
-    async_burst_interleavings: usize = 0,
-    packed_async_downloads: usize = 0,
-    packed_async_interleavings: usize = 0,
-    packed_sync_downloads: usize = 0,
     norm_catalog: []const LightOnNormRecord = &.{},
     norm_catalog_published: bool = false,
     norm_catalog_valid: std.atomic.Value(bool) = .init(false),
     // Armed only by real managed cold publication after legacy roots upgraded.
     // Existing hits stay usable; new norm roots require actual cold Funding.
-    decode_graph_enabled: bool = false,
 
     /// Routes chosen from the environment and the device when the backend starts.
     /// `automatic` enables the routes qualified for this device and library set.
@@ -207,7 +195,6 @@ pub const State = struct {
             .bf16_decode_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_DECODE_OUTPUTS"),
             .bf16_projection_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PROJECTION_OUTPUTS"),
             .bf16_prefill_ffn = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PREFILL_FFN"),
-            .decode_graph_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_MODEL_GRAPH", profile == .lightonocr3),
             .fused_ffn = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_FUSED_FFN"),
             .ffn_bf16_inputs = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_FFN_BF16_INPUTS", automatic),
             .ffn_block_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_FFN_BLOCK", automatic),
@@ -396,177 +383,9 @@ pub fn lightOnAdjustedNormWeight(cb: *const ops.ComputeBackend, weight: CT, dim:
     return adjusted;
 }
 
-/// Token IDs stay on the CUDA stream until the complete bounded burst
-/// drains. No page state or caller-owned input is captured by this object.
-pub const LightOnTokenBurst = struct {
-    owner: *CudaCompute,
-    bank: CT,
-    embedding_weight: CT,
-    suppress: buffer_mod.DeviceBuffer,
-    suppress_count: usize,
-    rows: usize,
-    steps: usize,
-    hidden: usize,
-    vocab: usize,
-    drained: bool = false,
-    metadata_backing: buffer_mod.DeviceBuffer = .{},
-    head_scratch: buffer_mod.DeviceBuffer = .{},
-    selection_scratch: buffer_mod.DeviceBuffer = .{}, // borrowed from the burst or the declared projection stage
-
-    pub fn deinit(burst: *@This()) void {
-        // Cancellation and encoding failures must retain the token bank
-        // until every queued embedding consumer has finished.
-        if (!burst.drained) burst.owner.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-        const cb = burst.owner.computeBackend();
-        cb.free(burst.bank);
-        releaseDeviceBuffer(burst.owner, &burst.metadata_backing);
-        releaseDeviceBuffer(burst.owner, &burst.head_scratch);
-        burst.* = undefined;
-    }
-    pub fn projectArgmax(burst: *@This(), hidden: CT, head: CT, step: usize) !void {
-        if (step >= burst.steps) return error.InvalidShape;
-        const self = burst.owner;
-        const cb = self.computeBackend();
-        const input = tensorFromCt(hidden);
-        const weight = tensorFromCt(head);
-        const fused = @import("../../../projection_top1_bf16.zig");
-        if (!self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
-            self.fusedHeadAvailable(weight, burst.rows, burst.hidden, burst.vocab) and !input.strict_resident_training)
-        {
-            const layout = try fused.Scratch.forRows(burst.rows);
-            // Both planes stay live through the finish kernel. Use one
-            // admitted range and retain it through the whole burst.
-            if (burst.head_scratch.ptr == 0) burst.head_scratch = allocDeviceBuffer(self, layout.bytes) catch .{};
-            if (burst.head_scratch.ptr != 0) return burst.runFusedHead(input, weight, step, burst.head_scratch);
-        }
-        const logits = try cb.linearNoBias(hidden, head, burst.rows, burst.hidden, burst.vocab);
-        defer cb.free(logits);
-        try burst.argmax(logits, step);
-    }
-    pub fn runFusedHead(burst: *@This(), input: *const CudaTensor, weight: *const CudaTensor, step: usize, backing: buffer_mod.DeviceBuffer) !void {
-        const self = burst.owner;
-        const fused = @import("../../../projection_top1_bf16.zig");
-        if (step >= burst.steps or input.strict_resident_training or !self.fusedHeadAvailable(weight, burst.rows, burst.hidden, burst.vocab)) return error.InvalidExecutionPlan;
-        try ensureF32(input);
-        try ensureCount(input, try checkedMul(burst.rows, burst.hidden));
-        try ensureCount(weight, try checkedMul(burst.hidden, burst.vocab));
-        const layout = try fused.Scratch.forRows(burst.rows);
-        const scratch = try layout.bind(backing);
-        const bytes = burst.rows * @sizeOf(u32);
-        const output = try tensorFromCt(burst.bank).buffer.borrowRange(step * bytes, bytes);
-        const request = fused.Request{ .input = input.buffer, .weight = weight.buffer, .partial = scratch.partial, .indices = scratch.indices, .suppress = burst.suppress, .output = output, .rounded = scratch.rounded, .rows = burst.rows, .hidden = burst.hidden, .suppress_count = burst.suppress_count };
-        burst.drained = false;
-        try self.lighton.head.run(&self.ctx, request);
-        self.stats.launch_argmax += 1;
-    }
-
-    pub fn argmax(burst: *@This(), logits: CT, step: usize) !void {
-        return burst.argmaxRange(logits, step, 0, burst.rows);
-    }
-    pub fn argmaxRange(burst: *@This(), logits: CT, step: usize, first: usize, rows: usize) !void {
-        if (step >= burst.steps or first > burst.rows or rows > burst.rows - first) return error.InvalidShape;
-        const self = burst.owner;
-        const input = tensorFromCt(logits);
-        try ensureF32(input);
-        try ensureCount(input, try checkedMul(rows, burst.vocab));
-        const bank = tensorFromCt(burst.bank).buffer;
-        const bytes = try checkedMul(rows, @sizeOf(u32));
-        const output = buffer_mod.DeviceBuffer{ .ptr = bank.ptr + (step * burst.rows + first) * @sizeOf(u32), .len = bytes };
-        burst.drained = false;
-        const launched = try self.submitRowArgmax(output, input.buffer, 0, rows, burst.vocab, burst.suppress, burst.suppress_count, burst.selection_scratch);
-        if (!launched) return error.UnsupportedOperation;
-        self.stats.launch_argmax += 1;
-    }
-    pub fn embedding(burst: *@This(), step: usize) !CT {
-        return burst.embeddingWithDestination(step, null);
-    }
-    pub fn embeddingWithDestination(burst: *@This(), step: usize, destination: ?CT) !CT {
-        if (step >= burst.steps) return error.InvalidShape;
-        var ids = tensorFromCt(burst.bank).*;
-        const bytes = try checkedMul(burst.rows, @sizeOf(u32));
-        ids.buffer = .{ .ptr = ids.buffer.ptr + step * bytes, .len = bytes };
-        ids.elem_count = burst.rows;
-        var shape = [_]i64{@intCast(burst.rows)};
-        ids.shape = &shape;
-        burst.drained = false;
-        // The descriptor is borrowed only for this launch. The bank and
-        // immutable model embedding outlive every consumer on this stream.
-        return (try embeddingLookupTensorScaledCommon(burst.owner, burst.embedding_weight, @ptrCast(&ids), burst.rows, burst.hidden, 1.0, destination)) orelse error.UnsupportedOperation;
-    }
-    pub fn beginRead(burst: *@This(), count: usize) !?@import("../../../burst_readback.zig").Pending {
-        if (count != try checkedMul(burst.steps, burst.rows)) return error.InvalidShape;
-        const self = burst.owner;
-        if (self.capability_profile != .lightonocr3 or cudaPinnedScalarDownloadsDisabled() or
-            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
-        const source = tensorFromCt(burst.bank).buffer;
-        const bytes = try checkedMul(count, @sizeOf(u32));
-        const pending = if (self.ctx.video_cache_budget.admission != null)
-            if (try self.acquireBurstReadbackSlot()) |slot| try slot.beginPrepared(&self.ctx, source, bytes) else null
-        else
-            try self.lighton.burst_readback.beginUnadmitted(&self.ctx, source, bytes);
-        if (pending != null) {
-            if (burst.steps == 1) self.lighton.packed_async_downloads += 1 else self.lighton.async_burst_downloads += 1;
-            self.stats.d2h_bytes += count * @sizeOf(u32);
-        }
-        return pending;
-    }
-    pub fn noteReadCompleted(burst: *@This(), before_launches: usize) void {
-        burst.drained = true;
-        if (burst.owner.ctx.stats.kernel_launches > before_launches) {
-            if (burst.steps == 1) burst.owner.lighton.packed_async_interleavings += 1 else burst.owner.lighton.async_burst_interleavings += 1;
-        }
-    }
-    pub fn read(burst: *@This(), output: []u32) !void {
-        if (output.len != try checkedMul(burst.steps, burst.rows)) return error.InvalidShape;
-        try copyToHostTrackedAndSync(burst.owner, tensorFromCt(burst.bank).buffer, std.mem.sliceAsBytes(output));
-        if (burst.steps == 1) burst.owner.lighton.packed_sync_downloads += 1;
-        burst.drained = true;
-    }
-    pub fn noteCompleted(burst: *const @This()) void {
-        burst.owner.lighton.cuda_burst_calls += 1;
-        burst.owner.lighton.cuda_burst_extra_steps += burst.steps - 1;
-        burst.owner.lighton.cuda_burst_extra_rows += (burst.steps - 1) * burst.rows;
-        burst.owner.lighton.cuda_burst_max_width = @max(burst.owner.lighton.cuda_burst_max_width, burst.steps);
-    }
-};
-
-pub fn beginLightOnTokenBurst(cb: *const ops.ComputeBackend, embedding_weight: CT, rows: usize, steps: usize, hidden: usize, vocab: usize, suppress_ids: []const i32) !?LightOnTokenBurst {
-    if (comptime !cuda_enabled) return null;
-    if (!cb.isDirect(.cuda)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (self.capability_profile != .lightonocr3 or self.lazy_host_store != null or self.resident_training_cache or
-        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-        !lightOnDevice(self).tensorCores() or
-        rows == 0 or rows > 128 or steps == 0 or steps > 8 or (hidden != 1024 and hidden != 2560) or
-        vocab == 0 or vocab > std.math.maxInt(i32) or
-        self.kernels.embedding_lookup_i32_bf16_weight_f32 == null or
-        (if (suppress_ids.len == 0) self.kernels.argmax_rows_f32 == null else self.kernels.argmax_rows_suppress_f32 == null)) return null;
-    const weight = tensorFromCt(embedding_weight);
-    if (weight.dtype != .bf16 or weight.quant_type != null or !isImmutableResidentWeight(self, weight)) return null;
-    try ensureCount(weight, try checkedMul(hidden, vocab));
-    const token_count = try checkedMul(rows, steps);
-    const token_bytes = try checkedMul(token_count, @sizeOf(u32));
-    const suppression_bytes = try checkedMul(suppress_ids.len, @sizeOf(i32));
-    // Token output and immutable suppression IDs stay live for the same
-    // burst. Give them disjoint views of one admitted allocation.
-    const storage = try self.allocRowSelectionBank(try checkedAdd(token_bytes, suppression_bytes), rows, vocab, suppress_ids.len, allocDeviceBuffer);
-    var metadata = storage.storage;
-    errdefer releaseDeviceBuffer(self, &metadata);
-    const tokens = try metadata.borrowRange(0, token_bytes);
-    const suppression: buffer_mod.DeviceBuffer = if (suppression_bytes != 0) try metadata.borrowRange(token_bytes, suppression_bytes) else .{};
-    const shape = try allocShape2(self.allocator, steps, rows);
-    errdefer self.allocator.free(shape);
-    errdefer self.ctx.synchronize() catch {};
-    if (suppression_bytes != 0) try copyFromHostTracked(self, suppression, std.mem.sliceAsBytes(suppress_ids));
-    const bank = try createTensorWithDType(self, tokens, shape, token_count, .i32);
-    tensorFromCt(bank).owns_buffer = false;
-    return .{ .owner = self, .bank = bank, .metadata_backing = metadata, .selection_scratch = storage.partials, .embedding_weight = embedding_weight, .suppress = suppression, .suppress_count = suppress_ids.len, .rows = rows, .steps = steps, .hidden = hidden, .vocab = vocab };
-}
-
 pub fn lightOnAttentionInputs(cb: *const ops.ComputeBackend, query_gate: CT, key: CT, query_weight: CT, key_weight: CT, positions: []const u32, rows: usize, query_heads: usize, key_heads: usize) !?LightOnAttentionInputs {
-    const InputLayout = @import("../../../bounded_decode_graph.zig").AttentionInputs;
     if (!lightOnProjectionResidualEnabled(cb) or rows == 0 or rows > 8192 or
-        !InputLayout.supports(query_heads, key_heads, 256)) return null;
+        !((query_heads == 8 and key_heads == 2) or (query_heads == 16 and key_heads == 4))) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (positions.len != rows * 3) return error.InvalidShape;
     const inputs = [_]*const CudaTensor{ tensorFromCt(query_gate), tensorFromCt(key), tensorFromCt(query_weight), tensorFromCt(key_weight) };
@@ -576,20 +395,16 @@ pub fn lightOnAttentionInputs(cb: *const ops.ComputeBackend, query_gate: CT, key
         try ensureCount(input, count);
         if (input.buffer.ptr == 0 or input.buffer.len < count * 4) return error.InvalidShape;
     }
-    // Reuse the existing admitted position cache (or graph-owned positions).
+    // Reuse the existing admitted position cache.
     // A declined cache uses the ordinary unfused path without new storage.
     const position_buffer = (try cachedLightOnMropePositions(self, positions)) orelse return null;
     const q_count = rows * query_heads * 256;
     const k_count = rows * key_heads * 256;
-    const destinations = if (self.bounded_decode_graph.active)
-        try self.bounded_decode_graph.bindAttentionInputs(try InputLayout.init(rows, query_heads, key_heads, 256))
-    else
-        null;
-    const query = try self.allocLightOnF32Tensor(rows, query_heads * 256, if (destinations) |value| value[0] else null);
+    const query = try self.allocLightOnF32Tensor(rows, query_heads * 256, null);
     errdefer cb.free(query);
-    const output_key = try self.allocLightOnF32Tensor(rows, key_heads * 256, if (destinations) |value| value[1] else null);
+    const output_key = try self.allocLightOnF32Tensor(rows, key_heads * 256, null);
     errdefer cb.free(output_key);
-    const gate = try self.allocLightOnF32Tensor(rows, query_heads * 256, if (destinations) |value| value[2] else null);
+    const gate = try self.allocLightOnF32Tensor(rows, query_heads * 256, null);
     errdefer cb.free(gate);
     errdefer self.ctx.synchronize() catch {};
     try self.lighton.attention_inputs.run(&self.ctx, .{
@@ -635,12 +450,7 @@ pub fn lightOnProjectionResidual(cb: *const ops.ComputeBackend, input_ct: CT, we
     const staged = (try stageBf16ActivationForCublasLt(self, input, rows, in_dim)) orelse return null;
     const count = try checkedMul(rows, hidden);
     const bytes = try checkedMul(count, @sizeOf(f32));
-    const destination = if (self.bounded_decode_graph.active) try self.bounded_decode_graph.bindAttentionResidual(bytes) else null;
-    if (destination) |output| {
-        const regions = [_]buffer_mod.DeviceBuffer{ input.buffer, staged, weight.buffer, residual.buffer, output };
-        try buffer_mod.validateRegions(5, regions, .{ input.buffer.len, staged.len, weight.buffer.len, bytes, bytes }, .{ 4, 2, 2, 4, 4 }, 4);
-    }
-    var output = try OwnedF32Output.fromOwnedShapeDestination(self, try allocShape2(self.allocator, rows, hidden), count, bytes, destination);
+    var output = try OwnedF32Output.fromOwnedShapeDestination(self, try allocShape2(self.allocator, rows, hidden), count, bytes, null);
     defer output.deinit();
     errdefer self.ctx.synchronize() catch {};
     var operation_profile = beginOperationProfile(self, .attention_output, .bf16_projection, rows);
@@ -770,7 +580,7 @@ pub fn lightOnInputProjections(cb: *const ops.ComputeBackend, input_ct: CT, weig
     if (comptime !cuda_enabled) return null;
     if (!lightOnProjectionFusionEnabled(cb)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (self.lazy_host_store != null or ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self)) or
+    if (self.lazy_host_store != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         !lightOnDevice(self).portableKernels() or
         rows == 0 or rows > 8192 or !inputProjectionGeometry(hidden, mixed_dim, z_dim, heads) or
         !cudaCublasLtEnabled() or self.cublaslt == null) return null;
@@ -818,40 +628,15 @@ pub fn lightOnInputProjections(cb: *const ops.ComputeBackend, input_ct: CT, weig
     const staged = activation.buffer;
     const count = try checkedMul(rows, total_width);
     const joined_bytes = try checkedMul(count, @sizeOf(f32));
-    const owner = &self.bounded_decode_graph;
-    const assigned = owner.active and rows == owner.rows and hidden == owner.hidden;
-    const destination = if (assigned) try owner.bindJoinedRecurrentProjection(joined_bytes) else null;
-    var assigned_outputs: [4]?buffer_mod.DeviceBuffer = @splat(null);
-    if (assigned) {
-        for (widths, &assigned_outputs, 0..) |width, *output_destination, index| {
-            const bytes = try checkedMul(try checkedMul(rows, width), @sizeOf(f32));
-            output_destination.* = try owner.bindRecurrentProjection(@fromBackingInt(@intCast(index)), bytes);
-        }
-    }
-    if (destination) |dst| {
-        // The joined result is written before splitting into the four
-        // projections, while staged activations and packed weights are live.
-        const regions = [_]buffer_mod.DeviceBuffer{
-            staged,
-            combined,
-            dst,
-            assigned_outputs[0] orelse return error.InvalidExecutionPlan,
-            assigned_outputs[1] orelse return error.InvalidExecutionPlan,
-            assigned_outputs[2] orelse return error.InvalidExecutionPlan,
-            assigned_outputs[3] orelse return error.InvalidExecutionPlan,
-        };
-        const needs = [_]usize{ staged.len, combined.len, joined_bytes, regions[3].len, regions[4].len, regions[5].len, regions[6].len };
-        try buffer_mod.validateRegions(7, regions, needs, .{ 2, 2, 4, 4, 4, 4, 4 }, 2);
-    }
-    var joined = destination orelse try allocDeviceBuffer(self, joined_bytes);
-    defer if (destination == null) releaseDeviceBuffer(self, &joined);
+    var joined = try allocDeviceBuffer(self, joined_bytes);
+    defer releaseDeviceBuffer(self, &joined);
     try convertBf16ActivationForCublasLt(self, input, activation, rows);
     if (!try runCublasLtBf16Matmul(self, joined, staged, combined, cublasLtWorkspace(self), rows, hidden, total_width)) return null;
     self.stats.bf16_cublaslt_linear_calls += 1;
     errdefer self.ctx.synchronize() catch {};
     // The one-row GEMM already writes four contiguous output planes.
     // Each view keeps the joined device allocation alive independently.
-    if (rows == 1 and !owner.active) {
+    if (rows == 1) {
         const parent_ct = parent: {
             const shape = try allocShape2(self.allocator, 1, total_width);
             errdefer self.allocator.free(shape);
@@ -880,19 +665,11 @@ pub fn lightOnInputProjections(cb: *const ops.ComputeBackend, input_ct: CT, weig
     var created: usize = 0;
     errdefer for (outputs[0..created]) |output| cb.free(output);
     for (widths, 0..) |width, i| {
-        if (assigned) {
-            const elements = try checkedMul(rows, width);
-            const bytes = try checkedMul(elements, @sizeOf(f32));
-            var output = try OwnedF32Output.fromOwnedShapeDestination(self, try allocShape2(self.allocator, rows, width), elements, bytes, assigned_outputs[i]);
-            outputs[i] = output.intoTensor();
-        } else {
-            outputs[i] = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })).?;
-        }
+        outputs[i] = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })).?;
         created += 1;
     }
     try self.lighton.recurrent.init(&self.ctx);
     try self.lighton.recurrent.splitProjections(&self.ctx, .{ tensorFromCt(outputs[0]).buffer.ptr, tensorFromCt(outputs[1]).buffer.ptr, tensorFromCt(outputs[2]).buffer.ptr, tensorFromCt(outputs[3]).buffer.ptr, joined.ptr }, @intCast(count), @intCast(mixed_dim), @intCast(z_dim), @intCast(heads));
-    if (destination) |span| owner.bound_recurrent_joined_projection_bytes = span.len;
     self.lighton.fused_projection_calls += 1;
     return outputs;
 }
@@ -974,7 +751,6 @@ pub fn prepareLightOnRecurrentStateWithBudget(self: *CudaCompute, state: *@impor
     // Exact owner callback is installed even when optional pooling is off.
     state.release_context = self;
     state.release_buffer_with_cleanup = &recycleLightOnStateBufferWithCleanup;
-    state.prepare_release_with_cleanup = &prepareLightOnStateReleaseWithCleanup;
     if (lightOnStatePoolEnabled(self)) {
         state.release_context = self;
         state.release_buffer = &recycleLightOnStateBuffer;
@@ -1046,14 +822,12 @@ pub fn lightOnCompactBf16FfnBlock(self: *CudaCompute, request: CudaCompute.Dense
     const wide_count = try checkedMul(rows, intermediate);
     try self.lighton.activation.init(&self.ctx);
     const layout = try CudaCompute.DenseFfnProgram.Layout.initCompact(rows, hidden, intermediate);
-    const assigned = if (self.bounded_decode_graph.active) try self.bounded_decode_graph.bindFfnScratch(layout) else null;
-    const capture = if (assigned == null and self.execution_scope != null) try SourceLinearTemporary.preflightCapture(self) else false;
-    const output = try denseFfnOutput(self, input, norm, weights, layout, assigned != null);
+    const capture = if (self.execution_scope != null) try SourceLinearTemporary.preflightCapture(self) else false;
+    const output = try denseFfnOutput(self, layout);
     errdefer freeTensor(self, output);
-    var temporary: ?SourceLinearTemporary = if (assigned == null) try SourceLinearTemporary.acquireCachedOrDeclared(self, layout.scratch_bytes, capture) else null;
-    defer if (temporary) |*storage| storage.deinit(self);
-    const scratch = assigned orelse temporary.?.bank;
-    if (assigned != null) try validateFfnScratch(scratch, input, norm, weights);
+    var temporary = try SourceLinearTemporary.acquireCachedOrDeclared(self, layout.scratch_bytes, capture);
+    defer temporary.deinit(self);
+    const scratch = temporary.bank;
     // The initial BF16 normalization dies after both projections. Gate and
     // up die after SiLU, so the down projection can write over the gate.
     const normalized = try scratch.borrowRange(0, narrow_count * @sizeOf(u16));
@@ -1097,11 +871,11 @@ pub fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBias
         self.lazy_host_store != null or // Paired source addresses must remain immutable.
         !lightOnDevice(self).portableKernels() or
         request.rows == 0 or request.rows > 8192 or request.activation != .silu or
-        // A plan segment's recording captures it as the bounded decode
-        // graph's does: declining inside one made the planned step's
+        // A plan segment's recording captures it: declining inside one
+        // made the planned step's
         // recording diverge from its guide (`PlanDiverged at gatedFfnNoBias`)
         // and every step run unrecorded.
-        ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self) and !self.plan_frame.active)) return null;
+        ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !self.plan_frame.active)) return null;
     if (self.derived_weights_retiring) return null;
     const rows = request.rows;
     const hidden = request.hidden_size;
@@ -1129,9 +903,8 @@ pub fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBias
         const staged = (try stageBf16ActivationForCublasLt(self, input, rows, hidden)) orelse return null;
         const bytes = try checkedMul(try checkedMul(rows, intermediate), 4);
         const layout = try CudaCompute.DenseFfnProgram.Layout.init(rows, hidden, intermediate, 0);
-        const assigned = try self.bounded_decode_graph.bindGateUp(rows, hidden, layout.scratch_bytes, &.{ input.buffer, staged, gate.buffer, up.buffer, down.buffer });
-        var scratch = if (assigned) |storage| storage.scratch else try allocOperationScratch(self, layout.scratch_bytes);
-        defer if (assigned == null) releaseDeviceBuffer(self, &scratch);
+        var scratch = try allocOperationScratch(self, layout.scratch_bytes);
+        defer releaseDeviceBuffer(self, &scratch);
         const gate_values = try scratch.borrowRange(layout.gate_offset, bytes);
         const up_values = try scratch.borrowRange(layout.up_offset, bytes);
         const activated = try scratch.borrowRange(0, bytes / 2);
@@ -1140,7 +913,7 @@ pub fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBias
         if (!try runCublasLtBf16Matmul(self, gate_values, staged, gate.buffer, workspace, rows, hidden, intermediate) or
             !try runCublasLtBf16Matmul(self, up_values, staged, up.buffer, workspace, rows, hidden, intermediate)) return error.CublasLtError;
         self.stats.bf16_cublaslt_linear_calls += 2;
-        const output = try lightOnFfnBf16Down(self, .{ .separate = .{ .gate = gate_values, .up = up_values } }, down, rows, hidden, intermediate, activated, if (assigned) |storage| storage.output else null);
+        const output = try lightOnFfnBf16Down(self, .{ .separate = .{ .gate = gate_values, .up = up_values } }, down, rows, hidden, intermediate, activated, null);
         self.lighton.fused_ffn_calls += 1;
         return output;
     }
@@ -1150,15 +923,14 @@ pub fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBias
     const mode: @import("../../../dense_ffn_workspace.zig").GateUp = if (self.lighton.ffn_bf16_inputs) .joined_bf16 else .joined_f32;
     const layout = try mode.joined(rows, intermediate);
     const activation_bytes = layout.activation.bytes;
-    const assigned = try self.bounded_decode_graph.bindGateUp(rows, hidden, layout.bytes, &.{ input.buffer, staged, pair, down.buffer });
-    var scratch = if (assigned) |storage| storage.scratch else try allocOperationScratch(self, layout.bytes);
-    defer if (assigned == null) releaseDeviceBuffer(self, &scratch);
+    var scratch = try allocOperationScratch(self, layout.bytes);
+    defer releaseDeviceBuffer(self, &scratch);
     const projected = try scratch.borrowRange(0, layout.projection);
     if (!try runCublasLtBf16Matmul(self, projected, staged, pair, cublasLtWorkspace(self), rows, hidden, two_intermediate)) return null;
     self.stats.bf16_cublaslt_linear_calls += 1;
     const activation = try scratch.borrowRange(layout.activation.offset, activation_bytes);
     if (self.lighton.ffn_bf16_inputs) {
-        const output = try lightOnFfnBf16Down(self, .{ .joined = projected }, down, rows, hidden, intermediate, activation, if (assigned) |storage| storage.output else null);
+        const output = try lightOnFfnBf16Down(self, .{ .joined = projected }, down, rows, hidden, intermediate, activation, null);
         self.lighton.fused_ffn_calls += 1;
         return output;
     }
@@ -1170,11 +942,7 @@ pub fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBias
     defer cb.free(activated);
     try self.kernels.launchActivationMultiplyFusedGateUpF32(&self.ctx, tensorFromCt(activated).buffer, projected, rows, intermediate, @backingInt(request.activation));
     self.stats.launch_elementwise += 1;
-    const destination: ?buffer_mod.DeviceBuffer = if (assigned) |storage| storage.output else null;
-    const output = if (destination != null)
-        try cb.observeBackendEntry(.linear_no_bias, &linearNoBiasWithDestination, .{ self, activated, request.down_weight, rows, intermediate, hidden, false, destination })
-    else
-        try cb.linearNoBias(activated, request.down_weight, rows, intermediate, hidden);
+    const output = try cb.linearNoBias(activated, request.down_weight, rows, intermediate, hidden);
     self.lighton.fused_ffn_calls += 1;
     return output;
 }
@@ -1213,16 +981,6 @@ fn allocLightOnStateBuffer(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuf
     return buffer_mod.DeviceBuffer.alloc(&self.ctx, len);
 }
 
-fn prepareLightOnStateReleaseWithCleanup(context: *anyopaque, state: *const @import("../../../gated_delta.zig").State, current: CacheCleanup) !void {
-    const self: *CudaCompute = @ptrCast(@alignCast(context));
-    const backend = self.computeBackend();
-    if (current.boundary != null or current.outside_execution) {
-        try CudaCompute.invalidateLightOnDecodeGraphMatching(&backend, current, .state_mutation, .{ .recurrent = state.recurrent.ptr });
-    } else if (self.lighton.decode_graph_enabled) {
-        self.bounded_decode_graph.invalidateMatching(&self.ctx, .{ .recurrent = state.recurrent.ptr });
-    }
-}
-
 fn recycleLightOnStateBufferWithCleanup(context: *anyopaque, buffer: *buffer_mod.DeviceBuffer, recycle: bool, current: CacheCleanup) !void {
     _ = current; // caller prepared the actual owner once before all descriptors
     if (buffer.ptr == 0) return;
@@ -1243,7 +1001,7 @@ pub fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, atten
         attention.query_sequence_len != 1 or attention.skip_kv_write or
         attention.sliding_window != 0 or attention.attn_or_mask != null or attention.attention_sink.hasMetadata() or
         views.len < 2 or views.len > module.max_packet_rows or !module.geometrySupported(heads, kv_heads, dim) or
-        ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self))) return null;
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
     const storage = views[0].kv_storage orelse return null;
     if (storage.storage.config.dtype != .f16 or storage.storage.config.page_size_tokens == 0) return null;
     const hook = storage.device_write_hook orelse return null;
@@ -1257,13 +1015,6 @@ pub fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, atten
     const vt = tensorFromCt(v);
     if (qt.buffer.len < views.len * width * 4 or kt.buffer.len < views.len * kv_width * 4 or vt.buffer.len < views.len * kv_width * 4) return error.InvalidShape;
     var params = module.Params{ .q = qt.buffer.ptr, .items = @intCast(views.len), .heads = @intCast(heads), .kv_heads = @intCast(kv_heads), .page_size = storage.storage.config.page_size_tokens, .row_values = @intCast(kv_width) };
-    const owner = &self.bounded_decode_graph;
-    const capture_row: ?usize = if (owner.active and owner.capture_block_counts.len != 0) row: {
-        if (owner.capture_block_counts.len != owner.sequence_count) return error.InvalidExecutionPlan;
-        const first = std.mem.indexOfScalar(u64, owner.sequences[0..owner.sequence_count], views[0].kv_cache.sequence_id) orelse return error.InvalidExecutionPlan;
-        if (views.len > owner.sequence_count - first) return error.InvalidExecutionPlan;
-        break :row first;
-    } else null;
     var sequences: [module.max_packet_rows]*const kv_storage_runtime.SequenceState = undefined;
     var private_tails = true;
     var max_tokens: usize = 0;
@@ -1278,13 +1029,7 @@ pub fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, atten
         // manager. Its admitted sequence is stable until the first KV write.
         const sequence = try storage.sequenceMut(view.kv_cache.sequence_id);
         const available = try checkedAdd(sequence.block_table.len(), sequence.reserved_tail_blocks.items.len);
-        const count = if (capture_row) |first| bound: {
-            if (owner.sequences[first + i] != view.kv_cache.sequence_id) return error.InvalidExecutionPlan;
-            break :bound owner.capture_block_counts[first + i];
-        } else if (owner.active)
-            available
-        else
-            std.math.divCeil(usize, tokens, params.page_size) catch return error.InvalidPagedKvState;
+        const count = std.math.divCeil(usize, tokens, params.page_size) catch return error.InvalidPagedKvState;
         if (available < count) return null;
         for (views[0..i]) |prior| if (prior.kv_cache.sequence_id == view.kv_cache.sequence_id) return error.InvalidPagedKvBatch;
         if (!params.reservePage(i, tokens, total - 1, count)) return null;
@@ -1292,25 +1037,16 @@ pub fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, atten
         private_tails = private_tails and (tokens - 1) / params.page_size >= sequence.block_table.shared_prefix_blocks;
         max_tokens = @max(max_tokens, tokens);
     }
-    // Copy only the requested prefix, once. In eager decode this omits
-    // potentially large future reservations; capture includes its exact horizon.
+    // Copy only the requested prefix, once. This omits potentially large
+    // future reservations.
     for (sequences[0..views.len], params.pages[0..views.len]) |sequence, page| {
         const ids = params.blocks[page.block_offset..][0..page.block_count];
         const active = @min(ids.len, sequence.block_table.len());
         @memcpy(ids[0..active], sequence.block_table.blocks.items[0..active]);
         @memcpy(ids[active..], sequence.reserved_tail_blocks.items[0 .. ids.len - active]);
     }
-    const captured = self.bounded_decode_graph.active;
-    const scratch_layout = if (captured) bound: {
-        const scratch = self.bounded_decode_graph.attention_scratch orelse return error.InvalidExecutionPlan;
-        break :bound try scratch.forPacket(views.len, max_tokens, .{ .heads = heads, .kv_heads = kv_heads, .dim = dim });
-    } else module.ScratchLayout.init(views.len, heads, kv_heads, dim, max_tokens, module.useChunk128(self.lighton.attention_chunk128, heads)) catch return null;
+    const scratch_layout = module.ScratchLayout.init(views.len, heads, kv_heads, dim, max_tokens, module.useChunk128(self.lighton.attention_chunk128, heads)) catch return null;
     params.chunks = scratch_layout.chunks;
-    if (captured) {
-        params.graph_progress = self.bounded_decode_graph.counter().ptr;
-        params.graph_step = self.bounded_decode_graph.capture_step;
-        params.page_table_offset = try self.bounded_decode_graph.nextAttentionPageTableOffset(views.len);
-    }
     // Allocate and qualify the module before the first KV mutation. Physical
     // buffers use the existing budgeted temporary pool and retire on this stream.
     try self.lighton.attention.init(&self.ctx);
@@ -1325,18 +1061,15 @@ pub fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, atten
         const destination: buffer_mod.DeviceBuffer = .{ .ptr = try std.math.add(u64, parent.buffer.ptr, offset), .len = output_bytes, .borrowed = true };
         _ = try buffer_mod.validateRegion(destination, output_bytes, @alignOf(f32));
         break :bound destination;
-    } else if (captured) try self.bounded_decode_graph.bindLayerOutput(.attention, views.len, width) else try allocDeviceBuffer(self, output_bytes);
-    errdefer if (assigned == null and !captured) releaseDeviceBuffer(self, &output);
-    var scratch = if (captured)
-        try self.bounded_decode_graph.bindAttentionWorkspace(scratch_layout.bytes)
-    else
-        try allocOperationScratch(self, scratch_layout.bytes);
-    defer if (!captured) releaseDeviceBuffer(self, &scratch);
+    } else try allocDeviceBuffer(self, output_bytes);
+    errdefer if (assigned == null) releaseDeviceBuffer(self, &output);
+    var scratch = try allocOperationScratch(self, scratch_layout.bytes);
+    defer releaseDeviceBuffer(self, &scratch);
     params.out = output.ptr;
     params.partials = scratch.ptr;
     params.statistics = scratch.ptr + scratch_layout.statistics_offset;
     const shared_key = try device_storage.layerKey(views[0].kv_cache.sequence_id, attention.layer_index);
-    if (assigned != null or captured) {
+    if (assigned != null) {
         // Validate both write spans before the suffix can mutate KV state.
         try validateAttentionWorkspaceAliases(output, scratch, &.{ qt.buffer, kt.buffer, vt.buffer });
         if (device_storage.layers.getPtr(shared_key)) |layer| {
@@ -1367,8 +1100,6 @@ pub fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, atten
         break :direct true;
     };
     if (!direct_suffix) {
-        if (self.bounded_decode_graph.active and self.bounded_decode_graph.phase != .warm)
-            return error.CudaGraphCaptureUnsafeKvWrite;
         for (views, 0..) |view, i| {
             const tokens = params.pages[i].tokens;
             try storage.writeLayerKvSuffixDevice(.{
@@ -1404,7 +1135,6 @@ pub fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, atten
     self.stats.device_kv_successes += 1;
     if (assigned) |target| return target.parent;
     const result = try createTensor(self, output, shape.?, scratch_layout.output_elements);
-    tensorFromCt(result).owns_buffer = !captured;
     return result;
 }
 
@@ -2175,234 +1905,6 @@ fn checkLightOnStateRecycling(deferred_only: bool) !void {
     };
 }
 
-test "LightOnOCR3 CUDA token burst keeps dependent IDs on device and preserves suppressed ties embeddings and ownership" {
-    try built_architectures.skipUnless(.gpt);
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const vocab = 257;
-    for ([_]usize{ 1024, 2560 }) |hidden| {
-        var compute = try CudaCompute.testing.init(a);
-        defer compute.deinit();
-        compute.capability_profile = .lightonocr3;
-        if (!lightOnDevice(&compute).portableKernels()) return error.SkipZigTest;
-        const cb = compute.computeBackend();
-        const values = try a.alloc(f32, vocab * hidden);
-        defer a.free(values);
-        const packed_weights = try a.alloc(u16, values.len);
-        defer a.free(packed_weights);
-        for (values, packed_weights, 0..) |*value, *bits, i| {
-            value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 31)) - 15)) / 32;
-            bits.* = @intCast(@as(u32, @bitCast(value.*)) >> 16);
-        }
-        const shape = [_]i64{ vocab, @intCast(hidden) };
-        const tensor = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(packed_weights), .dtype = .bf16, .shape = &shape, .name = "token-burst.embedding", .allocator = a, .owns_data = false, .owns_shape = false };
-        try compute.insertBf16WeightFromTensor(try a.dupe(u8, tensor.name), &tensor);
-        try compute.ctx.synchronize();
-        const weight = try cb.getWeight(tensor.name);
-        defer cb.free(weight);
-        for ([_]usize{ 1, 7, 32, 64, 65, 66, 96, 128 }) |rows| {
-            for ([_]usize{ 1, 2, 4, 8 }) |steps| {
-                for ([_]bool{ false, true }) |suppress| {
-                    const ids: []const i32 = if (suppress) &[_]i32{ 5, 16 } else &[_]i32{};
-                    var burst = (try CudaCompute.beginLightOnTokenBurst(&cb, weight, rows, steps, hidden, vocab, ids)) orelse return error.UnsupportedOperation;
-                    defer burst.deinit();
-                    const logits_host = try a.alloc(f32, steps * rows * vocab);
-                    defer a.free(logits_host);
-                    @memset(logits_host, -0.1);
-                    const expected = try a.alloc(u32, steps * rows);
-                    defer a.free(expected);
-                    for (0..steps) |step| for (0..rows) |row| {
-                        const target = 32 + (row * 4 + step * 7) % 200;
-                        const base = (step * rows + row) * vocab;
-                        logits_host[base + 5] = 100;
-                        logits_host[base + 16] = 99;
-                        logits_host[base + target] = 10;
-                        logits_host[base + target + 1] = 10;
-                        expected[step * rows + row] = @intCast(if (suppress) target else 5);
-                    };
-                    var logits: [8]CT = undefined;
-                    var embeddings: [8]CT = undefined;
-                    var logits_loaded: usize = 0;
-                    var embeddings_loaded: usize = 0;
-                    defer for (logits[0..logits_loaded]) |value| cb.free(value);
-                    defer for (embeddings[0..embeddings_loaded]) |value| cb.free(value);
-                    const before = compute.stats.d2h_bytes;
-                    const syncs = compute.stats.download_syncs;
-                    for (0..steps) |step| {
-                        logits[step] = try cb.fromFloat32Shape(logits_host[step * rows * vocab ..][0 .. rows * vocab], &.{ @intCast(rows), vocab });
-                        logits_loaded += 1;
-                        try burst.argmax(logits[step], step);
-                        embeddings[step] = try burst.embedding(step);
-                        embeddings_loaded += 1;
-                    }
-                    // Every dependent embedding ran without downloading IDs.
-                    try std.testing.expectEqual(before, compute.stats.d2h_bytes);
-                    var got: [8 * 128]u32 = undefined;
-                    try std.testing.expectError(error.InvalidShape, burst.read(got[0..0]));
-                    if (steps == 1 and !cudaPinnedScalarDownloadsDisabled()) {
-                        var pending = (try burst.beginRead(rows)) orelse return error.UnsupportedOperation;
-                        defer pending.deinit();
-                        const launches_before = compute.ctx.stats.kernel_launches;
-                        try pending.wait();
-                        try pending.copy(std.mem.sliceAsBytes(got[0..rows]));
-                        burst.noteReadCompleted(launches_before);
-                        try std.testing.expectEqual(syncs, compute.stats.download_syncs);
-                    } else {
-                        try burst.read(got[0 .. steps * rows]);
-                        try std.testing.expectEqual(syncs + 1, compute.stats.download_syncs);
-                    }
-                    try std.testing.expectEqual(before + steps * rows * @sizeOf(u32), compute.stats.d2h_bytes);
-                    try std.testing.expectEqualSlices(u32, expected, got[0 .. steps * rows]);
-                    for (0..steps) |step| {
-                        const actual = try cb.toFloat32(embeddings[step], a);
-                        defer a.free(actual);
-                        for (0..rows) |row| {
-                            const token = expected[step * rows + row];
-                            try std.testing.expectEqualSlices(f32, values[token * hidden ..][0..hidden], actual[row * hidden ..][0..hidden]);
-                        }
-                        const unchanged = try cb.toFloat32(logits[step], a);
-                        defer a.free(unchanged);
-                        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(logits_host[step * rows * vocab ..][0 .. rows * vocab]), std.mem.sliceAsBytes(unchanged));
-                    }
-                    burst.noteCompleted();
-                }
-            }
-        }
-        const launches = compute.ctx.stats.kernel_launches;
-        try std.testing.expect((try CudaCompute.beginLightOnTokenBurst(&cb, weight, 129, 2, hidden, vocab, &.{})) == null);
-        compute.resident_training_cache = true;
-        try std.testing.expect((try CudaCompute.beginLightOnTokenBurst(&cb, weight, 1, 2, hidden, vocab, &.{})) == null);
-        compute.resident_training_cache = false;
-        compute.debug_cuda_graph_capture_active = true;
-        try std.testing.expect((try CudaCompute.beginLightOnTokenBurst(&cb, weight, 1, 2, hidden, vocab, &.{})) == null);
-        compute.debug_cuda_graph_capture_active = false;
-        try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
-        try std.testing.expectEqual(@as(u64, 64), compute.lighton.cuda_burst_calls);
-        try std.testing.expectEqual(@as(usize, if (cudaPinnedScalarDownloadsDisabled()) 0 else 16), compute.lighton.packed_async_downloads);
-        try std.testing.expectEqual(@as(usize, 0), compute.lighton.async_burst_downloads);
-        try std.testing.expectEqual(@as(u64, 8), compute.lighton.cuda_burst_max_width);
-        // Exceptional/canceled consumers can retire a live bank without a
-        // readback: deinit drains its producer before recycling any storage.
-        var abandoned = (try CudaCompute.beginLightOnTokenBurst(&cb, weight, 1, 2, hidden, vocab, &.{})).?;
-        const input = try cb.fromFloat32(&@as([vocab]f32, @splat(0)));
-        defer cb.free(input);
-        try abandoned.argmax(input, 0);
-        const embedded = try abandoned.embedding(0);
-        defer cb.free(embedded);
-        const before = compute.stats.d2h_bytes;
-        abandoned.deinit();
-        try std.testing.expectEqual(before, compute.stats.d2h_bytes);
-        const host = try cb.toFloat32(embedded, a);
-        defer a.free(host);
-        try std.testing.expectEqualSlices(f32, values[0..hidden], host);
-    }
-}
-
-test "CUDA bounded decoder drains a failed receipt transfer before returning" {
-    try built_architectures.skipUnless(.gpt);
-    const Fake = struct {
-        var copies: usize = 0;
-        var waits: usize = 0;
-        var fail_wait = false;
-        var active_slot: ?*const @import("../../../burst_readback.zig").Slot = null;
-        var destination: ?*anyopaque = null;
-        fn current(_: driver_mod.CUcontext) callconv(.c) driver_mod.CUresult {
-            return driver_mod.CUDA_SUCCESS;
-        }
-        fn copy(dst: ?*anyopaque, _: driver_mod.CUdeviceptr, bytes: usize, _: driver_mod.CUstream) callconv(.c) driver_mod.CUresult {
-            copies += 1;
-            if (destination) |expected| {
-                std.debug.assert(expected == dst);
-                const output: [*]u8 = @ptrCast(expected);
-                @memset(output[0..bytes], 42);
-                return driver_mod.CUDA_SUCCESS;
-            }
-            return 1;
-        }
-        fn sync(_: driver_mod.CUstream) callconv(.c) driver_mod.CUresult {
-            if (active_slot) |slot| std.debug.assert(slot.busy);
-            waits += 1;
-            if (fail_wait) {
-                fail_wait = false;
-                return 1;
-            }
-            return driver_mod.CUDA_SUCCESS;
-        }
-        fn describe(_: driver_mod.CUresult, name: *?[*:0]const u8) callconv(.c) driver_mod.CUresult {
-            name.* = "injected decoder receipt transfer failure";
-            return driver_mod.CUDA_SUCCESS;
-        }
-    };
-    const rows = 4;
-    const layout = try @import("../../../bounded_decode_graph.zig").StorageLayout.init(rows, 1024, 8, 1);
-    var compute = metadataOnlyTestCompute();
-    compute.ctx.ctx = @ptrFromInt(1);
-    compute.ctx.driver.fns.cuCtxSetCurrent = Fake.current;
-    compute.ctx.driver.fns.cuMemcpyDtoHAsync = Fake.copy;
-    compute.ctx.driver.fns.cuStreamSynchronize = Fake.sync;
-    compute.ctx.driver.fns.cuGetErrorName = Fake.describe;
-    compute.ctx.driver.fns.cuGetErrorString = Fake.describe;
-    const owner = &compute.bounded_decode_graph;
-    owner.rows = rows;
-    owner.storage_layout = layout;
-    owner.metadata = .{ .ptr = 0x1000, .len = layout.metadata_bytes };
-    owner.progress = 2;
-    owner.next_positions[0 .. rows * 3].* = @splat(7);
-    var claim = CudaCompute.BoundedDecodeClaim{ .compute = &compute, .head_destination = null };
-    var burst: CudaCompute.LightOnTokenBurst = undefined;
-    burst.drained = false;
-    var first: [rows]u32 = @splat(11);
-    var second: [rows]u32 = @splat(22);
-    Fake.destination = null;
-    Fake.copies = 0;
-    Fake.waits = 0;
-    Fake.fail_wait = false;
-    @import("../../../../../test_error_logs.zig").expectErrorLogs(1);
-    try std.testing.expectError(error.CudaDriverError, claim.read(&burst, &first, &second));
-    try std.testing.expect(burst.drained);
-    try std.testing.expectEqual(@as(usize, 1), Fake.copies);
-    try std.testing.expectEqual(@as(usize, 1), Fake.waits);
-    try std.testing.expectEqual(@as(u32, 2), owner.progress);
-    try std.testing.expectEqual(@as([rows * 3]u32, @splat(7)), owner.next_positions[0 .. rows * 3].*);
-    try std.testing.expectEqual(@as([rows]u32, @splat(11)), first);
-    try std.testing.expectEqual(@as([rows]u32, @splat(22)), second);
-
-    const memory = @import("../../../../../runtime/tier/memory.zig");
-    var controller: memory.AdmissionController = .{};
-    defer controller.deinit();
-    const capacity = @import("../../../burst_readback.zig").capacity;
-    var lease = try controller.tryAcquire(.gpu, .{}, .{ .host_scratch_bytes = capacity }, false);
-    defer lease.release();
-    compute.ctx.video_cache_budget.admission = .{ .controller = &controller, .limits = .{}, .check_live_memory = false };
-    var staging: [capacity]u8 = undefined;
-    compute.lighton.burst_readback = .{
-        .host = .{ .ptr = &staging, .len = capacity },
-        .event = @ptrFromInt(1),
-        .quota = .{ .raw = lease },
-    };
-    var out: [44]u8 = undefined;
-    Fake.destination = if (cudaPinnedScalarDownloadsDisabled()) &out else &staging;
-    const device: buffer_mod.DeviceBuffer = .{ .ptr = 0x2000, .len = out.len };
-    burst.drained = false;
-    Fake.active_slot = if (cudaPinnedScalarDownloadsDisabled()) null else &compute.lighton.burst_readback;
-    defer Fake.active_slot = null;
-    Fake.fail_wait = true;
-    @import("../../../../../test_error_logs.zig").expectErrorLogs(1);
-    try std.testing.expectError(error.CudaDriverError, copyBoundedGraphReceipt(&compute, device, &out, &burst.drained));
-    try std.testing.expect(burst.drained);
-    try std.testing.expectEqual(@as(usize, 3), Fake.waits);
-    try std.testing.expect(!compute.lighton.burst_readback.busy);
-
-    burst.drained = false;
-    const backing = try copyBoundedGraphReceipt(&compute, device, &out, &burst.drained);
-    try std.testing.expect(burst.drained);
-    try std.testing.expectEqual(if (cudaPinnedScalarDownloadsDisabled()) GraphReadbackBacking.request_buffer else .admitted_pinned, backing);
-    try std.testing.expectEqual(@as([44]u8, @splat(42)), out);
-    try std.testing.expectEqual(@as(usize, 4), Fake.waits);
-    try std.testing.expect(!compute.lighton.burst_readback.busy);
-    try std.testing.expect(compute.pinned_scalar_download_buffer.host.ptr == null);
-}
-
 test "LightOnOCR3 CUDA compact vision norm QKV preserves rounded normalization F32 projection and readonly inputs" {
     try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
@@ -2636,54 +2138,6 @@ test "LightOnOCR3 CUDA fused attention inputs preserve original F32 partial Mrop
                 defer a.free(observed);
                 for (expected, observed) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-4);
             }
-            if (rows == 2) {
-                const Graph = @import("../../../bounded_decode_graph.zig");
-                var phase: Graph.GraphPhase = undefined;
-                try phase.initInto(.{
-                    .epoch = 1,
-                    .key = &.{1},
-                    .positions = positions,
-                    .rows = rows,
-                    .hidden = if (qh == 8) 1024 else 2560,
-                    .vocab = 8,
-                    .future_tokens = 128,
-                    .attention_geometry = .{ .heads = qh, .kv_heads = kh, .dim = 256 },
-                    .attention_layers = 1,
-                    .recurrent_layers = 0,
-                });
-                try phase.prepareWorkspace(.{ .recurrent_scratch = false, .compact_ffn = null, .projection_staging = false, .fused_attention_inputs = true });
-                var metadata = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, phase.storage_layout.metadata_bytes);
-                defer metadata.free(&compute.ctx);
-                const owner = &compute.bounded_decode_graph;
-                owner.storage_layout = phase.storage_layout;
-                owner.metadata = metadata;
-                owner.rows = rows;
-                owner.active = true;
-                defer {
-                    owner.active = false;
-                    owner.metadata = .{};
-                    owner.storage_layout = null;
-                }
-                @memcpy(owner.next_positions[0..positions.len], positions);
-                try copyFromHostTracked(&compute, owner.positions(), std.mem.sliceAsBytes(positions));
-                const before_allocations = compute.stats.device_alloc_calls;
-                const assigned = (try CudaCompute.lightOnAttentionInputs(&cb, input, key, norm, norm, positions, rows, qh, kh)) orelse return error.TestUnexpectedResult;
-                defer cb.free(assigned.query);
-                defer cb.free(assigned.key);
-                defer cb.free(assigned.gate);
-                try std.testing.expectEqual(before_allocations, compute.stats.device_alloc_calls);
-                const shape = try Graph.AttentionInputs.init(rows, qh, kh, 256);
-                const expected_addresses = (try owner.bindAttentionInputs(shape)).?;
-                for ([_]CT{ fused.query, fused.key, fused.gate }, [_]CT{ assigned.query, assigned.key, assigned.gate }, expected_addresses) |original, actual, buffer| {
-                    try std.testing.expectEqual(buffer.ptr, tensorFromCt(actual).buffer.ptr);
-                    try std.testing.expect(!tensorFromCt(actual).owns_buffer);
-                    const expected = try cb.toFloat32(original, a);
-                    defer a.free(expected);
-                    const observed = try cb.toFloat32(actual, a);
-                    defer a.free(observed);
-                    try std.testing.expectEqualSlices(f32, expected, observed);
-                }
-            }
             const input_after = try cb.toFloat32(input, a);
             defer a.free(input_after);
             const keys_after = try cb.toFloat32(key, a);
@@ -2701,7 +2155,7 @@ test "LightOnOCR3 CUDA fused attention inputs preserve original F32 partial Mrop
             try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
         }
     }
-    try std.testing.expectEqual(@as(usize, 18), compute.lighton.attention_inputs.calls);
+    try std.testing.expectEqual(@as(usize, 16), compute.lighton.attention_inputs.calls);
     const norm_after = try cb.toFloat32(norm, a);
     defer a.free(norm_after);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&norm_host), std.mem.sliceAsBytes(norm_after));
@@ -2719,7 +2173,7 @@ test "CUDA typed recurrent SDK failure retains original allocating root and PAGE
     var page = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 64 }, false);
     defer page.release();
     const original_live = compute.ctx.device_allocations.snapshot().live;
-    var state = @import("../../../gated_delta.zig").State{ .ctx = &compute.ctx, .release_context = &compute, .release_buffer = &recycleLightOnStateBuffer, .prepare_release_with_cleanup = &prepareLightOnStateReleaseWithCleanup, .release_buffer_with_cleanup = &recycleLightOnStateBufferWithCleanup, .owns_weights = @splat(false), .packed_storage = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 64) };
+    var state = @import("../../../gated_delta.zig").State{ .ctx = &compute.ctx, .release_context = &compute, .release_buffer = &recycleLightOnStateBuffer, .release_buffer_with_cleanup = &recycleLightOnStateBufferWithCleanup, .owns_weights = @splat(false), .packed_storage = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 64) };
     defer state.deinitWithCleanup(.{ .outside_execution = true }) catch platform.inference_process_supervisor.restartWorker();
     const root = state.packed_storage.ptr;
     state.history[0] = .{ .ptr = root, .len = 32, .borrowed = true };
@@ -2799,7 +2253,7 @@ test "CUDA NativeState teardown publishes KV retirement and preserves host owner
     try state.moe_runtime.prepareLayer(0, 1);
     const original_live = compute.ctx.device_allocations.snapshot().live;
     const root = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 64);
-    state.recurrent_state_cache.?.layers[0].cuda_device = .{ .ctx = &compute.ctx, .release_context = &compute, .release_buffer = &recycleLightOnStateBuffer, .prepare_release_with_cleanup = &prepareLightOnStateReleaseWithCleanup, .release_buffer_with_cleanup = &recycleLightOnStateBufferWithCleanup, .owns_weights = @splat(false), .packed_storage = root };
+    state.recurrent_state_cache.?.layers[0].cuda_device = .{ .ctx = &compute.ctx, .release_context = &compute, .release_buffer = &recycleLightOnStateBuffer, .release_buffer_with_cleanup = &recycleLightOnStateBufferWithCleanup, .owns_weights = @splat(false), .packed_storage = root };
     const Free = struct {
         fn fail(_: driver_mod.CUdeviceptr) callconv(.c) driver_mod.CUresult {
             return 700;

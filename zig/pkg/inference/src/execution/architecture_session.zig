@@ -5087,7 +5087,6 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
         cfg.effectiveKVHeads() == 2 and cfg.headDim() == 256 and cfg.global_head_dim == 512;
     return .{
         .cooperative_steps = cooperative,
-        .verified_greedy_pair = compute.supportsVerifiedGreedyPair(),
         .cooperative_prompt_cache = cooperative,
         .max_active_requests = if (cooperative) 2 else 1,
         .max_batch_rows = if (cooperative) compute.cooperativeDecodeBatchRows(cfg.weight_tying) else 1,
@@ -17545,9 +17544,6 @@ pub const PreparedComputeAdmission = if (build_options.enable_cuda) struct {
     fn funding(self: *@This()) *Cache.Funding {
         return self.cold orelse &self.warm;
     }
-    pub fn prepare(session: Session, config: ?gpt_mod.Config, control: InferenceExecutionControl) !?*@This() {
-        return prepareWithUploadBytes(session, config, 0, control);
-    }
     /// Largest actual whole-array upload bytes, never an aggregate tensor sum.
     /// Ordinary text Reader epochs pass 0.
     /// This synchronous value is consumed before any execution lane is entered.
@@ -17586,70 +17582,9 @@ pub const PreparedComputeAdmission = if (build_options.enable_cuda) struct {
         requests_owned = false;
         return self;
     }
-    /// Only after actual reader/provider unlock. Header owns copied
-    /// requests/target, so no Factory/task/frame callback is retained.
-    /// Immutable value requests, excluding the independent OCR retention envelope.
-    /// Reader graph custody may use these exact keys; this owner allocates no graph slots.
-    pub fn normRequests(self: *const @This()) []const Cache.Request {
-        return self.requests[0..self.norm_count];
-    }
-    /// Read only under the actual acquired cohort/Reader step. No allocation
-    /// or supplier on an unchanged warm prepared-image upload.
-    pub fn needsPinnedInputUpload(self: *const @This(), max_upload_bytes: usize) !bool {
-        var slot: [1]Cache.Request = undefined;
-        var builder: Cache.Builder = .{ .storage = &slot };
-        try self.compute.appendPinnedInputCacheWorkload(&builder, max_upload_bytes);
-        if (builder.len == 0) return false;
-        for (self.requests[0..self.base_request_count]) |request| if (std.meta.eql(request, slot[0])) return false;
-        return true;
-    }
-    /// Only after AdmissionPark released ALL actual lanes. This extends pure
-    /// request metadata; the existing outside funding/recovery owner follows.
-    pub fn includePinnedInputUploadOutside(self: *@This(), max_upload_bytes: usize) !void {
-        if (self.bound) return error.PreparedComputeAdmissionStillBound;
-        if (!try self.needsPinnedInputUpload(max_upload_bytes)) return;
-        var builder: Cache.Builder = .{ .storage = self.requests, .len = self.base_request_count };
-        try self.compute.appendPinnedInputCacheWorkload(&builder, max_upload_bytes);
-        self.base_request_count = builder.len;
-        self.request_count = builder.len; // original retention slot rebuilt by outside preparation
-    }
     pub fn expectedCudaCompute(self: *const @This()) *Cuda {
         return self.compute;
     }
-    /// Already-admitted Reader recovery only. The caller has observed optional
-    /// preparation OOM/resource denial and released ALL actual execution lanes.
-    /// Keep ordinary math/floors, decline optional new caches, and use the
-    /// existing explicit zero-retention policy instead of stranding old pages.
-    pub fn recoverOptionalFundingOutsideExecution(self: *@This()) !void {
-        std.debug.assert(!self.bound);
-        self.finishFundingOutsideExecution();
-        const desired = self.desired orelse return error.MissingPreparedCacheAdmission;
-        self.requests[self.base_request_count] = try self.compute.lightOnRetentionRequest(desired, @bitSizeOf(usize));
-        self.request_count = self.base_request_count + 1;
-        self.warm = Cache.Funding.compatibility();
-    }
-    /// An admitted reader may release unused READY optional reservations. Called
-    /// outside ALL actual execution lanes. Published cache/graph quota lives
-    /// in its concrete backing, not in these already-consumed phase entries.
-    /// Preserve the exact request policy: existing charged retention remains
-    /// intact; compatibility declines only future misses. The next normal
-    /// outside preparation retries the original policy without permanent disable.
-    pub fn releaseUnusedOptionalFundingOutside(self: *@This()) !bool {
-        if (self.bound) return error.PreparedComputeAdmissionStillBound;
-        var unused = false;
-        for (self.funding().entries) |entry| {
-            if (entry.state == .taken) return error.PreparedCacheAdmissionInUse;
-            if (entry.state == .ready and (entry.lease != null or entry.temporary != null)) unused = true;
-        }
-        if (!unused) return false;
-        self.finishFundingOutsideExecution();
-        self.warm = Cache.Funding.compatibility();
-        return true;
-    }
-    pub fn optionalRecoveryActive(self: *const @This()) bool {
-        return self.cold == null and self.warm.deny_cold_misses;
-    }
-
     /// The primary run/page lease is borrowed only for this cold validation.
     /// No amounts become cache credit, and no caller lease pointer is retained.
     pub fn prepareAfterAdmission(session: Session, primary: *const runtime.tier.memory.AdmissionLease, control: InferenceExecutionControl) !?*@This() {
@@ -17661,19 +17596,6 @@ pub const PreparedComputeAdmission = if (build_options.enable_cuda) struct {
         if (primary.controller != policy.controller) return error.ForeignAdmissionDomain;
         return prepareWithUploadBytes(session, getGptConfig(session), max_upload_bytes, control);
     }
-    /// Explicit actual cohort proof; a native mutex or a matching kind alone
-    /// does not certify the Session model gate.
-    /// Restore an already-admitted Reader after non-destructive pause. The
-    /// caller restored its SAME RunBudget and owns the exact cohort; captured
-    /// graph roots stay detached until success. Null cb is pre-first-prepare.
-    pub fn resumeRequestForCohort(self: *@This(), session: Session, waiter: *const @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter, cb: ?*const ops.ComputeBackend, epoch: *const @import("../execution/retirement_sink.zig").Epoch) !void {
-        try self.validateForCohort(session, waiter);
-        const backend = cb orelse return;
-        try self.beginRequest(epoch);
-        errdefer self.unbindExpected();
-        try self.compute.configureCacheAdmissionWithCleanup(self.desired, .{ .boundary = epoch });
-        try self.bind(backend, epoch);
-    }
     pub fn validateForCohort(self: *@This(), session: Session, waiter: *const @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter) !void {
         if (self.target.model != session.model_lifetime) return error.ForeignModelLifetime;
         const scheduler = session.cohort_scheduler orelse return error.MissingExecutionCohortScheduler;
@@ -17681,15 +17603,6 @@ pub const PreparedComputeAdmission = if (build_options.enable_cuda) struct {
         if (!scheduler.ownsAcquired(waiter, gate)) return error.ExecutionCohortNotOwned;
         try self.validateBeforePublication();
     }
-    /// Only the live retained Reader PAGE calls this under its actual step.
-    /// Revalidate its Model/cohort and the original bound funding before the
-    /// private-provider snapshot; a cold target alone grants no stream access.
-    pub fn readerProfileSnapshot(self: *@This(), session: Session, waiter: *const @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter, cb: *const ops.ComputeBackend, roots: *const Cuda.CapturedCacheRoots, epoch: *const @import("retirement_sink.zig").Epoch) !@import("../ops/cuda/cuda_compute.zig").RuntimeStats {
-        if (!self.bound) return error.MissingPreparedNormRequestEntry;
-        try self.validateForCohort(session, waiter);
-        return Cuda.drainOwnedReaderProfileSnapshot(cb, self.compute, self.funding(), roots, epoch);
-    }
-
     pub fn finishFundingOutsideExecution(self: *@This()) void {
         std.debug.assert(!self.bound);
         if (self.cold) |cold| cold.finishOutsideExecution();

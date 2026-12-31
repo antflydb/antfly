@@ -154,7 +154,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         cb: ?ops.ComputeBackend = null,
         kv_bank: ?banks.Owned = null,
         creator_admission: ?PageFunding = null,
-        norm_preparation: if (build_options.enable_cuda) ?*NormPreparation else void = if (build_options.enable_cuda) null else {},
         // Frozen outside Poolmutex, points into the actual bank retained here.
         bank_coverage: ?banks.Coverage = null,
         bank_adopted: bool = false,
@@ -170,8 +169,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         step_mutex: std.atomic.Mutex = .unlocked,
         admission_window: AdmissionWindow = .{},
         execution_pause: execution_control_mod.ExecutionPause = .{},
-        captured_root_slots: if (build_options.enable_cuda) []@import("../ops/cuda/cuda_compute.zig").CudaCompute.CapturedCacheRoots.Slot else void = if (build_options.enable_cuda) &.{} else {},
-        captured_roots: if (build_options.enable_cuda) ?@import("../ops/cuda/cuda_compute.zig").CudaCompute.CapturedCacheRoots else void = if (build_options.enable_cuda) null else {},
         cohort_waiter: @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter = .{},
         cohort_owned: bool = false,
         final_page_admission: ?PageFunding = null,
@@ -198,8 +195,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         host_recurrent_bytes_total: usize = 0,
         vision_broker: executor_microbatch.Broker,
         prefill_broker: executor_microbatch.Broker,
-        vision_seal_mutex: std.Io.Mutex = .init,
-        prefill_seal_mutex: std.Io.Mutex = .init,
         prefill_await_groups: usize = 0,
         retirement_capacity_retries: std.atomic.Value(usize) = .init(0),
         prefill_await_events: bool = false,
@@ -209,7 +204,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         vision_peak: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease) = .{},
         vision_host_peak: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease) = .{},
         decoder_peak: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease) = .{},
-        decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
         metal_vision_peak: @import("reader_workspace.zig").MetalVisionPeak = .{},
         worker: ?std.Thread = null,
         worker_io: ?std.Io.Threaded = null,
@@ -221,8 +215,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         worker_steps: usize = 0,
         worker_tail_steps: usize = 0,
 
-        const NormPreparation = @import("../execution/architecture_session.zig").PreparedComputeAdmission;
-
         pub const ExecutionFeatures = @import("reader_execution_config.zig").Features(Hooks);
         pub const Factory = struct {
             node: *Node,
@@ -232,10 +224,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             physical_rows_limit: usize,
             epoch_page_limit: usize = 64,
             packed_host_plan: ?@import("../execution/packed_host_loan.zig").PagePlan = null,
-            cuda_batch_enabled: bool = false,
             decoder_peak: usize = 0,
-            decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
-            cuda_vision_group: ?qwen3vl_projector.ResidentBatchGeometry = null,
             metal_vision_bank_bytes: ?usize = null,
             vision_publication_bytes: usize = 0,
             // The PAGE keeps its rendered prompt and tokenizer buffers in a
@@ -308,14 +297,14 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 peak.rollback(before);
             }
 
-            fn pagePlan(self: *const Factory, peak: ?usize, host_peak: usize) PagePlan {
-                return .{ .group = self.cuda_vision_group, .vision = peak orelse 0, .host = host_peak, .decoder = self.decoder_workspace };
+            fn pagePlan(_: *const Factory, peak: ?usize, host_peak: usize) PagePlan {
+                return .{ .vision = peak orelse 0, .host = host_peak };
             }
 
             fn singletonPeaks(self: *const Factory, page: CreatorPage) !PagePeaks {
                 return .{
                     .vision = page.peak orelse 0,
-                    .decoder = if (self.decoder_workspace) |plan| try plan.peak(1) else self.decoder_peak,
+                    .decoder = self.decoder_peak,
                     .host = page.host_peak,
                 };
             }
@@ -374,7 +363,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const policy = session.run_admission orelse return;
                 const model = session.model_lifetime orelse return;
                 if (self.control.native_call_policy == .require_supervision and model.close_protection == null) return;
-                const config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (session.backend() == .cuda) .cuda else .metal, dtype, &self.cfg, .{ .force_sliding_trim = false }));
+                const config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(.metal, dtype, &self.cfg, .{ .force_sliding_trim = false }));
                 // Cyclic/selected stores require separate proven owners. This
                 // path describes only full-history ordinary request storage.
                 if (config.sliding_window_size != null) return;
@@ -382,7 +371,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 if (self.kv_geometry.count == 0) return;
                 var target = (try cold_target.Retained.acquire(session, self.control)) orelse return; // lazy Metal honestly falls back
                 defer target.deinit();
-                const mode: banks.Mode = if (session.backend() == .cuda and dtype == .f32) .sequence_private else .shared_physical_pages;
+                const mode: banks.Mode = .shared_physical_pages;
                 // Scheduler withholds one spare physical page from a global
                 // pool; private planes have no shared-COW/spare-page contract.
                 const window = try capacity.Window.fromRequest(prefix, max_new, live, config.page_size_tokens, if (mode == .shared_physical_pages) 1 else 0);
@@ -428,9 +417,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 }}, policy.check_live_memory);
                 self.bank_charge_bytes = bytes;
                 return .{ .identity = .{ .controller = policy.controller, .backend_class = policy.backend_class }, .leases = .{ lease, null }, .lifetime = lifetime, .domain = .backend_kv };
-            }
-            fn prepareNorm(self: *Factory) !(if (build_options.enable_cuda) ?*NormPreparation else void) {
-                if (comptime build_options.enable_cuda) return NormPreparation.prepare(self.model.session, self.cfg, self.control);
             }
             fn prepareKv(self: *Factory) !?banks.Owned {
                 const descriptor = if (self.kv_descriptor) |*value| value else return null;
@@ -522,16 +508,14 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.bank_coverage = coverage;
             if (bank != null) ctx.bank_charge_bytes = factory.bank_charge_bytes;
             ctx.kv_dtype = factory.kv_dtype;
-            if (factory.features.vision_late_seal) ctx.vision_broker.execution_mutex = &ctx.vision_seal_mutex;
-            if (factory.features.prefill_late_seal) ctx.prefill_broker.execution_mutex = &ctx.prefill_seal_mutex;
             ctx.coordinator.setPolicy(factory.node.lightOnOcrPolicy(factory.physical_rows_limit));
             if (factory.features.packed_mixed) {
                 ctx.coordinator.policy.max_step_prefill_items = factory.features.packed_prefill_items;
                 ctx.coordinator.policy.max_step_query_tokens = @import("../execution/decoder_routes.zig").max_positioned_prefill_rows;
             }
             ctx.execution_gate_wait_ns = if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_DISABLE_GATE_PARK")) 0 else @as(u64, @min(ctx.coordinator.policy.contention_wait_us, 1000)) * std.time.ns_per_us;
-            ctx.phase_wait_ns = if ((factory.cuda_batch_enabled and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHASE_PARK")) or metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_PHASE_PARK")) ctx.execution_gate_wait_ns else 0;
-            ctx.phase_fair = (factory.cuda_batch_enabled and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHASE_FAIR")) or metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_PHASE_FAIR");
+            ctx.phase_wait_ns = if (metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_PHASE_PARK")) ctx.execution_gate_wait_ns else 0;
+            ctx.phase_fair = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_PHASE_FAIR");
             ctx.gate_events = ctx.coordinator.usesStepEvents() and platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_GATE_EVENTS", true);
             // Keep the latency-oriented default; bulk-throughput profiles can
             // prioritize runnable prefills to fill the physical decode batch.
@@ -579,8 +563,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             }
             // Only the empty epoch creator reaches this cold producer. The
             // independent prepared KV bank stays intact across metadata races.
-            var norms: if (build_options.enable_cuda) ?*NormPreparation else void = if (build_options.enable_cuda) null else {};
-            errdefer if (comptime build_options.enable_cuda) if (norms) |value| value.finishAfterUnlock(cleanup.epoch());
             var lane: execution_control_mod.ExecutionLane.Lease = undefined;
             var lane_owned = false;
             errdefer if (lane_owned) lane.release();
@@ -589,37 +571,11 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             errdefer ctx.leaveSessionCohort();
             for (0..8) |_| {
                 try factory.control.check();
-                if (comptime build_options.enable_cuda) if (cleanup.epoch() != null) {
-                    norms = try factory.prepareNorm();
-                    if (norms) |value| {
-                        const Roots = @import("../ops/cuda/cuda_compute.zig").CudaCompute.CapturedCacheRoots;
-                        const requests = value.normRequests();
-                        if (ctx.captured_root_slots.len != requests.len)
-                            ctx.captured_root_slots = try a.realloc(ctx.captured_root_slots, requests.len);
-                        ctx.captured_roots = try Roots.init(ctx.captured_root_slots, requests);
-                    }
-                };
                 lane = try factory.model.native_reader_execution_lane.acquire(factory.control);
                 lane_owned = true;
                 try factory.control.lock(factory.model.nativeGenerationMutex());
                 model_owned = true;
                 try ctx.enterSessionCohort(factory.control);
-                if (comptime build_options.enable_cuda) if (norms) |value| {
-                    value.validateForCohort(ctx.model.session, &ctx.cohort_waiter) catch |err| {
-                        if (err != error.PreparedCachePlanChanged) return err;
-                        // No ctx/consumer/bank adoption or numerical SDK work
-                        // exists yet. Retry only after BOTH real lanes leave.
-                        ctx.leaveSessionCohort();
-                        factory.model.unlockNativeGeneration();
-                        model_owned = false;
-                        lane.release();
-                        lane_owned = false;
-                        ctx.captured_roots = null;
-                        value.finishAfterUnlock(cleanup.epoch());
-                        norms = null;
-                        continue;
-                    };
-                };
                 break;
             }
             if (!model_owned) return error.ResourceTemporarilyUnavailable;
@@ -628,17 +584,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             cleanup = .{};
             ctx.kv_bank = bank;
             bank = null;
-            if (comptime build_options.enable_cuda) {
-                ctx.norm_preparation = norms;
-                norms = null;
-            }
             factory.created_context = ctx;
             return ctx;
         }
         fn destroyUnpublished(ctx: *LightOnStreamContext) void {
-            if (comptime build_options.enable_cuda) {
-                ctx.allocator.free(ctx.captured_root_slots);
-            }
             if (comptime build_options.enable_metal) if (ctx.metal_park) |*park| park.deinit();
             if (ctx.custody_metadata_lease) |*lease| {
                 lease.release();
@@ -688,9 +637,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 ctx.worker_io.?.deinit();
                 ctx.worker_io = null;
             }
-            // Worker numerical/error cleanup has joined. Clear the borrowed
-            // Funding epoch before moving its actual stable owner out of ctx.
-            if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| if (ctx.cb) |*cb| norms.unbind(cb);
             var cleanup = ctx.cleanup_owner;
             ctx.cleanup_owner = .{};
             const cleanup_epoch = cleanup.epoch();
@@ -753,13 +699,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     std.debug.print("LIGHTONOCR3 vision_workspace_cache={d}\nLIGHTONOCR3 vision_workspace_allocations={d}\nLIGHTONOCR3 vision_workspace_reuses={d}\nLIGHTONOCR3 vision_workspace_bytes={d}\n", .{ @intFromBool(ctx.features.vision_workspace_cache), vision_workspace[0], vision_workspace[1], vision_workspace[2] });
                     std.debug.print("LIGHTONOCR3 large_vision_pack_calls={d}\nLIGHTONOCR3 large_vision_pack_reuse_hits={d}\n", .{ large_vision_pack[0], large_vision_pack[1] });
                     std.debug.print("LIGHTONOCR3 resident_vision_budget={d}\n", .{@intFromBool(ctx.features.resident_vision_budget)});
-                    std.debug.print("LIGHTONOCR3 vision_late_seal={d}\nLIGHTONOCR3 prefill_late_seal={d}\nLIGHTONOCR3 queued_phase_priority={d}\n", .{ @intFromBool(ctx.features.vision_late_seal), @intFromBool(ctx.features.prefill_late_seal), @intFromBool(ctx.features.queued_phase_priority) });
                     const standalone_heads = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnStandaloneWideHeads(&cb) else 0;
                     std.debug.print("LIGHTONOCR3 standalone_wide_heads={d}\n", .{standalone_heads});
-                    var burst = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnBurstStats(&cb) else @as([5]u64, @splat(0));
-                    if (comptime build_options.enable_cuda) if (cb.kind() == .cuda) {
-                        burst = @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnCudaBurstStats(&cb);
-                    };
+                    const burst = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnBurstStats(&cb) else @as([5]u64, @splat(0));
                     std.debug.print("LIGHTONOCR3 gpu_token_burst_enabled={d} gpu_token_burst_steps={d} gpu_token_burst_topology_mismatches={d}\n", .{ @intFromBool(ctx.features.gpu_token_burst), burst[0], burst[1] });
                     std.debug.print("LIGHTONOCR3 gpu_token_burst_extra_steps={d} gpu_token_burst_extra_rows={d} gpu_token_burst_max_width={d}\n", .{ burst[2], burst[3], burst[4] });
                     const single_frame = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnSingleFrameStats(&cb) else @as([2]u64, @splat(0));
@@ -785,20 +727,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.vision_broker.deinit();
             ctx.prefill_broker.deinit();
             // cleanup_owner was moved above: use its ACTUAL local current B,
-            // not ctx's now-empty getter. Destroy captured addresses BEFORE KV
-            // teardown invokes strict raw recycle callbacks.
-            if (comptime build_options.enable_cuda) if (ctx.cb) |*cb| if (cb.kind() == .cuda) {
-                @import("../ops/cuda/cuda_compute.zig").CudaCompute.invalidateLightOnDecodeGraphWithCleanup(cb, .{ .boundary = cleanup_epoch, .operation = cb.operationToken() }, .reader_epoch) catch platform.inference_process_supervisor.restartWorker();
-            };
+            // not ctx's now-empty getter.
             if (ctx.cb != null) ctx.storage.deinitWithBoundary(cleanup_epoch);
             ctx.manager.deinit();
-            if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| if (ctx.cb) |*cb| {
-                if (ctx.captured_roots) |*roots| {
-                    roots.unbind(cb, norms.expectedCudaCompute()) catch platform.inference_process_supervisor.restartWorker();
-                    roots.finishAfterGraph(cb, norms.expectedCudaCompute(), .{ .boundary = cleanup_epoch }) catch platform.inference_process_supervisor.restartWorker();
-                    ctx.captured_roots = null;
-                }
-            };
             if (ctx.cb) |*cb| cb.deinitWithCleanup(.{ .boundary = cleanup_epoch });
             // The worker has joined and the backend has released plans and
             // cached activations. Admission waiters may have kept this epoch
@@ -828,10 +759,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 lease.release();
                 ctx.creator_admission = null;
             }
-            if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
-                norms.finishAfterUnlock(cleanup_epoch);
-                ctx.norm_preparation = null;
-            };
             // Physical storage was destroyed under the CURRENT lifetime epoch;
             // the target pin/quota wrapper retires only after both real lanes.
             if (ctx.kv_bank) |*bank| {
@@ -848,11 +775,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.decoder_peak.deinit();
             if (decoder_bytes != 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 decoder_scratch_release_after_backend=1\n", .{});
             cleanup.finishAfterUnlock();
-            if (comptime build_options.enable_cuda) {
-                // Roots died under current B above. Only inert unused cold
-                // metadata remains; release it after every actual gate left.
-                ctx.allocator.free(ctx.captured_root_slots);
-            }
             ctx.allocator.destroy(ctx);
         }
         const PeakAcquisition = struct {
@@ -872,37 +794,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             }
         };
 
-        fn growPeak(factory: *Factory, peak: *reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease), target: usize, widened_by_peers: bool, host: bool) !void {
+        fn growPeak(factory: *Factory, peak: *reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease), target: usize, host: bool) !void {
             if (target <= peak.bytes) return;
-            const speculative = widened_by_peers and factory.creator_page != null;
-            var capture = runtime.tier.memory.AdmissionFailure.Capture.init(factory.control.admission_failure);
-            const supplier = PeakAcquisition{ .factory = factory, .host = host, .failure = if (speculative) &capture.failure else factory.control.admission_failure };
-            return peak.grow(target, &supplier, PeakAcquisition.acquire) catch |err| {
-                if (speculative) {
-                    // A concrete cap rejected only the requested batch growth.
-                    // The caller must check the one-page floor after rolling
-                    // back this attempt. Preserve unclassified supplier errors.
-                    if (err == error.ResourceLimitExceeded and capture.failure.snapshot() != null)
-                        return error.ReaderBatchMustShrink;
-                    capture.publish(err);
-                }
-                return err;
-            };
-        }
-        pub fn finishPhaseWait(ctx: *LightOnStreamContext) void {
-            if (ctx.phase_waiters.fetchSub(1, .acq_rel) == 1) if (ctx.worker_io) |*owner| {
-                ctx.worker_wake.set(owner.io());
-            };
-        }
-        // Keep admitted, mergeable broker work visible to the decode worker.
-        // A prefill that requires decode progress must never park that worker.
-        pub fn beginQueuedPhase(ctx: *LightOnStreamContext, vision: bool) bool {
-            const enabled = ctx.phase_fair and ctx.features.queued_phase_priority and (if (vision)
-                ctx.features.vision_late_seal
-            else
-                ctx.features.prefill_late_seal and ctx.features.prefill_decode_streak == 0);
-            if (enabled) _ = ctx.phase_waiters.fetchAdd(1, .acq_rel);
-            return enabled;
+            const supplier = PeakAcquisition{ .factory = factory, .host = host, .failure = factory.control.admission_failure };
+            return peak.grow(target, &supplier, PeakAcquisition.acquire);
         }
         /// A cancelled receiver still owns a completed device result. Retire
         /// it under the same lane as its producer, before the page/epoch dies.
@@ -928,69 +823,17 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 .phase_wake_io = if (ctx.worker_io) |*owner| owner.io() else null,
             };
         }
-        /// Stack-local diagnostic interval. Start owns the caller's actual
-        /// step; finish rejoins that SAME epoch before its PAGE/pool can retire.
-        pub const CudaRequestProfile = struct {
-            before: ?session_factory.CudaRuntimeStats = null,
-
-            pub fn finish(self: *CudaRequestProfile, ctx: *LightOnStreamContext, page: *const PageLease, complete: bool) void {
-                if (comptime build_options.enable_cuda) {
-                    const before = self.before orelse return;
-                    self.before = null;
-                    // The snapshot drains profiling events while holding
-                    // the real step. It does not replace graph backing.
-                    ctx.pageAccess(.{}, true).acquireForCleanup();
-                    defer ctx.unlockStep();
-                    const after = page.cudaProfileSnapshot(ctx) catch |err| {
-                        std.log.warn("cuda_read_profile: status=unavailable reason={s} request_outcome={s}", .{ @errorName(err), if (complete) "complete" else "partial" });
-                        return;
-                    };
-                    // Ring-full automatic drains may have failed BEFORE the
-                    // successful final drain. Never publish their zeros as time.
-                    if (after.profile_collection_failures == std.math.maxInt(usize) or after.profile_collection_failures != before.profile_collection_failures) {
-                        std.log.warn("cuda_read_profile: status=unavailable reason=CudaProfileCollectionIncomplete request_outcome={s}", .{if (complete) "complete" else "partial"});
-                        return;
-                    }
-                    // A peer may have shared the resident epoch during a yield.
-                    // Never describe those aggregate counters as one request.
-                    platform.sync.lockYielding(&ctx.controls_mutex);
-                    const exclusive = ctx.registered_window_peak == 1;
-                    ctx.controls_mutex.unlock();
-                    const delta = session_factory.cudaStatsDelta(after, before);
-                    var lines: [1536]u8 = undefined;
-                    const decode = session_factory.formatCudaDecodeProfileLine(lines[0..768], delta);
-                    const prefill = session_factory.formatCudaPrefillProfileLine(lines[768..], delta);
-                    // One log record binds BOTH category sets to this scope/id;
-                    // another model's epoch cannot interleave their provenance.
-                    std.log.info("cuda_read_profile: scope={s} status=observed request_outcome={s} execution_id={d} {s} {s}", .{ if (exclusive) "request" else "shared_epoch_interval", if (complete) "complete" else "partial", ctx.execution_id, decode, prefill });
-                }
-            }
-        };
-
-        /// Called only with the initialized resident backend and step already
-        /// owned. Draining first excludes cold preparation and older references.
-        pub fn beginCudaRequestProfile(ctx: *LightOnStreamContext, page: *const PageLease) !CudaRequestProfile {
-            if (comptime build_options.enable_cuda) {
-                if (!session_factory.cudaOpProfileLoggingEnabled()) return .{};
-                const cb = if (ctx.cb) |*value| value else return error.MissingReaderBackend;
-                if (cb.kind() != .cuda) return .{};
-                return .{ .before = try page.cudaProfileSnapshot(ctx) };
-            }
-            return .{};
-        }
-
         /// Page setup can reserve budget and bind independently prepared
         /// storage. Numerical foreground phases acquire lockStep separately.
         pub fn lockPageSetup(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !void {
             try ctx.pageAccess(control, true).acquire();
         }
 
-        pub fn lockStep(ctx: *LightOnStreamContext, control: InferenceExecutionControl, reason: @import("../ops/cuda/cuda_compute.zig").CudaCompute.GraphRetirement) !void {
+        pub fn lockStep(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !void {
             try ctx.pageAccess(control, true).acquire();
-            ctx.invalidateCudaDecodeGraph(reason);
         }
         // Private park/restore owner only: it already owns the pause reservation.
-        // This method neither invalidates the graph nor waits on its OWN pause.
+        // This method does not wait on its OWN pause.
         fn lockAdmissionRaw(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !void {
             var access = ctx.pageAccess(control, true);
             access.pause = null;
@@ -1001,17 +844,8 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             access.pause = null;
             access.acquireForCleanup();
         }
-        fn invalidateCudaDecodeGraph(ctx: *LightOnStreamContext, reason: @import("../ops/cuda/cuda_compute.zig").CudaCompute.GraphRetirement) void {
-            // The provider retires graphs borrowing shared scratch before
-            // foreground work can resize that scratch.
-            if (comptime build_options.enable_cuda) if (ctx.cb) |*cb| if (cb.kind() == .cuda) {
-                @import("../ops/cuda/cuda_compute.zig").CudaCompute.invalidateLightOnDecodeGraphWithCleanup(cb, .{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() }, reason) catch platform.inference_process_supervisor.restartWorker();
-            };
-        }
         pub fn lockStepForCleanup(ctx: *LightOnStreamContext) void {
-            // Projected prompt rows are consumed during prefill. Decode graphs
-            // embed their own tokens and retain their cache roots explicitly.
-            // Page retirement invalidates its recurrent and KV dependencies
+            // Projected prompt rows are consumed during prefill. Page retirement invalidates its recurrent and KV dependencies
             // at the corresponding provider release.
             ctx.pageAccess(.{}, true).acquireForCleanup();
         }
@@ -1036,16 +870,8 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx: *LightOnStreamContext,
             transaction: execution_control_mod.ExecutionLane.Lease,
             return_with_step: bool = false,
-            cuda: if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute.ReaderEpochPark else void = if (build_options.enable_cuda) .{} else {},
             active: bool = false,
 
-            fn dropRestoreLanes(self: *AdmissionPark) void {
-                const ctx = self.ctx;
-                ctx.unlockStep();
-                ctx.leaveSessionCohort();
-                ctx.model.unlockNativeGeneration();
-                ctx.lane.release();
-            }
             /// The synchronous pre-graph hook borrowed an ALREADY-owned step.
             /// Return with that SAME mutex/FIFO lease held, all backend custody
             /// restored and fresh current B published, avoiding a gap before math.
@@ -1061,63 +887,22 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const control = InferenceExecutionControl{}; // cleanup polling must not inherit canceled worker Io
                 const cleanup_io = if (ctx.worker_io) |*owner| owner.io() else null;
                 ctx.admission_window.closeOutside();
-                while (true) {
-                    ctx.lane = ctx.model.native_reader_execution_lane.acquireForCleanup(cleanup_io, false);
-                    try control.lock(ctx.model.nativeGenerationMutex());
-                    try ctx.enterSessionCohort(control);
-                    ctx.lockAdmissionForCleanupRaw();
-                    var retry = false;
-                    if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
-                        if (ctx.cb) |*cb| try self.cuda.prepareRestore(cb, norms.expectedCudaCompute());
-                        const Resume = struct {
-                            fn run(owner: *LightOnStreamContext, preparation: *NormPreparation) !void {
-                                try preparation.validateForCohort(owner.model.session, &owner.cohort_waiter);
-                                try preparation.resumeRequestForCohort(owner.model.session, &owner.cohort_waiter, if (owner.cb) |*cb| cb else null, owner.cleanup_owner.epoch() orelse return error.MissingCurrentCleanupEpoch);
-                            }
-                        };
-                        Resume.run(ctx, norms) catch |err| {
-                            if (ctx.cb != null) self.cuda.suspendRestoreBinding(norms.expectedCudaCompute());
-                            // Only an exact pre-submit metadata race retries.
-                            // Actual SDK and authority failures remain fatal.
-                            if (err != error.PreparedCachePlanChanged) return err;
-                            retry = true;
-                        };
-                        if (!retry) if (ctx.cb) |*cb| try self.cuda.restore(cb, norms.expectedCudaCompute());
-                    };
-                    if (retry) {
-                        self.dropRestoreLanes();
-                        ctx.admission_window.publishOutside();
-                        try ctx.refreshNormFundingOutside(control);
-                        ctx.admission_window.closeOutside();
-                        continue;
-                    }
-                    if (comptime build_options.enable_metal) if (ctx.metal_park) |*park| if (park.compute != null) {
-                        try park.restore(&ctx.cb.?, .{ .boundary = ctx.cleanup_owner.epoch() });
-                    };
-                    // Every actual backend/graph/operation is restored under
-                    // the current B before a queued foreground/worker can enter.
-                    ctx.execution_pause.resumeWithStepLocked();
-                    self.active = false;
-                    ctx.admission_window.finishRestored();
-                    self.transaction.release();
-                    if (!self.return_with_step) ctx.unlockStep();
-                    return;
-                }
+                ctx.lane = ctx.model.native_reader_execution_lane.acquireForCleanup(cleanup_io, false);
+                try control.lock(ctx.model.nativeGenerationMutex());
+                try ctx.enterSessionCohort(control);
+                ctx.lockAdmissionForCleanupRaw();
+                if (comptime build_options.enable_metal) if (ctx.metal_park) |*park| if (park.compute != null) {
+                    try park.restore(&ctx.cb.?, .{ .boundary = ctx.cleanup_owner.epoch() });
+                };
+                // Every actual backend/graph/operation is restored under
+                // the current B before a queued foreground/worker can enter.
+                ctx.execution_pause.resumeWithStepLocked();
+                self.active = false;
+                ctx.admission_window.finishRestored();
+                self.transaction.release();
+                if (!self.return_with_step) ctx.unlockStep();
             }
         };
-
-        fn refreshNormFundingOutside(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !void {
-            if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
-                norms.finishFundingOutsideExecution();
-                norms.prepareFundingOutsideExecution(control) catch |err| switch (err) {
-                    // PAGE/old admitted pages already own ordinary run floors.
-                    // Existing compatibility funding declines only optional
-                    // cache misses, with exact zero retention; no late supplier.
-                    error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => try norms.recoverOptionalFundingOutsideExecution(),
-                    else => return err,
-                };
-            };
-        }
 
         /// Own one metadata admission transaction, pause every actual step
         /// entry, then release provider→Session→native→reader→step exclusion.
@@ -1151,22 +936,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             errdefer if (pause_owned) ctx.execution_pause.resumeWithStepLocked();
             var parked = AdmissionPark{ .ctx = ctx, .transaction = transaction, .return_with_step = already_owned_step };
             if (ctx.cb) |*cb| switch (cb.kind()) {
-                .cuda => if (comptime build_options.enable_cuda) {
-                    const norms = ctx.norm_preparation orelse return error.UnsupportedReaderEpochBackend;
-                    const roots = if (ctx.captured_roots) |*value| value else return error.UnsupportedReaderEpochBackend;
-                    // Decline before unbinding or synchronizing another
-                    // step's pending readback. The errdefers release our turn.
-                    try @TypeOf(parked.cuda).checkPendingReadback(norms.expectedCudaCompute());
-                    norms.unbind(cb);
-                    parked.cuda.park(cb, norms.expectedCudaCompute(), roots) catch |err| {
-                        // Failure has not moved backend custody. Prove the
-                        // old stream idle before returning it to old pages.
-                        norms.expectedCudaCompute().ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-                        norms.beginRequest(ctx.cleanup_owner.epoch().?) catch platform.inference_process_supervisor.restartWorker();
-                        norms.bind(cb, ctx.cleanup_owner.epoch().?) catch platform.inference_process_supervisor.restartWorker();
-                        return err;
-                    };
-                } else return error.CudaNotEnabled,
                 .metal => if (comptime build_options.enable_metal) {
                     const park = if (ctx.metal_park) |*value| value else return error.UnsupportedReaderEpochBackend;
                     try park.park(cb, .{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() });
@@ -1193,14 +962,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         break :retry error.ResourceTemporarilyUnavailable;
                     },
                     else => err,
-                };
-            };
-            // Recovery is temporary. Every later outside opportunity retries
-            // normal cache preparation instead of preserving a disabled policy.
-            if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| if (norms.optionalRecoveryActive()) {
-                ctx.refreshNormFundingOutside(control) catch |err| {
-                    parked.restore() catch platform.inference_process_supervisor.restartWorker();
-                    return err;
                 };
             };
             return parked;
@@ -1233,68 +994,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             state: State = .empty,
             packed_host_bound: bool = false,
             origin: ?@import("../execution/retirement_sink.zig").SealWitness = null,
-            dense_ffn: if (build_options.enable_cuda) ?@import("../execution/architecture_session.zig").PreparedComputeAdmission.DenseFfnPreparation else ?void = null,
-
-            pub fn prepareDenseFfn(self: *PageLease, actual_limits: runtime.tier.memory.Limits, control: InferenceExecutionControl) !void {
-                if (comptime !build_options.enable_cuda) return;
-                const ctx = self.ctx orelse return error.PageLeaseConsumed;
-                if (self.dense_ffn != null or self.state == .active) return error.InvalidPreparedComputePhase;
-                const primary = if (self.funding.primary.resources) |*value| value else return;
-                const norms = ctx.norm_preparation orelse return;
-                var outside = ctx.parkForAdmission(control) catch |err| switch (err) {
-                    error.ResourceTemporarilyUnavailable => return,
-                    else => return err,
-                };
-                defer outside.restore() catch platform.inference_process_supervisor.restartWorker();
-                const selected = @import("../execution/architecture_session.zig").VisionPublicationStorage.requestSession(ctx.model.session, actual_limits);
-                self.dense_ffn = NormPreparation.DenseFfnPreparation.prepare(selected, primary, norms.expectedCudaCompute(), control) catch |err| switch (err) {
-                    error.ResourceTemporarilyUnavailable => null,
-                    else => return err,
-                };
-            }
-            pub fn bindDenseFfn(self: *PageLease) !void {
-                if (comptime !build_options.enable_cuda) return;
-                const ctx = self.ctx orelse return error.PageLeaseConsumed;
-                const backend = if (ctx.cb) |*value| value else return error.MissingComputeBackend;
-                if (self.dense_ffn) |*owned| try owned.bind(ctx.model.session, &ctx.cohort_waiter, backend, .{ .boundary = ctx.cleanup_owner.epoch(), .operation = backend.operationToken() });
-            }
-            pub fn denseFfnProgram(self: *const PageLease) ?*@import("../ops/cuda/cuda_compute.zig").CudaCompute.DenseFfnProgram {
-                if (comptime !build_options.enable_cuda) return null;
-                return if (self.dense_ffn) |owned| owned.program else null;
-            }
-            fn finishDenseFfnOutside(self: *PageLease) void {
-                if (comptime build_options.enable_cuda) if (self.dense_ffn) |*owned| {
-                    owned.deinitAfterUnlock();
-                    self.dense_ffn = null;
-                };
-            }
-
-            /// Lexical diagnostic access uses the SAME live PAGE that owns
-            /// this request's quota and retained epoch. It does not retain a
-            /// token, backend header or permission across a step unlock.
-            pub fn cudaProfileSnapshot(self: *const PageLease, ctx: *LightOnStreamContext) !session_factory.CudaRuntimeStats {
-                if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
-                if (self.ctx != ctx or self.owner_id != @intFromPtr(ctx) or self.execution_id != ctx.execution_id) return error.ForeignReaderProfileOwner;
-                const actual = ctx.cleanup_owner.epoch() orelse return error.MissingCurrentCleanupEpoch;
-                const scheduler = ctx.model.session.cohort_scheduler orelse return error.MissingExecutionCohortScheduler;
-                const gate = ctx.model.session.execution_gate orelse return error.MissingExecutionCohortGate;
-                if (!ctx.cohort_owned or !scheduler.ownsAcquired(&ctx.cohort_waiter, gate)) return error.ExecutionCohortNotOwned;
-                if (try actual.isSealed()) return error.RetirementEpochSealed;
-                const cb = if (ctx.cb) |*value| value else return error.MissingReaderBackend;
-                const operation = @import("../execution/backend_operation.zig");
-                var scope: operation.Scope = undefined;
-                try operation.enterInto(cb, null, cb.operationToken(), .legacy_unknown_frame, &scope);
-                defer scope.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
-                if (scope.token()) |token| {
-                    if (!try ctx.cleanup_owner.bindScope(&scope)) return error.BackendOperationCleanupUnavailable;
-                    const result = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.drainProfileSnapshot(cb, .{ .boundary = actual, .operation = token });
-                    try scope.finish();
-                    return result;
-                }
-                const preparation = ctx.norm_preparation orelse return error.UnsupportedReaderEpochBackend;
-                const roots = if (ctx.captured_roots) |*value| value else return error.ForeignReaderProfileOwner;
-                return preparation.readerProfileSnapshot(ctx.model.session, &ctx.cohort_waiter, cb, roots, actual);
-            }
 
             pub fn bindPackedHost(self: *PageLease, state: *generation.NativeDecodeState, request: u64) !void {
                 const plan = self.funding.packed_host_plan orelse return;
@@ -1350,7 +1049,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 if (ctx.cb) |*cb| {
                     if (cb.operationToken() != null) _ = try current.operationFor(cb);
                 }
-                if (comptime build_options.enable_cuda) if (self.dense_ffn) |*owned| try owned.retire(current);
                 self.origin = try actual.sealWitness();
                 self.state = .retired;
             }
@@ -1384,7 +1082,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         // a join; another thread's outside flag is insufficient.
                         if (self.originSealed(ctx) catch platform.inference_process_supervisor.restartWorker()) {
                             if (ctx.admission_window.borrowOutside() catch platform.inference_process_supervisor.restartWorker()) |borrow| {
-                                self.finishDenseFfnOutside();
                                 self.funding.release();
                                 self.finishOrigin();
                                 borrow.finish();
@@ -1398,7 +1095,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                             continue;
                         };
                         if (!(self.originSealed(ctx) catch platform.inference_process_supervisor.restartWorker())) platform.inference_process_supervisor.restartWorker();
-                        self.finishDenseFfnOutside();
                         self.funding.release();
                         self.finishOrigin();
                         parked.restore() catch platform.inference_process_supervisor.restartWorker();
@@ -1408,7 +1104,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 } else {
                     // Context already died, or owns the moved final quota.
                     // A deferred final departure moved its funding into the context.
-                    self.finishDenseFfnOutside();
                     self.funding.release();
                     self.finishOrigin();
                 }
@@ -1440,17 +1135,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             }
             return funding;
         }
-        fn acquirePrimaryOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
+        fn acquirePrimaryOutside(_: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
             const request: runtime.tier.memory.AdmissionRequest = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts };
             return factory.acquirePageResource(request, true) catch |err| {
                 if (unpublished or (err != error.ResourceLimitExceeded and err != error.ResourceTemporarilyUnavailable)) return err;
-                if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
-                    if (try norms.releaseUnusedOptionalFundingOutside()) {
-                        // SAME PAGE amounts, exactly one retry, no math replay.
-                        factory.denied_refill = .none;
-                        return factory.acquirePageResource(request, false);
-                    }
-                };
                 return err;
             };
         }
@@ -1464,13 +1152,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             return ctx.admitOutside(factory, index, peak, host_peak, amounts, unpublished) catch |err| {
                 // Still outside the step, after every uncommitted peak delta
                 // and borrowed workspace has been rolled back.
-                if (err == error.ReaderBatchMustShrink) {
-                    // Independent of peer occupancy, both the fresh page and
-                    // what this epoch must retain need to fit before waiting.
-                    try factory.validateSolo(if (ctx.bank_coverage != null) 0 else null);
-                    try ctx.validateJoinedFloor(factory);
-                    return error.ResourceTemporarilyUnavailable;
-                }
                 if (!unpublished and index != null and err == error.ResourceTemporarilyUnavailable)
                     try ctx.validateJoinedFloor(factory);
                 return err;
@@ -1481,12 +1162,11 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             const needs_auxiliary = !ctx.auxiliary_ready.load(.acquire);
             const needs_peak = if (peak) |bytes| factory.metal_vision_bank_bytes != null or ctx.phase_wait_ns == 0 or bytes > ctx.published_vision_peak.load(.acquire) else false;
             const needs_host_peak = host_peak > 0 and (ctx.phase_wait_ns == 0 or host_peak > ctx.published_vision_host_peak.load(.acquire));
-            const needs_decoder_peak = factory.decoder_workspace != null or (factory.decoder_peak != 0 and (ctx.phase_wait_ns == 0 or factory.decoder_peak > ctx.published_decoder_peak.load(.acquire)));
-            const lease = if (needs_auxiliary or needs_peak or needs_host_peak or needs_decoder_peak or factory.cuda_vision_group != null) admitted: {
+            const needs_decoder_peak = factory.decoder_peak != 0 and (ctx.phase_wait_ns == 0 or factory.decoder_peak > ctx.published_decoder_peak.load(.acquire));
+            const lease = if (needs_auxiliary or needs_peak or needs_host_peak or needs_decoder_peak) admitted: {
                 const vision_mark = if (peak != null) ctx.vision_peak.mark() else null;
                 const host_mark = if (host_peak != 0) ctx.vision_host_peak.mark() else null;
-                const decoder_mark = if (factory.decoder_peak != 0 or factory.decoder_workspace != null) ctx.decoder_peak.mark() else null;
-                const old_workspace = ctx.decoder_workspace;
+                const decoder_mark = if (factory.decoder_peak != 0) ctx.decoder_peak.mark() else null;
                 const old_metal_vision = ctx.metal_vision_peak;
                 var new_auxiliary: ?model_manager_mod.GenerationAdmissionLease = null;
                 var committed = false;
@@ -1501,7 +1181,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (vision_mark) |before| factory.rollbackPeak(&ctx.vision_peak, before);
                     if (host_mark) |before| factory.rollbackPeak(&ctx.vision_host_peak, before);
                     if (decoder_mark) |before| factory.rollbackPeak(&ctx.decoder_peak, before);
-                    ctx.decoder_workspace = old_workspace;
                     ctx.metal_vision_peak = old_metal_vision;
                     if (vision_mark != null) ctx.published_vision_peak.store(ctx.vision_peak.bytes, .release);
                     if (host_mark != null) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
@@ -1510,35 +1189,20 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 if (needs_auxiliary) {
                     new_auxiliary = try factory.acquirePageResource(.{ .backend_class = .gpu, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() }, false);
                 }
-                const active = try ctx.activePlan(factory.pagePlan(peak, host_peak));
                 if (peak) |per_item| {
                     const bytes = if (factory.metal_vision_bank_bytes) |banks_bytes| blk: {
                         ctx.metal_vision_peak = try ctx.metal_vision_peak.including(per_item, banks_bytes);
                         break :blk try ctx.metal_vision_peak.bytes();
-                    } else if (factory.cuda_vision_group != null)
-                        try active.visionBytes(active.candidate.vision)
-                    else
-                        per_item;
-                    try growPeak(factory, &ctx.vision_peak, bytes, active.vision_pages > 1 and bytes > per_item, false);
+                    } else per_item;
+                    try growPeak(factory, &ctx.vision_peak, bytes, false);
                     if (ctx.phase_wait_ns != 0) ctx.published_vision_peak.store(ctx.vision_peak.bytes, .release);
                 }
-                if (factory.decoder_peak != 0 or factory.decoder_workspace != null) {
-                    var bytes = factory.decoder_peak;
-                    if (factory.decoder_workspace) |plan| {
-                        _ = plan;
-                        ctx.decoder_workspace = active.candidate.decoder;
-                        bytes = try ctx.decoder_workspace.?.peak(active.pages);
-                    }
-                    const wider = active.pages > 1 and bytes > ctx.decoder_peak.bytes and factory.decoder_workspace != null and bytes > try factory.decoder_workspace.?.peak(1);
-                    try growPeak(factory, &ctx.decoder_peak, bytes, wider, false);
+                if (factory.decoder_peak != 0) {
+                    try growPeak(factory, &ctx.decoder_peak, factory.decoder_peak, false);
                     if (ctx.phase_wait_ns != 0) ctx.published_decoder_peak.store(ctx.decoder_peak.bytes, .release);
                 }
                 if (host_peak != 0) {
-                    const bytes = if (factory.cuda_vision_group != null)
-                        try active.visionBytes(active.candidate.host)
-                    else
-                        host_peak;
-                    try growPeak(factory, &ctx.vision_host_peak, bytes, active.vision_pages > 1 and bytes > host_peak, true);
+                    try growPeak(factory, &ctx.vision_host_peak, host_peak, true);
                     if (ctx.phase_wait_ns != 0) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                 }
                 const page_lease = try ctx.acquirePageOutside(factory, amounts, unpublished);
@@ -1585,44 +1249,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         }
 
         const PagePlan = struct {
-            group: ?qwen3vl_projector.ResidentBatchGeometry,
             vision: usize,
             host: usize,
-            decoder: ?@import("reader_workspace.zig").Decoder,
         };
-        const ActivePlan = struct {
-            candidate: PagePlan,
-            pages: usize = 1,
-            vision_pages: usize = 1,
-
-            fn include(self: *@This(), peer: PagePlan) !void {
-                self.pages += 1;
-                if (peer.decoder) |other| self.candidate.decoder = if (self.candidate.decoder) |current| try current.merge(other) else other;
-                // Only this broker group can grow. The CUDA vision contract
-                // bounds retained vendor/FFN storage in packed rows and drains
-                // the old vendor arena on growth. SharedPeak keeps the largest
-                // reservation across every group until backend teardown.
-                const group = self.candidate.group orelse return;
-                if (group.max_items == 1 or peer.group == null or !std.meta.eql(group, peer.group.?)) return;
-                self.vision_pages += 1;
-                self.candidate.vision = @max(self.candidate.vision, peer.vision);
-                self.candidate.host = @max(self.candidate.host, peer.host);
-            }
-
-            fn visionBytes(self: @This(), per_item: usize) !usize {
-                return @import("reader_workspace.zig").batchPeak(per_item, self.vision_pages, self.candidate.group.?.max_items);
-            }
-        };
-
-        fn activePlan(ctx: *LightOnStreamContext, candidate: PagePlan) !ActivePlan {
-            var plan = ActivePlan{ .candidate = candidate };
-            if (candidate.group == null and candidate.decoder == null) return plan;
-            platform.sync.lockYielding(&ctx.controls_mutex);
-            defer ctx.controls_mutex.unlock();
-            if (ctx.pending_creator_plan) |peer| try plan.include(peer);
-            for (&ctx.admitted_plans) |*peer| if (peer.*) |page| try plan.include(page);
-            return plan;
-        }
 
         fn noteAdmittedLocked(ctx: *LightOnStreamContext, slot: usize, plan: PagePlan) void {
             std.debug.assert(ctx.controls[slot] != null and ctx.admitted_plans[slot] == null);
@@ -1634,14 +1263,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             // Both counters belong to this epoch. Admission retries and
             // rolled-back reservations cannot masquerade as numerical work.
             return ctx.coordinator.schedulerStats().step_batches_total +% ctx.projected_pages.load(.monotonic);
-        }
-
-        pub fn finishVision(ctx: *LightOnStreamContext, slot: usize) void {
-            platform.sync.lockYielding(&ctx.controls_mutex);
-            defer ctx.controls_mutex.unlock();
-            // The page keeps its CPU preparation, publication, KV and decoder
-            // leases. It can no longer join a subsequent image projection.
-            ctx.admitted_plans[slot].?.group = null;
         }
 
         pub fn hasAdmittedPages(ctx: *LightOnStreamContext) bool {
@@ -1702,147 +1323,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.worker = try std.Thread.spawn(.{}, runExecutor, .{ctx});
         }
 
-        /// Actual PAGE already owns the CPU image working set. The exact
-        /// prepared/resize-plan upload value can add optional pinned backing
-        /// only through the SAME all-lane park/funding/current-B restore owner.
-        pub fn pinnedInputUploadCapacity() usize {
-            if (comptime build_options.enable_cuda) return NormPreparation.pinned_upload_capacity;
-            return 0;
-        }
-        /// Acquire the numerical step once for the sealed group's upload and
-        /// vision work. Only a cold optional arena needs to leave/reenter it.
-        pub fn lockVisionStep(ctx: *LightOnStreamContext, control: InferenceExecutionControl, upload_bytes: usize) !void {
+        /// Acquire the numerical step once for the group's vision work.
+        pub fn lockVisionStep(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !void {
             try ctx.pageAccess(control, true).acquire();
-            errdefer ctx.unlockStep();
-            if (comptime build_options.enable_cuda) if (upload_bytes != 0 and upload_bytes <= pinnedInputUploadCapacity())
-                try ctx.preparePinnedUploadWithStep(upload_bytes, control);
-            ctx.invalidateCudaDecodeGraph(.foreground_vision);
-        }
-
-        fn preparePinnedUploadWithStep(ctx: *LightOnStreamContext, upload_bytes: usize, control: InferenceExecutionControl) !void {
-            const norms = ctx.norm_preparation orelse return;
-            if (!try norms.needsPinnedInputUpload(upload_bytes)) return;
-            var parked = ctx.parkWithOwnedStep(control) catch |err| switch (err) {
-                // The original step stays held on a pre-transfer decline.
-                error.ResourceTemporarilyUnavailable => return control.check(),
-                else => return err,
-            };
-            // Every exit restores the caller's step, including cancellation
-            // during outside funding. It remains held for numerical dispatch.
-            defer if (parked.active) parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-            try norms.includePinnedInputUploadOutside(upload_bytes);
-            try ctx.refreshNormFundingOutside(control);
-            try parked.restoreKeepingStep();
-            try control.check();
-        }
-
-        /// Synchronous pre-graph hook. Executor owns the actual step/FIFO;
-        /// Page/State storage remains owned while pause excludes every other
-        /// consumer. No completed forward work is replayed on a metadata race.
-        fn prepareCapturedGraph(raw: *anyopaque, cb: *const ops.ComputeBackend, descriptor: @import("../ops/cuda/bounded_decode_graph.zig").Descriptor, phase: *@import("../ops/cuda/bounded_decode_graph.zig").GraphPhase, outside: @import("../graph/execution.zig").CapturedGraphOutside, control: InferenceExecutionControl) !bool {
-            if (comptime !build_options.enable_cuda) return false;
-            const ctx: *LightOnStreamContext = @ptrCast(@alignCast(raw));
-            const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-            const actual = if (ctx.cb) |*value| value else return error.UnsupportedReaderEpochBackend;
-            if (cb.ptr != actual.ptr or cb.vtable != actual.vtable or actual.kind() != .cuda) return error.ForeignReaderEpochBackend;
-            const model = ctx.model.session.model_lifetime orelse return error.MissingCacheRetirementModel;
-            const preparation = ctx.norm_preparation orelse return error.UnsupportedReaderEpochBackend;
-            try preparation.validateForCohort(ctx.model.session, &ctx.cohort_waiter);
-            if (@as(*anyopaque, @ptrCast(preparation.expectedCudaCompute())) != cb.ptr) return error.ForeignReaderEpochBackend;
-            for (0..8) |_| {
-                try control.check();
-                const current = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                switch (try Cuda.inspectCapturedGraphPhase(cb, phase, current)) {
-                    .ready => return true,
-                    .unsupported => return false,
-                    .outside => outside.release(),
-                }
-                var parked = ctx.parkWithOwnedStep(control) catch |err| {
-                    // Another owner reserved the outside window but has not
-                    // taken our step. Decline BEFORE transfer, never wait here.
-                    if (err == error.ResourceTemporarilyUnavailable) {
-                        if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                            std.debug.print("LIGHTONOCR3 cuda_model_graph_precommit_decline rows={d} stage=park error={s}\n", .{ descriptor.rows, @errorName(err) });
-                        return false;
-                    }
-                    return err;
-                };
-                var funded: anyerror!void = phase.prepareOutside(model) catch |err| retry: {
-                    if (err != error.ResourceTemporarilyUnavailable) break :retry err;
-                    phase.destroyOutside();
-                    // Yield unused optional cache reservations to the already
-                    // admitted step. Retry once outside the reader lanes.
-                    const released = preparation.releaseUnusedOptionalFundingOutside() catch |failure| break :retry failure;
-                    if (!released) break :retry err;
-                    control.check() catch |failure| break :retry failure;
-                    break :retry phase.prepareOutside(model);
-                };
-                while (true) {
-                    funded catch |err| {
-                        if (err != error.ResourceTemporarilyUnavailable or !phase.reduceHeadPacketAfterDenial()) break;
-                        funded = if (control.check()) |_| phase.prepareOutside(model) else |failure| failure;
-                        continue;
-                    };
-                    break;
-                }
-                funded catch |err| {
-                    phase.destroyOutside(); // inert failed phase, outside all gates
-                    parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-                    switch (err) {
-                        error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => {
-                            if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                                std.debug.print("LIGHTONOCR3 cuda_model_graph_precommit_decline rows={d} stage={s} error={s} pressure={s}\n", .{
-                                    descriptor.rows,                                                         @tagName(phase.mode), @errorName(err),
-                                    if (phase.admission_pressure) |pressure| @tagName(pressure) else "none",
-                                });
-                            return false;
-                        },
-                        else => return err,
-                    }
-                };
-                parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-                // NEVER use the pre-pause current variable for bind/retirement.
-                const now = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                Cuda.bindCapturedGraphPhase(cb, phase, now) catch |err| {
-                    try phase.close(now); // process-owned node, not this stack
-                    if (err != error.PreparedCachePlanChanged) return err;
-                    try phase.initInto(descriptor);
-                    continue;
-                };
-                return true;
-            }
-            return error.PreparedCachePlanChanged;
-        }
-
-        /// Mandatory packed CPU arrays precede ALL packet KV mutation/math.
-        /// This is the SAME actual owned-step outside window as graph
-        /// preparation. Window contention is retryable before dispatch.
-        fn preparePackedHost(raw: *anyopaque, cb: *const ops.ComputeBackend, bytes: usize, control: InferenceExecutionControl) !@import("../execution/packed_host_loan.zig").Loan {
-            if (comptime !build_options.enable_cuda) return error.UnsupportedReaderEpochBackend;
-            const ctx: *LightOnStreamContext = @ptrCast(@alignCast(raw));
-            const actual = if (ctx.cb) |*value| value else return error.UnsupportedReaderEpochBackend;
-            if (cb.ptr != actual.ptr or cb.vtable != actual.vtable or actual.kind() != .cuda) return error.ForeignReaderEpochBackend;
-            const preparation = ctx.norm_preparation orelse return error.UnsupportedReaderEpochBackend;
-            try preparation.validateForCohort(ctx.model.session, &ctx.cohort_waiter);
-            if (@as(*anyopaque, @ptrCast(preparation.expectedCudaCompute())) != cb.ptr) return error.ForeignReaderEpochBackend;
-            const identity = @import("../execution/kernel_route.zig").Implementation{ .context = cb.ptr, .table = cb.vtable };
-            var parked = ctx.parkWithOwnedStep(control) catch |err| switch (err) {
-                error.ResourceTemporarilyUnavailable => return error.ReaderAdmissionWindowBusy,
-                else => return err,
-            };
-            var loan = @import("../execution/packed_host_loan.zig").Loan.prepareOutsideExecution(ctx.model.session, identity, bytes) catch |err| {
-                parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-                return err;
-            };
-            parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-            const now = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
-            errdefer loan.finishWithCleanup(now) catch platform.inference_process_supervisor.restartWorker();
-            // Cancellation during the cold supplier still restores all actual
-            // owners, then retires this loan under NOW B before any packet math.
-            try control.check();
-            try preparation.validateForCohort(ctx.model.session, &ctx.cohort_waiter);
-            try loan.bind(ctx.model.session, identity, bytes, now);
-            return loan;
         }
 
         /// Bind the SAME actual Reader-owned hook for its worker and owned
@@ -1852,8 +1335,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         pub fn configureGraphAdmission(ctx: *LightOnStreamContext, executor: *@import("../execution/decoder_step_executor.zig").Executor) void {
             executor.context.cleanup_owner = &ctx.cleanup_owner;
             executor.batch_diagnostics = ctx.model.session.invocation_diagnostics;
-            executor.context.before_owned_forward = if (comptime build_options.enable_cuda) .{ .ptr = ctx, .prepare_fn = preparePackedHost } else null;
-            executor.context.graph_preparation = if (comptime build_options.enable_cuda) .{ .ptr = ctx, .prepare_fn = prepareCapturedGraph } else null;
         }
 
         pub fn runExecutor(ctx: *LightOnStreamContext) void {
@@ -1885,12 +1366,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 .packed_shared_frame = ctx.features.packed_shared_frame,
                 .single_frame_lighton_decode = ctx.features.single_frame,
                 .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
-                .verify_greedy_pair = ctx.features.verify_greedy_pair,
                 .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
                 .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
-                .lighton_cuda_execution_id = ctx.execution_id,
             };
-            defer executor.endEpoch();
             // Decode-only steps as planned steps (`planned_batch.zig`).
             // `ANTFLY_LIGHTONOCR3_PLANNED_DECODE=1` takes them.
             const planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PLANNED_DECODE"))
@@ -1943,10 +1421,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
 
         pub fn prepare(ctx: *LightOnStreamContext, kv_dtype: runtime.kv.pool.KvDType) !void {
             if (ctx.cb != null) return;
-            if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
-                try norms.beginRequest(ctx.cleanup_owner.epoch() orelse return error.MissingCurrentCleanupEpoch);
-            };
-            errdefer if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| norms.unbindExpected();
             var cb = try session_factory.getComputeBackendWithBudgetAndCleanup(ctx.model.session, ctx.allocator, &ctx.budget, .{ .boundary = ctx.cleanup_owner.epoch() });
             errdefer cb.deinitWithCleanup(.{ .boundary = ctx.cleanup_owner.epoch() });
             if (ctx.cleanup_owner.epoch() != null) {
@@ -1956,9 +1430,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 // remain under this epoch's actual generation lane.
                 if (!bound and cb.operationToken() != null) return error.BackendOperationCleanupUnavailable;
             }
-            // The device hook owns CUDA KV bytes. Both epoch pools retain
-            // logical pages without allocating a second pair of host mirrors.
-            var config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = false }));
+            var config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(.metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = false }));
             // The device owns a Metal page's KV. Its host mirrors are read
             // only by fallbacks, so they are mapped and left untouched rather
             // than allocated and cleared for every page of every request.
@@ -1988,12 +1460,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     try M.setLightOnVisionWorkspaceCache(&cb, ctx.features.vision_workspace_cache);
                 }
             }
-            // beginRequest and all existing feature policy changes have
-            // finished under the actual reader lanes. Only now bind the exact
-            // already-funded norm producers to this stable epoch owner.
-            if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
-                try norms.bind(&cb, ctx.cleanup_owner.epoch() orelse return error.MissingCurrentCleanupEpoch);
-            };
             // LAST fallible validation/transfer. Leaf adoption publishes its
             // already-owned hook only after all checks and ledger handoff.
             if (ctx.kv_bank) |*bank| {
@@ -2003,7 +1469,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 ctx.manager.setPoolTargetMaxBlocks(ctx.pool, blocks);
                 ctx.storage.storage.setTargetMaxBlocks(blocks);
             }
-            if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| if (ctx.captured_roots) |*roots| try roots.bind(&cb, norms.expectedCudaCompute());
             ctx.cb = cb;
         }
     };
@@ -2084,7 +1549,7 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
     };
     var probe = Probe{ .model = &model, .cancel_after_reserve = cancel_after_reserve, .transient_first = transient_first };
     try controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
-    var factory = Context.Factory{ .node = &node, .model = &model, .cfg = .{}, .limits = .{ .backend_limit_bytes = 1024, .host_limit_bytes = 1024, .scratch_limit_bytes = 2048 }, .physical_rows_limit = 1, .decoder_peak = 64, .cuda_vision_group = .{ .key = 7, .max_items = 4 }, .control = .{ .ptr = &probe, .check_fn = Probe.check }, .creator_page = .{ .amounts = .{ .backend_scratch_bytes = 128, .host_scratch_bytes = 16 }, .peak = 64, .host_peak = 32 } };
+    var factory = Context.Factory{ .node = &node, .model = &model, .cfg = .{}, .limits = .{ .backend_limit_bytes = 1024, .host_limit_bytes = 1024, .scratch_limit_bytes = 2048 }, .physical_rows_limit = 1, .decoder_peak = 64, .control = .{ .ptr = &probe, .check_fn = Probe.check }, .creator_page = .{ .amounts = .{ .backend_scratch_bytes = 128, .host_scratch_bytes = 16 }, .peak = 64, .host_peak = 32 } };
     if (!cancel_after_reserve and !transient_first) {
         var workspace = runtime.tier.memory.ReservedGenerationWorkspace{ .floor = .{}, .capacity = .{ .host_scratch_bytes = 64, .backend_scratch_bytes = 64 } };
         defer workspace.borrowed.deinit();
@@ -2121,20 +1586,6 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
         ctx.configureGraphAdmission(&configured);
         try std.testing.expect(configured.context.cleanup_owner == &ctx.cleanup_owner);
         try std.testing.expect(configured.batch_diagnostics.?.diagnostics == &diagnostics);
-        if (comptime build_options.enable_cuda) {
-            const graph_hook = configured.context.graph_preparation orelse return error.MissingReaderGraphPreparation;
-            const host_hook = configured.context.before_owned_forward orelse return error.MissingPackedHostPreparation;
-            try std.testing.expect(graph_hook.ptr == @as(*anyopaque, @ptrCast(ctx)) and host_hook.ptr == @as(*anyopaque, @ptrCast(ctx)));
-            const before = controller.snapshot();
-            const epoch_nonce = ctx.cleanup_owner.epoch().?.nonce;
-            var no_backend: ops.ComputeBackend = undefined; // refusal precedes any read
-            try std.testing.expectError(error.UnsupportedReaderEpochBackend, host_hook.prepare_fn(host_hook.ptr, &no_backend, 35028, .{}));
-            try std.testing.expectEqual(epoch_nonce, ctx.cleanup_owner.epoch().?.nonce);
-            try std.testing.expectEqualDeep(before, controller.snapshot());
-        } else {
-            try std.testing.expect(configured.context.graph_preparation == null);
-            try std.testing.expect(configured.context.before_owned_forward == null);
-        }
     }
     {
         // Actual cold creator owns native+reader lanes. This finite metadata
@@ -2163,12 +1614,6 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
         try std.testing.expect(model.native_reader_execution_lane.owned);
         try std.testing.expect(!ctx.execution_pause.paused.load(.acquire));
     }
-    // A peer can join the published pool before this creator reaches register.
-    // Its own admission must already include the creator exactly once.
-    const candidate = factory.pagePlan(40, 16);
-    const pending = try ctx.activePlan(candidate);
-    try std.testing.expectEqual(@as(usize, 2), pending.pages);
-    try std.testing.expectEqual(@as(usize, 128), try pending.visionBytes(pending.candidate.vision));
     const before_adoption = controller.snapshot();
     try std.testing.expectEqual(@as(usize, 256), before_adoption.backend_scratch_bytes);
     try std.testing.expectEqual(@as(usize, 48), before_adoption.host_scratch_bytes);
@@ -2189,11 +1634,6 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
         }
         page.release();
     };
-    try std.testing.expectEqualDeep(pending, try ctx.activePlan(candidate));
-    ctx.finishVision(index);
-    const decoding = try ctx.activePlan(candidate);
-    try std.testing.expectEqual(pending.pages, decoding.pages);
-    try std.testing.expectEqual(@as(usize, 40), try decoding.visionBytes(decoding.candidate.vision));
     try std.testing.expectEqualDeep(before_adoption, controller.snapshot());
     try std.testing.expectEqual(@as(usize, 1), ctx.admitted_pages);
     try std.testing.expect((try ctx.takeCreatorAdmission(&factory, index, 64, 32, factory.creator_page.?.amounts)) == null);
@@ -2207,22 +1647,6 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
     try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, controller.snapshot());
     try std.testing.expect(!probe.supplier_under_lane);
     try std.testing.expectEqual(probe.reserves, probe.releases);
-}
-
-test "CUDA reader vision admission counts only pages that can join the same physical grid" {
-    const Context = Epoch(struct {}, struct {});
-    // Both grids have 16,384 patches, with distinct broker keys. Each permits
-    // only four pages even under the sixteen-item profile.
-    const square = try qwen3vl_projector.residentBatchGeometryForShape(.cuda, .{ .width = 2048, .height = 2048, .grid_x = 128, .grid_y = 128, .merged_x = 64, .merged_y = 64 });
-    const wide = try qwen3vl_projector.residentBatchGeometryForShape(.cuda, .{ .width = 4096, .height = 1024, .grid_x = 256, .grid_y = 64, .merged_x = 128, .merged_y = 32 });
-    var plan = Context.ActivePlan{ .candidate = .{ .group = square, .vision = 20, .host = 3, .decoder = null } };
-    try plan.include(.{ .group = wide, .vision = 100, .host = 9, .decoder = null });
-    try plan.include(.{ .group = null, .vision = 200, .host = 12, .decoder = null });
-    try std.testing.expectEqual(@as(usize, 20), try plan.visionBytes(plan.candidate.vision));
-    for (0..8) |_| try plan.include(.{ .group = square, .vision = 21, .host = 4, .decoder = null });
-    try std.testing.expectEqual(@as(usize, 84), try plan.visionBytes(plan.candidate.vision));
-    try std.testing.expectEqual(@as(usize, 16), try plan.visionBytes(plan.candidate.host));
-    try std.testing.expectEqual(@as(usize, 11), plan.pages);
 }
 
 test "reader rejects a composite scratch floor before its first reserve and retries releasable peer occupancy" {
@@ -2299,7 +1723,6 @@ test "reader rejects a composite scratch floor before its first reserve and retr
     defer peer.release();
     try factory.validateSolo(null);
     var ctx: Context = undefined;
-    if (comptime build_options.enable_cuda) ctx.norm_preparation = null;
     try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.acquirePrimaryOutside(&factory, factory.creator_page.?.amounts, true));
     peer.release();
     var admitted = try ctx.acquirePrimaryOutside(&factory, factory.creator_page.?.amounts, true);
@@ -2327,14 +1750,10 @@ test "reader rejects a composite scratch floor before its first reserve and retr
     factory.control.admission_failure = &cohort_failure;
     var batch_peak: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease) = .{};
     defer batch_peak.deinit();
-    try std.testing.expectError(error.ReaderBatchMustShrink, Context.growPeak(&factory, &batch_peak, 110, true, false));
-    try std.testing.expect(cohort_failure.snapshot() == null);
-    try std.testing.expectEqual(@as(usize, 0), batch_peak.bytes);
-    try factory.validateSolo(null);
-    try Context.growPeak(&factory, &batch_peak, 20, false, false);
+    try Context.growPeak(&factory, &batch_peak, 20, false);
     try std.testing.expectEqual(@as(usize, 20), batch_peak.bytes);
-    // A true standalone growth limit retains its typed diagnostic.
-    try std.testing.expectError(error.ResourceLimitExceeded, Context.growPeak(&factory, &batch_peak, 150, false, true));
+    // A growth limit retains its typed diagnostic.
+    try std.testing.expectError(error.ResourceLimitExceeded, Context.growPeak(&factory, &batch_peak, 150, true));
     try std.testing.expect(cohort_failure.snapshot() != null);
 
     // The same peer's *page* can retire; a grown epoch peak cannot. Leaving
@@ -2413,7 +1832,6 @@ test "Metal page retry uses its terminal unified residual after prepaid KV borro
     var model: model_manager_mod.LoadedModel = undefined;
     model.session = .{ .ptr = &workspace, .vtable = undefined, .generation_workspace = &workspace, .run_admission = .{ .controller = controller, .backend_class = .gpu, .limits = .{}, .static_workspace_bytes = 0 } };
     var ctx: Context = undefined;
-    if (comptime build_options.enable_cuda) ctx.norm_preparation = null;
     var sink: memory.AdmissionFailure = .{};
     var factory: Context.Factory = .{ .model = &model, .node = &node, .cfg = .{}, .limits = .{}, .physical_rows_limit = 8, .control = .{ .admission_failure = &sink }, .metal_vision_bank_bytes = 0 };
     const amounts: memory.AdmissionAmounts = .{ .host_scratch_bytes = 30, .backend_kv_bytes = 20 };
@@ -2467,29 +1885,4 @@ test "reader unpublished creator page and SharedPeaks preserve exact quota throu
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Oom.run, .{});
     try coldCreatorPageCase(std.testing.allocator, true, false);
     try coldCreatorPageCase(std.testing.allocator, false, true);
-}
-
-test "reader CUDA request profile disabled finish never touches retired epoch metadata" {
-    const Context = Epoch(struct {}, struct {});
-    var profile = Context.CudaRequestProfile{};
-    const unavailable: *Context = @ptrFromInt(16);
-    profile.finish(unavailable, @ptrFromInt(16), true);
-    profile.finish(unavailable, @ptrFromInt(16), false);
-    try std.testing.expect(profile.before == null);
-}
-
-test "reader profile requires the same live PAGE before backend or operation access" {
-    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
-    const Context = Epoch(struct {}, model_manager_mod.LoadedModel);
-    var page = Context.PageLease{ .ctx = null, .owner_id = 0, .execution_id = 0, .funding = .{} };
-    try std.testing.expectError(error.ForeignReaderProfileOwner, page.cudaProfileSnapshot(@ptrFromInt(16)));
-    var ctx: Context = undefined;
-    ctx.execution_id = 7;
-    ctx.cleanup_owner = .{};
-    page.ctx = &ctx;
-    page.owner_id = @intFromPtr(&ctx);
-    page.execution_id = 8;
-    try std.testing.expectError(error.ForeignReaderProfileOwner, page.cudaProfileSnapshot(&ctx));
-    page.execution_id = 7;
-    try std.testing.expectError(error.MissingCurrentCleanupEpoch, page.cudaProfileSnapshot(&ctx));
 }

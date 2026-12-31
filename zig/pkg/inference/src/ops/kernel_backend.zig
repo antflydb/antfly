@@ -43,27 +43,6 @@ pub const QkvCacheRow = struct {
     position: usize,
     capacity: usize,
 };
-/// Assigned decoder operations. The implementation proves the active layout,
-/// backing identity and stream lifetime before accepting an operand.
-pub const DecoderWorkspace = struct {
-    const geometry = @import("kernel_geometry.zig").DecoderWorkspace;
-    pub const AttentionProjection = geometry.AttentionProjection;
-    pub const RecurrentProjection = geometry.RecurrentProjection;
-    pub const NormWeight = geometry.NormWeight;
-    pub const InputProjection = union(enum) { attention: AttentionProjection, recurrent: RecurrentProjection };
-    pub const Residual = enum { attention, layer_output };
-
-    adjustNormWeight: *const fn (cb: *const ops.ComputeBackend, weight: CT, dim: usize, offset: f32, kind: NormWeight) anyerror!?CT,
-    finalNorm: *const fn (cb: *const ops.ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT,
-    splitQueryGate: *const fn (cb: *const ops.ComputeBackend, input: CT, rows: usize, heads: usize, dim: usize) anyerror!?[2]CT,
-    applyAttentionGate: *const fn (cb: *const ops.ComputeBackend, attention: CT, gate: CT, activated: bool) anyerror!bool,
-    inputProjection: *const fn (cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, kind: InputProjection) anyerror!?CT,
-    attentionProjection: *const fn (cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT,
-    residual: *const fn (cb: *const ops.ComputeBackend, a: CT, b: CT, kind: Residual) anyerror!?CT,
-    layerNorm: *const fn (cb: *const ops.ComputeBackend, input: CT, weight: CT, dim: usize, eps: f32) anyerror!?CT,
-    packedAttentionOutput: *const fn (cb: *const ops.ComputeBackend, rows: usize, width: usize) anyerror!?CT,
-    packedAttentionInto: *const fn (cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, attention: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize, parent: CT, row_offset: usize) anyerror!bool,
-};
 pub const DenseDecoderServices = struct {
     available: *const fn (*anyopaque) bool,
     weight_access: enum { shared, acquired } = .shared,
@@ -133,7 +112,6 @@ pub const VTable = struct {
     stage_storage: ?*const StageStorage = null,
     auxiliary_weights: ?*const AuxiliaryWeights = null,
     ownedPayloadServices: ?*const OwnedPayloadServices = null,
-    decoderWorkspace: ?*const DecoderWorkspace = null,
     denseDecoder: ?*const DenseDecoderServices = null,
     /// Known canonical ownership facades may change only lifetime callbacks.
     /// This allowlist never accepts arbitrary copies of a math table.

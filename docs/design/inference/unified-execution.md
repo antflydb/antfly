@@ -38,7 +38,7 @@ audit](#issue-closure-audit) records earlier partial implementations.
 | Requirement | Production owner and evidence | Limit of the claim |
 | --- | --- | --- |
 | Authoritative storage | The [physical frame](../../../zig/pkg/inference/src/execution/physical_buffers.zig) binds outputs, transfers and workspace. [Device coverage](../../../zig/pkg/inference/src/execution/device_owned_coverage.zig) checks the actual backend, representation, live operands, output publication and workspace. Physical tests hold an output across reuse and reject foreign or unfunded storage. | Opaque MPS scratch stays in compatibility admission. A stateful Metal callback owns its K/V pages and cursor even when the frame supplies the final output range. |
-| Stable CUDA capture | The [bounded decoder](../../../zig/pkg/inference/src/ops/cuda/bounded_decode_graph.zig) and [audio plan](../../../zig/pkg/inference/src/ops/cuda/audio_execution_plan.zig) retain banks through replay. Released T5-small replayed prefixes 1, 8, 32 and 64. Grouped EG2 audio matched eager execution on changed inputs with F32 and source BF16 weights. | A dynamic recording without a declared recipe retains address learning and invalidation. An ordinary scratch address without a stable lease cannot publish a reusable graph. |
+| Stable CUDA capture | The [audio plan](../../../zig/pkg/inference/src/ops/cuda/audio_execution_plan.zig) retain banks through replay. Released T5-small replayed prefixes 1, 8, 32 and 64. Grouped EG2 audio matched eager execution on changed inputs with F32 and source BF16 weights. | A dynamic recording without a declared recipe retains address learning and invalidation. An ordinary scratch address without a stable lease cannot publish a reusable graph. |
 | Runtime state | [Decoder storage](../../../zig/pkg/inference/src/execution/decoder_storage.zig) sets request replay capacity. [Decoder prefill](../../../zig/pkg/inference/src/execution/decoder_prefill.zig) chooses physical chunk geometry. Tests cancel after prefix attachment and retain actual K/V across cache eviction. | A provider that mutates cache pages keeps the mutation and publication authority. |
 | Resident handoffs | [Stage transfer](../../../zig/pkg/inference/src/execution/stage_transfer.zig) chooses peer, upload, download or staged transfer from both providers' capabilities. [Encoder/decoder execution](../../../zig/pkg/inference/src/execution/encoder_decoder_runtime.zig) publishes a requested row or token. T5 gathers all 24 self/cross slots after encoder retirement. | A host-only encoder or decoder ABI requires a host boundary. Explicit final embedding vectors, scores and tokens remain public outputs. |
 | Task orchestration | [Decoder work](../../../zig/pkg/inference/src/execution/decoder_work.zig) and [seq2seq execution](../../../zig/pkg/inference/src/execution/seq2seq_runtime.zig) own submitted work and cache advancement. Tasks supply token, grammar, sampling, stopping and publication semantics. The released fixtures exercise those owners through HTTP. | Capability declines happen before submission. An error after state mutation propagates to the caller. |
@@ -135,9 +135,10 @@ and qualified geometry selectors live in `backends/structured_encoder_cuda.zig`.
 The reusable CUDA operation bindings are `resident_structured.zig`; numerical
 programs, deterministic profiles and F32/BF16 gates remain unchanged.
 
-LightOnOCR and Qwen hybrid execution use operation-named retained native owners:
-`bounded_decode_graph.zig` and `recurrent_device_policy.zig`. These own their
-existing graph/SDK/storage lifetimes and admitted schedules. Historical device
+LightOnOCR and Qwen hybrid execution use the operation-named retained native
+owner `recurrent_device_policy.zig`. It owns its existing SDK/storage
+lifetimes and admitted schedules. (The LightOn bounded decode graph,
+`bounded_decode_graph.zig`, was deleted on 2026-12-31.) Historical device
 exports and telemetry remain compatibility names. (The optional FlashInfer
 prefill DSO owners `recurrent_prefill.zig` and `paged_prefill_attention.zig`
 were removed on 2026-12-29.)
