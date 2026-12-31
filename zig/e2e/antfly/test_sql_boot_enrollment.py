@@ -75,11 +75,16 @@ def _metadata_runs(server):
 
 
 def _single_range_enforced(api, table):
-    response = requests.get(
-        f"{api}/tables/{table}/constraints/status",
-        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-        timeout=5,
-    )
+    # The caller owns the bounded convergence wait. A single slow
+    # status read supplies no evidence that the range is ready.
+    try:
+        response = requests.get(
+            f"{api}/tables/{table}/constraints/status",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=5,
+        )
+    except requests.Timeout:
+        return False
     if not response.ok:
         return False
     status = response.json()
@@ -89,6 +94,39 @@ def _single_range_enforced(api, table):
         and len(ranges) == 1
         and ranges[0]["state"] == "enforced"
     )
+
+
+def test_enforcement_poll_needs_positive_evidence_after_timeout(monkeypatch):
+    class Status:
+        ok = True
+
+        def __init__(self, state):
+            self.state = state
+
+        def json(self):
+            return {"state": "enforced", "ranges": [{"state": self.state}]}
+
+    replies = iter(
+        [
+            requests.ReadTimeout(),
+            Status("installing"),
+            Status("enforced"),
+            requests.ConnectionError(),
+        ]
+    )
+
+    def read(*args, **kwargs):
+        result = next(replies)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(requests, "get", read)
+    assert not _single_range_enforced("http://unused.invalid", "child")
+    assert not _single_range_enforced("http://unused.invalid", "child")
+    assert _single_range_enforced("http://unused.invalid", "child")
+    with pytest.raises(requests.ConnectionError):
+        _single_range_enforced("http://unused.invalid", "child")
 
 
 def _sql(server, statement, *, api_url=None, recovery_probe=False):
@@ -2279,10 +2317,7 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
             return True
         # A ready boot alone does not establish that the surviving gateway
         # can reach the replacement's signed binding and enforced primary key.
-        try:
-            return _single_range_enforced(writer, "lost_parent")
-        except requests.Timeout:
-            return False
+        return _single_range_enforced(writer, "lost_parent")
 
     assert wait_until(parent_ready, timeout_s=90), cluster.debug_logs()
     assert cluster.data_procs[0].pid == pid and cluster.data_procs[0].poll() is None

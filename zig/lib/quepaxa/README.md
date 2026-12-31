@@ -1962,6 +1962,22 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### Encrypted voter replacement
+
+The [enrolled-owner test](../../e2e/antfly/test_sql_boot_enrollment.py)
+puts a native SQL owner on the incoming store, replaces a voter, checks
+the copied rows and verifies that the owner's initialized binding survived.
+In the Raft run it deliberately drains the leader. The outgoing store
+cannot issue a directory grant. Waiting for learner admission before
+transferring leadership left the learner in replay.
+
+Raft now checks the outgoing store, the incumbent voter set and the
+single-slot replacement before transferring to an active retained voter.
+The new leader must still satisfy the snapshot grant and admission checks.
+Both engines passed on stripped Debug build
+`d176f200829fbde40bc08dfa01a7419e40596226bc6bcd3370a3cad10d2b7b7a`,
+as did four further runs that drained the current Raft leader.
+
 ### December 31 UTC catalog admission and listener shutdown
 
 Replaying the three metadata WALs from an interrupted create showed that
