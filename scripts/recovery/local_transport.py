@@ -328,6 +328,7 @@ RELEASE_VOLUME_FOCUSES = (
     TRANSFER_UPGRADE_FOCUS,
 )
 RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS, DIRECTORY_UPGRADE_FOCUS)
+RELEASED_CLI_VERSION = "0.3.12"
 # The embedded upgrade consumes a frozen export, not a separate writer binary.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
 EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
@@ -3122,6 +3123,8 @@ def report_run(scope, tools, builds, started, cases, timings):
         "sha256": {name: digest for name, (_, digest) in builds.items()},
         "passed": cases,
     }
+    if "released" in builds:
+        report["released_cli_version"] = RELEASED_CLI_VERSION
     signed = {k: timings[k] for k in CUTOVER_METRICS if k in timings}
     if signed:
         report["signed_recovery"] = signed
@@ -3129,11 +3132,32 @@ def report_run(scope, tools, builds, started, cases, timings):
     return report
 
 
-def check_released_writer(builds, released_sha256):
+def check_released_writer(path, builds, released_sha256, *, env=None):
+    """Probe only the independently pinned executable used for this upgrade."""
     if builds["antfly"][1] == builds["released"][1]:
         raise ValueError("released writer is a copy of the candidate")
     if builds["released"][1] != released_sha256:
         raise ValueError("released writer does not match the pinned SHA-256")
+    generation = builds["released"][0]
+    if file_generation(path.stat()) != generation:
+        raise ValueError("released writer changed before version check")
+    try:
+        probe = subprocess.run(
+            [str(path), "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("could not verify released writer version") from exc
+    if file_generation(path.stat()) != generation:
+        raise ValueError("released writer changed during version check")
+    banner = f"antfly {RELEASED_CLI_VERSION} (zig runtime)".encode()
+    if probe.stdout.splitlines() != [banner]:
+        raise ValueError(f"released writer must be Antfly v{RELEASED_CLI_VERSION}")
 
 
 def manifest_library(path):
@@ -3278,7 +3302,7 @@ def qualify_focused(
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
     if focus in RELEASE_FOCUSES:
-        check_released_writer(builds, released_sha256)
+        check_released_writer(tools["released"], builds, released_sha256, env=env)
         env.update(
             ANTFLY_RELEASED_RAFT_BIN=str(tools["released"]),
             ANTFLY_RELEASED_RAFT_SHA256=released_sha256,
@@ -3385,7 +3409,6 @@ def qualify(
         ),
     )
     env.update(
-        ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
         ANTFLY_E2E_QUEPAXA="1",
         ANTFLY_S3_TEST_TLS_PROXY=str(tools["proxy"]),
         ANTFLY_ISSUER_PROXY=str(tools["proxy"]),
@@ -3397,7 +3420,11 @@ def qualify(
         tools["embedded"] = embedded_library.resolve(strict=True)
         embedded_matrix = SDK_RECOVERY
     builds = {name: fingerprint(path) for name, path in tools.items()}
-    check_released_writer(builds, released_sha256)
+    check_released_writer(tools["released"], builds, released_sha256, env=env)
+    env.update(
+        ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
+        ANTFLY_RELEASED_LAKE_SHA256=released_sha256,
+    )
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
     cases, timings = run_suite(E2E, SERVER, env)
@@ -3441,7 +3468,11 @@ def main():
         help="Use a separately fingerprinted Antfly SQL client for go-sdk-ingress only",
     )
     parser.add_argument("--proxy", type=Path)
-    parser.add_argument("--released", type=Path)
+    parser.add_argument(
+        "--released",
+        type=Path,
+        help=f"Plaintext writer from the Antfly v{RELEASED_CLI_VERSION} release",
+    )
     parser.add_argument(
         "--released-sha256",
         help="Trusted digest of the extracted plaintext writer",

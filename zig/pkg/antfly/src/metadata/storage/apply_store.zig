@@ -8290,15 +8290,13 @@ test "initial child root receipt requires enrollment current reporter and exact 
     // Try the same signed bytes against independent ordered cuts, including
     // a marked catalog, a non-Raft checkpoint and partial PQ enrollment.
     const Replay = enum {
-        first_release,
-        second_release,
         bound_session,
         standalone,
         no_term,
         behind,
         snapshot,
         quepaxa,
-        unknown_decoder,
+        earlier_decoder,
         later_decoder,
         votes,
         marked,
@@ -8324,15 +8322,13 @@ test "initial child root receipt requires enrollment current reporter and exact 
         store.active_resolver_apply_position = .{ .term = 1, .index = 2 };
         defer store.active_resolver_apply_position = .{};
         switch (cut) {
-            .first_release => decoder.version = 89,
-            .second_release => decoder.version = 91,
             .bound_session => {},
             .standalone => store.active_resolver_apply_position = .{},
             .no_term => store.active_resolver_apply_position.term = 0,
             .behind => cp.commit_index = 1,
             .snapshot => cp.input_kind = .snapshot,
             .quepaxa => cp.quepaxa_prefix = @splat(3),
-            .unknown_decoder => decoder.version = 90,
+            .earlier_decoder => decoder.version -= 1,
             .later_decoder => decoder.version += 1,
             .votes => decoder.statement_decoder_v1 = true,
             .marked => try writeMetadataIncarnationRecordTxn(&tx, group_id, .{ .incarnation = incarnation, .statement_format = .native }),
@@ -8357,7 +8353,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .submission));
         const admission = store.requireInitialChildRootReceiptTxn(&tx, group_id, sample, .ordered);
         switch (cut) {
-            .first_release, .second_release, .bound_session => try admission,
+            .bound_session => try admission,
             .floor => try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, admission),
             else => try std.testing.expectError(error.InitialChildRootReceiptChanged, admission),
         }
@@ -38820,7 +38816,7 @@ pub const ApplyStore = struct {
             // activated (even partially enrolled) groups never use v1.
             if (delivery != .ordered or !receipt.action.attestsChildRoot() or receipt.native_attestation != null or
                 proof.identity.pq_key_id != null or enrolled.pq_key_id != null or
-                try self.releasedRaftCutTxn(self.alloc, txn, group_id) == null or
+                !try self.releasedRaftCutTxn(self.alloc, txn, group_id) or
                 try self.initialChildMldsa87RequiredTxn(txn, group_id)) return error.InitialChildRootReceiptChanged;
             _ = receipt.position() catch return error.InitialChildRootReceiptChanged;
             // A separately retained verifier row must never be orphaned.
@@ -62531,38 +62527,29 @@ pub const ApplyStore = struct {
         self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group_id });
     }
 
-    // The activated floors of the stable releases that wrote the v1
-    // hosted initial-child attestation. These are historical wire values,
-    // not a numeric interval or aliases for today's feature versions.
-    const ReleasedRaftCut = enum(u16) {
-        v0_3_0 = 89,
-        v0_3_1 = 91,
-        bound_session = topology_protocol.bound_session_version,
-    };
-
+    // v0.3.12 committed these records under the bound session decoder.
     // Use the activation and incarnation from the ordered projection, not
     // the binary version, a proposed command or today's peer roster. An
     // unmarked snapshot or standalone command alone proves no log position.
-    fn releasedRaftCutTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64) !?ReleasedRaftCut {
+    fn releasedRaftCutTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64) !bool {
         const position = self.active_resolver_apply_position;
-        if (position.index == 0 or position.term == 0) return null;
-        const cp = (try checkpointTxn(txn, group)) orelse return null;
-        if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return null;
-        const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.store_root_enrollment_version) catch |err| switch (err) {
+        if (position.index == 0 or position.term == 0) return false;
+        const cp = (try checkpointTxn(txn, group)) orelse return false;
+        if (cp.input_kind != .committed_entries or cp.quepaxa_prefix != null or cp.commit_index < position.index) return false;
+        const activation = requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.bound_session_version) catch |err| switch (err) {
             error.TableTopologyProtocolUpgradeRequired => return null,
             else => return err,
         };
-        if (activation.statement_decoder_v1) return null;
+        if (activation.version != topology_protocol.bound_session_version or activation.statement_decoder_v1) return false;
         var buf: [256]u8 = undefined;
         const identity = try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&buf, group)));
-        if (identity.statement_format != .none) return null;
-        return std.enums.fromInt(ReleasedRaftCut, activation.version);
+        return identity.statement_format == .none;
     }
 
     // Reconstruct only private staging. Publication still requires a new
     // marked command, the original plan digest and every owner receipt.
     fn releasedReservationReplayTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, command: restore_staging.Command) !bool {
-        if (try self.releasedRaftCutTxn(a, txn, group) != .bound_session) return false;
+        if (!try self.releasedRaftCutTxn(a, txn, group)) return false;
         var buf: [256]u8 = undefined;
 
         // The released coordinator durably pinned both the manifest and

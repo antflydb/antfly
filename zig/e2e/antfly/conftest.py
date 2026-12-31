@@ -286,23 +286,41 @@ def resolve_binary_path(binary: str) -> str:
     return str(Path(binary).expanduser().resolve())
 
 
-@pytest.fixture
-def pinned_plaintext_writer():
-    """Require a distinct, independently pinned released CLI on both sides of the drill."""
-    from recovery_files import file_sha256
-
-    source = os.environ.get("ANTFLY_RELEASED_RAFT_BIN")
-    pin = os.environ.get("ANTFLY_RELEASED_RAFT_SHA256")
-    if not source or not pin:
+def _pinned_plaintext_writer(prefix):
+    """Apply the same release and digest checks to direct pytest invocations."""
+    source = os.environ.get(f"{prefix}_BIN")
+    pin = os.environ.get(f"{prefix}_SHA256")
+    if not source and not pin:
         pytest.skip("requires a digest-pinned released plaintext writer")
+    if not source or not pin:
+        pytest.fail(f"set both {prefix}_BIN and {prefix}_SHA256")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.local_transport import check_released_writer, fingerprint
+
     released = Path(resolve_binary_path(source))
     candidate = Path(
         resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     )
-    assert file_sha256(released).hex() == pin
-    assert file_sha256(candidate).hex() != pin
+    builds = {"antfly": fingerprint(candidate), "released": fingerprint(released)}
+    check_released_writer(released, builds, pin)
     yield str(released)
-    assert file_sha256(released).hex() == pin
+    assert fingerprint(released) == builds["released"]
+
+
+@pytest.fixture
+def pinned_plaintext_writer():
+    yield from _pinned_plaintext_writer("ANTFLY_RELEASED_RAFT")
+
+
+@pytest.fixture
+def pinned_lake_plaintext_writer():
+    yield from _pinned_plaintext_writer("ANTFLY_RELEASED_LAKE")
+
+
+@pytest.fixture
+def pinned_lite_plaintext_writer():
+    yield from _pinned_plaintext_writer("ANTFLY_PRE_ENCRYPTION_LITE")
 
 
 def preserve_e2e_root() -> bool:

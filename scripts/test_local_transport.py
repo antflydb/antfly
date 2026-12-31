@@ -2177,14 +2177,21 @@ def test_missing_required_case(tmp_path, replacement):
 
 @pytest.fixture
 def tools(tmp_path, monkeypatch):
-    for name in ("candidate", "released", "proxy", "utility"):
+    for name in ("candidate", "proxy", "utility"):
         (tmp_path / name).write_bytes(name.encode())
+    released = tmp_path / "released"
+    released.write_bytes(
+        b"#!/bin/sh\n"
+        b'[ "$#" = 1 ] && [ "$1" = --version ] || exit 1\n'
+        b"echo 'antfly 0.3.12 (zig runtime)' >&2\n"
+    )
+    released.chmod(0o700)
     monkeypatch.setattr(local.shutil, "which", lambda name: str(tmp_path / "utility"))
     return (
         tmp_path / "candidate",
-        tmp_path / "released",
+        released,
         tmp_path / "proxy",
-        hashlib.sha256(b"released").hexdigest(),
+        hashlib.sha256(released.read_bytes()).hexdigest(),
     )
 
 
@@ -2354,6 +2361,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
     for key in ambient:
         monkeypatch.setenv(key, "ambient")
     monkeypatch.setenv("ANTFLY_PQ_OPENSSL_LIBRARY", "ambient")
+    monkeypatch.setenv("ANTFLY_RELEASED_LAKE_SHA256", "ambient")
     calls = []
 
     def run(directory, matrix, env):
@@ -2362,6 +2370,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
         assert env["ANTFLY_PQ_OPENSSL_LIBRARY"] == str(libcrypto.resolve())
         assert env["ANTFLY_BIN"] == env["ANTFLY_BINARY"] == str(tools[0])
         assert env["ANTFLY_RELEASED_LAKE_BIN"] == str(tools[1])
+        assert env["ANTFLY_RELEASED_LAKE_SHA256"] == tools[3]
         assert (
             env["ANTFLY_ISSUER_PROXY"]
             == env["ANTFLY_KMS_TEST_TLS_PROXY"]
@@ -2383,6 +2392,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
     )
     assert report["signed_recovery"] == TIMINGS
     assert report["sha256"]["released"] == tools[3]
+    assert report["released_cli_version"] == "0.3.12"
 
 
 @pytest.mark.parametrize("module", sorted(local.SIGNED_NATIVE))
@@ -2520,9 +2530,59 @@ def test_reject_unqualified_writer_before_start(tools, monkeypatch, change, libc
         released = binary
     else:
         digest = "0" * 64
+    monkeypatch.setattr(
+        local.subprocess, "run", lambda *a, **kw: pytest.fail("probed unpinned writer")
+    )
     monkeypatch.setattr(local, "run_suite", lambda *args: pytest.fail("started"))
     with pytest.raises(ValueError, match="released"):
         local.qualify(binary, released, proxy, digest, openssl_library=libcrypto)
+
+
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize(
+    "version",
+    ["0.3.10", "0.3.13", "0.3.12-dev", "0.3.120", "0.3.12 (zig runtime)\nother"],
+)
+def test_pinned_writer_must_be_exact_release(
+    tools, monkeypatch, libcrypto, focused, version
+):
+    binary, released, proxy, _ = tools
+    released.write_text(released.read_text().replace("0.3.12", version))
+    digest = hashlib.sha256(released.read_bytes()).hexdigest()
+    monkeypatch.setattr(local, "run_suite", lambda *a, **kw: pytest.fail("started"))
+    with pytest.raises(ValueError, match=r"Antfly v0\.3\.12"):
+        if focused:
+            local.qualify_focused(
+                binary,
+                local.RAFT_UPGRADE_FOCUS,
+                released=released,
+                released_sha256=digest,
+            )
+        else:
+            local.qualify(binary, released, proxy, digest, openssl_library=libcrypto)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit", "replaced"])
+def test_release_probe_must_succeed_on_same_build(tools, monkeypatch, failure):
+    binary, released, _, digest = tools
+    builds = {
+        "antfly": local.fingerprint(binary),
+        "released": local.fingerprint(released),
+    }
+
+    def probe(command, *, timeout, check, **kwargs):
+        assert command == [str(released), "--version"]
+        assert timeout > 0 and check
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, timeout)
+        if failure == "exit":
+            raise subprocess.CalledProcessError(1, command)
+        released.write_bytes(b"different")
+        return subprocess.CompletedProcess(command, 0, b"antfly 0.3.12 (zig runtime)\n")
+
+    monkeypatch.setattr(local.subprocess, "run", probe)
+    with pytest.raises(ValueError, match="version"):
+        local.check_released_writer(released, builds, digest)
 
 
 def test_build_replaced_during_run(tools, monkeypatch, libcrypto):
@@ -4776,11 +4836,18 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     binary, old, _, pin = tools
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
+    monkeypatch.setenv("ANTFLY_RELEASED_LAKE_SHA256", "ambient")
     monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
     monkeypatch.setenv("ANTFLY_E2E_QUEPAXA", "1")
 
-    def run(command, *, cwd, env, **kwargs):
+    invoke = local.subprocess.run
+
+    def run(command, *, cwd=None, env, **kwargs):
         assert change in ("none", "replaced")
+        assert "ANTFLY_RELEASED_LAKE_SHA256" not in env
+        if command == [str(old), "--version"]:
+            assert "ANTFLY_RELEASED_RAFT_SHA256" not in env
+            return invoke(command, env=env, **kwargs)
         assert cwd == local.E2E
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
@@ -4814,6 +4881,7 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         return
     report = local.qualify_focused(binary, focus, released=old, released_sha256=pin)
     assert report["sha256"]["released"] == pin
+    assert report["released_cli_version"] == "0.3.12"
     if focus in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS):
         assert "volume_recovery" not in report
         assert len(report["passed"]) == (

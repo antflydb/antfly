@@ -5639,13 +5639,12 @@ class HybridProofPolicy(unittest.TestCase):
             "checkpointTxn(txn,group)",
             "cp.input_kind!=.committed_entriesorcp.quepaxa_prefix!=nullorcp.commit_index<position.index",
             "requireTopologyActivationWithAllocatorTxn(",
-            "activation.statement_decoder_v1",
-            "identity.statement_format!=.none",
-            "std.enums.fromInt(ReleasedRaftCut,activation.version)",
+            "activation.version!=topology_protocol.bound_session_versionoractivation.statement_decoder_v1",
+            "returnidentity.statement_format==.none;",
         ):
             self.assertIn(gate, provenance)
         self.assertIn(
-            "if(tryself.releasedRaftCutTxn(a,txn,group)!=.bound_session)returnfalse;",
+            "if(!tryself.releasedRaftCutTxn(a,txn,group))returnfalse;",
             function_flow(store, "releasedReservationReplayTxn"),
         )
         publication = function_flow(store, "applyFkInitialCreateTxn")
@@ -5665,7 +5664,7 @@ class HybridProofPolicy(unittest.TestCase):
             "!receipt.action.attestsChildRoot()",
             "receipt.native_attestation!=null",
             "proof.identity.pq_key_id!=nullorenrolled.pq_key_id!=null",
-            "tryself.releasedRaftCutTxn(self.alloc,txn,group_id)==null",
+            "!tryself.releasedRaftCutTxn(self.alloc,txn,group_id)",
             "tryself.initialChildMldsa87RequiredTxn(txn,group_id)",
             "receipt.position()catchreturnerror.InitialChildRootReceiptChanged",
             "enrolledKeyRowTxn(txn,group_id,enrolled)",

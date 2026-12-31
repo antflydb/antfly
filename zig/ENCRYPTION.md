@@ -851,7 +851,7 @@ During a same-backend Raft upgrade, an older leader may already have
 committed a hosted foreign-key child provision or release. The
 [metadata apply transaction](pkg/antfly/src/metadata/storage/apply_store.zig)
 can verify its original v1 receipt only at the ordered Raft checkpoint
-with a stable v0.3 decoder (89, 91 or 100) and an unmarked catalog. The
+with the v0.3.12 decoder (100) and an unmarked catalog. The
 physical root enrollment, reporter, placement and signed operation must
 still match. A PQ enrollment, verifier row or group proof requirement
 excludes that path. New submissions require ML-DSA-87. Snapshots,
@@ -3296,8 +3296,9 @@ read-only integrity check and recovered each worker's final write. These
 trials used the default full-text index. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
 
 The [CLI upgrade test](e2e/antfly/test_encrypted_volume_recovery.py)
-uses `ANTFLY_BIN` and a released plaintext-only CLI in
-`ANTFLY_PRE_ENCRYPTION_LITE_BIN`. The earlier CLI must be able to
+uses `ANTFLY_BIN` and the v0.3.12 CLI in `ANTFLY_PRE_ENCRYPTION_LITE_BIN`.
+Set `ANTFLY_PRE_ENCRYPTION_LITE_SHA256` to its independently verified
+executable digest. The earlier CLI must be able to
 write an ordinary database and refuse to read, modify or compact a
 protected file without changing its digest.
 
@@ -7077,8 +7078,9 @@ switched to a separately rekeyed copy and recovered the same results
 with both predecessor directories and the prior keyring offline.
 The external Parquet source remained available throughout.
 
-Set `ANTFLY_RELEASED_LAKE_BIN` to the released CLI and `ANTFLY_BIN` to
-the candidate CLI to run the `released-upgrade` case of
+Set `ANTFLY_RELEASED_LAKE_BIN` to the v0.3.12 CLI,
+`ANTFLY_RELEASED_LAKE_SHA256` to its independently verified executable
+digest and `ANTFLY_BIN` to the candidate CLI for the `released-upgrade` case of
 [`test_protected_lake_index_survives_rewrap_and_cold_restart`](e2e/antfly/test_lake_sql.py).
 Without a released CLI the suite still exercises migration using a
 plaintext fixture created by the candidate.
@@ -17716,7 +17718,7 @@ took 139 seconds including setup and recovery.
 Allow for variable repair time and require completion on every replica
 before retiring the rollback copy.
 
-From `zig/`, set `ANTFLY_RELEASED_RAFT_BIN` to the release executable,
+From `zig/`, set `ANTFLY_RELEASED_RAFT_BIN` to the v0.3.12 executable,
 `ANTFLY_RELEASED_RAFT_SHA256` to its independently approved executable
 digest and `ANTFLY_BIN` to the current executable. Run on a host that
 supports the disposable encrypted volume fixture.
