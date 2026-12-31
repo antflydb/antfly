@@ -1285,41 +1285,59 @@ pub fn Peer(comptime Log: type) type {
             return self.submitValueAfter(prefix, request_id, bytes, random, max_rounds, false);
         }
 
-        /// The caller owns a fresh, private request ID. Identified retries
-        /// must use submitAfter so a prior attempt is never ruled out here.
+        pub const FreshRequest = union(enum) { identified: u128, slot_bound: u64 };
+
+        /// The caller owns a fresh, private request ID or slot nonce. Identified
+        /// retries must use submitAfter so a prior attempt is never ruled out here.
         /// Keep the binding check and the start of a new proposal under one
         /// lock. If an earlier writer has bound this slot, only help that
         /// writer. No bytes for the new request reach the WAL or the wire.
-        pub fn submitFreshAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: *bool) !u64 {
+        pub fn submitFreshAfter(self: *Self, prefix: u64, request: FreshRequest, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: ?*bool) !u64 {
             try self.validateProposalSize(bytes.len);
-            const value = Log.digest(request_id, bytes);
-            const prior = submitted.*;
+            const index = try std.math.add(u64, prefix, 1);
+            const value = switch (request) {
+                .identified => |id| Log.digest(id, bytes),
+                .slot_bound => |nonce| Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes),
+            };
+            const prior = if (submitted) |sent| sent.* else false;
             var helping = false;
             const started: Start = blk: {
                 const protection = try self.lockForMutation();
                 defer self.unlockAfterMutation(protection);
                 if (self.log.committed != prefix) return error.PrefixChanged;
                 if (self.log.sealed != null) return error.ConfigurationSealed;
-                const index = try std.math.add(u64, prefix, 1);
                 if (try self.log.resumePreferred(index)) |bound| {
                     if (bound.proposal.value != value) {
                         helping = true;
                         break :blk .{ .proposal = bound };
                     }
                 }
-                submitted.* = true;
-                break :blk try self.startLocked(prefix, request_id, bytes, false, value);
+                if (submitted) |sent| sent.* = true;
+                break :blk switch (request) {
+                    .identified => |id| self.startLocked(prefix, id, bytes, false, value) catch |err| {
+                        if (err == error.PrefixChanged) if (submitted) |sent| {
+                            sent.* = prior;
+                        };
+                        return err;
+                    },
+                    .slot_bound => |nonce| switch (try self.log.proposeSlotBoundAfter(prefix, nonce, bytes)) {
+                        .committed => |at| .{ .committed = at },
+                        .proposal => |proposal| .{ .proposal = proposal.pending },
+                    },
+                };
             };
-            const index = self.finishAfter(started, value, random, max_rounds) catch |err| {
-                if (err == error.PrefixChanged) submitted.* = prior;
+            const chosen = self.finishAfter(started, value, random, max_rounds) catch |err| {
+                if (err == error.PrefixChanged) if (submitted) |sent| {
+                    sent.* = prior;
+                };
                 if (helping) switch (err) {
                     error.ProposalBudgetExhausted, error.QuorumUnavailable, error.PayloadUnavailable => return error.ProposalNotStarted,
                     else => {},
                 };
                 return err;
             };
-            submitted.* = true;
-            return index;
+            if (submitted) |sent| sent.* = true;
+            return chosen;
         }
 
         /// Submit within the authenticated key's original shard and

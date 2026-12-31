@@ -717,6 +717,8 @@ test "QuePaxa HTTP a fresh catalog mutation does not enter an occupied preferred
         submitted = prior;
         try std.testing.expectError(error.MetadataMutationNotApplied, Driver.transitionAt(&first, context, cut, next));
         try std.testing.expectEqual(prior, submitted);
+        try std.testing.expectError(error.MetadataMutationNotApplied, Driver.journaledAt(&first, context, cut, next));
+        try std.testing.expectEqual(prior, submitted);
         try std.testing.expectEqual(count, first.peer.log.payloads.count());
         try std.testing.expectEqual(cut.index, first.peer.log.committed);
     }
@@ -745,6 +747,20 @@ test "QuePaxa HTTP a fresh catalog mutation does not enter an occupied preferred
     try std.testing.expectEqual(current.index + 1, recovered.index);
     try std.testing.expect((try store.getTable(tmp, group, 8)) != null);
     try std.testing.expect((try store.getTable(tmp, group, 9)) == null);
+
+    // A journaled operation also has a fresh nonce. Once it enters its
+    // own slot it must retain the original slot-bound identity on recovery.
+    first.max_rounds = 0;
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Driver.journaledAt(&first, context, recovered, third));
+    try std.testing.expect(submitted);
+    first.max_rounds = rounds;
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationNotApplied, Driver.journaledAt(&first, context, recovered, earlier));
+    try std.testing.expect(!submitted);
+    const last = try first.readCut();
+    try std.testing.expectEqual(recovered.index + 1, last.index);
+    try std.testing.expect((try store.getTable(tmp, group, 9)) != null);
 }
 
 test "QuePaxa HTTP named-type retry uses its catalog journal after voter recovery" {

@@ -1172,8 +1172,6 @@ fn AdapterFor(comptime Group: type) type {
                     // A proposal allowed to follow other commands cannot
                     // infer non-admission from a competing slot after send.
                     if (compared and dispatched) return error.MetadataMutationOutcomeUnknown;
-                    if (!compared and !dispatched and err == error.ProposalNotStarted)
-                        return error.MetadataMutationNotApplied;
                     // An unreachable voter can prevent the all-member decoder
                     // check during encoding. Only a pre-dispatch failure proves
                     // this activation was not proposed. A later quorum loss
@@ -1222,6 +1220,7 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             fn observedProposalError(err: anyerror, dispatched: bool) anyerror {
+                if (!dispatched and err == error.ProposalNotStarted) return error.MetadataMutationNotApplied;
                 const mapped = proposalError(err);
                 if (!dispatched and mapped == error.MetadataMutationOutcomeUnknown) return err;
                 return mapped;
