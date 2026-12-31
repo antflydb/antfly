@@ -2559,6 +2559,18 @@ pub const MultiRaft = struct {
         return boundary;
     }
 
+    fn checkpointBoundary(requested: ?u64, compacted: u64, learner_limit: ?u64, refresh: bool) ?u64 {
+        const limit = learner_limit orelse return requested;
+        if (requested) |index| {
+            const bounded = @min(index, limit);
+            if (bounded > compacted) return bounded;
+        }
+        // The only usable checkpoint may predate the learner configuration.
+        // Refresh its image without discarding any additional log entries.
+        if (refresh and compacted != 0) return compacted;
+        return null;
+    }
+
     fn snapshotCompactionAllowed(self: *const MultiRaft, grp: *const group_mod.Group, conf_state: core.types.ConfState) bool {
         return !self.cfg.applied_log_compaction_single_node_only or grp.snapshotTransferAdmitted() or
             (conf_state.voters.len == 1 and conf_state.voters_outgoing.len == 0 and
@@ -2619,7 +2631,8 @@ pub const MultiRaft = struct {
             const log = &grp.raw_node.raft.log;
             var compaction = self.cfg;
             if (selected.learner_refresh) compaction.applied_log_compaction_min_interval_entries = 0;
-            const compact_index = appliedLogBoundary(compaction, log.firstIndex(), log.entries.items, last_applied) orelse {
+            const requested = appliedLogBoundary(compaction, log.firstIndex(), log.entries.items, last_applied);
+            const compact_index = checkpointBoundary(requested, log.firstIndex() - 1, grp.learnerCompactionLimit(), selected.learner_refresh) orelse {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             };
@@ -2740,8 +2753,11 @@ pub const MultiRaft = struct {
                     return;
                 }
                 const current_compacted_index = grp.raw_node.raft.log.firstIndex() - 1;
+                // A fresh election can admit the same roster with different
+                // peer progress while the snapshot is being materialized.
+                const limit = grp.learnerCompactionLimit() orelse std.math.maxInt(u64);
                 if (completed.metadata.index < current_compacted_index or
-                    completed.compact_index < current_compacted_index)
+                    completed.compact_index < current_compacted_index or completed.compact_index > limit)
                 {
                     self.metrics.snapshot_compaction_stale_drops += 1;
                     self.clearSnapshotPublish(result);
@@ -3988,6 +4004,57 @@ test "snapshot submission backpressure cannot starve control traffic and honors 
     );
     try std.testing.expectEqual(@as(usize, 2), deadline_recorder.snapshot_submissions);
     try std.testing.expect(deadline_outbox.isEmpty());
+}
+
+test "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion" {
+    const t = std.testing;
+    var store = core.MemoryStorage.init(t.allocator);
+    defer store.deinit();
+    var voters = [_]u64{1};
+    var learners = [_]u64{2};
+    try store.applySnapshot(.{
+        .metadata = .{ .index = 11, .term = 2, .conf_state = .{ .voters = &voters, .learners = &learners } },
+        .data = &.{},
+    });
+    try store.append(&.{ .{ .index = 12, .term = 2 }, .{ .index = 13, .term = 2 } });
+    store.setHardState(.{ .current_term = 2, .commit_index = 13 });
+    var peers = [_]u64{ 1, 2 };
+    var replica = try group_mod.Group.init(t.allocator, .{
+        .group_id = 7,
+        .local_node_id = 1,
+        .raft_config = .{ .id = 1, .group_id = 7, .peers = &peers, .applied = 13, .pre_vote = false },
+        .storage = store.storage(),
+    });
+    defer replica.deinit();
+    try replica.campaign();
+    const state = replica.status();
+    try replica.admitSnapshotTransfer(state.hard.current_term, state.conf_state);
+    const engine = &replica.raw_node.raft;
+    const peer = &engine.progress[std.mem.indexOfScalar(u64, engine.peers, 2).?];
+    peer.* = .{
+        .match_index = 0,
+        .next_index = 14,
+        .recent_active = true,
+        .pending_snapshot_attempt = .{ .leader_term = state.hard.current_term, .snapshot_index = 13, .snapshot_term = 2, .generation = 1, .delivery_confirmed = true },
+    };
+    const initial = replica.learnerCompactionLimit();
+    try t.expectEqual(@as(?u64, 11), initial);
+    try t.expectEqual(@as(?u64, 11), MultiRaft.checkpointBoundary(null, 11, initial, true));
+    try t.expectEqual(@as(?u64, 11), MultiRaft.checkpointBoundary(13, 11, initial, true));
+    try t.expectEqual(@as(?u64, null), MultiRaft.checkpointBoundary(13, 11, initial, false));
+    try t.expect(!replica.learnerReadyForPromotion(2, 13));
+    peer.pending_snapshot_attempt = null;
+    peer.match_index = 12;
+    try t.expectEqual(@as(?u64, 12), MultiRaft.checkpointBoundary(13, 11, replica.learnerCompactionLimit(), false));
+    try t.expect(!replica.learnerReadyForPromotion(2, 13));
+    try t.expect(!replica.learnerReadyForPromotion(2, 12));
+    peer.match_index = 13;
+    try t.expect(replica.learnerReadyForPromotion(2, 13));
+    try t.expect(!replica.learnerReadyForPromotion(3, 13));
+    peer.recent_active = false;
+    try t.expect(!replica.learnerReadyForPromotion(2, 13));
+    // A normal group retains the configured tail without a learner limit.
+    try t.expectEqual(@as(?u64, 12), MultiRaft.checkpointBoundary(12, 11, null, false));
 }
 
 test "synchronous snapshot submission emits an exact delivery completion" {

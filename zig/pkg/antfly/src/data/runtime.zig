@@ -38118,9 +38118,10 @@ pub const DataServer = struct {
                 server.background_jobs_shutdown.load(.acquire) or server.dataRaftMonotonicNs() >= self.deadline) return false;
             const raft = server.data_raft orelse return false;
             const host = raft.host.http_host.host;
-            const status = host.raftStatus(self.permit.group) orelse return false;
+            const group = host.runtime_host.group(self.permit.group) orelse return false;
             const incarnation = host.runtime_host.group_incarnations.get(self.permit.group) orelse return false;
-            return self.permit.current(status, incarnation);
+            if (self.permit.promotion and !group.learnerReadyForPromotion(self.permit.incoming, self.permit.applied)) return false;
+            return self.permit.current(group.status(), incarnation);
         }
     };
 
@@ -38162,6 +38163,10 @@ pub const DataServer = struct {
             if (status.applied_index != observed.applied_index or conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or
                 std.mem.indexOfScalar(u64, conf.voters, incoming) != null or
                 (if (promotion) !std.mem.eql(u64, conf.learners, &learner) else conf.learners.len != 0)) return error.MembershipChangeFenced;
+            if (promotion) {
+                const live = host.runtime_host.group(group) orelse return error.UnknownGroup;
+                if (!live.learnerReadyForPromotion(incoming, observed.applied_index)) return error.MembershipChangeFenced;
+            }
             permit = .{
                 .group = group,
                 .leader = local,
