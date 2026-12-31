@@ -3843,11 +3843,7 @@ pub const NativeGenerationPipeline = struct {
         // Batched planned steps write rows at each sequence's own position
         // too, so scheduled requests reserve ahead like a lone planned step.
         const scheduled_step = self.plannedStepServes() and self.execution_lock != null and self.scheduler_lease != null;
-        // A resumed native checkpoint decodes through its fitted cache
-        // (`gqaAttentionMatch`): each step trims the local window, appends
-        // donors and advances logical lengths on the host, which a recorded
-        // planned step cannot repeat. It takes eager steps and reserves none.
-        decode_state.kv_reserve_ahead_tokens = if (!use_lookup and self.checkpoint_resume == null and (self.plainKvEnabled() or scheduled_step))
+        decode_state.kv_reserve_ahead_tokens = if (!use_lookup and (self.plainKvEnabled() or scheduled_step))
             self.cb.traits().planned_step_reserve_tokens
         else
             0;
@@ -5982,7 +5978,7 @@ pub const NativeGenerationPipeline = struct {
         // whole-model prefill does not fill (that runtime keeps its own).
         // Planned steps can leave a successor in flight. A lookup round
         // must own the next write and any rollback of its pages exclusively.
-        const plain_kv = lookup_stats == null and self.checkpoint_resume == null and self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
+        const plain_kv = lookup_stats == null and self.plainKvEnabled() and !self.compiledWholeModel() and decode_state.kv_manager != null and
             decode_state.sequence_id != null and decode_state.pool_id != null;
         if (plan_mod.stats_requested()) std.log.info("plain kv: decode {s} (serves={} enabled={} whole_model={} paged={} lock={} scheduler={} lease={} io={})", .{
             if (plain_kv) "planned" else "unplanned",                                                              self.plannedStepServes(),    self.plainKvEnabled(),  self.compiledWholeModel(),
@@ -7115,11 +7111,6 @@ pub const NativeGenerationPipeline = struct {
         const recurrent = self.gpt_config.family == .qwen3_5;
         const enabled = if (recurrent) self.plannedRecurrentPrefillEnabled() else self.plainKvEnabled();
         if (!enabled or self.compiledWholeModel() or (self.draft_cb != null and !planned_rounds)) return false;
-        // A restored native checkpoint appends its new rows through its
-        // fitted cache (the device KV's attention-match binding), which a
-        // recorded forward cannot carry: its chunks run eager, as its decode
-        // steps do.
-        if (self.checkpoint_resume != null) return false;
         // Qwen 3.5's recurrent layers read one slot of `PlainRecurrentState`
         // and write the other, committed once the chunk's frame ended, so a
         // rerun reads the same state. Another model's recurrent cache has no
