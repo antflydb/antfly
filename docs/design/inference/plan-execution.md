@@ -183,6 +183,25 @@ ownership. The segment executor keeps the plan's existing handle rules.
 Explicit semantic capture still supplies complete tensor graphs to the
 optimizer and partition executors. Eager host decisions remain boundaries.
 
+## Image-conditioned decoder plans
+
+Decider serving and frozen feature extraction use the same
+[`ImageForward`](../../../zig/pkg/inference/src/architectures/decider_decoder.zig).
+Its key includes the packed mask, image spans and grids, readout shape,
+precision and active projection names. The ordinary forward records
+tower and decoder operations together. BF16 uses ordered resident
+operations from the [multimodal block executor](training-graph.md#multimodal-block-execution).
+A session caches both the backend guide and the block schedule. Pixels,
+token values, marker indices, adapter values and device pointers are
+bound for each request.
+
+The Qwen4 ops forward plans the tower by patch positions and the decoder
+by the image grid, placement and step shape. The sequence owns KV and
+recurrent state. Only a completed decoder step advances its recurrent
+slot. Live-adapter scoring and generation use forward-only block plans
+with distinct keys for scoring, next-token selection and training.
+The plan cache owns no saved activations or optimizer state.
+
 ## Guide cache
 
 `plan.begin(key)` names a forward by model and input shape

@@ -243,6 +243,7 @@ pub fn attachImage(
     const positions = try allocator.dupe(u32, prepared.plan.mrope_positions);
     errdefer allocator.free(positions);
     return .{
+        .grid = .{ prepared.grid.height, prepared.grid.width },
         .span_offset = span.token_offset,
         .span_count = span.token_count,
         .embeddings = embeddings,

@@ -36,6 +36,7 @@
 //! reads its four stream scores; the planned step replaces both.
 
 const std = @import("std");
+const planning = @import("../plan/root.zig");
 const ops = @import("../ops/ops.zig");
 const tensor_types = @import("../gguf/tensor_types.zig");
 const ComputeBackend = ops.ComputeBackend;
@@ -117,21 +118,25 @@ pub const decoder_layers = blk: {
     break :blk schedule;
 };
 
+/// The stack and a compiled training node consume the same layer spec.
+pub fn decoderBlock(binding: anytype, layer: DecoderLayer, input: anytype) !@TypeOf(input) {
+    var res = input;
+    errdefer binding.retire(res);
+    errdefer std.log.err("Qwen4 decoder layer {d} failed", .{layer.index});
+    if (layer.ple) {
+        const enriched = try binding.addPle(layer, res);
+        binding.retire(res);
+        res = enriched;
+    }
+    const next = try binding.block(layer, res);
+    binding.retire(res);
+    return next;
+}
+
 /// Takes ownership of the broadcast embedding and returns the live residual.
 pub fn decoderStack(binding: anytype, input: anytype) !@TypeOf(input) {
     var res = input;
-    errdefer binding.retire(res);
-    for (decoder_layers) |layer| {
-        errdefer std.log.err("Qwen4 decoder layer {d} failed", .{layer.index});
-        if (layer.ple) {
-            const enriched = try binding.addPle(layer, res);
-            binding.retire(res);
-            res = enriched;
-        }
-        const next = try binding.block(layer, res);
-        binding.retire(res);
-        res = next;
-    }
+    for (decoder_layers) |layer| res = try decoderBlock(binding, layer, res);
     return res;
 }
 
@@ -231,6 +236,7 @@ fn dequantizePleRow(format: PleTableFormat, table: []const u8, row: usize, scale
 /// tensors: GGUF stores several as BF16 or in forms the step rewrites
 /// (`ssm_a` is `-exp(A_log)`; the PLE conv is `[channel][tap]`).
 pub const Constants = struct {
+    plans: *planning.Cache,
     /// `[1, 8192]` stream-norm weights for `hc_attn`, `hc_ffn` (per layer)
     /// and `output_hc`.
     hc_attn_norm: [layers]CT,
@@ -265,6 +271,9 @@ pub const Constants = struct {
     ple_scale: f32 = 1.0,
 
     pub fn deinit(self: *Constants, cb: *const ComputeBackend) void {
+        const allocator = self.plans.allocator;
+        self.plans.deinit();
+        allocator.destroy(self.plans);
         for (self.hc_attn_norm ++ self.hc_ffn_norm ++ self.shared_gate) |tensor| cb.free(tensor);
         for (self.a_log) |tensor| if (tensor) |value| cb.free(value);
         for (self.ple_conv) |tensor| cb.free(tensor);
@@ -295,6 +304,9 @@ fn rowVector(cb: *const ComputeBackend, allocator: std.mem.Allocator, name: []co
 /// 3 layer multipliers, then 16 head offsets and 16 head vocabulary sizes.
 pub fn loadConstants(cb: *const ComputeBackend, allocator: std.mem.Allocator, ple_cfg: [35]u64, ple_table: []const u8, ple_table_format: PleTableFormat, ple_scale: f32) !Constants {
     var self: Constants = undefined;
+    self.plans = try allocator.create(planning.Cache);
+    errdefer allocator.destroy(self.plans);
+    self.plans.* = .init(allocator, .fromEnv());
     self.ple_cfg = ple_cfg;
     self.ple_table = ple_table;
     self.ple_table_format = ple_table_format;
@@ -353,6 +365,7 @@ const ScaleRow = struct { value: f32, width: usize, tensor: CT };
 /// `cb.rope` at `pos + mrope_position_delta`, which is exactly equivalent to
 /// the multi-axis form once t == h == w.
 pub const ImageOverlay = struct {
+    grid: [2]usize,
     span_offset: usize,
     span_count: usize,
     /// `[span_count, hidden]`, owned by the `Sequence` once attached.
@@ -514,6 +527,11 @@ const Step = struct {
         @memset(values[0..width], value);
         const row = try deviceF32(self.cb, values[0..width], 1, width);
         errdefer self.cb.free(row);
+        if (planning.PlanCompute.fromBackend(self.cb) != null) {
+            const result = try self.cb.multiply(input, row);
+            self.cb.free(row);
+            return result;
+        }
         try self.seq.scale_rows.append(self.seq.allocator, .{ .value = value, .width = width, .tensor = row });
         return self.cb.multiply(input, row);
     }
@@ -1072,6 +1090,30 @@ const Step = struct {
     }
 
     fn run(self: *Step) !CT {
+        // The plan may retry a declined optional op. Publish the next
+        // recurrent slot only once, after all cache writes have succeeded.
+        const result = try self.execute();
+        self.seq.parity = 1 - self.seq.parity;
+        return result;
+    }
+
+    fn execute(self: *Step) !CT {
+        if (self.seq.image) |img| if (planning.requested()) {
+            const Forward = struct {
+                pub fn run(step_ctx: *Step, backend: *ComputeBackend) !CT {
+                    var bound = step_ctx.*;
+                    bound.cb = backend;
+                    return bound.forward();
+                }
+            };
+            var options = planning.optionsFor(self.cb);
+            options.frames = false;
+            options.device_arena = false;
+            options.adopt_foreign = true;
+            options.foreign_by_order = true;
+            const key = planning.key("qwen4-image-decoder", &.{ self.rows, self.seq.capacity, @intFromBool(self.pos == 0), img.grid[0], img.grid[1], img.span_offset, img.span_count, img.prompt_len, @intFromBool(self.seq.nvfp4_experts) });
+            return try planning.runDetachedWith(self.cb.*, self.constants.plans, key, options, Forward, self) orelse error.PlanUnsupportedOp;
+        };
         self.framed = self.seq.frames and try self.beginFrame();
         defer self.cb.decoderRuntimeSetParallelRowKernels(false);
         errdefer if (self.framed) self.cb.decoderRuntimeCancelFrame() catch {};
@@ -1144,9 +1186,6 @@ const Step = struct {
         trace(self.cb, self.allocator, self.pos, "embed", null, embedded);
         const res = try decoderStack(self, broadcast);
         defer self.cb.free(res);
-        // Flip the recurrent layers' ping-pong parity exactly once for this
-        // call, however many rows it advanced `pos` by.
-        self.seq.parity = 1 - self.seq.parity;
         const head = try self.mix(null, "output_hc", res, self.constants.output_norm);
         defer self.cb.free(head.mixed);
         if (self.rows == 1) return self.project(head.mixed, null, "output.weight", hidden, vocab);

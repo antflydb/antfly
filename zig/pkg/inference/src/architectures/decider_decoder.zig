@@ -46,6 +46,7 @@ const Config = gpt_mod.Config;
 const decider = @import("../models/decider.zig");
 const Tensor = @import("../backends/tensor.zig").Tensor;
 const projector = @import("qwen3vl_projector.zig");
+const planning = @import("../plan/root.zig");
 const image_plan = @import("qwen3vl_plan.zig");
 
 pub fn imageLimits(_: Config) projector.Limits {
@@ -99,8 +100,66 @@ pub fn jointLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, conf
     return forward.run();
 }
 
+/// Layout values participate in the key. The image contents, token IDs,
+/// marker positions and adapter tensors are rebound on every invocation.
+pub const ImageForward = struct {
+    allocator: std.mem.Allocator,
+    config: Config,
+    ids: []const i64,
+    mask: []const i64,
+    batch: usize,
+    markers: []const i64,
+    images: []const Tensor,
+    last_ffn_input: bool,
+    projections: ?*const projector.ProjectionWeights,
+    project: bool,
+
+    pub fn shapeKey(f: ImageForward, bf16: bool) !u64 {
+        var key = planning.key("decider-image", &.{ f.batch, f.ids.len, f.markers.len, f.images.len, @intFromBool(f.project), @intFromBool(f.last_ffn_input), @intFromBool(bf16), @intFromBool(f.projections != null) });
+        if (f.mask.len != f.ids.len) return error.InvalidInputShape;
+        for (f.images) |img| {
+            const geo = try imageGeometry(f.config, img.dtype, img.shape);
+            key = planning.key("image-grid", &.{ @intCast(key), geo.grid_y, geo.grid_x });
+        }
+        var h = std.hash.Wyhash.init(key);
+        for (f.ids, f.mask) |id, m| h.update(&.{ @intFromBool(m != 0), @intFromBool(id == f.config.image_token_index) });
+        if (f.projections) |weights| {
+            var it = weights.keyIterator();
+            var modules: u64 = 0;
+            while (it.next()) |name| modules ^= std.hash.Wyhash.hash(0, name.*);
+            h.update(std.mem.asBytes(&modules));
+        }
+        return h.final();
+    }
+    pub fn execute(f: ImageForward, cb: *ComputeBackend, cache: ?*planning.Cache) ![]f32 {
+        const bf16 = multimodalBf16(cb);
+        const key = try f.shapeKey(bf16);
+        // The packed BF16 lowering records each block as a resident effect.
+        // The standard tower and decoder record their individual backend ops.
+        if (bf16) return imageRows(cb, f, cache, key);
+        if (cache) |plans| return try planning.runOnceUncaptured(f.allocator, cb.*, plans, key, .fallback, ImageForward, f) orelse error.PlanUnsupportedOp;
+        return f.run(cb);
+    }
+    pub fn run(f: ImageForward, cb: *ComputeBackend) ![]f32 {
+        return imageRows(cb, f, null, 0);
+    }
+    pub fn discard(f: ImageForward, values: []f32) void {
+        f.allocator.free(values);
+    }
+};
+
 /// All questions about the same state share one vision-tower result per image.
-pub fn imageRows(cb: *ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, batch: usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, projections: ?*const projector.ProjectionWeights, project: bool) ![]f32 {
+fn imageRows(cb: *ComputeBackend, f: ImageForward, cache: ?*planning.Cache, key: u64) ![]f32 {
+    const a = f.allocator;
+    const config = f.config;
+    const ids = f.ids;
+    const mask = f.mask;
+    const batch = f.batch;
+    const readout_index = f.markers;
+    const images = f.images;
+    const last_ffn_input = f.last_ffn_input;
+    const projections = f.projections;
+    const project = f.project;
     if (cb.kind() != .cuda or !config.hasQwen35VisionArchitectureContract()) return error.UnsupportedDeciderImages;
     if (images.len == 0 or images.len > image_names.len or ids.len == 0 or mask.len != ids.len or batch == 0 or ids.len % batch != 0)
         return error.InvalidInputShape;
@@ -121,6 +180,8 @@ pub fn imageRows(cb: *ComputeBackend, a: std.mem.Allocator, config: Config, ids:
     if (build_options.enable_cuda and multimodalBf16(cb)) {
         if (last_ffn_input or projections != null) return error.IncompatibleDeciderPrecision;
         return @import("decider_cuda_graph.zig").featureRows(cb, a, config, .{
+            .cache = cache,
+            .shape_key = key,
             .ids = plan.ids,
             .lengths = plan.lengths,
             .markers = readout_index,

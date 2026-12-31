@@ -913,6 +913,40 @@ test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves v
     try std.testing.expectEqualSlices(f32, legacy.embeddings, projected.embeddings);
 }
 
+test "Qwen4 planned image tower rebinds pixels and distinguishes transposed patch grids" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const path = platform.env.getenv("ANTFLY_QWEN4_MMPROJ") orelse return error.SkipZigTest;
+    const vision = @import("qwen4_vision.zig");
+    const a = std.testing.allocator;
+    const compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
+    var cb = compute.computeBackend();
+    defer cb.deinit();
+    const original = plan_mod.test_override;
+    defer plan_mod.test_override = original;
+    const before = towerPlans().snapshot();
+    var first: ?[]f32 = null;
+    defer if (first) |values| a.free(values);
+    const pixels = try a.alloc(u8, 64 * 96 * 4);
+    defer a.free(pixels);
+    for (0..3) |turn| {
+        for (0..64 * 96) |i| @memcpy(pixels[4 * i ..][0..4], if (turn == 0) &[_]u8{ 255, 0, 0, 255 } else &[_]u8{ 0, 0, 255, 255 });
+        const bytes = try @import("antfly_image").png.encodeRgba(a, if (turn == 2) 96 else 64, if (turn == 2) 64 else 96, pixels);
+        defer a.free(bytes);
+        plan_mod.test_override = false;
+        var reference = try vision.encode(&cb, a, path, bytes);
+        defer reference.deinit();
+        plan_mod.test_override = true;
+        var actual = try vision.encode(&cb, a, path, bytes);
+        defer actual.deinit();
+        try std.testing.expectEqualSlices(f32, reference.embeddings, actual.embeddings);
+        if (turn == 0) first = try a.dupe(f32, actual.embeddings);
+        if (turn == 1) try std.testing.expect(!std.mem.eql(f32, first.?, actual.embeddings));
+        const stats = towerPlans().snapshot();
+        try std.testing.expectEqual(before.misses + @as(usize, if (turn == 2) 2 else 1), stats.misses);
+        try std.testing.expectEqual(before.hits + @as(usize, @intFromBool(turn != 0)), stats.hits);
+    }
+}
+
 test "LightOnOCR3 GPU tower rows print a hash per page size" {
     try built_architectures.skipUnless(.gpt);
     // `ANTFLY_TEST_LIGHTONOCR3_MMPROJ`: the checkpoint's mmproj GGUF. The
@@ -1118,6 +1152,11 @@ const WeightCache = struct {
                         // A rejected fast path may ask twice. Borrow the stable
                         // key from the caller and count each substitution once.
                         try self.substituted.put(self.allocator, entry.key_ptr.*, {});
+                        if (plan_mod.PlanCompute.fromBackend(self.cb)) |recorder| {
+                            const view = try recorder.adoptAs(entry.value_ptr.*, std.hash.Wyhash.hash(0, entry.key_ptr.*));
+                            errdefer self.cb.free(view);
+                            return self.insert(key, view);
+                        }
                         return entry.value_ptr.*;
                     }
                 }
@@ -2960,6 +2999,9 @@ fn plannedTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights
     // The weight source and backend change the recorded entries (packed or
     // quantized projections, the native rewrites), so they key the plan too.
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate, cfg.block_count, cfg.head_count, cfg.text_hidden, input.rows, input.images, input.merged_rows, @backingInt(std.meta.activeTag(weights.source)), @backingInt(cb.kind()), @intFromBool(cfg.is_qwen35) }));
+    // Equal patch counts can have different axis lengths and rotary layouts.
+    // These are grid coordinates only. No image samples enter the key.
+    hasher.update(std.mem.sliceAsBytes(input.positions));
     const Forward = struct {
         weights: *WeightCache,
         allocator: std.mem.Allocator,

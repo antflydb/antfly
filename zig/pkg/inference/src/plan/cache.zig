@@ -29,12 +29,14 @@ const ops = @import("../ops/ops.zig");
 const compute = @import("compute.zig");
 
 const PlanCompute = compute.PlanCompute;
+const training = @import("ml").graph.training;
 
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     /// Recorded call sequences and schedules shared by every plan of the
     /// model, idle or running.
     guides: compute.Guides,
+    blocks: ?*training.blocks.Cache = null,
     lock: std.atomic.Mutex = .unlocked,
     idle: std.ArrayList(Entry) = .empty,
     clock: u64 = 0,
@@ -88,7 +90,33 @@ pub const Cache = struct {
         for (self.idle.items) |entry| entry.plan.destroy();
         self.idle.deinit(self.allocator);
         self.guides.deinit();
+        if (self.blocks) |blocks| {
+            blocks.deinit(self.allocator);
+            self.allocator.destroy(blocks);
+        }
         self.* = undefined;
+    }
+
+    /// Specialized resident operations have a block schedule in addition
+    /// to the backend guide. Copy just the instructions into the invocation
+    /// arena so eviction by a concurrent request cannot invalidate them.
+    pub fn blockProgram(self: *Cache, a: std.mem.Allocator, plan: *const training.adapters.Plan, layout: training.blocks.Layout) !training.blocks.Program {
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        if (self.blocks == null) {
+            const cache = try self.allocator.create(training.blocks.Cache);
+            cache.* = .{};
+            self.blocks = cache;
+        }
+        var program = try self.blocks.?.get(self.allocator, plan, layout);
+        program.nodes = try a.dupe(training.blocks.Instruction, program.nodes);
+        return program;
+    }
+
+    pub fn snapshot(self: *Cache) Stats {
+        platform.sync.lockYielding(&self.lock);
+        defer self.lock.unlock();
+        return self.stats;
     }
 
     /// A plan over `backend` for the forward `key`: an idle one made over

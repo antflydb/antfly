@@ -538,3 +538,71 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     std.debug.print("\n", .{});
 }
+
+// Exercise the decoder independently of the optional GGUF projector.
+// Each input is a fresh pair of merged image tokens on a real checkpoint.
+test "Qwen4 planned image prefill and decode rebind overlays and recurrent state" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const dir = platform.env.getenv("ANTFLY_QWEN4_CHECKPOINT") orelse return error.SkipZigTest;
+    const plans = @import("plan/root.zig");
+    const layout = @import("architectures/qwen3vl_plan.zig");
+    const a = std.heap.c_allocator;
+    const index = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
+    defer a.free(index);
+    var opened = try openNvfp4(a, index, .cuda);
+    defer opened.close(a);
+    const cb = &opened.cb;
+    const weights = opened.nvfp4_weights.?;
+    var constants = try qwen4.loadConstants(cb, a, weights.ple_scale.cfg, weights.ple_table, .e4m3, weights.ple_scale.value);
+    defer constants.deinit(cb);
+    const original = plans.test_override;
+    defer plans.test_override = original;
+    const ids = [_]i64{ 1, qwen4_vision.vision_start_id, qwen4_vision.image_token_id, qwen4_vision.image_token_id, qwen4_vision.vision_end_id, 3 };
+    var first: ?[]f32 = null;
+    defer if (first) |values| a.free(values);
+    for (0..3) |turn| {
+        const grid = layout.VisionGrid{ .temporal = 1, .height = if (turn == 2) 4 else 2, .width = if (turn == 2) 2 else 4 };
+        var prompt = try layout.buildRequestPlan(a, &.{ 0, 0, 1, 1, 0, 0 }, &.{grid}, 2, .{ .max_images = 1, .max_visual_tokens = 2, .max_input_tokens = ids.len });
+        defer prompt.deinit();
+        var embeddings: [2 * qwen4.hidden]f32 = undefined;
+        for (&embeddings, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + turn * 31)) * 0.13);
+        var expected: [2]?[]f32 = .{ null, null };
+        defer for (expected) |output| if (output) |values| a.free(values);
+        for ([_]bool{ false, true }) |planned| {
+            plans.test_override = planned;
+            var seq = try qwen4.Sequence.init(cb, a, ids.len + 1);
+            defer seq.deinit(cb);
+            seq.nvfp4_experts = true;
+            seq.frames = false;
+            {
+                const positions = try a.dupe(u32, prompt.mrope_positions);
+                errdefer a.free(positions);
+                seq.image = .{
+                    .grid = .{ grid.height, grid.width },
+                    .span_offset = prompt.visual_spans[0].token_offset,
+                    .span_count = 2,
+                    .embeddings = try cb.fromFloat32Shape(&embeddings, &.{ 2, qwen4.hidden }),
+                    .mrope_positions = positions,
+                    .prompt_len = ids.len,
+                    .mrope_position_delta = prompt.mrope_position_delta,
+                };
+            }
+            for (&expected, 0..) |*reference, step| {
+                const logits = if (step == 0) try qwen4.prefill(cb, a, &constants, &seq, &ids, ids.len) else try qwen4.step(cb, a, &constants, &seq, 5);
+                defer cb.free(logits);
+                const values = try cb.toFloat32(logits, a);
+                if (!planned) {
+                    reference.* = values;
+                    continue;
+                }
+                defer a.free(values);
+                try std.testing.expectEqualSlices(f32, reference.*.?, values);
+                if (step == 0 and turn == 0) first = try a.dupe(f32, values);
+                if (step == 0 and turn == 1) try std.testing.expect(!std.mem.eql(f32, first.?, values));
+            }
+        }
+    }
+    const stats = constants.plans.snapshot();
+    try std.testing.expectEqual(4, stats.misses);
+    try std.testing.expectEqual(2, stats.hits);
+}

@@ -265,7 +265,7 @@ const Block = struct {
         }
     };
 
-    fn image(m: Block, bytes: []const u8) !Row {
+    fn patchInput(m: Block, bytes: []const u8) !struct { Row, []const f32 } {
         const t = m.t;
         const a = t.a;
         const mod = @import("../pipelines/image.zig");
@@ -281,7 +281,7 @@ const Block = struct {
         for (0..count * 3) |i| for (0..2) |j| {
             @memcpy(input[(i * 2 + j) * 256 ..][0..256], patches[i * 256 ..][0..256]);
         };
-        var h = try m.proj("patch_embed.proj", try t.input(input), 1536, 1152);
+        const h = try m.proj("patch_embed.proj", try t.input(input), 1536, 1152);
         const positions = try t.zeros(h.n);
         try projector.addPositionTable(try m.f("pos_embed.weight", 2304 * 1152), positions, 1152, 2, geo);
         try t.addBias(h, positions);
@@ -290,10 +290,10 @@ const Block = struct {
         for (0..count) |i| for (0..36) |j| {
             angles[i * 36 + j] = @as(f32, @floatFromInt(pos[(j / 18) * count + i])) / std.math.pow(f32, 10000, @as(f32, @floatFromInt(j % 18)) / 18);
         };
-        for (0..27) |i| {
-            const b = try m.child(try std.fmt.allocPrint(a, "blocks.{d}.", .{i}));
-            h = try t.region(h, VisionLayer{ .base = b.base, .bank = m.bank, .angles = angles });
-        }
+        return .{ h, angles };
+    }
+    fn merge(m: Block, h: Row) !Row {
+        const t = m.t;
         const merged = try m.proj("merger.linear_fc1", try m.norm("merger.norm", h), 4608, 4608);
         return m.proj("merger.linear_fc2", try t.act(merged, .gelu, 1), 4608, 2048);
     }
@@ -395,7 +395,7 @@ const Block = struct {
         const expanded = try t.repeat(update, 8192, 2048);
         return t.sum(res, try t.product(expanded, try t.act(gate, .identity, 2), 8192, 2048));
     }
-    fn decoder(m: Block, ex: Example, visual: ?Row) !Row {
+    fn spliceInput(m: Block, ex: Example, visual: ?Row) !Row {
         const t = m.t;
         const embeds = try m.raw("embed_tokens.weight", 248320 * 2048 * 2);
         const inputs = try t.zeros(ex.ids.len * 2048);
@@ -410,7 +410,9 @@ const Block = struct {
             if (span.token_count * 2048 != img.n) return error.InvalidImageShape;
             try t.splice(img, x, span.token_offset * 2048);
         }
-        const res = try decoder_ops.decoderStack(Stack{ .root = m, .ex = ex }, try t.repeat(x, decoder_ops.residual_width, decoder_ops.hidden));
+        return t.repeat(x, decoder_ops.residual_width, decoder_ops.hidden);
+    }
+    fn final(m: Block, ex: Example, res: Row) !Row {
         const rows = @max(1, ex.labels.len);
         const last = res.sub((ex.ids.len - rows) * 8192, rows * 8192);
         return (try (try m.child("hyper_connection_mixer.")).mix(last))[0];
@@ -418,62 +420,128 @@ const Block = struct {
 };
 const Buffer = @import("../ops/cuda/buffer.zig").DeviceBuffer;
 const Metrics = struct { single_token: usize = 0, trimmed_first: usize = 0, nll: f64 = 0, correct: usize = 0, exact: usize = 0, labels: usize = 0, records: usize = 0 };
+const blocks = @import("ml").graph.training.blocks;
+const resident = @import("../plan/resident_blocks.zig");
+
+/// Primitive CUDA adjoints are recorded on one shared timeline. The graph
+/// gives each stage its own range, including the splice into the decoder.
+const Lowering = struct {
+    tape: Tape,
+    bank: *Bank,
+    ex: Example,
+    losses: ?*Buffer,
+    tok: ?Tokenizer,
+    next: ?*i32,
+    stats: Metrics,
+    value: Row = undefined,
+    angles: []const f32 = &.{},
+
+    pub const Saved = native.ActivationLease;
+    pub fn retire(self: *Lowering, _: blocks.Block, saved: *Saved) void {
+        saved.release(self.tape.e);
+    }
+    pub fn forward(self: *Lowering, node: blocks.Block, saved: *Saved, mode: Graph.ActivationPolicy.Schedule) !void {
+        const t = &self.tape;
+        t.planned = mode;
+        const save = mode != .discard;
+        if (save) saved.begin(t.e);
+        t.record = save or (node.op == .readout and self.losses != null);
+        const visual = Block{ .t = t, .bank = self.bank, .base = "model.visual." };
+        const decoder = Block{ .t = t, .bank = self.bank, .base = "model.language_model." };
+        self.value = switch (node.op) {
+            .patches => blk: {
+                const h, const angles = try visual.patchInput(self.ex.visual.?.image_bytes);
+                self.angles = angles;
+                break :blk h;
+            },
+            .vision => blk: {
+                const b = try visual.child(try std.fmt.allocPrint(t.a, "blocks.{d}.", .{node.layer}));
+                break :blk try t.region(self.value, Block.VisionLayer{ .base = b.base, .bank = self.bank, .angles = self.angles });
+            },
+            .merge => try visual.merge(self.value),
+            .embedding => try decoder.spliceInput(self.ex, if (self.ex.visual != null) self.value else null),
+            .decoder => try decoder_ops.decoderBlock(Block.Stack{ .root = decoder, .ex = self.ex }, decoder_ops.decoder_layers[node.layer], self.value),
+            .final => try decoder.final(self.ex, self.value),
+            .readout => return self.readout(),
+        };
+        if (save) saved.seal(t.e);
+    }
+
+    fn readout(self: *Lowering) !void {
+        const a = self.tape.a;
+        const bank = self.bank;
+        const head = &self.tape;
+        const ex = self.ex;
+        const losses = self.losses;
+        const training = losses != null;
+        const stats = &self.stats;
+        const next = self.next;
+        const tok = self.tok;
+        const matrix = try bank.matrix(a, "lm_head", 2048, tokens.vocab_size);
+        if (training) {
+            if (next != null) return error.InvalidTrainingGraph;
+            losses.?.* = try head.seedReadoutDevice(self.value, matrix, ex.labels);
+            return;
+        }
+        const logits = try head.read((try head.linear(self.value, matrix, null)).v);
+        if (next) |out| {
+            if (training or ex.labels.len != 0) return error.InvalidArguments;
+            var best: usize = 0;
+            for (logits, 0..) |v, j| {
+                if (!std.math.isFinite(v)) return error.NonfiniteLoss;
+                if (v > logits[best]) best = j;
+            }
+            out.* = @intCast(best);
+            return;
+        }
+        for (ex.labels, 0..) |label, i| {
+            const row = logits[i * tokens.vocab_size ..][0..tokens.vocab_size];
+            var best: usize = 0;
+            for (row, 0..) |v, j| {
+                if (v > row[best]) best = j;
+            }
+            const target: usize = @intCast(label);
+            if (i == 0 and ex.labels.len == 2) if (tok) |tokenizer| {
+                const actual = try tokenizer.decode(a, &.{@intCast(best)});
+                const wanted = try tokenizer.decode(a, &.{label});
+                stats.single_token = 1;
+                stats.trimmed_first = @intFromBool(std.mem.eql(u8, std.mem.trim(u8, actual, " \t\r\n"), std.mem.trim(u8, wanted, " \t\r\n")));
+            };
+            stats.correct += @intFromBool(best == target);
+            const gap = row[best] - row[target];
+            var sum: f64 = 0;
+            for (row) |z| sum += @exp(z - row[best]);
+            stats.nll += gap + @log(sum);
+        }
+        if (!std.math.isFinite(stats.nll)) return error.NonfiniteLoss;
+        stats.exact = @intFromBool(stats.correct == stats.labels);
+    }
+};
+
 fn execute(a: A, bank: *Bank, bound: plans.Bound, ex: Example, losses: ?*Buffer, tok: ?Tokenizer, next: ?*i32) !Metrics {
     const training = losses != null;
     defer if (!training) bank.engine.finishInvocation();
-    var encoder = Tape{ .a = a, .e = bank.engine, .record = training };
-    var trunk = encoder;
-    var head = encoder;
-    var image: ?Row = null;
-    var hidden: ?Row = null;
-    var stats = Metrics{ .labels = ex.labels.len, .records = 1 };
-    for (bound.plan.execution(training)) |step| switch (step.op) {
-        .vision => image = try (Block{ .t = &encoder, .bank = bank, .base = "model.visual." }).image(ex.visual.?.image_bytes),
-        .decoder => hidden = try (Block{ .t = &trunk, .bank = bank, .base = "model.language_model." }).decoder(ex, image),
-        .readout_vjp => {
-            const matrix = try bank.matrix(a, "lm_head", 2048, tokens.vocab_size);
-            if (training) {
-                if (bound.plan.readout != .features or next != null) return error.InvalidTrainingGraph;
-                losses.?.* = try head.seedReadoutDevice(hidden.?, matrix, ex.labels);
-                continue;
-            }
-            const logits = try head.read((try head.linear(hidden.?, matrix, null)).v);
-            if (next) |out| {
-                if (training or ex.labels.len != 0) return error.InvalidArguments;
-                var best: usize = 0;
-                for (logits, 0..) |v, j| {
-                    if (!std.math.isFinite(v)) return error.NonfiniteLoss;
-                    if (v > logits[best]) best = j;
-                }
-                out.* = @intCast(best);
-                return stats;
-            }
-            for (ex.labels, 0..) |label, i| {
-                const row = logits[i * tokens.vocab_size ..][0..tokens.vocab_size];
-                var best: usize = 0;
-                for (row, 0..) |v, j| {
-                    if (v > row[best]) best = j;
-                }
-                const target: usize = @intCast(label);
-                if (i == 0 and ex.labels.len == 2) if (tok) |tokenizer| {
-                    const actual = try tokenizer.decode(a, &.{@intCast(best)});
-                    const wanted = try tokenizer.decode(a, &.{label});
-                    stats.single_token = 1;
-                    stats.trimmed_first = @intFromBool(std.mem.eql(u8, std.mem.trim(u8, actual, " \t\r\n"), std.mem.trim(u8, wanted, " \t\r\n")));
-                };
-                stats.correct += @intFromBool(best == target);
-                const gap = row[best] - row[target];
-                var sum: f64 = 0;
-                for (row) |z| sum += @exp(z - row[best]);
-                stats.nll += gap + @log(sum);
-            }
-            if (!std.math.isFinite(stats.nll)) return error.NonfiniteLoss;
-            stats.exact = @intFromBool(stats.correct == stats.labels);
-        },
-        .decoder_vjp => try trunk.backward(),
-        .vision_vjp => try encoder.backward(),
-    };
-    return stats;
+    if (bound.plan.readout != .features or (ex.visual != null) != (bound.plan.input == .multimodal)) return error.InvalidTrainingGraph;
+    const grid = if (ex.visual) |img| img.grid else null;
+    const key = @import("../plan/root.zig").key("live-adapter", &.{
+        ex.ids.len,                               ex.labels.len,                        @intFromBool(training),                                            @intFromBool(next != null),
+        if (grid) |g| g.height else 0,            if (grid) |g| g.width else 0,         if (ex.visual) |img| img.plan.visual_spans[0].token_offset else 0, @intFromBool(bound.plan.targets.vision),
+        @intFromBool(bound.plan.targets.decoder), @backingInt(bank.engine.activations), @backingInt(bank.engine.expert_schedule),                          bound.rank,
+    });
+    const program = try bank.programs.blockProgram(a, &bound.plan, .{
+        .key = key,
+        .images = @intFromBool(ex.visual != null),
+        .vision_depth = 27,
+        .decoder_depth = decoder_ops.layers,
+        .backward = training,
+        .activations = bank.engine.activations,
+    });
+    defer program.deinit(a);
+    var binding = Lowering{ .tape = .{ .a = a, .e = bank.engine }, .bank = bank, .ex = ex, .losses = losses, .tok = tok, .next = next, .stats = .{ .labels = ex.labels.len, .records = 1 } };
+    var execution = try blocks.Execution(Lowering).init(a, program, &binding, &binding.tape.reverse_plan);
+    defer execution.deinit(a);
+    try resident.run(&bank.programs, bank.compute, key, program.nodes.len, &execution);
+    return binding.stats;
 }
 
 const Graph = @import("ml").graph.training;
@@ -589,9 +657,11 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         if (ds.entries.len == 0) return error.EmptyEvaluationBatch;
         break :blk ds;
     } else null;
-    var ctx = try @import("../ops/cuda/context.zig").CudaContext.initDefault();
-    defer ctx.deinit();
-    var blas = try @import("../ops/cuda/cublaslt.zig").CublasLt.open(&ctx);
+    const compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(init.gpa);
+    var backend = compute.computeBackend();
+    defer backend.deinit();
+    const ctx = &compute.ctx;
+    var blas = try @import("../ops/cuda/cublaslt.zig").CublasLt.open(ctx);
     defer blas.deinit();
     // loadIdentity preloads every expert bank. Select the arithmetic and
     // descriptor lifetime before initializing the engine or binding weights.
@@ -600,12 +670,12 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     else
         null;
     if (adapter) |meta| {
-        expert_schedule = try expert_schedule.forAdapter(meta.expert_schedule, native.ExpertBank.support(&ctx));
+        expert_schedule = try expert_schedule.forAdapter(meta.expert_schedule, native.ExpertBank.support(ctx));
     }
-    var e = native.Engine{ .expert_schedule = expert_schedule, .activations = activations, .a = init.gpa, .ctx = &ctx, .blas = &blas };
+    var e = native.Engine{ .expert_schedule = expert_schedule, .activations = activations, .a = init.gpa, .ctx = ctx, .blas = &blas };
     defer e.deinit();
     try e.init();
-    var bank = try Bank.init(a, base.shards, &e, bound.projections, rank, 7);
+    var bank = try Bank.init(a, base.shards, &e, compute, bound.projections, rank, 7);
     defer bank.deinit();
     if (generating and std.mem.eql(u8, output, "-")) {
         bank.params.clearRetainingCapacity();
@@ -656,7 +726,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const identity = state.finish(hash);
     const completed = if (restart) |file| try bank.checkpoint(io, file, @intCast(steps), identity, true) else 0;
     const before = try evaluate(init.gpa, &bank, bound, validation);
-    const update_window = try @import("cuda_training_window.zig").Window.begin(&ctx);
+    const update_window = try @import("cuda_training_window.zig").Window.begin(ctx);
     for (completed..steps) |step| {
         var arena = std.heap.ArenaAllocator.init(init.gpa);
         defer arena.deinit();
@@ -668,7 +738,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("step={d} loss={d} norm={d} active={d}/{d}\n", .{ step + 1, r.loss, r.gradient_norm, bank.active_b, bound.projections.len });
     }
 
-    try update_window.finish(&ctx, steps - completed);
+    try update_window.finish(ctx, steps - completed);
     const after = try evaluate(init.gpa, &bank, bound, validation);
     const out = stage.path;
     try bank.download();
@@ -683,6 +753,62 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     try stage.publish(output);
 }
 const state = @import("cuda_lora_state.zig");
+test "CUDA frozen vocabulary LoRA Qwen4 live updates, evaluation and generation rebind images by grid" {
+    const path = @import("antfly_platform").env.getenv("ANTFLY_QWEN4_CHECKPOINT") orelse return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try @import("qwen4_head.zig").Head.open(gpa, path);
+    defer base.shards.deinit();
+    const bound = try plans.bind(a, base, "joint", 4);
+    var man = try @import("../models/manifest.zig").loadFromDir(gpa, path);
+    defer man.deinit();
+    const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromDir(gpa, .cwd(), std.testing.io, man.tokenizer_json_path orelse return error.MissingTokenizer);
+    defer hf.deinitSelf();
+    const compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(gpa);
+    var backend = compute.computeBackend();
+    defer backend.deinit();
+    var blas = try @import("../ops/cuda/cublaslt.zig").CublasLt.open(&compute.ctx);
+    defer blas.deinit();
+    var engine = native.Engine{ .expert_schedule = .ordered_tiles, .a = gpa, .ctx = &compute.ctx, .blas = &blas };
+    defer engine.deinit();
+    try engine.init();
+    var bank = try Bank.init(a, base.shards, &engine, compute, bound.projections, bound.rank, 7);
+    defer bank.deinit();
+    const parts = [_]Message.ContentPart{ .{ .image = 0 }, .{ .text = "Color?" } };
+    var inputs: [3]Example = undefined;
+    for (&inputs, 0..) |*ex, i| {
+        const pixels = try a.alloc(u8, 64 * 96 * 4);
+        for (0..64 * 96) |j| @memcpy(pixels[4 * j ..][0..4], if (i == 0) &[_]u8{ 255, 0, 0, 255 } else &[_]u8{ 0, 0, 255, 255 });
+        const bytes = try @import("antfly_image").png.encodeRgba(a, if (i == 2) 96 else 64, if (i == 2) 64 else 96, pixels);
+        const messages = [_]Message{.{ .role = "user", .content = "", .content_parts = &parts, .image_bytes = &.{bytes} }};
+        const prompt = try vision.buildPrompt(a, hf.tokenizer(), &messages, .off, tokens.max_ctx);
+        ex.* = try Example.withPositions(a, prompt.ids, &.{123}, prompt);
+        try std.testing.expectEqualSlices(i32, inputs[0].ids, ex.ids);
+    }
+    for (inputs, 1..) |ex, step| {
+        var d = Step{ .a = a, .ex = ex, .bank = &bank, .bound = bound, .step = step, .lr = 1e-4 };
+        errdefer engine.finishInvocation();
+        const metrics = try (Graph.Update{}).executeResident(&d);
+        try std.testing.expect(metrics.gradient_norm > 0);
+    }
+    var losses: [3]f64 = undefined;
+    for (inputs, &losses) |ex, *loss| loss.* = (try execute(a, &bank, bound, ex, null, null, null)).nll;
+    try std.testing.expect(losses[0] != losses[1]);
+    for (inputs) |ex| {
+        var token: i32 = undefined;
+        _ = try execute(a, &bank, bound, try Example.withPositions(a, ex.ids, &.{}, ex.visual), null, null, &token);
+        try std.testing.expect(token >= 0 and token < tokens.vocab_size);
+    }
+    const stats = bank.programs.snapshot();
+    try std.testing.expectEqual(6, stats.misses);
+    try std.testing.expectEqual(3, stats.hits);
+    const blocks_cache = bank.programs.blocks orelse return error.MissingTrainingGraph;
+    try std.testing.expectEqual(stats.hits, blocks_cache.hits);
+    try std.testing.expectEqual(stats.misses, blocks_cache.misses);
+}
+
 fn evaluate(a: A, bank: *Bank, bound: plans.Bound, dataset: ?Dataset) !?Metrics {
     const examples = dataset orelse return null;
     var total = Metrics{};

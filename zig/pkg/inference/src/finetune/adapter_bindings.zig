@@ -27,6 +27,8 @@ pub const Bank = struct {
     a: A,
     reader: *st.ShardedReader,
     engine: *native.Engine,
+    programs: @import("../plan/root.zig").Cache,
+    compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute,
     sequential: std.AutoHashMapUnmanaged(*st.MMapReader, void) = .empty,
     banks: std.StringHashMapUnmanaged(native.ExpertBank) = .empty,
     matrices: std.StringHashMapUnmanaged(native.Matrix) = .empty,
@@ -38,14 +40,14 @@ pub const Bank = struct {
     active_a: u32 = 0,
     active_b: u32 = 0,
     tensors: []writer.NamedTensor,
-    pub fn init(a: A, reader: *st.ShardedReader, engine: *native.Engine, list: []const Projection, rank: usize, seed: u64) !Bank {
+    pub fn init(a: A, reader: *st.ShardedReader, engine: *native.Engine, compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute, list: []const Projection, rank: usize, seed: u64) !Bank {
         var count: usize = 0;
         for (list) |p| {
             const size = try std.math.mul(usize, @as(usize, p.inputs) + p.outputs, rank);
             count = try std.math.add(usize, count, size);
         }
         if (count == 0 or count > std.math.maxInt(u32)) return error.InvalidShape;
-        var bank = Bank{ .a = a, .reader = reader, .engine = engine, .values = try a.alloc(f32, count), .tensors = try a.alloc(writer.NamedTensor, list.len * 2), .optimizer = try slots.Update.init(a) };
+        var bank = Bank{ .a = a, .reader = reader, .engine = engine, .programs = .init(engine.a, .fromEnv()), .compute = compute, .values = try a.alloc(f32, count), .tensors = try a.alloc(writer.NamedTensor, list.len * 2), .optimizer = try slots.Update.init(a) };
         errdefer bank.deinit();
         @memset(bank.values, 0);
         const offsets = try a.alloc(u32, list.len * 2 + 1);
@@ -86,6 +88,7 @@ pub const Bank = struct {
         return bank;
     }
     pub fn deinit(b: *Bank) void {
+        b.programs.deinit();
         const ctx = b.engine.ctx;
         ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         if (b.segments) |*s| s.deinit(ctx);

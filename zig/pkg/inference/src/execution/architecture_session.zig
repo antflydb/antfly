@@ -8601,7 +8601,7 @@ fn runDeciderReadout(
     } else blk: {
         if (std.meta.activeTag(self.arch_config) != .gpt or cb.kind() != .cuda) return error.UnsupportedDeciderImages;
         if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
-        break :blk try decider_decoder.imageRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, readout_index, images[0..image_count], false, null, true);
+        break :blk try deciderImageRows(self, cb, allocator, input_ids, attention_mask, batch, readout_index, images[0..image_count], false, null, true);
     };
     errdefer allocator.free(logits);
     decider_mod.trace.mark("readout head");
@@ -8716,12 +8716,92 @@ fn finishDeciderReadout(cb: *ops.ComputeBackend) void {
         cuda_compute_mod.CudaCompute.finishReadoutBatch(cb);
 }
 
+fn deciderImageRows(self: *ArchSession, cb: *ops.ComputeBackend, a: std.mem.Allocator, ids: []const i64, mask: []const i64, batch: usize, markers: []const i64, images: []const Tensor, ffn: bool, projections: ?*const VisionProjections, project: bool) ![]f32 {
+    if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
+    const cfg = self.arch_config.gpt;
+    const request = decider_decoder.ImageForward{ .allocator = a, .config = cfg, .ids = ids, .mask = mask, .batch = batch, .markers = markers, .images = images, .last_ffn_input = ffn, .projections = projections, .project = project };
+    return request.execute(cb, if (plan_mod.requested()) try planCache(self) else null);
+}
+
+test "Decider CUDA multimodal serving and frozen features rebind images and distinguish equal-size grids" {
+    try built.skipUnless(.gpt);
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const backends = @import("../backends/backends.zig");
+    const path = platform.env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.SkipZigTest;
+    if (!plan_mod.requested()) return error.SkipZigTest;
+    const a = std.heap.c_allocator;
+    for ([_]bool{ false, true }) |bf16| {
+        var manager = backends.SessionManager.initWithIo(a, std.testing.io);
+        manager.preferred_backends = &.{.cuda};
+        manager.required_backend = .cuda;
+        manager.cuda_load_options.deployment.multimodal_bf16 = bf16;
+        const session = try manager.loadModel(path);
+        defer session.close();
+        const cfg = getGptConfig(session) orelse return error.ExpectedDeciderModel;
+        const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+        const cache = try planCache(self);
+        const patch = 3 * @as(usize, cfg.vision_patch_size) * cfg.vision_patch_size;
+        const data = try a.alloc(f32, 8 * patch);
+        defer a.free(data);
+        const row = [_]i32{ 1, @intCast(cfg.image_token_index), @intCast(cfg.image_token_index), decider_mod.marker_id };
+        var ids: [row.len]i64 = undefined;
+        for (row, &ids) |token, *id| id.* = token;
+        var tokens = try Tensor.initInt64(a, "input_ids", &.{ 1, row.len }, &ids);
+        defer tokens.deinit();
+        var mask = try Tensor.initInt64(a, "attention_mask", &.{ 1, row.len }, &.{ 1, 1, 1, 1 });
+        defer mask.deinit();
+        var markers = try Tensor.initInt64(a, "readout_index", &.{ 1, 1 }, &.{3});
+        defer markers.deinit();
+        for ([_]bool{ true, false }) |project| {
+            var original: ?[]f32 = null;
+            defer if (original) |v| a.free(v);
+            for (0..4) |turn| {
+                const transposed = turn == 2;
+                for (data, 0..) |*v, k| v.* = @as(f32, @floatFromInt((k * 17 + turn % 2 * 41) % 101)) / 50 - 1;
+                var pixels = try Tensor.initFloat32(a, "image_patches.0", &.{ if (transposed) @as(i64, 4) else 2, if (transposed) @as(i64, 2) else 4, @intCast(patch) }, data);
+                defer pixels.deinit();
+                const before = cache.snapshot();
+                const values = if (project) blk: {
+                    const output = try session.run(&.{ tokens, mask, markers, pixels }, a);
+                    defer {
+                        for (output) |*tensor| tensor.deinit();
+                        a.free(output);
+                    }
+                    break :blk try a.dupe(f32, output[0].asFloat32());
+                } else blk: {
+                    var cb = try getComputeBackend(session, a);
+                    defer cb.deinit();
+                    try std.testing.expectEqual(bf16, decider_decoder.multimodalBf16(&cb));
+                    break :blk try deciderTrainingFeatureRows(session, &cb, a, &.{&row}, 0, &.{pixels}, false);
+                };
+                defer a.free(values);
+                const miss = turn == 0 or transposed;
+                try std.testing.expectEqual(before.misses + @as(u64, @intFromBool(miss)), cache.stats.misses);
+                try std.testing.expectEqual(before.hits + @as(u64, @intFromBool(!miss)), cache.stats.hits);
+                if (bf16) {
+                    const programs = cache.blocks orelse return error.MissingTrainingGraph;
+                    try std.testing.expectEqual(cache.stats.misses, programs.misses);
+                    try std.testing.expectEqual(cache.stats.hits, programs.hits);
+                }
+                var cb = try getComputeBackend(session, a);
+                defer cb.deinit();
+                const forward = decider_decoder.ImageForward{ .allocator = a, .config = cfg, .ids = &ids, .mask = &.{ 1, 1, 1, 1 }, .batch = 1, .markers = &.{3}, .images = &.{pixels}, .last_ffn_input = false, .projections = null, .project = project };
+                const reference = try forward.execute(&cb, null);
+                defer a.free(reference);
+                try std.testing.expectEqualSlices(f32, reference, values);
+                if (turn == 0) original = try a.dupe(f32, values);
+                if (turn == 1) try std.testing.expect(!std.mem.eql(f32, original.?, values));
+            }
+        }
+    }
+}
+
 fn deciderReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, projections: ?*const VisionProjections) ![]f32 {
     const batch, const seq_len, _ = shape;
     if (images.len > 0) {
         if (std.meta.activeTag(self.arch_config) != .gpt or cb.kind() != .cuda) return error.UnsupportedDeciderImages;
         if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
-        return decider_decoder.imageRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, shape[0], readout_index, images, last_ffn_input, projections, false);
+        return deciderImageRows(self, cb, allocator, input_ids, attention_mask, batch, readout_index, images, last_ffn_input, projections, false);
     }
     switch (self.arch_config) {
         .gpt => |cfg| {

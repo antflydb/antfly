@@ -39,21 +39,37 @@ runs the reverse part of the plan, zeroes the unsupervised prefix and
 publishes the suffix gradient at the selected precision. A missing vision
 adjoint fails before the executor touches any gradients.
 
-The [native Qwen4 executor](../../../zig/pkg/inference/src/finetune/qwen4_live.zig)
-binds checkpoint weights, tokens and the image layout. The ops forward
-and the native training tape call the same Qwen4 decoder block. The
-inference binding releases temporaries after use. The tape records them
-or replays the block for backward. Checkpoint binding, adapter selection
-and speculative decode share the layer and state indices.
+### Multimodal block execution
 
-Qwen4 and Decider CUDA vision training use `adapters.Plan.execution`.
-Evaluation ends at the readout. Even a vision-only update needs the
-decoder input gradient. The decoder can discard its saved states after
-transferring that gradient. Decider gathers the marker rows, projects
-them and seeds the decoder on device. The masked loss normalizes by the
-total question count in the optimizer batch, including questions in
-other requests. Only per-question metrics and explicitly requested
-logits return to the host from the readout.
+For Decider vision LoRA and Qwen4 decoder, vision and joint LoRA,
+[`training.blocks.Program`](../../../zig/lib/ml/src/graph/training_blocks.zig)
+expands the selected adapter stages into patch embedding, vision layers,
+mergers, the token splice, decoder layers, normalization and readout.
+Each backward call has an edge to its recorded forward call. The shared
+call compiler computes the last consumer of each saved value. Evaluation
+and generation stop at the readout. A vision-only update still propagates
+the decoder input gradient. Frozen vision layers before the first selected
+projection have no backward calls. Independent image gradients accumulate
+in input order, including when the merger runs once over all images.
+
+The session or training job caches the compiled instructions by layout.
+[`resident_blocks.run`](../../../zig/pkg/inference/src/plan/resident_blocks.zig)
+binds the invocation to ordered `PlanCompute` effects. The executor assigns
+each producer a saved-value slot and a range on one `ReverseTape`. It
+replays that range, calls any custom adjoint, then retires the slot. If
+execution fails it retires outstanding slots and discards the failed plan.
+These effects run once. CUDA graph capture would skip host recording on
+subsequent updates.
+
+The [Qwen4 lowering](../../../zig/pkg/inference/src/finetune/qwen4_live.zig)
+uses the same decoder blocks as the ops forward. The graph selects capture,
+checkpoint replay or discard. CUDA can reuse retired activation ranges for
+gradients on the same stream. The
+[Decider lowering](../../../zig/pkg/inference/src/architectures/decider_cuda_graph.zig)
+binds compact residuals, optional saved projections and specialized
+attention and recurrent adjoints. Its readout gathers the marker rows and
+seeds the decoder on device. The masked loss normalizes by the question
+count in the whole optimizer batch, including other requests.
 
 Several lowerings share this contract.
 
@@ -64,7 +80,7 @@ Several lowerings share this contract.
   trainers enter through these graph APIs.
 * For linear stacks, `training.LayerVjp` specifies where to stop,
   which layers update parameters and which visits own saved states.
-  Decider and the BERT and DeBERTa rerankers use this path.
+  The BERT and DeBERTa rerankers use this path.
 * Dynamic regions record invocation-local adjoints on
   `training.ReverseTape`. The native CUDA tape and the typed Metal
   sequence tape share reverse dispatch. A backend still owns the
@@ -480,6 +496,23 @@ ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-training-graph -Dcuda=true -Dmetal=fa
 # Set ANTFLY_INKLING2_MODEL_DIR to the original packed checkpoint directory.
 zig build test-cuda-inkling2-backward-readout test-cuda-frozen-head-training \
   -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
+```
+
+The CUDA suites use `ANTFLY_DECIDER_CHECKPOINT` and
+`ANTFLY_QWEN4_CHECKPOINT` for the checkpoint-backed regressions. Each
+exercises new pixels at a fixed shape and a transposed patch grid with
+the same token count. The Qwen4 test also runs real optimizer steps
+before evaluating and generating with the updated factors.
+
+```bash
+# Use a Decider v1.2 checkpoint and its matching token and probability reference.
+export ANTFLY_DECIDER_CHECKPOINT="$DECIDER" ANTFLY_DECIDER_REFERENCE="$REFERENCE"
+zig build install-test-decider-cuda -Dcuda=true -Dmetal=false
+zig-out/bin/decider-cuda-tests
+# The base decoder uses merged image tokens. The tower test reads the matching projector.
+export ANTFLY_QWEN4_CHECKPOINT="$QWEN4_NVFP4" ANTFLY_QWEN4_MMPROJ="$MMPROJ_GGUF"
+zig build test-cuda-frozen-head-training -Dcuda=true -Dmetal=false
+zig build test-inference-focused -Dcuda=true -Dmetal=false -Dtest-filter="Qwen4 planned image"
 ```
 
 For a CUDA comparison, build both revisions with the same pinned compiler

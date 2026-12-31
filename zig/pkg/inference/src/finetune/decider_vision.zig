@@ -205,6 +205,7 @@ const Supervision = struct {
 
 const Job = struct {
     schedule: graph.adapters.Plan,
+    programs: *@import("../plan/root.zig").Cache,
     classifier: *Frozen,
     a: A,
     io: std.Io,
@@ -289,6 +290,7 @@ const Job = struct {
         }
         const layout = try plan.buildRequestPlan(a, modes, grids, c.vision_spatial_merge_size, .{ .max_input_tokens = n, .max_images = grids.len, .max_visual_tokens = n });
         const request = shared.Request{
+            .programs = j.programs,
             .a = j.a,
             .d = j.d,
             .c = c,
@@ -549,7 +551,9 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     defer if (lookup) |rows| if (rows.table) |table| cb.free(table);
     var classifier = try Frozen.init(a, cb, training_head.readout, training_head.hidden_size, training_head.config.temperature);
     defer classifier.deinit();
-    const j = Job{ .classifier = &classifier, .schedule = try graph.adapters.Plan.compile(a, .multimodal, .{ .vision = true }), .token_rows = if (lookup) |*rows| rows else null, .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = &training_head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
+    var programs = @import("../plan/root.zig").Cache.init(a, .fromEnv());
+    defer programs.deinit();
+    const j = Job{ .programs = &programs, .classifier = &classifier, .schedule = try graph.adapters.Plan.compile(a, .multimodal, .{ .vision = true }), .token_rows = if (lookup) |*rows| rows else null, .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = &training_head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
     var ids = train.Digests.init(tmp);
     const global = try j.load(tmp, cfg.train_file, &ids, cfg);
     const evaluation = try j.load(tmp, cfg.eval_file, &ids, null);
@@ -765,8 +769,7 @@ test "Decider CUDA replay budgets short scans before retaining BF16 cores and ML
         .qwen35_full_attention_interval = 4,
         .qwen35_linear_num_value_heads = heads,
     };
-    var states: [32]DecoderLayer.Saved = undefined;
-    for (&states) |*s| s.* = .{ .block = .{ .owner = undefined, .residual_only = true }, .save_projections = false };
+    var states: [32]ActivationCache.Retention = @splat(.{});
     // Below one chunk, across multiple stripes, or with no value
     // heads, there is no space available to this schedule.
     try std.testing.expectEqual(0, try ActivationCache.planReplay(c, 63, 0, &states, null));
@@ -777,7 +780,7 @@ test "Decider CUDA replay budgets short scans before retaining BF16 cores and ML
     try std.testing.expectEqual(0, Frame.spareReplayBytes(std.math.maxInt(usize), heads));
     try std.testing.expectEqual(0, Frame.spareReplayBytes(855, heads));
     try std.testing.expectEqual(170 * 16 * 1024, Frame.spareReplayBytes(854, heads));
-    for (states) |s| try std.testing.expect(!s.save_core and s.block.residual_only);
+    for (states) |s| try std.testing.expect(!s.save_core and s.residual_only);
 
     const core = rows * heads * 128 * 2;
     const pair = rows * 9216 * 4;
@@ -788,7 +791,7 @@ test "Decider CUDA replay budgets short scans before retaining BF16 cores and ML
     try std.testing.expect(used + stripe + pair > Frame.replay_bytes);
     for (states, 0..) |s, i| {
         try std.testing.expectEqual(i % 4 != 3, s.save_core);
-        try std.testing.expectEqual(i < 20, s.block.residual_only);
+        try std.testing.expectEqual(i < 20, s.residual_only);
         try std.testing.expect(!s.save_projections);
     }
 }
@@ -840,6 +843,70 @@ test "Decider CUDA vision cache budgets the decoder suffix after frozen image fe
     try std.testing.expectEqual(1, try cache.suffix(c, rows, tiled));
     cache.limit += 1;
     try std.testing.expectEqual(2, try cache.suffix(c, rows, tiled));
+}
+
+test "Decider CUDA vision LoRA rebinds patch values and retires gradients between planned requests" {
+    try built_architectures.skipUnless(.gpt);
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.SkipZigTest;
+    const a = std.heap.c_allocator;
+    var manager = @import("../backends/backends.zig").SessionManager.initWithIo(a, std.testing.io);
+    manager.preferred_backends = &.{.cuda};
+    manager.required_backend = .cuda;
+    const session = try manager.loadModel(path);
+    defer session.close();
+    const c = factory.getGptConfig(session) orelse return error.ExpectedDeciderModel;
+    var cb = try factory.getComputeBackend(session, a);
+    defer cb.deinit();
+    var device = try kernels.Device.init(&cb);
+    defer device.deinit();
+    try shared.configureBf16(&device, c, true);
+    try device.compute.enableResidentTrainingMath();
+    device.compact_training = true;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const cfg = train.Config{ .model_dir = path, .output_dir = "", .train_file = "", .eval_file = "", .method = .lora, .target = .vision, .rank = 2 };
+    const adapters = try targets(arena.allocator(), c, cfg);
+    const adapter = &adapters[0];
+    var trainer = try initTrainer(a, &cb, adapters, cfg);
+    defer trainer.deinit();
+    adapter.left = trainer.owner.regular_params.items[0].device.?.weight;
+    adapter.right = trainer.owner.regular_params.items[1].device.?.weight;
+    var programs = @import("../plan/root.zig").Cache.init(a, .fromEnv());
+    defer programs.deinit();
+    const schedule = try graph.adapters.Plan.compile(a, .multimodal, .{ .vision = true });
+    const request = shared.Request{ .a = a, .d = &device, .c = c, .programs = &programs, .adapters = adapters, .first = c.vision_num_hidden_layers - 1 };
+    const Seed = struct {
+        width: usize,
+        pub fn apply(seed: @This(), f: *Frame, _: CT) !?CT {
+            return try testData(f, seed.width, 11);
+        }
+    };
+    const width = 3 * @as(usize, c.vision_patch_size) * c.vision_patch_size;
+    const pixels = try arena.allocator().alloc(f32, 8 * width);
+    var first: ?[]f32 = null;
+    for (0..4) |i| {
+        var tmp = std.heap.ArenaAllocator.init(a);
+        defer tmp.deinit();
+        const transposed = i == 2;
+        for (pixels, 0..) |*v, k| v.* = @as(f32, @floatFromInt((k * 17 + (i % 3) * 41) % 101)) / 50 - 1;
+        var image = try @import("../backends/tensor.zig").Tensor.initFloat32(a, "image_patches.0", &.{ if (transposed) @as(i64, 4) else 2, if (transposed) @as(i64, 2) else 4, @intCast(width) }, pixels);
+        defer image.deinit();
+        const geo = try decoder.imageGeometry(c, image.dtype, image.shape);
+        const grids = [_]plan.VisionGrid{.{ .temporal = 1, .height = @intCast(geo.grid_y), .width = @intCast(geo.grid_x) }};
+        const layout = try plan.buildRequestPlan(tmp.allocator(), &.{ plan.text_modality, plan.image_modality, plan.image_modality, plan.text_modality }, &grids, c.vision_spatial_merge_size, .{ .max_input_tokens = 4, .max_images = 1, .max_visual_tokens = 2 });
+        var tape = Frame{ .d = &device };
+        defer tape.deinit();
+        defer adapter.clear(&cb);
+        try request.execute(tmp.allocator(), &tape, &schedule, .{ .ids = &.{ 1, c.image_token_index, c.image_token_index, decider.marker_id }, .tensors = &.{image}, .geometry = &.{geo}, .layout = layout, .markers = &.{3} }, true, Seed{ .width = c.hidden_size });
+        const grad = try cb.toFloat32(adapter.dense orelse return error.DisconnectedVisionAdapter, tmp.allocator());
+        if (i == 0) first = try arena.allocator().dupe(f32, grad);
+        if (i == 1) try std.testing.expect(!std.mem.eql(f32, first.?, grad));
+        if (i == 3) try std.testing.expectEqualSlices(f32, first.?, grad);
+    }
+    try std.testing.expectEqual(2, programs.stats.misses);
+    try std.testing.expectEqual(2, programs.stats.hits);
+    try std.testing.expectEqual(2, programs.blocks.?.misses);
+    try std.testing.expectEqual(2, programs.blocks.?.hits);
 }
 
 test "Decider CUDA vision selects every projection once and rejects invalid jobs" {

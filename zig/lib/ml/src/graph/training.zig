@@ -64,7 +64,9 @@ pub const ActivationPolicy = enum {
     retained,
     checkpointed,
 
-    pub fn schedule(policy: ActivationPolicy, training: bool) enum { capture, checkpoint, discard } {
+    pub const Schedule = enum { capture, checkpoint, discard };
+
+    pub fn schedule(policy: ActivationPolicy, training: bool) Schedule {
         if (!training) return .discard;
         return if (policy == .retained) .capture else .checkpoint;
     }
@@ -106,8 +108,17 @@ pub const ReverseTape = struct {
     }
     pub fn backward(self: *ReverseTape) !void {
         if (self.sealed) return error.ReverseTapeConsumed;
+        try self.backwardRange(0, self.calls.items.len);
+    }
+
+    /// Independent branches may accumulate into a common parameter in
+    /// forward image order. Their adjoints run in reverse within a range.
+    /// The graph executor owns the ranges and consumes each exactly once.
+    pub fn backwardRange(self: *ReverseTape, from: usize, to: usize) !void {
+        if (from > to or to > self.calls.items.len) return error.InvalidTrainingGraph;
         self.sealed = true;
-        try replay(self.calls.items, {}, struct {
+        const pending = self.calls.items[from..to];
+        try replay(pending, {}, struct {
             fn run(c: *const Call, _: void) !void {
                 try c.run(c.data);
             }
@@ -173,10 +184,12 @@ test "dynamic reverse tape runs in dependency order and rejects replay" {
 }
 
 pub const ReversePlan = @import("reverse_plan.zig").ReversePlan;
+pub const blocks = @import("training_blocks.zig");
 pub const adapters = @import("adapter_plan.zig");
 test {
     _ = regions;
     _ = adapters;
+    _ = blocks;
 }
 
 pub const Reduction = enum { sum, mean };

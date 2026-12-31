@@ -99,6 +99,7 @@ pub const Engine = struct {
         update_reports: usize = 0,
         replayed_regions: usize = 0,
         gradient_reuses: usize = 0,
+        retired_activation_bytes: usize = 0,
         projection_calls: usize = 0,
         retained_scan_vjps: usize = 0,
         chunked_scan_vjps: usize = 0,
@@ -340,10 +341,43 @@ const Adapted = struct {
     }
 };
 
+/// The graph retains a range of the forward arena through the matching
+/// pullback. After that instruction the same stream may reuse it for
+/// gradients. Reverse scratch and the loss report live past the last mark.
+pub const ActivationLease = struct {
+    const Mark = struct { page: usize, offset: usize };
+    start: Mark = undefined,
+    end: ?Mark = null,
+
+    fn mark(e: *Engine) Mark {
+        return .{ .page = e.used, .offset = e.cursor };
+    }
+    pub fn begin(lease: *ActivationLease, e: *Engine) void {
+        lease.start = mark(e);
+    }
+    pub fn seal(lease: *ActivationLease, e: *Engine) void {
+        lease.end = mark(e);
+    }
+    pub fn release(lease: *ActivationLease, e: *Engine) void {
+        const end = lease.end orelse return;
+        lease.end = null;
+        for (lease.start.page..end.page + 1) |i| {
+            const start = if (i == lease.start.page) lease.start.offset else 0;
+            const limit = if (i == end.page) end.offset else e.saved.items[i].len;
+            if (start >= limit) continue;
+            const part = e.saved.items[i].borrowRange(start, limit - start) catch unreachable;
+            // Reuse is optional on host allocation failure.
+            e.free_gradients.append(e.a, part) catch return;
+            e.metrics.retired_activation_bytes += part.len;
+        }
+    }
+};
+
 pub const Tape = struct {
     a: Allocator,
     e: *Engine,
     record: bool = true,
+    planned: ?graph.ActivationPolicy.Schedule = null,
     reverse_plan: graph.ReverseTape = .{},
     fn save(t: *Tape, result: Row, data: anytype) !void {
         if (t.record) try t.reverse_plan.saveResult(t.a, result, data);
@@ -352,7 +386,7 @@ pub const Tape = struct {
     /// metadata outlive the pass. The last operation must own its output.
     /// Stream order makes rewinding the device stack safe without a fence.
     pub fn region(t: *Tape, x: Row, op: anytype) !Row {
-        const schedule = t.e.activations.schedule(t.record);
+        const schedule = t.planned orelse t.e.activations.schedule(t.record);
         if (schedule == .capture) return op.forward(t, x);
         const Op = @TypeOf(op);
         const Replay = struct {
