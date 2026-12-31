@@ -24303,16 +24303,71 @@ def _assert_restore_continuity(previous, job, *, pending):
         assert job["phase"] == "succeeded"
 
 
-def _wait_for_released_restore_plan(cluster, leader, job_id, source_topologies):
-    pin = _wait_for_private_restore_plan(
-        cluster, leader, job_id, cluster.data_node_ids[0]
-    )
-    assert set(pin["targets"]) == {value[0] for value in source_topologies.values()}
-    assert len({target[2] for target in pin["targets"].values()}) == 2
+def _wait_for_released_restore_plan(
+    cluster, leader, job_id, source_topologies, *, released=None
+):
+    # Both released writers expose the complete immutable job as soon as a
+    # single placement intent commits. The node-local projection can still
+    # grow. In this fixed RF=3 cluster every voter must own every target
+    # before the cut and every one of those assignments must survive it.
+    voters = tuple(cluster.data_node_ids)
+    assert len(voters) == len(set(voters)) == 3
+    sources = {source: groups for source, groups in source_topologies.values()}
+    assert len(sources) == 2
+    owner_count = sum(len(groups) for groups in sources.values())
+    identity = dict(released) if released is not None else None
+    assigned = dict(identity.pop("assignments")) if identity is not None else {}
+    if released is not None:
+        assert set(assigned) == set(voters)
+    read = _private_restore_plan_reader(cluster, leader, job_id)
+    deadline = time.monotonic() + 30
+
+    def complete():
+        nonlocal identity
+        ready = True
+        for node in voters:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            pin = read(node, timeout_s=min(3, remaining), required=node in assigned)
+            if pin is None:
+                ready = False
+                continue
+            current = pin.pop("assignments")
+            if identity is None:
+                targets = pin["targets"]
+                assert targets.keys() == sources.keys()
+                assert len({target[0] for target in targets.values()}) == 2
+                assert len({target[2] for target in targets.values()}) == 2
+                for source, (_, groups, _, _) in targets.items():
+                    assert len(groups) == len(sources[source]) == 3
+                    assert groups.isdisjoint(sources[source])
+                identity = pin
+            assert pin == identity, "private restore plan changed"
+            assert assigned.get(node, frozenset()) <= current, (
+                "private restore assignment regressed",
+                node,
+            )
+            assigned[node] = current
+            # The reader already verifies uniqueness and target membership.
+            if len(current) != owner_count:
+                ready = False
+        if ready:
+            return {**identity, "assignments": assigned}
+
+    pin = wait_until(complete, timeout_s=30, interval_s=0.25)
+    assert pin is not None, ("incomplete private restore placements", assigned)
     return pin
 
 
 def _wait_for_private_restore_plan(cluster, leader, job_id, node):
+    read = _private_restore_plan_reader(cluster, leader, job_id)
+    pin = wait_until(lambda: read(node), timeout_s=30, interval_s=0.25)
+    assert pin is not None, "no private restore plan assigned to the data voter"
+    return pin
+
+
+def _private_restore_plan_reader(cluster, leader, job_id):
     # A job claim can precede reservation. Each assigned voter receives the
     # complete immutable plan, even before that voter opens its private owners.
     endpoint = (
@@ -24324,13 +24379,13 @@ def _wait_for_private_restore_plan(cluster, leader, job_id, node):
         assert len(value) == 32 and any(value)
         return value.hex()
 
-    def probe():
+    def probe(node, *, timeout_s=3, required=False):
         try:
             response = requests.post(
                 endpoint,
                 headers=internal_service_headers(),
                 json={"node_id": node},
-                timeout=3,
+                timeout=timeout_s,
                 allow_redirects=False,
             )
         except (requests.ConnectionError, requests.Timeout):
@@ -24342,6 +24397,7 @@ def _wait_for_private_restore_plan(cluster, leader, job_id, node):
         assert snapshot["node_id"] == node
         jobs = snapshot["catalog"]["jobs_json"]
         if not jobs:
+            assert not required, ("private restore assignment disappeared", node)
             return None
         # This isolated cluster has only one admitted restore. The ID
         # embeds its public job and the original staging attempt, which can
@@ -24395,9 +24451,99 @@ def _wait_for_private_restore_plan(cluster, leader, job_id, node):
             "assignments": frozenset(assignments),
         }
 
-    pin = wait_until(probe, timeout_s=30, interval_s=0.25)
-    assert pin is not None, "no private restore plan assigned to the data voter"
-    return pin
+    return probe
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("none", None),
+        ("changed_while_growing", "private restore plan changed"),
+        ("lost_while_growing", "assignment regressed"),
+        ("changed_on_reopen", "private restore plan changed"),
+        ("lost_on_reopen", "assignment regressed"),
+        ("missing_on_reopen", "assignment disappeared"),
+    ],
+)
+def test_released_restore_plan_pins_all_voters(monkeypatch, fault, reason):
+    from types import SimpleNamespace
+
+    cluster = SimpleNamespace(
+        metadata_admin_urls=["released", "reopened"], data_node_ids=range(4, 7)
+    )
+    sources = {"docs": (1, {1, 2, 3}), "rows": (2, {4, 5, 6})}
+    targets = [
+        {
+            "source_table_id": source,
+            "table": {"table_id": 10 + source},
+            "target_schema_digest": [source] * 32,
+            "ranges": [{"group_id": 20 + g} for g in sorted(groups)],
+        }
+        for source, groups in sources.values()
+    ]
+    owners = [
+        dict(table_id=target["table"]["table_id"], group_id=row["group_id"])
+        for target in targets
+        for row in target["ranges"]
+    ]
+    visits = {node: 0 for node in cluster.data_node_ids}
+
+    def post(url, **kwargs):
+        node = kwargs["json"]["node_id"]
+        assert not kwargs["allow_redirects"] and 0 < kwargs["timeout"] <= 3
+        visits[node] += 1
+        cold = url.startswith("reopened/")
+        job = {
+            "state": "importing",
+            "completed_owners": 0,
+            "plan_digest": [3] * 32,
+            "plan": {
+                "id": list(struct.pack("<QQ", 7, 1)),
+                "cohort_digest": [4] * 32,
+                "targets": targets,
+            },
+        }
+        rows = owners if visits[node] > 1 else owners[: node - 3]
+        if node == 6 and visits[node] == 2:
+            if fault == "changed_while_growing":
+                job["plan"]["id"] = list(struct.pack("<QQ", 7, 2))
+            if fault == "lost_while_growing":
+                rows = owners[1:]
+        if cold and node == 5:
+            if fault == "changed_on_reopen":
+                job["plan"]["targets"] = targets[::-1]  # Same stored digest.
+            if fault == "lost_on_reopen":
+                rows = owners[:-1]
+            if fault == "missing_on_reopen":
+                rows = []
+        body = {
+            "node_id": node,
+            "metadata_group_id": 1,
+            "metadata_incarnation": "a" * 32,
+            "catalog": {"jobs_json": [json.dumps(job)] if rows else [], "ranges": rows},
+        }
+        return SimpleNamespace(status_code=200, json=lambda: body)
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(sys.modules[__name__], "internal_service_headers", dict)
+
+    def upgrade():
+        released = _wait_for_released_restore_plan(cluster, 1, 7, sources)
+        assert released["assignments"] == {
+            node: {(row["table_id"], row["group_id"]) for row in owners}
+            for node in visits
+        }
+        reopened = _wait_for_released_restore_plan(
+            cluster, 2, 7, sources, released=released
+        )
+        assert released == reopened
+        assert visits == {4: 3, 5: 3, 6: 3}
+
+    if reason is not None:
+        with pytest.raises(AssertionError, match=reason):
+            upgrade()
+    else:
+        upgrade()
 
 
 def _assert_mixed_restore_result(job):
@@ -25041,7 +25187,11 @@ def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
                     assert cold is not None, cluster.debug_logs()
                     _assert_restore_continuity(recovered, cold, pending=True)
                     reopened = _wait_for_released_restore_plan(
-                        cluster, leader, job_id, source_topologies
+                        cluster,
+                        leader,
+                        job_id,
+                        source_topologies,
+                        released=released_plan,
                     )
                     assert reopened == released_plan
 
