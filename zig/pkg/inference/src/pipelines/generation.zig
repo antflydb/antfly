@@ -7393,7 +7393,11 @@ pub const NativeGenerationPipeline = struct {
         // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
         // takes those there. On CUDA a step relaunches one graph, and the next
         // one is launched behind it rather than after its token is read.
-        if (greedy and (plain.recurrent == null or self.cb.kind() == .cuda) and !plain.pipeline_declined and
+        // Cache rows trail the sequence's positions by the rows a trim or
+        // compaction dropped: the step writes row `ids.len - 1 - trimmed` and
+        // rotates it at its position.
+        const trimmed: usize = if (decode_state.kvView()) |view| view.position_offset else 0;
+        if (trimmed == 0 and greedy and (plain.recurrent == null or self.cb.kind() == .cuda) and !plain.pipeline_declined and
             PlainKvDecode.pipelines(&self.cb, self.plannedStepFusedHead() or self.plannedStepDeviceToken()))
         {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
@@ -7414,9 +7418,12 @@ pub const NativeGenerationPipeline = struct {
         // An unpipelined step waits for its frame; one in flight finishes first.
         plain.drain(&self.cb);
         try plain.plan.setPipelined(false);
-        const start = ids.len - 1;
+        const position = ids.len - 1;
+        const rows = ids.len - trimmed;
+        const start = rows - 1;
+        const shift = plain.position_delta + @as(i64, @intCast(trimmed));
         plain.cache.positions = start;
-        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = 1, .kv_sequence_len = ids.len, .plain_kv = &plain.cache, .plain_recurrent = if (plain.recurrent) |*state| state else null, .position_delta = plain.position_delta };
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = rows, .query_sequence_len = 1, .kv_sequence_len = rows, .plain_kv = &plain.cache, .plain_recurrent = if (plain.recurrent) |*state| state else null, .position_delta = shift };
         const plan = plain.plan;
         const logits = planned: {
             var forward = plan.backend();
@@ -7424,9 +7431,9 @@ pub const NativeGenerationPipeline = struct {
             // declined, runs again: it writes the same cache rows.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                plan.beginStepShifted(plan_mod.key("gpt-plain-step", &.{ @intFromBool(greedy), plain.recurrentParity(start) }), start, ids.len, plain.position_delta);
+                plan.beginStepShifted(plan_mod.key("gpt-plain-step", &.{ @intFromBool(greedy), plain.recurrentParity(position) }), start, rows, shift);
                 const failure: anyerror = blk: {
-                    const out = self.plainKvForward(&forward, allocator, ids[start..], &ctx, greedy) catch |err| break :blk err;
+                    const out = self.plainKvForward(&forward, allocator, ids[position..], &ctx, greedy) catch |err| break :blk err;
                     plan.end() catch |err| {
                         if (out == .logits) allocator.free(out.logits);
                         break :blk err;
@@ -7440,7 +7447,7 @@ pub const NativeGenerationPipeline = struct {
                 return failure;
             }
         };
-        plain.cache.positions = ids.len;
+        plain.cache.positions = rows;
         if (plain.recurrent) |*state| state.commit(ids.len - 1, ids.len);
         return logits;
     }
@@ -9459,15 +9466,15 @@ pub const NativeGenerationPipeline = struct {
         return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
     }
 
-    /// Paged views read cache row `r` as position `r`: a sequence whose
-    /// stored rows were trimmed or selected decodes through its own
-    /// attention.
+    /// Paged views read cache row `r` as position `r` plus the rows a trim
+    /// or compaction dropped (`plainKvStepWith` takes them as its shift; an
+    /// M-RoPE text position after an image runs ahead by the sequence's
+    /// delta as well). A step that captures its queries for KV selection
+    /// decodes through its own attention.
     fn plainKvStepServes(decode_state: *const NativeDecodeState, seq_len: usize) bool {
         const view = decode_state.kvView() orelse return false;
-        // An M-RoPE text position after an image runs ahead of its row by
-        // the sequence's delta, which the planned step takes as its shift.
-        return view.position_offset == 0 and !decode_state.selection_capture_enabled and
-            view.token_count <= seq_len and view.token_count + 1 >= seq_len;
+        const end = view.token_count + view.position_offset;
+        return !decode_state.selection_capture_enabled and end <= seq_len and end + 1 >= seq_len;
     }
 
     fn releasePlainKv(self: *NativeGenerationPipeline) void {
