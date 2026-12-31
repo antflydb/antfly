@@ -35,6 +35,8 @@ class FederationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.requests = []
+        self.catalog_status = 200
+        self.search_status = 200
         self.search_failure = None
         self.docs_failure = None
         self.changed = False
@@ -98,7 +100,8 @@ class FederationTests(unittest.TestCase):
                         "data": [row],
                         "revision": "rev2" if second and owner.changed else "rev1",
                         "next_cursor": "" if second or owner.live_only else "more",
-                    }
+                    },
+                    owner.catalog_status,
                 )
 
             def do_POST(self):
@@ -159,7 +162,8 @@ class FederationTests(unittest.TestCase):
                         else "",
                         "partial": owner.partial,
                         "truncated": True,
-                    }
+                    },
+                    owner.search_status,
                 )
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -277,6 +281,19 @@ class FederationTests(unittest.TestCase):
                 self.assertEqual(body["outcomes"][0]["status"], status)
                 self.assertEqual(body["outcomes"][0]["retry_after"], delay)
                 self.assertNotIn("Retry ", result.stderr)
+
+    def test_incomplete_catalog_or_search_is_not_a_result(self):
+        for phase in ("catalog", "search"):
+            for status in (202, 206):
+                with self.subTest(phase=phase, status=status):
+                    self.requests.clear()
+                    self.catalog_status = status if phase == "catalog" else 200
+                    self.search_status = status if phase == "search" else 200
+                    result = self.cli("--source=docs", "--search=question", "--json")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(f"HTTP {status}", result.stderr)
+                    self.assertEqual(len(self.requests), 1 if phase == "catalog" else 3)
 
     def test_ranked_retry_after_is_advisory(self):
         for status, header, expected in (

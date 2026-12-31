@@ -139,7 +139,9 @@ fn request(a: A, http: *httpx.Client, session: *connection.Session, url: Str, ti
         }
         if (result.status.code == 409) return error.DiscoveryChanged;
         if (result.status.code == 422) return error.RankedStreamUnavailable;
-        if (!result.ok()) {
+        // Both endpoints return a complete page under HTTP 200. Only the
+        // envelope can mark individual sources as partial.
+        if (result.status.code != 200) {
             std.debug.print("source service returned HTTP {d}\n", .{result.status.code});
             if (result.status.code == 429 or result.status.code == 503) {
                 reportRetryAfter(session.io, &result.headers);
