@@ -257,26 +257,22 @@ pub const FileSnapshotStore = struct {
         }
         const reservation = try self.reserveArtifact(staging_path, body.len);
         var reservation_live = true;
-        errdefer if (reservation_live) {
-            std.Io.Dir.cwd().deleteFile(io_ctx, staging_path) catch {};
-            self.rollbackArtifactReservation(reservation);
-        };
-        var file = try snapshot_files.create(io_ctx, .cwd(), staging_path, .replace);
-        var file_open = true;
-        errdefer if (file_open) file.close(io_ctx);
-        errdefer std.Io.Dir.cwd().deleteFile(io_ctx, staging_path) catch {};
+        errdefer if (reservation_live) self.rollbackArtifactReservation(reservation, staging_path);
+        const file = try snapshot_files.create(io_ctx, .cwd(), staging_path, .replace);
+        defer file.close(io_ctx);
+        errdefer if (reservation_live) snapshot_files.discardStaging(io_ctx, .cwd(), staging_path, file);
         var write_buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(io_ctx, &write_buffer);
         try writer.interface.writeAll(body);
         try writer.end();
         try file.sync(io_ctx);
-        file.close(io_ctx);
-        file_open = false;
+        const selected = try snapshot_files.pinStaging(io_ctx, .cwd(), staging_path, file);
         // Rename is the publication point: readers see the previous complete
         // artifact or the new complete artifact, never a torn body.
         try std.Io.Dir.rename(std.Io.Dir.cwd(), staging_path, std.Io.Dir.cwd(), committed_path, io_ctx);
         self.commitArtifactReservation(reservation);
         reservation_live = false;
+        _ = try snapshot_files.rebindStaging(io_ctx, selected, .cwd(), committed_path);
         try fs_paths.syncDirPortable(io_ctx, self.root_dir);
     }
 
@@ -287,19 +283,20 @@ pub const FileSnapshotStore = struct {
         expected: []const u8,
     ) !bool {
         _ = self;
-        var file = try std.Io.Dir.cwd().openFile(io_ctx, path, .{});
-        defer file.close(io_ctx);
-        if ((try file.stat(io_ctx)).size != expected.len) return false;
-        var reader = file.reader(io_ctx, &.{});
+        const source = try snapshot_files.Published.openFile(io_ctx, .cwd(), path, null, error.InvalidSnapshotManifest);
+        defer source.file.close(io_ctx);
+        if (source.before.size != expected.len) return false;
+        var reader = source.file.reader(io_ctx, &.{});
         var buffer: [64 * 1024]u8 = undefined;
         var offset: usize = 0;
         while (offset < expected.len) {
-            const read = try reader.interface.readSliceShort(&buffer);
+            const read = try reader.interface.readSliceShort(buffer[0..@min(buffer.len, expected.len - offset)]);
             if (read == 0 or !std.mem.eql(u8, buffer[0..read], expected[offset .. offset + read]))
                 return false;
             offset += read;
         }
-        return (try reader.interface.readSliceShort(buffer[0..1])) == 0;
+        try source.requireCurrent(io_ctx, .cwd());
+        return true;
     }
 
     fn getSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, snapshot_id: []const u8) ![]u8 {
@@ -312,7 +309,14 @@ pub const FileSnapshotStore = struct {
         const path = try self.snapshotPath(snapshot_id);
         defer self.alloc.free(path);
 
-        return try std.Io.Dir.cwd().readFileAlloc(io(self), path, alloc, .limited(self.cfg.max_snapshot_bytes));
+        const source = try snapshot_files.Published.openFile(io(self), .cwd(), path, null, error.InvalidSnapshotManifest);
+        defer source.file.close(io(self));
+        if (source.before.size > self.cfg.max_snapshot_bytes) return error.StreamTooLong;
+        const body = try alloc.alloc(u8, @intCast(source.before.size));
+        errdefer alloc.free(body);
+        if (try source.file.readPositionalAll(io(self), body, 0) != body.len) return error.SnapshotArtifactTruncated;
+        try source.requireCurrent(io(self), .cwd());
+        return body;
     }
 
     fn releaseSnapshot(ptr: *anyopaque, snapshot_id: []const u8) !void {
@@ -323,20 +327,18 @@ pub const FileSnapshotStore = struct {
         defer lock.unlock();
         const path = try self.snapshotPath(snapshot_id);
         defer self.alloc.free(path);
-        const existing = std.Io.Dir.cwd().statFile(io(self), path, .{}) catch |err| switch (err) {
+        const source = snapshot_files.Published.openFile(io(self), .cwd(), path, null, error.InvalidSnapshotManifest) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
-        const deleted = if (std.Io.Dir.cwd().deleteFile(io(self), path))
-            true
-        else |err| switch (err) {
-            error.FileNotFound => false,
+        defer source.file.close(io(self));
+        try source.requireCurrent(io(self), .cwd());
+        std.Io.Dir.cwd().deleteFile(io(self), path) catch |err| switch (err) {
+            error.FileNotFound => return,
             else => return err,
         };
-        if (deleted) {
-            self.recordArtifactDeleted(existing.size);
-            try fs_paths.syncDirPortable(io(self), self.root_dir);
-        }
+        self.recordArtifactDeleted(source.before.size);
+        try fs_paths.syncDirPortable(io(self), self.root_dir);
     }
 
     fn beginChunkedSnapshot(
@@ -386,15 +388,8 @@ pub const FileSnapshotStore = struct {
         // conditionally abort/release the old generation first. This prevents
         // a delayed begin from rolling a newer upload back to an older
         // manifest after all later chunk requests have been fenced.
-        if (self.readEncodedManifestForPolicy(self.alloc, path, protected)) |existing| {
-            defer self.alloc.free(existing);
-            if (std.mem.eql(u8, existing, encoded)) {
-                const existing_file = try std.Io.Dir.cwd().openFile(io(self), path, .{ .follow_symlinks = false });
-                defer existing_file.close(io(self));
-                // A crash can publish the header before setLength completes.
-                // Only a fully shaped sparse artifact is resumable.
-                if (try snapshot_files.stagingSize(io(self), existing_file) == total_len) return;
-            } else return error.SnapshotGenerationMismatch;
+        if (self.resumableUpload(path, encoded, total_len, protected)) |complete| {
+            if (complete) return;
         } else |err| switch (err) {
             error.FileNotFound, error.InvalidSnapshotManifest => {},
             else => return err,
@@ -417,13 +412,11 @@ pub const FileSnapshotStore = struct {
         }
         const reservation = try self.reserveArtifact(path, total_len);
         var reservation_live = true;
-        errdefer if (reservation_live) {
-            std.Io.Dir.cwd().deleteFile(io(self), path) catch {};
-            self.rollbackArtifactReservation(reservation);
-        };
+        errdefer if (reservation_live) self.rollbackArtifactReservation(reservation, path);
 
-        var file = try snapshot_files.create(io(self), .cwd(), path, .replace);
+        const file = try snapshot_files.create(io(self), .cwd(), path, .replace);
         defer file.close(io(self));
+        errdefer if (reservation_live) snapshot_files.discardStaging(io(self), .cwd(), path, file);
         var encoded_len: [@sizeOf(u32)]u8 = undefined;
         const flag: u32 = if (protected) protected_bit else 0;
         std.mem.writeInt(u32, &encoded_len, @as(u32, @intCast(encoded.len)) | flag, .little);
@@ -431,9 +424,25 @@ pub const FileSnapshotStore = struct {
         try file.writePositionalAll(io(self), encoded, encoded_len.len);
         try file.setLength(io(self), total_len);
         try file.sync(io(self));
+        _ = try snapshot_files.pinStaging(io(self), .cwd(), path, file);
         self.commitArtifactReservation(reservation);
         reservation_live = false;
         try fs_paths.syncDirPortable(io(self), self.root_dir);
+    }
+
+    fn resumableUpload(self: *FileSnapshotStore, path: []const u8, encoded: []const u8, total_len: u64, protected: bool) !bool {
+        const source = try snapshot_files.Published.openFile(io(self), .cwd(), path, null, error.InvalidSnapshotManifest);
+        defer source.file.close(io(self));
+        const existing = try self.readManifestBytes(self.alloc, source.file, protected);
+        defer self.alloc.free(existing);
+        if (!std.mem.eql(u8, existing, encoded)) return error.SnapshotGenerationMismatch;
+        try source.requireCurrent(io(self), .cwd());
+        // A crash can publish the header before setLength completes. Bind
+        // the exact header and shape even when tightening old permissions
+        // changes ctime during resume.
+        if (try snapshot_files.stagingSize(io(self), source.file) != total_len) return false;
+        _ = try snapshot_files.rebindStaging(io(self), source, .cwd(), path);
+        return true;
     }
 
     fn putSnapshotChunk(
@@ -451,18 +460,17 @@ pub const FileSnapshotStore = struct {
         defer lock.unlock();
         const path = try self.transferPath(snapshot_id, ".v2.part");
         defer self.alloc.free(path);
-        var committed = false;
+        var committed: ?snapshot_files.Published = null;
         var file = std.Io.Dir.cwd().openFile(io(self), path, .{ .mode = .read_write, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => blk: {
-                const committed_path = try self.transferPath(snapshot_id, ".v2");
-                defer self.alloc.free(committed_path);
-                committed = true;
-                break :blk try std.Io.Dir.cwd().openFile(io(self), committed_path, .{});
+                const committed_path = path[0 .. path.len - ".part".len];
+                committed = try snapshot_files.Published.openFile(io(self), .cwd(), committed_path, null, error.InvalidSnapshotManifest);
+                break :blk committed.?.file;
             },
             else => return err,
         };
         defer file.close(io(self));
-        const header = try self.readArtifactHeader(&file, !committed, snapshot_id);
+        const header = try self.readArtifactHeader(&file, committed == null, snapshot_id);
         try requireGeneration(generation, header.generation);
         if (offset > header.data_len or body.len > header.data_len - offset)
             return error.InvalidSnapshotChunkRange;
@@ -476,7 +484,7 @@ pub const FileSnapshotStore = struct {
             } else if (offset < header.payload.prefixBytes() or !header.prefix_ready)
                 return error.ManagedSnapshotPeerRejected;
         }
-        if (committed) {
+        if (committed) |source| {
             // Committed generations are immutable. An identical chunk is an
             // idempotent retry; a different byte proves the caller is not
             // retrying the generation described by its manifest.
@@ -493,7 +501,7 @@ pub const FileSnapshotStore = struct {
                     return error.SnapshotGenerationMismatch;
                 compared += read;
             }
-            return;
+            return source.requireCurrent(io(self), .cwd());
         }
         try file.writePositionalAll(io(self), body, header.data_offset + offset);
     }
@@ -514,21 +522,44 @@ pub const FileSnapshotStore = struct {
         defer self.alloc.free(staging_path);
         const committed_path = try self.transferPath(snapshot_id, ".v2");
         defer self.alloc.free(committed_path);
-        var publish = true;
-        const identified = self.readManifestWithGeneration(alloc, staging_path) catch |err| switch (err) {
-            error.FileNotFound => blk: {
-                publish = false;
-                break :blk try self.readManifestWithGeneration(alloc, committed_path);
-            },
+        const io_ctx = io(self);
+        const selected = if (std.Io.Dir.cwd().openFile(io_ctx, staging_path, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false })) |file| blk: {
+            errdefer file.close(io_ctx);
+            // Tighten a resumed upload before binding its final version.
+            _ = try snapshot_files.stagingSize(io_ctx, file);
+            break :blk try snapshot_files.pinStaging(io_ctx, .cwd(), staging_path, file);
+        } else |err| switch (err) {
+            error.FileNotFound => try snapshot_files.Published.openFile(io_ctx, .cwd(), committed_path, null, error.InvalidSnapshotManifest),
             else => return err,
         };
-        var manifest = identified.manifest;
+        defer selected.file.close(io_ctx);
+        return self.commitSelected(alloc, snapshot_id, generation, materialize, selected, committed_path);
+    }
+
+    /// The upload lock serializes this owner. The descriptor binds the
+    /// manifest, payload digest and delivered mapping even when the name
+    /// changes during verification. The caller closes it exactly once.
+    fn commitSelected(
+        self: *FileSnapshotStore,
+        alloc: std.mem.Allocator,
+        snapshot_id: []const u8,
+        generation: snapshot_transfer.Generation,
+        materialize: bool,
+        selected: snapshot_files.Published,
+        committed_path: []const u8,
+    ) !?raft_engine.core.types.Snapshot {
+        const publish = !std.mem.eql(u8, selected.path, committed_path);
+        var file = selected.file;
+        var manifest = decode: {
+            const encoded = try self.readManifestBytes(alloc, file, null);
+            defer alloc.free(encoded);
+            const actual = try snapshot_transfer.generationFromEncodedManifest(encoded);
+            var decoded = try snapshot_transfer.decode(alloc, encoded);
+            errdefer decoded.deinit(alloc);
+            try requireGeneration(generation, actual);
+            break :decode decoded;
+        };
         defer manifest.deinit(alloc);
-        try requireGeneration(generation, identified.generation);
-        const artifact_path = if (publish) staging_path else committed_path;
-        var file = try std.Io.Dir.cwd().openFile(io(self), artifact_path, .{ .mode = .read_write, .follow_symlinks = false });
-        var file_open = true;
-        defer if (file_open) file.close(io(self));
         const header = try self.readArtifactHeader(&file, publish, snapshot_id);
         try requireGeneration(generation, header.generation);
         if (!header.prefix_ready) return error.ManagedSnapshotPeerRejected;
@@ -548,18 +579,17 @@ pub const FileSnapshotStore = struct {
         var actual_digest: [snapshot_transfer.digest_len]u8 = undefined;
         hasher.final(&actual_digest);
         if (!std.mem.eql(u8, &actual_digest, &manifest.digest)) return error.SnapshotChecksumMismatch;
-        if (publish) try file.sync(io(self));
-        file.close(io(self));
-        file_open = false;
-        if (publish) {
+        const publication = if (publish) blk: {
+            try file.sync(io(self));
             // The platform rename is the publication point and replaces an
             // idempotent retry atomically; never unlink the last good artifact
             // before its replacement is durable.
-            try std.Io.Dir.rename(std.Io.Dir.cwd(), staging_path, std.Io.Dir.cwd(), committed_path, io(self));
-        }
+            break :blk try snapshot_files.moveStaging(io(self), .cwd(), selected, .cwd(), committed_path, .replace);
+        } else selected;
         // The first attempt may have renamed the file but failed to sync
         // its directory. Settle that publication on an exact retry, too.
         try fs_paths.syncDirPortable(io(self), self.root_dir);
+        try publication.requireCurrent(io(self), .cwd());
         if (!materialize) return null;
         const snapshot_data_len = manifest.data_len;
         const metadata = manifest.metadata;
@@ -573,22 +603,21 @@ pub const FileSnapshotStore = struct {
         if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi and
             builtin.os.tag != .freestanding)
         {
-            var mapped_file = try std.Io.Dir.cwd().openFile(io(self), committed_path, .{});
-            defer mapped_file.close(io(self));
-            const file_len = std.math.cast(usize, try mapped_file.length(io(self))) orelse
+            const file_len = std.math.cast(usize, publication.before.size) orelse
                 return error.SnapshotTooLarge;
             const mapped = try std.posix.mmap(
                 null,
                 file_len,
                 .{ .READ = true },
                 .{ .TYPE = .SHARED },
-                mapped_file.handle,
+                file.handle,
                 0,
             );
             errdefer std.posix.munmap(mapped);
             std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
             const owner = try alloc.create(MappedSnapshotOwner);
             errdefer alloc.destroy(owner);
+            try publication.requireCurrent(io(self), .cwd());
             owner.* = .{ .alloc = alloc, .mapped = mapped };
             snapshot.data = mapped[@intCast(data_offset)..][0..data_len];
             try snapshot.shareExternalData(alloc, .{
@@ -602,10 +631,9 @@ pub const FileSnapshotStore = struct {
         // with a bounded compatibility copy.
         snapshot.data = try alloc.alloc(u8, data_len);
         errdefer alloc.free(snapshot.data);
-        var committed = try std.Io.Dir.cwd().openFile(io(self), committed_path, .{});
-        defer committed.close(io(self));
-        const read = try committed.readPositionalAll(io(self), snapshot.data, data_offset);
+        const read = try file.readPositionalAll(io(self), snapshot.data, data_offset);
         if (read != data_len) return error.SnapshotArtifactTruncated;
+        try publication.requireCurrent(io(self), .cwd());
         return snapshot;
     }
 
@@ -669,18 +697,20 @@ pub const FileSnapshotStore = struct {
         defer lock.unlock();
         const path = try self.transferPath(snapshot_id, ".v2");
         defer self.alloc.free(path);
-        var file = try std.Io.Dir.cwd().openFile(io(self), path, .{});
-        defer file.close(io(self));
-        const header = try self.readArtifactHeader(&file, false, snapshot_id);
+        var source = try snapshot_files.Published.openFile(io(self), .cwd(), path, null, error.InvalidSnapshotManifest);
+        defer source.file.close(io(self));
+        const header = try self.readArtifactHeader(&source.file, false, snapshot_id);
         try requireGeneration(generation, header.generation);
         if (!header.prefix_ready) return error.ManagedSnapshotPeerRejected;
-        try self.renewFetchLease(snapshot_id, generation);
-        if (offset >= header.data_len) return try alloc.dupe(u8, &.{});
-        const len: usize = @intCast(@min(max_len, header.data_len - offset));
+        const len: usize = @intCast(@min(max_len, header.data_len -| offset));
         const chunk = try alloc.alloc(u8, len);
         errdefer alloc.free(chunk);
-        const read = try file.readPositionalAll(io(self), chunk, header.data_offset + offset);
-        if (read != len) return error.SnapshotArtifactTruncated;
+        if (len != 0) {
+            const read = try source.file.readPositionalAll(io(self), chunk, header.data_offset + offset);
+            if (read != len) return error.SnapshotArtifactTruncated;
+        }
+        try source.requireCurrent(io(self), .cwd());
+        try self.renewFetchLease(snapshot_id, generation);
         return chunk;
     }
 
@@ -690,31 +720,7 @@ pub const FileSnapshotStore = struct {
         generation: snapshot_transfer.Generation,
     ) !void {
         const self: *FileSnapshotStore = @ptrCast(@alignCast(ptr));
-        try validateSnapshotId(snapshot_id);
-        const lock = self.uploadLock(snapshot_id);
-        platform_sync.lockYielding(lock);
-        defer lock.unlock();
-        const path = try self.transferPath(snapshot_id, ".v2.part");
-        defer self.alloc.free(path);
-        const current_generation = self.readGeneration(self.alloc, path) catch |err| switch (err) {
-            // Abort owns staging only. A retry after commit (or after a
-            // successful earlier abort) must not inspect or remove the
-            // committed artifact with the same snapshot id.
-            error.FileNotFound => return,
-            else => return err,
-        };
-        try requireGeneration(generation, current_generation);
-        const existing = try std.Io.Dir.cwd().statFile(io(self), path, .{});
-        const deleted = if (std.Io.Dir.cwd().deleteFile(io(self), path))
-            true
-        else |err| switch (err) {
-            error.FileNotFound => false,
-            else => return err,
-        };
-        if (deleted) {
-            self.recordArtifactDeleted(existing.size);
-            try fs_paths.syncDirPortable(io(self), self.root_dir);
-        }
+        return self.removeChunkedSnapshot(snapshot_id, generation, true);
     }
 
     fn releaseChunkedSnapshot(
@@ -723,26 +729,36 @@ pub const FileSnapshotStore = struct {
         generation: snapshot_transfer.Generation,
     ) !void {
         const self: *FileSnapshotStore = @ptrCast(@alignCast(ptr));
+        return self.removeChunkedSnapshot(snapshot_id, generation, false);
+    }
+
+    fn removeChunkedSnapshot(
+        self: *FileSnapshotStore,
+        snapshot_id: []const u8,
+        generation: snapshot_transfer.Generation,
+        staging: bool,
+    ) !void {
         try validateSnapshotId(snapshot_id);
         const lock = self.uploadLock(snapshot_id);
         platform_sync.lockYielding(lock);
         defer lock.unlock();
-        const path = try self.transferPath(snapshot_id, ".v2");
+        const path = try self.transferPath(snapshot_id, if (staging) ".v2.part" else ".v2");
         defer self.alloc.free(path);
-        const current_generation = try self.readGeneration(self.alloc, path);
-        try requireGeneration(generation, current_generation);
-        self.clearFetchLease(snapshot_id, generation);
-        const existing = try std.Io.Dir.cwd().statFile(io(self), path, .{});
-        const deleted = if (std.Io.Dir.cwd().deleteFile(io(self), path))
-            true
-        else |err| switch (err) {
-            error.FileNotFound => false,
+        const source = snapshot_files.Published.openFile(io(self), .cwd(), path, null, error.InvalidSnapshotManifest) catch |err| {
+            // Abort owns only staging, even on retry after a successful commit.
+            if (staging and err == error.FileNotFound) return;
+            return err;
+        };
+        defer source.file.close(io(self));
+        try requireGeneration(generation, try self.readGeneration(source.file));
+        try source.requireCurrent(io(self), .cwd());
+        std.Io.Dir.cwd().deleteFile(io(self), path) catch |err| switch (err) {
+            error.FileNotFound => return,
             else => return err,
         };
-        if (deleted) {
-            self.recordArtifactDeleted(existing.size);
-            try fs_paths.syncDirPortable(io(self), self.root_dir);
-        }
+        if (!staging) self.clearFetchLease(snapshot_id, generation);
+        self.recordArtifactDeleted(source.before.size);
+        try fs_paths.syncDirPortable(io(self), self.root_dir);
     }
 
     const ArtifactUsage = struct {
@@ -752,6 +768,7 @@ pub const FileSnapshotStore = struct {
 
     const ArtifactReservation = struct {
         bytes: u64,
+        held: u64,
     };
 
     fn reserveArtifact(
@@ -759,49 +776,68 @@ pub const FileSnapshotStore = struct {
         staging_path: []const u8,
         requested_bytes: u64,
     ) !ArtifactReservation {
-        const existing = std.Io.Dir.cwd().statFile(io(self), staging_path, .{}) catch |err| switch (err) {
+        const existing = std.Io.Dir.cwd().statFile(io(self), staging_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
+        if (existing) |stat| if (stat.kind != .file) return error.InvalidSnapshotStagingFile;
         if (requested_bytes > self.cfg.artifact_policy.max_bytes) {
             _ = self.artifact_permanent_rejections.fetchAdd(1, .monotonic);
             return error.SnapshotArtifactTooLarge;
         }
         platform_sync.lockYielding(&self.artifact_ledger_mutex);
         defer self.artifact_ledger_mutex.unlock();
-        const durable_bytes = self.artifact_usage.bytes -| if (existing) |stat| stat.size else 0;
+        // A replacement can fail before the old file is opened. Keep its
+        // quota unavailable to concurrent admissions until that is settled.
+        const previous_bytes = if (existing) |stat| stat.size else 0;
+        const held = @max(requested_bytes, previous_bytes);
+        const durable_bytes = self.artifact_usage.bytes -| previous_bytes;
         const durable_count = self.artifact_usage.count -| @as(usize, if (existing == null) 0 else 1);
         const occupied_bytes = durable_bytes +| self.artifact_reserved.bytes;
         const occupied_count = durable_count +| self.artifact_reserved.count;
         if (occupied_count >= self.cfg.artifact_policy.max_count or
             occupied_bytes > self.cfg.artifact_policy.max_bytes or
-            requested_bytes > self.cfg.artifact_policy.max_bytes - occupied_bytes)
+            held > self.cfg.artifact_policy.max_bytes - occupied_bytes)
         {
             _ = self.artifact_pressure_rejections.fetchAdd(1, .monotonic);
             return error.SnapshotArtifactPressure;
         }
         self.artifact_usage = .{ .bytes = durable_bytes, .count = durable_count };
-        self.artifact_reserved.bytes += requested_bytes;
+        self.artifact_reserved.bytes += held;
         self.artifact_reserved.count += 1;
-        return .{ .bytes = requested_bytes };
+        return .{ .bytes = requested_bytes, .held = held };
     }
 
     fn commitArtifactReservation(self: *FileSnapshotStore, reservation: ArtifactReservation) void {
-        platform_sync.lockYielding(&self.artifact_ledger_mutex);
-        defer self.artifact_ledger_mutex.unlock();
-        std.debug.assert(self.artifact_reserved.count > 0 and self.artifact_reserved.bytes >= reservation.bytes);
-        self.artifact_reserved.count -= 1;
-        self.artifact_reserved.bytes -= reservation.bytes;
-        self.artifact_usage.count += 1;
-        self.artifact_usage.bytes += reservation.bytes;
+        self.settleArtifactReservation(reservation, reservation.bytes);
     }
 
-    fn rollbackArtifactReservation(self: *FileSnapshotStore, reservation: ArtifactReservation) void {
+    fn rollbackArtifactReservation(self: *FileSnapshotStore, reservation: ArtifactReservation, path: []const u8) void {
+        // The upload lock still protects this name. Reconcile only the
+        // surviving file, even if cancellation interrupted its creation.
+        const io_ctx = io(self);
+        const previous = io_ctx.swapCancelProtection(.blocked);
+        defer _ = io_ctx.swapCancelProtection(previous);
+        const remaining: ?u64 = blk: {
+            const stat = std.Io.Dir.cwd().statFile(io_ctx, path, .{ .follow_symlinks = false }) catch |err| break :blk switch (err) {
+                error.FileNotFound => null,
+                else => reservation.held,
+            };
+            break :blk if (stat.kind == .file) stat.size else null;
+        };
+        self.settleArtifactReservation(reservation, remaining);
+    }
+
+    fn settleArtifactReservation(self: *FileSnapshotStore, reservation: ArtifactReservation, remaining: ?u64) void {
         platform_sync.lockYielding(&self.artifact_ledger_mutex);
         defer self.artifact_ledger_mutex.unlock();
-        std.debug.assert(self.artifact_reserved.count > 0 and self.artifact_reserved.bytes >= reservation.bytes);
+        std.debug.assert(self.artifact_reserved.count > 0 and self.artifact_reserved.bytes >= reservation.held);
         self.artifact_reserved.count -= 1;
-        self.artifact_reserved.bytes -= reservation.bytes;
+        self.artifact_reserved.bytes -= reservation.held;
+        if (remaining) |bytes| {
+            self.artifact_usage.count +|= 1;
+            self.artifact_usage.bytes +|= bytes;
+        }
     }
 
     fn recordArtifactDeleted(self: *FileSnapshotStore, bytes: u64) void {
@@ -826,10 +862,11 @@ pub const FileSnapshotStore = struct {
         var iter = dir.iterateAssumeFirstIteration();
         while (try iter.next(io(self))) |entry| {
             if (entry.kind != .file or managedArtifact(entry.name) == null) continue;
-            const stat = dir.statFile(io(self), entry.name, .{}) catch |err| switch (err) {
+            const stat = dir.statFile(io(self), entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
             };
+            if (stat.kind != .file) continue;
             usage.bytes +|= stat.size;
             usage.count +|= 1;
         }
@@ -849,10 +886,11 @@ pub const FileSnapshotStore = struct {
         while (try iter.next(io(self))) |entry| {
             if (entry.kind != .file) continue;
             const artifact = managedArtifact(entry.name) orelse continue;
-            const stat = dir.statFile(io(self), entry.name, .{}) catch |err| switch (err) {
+            const stat = dir.statFile(io(self), entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
             };
+            if (stat.kind != .file) continue;
             const ttl_ns = if (artifact.staging)
                 self.cfg.artifact_policy.staging_ttl_ns
             else
@@ -862,11 +900,15 @@ pub const FileSnapshotStore = struct {
             if (!lock.tryLock()) continue;
             const removed = removed: {
                 defer lock.unlock();
-                if (!artifact.staging) {
-                    const artifact_path = try self.transferPath(artifact.snapshot_id, ".v2");
-                    defer self.alloc.free(artifact_path);
-                    const generation = self.readGeneration(self.alloc, artifact_path) catch |err| switch (err) {
-                        error.FileNotFound, error.InvalidSnapshotManifest => null,
+                const source = snapshot_files.Published.openFile(io(self), dir, entry.name, null, error.InvalidSnapshotManifest) catch |err| switch (err) {
+                    error.FileNotFound, error.SourceFileChanged, error.InvalidSnapshotManifest => break :removed false,
+                    else => return err,
+                };
+                defer source.file.close(io(self));
+                if (!snapshot_files.sameVersion(stat, source.before)) break :removed false;
+                if (std.mem.endsWith(u8, entry.name, ".v2")) {
+                    const generation = self.readGeneration(source.file) catch |err| switch (err) {
+                        error.InvalidSnapshotManifest => null,
                         else => return err,
                     };
                     if (generation) |value| {
@@ -874,16 +916,15 @@ pub const FileSnapshotStore = struct {
                             break :removed false;
                     }
                 }
-                const current = dir.statFile(io(self), entry.name, .{}) catch |err| switch (err) {
-                    error.FileNotFound => break :removed false,
+                source.requireCurrent(io(self), dir) catch |err| switch (err) {
+                    error.SourceFileChanged => break :removed false,
                     else => return err,
                 };
-                if (realtime_now_ns -| current.mtime.toNanoseconds() < ttl_ns) break :removed false;
                 dir.deleteFile(io(self), entry.name) catch |err| switch (err) {
                     error.FileNotFound => break :removed false,
                     else => return err,
                 };
-                self.recordArtifactDeleted(current.size);
+                self.recordArtifactDeleted(source.before.size);
                 break :removed true;
             };
             deleted = deleted or removed;
@@ -1062,16 +1103,12 @@ pub const FileSnapshotStore = struct {
         };
     }
 
-    fn readGeneration(
-        self: *FileSnapshotStore,
-        alloc: std.mem.Allocator,
-        path: []const u8,
-    ) !snapshot_transfer.Generation {
-        const encoded = try self.readEncodedManifest(alloc, path);
-        defer alloc.free(encoded);
+    fn readGeneration(self: *FileSnapshotStore, file: std.Io.File) !snapshot_transfer.Generation {
+        const encoded = try self.readManifestBytes(self.alloc, file, null);
+        defer self.alloc.free(encoded);
         // Decode before trusting the checksum bytes as an artifact identity.
-        var manifest = try snapshot_transfer.decode(alloc, encoded);
-        defer manifest.deinit(alloc);
+        var manifest = try snapshot_transfer.decode(self.alloc, encoded);
+        defer manifest.deinit(self.alloc);
         return try snapshot_transfer.generationFromEncodedManifest(encoded);
     }
 
@@ -1141,8 +1178,15 @@ pub const FileSnapshotStore = struct {
     }
 
     fn readEncodedManifestForPolicy(self: *FileSnapshotStore, alloc: std.mem.Allocator, path: []const u8, expected: ?bool) ![]u8 {
-        var file = try std.Io.Dir.cwd().openFile(io(self), path, .{});
-        defer file.close(io(self));
+        const source = try snapshot_files.Published.openFile(io(self), .cwd(), path, null, error.InvalidSnapshotManifest);
+        defer source.file.close(io(self));
+        const encoded = try self.readManifestBytes(alloc, source.file, expected);
+        errdefer alloc.free(encoded);
+        try source.requireCurrent(io(self), .cwd());
+        return encoded;
+    }
+
+    fn readManifestBytes(self: *FileSnapshotStore, alloc: std.mem.Allocator, file: std.Io.File, expected: ?bool) ![]u8 {
         var encoded_len: [@sizeOf(u32)]u8 = undefined;
         if (try file.readPositionalAll(io(self), &encoded_len, 0) != encoded_len.len)
             return error.InvalidSnapshotManifest;
@@ -1390,6 +1434,54 @@ test "file snapshot admission uses its constant-time quota ledger" {
     try std.testing.expectEqual(@as(u64, 5), usage.durable_bytes);
     try std.testing.expectEqual(@as(usize, 1), usage.durable_count);
     try std.testing.expectEqual(@as(u64, 1), usage.reconciliations);
+}
+
+test "file snapshot admission preserves unowned staging files and their quota on failed opens" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    // The two managed names are links to an independently retained file.
+    // Its truncated header forces the V2 begin down the creation path.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "retained", .data = "x" });
+    const names = [_][]const u8{ "old.snap.part", "new.v2.part" };
+    for (names) |name| try std.Io.Dir.hardLink(tmp.dir, "retained", tmp.dir, name, t.io, .{});
+    var store = try FileSnapshotStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const iface = store.store();
+    const body = "replacement";
+    const manifest: snapshot_transfer.Manifest = .{
+        .group_id = 91,
+        .from = 1,
+        .to = 2,
+        .request_term = 4,
+        .metadata = .{ .index = 12, .term = 3 },
+        .data_len = body.len,
+        .digest = snapshot_transfer.digest(body),
+    };
+    try t.expectError(error.InvalidSnapshotStagingFile, iface.putSnapshot(a, "old", body));
+    try t.expectError(error.InvalidSnapshotStagingFile, iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, "new", .ordinary));
+    const usage = store.artifactUsageSnapshot();
+    try t.expectEqual(@as(u64, 2), usage.durable_bytes);
+    try t.expectEqual(@as(usize, 2), usage.durable_count);
+    try t.expectEqual(@as(u64, 0), usage.reserved_bytes);
+    try t.expectEqual(@as(usize, 0), usage.reserved_count);
+    try t.expectEqual(@as(u64, 1), usage.reconciliations);
+    const retained = try tmp.dir.statFile(t.io, "retained", .{});
+    try t.expectEqual(@as(u64, 1), retained.size);
+    for (names) |name| try t.expect(snapshot_files.sameVersion(retained, try tmp.dir.statFile(t.io, name, .{})));
+
+    // A named alias to a separate store's file is neither a committed
+    // retry nor a published artifact that this store can read or release.
+    try tmp.dir.symLink(t.io, "retained", "alias.snap", .{});
+    try t.expectError(error.InvalidSnapshotManifest, iface.putSnapshot(a, "alias", "x"));
+    try t.expectError(error.InvalidSnapshotManifest, iface.getSnapshot(a, "alias"));
+    try t.expectError(error.InvalidSnapshotManifest, iface.vtable.release_snapshot.?(iface.ptr, "alias"));
+    try t.expectEqual(std.Io.File.Kind.sym_link, (try tmp.dir.statFile(t.io, "alias.snap", .{ .follow_symlinks = false })).kind);
+    try t.expectEqual(@as(usize, 2), store.artifactUsageSnapshot().durable_count);
 }
 
 test "file snapshot store rejects invalid snapshot ids" {
@@ -1665,6 +1757,70 @@ test "file snapshot store requires protected prefix before staging parallel live
     try committed.writePositionalAll(reopened.io(), "!", length - body.len);
     try std.testing.expectError(error.ManagedSnapshotPeerRejected, reopened.retainedTransfer(&committed, false, id, generation, .protected_native));
     try std.testing.expectError(error.ManagedSnapshotPeerRejected, iface.vtable.get_snapshot_chunk.?(iface.ptr, a, id, generation, split, 1));
+}
+
+test "file snapshot store rejects replaced protected artifacts through chunk commit and retry" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/raft-pinned", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try FileSnapshotStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const io_ctx = store.io();
+    const dir = std.Io.Dir.cwd();
+    const iface = store.store();
+    const id = "pinned-transfer";
+    const body = encrypted_backup.magic ++ "\x02\x00" ++ "opaque-contents";
+    var voters = [_]u64{ 1, 2 };
+    const manifest: snapshot_transfer.Manifest = .{
+        .group_id = 91,
+        .from = 1,
+        .to = 2,
+        .request_term = 4,
+        .metadata = .{ .index = 12, .term = 3, .conf_state = .{ .voters = &voters } },
+        .data_len = body.len,
+        .digest = snapshot_transfer.digest(body),
+    };
+    const generation = try testManifestGeneration(manifest);
+    try iface.vtable.begin_chunked_snapshot.?(iface.ptr, manifest, id, .protected_native);
+    try iface.vtable.put_snapshot_chunk.?(iface.ptr, id, generation, 0, body);
+    const staging = try store.transferPath(id, ".v2.part");
+    defer a.free(staging);
+    const committed = try store.transferPath(id, ".v2");
+    defer a.free(committed);
+    for ([_][]const u8{ staging, committed }, 0..) |path, index| {
+        // A same-byte replacement keeps the manifest, length, and expected
+        // digest intact. It cannot inherit the original descriptor's check.
+        const file = try dir.openFile(io_ctx, path, .{ .mode = .read_write, .follow_symlinks = false });
+        defer file.close(io_ctx);
+        const selected = try snapshot_files.pinStaging(io_ctx, dir, path, file);
+        const previous = try std.fmt.allocPrint(a, "{s}.old", .{path});
+        defer a.free(previous);
+        try dir.rename(path, dir, previous, io_ctx);
+        try std.Io.Dir.copyFile(dir, previous, dir, path, io_ctx, .{ .permissions = snapshot_files.permissions, .replace = false });
+        try t.expectError(error.SourceFileChanged, store.commitSelected(a, id, generation, true, selected, committed));
+        if (index == 0) try t.expectError(error.FileNotFound, dir.access(io_ctx, committed, .{}));
+        // The rejected commit did not consume the borrow or discard its
+        // replacement. A fresh attempt must verify the replacement itself.
+        try t.expectEqual(selected.before.size, try file.length(io_ctx));
+        var result = (try iface.vtable.commit_chunked_snapshot.?(iface.ptr, a, id, generation, true)).?;
+        defer result.deinit(a);
+        try t.expectEqualStrings(body, result.data);
+    }
+    // A valid artifact outside the retained name is no longer the copy the
+    // root owns. The sender cannot retry, fetch, or release through a link.
+    const detached = try std.fmt.allocPrint(a, "{s}.detached", .{committed});
+    defer a.free(detached);
+    try dir.rename(committed, dir, detached, io_ctx);
+    try dir.symLink(io_ctx, std.fs.path.basename(detached), committed, .{});
+    try t.expectError(error.InvalidSnapshotManifest, iface.vtable.put_snapshot_chunk.?(iface.ptr, id, generation, 0, body));
+    try t.expectError(error.InvalidSnapshotManifest, iface.vtable.get_snapshot_chunk.?(iface.ptr, a, id, generation, 0, body.len));
+    try t.expectError(error.InvalidSnapshotManifest, iface.vtable.release_chunked_snapshot.?(iface.ptr, id, generation));
+    try t.expectEqual(std.Io.File.Kind.sym_link, (try dir.statFile(io_ctx, committed, .{ .follow_symlinks = false })).kind);
+    try t.expectEqual(@as(usize, 1), store.artifactUsageSnapshot().durable_count);
 }
 
 test "file snapshot store resumes chunks and atomically verifies commit" {
@@ -2027,10 +2183,15 @@ test "active chunked fetch lease fences committed artifact expiry" {
         "leased",
     );
     fetched_manifest.deinit(std.testing.allocator);
+    // Fetch leases protect the selected V2 generation. A separate artifact
+    // with the same ID must expire on its own clock.
+    try iface.putSnapshot(std.testing.allocator, "leased", "independent legacy copy");
     try store.io().sleep(.fromMilliseconds(2), .awake);
     var maintenance_runs = store.artifactUsageSnapshot().maintenance_runs;
     store.requestArtifactMaintenance();
     try waitForArtifactMaintenance(&store, maintenance_runs);
+    try std.testing.expectError(error.FileNotFound, iface.getSnapshot(std.testing.allocator, "leased"));
+    try std.testing.expectEqual(@as(usize, 1), store.artifactUsageSnapshot().durable_count);
     const chunk = try iface.vtable.get_snapshot_chunk.?(
         iface.ptr,
         std.testing.allocator,

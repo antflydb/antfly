@@ -604,19 +604,21 @@ pub fn Peer(comptime Log: type) type {
             defer pin.deinit();
 
             const file = try snapshot_files.create(self.io, dir, archive_partial, .replace);
-            errdefer file.close(self.io);
-            defer dir.deleteFile(self.io, archive_partial) catch {};
+            var transferred = false;
+            defer if (!transferred) {
+                snapshot_files.discardStaging(self.io, dir, archive_partial, file);
+                file.close(self.io);
+            };
             pin.writeFile(self.io, file, self.config.key, limit) catch |err| switch (err) {
-                error.SnapshotTooLarge, error.ApplicationSnapshotUnavailable => {
-                    file.close(self.io);
-                    return null;
-                },
+                error.SnapshotTooLarge, error.ApplicationSnapshotUnavailable => return null,
                 else => return err,
             };
             try file.sync(self.io);
+            const publication = try snapshot_files.pinStaging(self.io, dir, archive_partial, file);
             const held = try self.native_policy.inspectTransfer(self.io, file);
-            try std.Io.Dir.renamePreserve(dir, archive_partial, dir, archive_name, self.io);
+            _ = try snapshot_files.moveStaging(self.io, dir, publication, dir, archive_name, .preserve);
             try fs.syncDirectoryHandlePortable(self.io, dir);
+            transferred = true;
             return held;
         }
 
