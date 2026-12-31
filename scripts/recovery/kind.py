@@ -761,11 +761,100 @@ def main(drill, *, data=False):
         print(json.dumps(report, sort_keys=True))
 
 
+def _load_report(path, digest):
+    source = PinnedInventory.load(path)
+    if digest is not None and source.sha256 != digest:
+        raise ValueError("kind report differs from approved digest")
+    return source
+
+
+def _finalize_replay(summary, pins, max_age):
+    if not current_generations(pins):
+        raise ValueError("kind report changed during verification")
+    # Rechecking file identities consumes part of the evidence lifetime.
+    _check_run(summary, max_age=max_age)
+    return summary
+
+
+def _reconcile(source, expected, *, cluster, shards):
+    report = source.document
+    qualify_report(report, expected, shards=shards)
+    _check_run(report, cluster=cluster)
+    return {
+        "audit": report["audit"],
+        "environment": "kind",
+        "started_at": report["started_at"],
+        "completed_at": report["completed_at"],
+        **{key: report[key] for key in _LITE_TIMINGS if key in report},
+        **({"cluster": report["cluster"]} if "cluster" in report else {}),
+        "binary_sha256": expected,
+        "report_sha256": source.sha256,
+        "status": "consistent",
+    }
+
+
+def qualify_suite(receipts, expected, *, cluster, shards, max_age):
+    """Reconcile all local kind drills for one independently selected candidate."""
+    expected = binary_digest(expected)
+    if (
+        not isinstance(cluster, str)
+        or not cluster
+        or type(shards) is not int
+        or shards not in (1, 3)
+        or type(max_age) is not int
+        or max_age <= 0
+        or len(receipts) != len(_DRILL_FIELDS)
+    ):
+        raise ValueError(
+            "expected one pinned receipt per kind drill, cluster, shards and maximum age"
+        )
+    results = {}
+    pins = []
+    for path, digest in receipts:
+        source = _load_report(Path(path), binary_digest(digest))
+        audit = (
+            source.document.get("audit") if isinstance(source.document, dict) else None
+        )
+        if not isinstance(audit, str) or audit not in _DRILL_FIELDS or audit in results:
+            raise ValueError("unexpected or repeated kind drill")
+        results[audit] = _reconcile(
+            source,
+            expected,
+            cluster=cluster,
+            shards=shards
+            if audit in ("kind-data-rotation", "kind-volume-recovery")
+            else None,
+        )
+        pins.extend(source.pins)
+
+    # The four files are independent inputs. Recheck the earliest observation
+    # and every input generation together after the last report has passed.
+    summary = {
+        "audit": "kind-recovery-suite",
+        "environment": "kind",
+        "cluster": cluster,
+        "shards": shards,
+        "binary_sha256": expected,
+        "started_at": min(item["started_at"] for item in results.values()),
+        "completed_at": max(item["completed_at"] for item in results.values()),
+        "drills": results,
+        "status": "consistent",
+    }
+    return _finalize_replay(summary, pins, max_age)
+
+
 def replay(argv=None):
     parser = argparse.ArgumentParser(
-        description="Reconcile a saved local kind report against its expected drill and build."
+        description="Reconcile a saved local kind report or all four pinned drills for a candidate."
     )
-    parser.add_argument("report", type=Path)
+    parser.add_argument("report", type=Path, nargs="?")
+    parser.add_argument(
+        "--receipt",
+        nargs=2,
+        action="append",
+        metavar=("PATH", "SHA256"),
+        help="Repeat once per drill for --audit kind-recovery-suite",
+    )
     parser.add_argument("--binary-sha256", required=True, type=binary_digest)
     parser.add_argument("--audit", required=True)
     parser.add_argument(
@@ -782,33 +871,32 @@ def replay(argv=None):
     parser.add_argument("--shards", type=int, choices=(1, 3))
     args = parser.parse_args(argv)
     try:
-        source = PinnedInventory.load(args.report)
-        if args.report_sha256 is not None and source.sha256 != args.report_sha256:
-            raise ValueError("kind report differs from approved digest")
-        report = source.document
-        qualify_report(report, args.binary_sha256, shards=args.shards)
-        if report["audit"] != args.audit:
-            raise ValueError("unexpected kind drill")
-        if not current_generations(source.pins):
-            raise ValueError("kind report changed during verification")
-        _check_run(report, cluster=args.cluster, max_age=args.max_age_seconds)
+        if args.audit == "kind-recovery-suite":
+            if args.report is not None or args.report_sha256 is not None:
+                raise ValueError("use --receipt for every kind drill in the suite")
+            result = qualify_suite(
+                args.receipt or [],
+                args.binary_sha256,
+                cluster=args.cluster,
+                shards=args.shards,
+                max_age=args.max_age_seconds,
+            )
+        else:
+            if args.report is None or args.receipt:
+                raise ValueError("expected one kind drill report")
+            source = _load_report(args.report, args.report_sha256)
+            result = _reconcile(
+                source,
+                args.binary_sha256,
+                cluster=args.cluster,
+                shards=args.shards,
+            )
+            if result["audit"] != args.audit:
+                raise ValueError("unexpected kind drill")
+            _finalize_replay(result, source.pins, args.max_age_seconds)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    print(
-        json.dumps(
-            {
-                "audit": args.audit,
-                "environment": "kind",
-                "started_at": report["started_at"],
-                "completed_at": report["completed_at"],
-                **{key: report[key] for key in _LITE_TIMINGS if key in report},
-                **({"cluster": report["cluster"]} if "cluster" in report else {}),
-                "binary_sha256": args.binary_sha256,
-                "report_sha256": source.sha256,
-                "status": "consistent",
-            }
-        )
-    )
+    print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":

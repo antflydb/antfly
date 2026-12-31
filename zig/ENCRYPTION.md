@@ -20532,9 +20532,9 @@ FROM debian:bookworm-slim
 COPY antfly /usr/local/bin/antfly
 DOCKER
 kind load docker-image "$image" --name "$CLUSTER"
-uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
-uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
-uv run --no-project --python 3.12 --with blake3 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
+uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" >kind-lite.json
+uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" >kind-catalog.json
+uv run --no-project --python 3.12 --with blake3 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" --shards 3 >kind-data.json
 uv run --no-project --python 3.12 --with cryptography --with blake3 python scripts/kind_encrypted_volumes.py \
   --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" --shards 3 >kind-volumes.json
 PYTHONPATH=scripts uv run --no-project --python 3.12 --with blake3 python -m recovery.kind \
@@ -20548,8 +20548,28 @@ digest and drill name. It also accepts `kind-lite-recovery`,
 drills. It rejects duplicate fields and mismatched recovery stages. A
 `consistent` result establishes internal agreement only. Preserve reports
 in a trusted location and authenticate their provenance separately. The
-verifier cannot establish freshness, independently identify a deployed
-cluster or authorize key retirement from this evidence.
+verifier cannot independently establish when the drills happened,
+identify a deployed cluster or authorize key retirement from this evidence.
+
+To check all four reports together, record each SHA-256 digest when
+the drill finishes. Keep the digests separate from the reports. For
+example, the following command requires a matching candidate, cluster
+name and shard count, with the oldest reported start in the last hour.
+
+```sh
+PYTHONPATH=scripts uv run --no-project --python 3.12 --with blake3 python -m recovery.kind \
+  --audit kind-recovery-suite --cluster "$CLUSTER" --shards 3 \
+  --binary-sha256 "$binary_sha256" --max-age-seconds 3600 \
+  --receipt kind-lite.json "$lite_sha256" \
+  --receipt kind-catalog.json "$catalog_sha256" \
+  --receipt kind-data.json "$data_sha256" \
+  --receipt kind-volumes.json "$volumes_sha256"
+```
+
+The [verifier](../scripts/recovery/kind.py) checks each raw report,
+then rechecks every file identity and the observation window before
+emitting one local result. Missing or repeated drills fail the suite.
+The time window covers the whole run, including time spent verifying it.
 
 Replay emits `report_sha256` for the exact bytes it checked. When the
 original report digest is available from a trusted record, supply it as

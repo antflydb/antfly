@@ -2508,6 +2508,148 @@ def test_restart_report_covers_rolling_inventory(audit):
         qualify_report(report, None)
 
 
+@pytest.fixture
+def kind_suite(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    from recovery import kind
+
+    class Clock:
+        @staticmethod
+        def now(zone):
+            assert zone is UTC
+            return datetime(2026, 12, 18, 10, 25, tzinfo=UTC)
+
+    monkeypatch.setattr(kind, "datetime", Clock)
+    reports = [
+        lite_report(),
+        fleet_report("kind-catalog-rotation"),
+        fleet_report("kind-data-rotation"),
+        fleet_report("kind-volume-recovery"),
+    ]
+    inputs = []
+    for i, report in enumerate(reports):
+        report.update(
+            environment="kind",
+            cluster="restore-fixture",
+            started_at=f"2026-12-18T10:2{i}:00Z",
+            completed_at=f"2026-12-18T10:2{i + 1}:00Z",
+        )
+        path = tmp_path / f"{report['audit']}.json"
+        path.write_text(json.dumps(report))
+        inputs.append((path, hashlib.sha256(path.read_bytes()).hexdigest()))
+    return inputs
+
+
+def test_kind_suite_requires_complete_pinned_local_evidence(kind_suite, capsys):
+    args = [
+        "--audit",
+        "kind-recovery-suite",
+        "--binary-sha256",
+        "ab" * 32,
+        "--cluster",
+        "restore-fixture",
+        "--max-age-seconds",
+        "300",
+        "--shards",
+        "1",
+    ]
+    for path, pin in reversed(kind_suite):
+        args.extend(["--receipt", str(path), pin])
+    replay(args)
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "consistent"
+    assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
+    assert result["started_at"] == "2026-12-18T10:20:00Z"
+    assert result["completed_at"] == "2026-12-18T10:24:00Z"
+    assert result["shards"] == 1 and result["binary_sha256"] == "ab" * 32
+    assert {k: v["report_sha256"] for k, v in result["drills"].items()} == {
+        path.stem: pin for path, pin in kind_suite
+    }
+    for changed in (
+        args[:-3],
+        [*args, *args[-3:]],
+        [*args[:-3], *args[-6:-3]],
+        [*args, "--shards", "3"],
+        [*args, "--max-age-seconds", "299"],
+        [*args, "--cluster", "other"],
+        [*args, "--binary-sha256", "ac" * 32],
+        [*args, "--report-sha256", "ab" * 32],
+        [*args, str(kind_suite[0][0])],
+        [*args[:-1], "de" * 32],
+        [*args[:-1], "bad"],
+    ):
+        with pytest.raises(SystemExit, match="2"):
+            replay(changed)
+        assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("cluster", "other-drill"),
+        ("environment", "hosted"),
+        ("binary_sha256", "ac" * 32),
+        ("status", "pending"),
+        ("writes", 0),
+    ],
+)
+def test_kind_suite_reconciles_each_drill_before_publication(kind_suite, field, value):
+    from recovery import kind
+
+    path, _ = kind_suite[-1]
+    report = json.loads(path.read_bytes())
+    report[field] = value
+    path.write_text(json.dumps(report))
+    kind_suite[-1] = (path, hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError):
+        kind.qualify_suite(
+            kind_suite, "ab" * 32, cluster="restore-fixture", shards=1, max_age=300
+        )
+
+
+def test_kind_suite_checks_age_after_rechecking_file_identities(
+    kind_suite, monkeypatch
+):
+    from datetime import timedelta
+    from recovery import kind
+
+    def expire(pins):
+        assert len(pins) >= 4
+        before = kind.datetime.now
+
+        class LateClock:
+            @staticmethod
+            def now(zone):
+                return before(zone) + timedelta(seconds=1)
+
+        monkeypatch.setattr(kind, "datetime", LateClock)
+        return True
+
+    monkeypatch.setattr(kind, "current_generations", expire)
+    with pytest.raises(ValueError, match="time interval"):
+        kind.qualify_suite(
+            kind_suite, "ab" * 32, cluster="restore-fixture", shards=1, max_age=300
+        )
+
+
+def test_kind_suite_rechecks_first_input_after_last_receipt(kind_suite, monkeypatch):
+    from recovery import kind
+
+    first, last = kind_suite[0][0], kind_suite[-1][0]
+    original = kind.PinnedInventory.load
+
+    def load(path):
+        if path == last:
+            first.write_bytes(first.read_bytes() + b"\\n")
+        return original(path)
+
+    monkeypatch.setattr(kind.PinnedInventory, "load", staticmethod(load))
+    with pytest.raises(ValueError, match="changed during verification"):
+        kind.qualify_suite(
+            kind_suite, "ab" * 32, cluster="restore-fixture", shards=1, max_age=300
+        )
+
+
 def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys):
     report = dict(
         fleet_report(),
