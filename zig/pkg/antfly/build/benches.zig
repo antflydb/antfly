@@ -174,7 +174,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const native_bench_options = makeRootBuildOptions(b, false, false, true, false, false);
     const split_bench_root_mod = makeStorageBenchModule(b, split_bench_root, optimize, native_bench_options, antfly_imports);
     split_bench_root_mod.addImport("antfly_schema_openapi", antfly_imports.schema_openapi);
-    split_bench_root_mod.addImport("antfly-json", antfly_imports.json);
     split_bench_root_mod.addImport("antfly_regex", antfly_imports.regex);
     const split_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/split_bench.zig"),
@@ -1250,6 +1249,8 @@ fn makeStorageBenchModule(
     const module = makeStorageModule(b, root, imports.platform_target, optimize, options, imports.platform, imports.hash);
     imports.configureRuntimeContracts(module);
     module.addImport("antfly_credentials", imports.credentials);
+    // WAL recovery can load a keyring through the shared storage sources.
+    module.addImport("antfly-json", imports.json);
     imports.storage_boundary.configureSources(module, false, false);
     module.addImport("bloom", imports.bloom);
     return module;
