@@ -214743,6 +214743,20 @@ test "storage.db snapshot admission orders document truncate cancellation and du
     try testTimelineTruncateRollback(.abort_transition);
 }
 
+// The real ordered driver redelivers the same entry when the nonblocking
+// writer cannot publish a rejection. Surface every terminal decision as-is.
+fn deliverTruncateForTest(db: *DB, request: types.BatchRequest, position: OrderedApplyReceipt, lineage: [16]u8) !void {
+    const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+    while (true) {
+        db.applyOrderedTimelineTopology(request, position, lineage, true) catch |err| {
+            if (err != error.RaftApplyWriterUnavailable or platform_time.monotonicNs() >= deadline) return err;
+            sleepNs(std.time.ns_per_ms);
+            continue;
+        };
+        return;
+    }
+}
+
 fn testTimelineTruncateRollback(action: @FieldType(@import("relational/integrity/topology_contract.zig").Command, "action")) !void {
     const a = std.testing.allocator;
     const handoff = @import("empty_generation_handoff.zig");
@@ -214757,6 +214771,7 @@ fn testTimelineTruncateRollback(action: @FieldType(@import("relational/integrity
         .start_index_workers = false,
     };
     const lineage: [16]u8 = @splat(1);
+    const rejected: OrderedApplyReceipt = .{ .term = 1, .index = 6 };
     const sealed: OrderedApplyReceipt = .{ .term = 1, .index = 7 };
     const recovered = blk: {
         var db = try DB.open(a, directory.path(), options);
@@ -214780,11 +214795,11 @@ fn testTimelineTruncateRollback(action: @FieldType(@import("relational/integrity
             .graph_config_digest = (try db.core.index_manager.graphRetirementConfigDigest(a)).?,
         };
         const begin: types.BatchRequest = .{ .relational_topology = .{ .fence = fence, .action = .begin, .generation_handoff = intent, .graph_retirement = graph } };
-        try db.applyOrderedTimelineTopology(begin, .{ .term = 1, .index = 2 }, lineage, true);
+        try deliverTruncateForTest(&db, begin, .{ .term = 1, .index = 2 }, lineage);
         try std.testing.expect(!db.core.index_manager.graphRetirementAdmissionOpen());
         const canceled: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
-        try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = fence, .action = action } }, canceled, lineage, true);
-        try std.testing.expectError(error.IntegrityTopologyCompleted, db.applyOrderedTimelineTopology(begin, .{ .term = 1, .index = 4 }, lineage, true));
+        try deliverTruncateForTest(&db, .{ .relational_topology = .{ .fence = fence, .action = action } }, canceled, lineage);
+        try std.testing.expectError(error.IntegrityTopologyCompleted, deliverTruncateForTest(&db, begin, .{ .term = 1, .index = 4 }, lineage));
         try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
         try std.testing.expect(db.core.index_manager.graphRetirementAdmissionOpen());
         var expected = baseline.progress;
@@ -214795,7 +214810,7 @@ fn testTimelineTruncateRollback(action: @FieldType(@import("relational/integrity
         fence.attempt += 1;
         std.mem.writeInt(u64, intent.plan_id[8..16], fence.attempt, .little);
         const started: OrderedApplyReceipt = .{ .term = 1, .index = 5 };
-        try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = fence, .action = .begin, .generation_handoff = intent } }, started, lineage, true);
+        try deliverTruncateForTest(&db, .{ .relational_topology = .{ .fence = fence, .action = .begin, .generation_handoff = intent } }, started, lineage);
         const seal: contract.GenerationHandoffSeal = preview: {
             // The handoff summary iterates the full admission prefix.
             var read = try db.core.store.beginReadTxn();
@@ -214808,18 +214823,36 @@ fn testTimelineTruncateRollback(action: @FieldType(@import("relational/integrity
         const request: types.BatchRequest = .{ .relational_topology = .{ .fence = fence, .action = .seal_generation_handoff, .generation_handoff_seal = seal } };
         var wrong = request;
         wrong.relational_topology.?.generation_handoff_seal.?.plan_digest[0] ^= 1;
-        expected.position = .{ .term = 1, .index = 6 };
-        try std.testing.expectError(error.IntegrityTopologyChanged, db.applyOrderedTimelineTopology(wrong, expected.position, lineage, true));
+        {
+            // Hold the primary gate at the no-effect publication boundary.
+            // An unrecorded denial must leave the slot open for redelivery.
+            const gate = db.core.store.runtime_store.write_gate orelse return error.MissingWriteGate;
+            try std.testing.expect(gate.tryLock());
+            defer gate.unlock();
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.recordTimelineRejectionWithAdmission(rejected, lineage, .topology_changed, .{}));
+        }
+        expected.position = started;
         try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
-        try db.applyOrderedTimelineTopology(request, sealed, lineage, true);
-        try db.applyOrderedTimelineTopology(request, sealed, lineage, true);
+        try std.testing.expect(try db.timelineRejection(rejected, lineage) == null);
+        for (0..2) |_| try std.testing.expectError(error.IntegrityTopologyChanged, deliverTruncateForTest(&db, wrong, rejected, lineage));
+        expected.position = rejected;
+        try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
+        {
+            var read = try db.core.store.beginProbeTxn();
+            defer read.abort();
+            try std.testing.expectEqualDeep(intent, (try handoff.loadIntent(&read)).?.intent);
+            try std.testing.expect(try handoff.loadSeal(&read) == null);
+        }
+        for (0..2) |_| try deliverTruncateForTest(&db, request, sealed, lineage);
         expected.position = sealed;
         break :blk .{ .fence = fence, .seal = seal, .bounds = bounds, .progress = expected };
     };
     var db = try DB.open(a, directory.path(), options);
     defer db.close();
+    try std.testing.expectEqual(apply_receipts.visibility.Rejection.topology_changed, (try db.timelineRejection(rejected, lineage)).?);
     const late: OrderedApplyReceipt = .{ .term = 2, .index = 8 };
-    try std.testing.expectError(error.GenerationHandoffSealed, db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = recovered.fence, .action = action } }, late, lineage, true));
+    const rollback: types.BatchRequest = .{ .relational_topology = .{ .fence = recovered.fence, .action = action } };
+    for (0..2) |_| try std.testing.expectError(error.GenerationHandoffSealed, deliverTruncateForTest(&db, rollback, late, lineage));
     var refused = recovered.progress;
     refused.position = late;
     try std.testing.expectEqualDeep(refused, (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress);
