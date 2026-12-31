@@ -10150,6 +10150,82 @@ test "managed replacement control reports idle successor progress only after dur
     try t.expectEqual(@as(u64, 2), reopened.durableCompletedAppliedIndex());
 }
 
+test "managed replacement control schedules one checkpoint round, retries queue pressure and drains on close" {
+    const t = std.testing;
+    const Lane = struct {
+        pending: ?backend_runtime_mod.Job = null,
+        refuse: bool = true,
+        submissions: usize = 0,
+        releases: usize = 0,
+
+        fn submit(ptr: *anyopaque, job: backend_runtime_mod.Job) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.submissions += 1;
+            if (self.refuse) return error.ConcurrencyUnavailable;
+            try t.expect(self.pending == null);
+            try t.expectEqual(.maintenance, job.class);
+            try t.expect(job.owner_id != 0);
+            self.pending = job;
+        }
+
+        fn drain(ptr: *anyopaque, owner: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const job = self.pending orelse return;
+            std.debug.assert(owner == job.owner_id);
+            self.pending = null;
+            // The queue can close before running a job.
+            job.deinit(job.ptr);
+            self.releases += 1;
+        }
+
+        fn poll(_: *anyopaque, _: usize) !usize {
+            return 0;
+        }
+    };
+
+    var runtime = try backend_runtime_mod.BackendRuntime.init(t.allocator, .{ .backend = .manual, .borrowed_io = .{ .general = t.io } });
+    defer runtime.deinit();
+    const original = runtime.durable_jobs;
+    defer runtime.durable_jobs = original;
+    var lane = Lane{};
+    var server: DataServer = .{
+        .alloc = t.allocator,
+        .backend_runtime = &runtime,
+        .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(t.allocator),
+        .read_source = antfly.public_api.ProvisionedTableReadSource.init("unused-checkpoint-round", antfly.public_api.table_catalog.emptyCatalogSource(), antfly.raft.read_gate.alreadyReadSafeBarrier()),
+        .write_source = antfly.public_api.ProvisionedTableWriteSource.init("unused-checkpoint-round", antfly.public_api.table_catalog.emptyCatalogSource()),
+        .status_source = undefined,
+        .api_server_cfg = .{},
+        .query_async_limit = .nothing,
+        .listener_cfg = undefined,
+    };
+    defer server.deinit();
+
+    // Keep deterministic/manual runtimes synchronous.
+    try server.scheduleManagedCheckpointRound();
+    try t.expect(!server.managed_checkpoint_running.load(.acquire));
+    runtime.durable_jobs = .{ .ptr = &lane, .vtable = &.{ .submit = Lane.submit, .drain_owner = Lane.drain, .close_owner = Lane.drain, .poll = Lane.poll } };
+    try t.expectError(error.ConcurrencyUnavailable, server.scheduleManagedCheckpointRound());
+    try t.expect(!server.managed_checkpoint_running.load(.acquire));
+    lane.refuse = false;
+    try server.scheduleManagedCheckpointRound();
+    try server.scheduleManagedCheckpointRound();
+    try t.expectEqual(2, lane.submissions);
+    try t.expect(server.managed_checkpoint_running.load(.acquire));
+    const queued = lane.pending.?;
+    try t.expectEqual(server.background_jobs_owner_id, queued.owner_id);
+    try queued.run(queued.ptr);
+    Lane.drain(&lane, queued.owner_id);
+    try t.expect(!server.managed_checkpoint_running.load(.acquire));
+
+    try server.scheduleManagedCheckpointRound();
+    server.stopDataServerBackgroundJobs();
+    try t.expectEqual(2, lane.releases);
+    try t.expect(!server.managed_checkpoint_running.load(.acquire));
+    try server.scheduleManagedCheckpointRound();
+    try t.expectEqual(3, lane.submissions);
+}
+
 test "managed replacement control excludes concurrent original owners and permits release on cold restart" {
     const t = std.testing;
     var server: DataServer = undefined;
@@ -11987,6 +12063,7 @@ pub const DataServer = struct {
     native_primary_next_at_ns: u64 = 0,
     checkpoint_read_issuer: ?CheckpointReadCapability.Issuer = null,
     managed_file_running: std.atomic.Value(bool) = .init(false),
+    managed_checkpoint_running: std.atomic.Value(bool) = .init(false),
     // One admin action at a time. Raft progress and peer callbacks use
     // their own locks and continue while the owner streams files.
     checkpoint_owner_mutex: std.Io.Mutex = .init,
@@ -19788,6 +19865,82 @@ pub const DataServer = struct {
     const checkpoint_artifact = @import("managed_checkpoint_artifact.zig");
     const CohortScratch = checkpoint_artifact.Scratch;
 
+    // A cold donor can start exporting its checkpoint in the same turn
+    // that it wins an election. Never keep the store heartbeat behind
+    // that export. Preserve the order of provisioning, checkpoint I/O
+    // and activation, with at most one round queued or executing.
+    fn scheduleManagedStorageRound(self: *DataServer) !void {
+        if (self.background_jobs_shutdown.load(.acquire) or self.managed_checkpoint_running.load(.acquire)) return;
+        self.runManagedFileRound() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged => {},
+            else => warnError("managed file work discovery deferred", err),
+        };
+        const ranges = self.managed_raft_ranges orelse return;
+        if (self.data_raft == null or (self.managed_range_keys == null and self.checkpoint_read_issuer == null)) return;
+        {
+            if (!ranges.mutex.tryLock()) return;
+            defer ranges.mutex.unlock(ranges.io);
+            if (ranges.mounts.count() == 0) return;
+        }
+        try self.scheduleManagedCheckpointRound();
+    }
+
+    fn scheduleManagedCheckpointRound(self: *DataServer) !void {
+        if (self.background_jobs_shutdown.load(.acquire) or self.managed_checkpoint_running.swap(true, .acq_rel)) return;
+        errdefer self.managed_checkpoint_running.store(false, .release);
+        if (self.backend_runtime) |runtime| {
+            if (!runtime.durable_jobs.executesInline()) {
+                // Use the owner drained before retiring any mount, key
+                // registry or transport. Take no pins until the job runs.
+                return runtime.durable_jobs.submit(.{
+                    .owner_id = try self.dataServerBackgroundOwnerId(runtime),
+                    .class = .maintenance,
+                    .operation = "managedCheckpointRound",
+                    .ptr = self,
+                    .run = runManagedCheckpointRound,
+                    .deinit = finishManagedCheckpointRound,
+                });
+            }
+        }
+        // Manual runtimes drive this same sequence synchronously.
+        defer finishManagedCheckpointRound(self);
+        try runManagedCheckpointRound(self);
+    }
+
+    fn finishManagedCheckpointRound(ptr: *anyopaque) void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        self.managed_checkpoint_running.store(false, .release);
+    }
+
+    fn runManagedCheckpointRound(ptr: *anyopaque) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        self.runManagedCheckpointDonor() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SourceFileChanged => {},
+            else => warnError("managed checkpoint publication deferred", err),
+        };
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        self.runManagedCheckpointRecipient() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SnapshotAdmissionBackpressure => {},
+            else => warnError("managed checkpoint preparation deferred", err),
+        };
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        self.runManagedCheckpointActivation() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable => {},
+            else => warnError("managed checkpoint activation deferred", err),
+        };
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        self.runManagedCheckpointProofRollout() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated => {},
+            else => warnError("managed checkpoint proof rollout deferred", err),
+        };
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        self.runManagedCheckpointCompaction() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SourceFileChanged, error.ManagedSnapshotPeerRejected, error.SnapshotTransferProtocolUpgradeRequired, error.ReplicaPersistenceBusy => {},
+            else => warnError("managed checkpoint compaction deferred", err),
+        };
+    }
+
     fn runManagedCheckpointDonor(self: *DataServer) !void {
         const ranges = self.managed_raft_ranges orelse return;
         const keys = self.managed_range_keys orelse return;
@@ -25680,29 +25833,9 @@ pub const DataServer = struct {
             error.Canceled, error.Cancelled, error.UnsupportedOperation, error.ReadUnavailable, error.MetadataUnavailable, error.NotLeader => {},
             else => warnError("native primary discovery deferred", err),
         };
-        self.runManagedFileRound() catch |err| switch (err) {
-            error.Canceled, error.Cancelled, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged => {},
-            else => warnError("managed file work discovery deferred", err),
-        };
-        self.runManagedCheckpointDonor() catch |err| switch (err) {
-            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SourceFileChanged => {},
-            else => warnError("managed checkpoint publication deferred", err),
-        };
-        self.runManagedCheckpointRecipient() catch |err| switch (err) {
-            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SnapshotAdmissionBackpressure => {},
-            else => warnError("managed checkpoint preparation deferred", err),
-        };
-        self.runManagedCheckpointActivation() catch |err| switch (err) {
-            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable => {},
-            else => warnError("managed checkpoint activation deferred", err),
-        };
-        self.runManagedCheckpointProofRollout() catch |err| switch (err) {
-            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated => {},
-            else => warnError("managed checkpoint proof rollout deferred", err),
-        };
-        self.runManagedCheckpointCompaction() catch |err| switch (err) {
-            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SourceFileChanged, error.ManagedSnapshotPeerRejected, error.SnapshotTransferProtocolUpgradeRequired, error.ReplicaPersistenceBusy => {},
-            else => warnError("managed checkpoint compaction deferred", err),
+        self.scheduleManagedStorageRound() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.BackgroundOwnerClosing => {},
+            else => warnError("managed checkpoint scheduling deferred", err),
         };
         self.maintainHotStandbyTerminalReclamation(now_ns);
         if (self.hotStandbyStandbyReplicationRetryDue(now_ns)) {
