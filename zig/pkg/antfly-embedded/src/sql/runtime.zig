@@ -1412,10 +1412,18 @@ pub const Context = struct {
             // it through the same typed access path as a joined scan.
             if (!conditions_out.complete and !conditions_out.empty and predicate != null) {
                 try self.bindManagedConjuncts(table_def, &conditions_out, .where_clause);
-            } else if (predicate == null and self.binding.relation == null and self.binding.aggregate != null) {
-                // A shared condition can narrow the physical scan. Keep
-                // every FILTER and CASE intact for fallback pages.
-                try self.bindManagedConjuncts(table_def, &conditions_out, .aggregate_filter);
+            } else if (!conditions_out.empty and self.binding.relation == null) {
+                // A common FILTER may narrow a scan only when WHERE is
+                // already a complete public restriction. A residual can
+                // need private values, raise errors or have effects even on
+                // rows that contribute to no reducer. Keep both SQL programs.
+                if (self.binding.aggregate) |bound| {
+                    const covered = if (bound.input.predicate) |*where|
+                        predicate != null and conditions_out.complete and !where.externalEffects()
+                    else
+                        predicate == null;
+                    if (covered) try self.bindManagedConjuncts(table_def, &conditions_out, .aggregate_filter);
+                }
             }
             // Intersect point and range restrictions before requesting a
             // shard grant. Binding and column authorization already ran.
@@ -1474,7 +1482,7 @@ pub const Context = struct {
             // This optimization only accepts a total public condition.
             // Private, expression-only and partially represented filters
             // stay entirely in SQL. Never infer an interval from a filter.
-            if (!facts.complete_public_conditions or facts.primary_interval or facts.conditions.len > 256) return;
+            if (!facts.complete_public_conditions or facts.primary_interval or facts.conditions.len > 256 -| output.terms.items.len) return;
             for (facts.conditions) |condition| if ((try table.column(condition.column)).read_type_guard) return;
         }
         // Use exactly the endpoints and conditions proven by the typed
@@ -1489,7 +1497,10 @@ pub const Context = struct {
             }
             output.terms.clearRetainingCapacity();
         }
-        const existing = output.terms.items.len;
+        // AST and scalar copies of WHERE share their operands. An
+        // aggregate filter has its own parameters, even for the same
+        // column and comparison, and must intersect the existing terms.
+        const existing = if (source == .where_clause) output.terms.items.len else 0;
         additional: for (facts.conditions) |condition| {
             if (output.terms.items.len >= 256) break;
             const column = try table.column(condition.column);
@@ -7977,6 +7988,7 @@ test "SQL managed direct candidates require a common public filter on every glob
     const t = std.testing;
     const Fixture = struct {
         expected: ?i64,
+        restriction: ?struct { op: catalog.Condition.Op, value: i64 } = null,
         scanned: bool = false,
         fn resolve(_: *anyopaque, _: std.mem.Allocator, name: ast.Name, _: catalog.Action) !catalog.Table {
             return .{
@@ -7996,12 +8008,20 @@ test "SQL managed direct candidates require a common public filter on every glob
         fn scan(raw: *anyopaque, a: std.mem.Allocator, _: catalog.Table, request: catalog.Scan) !catalog.Page {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.scanned = true;
+            var terms = request.conditions;
+            if (self.restriction) |restriction| {
+                try t.expect(terms.len != 0);
+                try t.expectEqualStrings("visits", terms[0].column);
+                try t.expectEqual(restriction.op, terms[0].op);
+                try t.expectEqual(restriction.value, terms[0].value.integer);
+                terms = terms[1..];
+            }
             if (self.expected) |expected| {
-                try t.expectEqual(1, request.conditions.len);
-                try t.expectEqualStrings("visits", request.conditions[0].column);
-                try t.expectEqual(.eq, request.conditions[0].op);
-                try t.expectEqual(expected, request.conditions[0].value.integer);
-            } else try t.expectEqual(0, request.conditions.len);
+                try t.expectEqual(1, terms.len);
+                try t.expectEqualStrings("visits", terms[0].column);
+                try t.expectEqual(.eq, terms[0].op);
+                try t.expectEqual(expected, terms[0].value.integer);
+            } else try t.expectEqual(0, terms.len);
             // A fallback scan may return both rows. The FILTER residual
             // must decide each input even when the hint was admitted.
             const rows = try a.alloc(catalog.Row, 2);
@@ -8034,6 +8054,23 @@ test "SQL managed direct candidates require a common public filter on every glob
     for ([_]i64{ 3, 5, 9 }, [_]?[]const u8{ "7", "13", null }) |value_, total| {
         var fixture: Fixture = .{ .expected = value_ };
         try fixture.run(shared, &.{.{ .integer = value_ }}, &.{&.{ if (total == null) "0" else "1", total }});
+    }
+    {
+        var fixture: Fixture = .{ .expected = 3, .restriction = .{ .op = .gte, .value = 2 } };
+        try fixture.run(shared ++ " WHERE visits >= $2", &.{ .{ .integer = 3 }, .{ .integer = 2 } }, &.{&.{ "1", "7" }});
+    }
+    {
+        // The two equalities bind independent parameters. Neither can
+        // replace the other, even if the current values happen to match.
+        for ([_]i64{ 3, 5 }) |value_| {
+            var fixture: Fixture = .{ .expected = 3, .restriction = .{ .op = .eq, .value = value_ } };
+            const total: ?[]const u8 = if (value_ == 3) "7" else null;
+            try fixture.run(shared ++ " WHERE visits = $2", &.{ .{ .integer = 3 }, .{ .integer = value_ } }, &.{&.{ if (total == null) "0" else "1", total }});
+        }
+    }
+    {
+        var fixture: Fixture = .{ .expected = null, .restriction = .{ .op = .gte, .value = 2 } };
+        try fixture.run(shared ++ " WHERE visits >= 2 AND amount > 0", &.{.{ .integer = 3 }}, &.{&.{ "1", "7" }});
     }
     for ([_][]const u8{
         "SELECT count(CASE WHEN visits=$1 THEN amount END),sum(CASE WHEN visits=$1 THEN amount ELSE NULL END) FROM reports",

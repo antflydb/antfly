@@ -51,6 +51,14 @@ def test_global_filter_and_cardinality_have_independent_open_counts(rows, matche
     assert conditional.parameters == (3,) and conditional.opened == matched
     assert conditional.expected == filtered.expected
     assert conditional.sql.count("CASE WHEN visits=$1") == 2
+    intersection = cases["aggregate_intersection"]
+    assert intersection.expected == filtered.expected
+    assert intersection.parameters == (3, 2) and intersection.opened == matched
+    assert intersection.sql.endswith("WHERE visits >= $2")
+    disjoint = cases["aggregate_disjoint"]
+    assert disjoint.parameters == (3, 5)
+    assert disjoint.opened == 0 and disjoint.expected == [["0"]]
+    assert disjoint.sql.endswith("WHERE visits=$2")
     miss = cases["aggregate_miss"]
     assert miss.parameters == (128,) and miss.expected == [["0"]] and miss.opened == 0
     shared = cases["shared_count"]

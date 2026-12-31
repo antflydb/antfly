@@ -77,12 +77,13 @@ pub const Bound = struct {
     /// A global reduction may omit rows that cannot contribute to *any*
     /// reducer. Grouped reductions still need those rows to create groups.
     /// Compare bound programs (including parameter identity). The owner
-    /// must independently prove it can evaluate the whole predicate.
+    /// must independently prove it can evaluate the whole predicate and
+    /// can apply it alongside any WHERE condition before opening values.
     /// The returned view borrows the bound statement. Do not deinit it.
     pub fn commonInputFilter(self: *const Bound) ?scalar.Program {
         if (self.group_count != 0 or self.filters.len == 0 or
             self.filters.len != self.specs.len or self.inputs.len != self.specs.len or
-            self.input.predicate != null or self.ordered.len != 0 or self.collections.len != 0) return null;
+            self.ordered.len != 0 or self.collections.len != 0) return null;
         var shared: ?scalar.Program = null;
         for (self.filters, 0..) |slot, i| {
             const guard = if (slot) |index|

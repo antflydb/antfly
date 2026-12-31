@@ -133,6 +133,24 @@ def cases(count, width):
         (3,),
     )
     yield Case(
+        "aggregate_intersection",
+        "SELECT count(notes) FILTER (WHERE visits=$1), "
+        "sum(octet_length(notes)) FILTER (WHERE visits=$1) FROM reports "
+        "WHERE visits >= $2",
+        [[str(len(matches)), str(len(matches) * width)]],
+        len(matches),
+        (3, 2),
+    )
+    # The public equalities name the same input with different parameters.
+    # Both can match independently, but no row can contribute to the count.
+    yield Case(
+        "aggregate_disjoint",
+        "SELECT count(notes) FILTER (WHERE visits=$1) FROM reports WHERE visits=$2",
+        [["0"]],
+        0,
+        (3, 5),
+    )
+    yield Case(
         "aggregate_miss",
         "SELECT count(notes) FILTER (WHERE visits=$1) FROM reports",
         [["0"]],
