@@ -1037,6 +1037,32 @@ const Builder = struct {
         return self.field(alias, output_name);
     }
 
+    /// A set's comparison keys, grouped rows and pagination can change
+    /// existence. Let the normal child binder keep that complete domain,
+    /// then ask for one marker rather than forwarding any of its values.
+    /// The hidden left input gives the parent one Boolean even when the
+    /// child returns no rows. A guarded expression only opens it on demand.
+    fn existsProducer(self: *Builder, original: *const ast.Select, demand: ?*const ast.Scalar) !*const ast.Scalar {
+        const alias = try self.quantifiedAlias("$exists_demand");
+        const probe = try self.alloc.create(ast.Select);
+        probe.* = .{
+            .source = try self.relation(.{ .derived = .{ .query = original, .alias = "$exists_source" } }),
+            .columns = try self.alloc.dupe(ast.Projection, &.{.{
+                .alias = "$present",
+                .expression = try self.scalar(.{ .literal = .{ .boolean = true } }),
+            }}),
+            .limit = .{ .integer = 1 },
+        };
+        self.source = try self.relation(.{ .join = .{
+            .kind = .left,
+            .left = self.source,
+            .right = try self.relation(.{ .derived = .{ .query = probe, .alias = alias, .hidden = true, .lateral = true } }),
+            .single_row = true,
+            .demand = demand,
+        } });
+        return self.testValue(.is_true, try self.field(alias, "$present"));
+    }
+
     fn scalarBoundary(query: ast.Select) bool {
         return query.set_operation != null or query.ctes.len != 0 or query.order_by.len != 0 or query.limit != null or query.offset != null or query.group_by.len != 0 or query.having != null or @import("window_binding.zig").accepts(query);
     }
@@ -1138,6 +1164,11 @@ const Builder = struct {
         if (input.* == .call and input.call.subquery != null) {
             if (std.mem.eql(u8, input.call.name, "$array_subquery")) return error.UnsupportedSqlShape;
             if (std.mem.eql(u8, input.call.name, "$row_scalar")) return self.rowProducer(input, demand);
+            if (std.mem.eql(u8, input.call.name, "$exists")) {
+                const query = input.call.subquery.?;
+                if (scalarBoundary(query.*) or query.count_all or @import("aggregate_binding.zig").accepts(query.*))
+                    return self.existsProducer(query, demand);
+            }
             if (std.mem.eql(u8, input.call.name, "$scalar") and (demand != null or try self.scalarNeedsApply(input.call.subquery.?.*)))
                 return self.scalarProducer(input.call.subquery.?, demand);
             return if (demand != null) self.produce(input, demand) else self.subquery(input);

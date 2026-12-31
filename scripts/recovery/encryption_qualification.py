@@ -141,6 +141,7 @@ AUTHORIZATION_TESTS = (
     "SQL relation access authorizes each alias before projecting live managed fields",
     "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages",
     "SQL derived demand keeps set output separate from correlated lexical inputs",
+    "SQL derived demand preserves existence after set comparisons grouping and paging",
     "protected owner-local statement pins reject retained read owner disconnect during page encoding",
     "retained read owner checks lease through graph and cursor reply encoding",
     "SQL relation access keeps only live ordered projections and every private sort input",

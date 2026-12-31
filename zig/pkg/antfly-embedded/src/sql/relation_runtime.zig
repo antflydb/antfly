@@ -981,6 +981,21 @@ test "SQL derived demand keeps set output separate from correlated lexical input
     });
 }
 
+test "SQL derived demand preserves existence after set comparisons grouping and paging" {
+    try checkDerivedResults(&.{
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT v FROM (VALUES (1),(2)) s(v) INTERSECT SELECT r.k) ORDER BY k", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE NOT EXISTS (SELECT r.k EXCEPT SELECT v FROM (VALUES (1),(2)) s(v)) ORDER BY k", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT v FROM (VALUES (1),(2)) s(v) UNION ALL SELECT r.k) ORDER BY k", .expected = &.{ 1, 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT count(*) FROM (VALUES (1)) s(v) WHERE v=r.k) ORDER BY k", .expected = &.{ 1, 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT count(*) FROM (VALUES (1),(1),(2)) s(v) WHERE v=r.k HAVING count(*)>1)", .expected = &.{1} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT v FROM (VALUES (1),(1),(2)) s(v) WHERE v=r.k ORDER BY v LIMIT 1 OFFSET 1)", .expected = &.{1} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (WITH q(v) AS (VALUES (1),(3)) SELECT v FROM q WHERE v=r.k) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT 1 LIMIT 0)", .expected = &.{} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE CASE WHEN k=1 THEN true ELSE EXISTS (SELECT v FROM (VALUES (1),(3)) s(v) WHERE v=r.k LIMIT 1) END ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT 1/(v-v) FROM (VALUES (1),(2)) s(v) WHERE v=r.k LIMIT 1) ORDER BY k", .expected = &.{ 1, 2 } },
+    });
+}
+
 test "SQL set operations preserve multiplicities precedence and output ordering" {
     const runtime = @import("runtime.zig");
     const compiler = @import("compiler.zig");

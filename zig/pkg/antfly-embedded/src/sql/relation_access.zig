@@ -1129,6 +1129,9 @@ test "SQL relation access authorizes each alias before projecting live managed f
         // Explicit outer values keep their original grant across the Apply.
         .{ .sql = "SELECT r.visits FROM reports r WHERE r.visits IN (SELECT balance FROM reports UNION ALL SELECT 1)", .grants = &.{ 0, 2 } },
         .{ .sql = "SELECT r.visits FROM reports r WHERE r.visits IN (SELECT visits FROM reports EXCEPT SELECT r.balance)", .grants = &.{ 2, 0 } },
+        .{ .sql = "SELECT r.visits FROM reports r WHERE EXISTS (SELECT balance FROM reports INTERSECT SELECT r.visits)", .grants = &.{ 0, 2 } },
+        .{ .sql = "SELECT r.visits FROM reports r WHERE NOT EXISTS (SELECT visits FROM reports WHERE balance=r.visits ORDER BY visits LIMIT 1 OFFSET 1)", .grants = &.{ 0, 2 } },
+        .{ .sql = "SELECT r.visits FROM reports r WHERE EXISTS (SELECT count(*) FROM reports WHERE visits=r.visits HAVING max(balance)>1)", .grants = &.{ 0, 2 } },
         .{ .sql = "SELECT CASE WHEN visits>0 THEN (SELECT max(balance) FROM reports) ELSE 0 END FROM reports", .grants = &.{ 0, 2 } },
     }) |case| {
         errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
