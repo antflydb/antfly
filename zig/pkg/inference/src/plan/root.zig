@@ -334,6 +334,18 @@ fn runCached(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *
     return runCachedFramed(allocator, backend, cache, plan_key, regions, Forward, context, Finish, true, false);
 }
 
+/// The options `runDetached(.hidden)` runs a converted architecture's
+/// forward with, for callers that pass options themselves
+/// (`runDetachedReplayable`).
+pub fn convertedOptionsFor(backend: *const ops.ComputeBackend) Options {
+    var options = optionsFor(backend);
+    options.regions = .hidden;
+    options.parallel_row_kernels = false;
+    options.share_entry_outcomes = true;
+    options.rewrites = rewrites.forConverted(backend);
+    return options;
+}
+
 fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, cache: *Cache, plan_key: u64, regions: compute.RegionPolicy, comptime Forward: type, context: anytype, comptime Finish: type, frames: bool, streamed: bool) !?@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
     _ = allocator;
     var options = optionsFor(&backend);

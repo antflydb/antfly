@@ -8653,7 +8653,11 @@ fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator:
     const key = plan_mod.key("whisper-encoder", &[_]usize{ @intCast(shape[0]), @intCast(shape[1]), @intCast(shape[2]) });
     const forward = Forward{ .allocator = allocator, .config = config, .features = features, .positions = positions, .shape = shape };
     const replay_inputs = [2]ops.CT{ features, positions orelse features };
-    var options = plan_mod.optionsFor(cb);
+    // The options `runDetached(.hidden)` gives a converted architecture:
+    // regions hidden, so the backend's rewrites fuse the forward (Metal's
+    // planned encoder is 52 against 189 ms on small without them), and the
+    // eager forward's row kernels.
+    var options = plan_mod.convertedOptionsFor(cb);
     // The features are a new tensor each request: named by first use.
     options.adopt_foreign = true;
     options.foreign_by_order = true;
