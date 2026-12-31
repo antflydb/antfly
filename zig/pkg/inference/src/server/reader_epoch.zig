@@ -198,8 +198,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         host_recurrent_bytes_total: usize = 0,
         vision_broker: executor_microbatch.Broker,
         prefill_broker: executor_microbatch.Broker,
-        vision_seal_mutex: std.Io.Mutex = .init,
-        prefill_seal_mutex: std.Io.Mutex = .init,
         prefill_await_groups: usize = 0,
         retirement_capacity_retries: std.atomic.Value(usize) = .init(0),
         prefill_await_events: bool = false,
@@ -232,7 +230,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             physical_rows_limit: usize,
             epoch_page_limit: usize = 64,
             packed_host_plan: ?@import("../execution/packed_host_loan.zig").PagePlan = null,
-            cuda_batch_enabled: bool = false,
             decoder_peak: usize = 0,
             decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
             cuda_vision_group: ?qwen3vl_projector.ResidentBatchGeometry = null,
@@ -522,16 +519,14 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.bank_coverage = coverage;
             if (bank != null) ctx.bank_charge_bytes = factory.bank_charge_bytes;
             ctx.kv_dtype = factory.kv_dtype;
-            if (factory.features.vision_late_seal) ctx.vision_broker.execution_mutex = &ctx.vision_seal_mutex;
-            if (factory.features.prefill_late_seal) ctx.prefill_broker.execution_mutex = &ctx.prefill_seal_mutex;
             ctx.coordinator.setPolicy(factory.node.lightOnOcrPolicy(factory.physical_rows_limit));
             if (factory.features.packed_mixed) {
                 ctx.coordinator.policy.max_step_prefill_items = factory.features.packed_prefill_items;
                 ctx.coordinator.policy.max_step_query_tokens = @import("../execution/decoder_routes.zig").max_positioned_prefill_rows;
             }
             ctx.execution_gate_wait_ns = if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_DISABLE_GATE_PARK")) 0 else @as(u64, @min(ctx.coordinator.policy.contention_wait_us, 1000)) * std.time.ns_per_us;
-            ctx.phase_wait_ns = if ((factory.cuda_batch_enabled and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHASE_PARK")) or metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_PHASE_PARK")) ctx.execution_gate_wait_ns else 0;
-            ctx.phase_fair = (factory.cuda_batch_enabled and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHASE_FAIR")) or metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_PHASE_FAIR");
+            ctx.phase_wait_ns = if (metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_PHASE_PARK")) ctx.execution_gate_wait_ns else 0;
+            ctx.phase_fair = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_PHASE_FAIR");
             ctx.gate_events = ctx.coordinator.usesStepEvents() and platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_GATE_EVENTS", true);
             // Keep the latency-oriented default; bulk-throughput profiles can
             // prioritize runnable prefills to fill the physical decode batch.
@@ -753,7 +748,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     std.debug.print("LIGHTONOCR3 vision_workspace_cache={d}\nLIGHTONOCR3 vision_workspace_allocations={d}\nLIGHTONOCR3 vision_workspace_reuses={d}\nLIGHTONOCR3 vision_workspace_bytes={d}\n", .{ @intFromBool(ctx.features.vision_workspace_cache), vision_workspace[0], vision_workspace[1], vision_workspace[2] });
                     std.debug.print("LIGHTONOCR3 large_vision_pack_calls={d}\nLIGHTONOCR3 large_vision_pack_reuse_hits={d}\n", .{ large_vision_pack[0], large_vision_pack[1] });
                     std.debug.print("LIGHTONOCR3 resident_vision_budget={d}\n", .{@intFromBool(ctx.features.resident_vision_budget)});
-                    std.debug.print("LIGHTONOCR3 vision_late_seal={d}\nLIGHTONOCR3 prefill_late_seal={d}\nLIGHTONOCR3 queued_phase_priority={d}\n", .{ @intFromBool(ctx.features.vision_late_seal), @intFromBool(ctx.features.prefill_late_seal), @intFromBool(ctx.features.queued_phase_priority) });
                     const standalone_heads = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnStandaloneWideHeads(&cb) else 0;
                     std.debug.print("LIGHTONOCR3 standalone_wide_heads={d}\n", .{standalone_heads});
                     var burst = if (comptime build_options.enable_metal) @import("../ops/metal_compute.zig").MetalCompute.lightOnBurstStats(&cb) else @as([5]u64, @splat(0));
@@ -785,11 +779,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.vision_broker.deinit();
             ctx.prefill_broker.deinit();
             // cleanup_owner was moved above: use its ACTUAL local current B,
-            // not ctx's now-empty getter. Destroy captured addresses BEFORE KV
-            // teardown invokes strict raw recycle callbacks.
-            if (comptime build_options.enable_cuda) if (ctx.cb) |*cb| if (cb.kind() == .cuda) {
-                @import("../ops/cuda/cuda_compute.zig").CudaCompute.invalidateLightOnDecodeGraphWithCleanup(cb, .{ .boundary = cleanup_epoch, .operation = cb.operationToken() }, .reader_epoch) catch platform.inference_process_supervisor.restartWorker();
-            };
+            // not ctx's now-empty getter.
             if (ctx.cb != null) ctx.storage.deinitWithBoundary(cleanup_epoch);
             ctx.manager.deinit();
             if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| if (ctx.cb) |*cb| {
@@ -889,21 +879,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 return err;
             };
         }
-        pub fn finishPhaseWait(ctx: *LightOnStreamContext) void {
-            if (ctx.phase_waiters.fetchSub(1, .acq_rel) == 1) if (ctx.worker_io) |*owner| {
-                ctx.worker_wake.set(owner.io());
-            };
-        }
-        // Keep admitted, mergeable broker work visible to the decode worker.
-        // A prefill that requires decode progress must never park that worker.
-        pub fn beginQueuedPhase(ctx: *LightOnStreamContext, vision: bool) bool {
-            const enabled = ctx.phase_fair and ctx.features.queued_phase_priority and (if (vision)
-                ctx.features.vision_late_seal
-            else
-                ctx.features.prefill_late_seal and ctx.features.prefill_decode_streak == 0);
-            if (enabled) _ = ctx.phase_waiters.fetchAdd(1, .acq_rel);
-            return enabled;
-        }
         /// A cancelled receiver still owns a completed device result. Retire
         /// it under the same lane as its producer, before the page/epoch dies.
         pub fn retireProjected(ctx: *LightOnStreamContext, projected: *qwen3vl_projector.ProjectedImages) void {
@@ -985,12 +960,11 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             try ctx.pageAccess(control, true).acquire();
         }
 
-        pub fn lockStep(ctx: *LightOnStreamContext, control: InferenceExecutionControl, reason: @import("../ops/cuda/cuda_compute.zig").CudaCompute.GraphRetirement) !void {
+        pub fn lockStep(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !void {
             try ctx.pageAccess(control, true).acquire();
-            ctx.invalidateCudaDecodeGraph(reason);
         }
         // Private park/restore owner only: it already owns the pause reservation.
-        // This method neither invalidates the graph nor waits on its OWN pause.
+        // This method does not wait on its OWN pause.
         fn lockAdmissionRaw(ctx: *LightOnStreamContext, control: InferenceExecutionControl) !void {
             var access = ctx.pageAccess(control, true);
             access.pause = null;
@@ -1001,17 +975,8 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             access.pause = null;
             access.acquireForCleanup();
         }
-        fn invalidateCudaDecodeGraph(ctx: *LightOnStreamContext, reason: @import("../ops/cuda/cuda_compute.zig").CudaCompute.GraphRetirement) void {
-            // The provider retires graphs borrowing shared scratch before
-            // foreground work can resize that scratch.
-            if (comptime build_options.enable_cuda) if (ctx.cb) |*cb| if (cb.kind() == .cuda) {
-                @import("../ops/cuda/cuda_compute.zig").CudaCompute.invalidateLightOnDecodeGraphWithCleanup(cb, .{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() }, reason) catch platform.inference_process_supervisor.restartWorker();
-            };
-        }
         pub fn lockStepForCleanup(ctx: *LightOnStreamContext) void {
-            // Projected prompt rows are consumed during prefill. Decode graphs
-            // embed their own tokens and retain their cache roots explicitly.
-            // Page retirement invalidates its recurrent and KV dependencies
+            // Projected prompt rows are consumed during prefill. Page retirement invalidates its recurrent and KV dependencies
             // at the corresponding provider release.
             ctx.pageAccess(.{}, true).acquireForCleanup();
         }
@@ -1716,7 +1681,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             errdefer ctx.unlockStep();
             if (comptime build_options.enable_cuda) if (upload_bytes != 0 and upload_bytes <= pinnedInputUploadCapacity())
                 try ctx.preparePinnedUploadWithStep(upload_bytes, control);
-            ctx.invalidateCudaDecodeGraph(.foreground_vision);
         }
 
         fn preparePinnedUploadWithStep(ctx: *LightOnStreamContext, upload_bytes: usize, control: InferenceExecutionControl) !void {
@@ -1734,84 +1698,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             try ctx.refreshNormFundingOutside(control);
             try parked.restoreKeepingStep();
             try control.check();
-        }
-
-        /// Synchronous pre-graph hook. Executor owns the actual step/FIFO;
-        /// Page/State storage remains owned while pause excludes every other
-        /// consumer. No completed forward work is replayed on a metadata race.
-        fn prepareCapturedGraph(raw: *anyopaque, cb: *const ops.ComputeBackend, descriptor: @import("../ops/cuda/bounded_decode_graph.zig").Descriptor, phase: *@import("../ops/cuda/bounded_decode_graph.zig").GraphPhase, outside: @import("../graph/execution.zig").CapturedGraphOutside, control: InferenceExecutionControl) !bool {
-            if (comptime !build_options.enable_cuda) return false;
-            const ctx: *LightOnStreamContext = @ptrCast(@alignCast(raw));
-            const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-            const actual = if (ctx.cb) |*value| value else return error.UnsupportedReaderEpochBackend;
-            if (cb.ptr != actual.ptr or cb.vtable != actual.vtable or actual.kind() != .cuda) return error.ForeignReaderEpochBackend;
-            const model = ctx.model.session.model_lifetime orelse return error.MissingCacheRetirementModel;
-            const preparation = ctx.norm_preparation orelse return error.UnsupportedReaderEpochBackend;
-            try preparation.validateForCohort(ctx.model.session, &ctx.cohort_waiter);
-            if (@as(*anyopaque, @ptrCast(preparation.expectedCudaCompute())) != cb.ptr) return error.ForeignReaderEpochBackend;
-            for (0..8) |_| {
-                try control.check();
-                const current = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                switch (try Cuda.inspectCapturedGraphPhase(cb, phase, current)) {
-                    .ready => return true,
-                    .unsupported => return false,
-                    .outside => outside.release(),
-                }
-                var parked = ctx.parkWithOwnedStep(control) catch |err| {
-                    // Another owner reserved the outside window but has not
-                    // taken our step. Decline BEFORE transfer, never wait here.
-                    if (err == error.ResourceTemporarilyUnavailable) {
-                        if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                            std.debug.print("LIGHTONOCR3 cuda_model_graph_precommit_decline rows={d} stage=park error={s}\n", .{ descriptor.rows, @errorName(err) });
-                        return false;
-                    }
-                    return err;
-                };
-                var funded: anyerror!void = phase.prepareOutside(model) catch |err| retry: {
-                    if (err != error.ResourceTemporarilyUnavailable) break :retry err;
-                    phase.destroyOutside();
-                    // Yield unused optional cache reservations to the already
-                    // admitted step. Retry once outside the reader lanes.
-                    const released = preparation.releaseUnusedOptionalFundingOutside() catch |failure| break :retry failure;
-                    if (!released) break :retry err;
-                    control.check() catch |failure| break :retry failure;
-                    break :retry phase.prepareOutside(model);
-                };
-                while (true) {
-                    funded catch |err| {
-                        if (err != error.ResourceTemporarilyUnavailable or !phase.reduceHeadPacketAfterDenial()) break;
-                        funded = if (control.check()) |_| phase.prepareOutside(model) else |failure| failure;
-                        continue;
-                    };
-                    break;
-                }
-                funded catch |err| {
-                    phase.destroyOutside(); // inert failed phase, outside all gates
-                    parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-                    switch (err) {
-                        error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => {
-                            if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                                std.debug.print("LIGHTONOCR3 cuda_model_graph_precommit_decline rows={d} stage={s} error={s} pressure={s}\n", .{
-                                    descriptor.rows,                                                         @tagName(phase.mode), @errorName(err),
-                                    if (phase.admission_pressure) |pressure| @tagName(pressure) else "none",
-                                });
-                            return false;
-                        },
-                        else => return err,
-                    }
-                };
-                parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-                // NEVER use the pre-pause current variable for bind/retirement.
-                const now = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                Cuda.bindCapturedGraphPhase(cb, phase, now) catch |err| {
-                    try phase.close(now); // process-owned node, not this stack
-                    if (err != error.PreparedCachePlanChanged) return err;
-                    try phase.initInto(descriptor);
-                    continue;
-                };
-                return true;
-            }
-            return error.PreparedCachePlanChanged;
         }
 
         /// Mandatory packed CPU arrays precede ALL packet KV mutation/math.
@@ -1853,7 +1739,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             executor.context.cleanup_owner = &ctx.cleanup_owner;
             executor.batch_diagnostics = ctx.model.session.invocation_diagnostics;
             executor.context.before_owned_forward = if (comptime build_options.enable_cuda) .{ .ptr = ctx, .prepare_fn = preparePackedHost } else null;
-            executor.context.graph_preparation = if (comptime build_options.enable_cuda) .{ .ptr = ctx, .prepare_fn = prepareCapturedGraph } else null;
         }
 
         pub fn runExecutor(ctx: *LightOnStreamContext) void {
@@ -1885,12 +1770,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 .packed_shared_frame = ctx.features.packed_shared_frame,
                 .single_frame_lighton_decode = ctx.features.single_frame,
                 .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
-                .verify_greedy_pair = ctx.features.verify_greedy_pair,
                 .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
                 .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
-                .lighton_cuda_execution_id = ctx.execution_id,
             };
-            defer executor.endEpoch();
             // Decode-only steps as planned steps (`planned_batch.zig`).
             // `ANTFLY_LIGHTONOCR3_PLANNED_DECODE=1` takes them.
             const planned_batch: ?*@import("../execution/planned_batch.zig").PlannedBatch = if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PLANNED_DECODE"))
@@ -2122,9 +2004,8 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
         try std.testing.expect(configured.context.cleanup_owner == &ctx.cleanup_owner);
         try std.testing.expect(configured.batch_diagnostics.?.diagnostics == &diagnostics);
         if (comptime build_options.enable_cuda) {
-            const graph_hook = configured.context.graph_preparation orelse return error.MissingReaderGraphPreparation;
             const host_hook = configured.context.before_owned_forward orelse return error.MissingPackedHostPreparation;
-            try std.testing.expect(graph_hook.ptr == @as(*anyopaque, @ptrCast(ctx)) and host_hook.ptr == @as(*anyopaque, @ptrCast(ctx)));
+            try std.testing.expect(host_hook.ptr == @as(*anyopaque, @ptrCast(ctx)));
             const before = controller.snapshot();
             const epoch_nonce = ctx.cleanup_owner.epoch().?.nonce;
             var no_backend: ops.ComputeBackend = undefined; // refusal precedes any read
@@ -2132,7 +2013,6 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
             try std.testing.expectEqual(epoch_nonce, ctx.cleanup_owner.epoch().?.nonce);
             try std.testing.expectEqualDeep(before, controller.snapshot());
         } else {
-            try std.testing.expect(configured.context.graph_preparation == null);
             try std.testing.expect(configured.context.before_owned_forward == null);
         }
     }

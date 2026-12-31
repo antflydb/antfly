@@ -30,12 +30,11 @@ matching prior behavior. `kernel_jit` takes the same fields as standalone's
 }
 ```
 
-For native LightOn CUDA readers, `inference.generation_batching.mode: "on"`
-also enables the continuous OCR scheduler. `max_step_items` bounds physical
-reader rows (up to 16 without an experimental wide profile); its active window
-is bounded to twice that value. Generic text generation retains its own
-qualified two-row ceiling. `off` and `auto` do not opt into the new reader path.
-Diagnostic `ANTFLY_LIGHTONOCR3_CUDA_BATCH=0` overrides canonical activation;
+LightOnOCR-3 on CUDA reads one page at a time through the planned decode
+step; `inference.generation_batching` does not batch CUDA reader pages. On
+Metal, `max_step_items` bounds physical reader rows; its active window is
+bounded to twice that value. Generic text generation retains its own
+qualified two-row ceiling.
 `ANTFLY_LIGHTONOCR3_BATCH_ROWS` and `ANTFLY_LIGHTONOCR3_BATCH_WINDOW` override
 their respective defaults, bounded by physical capacity. Setting both to `1`
 provides a singleton rollback. Without an explicit window, canonical mode uses

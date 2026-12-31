@@ -9902,28 +9902,23 @@ pub const Node = struct {
         const Policy = @import("reader_batch_policy.zig").Policy;
         const canonical = self.config.generation_batching.mode == .on;
         return Policy.resolve(.{
-            .cuda_available = build_options.enable_cuda and qwen35_execution.cudaCoreEnabled(),
-            .cuda_enabled = self.config.generation_batching.enabledForBackend(.cuda),
             .rows = if (canonical) self.config.generation_batching.max_step_items else effectiveLightOnReadRows(),
             .row_ceiling = if (canonical) @max(lightOnPhysicalRowCeiling(), 16) else lightOnPhysicalRowCeiling(),
             .window = effectiveLightOnReadWindow(),
             .window_ceiling = if (canonical) reader_execution_pool.Pool.max_capacity else effectiveLightOnReadWindowCeiling(),
             .window_tracks_rows = canonical,
         }, .{
-            .cuda_enabled = if (platform.env.getenv("ANTFLY_LIGHTONOCR3_CUDA_BATCH") != null) platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_BATCH") else null,
             .rows = platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_BATCH_ROWS"),
             .window = platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_BATCH_WINDOW"),
         });
     }
 
-    fn lightOnCudaBatchEnabled(self: *const Node) bool {
-        return self.lightOnReaderPolicy().cuda_enabled;
-    }
-
+    // The continuous reader is Metal's. CUDA reads single pages through
+    // planned steps.
     fn lightOnContinuousEnabled(self: *const Node, backend: backends_mod.BackendType) bool {
-        const configured = backend == .cuda and self.lightOnCudaBatchEnabled();
-        if (backend != .metal and !configured) return false;
-        return platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_CONTINUOUS", configured or metal_runtime.appleSimdgroupDeviceDefault());
+        _ = self;
+        if (backend != .metal) return false;
+        return platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_CONTINUOUS", metal_runtime.appleSimdgroupDeviceDefault());
     }
 
     fn lightOnReaderRows(self: *const Node) usize {
@@ -9941,16 +9936,15 @@ pub const Node = struct {
         policy.allow_mixed_sequence_lengths = true;
         policy.max_decode_wait_us = @intCast(@min(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_DECODE_WAIT_US") orelse self.config.generation_batching.max_decode_wait_us, 10000));
         policy.decode_coalesce_rows = policy.max_step_items;
-        policy.decode_coalesce_ready_only = (self.lightOnCudaBatchEnabled() or metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_READY_COHORTS")) and !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS");
-        policy.decode_coalesce_after_turn = self.lightOnCudaBatchEnabled() and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_TURN_COALESCING");
-        policy.event_waits = self.lightOnCudaBatchEnabled() or metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_STEP_EVENTS");
+        policy.decode_coalesce_ready_only = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_READY_COHORTS") and !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS");
+        policy.decode_coalesce_after_turn = false;
+        policy.event_waits = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_STEP_EVENTS");
         policy.contention_wait_us = @intCast(@min(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_CONTENTION_WAIT_US") orelse (if (metal_runtime.lightOnThroughputProfileEnabled()) @as(usize, 1000) else 100), 1000));
         return policy;
     }
 
     const ReaderEpochHooks = struct {
         pub const effectiveLightOnReadRows = readerPhysicalRows;
-        pub const cudaLightOnBatchProfileEnabled = readerCudaBatchEnabled;
     };
     const LightOnStreamContext = @import("reader_epoch.zig").Epoch(Node, ReaderEpochHooks);
 
@@ -10387,8 +10381,6 @@ pub const Node = struct {
                         return false;
                     }
                 };
-                const queued_phase = ctx.beginQueuedPhase(true);
-                defer if (queued_phase) ctx.finishPhaseWait();
                 const result = try ctx.vision_broker.submitControlled(LightOnPreparedVisionPayload, qwen3vl_projector.ProjectedImages, request.io, allocator, .{ .model = ctx.model.model_dir, .generation = ctx.execution_id, .task = .read, .transform = "lighton-prepared-vision", .resource_class = .gpu }, .{ .mode = .native, .preferred_items = batch_items, .max_items = batch_items, .max_bytes = std.math.mul(usize, batch_items, limits.max_encoded_image_bytes) catch std.math.maxInt(usize), .max_wait_us = @min(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_VISION_WAIT_US") orelse 2000, 100000) }, .{ .geometry_key = batch_geometry.?.key, .bytes = images[0].len }, .{}, try directExecutorDeadline(request.io, request.control.deadline_ns), .{ .ptr = &request.control, .is_cancelled_fn = Cancel.check }, &payload, ctx, executeLightOnPreparedVisionBatch);
                 var projected = switch (result.result) {
                     .value => |value| value,
@@ -10403,18 +10395,6 @@ pub const Node = struct {
             ctx.cpu_preprocess_items += 1;
             ctx.cpu_preprocess_ns +|= elapsed;
             var cb = request.pageBackend();
-            if (comptime build_options.enable_cuda) if (ctx.features.device_vision_features) {
-                if (request.publication) |publication| {
-                    const current = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                    const feature_admission = qwen3vl_projector.FeaturePublicationAdmission{ .capability = try publication.bind(&cb, current), .expected_target = publication.target.target, .cleanup = current };
-                    const result = try qwen3vl_projector.encodePreparedProjectedImagesDeviceBatchedWithPublication(&cb, allocator, ctx.cfg, &.{&prepared}, limits, &.{feature_admission});
-                    defer allocator.free(result);
-                    return result[0];
-                }
-                // Optional quota denial selects ordinary host publication;
-                // an unadmitted device snapshot is never a serving fallback.
-                return qwen3vl_projector.encodePreparedProjectedImageResident(&cb, allocator, ctx.cfg, &prepared, limits);
-            };
             if (request.publication) |publication| {
                 const current = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = cb.operationToken() };
                 return qwen3vl_projector.encodePreparedProjectedImageResidentWithPublication(&cb, allocator, ctx.cfg, &prepared, limits, .{ .capability = try publication.bind(&cb, current), .expected_target = publication.target.target, .cleanup = current });
@@ -10451,8 +10431,6 @@ pub const Node = struct {
                 }
             };
             const payload = LightOnVisionPayload{ .image = images[0], .upload_bytes = upload_bytes, .limits = limits, .publication = request.publication };
-            const queued_phase = ctx.beginQueuedPhase(true);
-            defer if (queued_phase) ctx.finishPhaseWait();
             const result = try ctx.vision_broker.submitControlled(LightOnVisionPayload, qwen3vl_projector.ProjectedImages, request.io, allocator, .{ .model = ctx.model.model_dir, .generation = ctx.execution_id, .task = .read, .transform = "lighton-vision", .resource_class = .gpu }, .{ .mode = .native, .preferred_items = batch_items, .max_items = batch_items, .max_bytes = std.math.mul(usize, batch_items, limits.max_encoded_image_bytes) catch std.math.maxInt(usize), .max_wait_us = @min(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_VISION_WAIT_US") orelse 2000, 100000) }, .{ .geometry_key = geometry.?.key, .bytes = images[0].len }, .{}, try directExecutorDeadline(request.io, request.control.deadline_ns), .{ .ptr = &request.control, .is_cancelled_fn = Cancel.check }, &payload, ctx, executeLightOnVisionBatch);
             var projected = switch (result.result) {
                 .value => |value| value,
@@ -10490,8 +10468,6 @@ pub const Node = struct {
                 return false;
             }
         };
-        const queued_phase = request.ctx.beginQueuedPhase(false);
-        defer if (queued_phase) request.ctx.finishPhaseWait();
         const batch_items = try @import("../execution/decoder_routes.zig").positionedPrefillBatchLimitForBackend(positioned.item.backend.kind(), request.ctx.features.prefill_batch_items, seq);
         const result = try request.ctx.prefill_broker.submitControlled(LightOnPrefillPayload, []f32, request.io, positioned.item.allocator, .{ .model = request.ctx.model.model_dir, .generation = request.ctx.execution_id, .task = .read, .transform = "lighton-prefill", .resource_class = .gpu }, .{ .mode = .native, .preferred_items = batch_items, .max_items = batch_items, .max_tokens = std.math.mul(usize, batch_items, seq) catch return error.ResourceLimitExceeded, .max_wait_us = @min(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_PREFILL_WAIT_US") orelse 5000, 1000000) }, .{ .geometry_key = @intCast(seq), .tokens = seq }, .{}, try directExecutorDeadline(request.io, request.control.deadline_ns), .{ .ptr = &request.control, .is_cancelled_fn = Cancel.check }, &payload, request.ctx, executeLightOnPrefillBatch);
         const logits = switch (result.result) {
@@ -10546,7 +10522,7 @@ pub const Node = struct {
         // Published results may let a follower retire before our defers run.
         var completed_turn = leader.*;
         defer ctx.coordinator.finishTurn(&completed_turn, .prefill);
-        ctx.lockStep(control, .foreground_prefill) catch |err| {
+        ctx.lockStep(control) catch |err| {
             for (items) |item| item.slot.fail(err);
             return;
         };
@@ -10636,7 +10612,7 @@ pub const Node = struct {
         var cb = ctx.cb.?;
         cb.execution_control = control;
         const results = (admitted: {
-            if (ctx.features.device_vision_features or cb.kind() == .metal) {
+            if (cb.kind() == .metal) {
                 var pages: [qwen3vl_projector.resident_vision_batch_capacity]?qwen3vl_projector.FeaturePublicationAdmission = undefined;
                 bindVisionPages(LightOnPreparedVisionPayload, ctx, &cb, items, pages[0..items.len]) catch |err| break :admitted @as(anyerror![]qwen3vl_projector.ProjectedImages, err);
                 break :admitted qwen3vl_projector.encodePreparedProjectedImagesDeviceBatchedWithPublication(&cb, a, ctx.cfg, prepared[0..items.len], group_limits, pages[0..items.len]);
@@ -10789,7 +10765,7 @@ pub const Node = struct {
         // Compressed layouts use the ordinary paged decoder on the same device.
         const Features = LightOnStreamContext.ExecutionFeatures;
         var features = if (kv_dtype == .f16)
-            Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows(), backend == .cuda and model.session.executionCapabilities().verified_greedy_pair)
+            Features.resolveWithPolicy(cfg, backend, self.lightOnReaderRows())
         else
             Features.forProfile(.conservative, cfg, self.lightOnReaderRows());
         // Only the direct route (no prefill hook) runs `prefill_chunk_size`;
@@ -10804,7 +10780,7 @@ pub const Node = struct {
         const prepared_decode = features.prepared;
         // Page-local KV, projected inputs and recurrent histories stay fully
         // additive. Shared execution storage optionally has its own epoch lease.
-        var memory = LightOnCohortMemory{ .backend = backend, .amounts = if (features.epoch_auxiliary) .{} else features.auxiliaryAmounts(), .share_decoder_scratch = features.shared_decoder_scratch, .verify_greedy_pair = features.verify_greedy_pair, .decoder_rows = self.lightOnReaderRows(), .max_prefill_batch_items = if (features.packed_mixed) features.packed_prefill_items else features.prefill_batch_items, .packed_mixed = features.packed_mixed, .prefill_query_chunk_rows = features.prepared_prefill_chunk_rows };
+        var memory = LightOnCohortMemory{ .backend = backend, .amounts = if (features.epoch_auxiliary) .{} else features.auxiliaryAmounts(), .share_decoder_scratch = features.shared_decoder_scratch, .decoder_rows = self.lightOnReaderRows(), .max_prefill_batch_items = if (features.packed_mixed) features.packed_prefill_items else features.prefill_batch_items, .packed_mixed = features.packed_mixed, .prefill_query_chunk_rows = features.prepared_prefill_chunk_rows };
         const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, backend, estimate.media_admission);
         const frame = estimate.media_admission.frame_workspace;
         try memory.addVisionFrames(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts, frame, 1);
@@ -10884,7 +10860,7 @@ pub const Node = struct {
         // Refill completed slots in the same resident epoch. The simultaneous
         // window and every GPU forward retain their existing independent caps.
         const epoch_page_limit: usize = if (extended_epoch) 256 else 64;
-        var factory = LightOnStreamContext.Factory{ .node = self, .model = model, .cfg = cfg, .limits = limits, .physical_rows_limit = physical_rows, .epoch_page_limit = epoch_page_limit, .cuda_batch_enabled = self.lightOnCudaBatchEnabled(), .decoder_peak = memory.decoder_backend_peak, .decoder_workspace = decoder_workspace, .cuda_vision_group = cuda_vision_group, .metal_vision_bank_bytes = if (backend == .metal and share_vision_peak) try std.math.mul(usize, frame.packed_qkv_bytes, features.vision_batch_items) else null, .features = features, .control = control };
+        var factory = LightOnStreamContext.Factory{ .node = self, .model = model, .cfg = cfg, .limits = limits, .physical_rows_limit = physical_rows, .epoch_page_limit = epoch_page_limit, .decoder_peak = memory.decoder_backend_peak, .decoder_workspace = decoder_workspace, .cuda_vision_group = cuda_vision_group, .metal_vision_bank_bytes = if (backend == .metal and share_vision_peak) try std.math.mul(usize, frame.packed_qkv_bytes, features.vision_batch_items) else null, .features = features, .control = control };
         if (backend == .cuda or backend == .metal)
             factory.vision_publication_bytes = (estimate.media_admission.residentImageWorkspace(cfg, @intCast(@max(max_tokens, 1)), true, null) catch qwen3vl_projector.ImageWorkspace{}).publication_bytes;
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -11102,7 +11078,6 @@ pub const Node = struct {
             .packed_shared_frame = ctx.features.packed_shared_frame,
             .single_frame_lighton_decode = ctx.features.single_frame,
             .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
-            .verify_greedy_pair = ctx.features.verify_greedy_pair,
             .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
             .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
             .executor_sequence_control = if (platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_EXECUTOR_TAIL", ctx.features.executor_tail)) control else null,
@@ -11415,7 +11390,7 @@ pub const Node = struct {
         }
     };
 
-    const LightOnCohortMemory = @import("reader_admission.zig").CohortMemory(ReaderEpochHooks);
+    const LightOnCohortMemory = @import("reader_admission.zig").CohortMemory;
 
     fn acquireLightOnCohortResources(
         self: *Node,
@@ -11467,7 +11442,7 @@ pub const Node = struct {
     }
 
     fn runLightOnReadCohortPooled(self: *Node, items: []const executor_microbatch.ExecuteItem) !void {
-        if (items.len == 0 or items.len > (if (self.lightOnCudaBatchEnabled()) @as(usize, 64) else 16)) return error.InvalidBatchDecodeState;
+        if (items.len == 0 or items.len > 16) return error.InvalidBatchDecodeState;
         // This allocator is used by the backend across worker threads. Caller
         // allocators are only touched after the submitting caller rejoins.
         const allocator = std.heap.smp_allocator;
@@ -11836,8 +11811,7 @@ pub const Node = struct {
 
     fn readPreparedGenerativePages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, image_datas: []const []const u8, prompt: []const u8, max_tokens: i32, reserved_units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, native_batch: bool) ![]GenerativeImageReadResult {
         const manifest = &model.manifest;
-        if (model.manifest.isLightOnOcr3() and (model.session.backend() == .metal or
-            (model.session.backend() == .cuda and self.lightOnCudaBatchEnabled())) and
+        if (model.manifest.isLightOnOcr3() and model.session.backend() == .metal and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true) and
             native_batch)
             return self.readLightOnImagesViaBroker(allocator, model, model_path, image_datas, prompt, max_tokens, control, allow_incomplete);
@@ -35949,12 +35923,8 @@ test "embeddinggemma2 grouped media executor limits remain family scoped" {
 }
 
 fn resolvedExecutorKindForNode(node: *const Node, task: []const u8, manifest: *const manifest_mod.ModelManifest) ResolvedExecutorKind {
-    if (std.mem.eql(u8, task, "read") and manifest.hasTask("read") and manifest.isLightOnOcr3() and
-        node.lightOnCudaBatchEnabled() and node.lightOnReaderRows() > 1 and
-        platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true))
-        return .native_lighton_reader;
-    const kind = resolvedExecutorKind(task, manifest);
-    return kind;
+    _ = node;
+    return resolvedExecutorKind(task, manifest);
 }
 
 pub fn resolvedExecutorKind(
@@ -35979,7 +35949,7 @@ pub fn resolvedExecutorKind(
         return if (manifest.hasCapability("sparse")) .native_sparse_embedding else .native_dense_embedding;
     }
     if (std.mem.eql(u8, resolved_task, "read") and manifest.hasTask("read") and manifest.isLightOnOcr3() and
-        (build_options.enable_metal or cudaLightOnBatchProfileEnabled()) and platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true) and
+        build_options.enable_metal and platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true) and
         effectiveLightOnReadWindow() > 1 and effectiveLightOnReadRows() > 1)
         return .native_lighton_reader;
     if (std.mem.eql(u8, resolved_task, "read") and manifest.native_arch_hint == .florence)
@@ -36038,7 +36008,7 @@ pub fn resolvedExecutorBatchImplementation(
     const native_reader = executor_kind == .native_florence_reader and
         effectiveNativeReadBatchSize() > 1;
     const lighton_reader = executor_kind == .native_lighton_reader;
-    const max_items = if (lighton_reader and (metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_WIDE_DECODE") or cudaLightOnBatchProfileEnabled()))
+    const max_items = if (lighton_reader and metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_WIDE_DECODE"))
         lightOnPhysicalRowCeiling()
     else if (native_reader)
         @min(task_max_items, effectiveNativeReadBatchSize())
@@ -36077,17 +36047,6 @@ pub fn resolvedTaskMaxItems(resolved_task: []const u8) usize {
 /// Process-local native reader ceiling shared by catalog publication, linked
 /// capability resolution, and the concrete Florence executor.
 fn lightOnPhysicalRowCeiling() usize {
-    if (cudaLightOnBatchProfileEnabled()) {
-        if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL128") and
-            platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CONTINUOUS") and
-            platform.env.getenvBool("ANTFLY_LIGHTONOCR3_EXTENDED_EPOCH") and
-            platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PACKED_MIXED") and
-            platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_PACKED_MIXED") and
-            platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_PREPARED_DECODE", true)) return 128;
-        if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL64")) return 64;
-        if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL32")) return 32;
-        return 16;
-    }
     if (!metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_WIDE_DECODE")) return 8;
     if (metal_runtime.appleSimdgroupDeviceDefault()) {
         if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL64")) return 64;
@@ -36267,12 +36226,7 @@ test "LightOnOCR3 internal 128 row cohorts preserve public request and explicit 
 
 fn effectiveLightOnReadRows() usize {
     const ceiling = lightOnPhysicalRowCeiling();
-    return @min(@max(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_BATCH_ROWS") orelse (if (ceiling >= 32 or cudaLightOnBatchProfileEnabled()) ceiling else if (metal_runtime.lightOnThroughputProfileEnabled()) @as(usize, 16) else if (metal_runtime.appleSimdgroupDeviceDefault()) @as(usize, 8) else 4), 1), ceiling);
-}
-
-fn cudaLightOnBatchProfileEnabled() bool {
-    return build_options.enable_cuda and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_BATCH") and
-        qwen35_execution.cudaCoreEnabled();
+    return @min(@max(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_BATCH_ROWS") orelse (if (ceiling >= 32) ceiling else if (metal_runtime.lightOnThroughputProfileEnabled()) @as(usize, 16) else if (metal_runtime.appleSimdgroupDeviceDefault()) @as(usize, 8) else 4), 1), ceiling);
 }
 
 fn effectiveLightOnReadWindow() usize {
@@ -36284,7 +36238,7 @@ fn effectiveLightOnReadWindow() usize {
 }
 
 fn effectiveLightOnReadWindowCeiling() usize {
-    return if (cudaLightOnBatchProfileEnabled()) lightOnPhysicalRowCeiling() else if (!metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_WIDE_DECODE")) 16 else if (lightOnPhysicalRowCeiling() == 64 or (lightOnPhysicalRowCeiling() == 32 and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_LOGICAL64"))) @as(usize, 64) else 32;
+    return if (!metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_WIDE_DECODE")) 16 else if (lightOnPhysicalRowCeiling() == 64 or (lightOnPhysicalRowCeiling() == 32 and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_LOGICAL64"))) @as(usize, 64) else 32;
 }
 
 fn lightOnContinuousWorkerCount(images: usize, window: usize) usize {
@@ -56026,31 +55980,6 @@ test "LightOnOCR3 GPU greedy streaming reserves both physical64 frame envelopes"
     try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, controller.snapshot());
 }
 
-test "LightOnOCR3 queued phase priority drains counts and preserves decode-dependent prefill" {
-    var ctx: Node.LightOnStreamContext = undefined;
-    ctx.phase_waiters = .init(0);
-    ctx.worker_io = null;
-    ctx.phase_fair = true;
-    ctx.features = .{ .queued_phase_priority = true, .vision_late_seal = true, .prefill_late_seal = true, .prefill_decode_streak = 0 };
-    try std.testing.expect(ctx.beginQueuedPhase(true));
-    try std.testing.expect(ctx.beginQueuedPhase(false));
-    try std.testing.expectEqual(@as(usize, 2), ctx.phase_waiters.load(.acquire));
-    ctx.finishPhaseWait();
-    ctx.finishPhaseWait();
-    try std.testing.expectEqual(@as(usize, 0), ctx.phase_waiters.load(.acquire));
-    ctx.features.prefill_decode_streak = 4;
-    try std.testing.expect(!ctx.beginQueuedPhase(false));
-    ctx.features.vision_late_seal = false;
-    try std.testing.expect(!ctx.beginQueuedPhase(true));
-    ctx.features.queued_phase_priority = false;
-    ctx.features.vision_late_seal = true;
-    try std.testing.expect(!ctx.beginQueuedPhase(true));
-    ctx.phase_fair = false;
-    ctx.features.queued_phase_priority = true;
-    try std.testing.expect(!ctx.beginQueuedPhase(true));
-    try std.testing.expectEqual(@as(usize, 0), ctx.phase_waiters.load(.acquire));
-}
-
 test "LightOnOCR3 mixed decoder envelope admits the prefill and physical decode rows together" {
     const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
     const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 1234, .backend_scratch_bytes = 64 * 1024 * 1024 };
@@ -56210,31 +56139,7 @@ test "LightOnOCR3 CUDA bounded vision charges full shared peaks without widening
     try std.testing.expectError(error.ResourceLimitExceeded, memory.visionBatchPeak(5));
 }
 
-test "LightOnOCR3 CUDA sixteen prefix admission keeps all per page state and reserves both working sets" {
-    const cfg = gpt_model_mod.Config{ .family = .qwen3_5, .hidden_size = 2560, .vocab_size = 248320, .num_attention_heads = 16, .num_key_value_heads = 4, .num_hidden_layers = 32, .qwen35_has_linear_attention = true, .compact_qwen35_kv = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = 32, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 };
-    const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_kv_bytes = 123456, .backend_scratch_bytes = 64 * 1024 * 1024 };
-    var group = Node.LightOnCohortMemory{ .backend = .cuda, .share_decoder_scratch = true, .decoder_rows = 128, .packed_mixed = true, .max_prefill_batch_items = 16, .prefill_query_chunk_rows = 256 };
-    if (!cudaLightOnBatchProfileEnabled() or !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES")) {
-        try std.testing.expectError(error.ResourceLimitExceeded, group.add(cfg, 662, 256, decoder, .{}));
-        return;
-    }
-    try group.add(cfg, 662, 256, decoder, .{});
-    try std.testing.expectEqual(decoder.backend_kv_bytes, group.amounts.backend_kv_bytes);
-    const working = (try runtime.tier.memory.estimateGptGeneration(.cuda, .f16, cfg, 662, 256, 256)).scratch_bytes -
-        try runtime.tier.memory.gptRecurrentBackendStateBytes(.cuda, cfg);
-    try std.testing.expect(group.decoder_backend_peak >= working * 2 * 16 + 128 * cfg.vocab_size * @sizeOf(f32));
-    const complete = try group.finish();
-    const cap = complete.hostTotalBytes() + complete.backendTotalBytes();
-    var controller = runtime.tier.memory.AdmissionController{};
-    defer controller.deinit();
-    try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquire(.gpu, .{ .combined_limit_bytes = cap - 1 }, complete, false));
-    var lease = try controller.tryAcquire(.gpu, .{ .combined_limit_bytes = cap }, complete, false);
-    lease.release();
-    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backendTotalBytes());
-}
-
 const readerPhysicalRows = effectiveLightOnReadRows;
-const readerCudaBatchEnabled = cudaLightOnBatchProfileEnabled;
 
 test "context checkpoint HTTP errors distinguish stale revisions from corrupt payloads" {
     const allocator = std.testing.allocator;
@@ -60514,8 +60419,8 @@ test "reader batching node honors explicit environment rollback in canonical mod
         extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
         extern "c" fn unsetenv([*:0]const u8) c_int;
     };
-    const names = [_][:0]const u8{ "ANTFLY_LIGHTONOCR3_CUDA_BATCH", "ANTFLY_LIGHTONOCR3_BATCH_ROWS", "ANTFLY_LIGHTONOCR3_BATCH_WINDOW" };
-    const values = [_][:0]const u8{ "0", "1", "1" };
+    const names = [_][:0]const u8{ "ANTFLY_LIGHTONOCR3_BATCH_ROWS", "ANTFLY_LIGHTONOCR3_BATCH_WINDOW" };
+    const values = [_][:0]const u8{ "1", "1" };
     var saved: [names.len]?[:0]u8 = @splat(null);
     var saved_count: usize = 0;
     defer for (names[0..saved_count], saved[0..saved_count]) |name, value| {
@@ -60533,7 +60438,6 @@ test "reader batching node honors explicit environment rollback in canonical mod
     var node: Node = undefined;
     node.selector_cache = null;
     node.config = .{ .generation_batching = .{ .mode = .on, .max_step_items = 4 } };
-    try std.testing.expect(!node.lightOnCudaBatchEnabled());
     const policy = node.lightOnOcrPolicy(16);
     try std.testing.expectEqual(@as(usize, 1), policy.max_step_items);
     try std.testing.expectEqual(@as(?usize, 1), policy.max_active_requests_for_batching);
@@ -61570,7 +61474,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
         peer_state.kv_lock = &ctx.kv_mutex;
         const before_budget = ctx.budget.currentAmounts();
         {
-            try ctx.lockStep(factory.control, .foreground_step);
+            try ctx.lockStep(factory.control);
             defer ctx.unlockStep();
             try ctx.budget.reserveEstimate(.{ .prompt_tokens = 1, .retained_tokens = 1, .kv_bytes = 0, .kv_tier = .backend, .scratch_bytes = 64, .scratch_tier = .backend });
             owned_page.beginState();
@@ -62065,650 +61969,6 @@ test "legacy raw broker clone adapter cleans exact owned rows on every caller al
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
-}
-
-// Complete, hash-pinned TEXT-only checkpoint. Vision config is metadata only.
-// An absent explicit path skips this hardware qualification fixture.
-test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-page token streams" {
-    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
-    const model_path = platform.env.getenv("ANTFLY_UNIFIED_QWEN_READER_PACKET_FIXTURE") orelse return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const fixture_files = .{
-        .{ "config.json", "f153ce799a56135dc7264906d0148a80ac8c29a8d7bc2d996ebe2a5cac73a883" },
-        .{ "model.safetensors", "0918e1db01d4afa1e91a8aa57ac5911dbf852ad9aa380e757539e20c92d7e1f2" },
-        .{ "model_manifest.json", "27f09843251867be0094a3c2ebc119fc9f65f2fd5d4ed1848609e4aa3e198441" },
-        .{ "tokenizer.json", "88e0f116ac2d896fbe7958f3944c71d82bfa7d57e1ae8095a4470803252074f3" },
-    };
-    inline for (fixture_files) |entry| {
-        const path = try std.fs.path.join(a, &.{ model_path, entry[0] });
-        defer a.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(64 * 1024 * 1024));
-        defer a.free(bytes);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-        try std.testing.expectEqualStrings(entry[1], &std.fmt.bytesToHex(digest, .lower));
-    }
-    const Harness = struct {
-        const Context = Node.LightOnStreamContext;
-        const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-        const Executor = @import("../execution/decoder_step_executor.zig").Executor;
-        const Work = @import("../execution/decoder_work.zig");
-        const Item = runtime.scheduler.native_generate.StepItem;
-        const PoolLease = @import("../execution/reader_pool.zig").Pool.Lease;
-        const original_tokens_per_page = 13; // Keep the maintained control unchanged.
-        const mixed_tokens_per_page = 17; // Allow a complete replay after the real peer pause.
-        const scalar_tokens_per_page = 41;
-        const limits = runtime.tier.memory.Limits{ .host_limit_bytes = 512 * 1024 * 1024, .backend_limit_bytes = 2 * 1024 * 1024 * 1024, .scratch_limit_bytes = 2 * 1024 * 1024 * 1024 };
-        fn Record(comptime token_count: usize) type {
-            return struct {
-                tokens: [2][token_count]u32 = undefined,
-                captures: u64 = 0,
-                replays: u64 = 0,
-                kv_digest: [32]u8 = undefined,
-                peer_replay: bool = false,
-                reentries: usize = 0,
-                worker_reentries: usize = 0,
-                packed_host_preparations: u64 = 0,
-            };
-        }
-        const Collector = struct {
-            cfg: *@import("../models/gpt.zig").Config,
-            first: [2]u32 = undefined,
-            second: [14]u32 = undefined,
-            steps: usize = 0,
-            failure: ?anyerror = null,
-            fn publish(raw: *anyopaque, claimed: []const Item, outcome: anyerror!Executor.StepForwardResult, _: @import("../execution/cleanup_context.zig").Context) void {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                const result = outcome catch |err| {
-                    self.failure = err;
-                    return;
-                };
-                const choices = result.greedy_tokens orelse result.packed_greedy_tokens;
-                for (claimed, 0..) |_, row| {
-                    if (choices) |values| {
-                        if (values.len != claimed.len) {
-                            self.failure = error.InvalidActualGreedyResult;
-                            return;
-                        }
-                        self.first[row] = values[row];
-                    } else {
-                        const logits = result.logits orelse {
-                            self.failure = error.MissingActualLogits;
-                            return;
-                        };
-                        const rows = if (result.last_rows_only) 1 else result.max_query_seq_len;
-                        const offset = ((row + 1) * rows - 1) * self.cfg.vocab_size;
-                        if (offset + self.cfg.vocab_size > logits.len) {
-                            self.failure = error.InvalidActualLogitExtent;
-                            return;
-                        }
-                        var best: f32 = -std.math.inf(f32);
-                        var token: ?u32 = null;
-                        for (logits[offset..][0..self.cfg.vocab_size], 0..) |value, id| {
-                            var suppressed = false;
-                            for (self.cfg.suppressTokenIds()) |blocked| if (blocked >= 0 and @as(usize, @intCast(blocked)) == id) {
-                                suppressed = true;
-                                break;
-                            };
-                            if (!suppressed and value > best) {
-                                best = value;
-                                token = @intCast(id);
-                            }
-                        }
-                        self.first[row] = token orelse {
-                            self.failure = error.NoActualFiniteGreedyChoice;
-                            return;
-                        };
-                    }
-                }
-                self.steps = 1;
-                if (result.second_greedy_tokens) |values| {
-                    if (values.len == 0 or values.len % claimed.len != 0 or values.len > self.second.len) {
-                        self.failure = error.UnexpectedActualBurstWidth;
-                        return;
-                    }
-                    @memcpy(self.second[0..values.len], values);
-                    self.steps = 1 + values.len / claimed.len;
-                }
-                // Copies finish synchronously, before Executor deinitializes Result.
-            }
-            fn interface(self: *@This()) Executor.Publication {
-                return .{ .ptr = self, .publish_fn = publish };
-            }
-        };
-        const Probe = struct {
-            const Kind = enum { reserve, retain, release };
-            const Phase = enum { setup, prefill, advance, decode, peer, cleanup };
-            const First = struct { kind: Kind, amounts: ?runtime.tier.memory.AdmissionAmounts, phase: Phase, row: ?usize, worker_scope: bool, in_reentry: bool, held_mask: u8 };
-            first: ?First = null,
-            phase: Phase = .setup,
-            row: ?usize = null,
-            model: *model_manager_mod.LoadedModel,
-            ctx: ?*Context = null,
-            primary: ?*const runtime.tier.memory.AdmissionLease = null,
-            next: usize = 1,
-            calls: usize = 0,
-            numerical: usize = 0,
-            worker_reentries: usize = 0,
-            worker_scope: bool = false,
-            in_reentry: bool = false,
-            failure: ?anyerror = null,
-            observe_gate: bool = true,
-            fn record(self: *@This(), err: anyerror, kind: Kind, amounts: ?runtime.tier.memory.AdmissionAmounts, mask: u8) void {
-                if (self.failure != null) return;
-                self.failure = err;
-                self.first = .{ .kind = kind, .amounts = amounts, .phase = self.phase, .row = self.row, .worker_scope = self.worker_scope, .in_reentry = self.in_reentry, .held_mask = mask };
-                std.debug.print("UNIFIED_READER_H1024 FIRST_SUPPLIER_FAILURE error={s} provenance={any} mask_bits=model1_reader2_native4_step8_kv16\n", .{ @errorName(err), self.first.? });
-                std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress(), .allow_unsafe_unwind = false });
-            }
-            fn check(self: *@This(), kind: Kind, amounts: ?runtime.tier.memory.AdmissionAmounts) void {
-                self.calls += 1;
-                var held: u8 = 0;
-                if (self.observe_gate) if (self.model.session.execution_gate) |gate| {
-                    if (gate.tryLock()) gate.unlock() else held |= 1;
-                };
-                if (self.model.native_reader_execution_lane.owned) held |= 2;
-                if (self.model.nativeGenerationMutex().tryLock()) self.model.nativeGenerationMutex().unlock() else held |= 4;
-                if (self.ctx) |ctx| {
-                    if (ctx.step_mutex.tryLock()) ctx.step_mutex.unlock() else held |= 8;
-                    if (ctx.kv_mutex.tryLock()) ctx.kv_mutex.unlock() else held |= 16;
-                }
-                if (held != 0) {
-                    const err = if (held & 1 != 0) error.ReaderFixtureModelHeldDuringSupplier else if (held & 2 != 0) error.ReaderFixtureLaneHeldDuringSupplier else if (held & 4 != 0) error.ReaderFixtureNativeHeldDuringSupplier else if (held & 8 != 0) error.ReaderFixtureStepHeldDuringSupplier else error.ReaderFixtureKvHeldDuringSupplier;
-                    self.record(err, kind, amounts, held);
-                }
-                if (self.primary != null and !self.in_reentry and self.failure == null) {
-                    self.in_reentry = true;
-                    defer self.in_reentry = false;
-                    self.reenter() catch |err| self.record(err, kind, amounts, held);
-                }
-            }
-            fn reenter(self: *@This()) !void {
-                const Request = @import("../execution/architecture_session.zig").PreparedComputeAdmission.LockedRequest;
-                const owned = (try Request.acquireAfterAdmission(self.model.session, self.primary.?, self.model.nativeGenerationMutex(), &self.model.native_reader_execution_lane, .{ .native_call_policy = .in_process, .deadline_ns = platform.time.monotonicNs() + std.time.ns_per_s })) orelse return error.MissingActualReaderReentry;
-                defer owned.deinit();
-                var budget = runtime.tier.memory.RunBudget.init(limits);
-                const cb = try owned.acquireBackend(std.testing.allocator, &budget);
-                defer owned.closeBackend(&cb);
-                const input = try cb.fromFloat32(&.{ 2, 3 });
-                defer cb.free(input);
-                const output = try cb.add(input, input);
-                defer cb.free(output);
-                const values = try cb.toFloat32(output, std.testing.allocator);
-                defer std.testing.allocator.free(values);
-                try std.testing.expectEqualSlices(f32, &.{ 4, 6 }, values);
-                self.numerical += 1;
-                if (self.worker_scope) self.worker_reentries += 1;
-            }
-            fn reserve(raw: *anyopaque, amounts: runtime.tier.memory.AdmissionAmounts) runtime.tier.memory.AdmissionResourceError!usize {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                self.check(.reserve, amounts);
-                defer self.next += 1;
-                return self.next;
-            }
-            fn retain(raw: *anyopaque, _: usize, amounts: runtime.tier.memory.AdmissionAmounts) runtime.tier.memory.AdmissionResourceError!void {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                self.check(.retain, amounts);
-            }
-            fn release(raw: *anyopaque, _: usize) void {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                self.check(.release, null);
-            }
-        };
-
-        fn failure(err: anyerror, graph_enabled: bool, stage: []const u8) anyerror {
-            std.debug.print("UNIFIED_READER_H1024 original_error={s} graph_enabled={d} stage={s}\n", .{ @errorName(err), @intFromBool(graph_enabled), stage });
-            return err;
-        }
-        fn run(path: []const u8, graph_enabled: bool) !Record(original_tokens_per_page) {
-            return runMode(path, graph_enabled, false);
-        }
-        fn runMode(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool) !Record(if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
-            return runScenario(path, graph_enabled, resident_text_prefix, false);
-        }
-        fn runScenario(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool, comptime scalar: bool) !Record(if (scalar) scalar_tokens_per_page else if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
-            const rows: usize = if (scalar) 1 else 2;
-            // The pinned decoder has 128 positions. On GB10, the ordinary
-            // scalar attention splits every 32 keys and KV pages hold 16.
-            // This prefix crosses 64, 80 and 96 inside the actual context.
-            const prefix_tokens = if (scalar) 59 else 4;
-            const tokens_per_page = if (scalar) scalar_tokens_per_page else if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page;
-            const allocator = std.testing.allocator;
-            var session = session_factory.createCudaSession(allocator, path) catch |err| switch (@as(anyerror, err)) {
-                error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-                else => return err,
-            };
-            var session_live = true;
-            defer if (session_live) session.close();
-            var node: Node = undefined;
-            node.config = .{};
-            node.model_manager = model_manager_mod.ModelManager.init(allocator, backends_mod.SessionManager.init(allocator));
-            defer node.model_manager.deinit();
-            try node.model_manager.ensureResourceOwnerReady();
-            const domain = node.model_manager.resource_domain.?.admission_owner;
-            domain.controller.configureSharedLimits(.{});
-            try std.testing.expect(session.model_lifetime.?.admission_domain == null);
-            session.model_lifetime.?.admission_domain = domain.pin();
-            session.run_admission = .{ .controller = &domain.controller, .backend_class = .gpu, .limits = limits, .static_workspace_bytes = 0, .check_live_memory = false };
-            try session.installOwnedExecutionGate(allocator);
-            var scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler{};
-            session.cohort_scheduler = &scheduler;
-            var model: model_manager_mod.LoadedModel = undefined;
-            model.session = session;
-            model.native_generate_lock = .unlocked;
-            model.native_reader_execution_lane = .{};
-            model.native_reader_stream = .{};
-            var probe = Probe{ .model = &model };
-            // Model's gate may physically die during final Session.close.
-            defer probe.observe_gate = false;
-            try domain.controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
-            var cfg = session_factory.getGptConfig(session) orelse return error.MissingActualReaderConfig;
-            cfg.recurrent_device_only_state = true;
-            try std.testing.expect(cfg.hasQwen35VisionArchitectureContract());
-            try std.testing.expectEqual(@as(usize, 1024), cfg.hidden_size);
-            try std.testing.expectEqual(@as(usize, 128), cfg.intermediate_size);
-            try std.testing.expect(prefix_tokens + tokens_per_page <= cfg.max_position_embeddings);
-            try std.testing.expectEqual(@as(usize, 8), cfg.num_attention_heads);
-            try std.testing.expectEqual(@as(usize, 2), cfg.effectiveKVHeads());
-            try std.testing.expectEqual(@as(usize, 256), cfg.headDim());
-            try std.testing.expectEqual(@as(u32, 16), cfg.qwen35_linear_num_key_heads);
-            try std.testing.expectEqual(@as(u32, 16), cfg.qwen35_linear_num_value_heads);
-            try std.testing.expect(@import("../ops/cuda/gated_delta.zig").packetGeometrySupported(cfg.qwen35_linear_num_key_heads, cfg.qwen35_linear_num_value_heads, cfg.qwen35_linear_key_head_dim, cfg.qwen35_linear_value_head_dim, cfg.qwen35_linear_conv_kernel_dim));
-            try std.testing.expect(@import("../ops/cuda/paged_attention_bf16.zig").geometrySupported(cfg.num_attention_heads, cfg.effectiveKVHeads(), cfg.headDim()));
-            const dtype = session_factory.recommendedKvDTypeForSession(session, .cuda);
-            const estimate = try runtime.tier.memory.estimateGptGeneration(.cuda, dtype, cfg, prefix_tokens, tokens_per_page, prefix_tokens);
-            const amounts = try runtime.tier.memory.AdmissionAmounts.fromEstimate(estimate);
-            // Use the actual resolved production cadence for both profiles.
-            const features = Context.ExecutionFeatures.resolveWithPolicy(cfg, .cuda, true, 2, model.session.executionCapabilities().verified_greedy_pair);
-            var factory = Context.Factory{ .node = &node, .model = &model, .cfg = cfg, .limits = limits, .physical_rows_limit = 2, .cuda_batch_enabled = true, .features = features, .control = .{ .native_call_policy = .in_process, .deadline_ns = platform.time.monotonicNs() + 60 * std.time.ns_per_s }, .creator_page = .{ .amounts = amounts, .peak = null, .host_peak = 0 } };
-            // Two actual sequences; room for one joining, not-yet-executed PAGE.
-            try factory.describeKv(prefix_tokens, tokens_per_page, 4, dtype);
-            defer factory.deinitKv();
-            const Plan = @import("../architectures/qwen3vl_plan.zig");
-            var text_plan: ?Plan.RequestPlan = if (resident_text_prefix)
-                try Plan.buildRequestPlan(allocator, &@as([prefix_tokens]u8, @splat(Plan.text_modality)), &.{}, cfg.vision_spatial_merge_size, .{ .max_input_tokens = prefix_tokens, .max_images = 0, .max_visual_tokens = 0 })
-            else
-                null;
-            defer if (text_plan) |*value| value.deinit();
-            var pool: [2]PoolLease = undefined;
-            var page: [2]Context.PageLease = undefined;
-            var index: [2]usize = undefined;
-            var state: [2]generation.NativeDecodeState = undefined;
-            var pool_count: usize = 0;
-            var page_count: usize = 0;
-            var registered_count: usize = 0;
-            var state_count: usize = 0;
-            var state_live: [2]bool = @splat(false);
-            var ctx: ?*Context = null;
-            defer {
-                probe.phase = .cleanup;
-                probe.primary = null;
-                probe.ctx = null;
-                if (ctx) |actual| {
-                    if (state_count != 0) {
-                        actual.lockStepForCleanup();
-                        for (0..state_count) |row| if (state_live[row]) {
-                            state[row].deinitWithCleanup(.{ .boundary = actual.cleanup_owner.epoch(), .operation = if (actual.cb) |*cb| cb.operationToken() else null }) catch platform.inference_process_supervisor.restartWorker();
-                            state_live[row] = false;
-                            page[row].noteStateRetired(.{ .boundary = actual.cleanup_owner.epoch(), .operation = if (actual.cb) |*cb| cb.operationToken() else null }) catch platform.inference_process_supervisor.restartWorker();
-                        };
-                        actual.unlockStep();
-                    }
-                    for (0..registered_count) |row| actual.unregister(index[row]);
-                    for (0..page_count) |row| page[row].release(&pool[row]);
-                }
-                for (page_count..pool_count) |row| pool[row].release();
-            }
-            for (0..rows) |row| {
-                pool[row] = try model.native_reader_stream.joinBoundedMatching(factory.control, 4, 8, &factory, Context.create, Context.destroy, Context.compatible);
-                pool_count += 1;
-                const actual: *Context = @ptrCast(@alignCast(pool[row].context));
-                if (ctx) |previous| try std.testing.expect(previous == actual) else ctx = actual;
-                index[row] = actual.register(factory.control);
-                registered_count += 1;
-                const page_amounts = actual.pageAmounts(&factory, amounts);
-                const raw_page = (try actual.takeCreatorAdmission(&factory, index[row], null, 0, page_amounts)) orelse try actual.admitRegisteredPage(&factory, index[row], null, 0, page_amounts);
-                page[row] = actual.bindPageLease(raw_page);
-                page_count += 1;
-            }
-            const actual = ctx.?;
-            actual.prepare(dtype) catch |err| return failure(err, graph_enabled, "prepare");
-            const cb = &actual.cb.?;
-            const compute = actual.norm_preparation.?.expectedCudaCompute();
-            // This qualification selects the separate complete BF16 fixture.
-            // The unchanged production recipe requires actual immutable BF16
-            // embedding/head storage; an F32 checkpoint must still decline.
-            {
-                try actual.lockStep(factory.control, .foreground_step);
-                defer actual.unlockStep();
-                const profile = try page[0].cudaProfileSnapshot(actual);
-                try std.testing.expectEqual(compute.stats.profile_collection_failures, profile.profile_collection_failures);
-                const Gpt = @import("../architectures/gpt.zig");
-                const current = @import("../execution/cleanup_context.zig").Context{ .boundary = actual.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                const embedding = try Gpt.getEmbeddingWeight(cb, cfg);
-                defer cb.freeWithCleanup(embedding, current);
-                const head = try Gpt.getLmHeadWeight(cb, cfg);
-                defer cb.freeWithCleanup(head, current);
-                try std.testing.expect(C.lightOnGraphWeightPointer(cb, embedding) != null);
-                try std.testing.expect(C.lightOnGraphWeightPointer(cb, head) != null);
-            }
-            compute.lighton.decode_graph_enabled = graph_enabled;
-            if (graph_enabled and !C.lightOnDecodeGraphEnabled(cb)) return error.ActualReaderGraphPolicyUnavailable;
-            if (scalar and graph_enabled) {
-                try actual.lockStep(factory.control, .foreground_step);
-                defer actual.unlockStep();
-                const first = prefix_tokens + 1;
-                const partition = C.lightOnScalarGraphPartition(cb, cfg.num_attention_heads, cfg.effectiveKVHeads(), cfg.headDim(), first) orelse return error.ActualReaderScalarSplitUnavailable;
-                try std.testing.expectEqual(@as(usize, 32), partition.chunk_size);
-                try std.testing.expectEqual(@as(usize, 2), partition.chunk_count);
-            }
-            probe.ctx = actual;
-            probe.primary = if (page[0].funding.primary.resources) |*lease| lease else return error.MissingActualReaderPageFunding;
-            for (0..rows) |row| {
-                page[row].beginState();
-                // KvManager populates kv_block_ids with its own allocator.
-                // Match the actual Reader manager/state owner as production does.
-                state[row] = generation.NativeDecodeState.initPaged(actual.allocator, &actual.manager, actual.pool, null);
-                state_live[row] = true;
-                state[row].kv_storage = &actual.storage;
-                state[row].kv_lock = &actual.kv_mutex;
-                state[row].qwen3vl_mrope_position_delta = if (scalar) -5 else 0;
-                state[row].qwen3vl_text_only = true;
-                state_count += 1;
-                state[row].ensureRecurrentStateCache(cfg) catch |err| return failure(err, graph_enabled, "cold_state");
-            }
-            var executor = Executor{ .context = .{ .allocator = allocator, .cb = cb, .gpt_config = &cfg, .session = session, .kv_dtype = dtype, .execution_control = factory.control }, .pad_token = 0, .continuation = factory.control, .access = .{ .mutex = &actual.step_mutex, .pause = &actual.execution_pause, .gate = if (actual.gate_events) &actual.step_gate else null, .io = std.testing.io, .control = factory.control, .contention_wait_ns = actual.execution_gate_wait_ns }, .prepared_lighton_decode = features.prepared, .packed_prefill_items = features.packed_prefill_items, .prepared_qwen_prefill_chunk_rows = features.prepared_prefill_chunk_rows, .packed_shared_frame = features.packed_shared_frame, .single_frame_lighton_decode = features.single_frame, .gpu_token_burst_lighton_decode = features.gpu_token_burst, .verify_greedy_pair = features.verify_greedy_pair, .gpu_token_burst_width = features.gpu_token_burst_width, .gpu_greedy_stream_lighton_decode = features.gpu_greedy_stream, .lighton_cuda_execution_id = actual.execution_id };
-            actual.configureGraphAdmission(&executor);
-            try std.testing.expect(executor.context.cleanup_owner == &actual.cleanup_owner);
-            try std.testing.expect(executor.context.cleanupEpoch() != null);
-            var epoch_live = true;
-            defer if (epoch_live) executor.endEpoch();
-            // This runs BEFORE Executor/State/PAGE teardown on any numerical
-            // error, preserving the original failure rather than masking it.
-            errdefer {
-                std.debug.print("UNIFIED_READER_H1024 unwind_before_teardown graph_enabled={d} initialized_states={d} state_live={any}\n", .{ @intFromBool(graph_enabled), state_count, state_live });
-                if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
-            }
-            var result = Record(tokens_per_page){};
-            const captures_before = compute.bounded_decode_graph.captures;
-            const replays_before = compute.bounded_decode_graph.replays;
-            const packed_host_before = executor.packed_host_preparations;
-            var prompts: [2][prefix_tokens]i64 = undefined;
-            for (&prompts, 0..) |*prompt, row| for (prompt, 0..) |*id, token| {
-                id.* = @intCast(1 + 4 * row + token % 4);
-            };
-            if (resident_text_prefix) {
-                // Keep the original four-token geometry. First page enters
-                // normally; then one real resident TEXT prefix and its peer's
-                // decode form the production-supported mixed packet (one
-                // prefix, two pages), without changing any feature policy.
-                {
-                    probe.phase = .prefill;
-                    probe.row = 0;
-                    var work = Work.Prefill{ .allocator = allocator, .decode_state = &state[0], .token_ids = &prompts[0], .seq_len = prefix_tokens, .query_seq_len = prefix_tokens, .wants_last_logits = true, .wants_greedy = true };
-                    const items = [_]Item{.{ .work_ptr = &work, .phase = .prefill, .query_sequence_len = prefix_tokens, .total_sequence_len = prefix_tokens, .kv_sequence_len = 0, .kv_position_offset = 0 }};
-                    var collector = Collector{ .cfg = &cfg };
-                    probe.worker_scope = true;
-                    executor.execute(&items, actual.coordinator.usesStepEvents(), collector.interface());
-                    probe.worker_scope = false;
-                    if (collector.failure) |err| return failure(err, graph_enabled, "text_prefix_first_page");
-                    try std.testing.expectEqual(@as(usize, 1), collector.steps);
-                    result.tokens[0][0] = collector.first[0];
-                }
-                var embeddings: ?ops.CT = null;
-                defer if (embeddings) |value| {
-                    actual.lockStepForCleanup();
-                    cb.freeWithCleanup(value, .{ .boundary = actual.cleanup_owner.epoch(), .operation = cb.operationToken() });
-                    actual.unlockStep();
-                };
-                {
-                    // Same actual checkpoint embedding operation used by the
-                    // maintained prompt adapter. No image tensors, fake source
-                    // pointers, eager model execution or route flags are used.
-                    try actual.lockStep(factory.control, .foreground_step);
-                    defer actual.unlockStep();
-                    const current = @import("../execution/cleanup_context.zig").Context{ .boundary = actual.cleanup_owner.epoch(), .operation = cb.operationToken() };
-                    const weight = try @import("../architectures/gpt.zig").getEmbeddingWeight(cb, cfg);
-                    defer cb.freeWithCleanup(weight, current);
-                    embeddings = try cb.embeddingLookup(weight, &prompts[1], prefix_tokens, cfg.hidden_size);
-                }
-                {
-                    var prefix = Work.Prefill{ .allocator = allocator, .decode_state = &state[1], .token_ids = &.{}, .seq_len = prefix_tokens, .query_seq_len = prefix_tokens, .wants_last_logits = true, .wants_greedy = true, .prepared_prefix = .{ .token_count = prefix_tokens, .positions = text_plan.?.mrope_positions, .embeddings = embeddings, .intermediate_layer_count = 0 } };
-                    state[0].appendGeneratedTokenWithCleanup(.{ .boundary = actual.cleanup_owner.epoch(), .operation = cb.operationToken() }) catch |err| return failure(err, graph_enabled, "mixed_text_advance");
-                    var borrowed = @import("../execution/decode_state_runtime.zig").BorrowedDecodeStateRuntime.init(&state[0]);
-                    const context = borrowed.makeDecodeContext(state[0].total_tokens, 1);
-                    var decode = Work.Decode{ .allocator = allocator, .decode_state = &state[0], .token_id = result.tokens[0][0], .seq_len = state[0].total_tokens, .wants_greedy = true, .remaining_tokens = tokens_per_page - 1, .continuation_context = &result };
-                    const items = [_]Item{
-                        .{ .work_ptr = &prefix, .phase = .prefill, .query_sequence_len = prefix_tokens, .total_sequence_len = prefix_tokens, .kv_sequence_len = 0, .kv_position_offset = 0 },
-                        .{ .work_ptr = &decode, .phase = .decode, .query_sequence_len = 1, .total_sequence_len = state[0].total_tokens, .kv_sequence_len = context.kv_sequence_len, .kv_position_offset = context.kv_position_offset },
-                    };
-                    var collector = Collector{ .cfg = &cfg };
-                    probe.phase = .prefill;
-                    probe.row = null;
-                    probe.worker_scope = true;
-                    executor.execute(&items, actual.coordinator.usesStepEvents(), collector.interface());
-                    probe.worker_scope = false;
-                    if (collector.failure) |err| return failure(err, graph_enabled, "resident_text_mixed_prefix");
-                    try std.testing.expectEqual(@as(usize, 1), collector.steps);
-                    result.tokens[1][0] = collector.first[0];
-                    result.tokens[0][1] = collector.first[1];
-                    try std.testing.expectEqual(@as(usize, prefix_tokens), state[1].total_tokens);
-                    try std.testing.expectEqual(@as(usize, prefix_tokens + 1), state[0].total_tokens);
-                }
-                {
-                    // Request exactly one catch-up choice. A single page otherwise
-                    // legitimately bursts up to remaining_tokens. Both pages then rejoin
-                    // the separate two-page17-choice decode/replay schedule.
-                    state[1].appendGeneratedTokenWithCleanup(.{ .boundary = actual.cleanup_owner.epoch(), .operation = cb.operationToken() }) catch |err| return failure(err, graph_enabled, "text_peer_advance");
-                    var borrowed = @import("../execution/decode_state_runtime.zig").BorrowedDecodeStateRuntime.init(&state[1]);
-                    const context = borrowed.makeDecodeContext(state[1].total_tokens, 1);
-                    var work = Work.Decode{ .allocator = allocator, .decode_state = &state[1], .token_id = result.tokens[1][0], .seq_len = state[1].total_tokens, .wants_greedy = true, .remaining_tokens = 1, .continuation_context = &result };
-                    const items = [_]Item{.{ .work_ptr = &work, .phase = .decode, .query_sequence_len = 1, .total_sequence_len = state[1].total_tokens, .kv_sequence_len = context.kv_sequence_len, .kv_position_offset = context.kv_position_offset }};
-                    var collector = Collector{ .cfg = &cfg };
-                    probe.phase = .decode;
-                    probe.row = 1;
-                    probe.worker_scope = true;
-                    executor.execute(&items, actual.coordinator.usesStepEvents(), collector.interface());
-                    probe.worker_scope = false;
-                    if (collector.failure) |err| return failure(err, graph_enabled, "resident_text_peer_catchup");
-                    try std.testing.expectEqual(@as(usize, 1), collector.steps);
-                    result.tokens[1][1] = collector.first[0];
-                    try std.testing.expectEqual(@as(usize, prefix_tokens + 1), state[1].total_tokens);
-                }
-            } else {
-                for (0..rows) |row| {
-                    probe.phase = .prefill;
-                    probe.row = row;
-                    var prefill = Work.Prefill{ .allocator = allocator, .decode_state = &state[row], .token_ids = &prompts[row], .seq_len = prefix_tokens, .query_seq_len = prefix_tokens, .wants_last_logits = true, .wants_greedy = true };
-                    const items = [_]Item{.{ .work_ptr = &prefill, .phase = .prefill, .query_sequence_len = prefix_tokens, .total_sequence_len = prefix_tokens, .kv_sequence_len = 0, .kv_position_offset = 0 }};
-                    var collector = Collector{ .cfg = &cfg };
-                    probe.worker_scope = true;
-                    executor.execute(&items, actual.coordinator.usesStepEvents(), collector.interface());
-                    probe.worker_scope = false;
-                    if (collector.failure) |err| return failure(err, graph_enabled, "executor");
-                    try std.testing.expectEqual(@as(usize, 1), collector.steps);
-                    result.tokens[row][0] = collector.first[0];
-                    try std.testing.expectEqual(@as(usize, prefix_tokens), state[row].total_tokens);
-                }
-            }
-            var count: usize = if (resident_text_prefix) 2 else 1;
-            var replay_before_peer: u64 = 0;
-            while (count < tokens_per_page) {
-                var work: [2]Work.Decode = undefined;
-                var items: [2]Item = undefined;
-                for (0..rows) |row| {
-                    probe.phase = .advance;
-                    probe.row = row;
-                    state[row].appendGeneratedTokenWithCleanup(.{ .boundary = actual.cleanup_owner.epoch(), .operation = cb.operationToken() }) catch |err| return failure(err, graph_enabled, "advance");
-                    var borrowed = @import("../execution/decode_state_runtime.zig").BorrowedDecodeStateRuntime.init(&state[row]);
-                    const context = borrowed.makeDecodeContext(state[row].total_tokens, 1);
-                    work[row] = .{ .allocator = allocator, .decode_state = &state[row], .token_id = result.tokens[row][count - 1], .seq_len = state[row].total_tokens, .wants_greedy = true, .remaining_tokens = tokens_per_page - count, .continuation_context = &result };
-                    items[row] = .{ .work_ptr = &work[row], .phase = .decode, .query_sequence_len = 1, .total_sequence_len = state[row].total_tokens, .kv_sequence_len = context.kv_sequence_len, .kv_position_offset = context.kv_position_offset };
-                }
-                var collector = Collector{ .cfg = &cfg };
-                probe.phase = .decode;
-                probe.row = null;
-                probe.worker_scope = true;
-                executor.execute(items[0..rows], actual.coordinator.usesStepEvents(), collector.interface());
-                probe.worker_scope = false;
-                if (collector.failure) |err| return failure(err, graph_enabled, "executor");
-                if (collector.steps == 0 or count + collector.steps > tokens_per_page) return error.InvalidActualReaderStepCount;
-                for (0..rows) |row| {
-                    result.tokens[row][count] = collector.first[row];
-                    for (1..collector.steps) |step| result.tokens[row][count + step] = collector.second[(step - 1) * rows + row];
-                    try std.testing.expectEqual(prefix_tokens + count + collector.steps - 1, state[row].total_tokens);
-                }
-                if (resident_text_prefix) std.debug.print("UNIFIED_READER_MIXED_CADENCE graph_enabled={d} count_before={d} remaining={d} steps={d} captures={d} replays={d} peer_done={d}\n", .{ @intFromBool(graph_enabled), count, tokens_per_page - count, collector.steps, compute.bounded_decode_graph.captures - captures_before, compute.bounded_decode_graph.replays - replays_before, @intFromBool(result.peer_replay) });
-                count += collector.steps;
-                // Exercise an actual public warm PAGE admission/refund after a
-                // NONEMPTY captured graph has already replayed, before more replay.
-                if (!scalar and graph_enabled and !result.peer_replay and compute.bounded_decode_graph.replays > replays_before and count < tokens_per_page) {
-                    const graph = compute.bounded_decode_graph.graph;
-                    const arena = compute.bounded_decode_graph.arena.ptr;
-                    const metadata = compute.bounded_decode_graph.metadata.ptr;
-                    const plan = compute.bounded_decode_graph.plan;
-                    const workspace = C.lightOnGraphVendorWorkspace(cb, false) orelse return error.MissingActualGraphWorkspace;
-                    probe.phase = .peer;
-                    probe.row = null;
-                    var peer_pool = try model.native_reader_stream.joinBoundedMatching(factory.control, 4, 8, &factory, Context.create, Context.destroy, Context.compatible);
-                    var peer_owned = true;
-                    defer if (peer_owned) peer_pool.release();
-                    const peer_index = actual.register(factory.control);
-                    var peer_registered = true;
-                    defer if (peer_registered) actual.unregister(peer_index);
-                    const raw = try actual.admitRegisteredPage(&factory, peer_index, null, 0, actual.pageAmounts(&factory, amounts));
-                    var peer_page = actual.bindPageLease(raw);
-                    actual.unregister(peer_index);
-                    peer_registered = false;
-                    {
-                        try actual.lockPageSetup(factory.control);
-                        defer actual.unlockStep();
-                        try std.testing.expectEqual(graph, compute.bounded_decode_graph.graph);
-                        try std.testing.expectEqual(plan, compute.bounded_decode_graph.plan);
-                    }
-                    peer_page.release(&peer_pool);
-                    peer_owned = false;
-                    try std.testing.expect(graph != null and arena != 0 and metadata != 0 and plan != null);
-                    try std.testing.expectEqual(graph, compute.bounded_decode_graph.graph);
-                    try std.testing.expectEqual(arena, compute.bounded_decode_graph.arena.ptr);
-                    try std.testing.expectEqual(metadata, compute.bounded_decode_graph.metadata.ptr);
-                    try std.testing.expectEqual(plan, compute.bounded_decode_graph.plan);
-                    try std.testing.expectEqualDeep(workspace, C.lightOnGraphVendorWorkspace(cb, false).?);
-                    replay_before_peer = compute.bounded_decode_graph.replays;
-                    if (resident_text_prefix) std.debug.print("UNIFIED_READER_MIXED_PEER count={d} remaining={d} replay_before_peer={d}\n", .{ count, tokens_per_page - count, replay_before_peer });
-                    result.peer_replay = true;
-                }
-                if (probe.failure) |err| return failure(err, graph_enabled, "supplier");
-            }
-            result.captures = compute.bounded_decode_graph.captures - captures_before;
-            result.replays = compute.bounded_decode_graph.replays - replays_before;
-            result.reentries = probe.numerical;
-            result.worker_reentries = probe.worker_reentries;
-            if (resident_text_prefix) {
-                result.packed_host_preparations = executor.packed_host_preparations - packed_host_before;
-                try std.testing.expect(result.packed_host_preparations > 0);
-                std.debug.print("UNIFIED_READER_H1024 packed_host_preparations={d} graph_enabled={d} resident_text_prefix=true\n", .{ result.packed_host_preparations, @intFromBool(graph_enabled) });
-            }
-            if (graph_enabled) {
-                std.debug.print("UNIFIED_READER_H1024 captures={d} replays={d} attempts={d} declines={any} phase={s} reentries={d}\n", .{ result.captures, result.replays, executor.lighton_graph_attempts, executor.lighton_graph_declines, @tagName(compute.bounded_decode_graph.phase), result.reentries });
-                try std.testing.expect(result.captures > 0 and result.replays > 0);
-                if (scalar) {
-                    // Multiple captures prove the original page binding and
-                    // split were retired before a new physical window ran.
-                    try std.testing.expect(result.captures >= 2);
-                } else try std.testing.expect(result.peer_replay);
-                try std.testing.expect(compute.bounded_decode_graph.replays > replay_before_peer);
-                try std.testing.expect(result.reentries > 0 and result.worker_reentries > 0);
-            }
-            // Foreground cleanup invalidation is intentional only HERE, after
-            // the worker schedule ends; never between the decoding steps above.
-            for (0..state_count) |row| try std.testing.expectEqual(@as(usize, prefix_tokens + tokens_per_page - 1), state[row].total_tokens);
-            probe.phase = .cleanup;
-            probe.row = null;
-            actual.lockStepForCleanup();
-            if (scalar) {
-                errdefer actual.unlockStep();
-                // Hash only populated physical slots in LOGICAL order. Padding
-                // and unrelated pages are intentionally unspecified.
-                var digest = std.crypto.hash.sha2.Sha256.init(.{});
-                const seq = state[0].sequence_id.?;
-                const blocks = actual.storage.blockTable(seq).?.blocks.items;
-                const page_size: usize = actual.storage.storage.config.page_size_tokens;
-                const total = state[0].total_tokens;
-                try std.testing.expectEqual(total, actual.storage.tokenCount(seq).?);
-                try std.testing.expectEqual(total, actual.storage.blockTable(seq).?.tokenCount(@intCast(page_size)));
-                const row_bytes: usize = cfg.effectiveKVHeads() * cfg.headDim() * @sizeOf(u16);
-                const host = try allocator.alloc(u8, page_size * row_bytes);
-                defer allocator.free(host);
-                for (0..cfg.num_hidden_layers) |layer| {
-                    if (cfg.layerUsesQwen35LinearAttention(layer)) continue;
-                    const slot = cfg.compactQwen35KvStorageLayerIndex(layer).?;
-                    var words: [4]u64 = undefined;
-                    try std.testing.expectEqual(@as(?usize, 4), try C.lightOnGraphKvWords(cb, &actual.storage, seq, total, 0, &.{slot}, &words));
-                    for (words[1..3]) |base| for (blocks, 0..) |block, logical| {
-                        const first = logical * page_size;
-                        if (first >= total) break;
-                        const bytes = @min(page_size, total - first) * row_bytes;
-                        const view = @import("../ops/cuda/buffer.zig").DeviceBuffer{ .ptr = base + @as(usize, block) * page_size * row_bytes, .len = bytes };
-                        try view.copyToHost(&compute.ctx, host[0..bytes]);
-                        digest.update(host[0..bytes]);
-                    };
-                }
-                digest.final(&result.kv_digest);
-            }
-            for (0..state_count) |row| {
-                state[row].deinitWithCleanup(.{ .boundary = actual.cleanup_owner.epoch(), .operation = cb.operationToken() }) catch platform.inference_process_supervisor.restartWorker();
-                state_live[row] = false;
-                page[row].noteStateRetired(.{ .boundary = actual.cleanup_owner.epoch(), .operation = cb.operationToken() }) catch platform.inference_process_supervisor.restartWorker();
-            }
-            state_count = 0;
-            // Real completed states/PAGEs still retain the original provider,
-            // funding, Model cohort and B during this terminal observation.
-            const terminal_profile = try page[0].cudaProfileSnapshot(actual);
-            try std.testing.expectEqual(compute.stats.profile_collection_failures, terminal_profile.profile_collection_failures);
-            actual.unlockStep();
-            for (state[0..rows]) |*value| try std.testing.expect(value.sequence_id == null and value.recurrent_state_cache == null);
-            executor.endEpoch();
-            epoch_live = false;
-            probe.primary = null;
-            probe.ctx = null;
-            for (0..registered_count) |row| actual.unregister(index[row]);
-            registered_count = 0;
-            for (0..page_count) |row| page[row].release(&pool[row]);
-            page_count = 0;
-            pool_count = 0;
-            ctx = null;
-            probe.observe_gate = false;
-            factory.deinitKv();
-            session.close();
-            session_live = false;
-            if (probe.failure) |err| return failure(err, graph_enabled, "supplier");
-            try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, domain.controller.snapshot());
-            return result;
-        }
-    };
-    if (platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_SINGLETON_GRAPH")) {
-        const eager_scalar = try Harness.runScenario(model_path, false, false, true);
-        const captured_scalar = try Harness.runScenario(model_path, true, false, true);
-        try std.testing.expectEqual(@as(u64, 0), eager_scalar.replays);
-        try std.testing.expectEqualSlices(u32, &eager_scalar.tokens[0], &captured_scalar.tokens[0]);
-        try std.testing.expectEqualSlices(u8, &eager_scalar.kv_digest, &captured_scalar.kv_digest);
-    }
-    const ordinary = try Harness.run(model_path, false);
-    try std.testing.expectEqual(@as(u64, 0), ordinary.captures);
-    try std.testing.expectEqual(@as(u64, 0), ordinary.replays);
-    const captured = try Harness.run(model_path, true);
-    for (ordinary.tokens, captured.tokens) |expected, actual| try std.testing.expectEqualSlices(u32, &expected, &actual);
-    // The mandatory mixed-host path retains the original token oracle and
-    // all actual supplier/gate probes.
-    const packed_control = try Harness.runMode(model_path, false, true);
-    const packed_captured = try Harness.runMode(model_path, true, true);
-    for (ordinary.tokens, packed_control.tokens, packed_captured.tokens) |expected, actual, replayed| {
-        try std.testing.expectEqualSlices(u32, &expected, actual[0..Harness.original_tokens_per_page]);
-        try std.testing.expectEqualSlices(u32, &expected, replayed[0..Harness.original_tokens_per_page]);
-        try std.testing.expectEqualSlices(u32, &actual, &replayed);
-    }
-    try std.testing.expect(packed_control.packed_host_preparations > 0 and packed_captured.packed_host_preparations > 0);
 }
 
 test "grouped embedding request applies image security before model loading" {
