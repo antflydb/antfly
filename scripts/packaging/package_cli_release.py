@@ -140,7 +140,7 @@ def safe_extract(tar: tarfile.TarFile, dest: Path) -> None:
         member_path = (dest / member.name).resolve()
         if dest_resolved != member_path and dest_resolved not in member_path.parents:
             raise SystemExit(f"archive member escapes destination: {member.name}")
-    tar.extractall(dest)
+    tar.extractall(dest, filter="data")
 
 
 def extract_archive(

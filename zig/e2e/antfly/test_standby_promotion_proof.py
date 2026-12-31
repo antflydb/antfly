@@ -15,11 +15,13 @@
 
 """Offline promotion proofs with a delayed write racing primary fencing."""
 
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+import requests
 import test_replication_conformance as replication
 import test_standby as ha
 
@@ -200,3 +202,164 @@ def test_promotion_rejects_mismatched_proof(monkeypatch, section, field, value):
     with pytest.raises(AssertionError):
         replication._promote_applied_standby(cluster, "docs", acknowledged_lsn=16)
     ha._wait_for_promoted_primary_missing_lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "warm_fence_changed",
+        "warm_tail_behind",
+        "warm_wrong_identity",
+        "cold_tail_rollback",
+        "cold_tail_advanced",
+        "cold_wrong_snapshot",
+        "cold_fence_lost",
+        "cold_token_changed",
+        "cold_old_identity",
+        "cold_wrong_role",
+        "cold_rollback",
+        "cold_next_lsn",
+    ],
+)
+@pytest.mark.parametrize("promoted_lsn", [18, 21])
+def test_authenticated_promotion_recovers_the_exact_frozen_writer(
+    monkeypatch, fault, promoted_lsn
+):
+    cluster, proof = _scenario(monkeypatch)
+    ha._primary_lsn.side_effect = [16, 17, 17]
+    writer = Mock(side_effect=["warm", "cold"])
+    monkeypatch.setattr(ha, "_authenticated_promoted_writer", writer)
+    identity = {"store_id": 1}
+    client, receipt = ha._promote_context_standby(cluster, 16, identity)
+    assert client == "warm" and receipt == proof["receipt"]
+    ha._wait_for_promoted_primary_missing_lookup.assert_not_called()
+    # A delayed write advanced the acknowledged prefix from 16 to 17.
+    # The switch stays at 18. A later writer position must also survive.
+    held = {"held": True, "receipt": receipt}
+    warm = deepcopy(held)
+    cold = deepcopy(held)
+    if fault == "warm_fence_changed":
+        warm["receipt"]["required_lsn"] = 16
+    if fault == "cold_fence_lost":
+        cold["held"] = False
+    if fault == "cold_token_changed":
+        cold["receipt"]["token"] = "other"
+    cluster.primary.admin_get.return_value = held
+    before = {"identity": receipt["identity"], "current_lsn": promoted_lsn}
+    after = deepcopy(before)
+    if fault == "warm_tail_behind":
+        before["current_lsn"] = 17
+    if fault == "warm_wrong_identity":
+        before["identity"] = ha._identity(cluster)
+    if fault == "cold_tail_rollback":
+        after["current_lsn"] -= 1
+    if fault == "cold_tail_advanced":
+        after["current_lsn"] += 1
+    if fault == "cold_wrong_snapshot":
+        after["identity"] = ha._identity(cluster)
+    cluster.standby.admin_get.side_effect = [warm, {"snapshot": before}, cold]
+    cluster.standby.admin_get_response.side_effect = [
+        ha._test_response(409, b"PrimaryUnavailable"),
+        ha._test_response(200, json.dumps({"snapshot": after}).encode()),
+    ]
+    cluster.standby._check.side_effect = lambda response: ha.HAStandaloneNode._check(
+        cluster.standby, response
+    )
+    monkeypatch.setattr(ha.time, "sleep", Mock())
+    decision = {
+        "action": "open_promoted_primary",
+        "role": "primary" if fault == "cold_wrong_role" else "promoted_standby",
+        "identity": ha._identity(cluster)
+        if fault == "cold_old_identity"
+        else receipt["identity"],
+        "durable_lsn": 17 if fault == "cold_rollback" else 18,
+        "next_lsn": 20 if fault == "cold_next_lsn" else 19,
+    }
+    recovered = Mock(return_value={"decision": decision})
+    monkeypatch.setattr(ha, "_wait_for_promoted_write_check", recovered)
+    cluster.standby.restart.reset_mock()
+    order = Mock()
+    order.attach_mock(cluster.primary.stop, "stop")
+    order.attach_mock(cluster.standby.restart, "restart")
+    if fault:
+        with pytest.raises(AssertionError):
+            ha._restart_promoted_statement_writer(cluster, receipt, identity)
+        if fault in ("cold_tail_rollback", "cold_tail_advanced", "cold_wrong_snapshot"):
+            assert cluster.standby.admin_get_response.call_count == 2
+        writer.assert_called_once_with(cluster, identity)
+        return
+    assert ha._restart_promoted_statement_writer(cluster, receipt, identity) == "cold"
+    assert cluster.standby.admin_get_response.call_count == 2
+    assert order.mock_calls == [call.stop(), call.restart()]
+    recovered.assert_called_once_with(
+        cluster, {"role": "standby", "expected_identity": receipt["identity"]}
+    )
+    assert writer.call_args_list == [call(cluster, identity)] * 2
+
+
+def _status_node(*responses):
+    standby = object.__new__(ha.HAStandaloneNode)
+    standby.admin_get_response = Mock(side_effect=responses)
+    standby.debug_logs = lambda: "offline"
+    return standby
+
+
+def test_cold_primary_status_waits_only_for_refusal_or_unavailable(monkeypatch):
+    reason = OSError()
+    reason.__cause__ = ConnectionRefusedError()
+    standby = _status_node(
+        ConnectionRefusedError(),
+        requests.ConnectionError(SimpleNamespace(reason=reason)),
+        ha._test_response(409, b"PrimaryUnavailable"),
+        ha._test_response(200, b'{"snapshot":{"current_lsn":21}}'),
+    )
+    monkeypatch.setattr(ha.time, "sleep", Mock())
+    assert ha._wait_for_promoted_primary_snapshot(standby) == {"current_lsn": 21}
+    assert (
+        standby.admin_get_response.call_args_list
+        == [call("/primary/status", request_timeout_s=10.0)] * 4
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ha._test_response(401, b"PrimaryUnavailable"),
+        ha._test_response(403, b"Forbidden"),
+        ha._test_response(409, b"PrimaryNodeIDUnavailable"),
+        ha._test_response(409, b"PrimaryUnavailable\n"),
+        ha._test_response(503, b"HAStateTransitionBusy"),
+        requests.ConnectionError(ConnectionResetError()),
+        requests.ConnectionError("Connection refused"),
+        requests.Timeout(),
+    ],
+)
+def test_cold_primary_status_does_not_retry_other_failures(failure):
+    standby = _status_node(failure)
+    expected = type(failure) if isinstance(failure, Exception) else requests.HTTPError
+    with pytest.raises(expected):
+        ha._wait_for_promoted_primary_snapshot(standby)
+    standby.admin_get_response.assert_called_once()
+
+
+def test_cold_primary_status_deadline_bounds_attempts_and_sleep(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(ha.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        ha.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds)
+    )
+
+    def unavailable(path, *, request_timeout_s):
+        now[0] += request_timeout_s
+        return ha._test_response(409, b"PrimaryUnavailable")
+
+    standby = _status_node()
+    standby.admin_get_response.side_effect = unavailable
+    with pytest.raises(AssertionError, match="before the deadline"):
+        ha._wait_for_promoted_primary_snapshot(standby)
+    assert [
+        attempt.kwargs["request_timeout_s"]
+        for attempt in standby.admin_get_response.call_args_list
+    ] == pytest.approx([10.0, 9.9])
+    assert now[0] == pytest.approx(ha.HA_TRANSITION_RETRY_TIMEOUT_S)

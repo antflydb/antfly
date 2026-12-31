@@ -1610,28 +1610,7 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
         )
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [
-        pytest.param(
-            {
-                "backend": "raft",
-                "auth_enabled": True,
-                "protect_primary": True,
-                "protect_raft_transfer": True,
-                "protect_raft_wal": True,
-                "owner_volume": True,
-            },
-            id="raft",
-        ),
-        backups._quepaxa_backend(
-            auth_enabled=True,
-            protect_quepaxa_replica=True,
-            owner_volume=True,
-        ),
-    ],
-    indirect=True,
-)
+@backups._protected_replication_backends(auth_enabled=True, owner_volume=True)
 def test_encrypted_unique_index_reads_cold_owners_from_metadata(
     three_by_three_backup_cluster,
 ):

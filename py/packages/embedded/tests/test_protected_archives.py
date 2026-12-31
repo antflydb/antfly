@@ -40,7 +40,7 @@ class _ManagedProbePin(TypedDict):
     probe_count: int
 
 
-@pytest.mark.parametrize("migrate", [False, True], ids=["current-writer", "released-plaintext-v0.3.10"])
+@pytest.mark.parametrize("migrate", [False, True], ids=["current-writer", "released-plaintext-v0.3.12"])
 def test_protected_archive_after_cold_open_and_nested_redaction(require_native, tmp_path, migrate):
     library = find_library()
     assert library is not None

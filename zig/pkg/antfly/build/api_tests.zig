@@ -1624,6 +1624,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "table read distributed sorted merge uses catalog runtime schema and rejects incomplete shard windows",
             "provisioned standby read gate permits stale reads and routes non-stale reads to primary",
             "graph projection routes",
+            "graph retrievers use the coordinator",
+            "artifact graph expansion preserves a fusion denial",
             "provisioned routed searches",
             "provisioned searches and scans never weaken failed read index to stale",
             "provisioned local query reuses resident generation without readonly open",

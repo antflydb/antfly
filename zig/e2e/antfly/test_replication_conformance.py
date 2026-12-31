@@ -216,7 +216,8 @@ def _assert_promotion_fence(record, request):
     assert record["forced"] is False and record["token"]
 
 
-def _promote_applied_standby(cluster, table, *, acknowledged_lsn=0):
+def _promote_applied_writer(cluster, *, acknowledged_lsn=0):
+    """Verify the frozen RemoteApply prefix before testing any public listener."""
     primary, standby = cluster.primary, cluster.standby
     lsn = ha._primary_lsn(cluster)
     assert lsn >= acknowledged_lsn
@@ -249,12 +250,28 @@ def _promote_applied_standby(cluster, table, *, acknowledged_lsn=0):
     assert promotion["new_identity"] == receipt["identity"]
     assert promotion["forced"] is False and promotion["data_loss_possible"] is False
     assert promotion["switch_lsn"] == tail + 1
-    ha._wait_for_promoted_primary_missing_lookup(cluster, table, "absent")
     rejected = primary.admin_post(
         "/write/check", {"role": "primary", "expected_identity": ha._identity(cluster)}
     )
     assert rejected["decision"]["action"] == "reject_fenced_primary"
-    return standby.url + ha.DB_API_ROOT
+    return receipt
+
+
+def _promote_applied_standby(cluster, table, *, acknowledged_lsn=0):
+    _promote_applied_writer(cluster, acknowledged_lsn=acknowledged_lsn)
+    ha._wait_for_promoted_primary_missing_lookup(cluster, table, "absent")
+    return cluster.standby.url + ha.DB_API_ROOT
+
+
+def _assert_recovered_writer(cluster, identity, tail):
+    decision = ha._wait_for_promoted_write_check(
+        cluster, {"role": "standby", "expected_identity": identity}
+    )["decision"]
+    assert decision["action"] == "open_promoted_primary"
+    assert decision["role"] == "promoted_standby"
+    assert decision["identity"] == identity
+    assert decision["durable_lsn"] == tail + 1
+    assert decision["next_lsn"] == tail + 2
 
 
 def _binary():
@@ -1094,14 +1111,7 @@ def _restart_promoted_receipt(
     if volume_offline is not None:
         cluster.remount_stopped_volume(volume_offline)
     standby.start()
-    decision = ha._wait_for_promoted_write_check(
-        cluster, {"role": "standby", "expected_identity": promoted}
-    )["decision"]
-    assert decision["action"] == "open_promoted_primary"
-    assert decision["role"] == "promoted_standby"
-    assert decision["identity"] == promoted
-    assert decision["durable_lsn"] == lsn + 1
-    assert decision["next_lsn"] == lsn + 2
+    _assert_recovered_writer(cluster, promoted, lsn)
     ha._wait_for_promoted_primary_missing_lookup(cluster, backend.table, "absent")
     assert fence(standby) == agreed
     replay = backend.batch(batch, key=key)

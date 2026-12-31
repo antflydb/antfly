@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 
 from .key_dependency import (
     BACKUP_FORMATS,
+    CATALOG_RESTART_FIELDS,
     ROOT_MEMBERS,
     TENANT_SNAPSHOT,
     quepaxa_transfer,
@@ -594,6 +595,7 @@ def check_catalog_generation(
         raise ValueError("catalog voter generation supplied for an agent group")
     if not retained and observed != expected:
         raise ValueError("QuePaxa voter generation differs from approved catalog")
+    return observed
 
 
 def key_reference_index(scopes):
@@ -702,6 +704,18 @@ def _quepaxa_snapshot_uses(copy):
     if not roles:
         return
     pin = copy["quepaxa_generation"]
+    if "catalog_owner" in pin:
+        yield (
+            roles["catalog_snapshot"],
+            dict(
+                backend="quepaxa",
+                generation_id=pin["id"],
+                package_sha256=copy["quepaxa_package_sha256"],
+                transfer_role="catalog_snapshot",
+                **{name: pin[name] for name in sorted(CATALOG_RESTART_FIELDS)},
+            ),
+        )
+        return
     yield from _snapshot_uses(
         sorted(roles.items()),
         backend="quepaxa",
@@ -804,6 +818,10 @@ def voter_key_index(
                 # uses already identify that WAL by scope and reference.
                 pin = (snapshot_pins or {}).get((scope, ref))
                 primary = dict(use, raft_snapshot_rotation=pin) if pin else use
+                if "quepaxa_voter_generation" in copy:
+                    generation = copy["quepaxa_voter_generation"]
+                    validate_voter_generation(generation)
+                    primary = dict(primary, quepaxa_voter_generation=generation)
                 if not retained and (owner := (data_owners or {}).get((scope, ref))):
                     primary = dict(primary, quepaxa_data_owner=owner)
                     # A separate retained volume can prove a later position

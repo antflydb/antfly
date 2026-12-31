@@ -335,6 +335,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
     const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
         .root_module = quepaxa_wal_test,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .filters = &.{"QuePaxa "},
     }));
     b.step("quepaxa-wal-test", "Verify QuePaxa recovery on the Antfly WAL").dependOn(&run_quepaxa_wal_test.step);

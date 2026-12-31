@@ -124,6 +124,8 @@ def case(tmp_path, monkeypatch, harness):
             body = dict(jobs=[h.job] if h.job else [], next_cursor=h.cursor)
         elif path == "restore/jobs?limit=2&scope=table&cursor=9":
             body = dict(jobs=[])
+        elif path == "restore/jobs?limit=2&scope=table&cursor=39":
+            body = dict(jobs=[h.job] if h.job else [])
         else:
             assert h.job and path == "restore/jobs/" + h.job["job_id"]
             body = h.job
@@ -242,6 +244,19 @@ def test_lost_reply_and_replacement_resume_one_job_then_require_cold_primary(
             private not in json.dumps(done)
             and private.encode() not in h.checkpoint.read_bytes()
         )
+
+
+@pytest.mark.parametrize(
+    "boundary", ["validate", "publish", "failed_claim", "older_page"]
+)
+def test_preseed_exact_restore_job_requires_submission_intent(case, boundary):
+    replicated.check_unclaimed_job(case, boundary)
+
+
+@pytest.mark.parametrize("operation", ["migrate", "restore"])
+def test_preseed_paginated_lost_submission_keeps_dispatch_proof(case, operation):
+    case.plan["operation"] = operation
+    replicated.check_lost_reply_on_older_page(case)
 
 
 @pytest.mark.parametrize("operation", ["migrate", "restore"])

@@ -22,16 +22,33 @@ import re
 import time
 from pathlib import Path
 
-from .evidence import pin_inventory_file
+from .evidence import check_catalog_generation, pin_inventory_file
 from .generations import recovery_generation
 from .key_dependency import quepaxa_transfer
-from .quepaxa import parse_consensus_owner
-from .quepaxa_journals import require_transfer_coverage, resolve_generation
-from .retained_inventory import directory_envelope_members, match_history_pin
+from .quepaxa import CATALOG_GROUP, CATALOG_STORES, parse_consensus_owner
+from .replica_directories import CATALOG_JOBS
+from .quepaxa_journals import (
+    require_transfer_coverage,
+    resolve_generation,
+    resolve_catalog_generation,
+)
+from .retained_inventory import (
+    directory_envelope_members,
+    match_history_pin,
+    require_generation_pin,
+)
 
 
 def verify_compaction(
-    copy, binary, source, observed, deadline, native_report, max_input_bytes=None
+    copy,
+    binary,
+    source,
+    observed,
+    deadline,
+    native_report,
+    max_input_bytes=None,
+    *,
+    catalog_keyring=None,
 ):
     """Bind the selected WAL and its authenticated snapshot to one stopped voter."""
     incarnation, app, group, epoch, _, role = parse_consensus_owner(copy["owner"])
@@ -47,11 +64,27 @@ def verify_compaction(
     envelopes, required, generations, snapshots = directory_envelope_members(
         root, track_payloads=True
     )
-    selected = resolve_generation(root, generations)
+    catalog = group == CATALOG_GROUP
+    if catalog:
+        require_generation_pin(copy)
+        if not catalog_keyring:
+            raise ValueError("missing catalog snapshot recovery authority")
+        pin = copy["quepaxa_generation"]
+        selected = resolve_catalog_generation(root, generations)
+        check_catalog_generation(root, generations, pin["voter_generation"])
+    else:
+        if catalog_keyring is not None:
+            raise ValueError("catalog keyring supplied for a data WAL")
+        selected = resolve_generation(root, generations)
     # A private rewrite uses the same reserved name as a published generation.
     # As for restart, the stopped root must have only the selected directory.
     # Inspect the pinned walk, including stages that do not have a key yet.
     selected_key = selected.wal / "directory.key"
+    expected_envelopes = {source}
+    if catalog:
+        expected_envelopes.add(root / CATALOG_STORES["metadata"] / "directory.key")
+        if root / CATALOG_JOBS in generations:
+            expected_envelopes.add(root / CATALOG_JOBS / "directory.key")
     initial = selected.generation_id is not None and (root / "wal") in generations
     unselected = sum(
         1
@@ -65,7 +98,7 @@ def verify_compaction(
         or source != selected_key
         or initial
         or unselected
-        or envelopes != {source}
+        or envelopes != expected_envelopes
         or not required <= envelopes
         or snapshots
     ):
@@ -77,14 +110,20 @@ def verify_compaction(
             f"wrong_source={source != selected_key}, "
             f"missing_key={selected_key not in envelopes}, "
             f"initial_wal={initial}, unselected_generations={unselected}, "
-            f"extra_keys={len(envelopes) - int(selected_key in envelopes)}, "
+            f"extra_keys={len(envelopes - expected_envelopes)}, "
             f"missing_dependencies={sum(key not in envelopes for key in required)}, "
             f"raft_snapshot_members={len(snapshots)})"
         )
     require_transfer_coverage(generations, [selected.snapshot])
     observed.extend(generations.items())
     observed.append(
-        recovery_generation(Path(os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"]))
+        recovery_generation(
+            Path(
+                catalog_keyring
+                if catalog
+                else os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"]
+            )
+        )
     )
     command = [
         binary,
@@ -96,6 +135,18 @@ def verify_compaction(
         str(group),
         str(epoch),
     ]
+    if catalog:
+        command.extend(
+            [
+                "--catalog-node",
+                str(pin["catalog_node"]),
+                "--catalog-voters",
+                ",".join(map(str, pin["catalog_voters"])),
+            ]
+        )
+        if pin["voter_generation"] is not None:
+            command.extend(["--voter-generation", pin["voter_generation"]])
+        command.extend(["--catalog-keyring", str(catalog_keyring)])
     if max_input_bytes is not None:
         if sum(member[2] for member in generations.values()) > max_input_bytes:
             raise ValueError("QuePaxa generation exceeds input limit")
@@ -108,7 +159,8 @@ def verify_compaction(
     report = native_report(command, deadline - time.monotonic())
     if not isinstance(report, dict):
         raise ValueError("invalid compaction receipt")
-    transfer = report.pop("transfer")
+    report = dict(report)
+    transfer = report.pop("catalog_snapshot" if catalog else "transfer")
     anchors = {
         "group": group,
         "id": selected.generation_id.hex()
@@ -122,14 +174,32 @@ def verify_compaction(
     expected = dict(
         anchors, version=1, incarnation=incarnation, application=app, epoch=epoch
     )
+    if catalog:
+        expected.update(
+            {
+                field: pin[field]
+                for field in ("catalog_node", "catalog_voters", "voter_generation")
+            }
+        )
+        if (
+            not isinstance(transfer, dict)
+            or transfer.get("size_bytes") != generations[selected.snapshot][2]
+        ):
+            raise ValueError("wrong QuePaxa catalog snapshot size")
     if not isinstance(transfer, dict) or json.dumps(
         report, sort_keys=True
     ) != json.dumps(expected, sort_keys=True):
         raise ValueError("wrong QuePaxa compaction identity")
     row = {
-        "quepaxa_generation": selected.pin(group, transfer["transfer_scope"]),
+        "quepaxa_generation": (
+            selected.catalog_pin(
+                copy["owner"], pin["catalog_voters"], pin["voter_generation"]
+            )
+            if catalog
+            else selected.pin(group, transfer["transfer_scope"])
+        ),
         "quepaxa_package_sha256": digest,
-        "quepaxa_transfer": transfer,
+        ("quepaxa_catalog_snapshot" if catalog else "quepaxa_transfer"): transfer,
     }
     match_history_pin(copy, row)
     quepaxa_transfer({**copy, **row})

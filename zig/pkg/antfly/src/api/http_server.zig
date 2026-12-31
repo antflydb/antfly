@@ -18602,6 +18602,34 @@ pub const ApiHttpServer = struct {
         return result;
     }
 
+    // Borrow both controls through synchronous owner reads and any derived
+    // projection. Translate deadlines for dispatch, but check the original
+    // clocks and fallible checkpoints again when the owner replies.
+    const LookupControl = struct {
+        request: table_catalog.RoutingBudget,
+        options: table_catalog.RoutingBudget,
+        cancellation: table_catalog.AdmissionCancellation,
+
+        fn init(request: *const api_operation.RequestContext, opts: *const db_mod.types.LookupOptions) LookupControl {
+            return .{
+                .request = .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io },
+                .options = .{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io },
+                .cancellation = .{ .request = request.cancellation, .admission = opts.cancellation orelse .none },
+            };
+        }
+
+        fn deadline(self: *const LookupControl, clock: table_catalog.RoutingBudget) ?u64 {
+            const caller = clock.deadlineFrom(self.request);
+            const local = clock.deadlineFrom(self.options) orelse return caller;
+            return @min(caller orelse std.math.maxInt(u64), local);
+        }
+
+        fn checkDeadlines(self: *const LookupControl) !void {
+            if (self.request.deadline_ns) |cutoff| if (self.request.nowNs() >= cutoff) return error.DeadlineExceeded;
+            if (self.options.deadline_ns) |cutoff| if (self.options.nowNs() >= cutoff) return error.DeadlineExceeded;
+        }
+    };
+
     /// Point reads use the same bounded cold-runtime readiness policy as
     /// public queries. A successful table creation or write should not expose
     /// an internal read-cache installation race to the next lookup, while
@@ -18621,40 +18649,27 @@ pub const ApiHttpServer = struct {
         const retry_io = self.sharedApiIo();
         const clock = table_catalog.RoutingBudget.initIo(null, retry_io);
         const start_ns = clock.nowNs();
-        var retry_deadline_ns = clock.deadlineFrom(.{
-            .deadline_ns = request.deadline_ns,
-            .io = request.deadline_io,
-        });
-        if (clock.deadlineFrom(.{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io })) |deadline|
-            retry_deadline_ns = if (retry_deadline_ns) |current| @min(current, deadline) else deadline;
+        const control = LookupControl.init(&request, &opts);
+        const retry_deadline_ns = control.deadline(clock);
         const attempt_deadline_ns: ?u64 = if (retry_timeout_ns != 0)
             @min(retry_deadline_ns orelse std.math.maxInt(u64), start_ns +| retry_timeout_ns)
         else
             retry_deadline_ns;
-        const Cancellation = struct {
-            request: CancellationToken,
-            options: ?CancellationToken,
-            fn check(ptr: *const anyopaque) bool {
-                const self_: *const @This() = @ptrCast(@alignCast(ptr));
-                return self_.request.isCancelled() or if (self_.options) |token| token.isCancelled() else false;
-            }
-        };
-        var cancellation = Cancellation{ .request = request.cancellation, .options = opts.cancellation };
         var scoped = opts;
         // The first ordinary read keeps its caller budget. The readiness
         // ceiling applies only after a transient readiness failure, never to
         // a successful long-running read admitted with a larger deadline.
         scoped.execution_deadline_ns = retry_deadline_ns;
         scoped.execution_io = clock.io;
-        scoped.cancellation = .{ .ptr = &cancellation, .is_cancelled_fn = Cancellation.check };
+        scoped.cancellation = control.cancellation.token();
         var retrying = false;
         var last_readiness_error: anyerror = error.StorageReadTemporarilyUnavailable;
         while (true) {
             try ensureTableOperationActive(request);
-            try ensureRequestActive(scoped.cancellation);
+            try ensureRequestActive(opts.cancellation);
             if (retryDeadlineExpired(retry_deadline_ns, clock.nowNs())) return error.DeadlineExceeded;
             if (retrying and retryDeadlineExpired(attempt_deadline_ns, clock.nowNs())) return last_readiness_error;
-            return source.lookup(alloc, table_name, key, scoped, consistency) catch |err| switch (err) {
+            var reply = source.lookup(alloc, table_name, key, scoped, consistency) catch |err| switch (err) {
                 error.Timeout,
                 error.DeadlineExceeded,
                 // A mounted replica can fail its quorum barrier while
@@ -18689,7 +18704,7 @@ pub const ApiHttpServer = struct {
                     if (timed_out) {
                         // Match cancellation at the normal retry sleep boundary.
                         try ensureRequestActive(scoped.cancellation);
-                        try ensureTableOperationActive(request);
+                        try control.checkDeadlines();
                         if (retryDeadlineExpired(retry_deadline_ns, clock.nowNs())) return error.DeadlineExceeded;
                         if (consistency != .read_index or retry_timeout_ns == 0) return err;
                     }
@@ -18718,6 +18733,15 @@ pub const ApiHttpServer = struct {
                 },
                 else => return err,
             };
+            errdefer if (reply) |*owned| owned.deinit(alloc);
+            // Absence is also a successful read. Never release either result
+            // after cancellation or the expiry of a retried readiness gate.
+            try ensureRequestActive(scoped.cancellation);
+            try control.checkDeadlines();
+            const now_ns = clock.nowNs();
+            if (retryDeadlineExpired(retry_deadline_ns, now_ns)) return error.DeadlineExceeded;
+            if (retrying and retryDeadlineExpired(attempt_deadline_ns, now_ns)) return last_readiness_error;
+            return reply;
         }
     }
 
@@ -24817,7 +24841,11 @@ pub const ApiHttpServer = struct {
         }
         if (names.len == 0 and derived.count() == 0) return null;
         const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-        const bounded = try artifactReadBudget(request);
+        const control = LookupControl.init(&request, &opts);
+        var projection = request;
+        projection.cancellation = control.cancellation.token();
+        projection.deadline_ns = control.deadline(.{ .io = request.deadline_io });
+        const bounded = try artifactReadBudget(projection);
         const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, bounded.deadline_ns);
         const fence = route.fence() orelse return error.TopologyChanged;
         const wire = local.storage_db_context_host_wire;
@@ -24888,12 +24916,17 @@ pub const ApiHttpServer = struct {
             removed = try self.filterPointStatements(a, bounded, statements.items, &artifacts.object) or removed;
         }
         try bounded.ensureActive();
+        try control.checkDeadlines();
         if (!removed) return null;
         for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field| {
             const values = doc.object.get(field) orelse continue;
             if (values == .object and values.object.count() == 0) _ = doc.object.orderedRemove(field);
         }
-        return try record_json.valueAlloc(alloc, doc, .{});
+        const visible = try record_json.valueAlloc(alloc, doc, .{});
+        errdefer alloc.free(visible);
+        try bounded.ensureActive();
+        try control.checkDeadlines();
+        return visible;
     }
 
     fn filterDerivedProjections(
@@ -42673,17 +42706,9 @@ pub fn injectRowFilterIntoSearchRequest(
         alloc.free(req.authorization_filter_query_json);
         req.authorization_filter_query_json = "";
     }
-    if (req.filter_query_json.len == 0) {
-        req.filter_query_json = try alloc.dupe(u8, row_filter_json);
-        return;
-    }
-    const conjunction = try std.fmt.allocPrint(
-        alloc,
-        "{{\"conjuncts\":[{s},{s}]}}",
-        .{ req.filter_query_json, row_filter_json },
-    );
-    alloc.free(req.filter_query_json);
-    req.filter_query_json = conjunction;
+    const effective = try @import("query_authorization.zig").filterWithRowGrantAlloc(alloc, req.filter_query_json, row_filter_json);
+    if (req.filter_query_json.len > 0) alloc.free(req.filter_query_json);
+    req.filter_query_json = effective;
 }
 
 test "retrieval agent authenticated row filter conjoins generated filter" {
@@ -42849,14 +42874,7 @@ pub fn injectRowFilterIntoScanRequest(
     req: *http_route_helpers.OwnedScanKeysRequest,
     row_filter_json: []const u8,
 ) !void {
-    const effective = if (req.filter_query_json.len == 0)
-        try alloc.dupe(u8, row_filter_json)
-    else
-        try std.fmt.allocPrint(
-            alloc,
-            "{{\"conjuncts\":[{s},{s}]}}",
-            .{ req.filter_query_json, row_filter_json },
-        );
+    const effective = try @import("query_authorization.zig").filterWithRowGrantAlloc(alloc, req.filter_query_json, row_filter_json);
     if (req.filter_query_json.len > 0) alloc.free(@constCast(req.filter_query_json));
     req.filter_query_json = effective;
     req.opts.filter_query_json = effective;
@@ -43600,6 +43618,9 @@ test "api http point lookup retries bounded local readiness races" {
         observed_deadline: ?u64 = null,
         fail_first: bool = true,
         cancel_on_first: ?*std.atomic.Value(bool) = null,
+        cancel_on_reply: ?*std.atomic.Value(bool) = null,
+        advance_on_reply: ?*@import("vopr").vopr_io.VoprIo = null,
+        missing: bool = false,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{ .ptr = self, .vtable = &.{
@@ -43628,6 +43649,9 @@ test "api http point lookup retries bounded local readiness races" {
                 if (self.cancel_on_first) |token| token.store(true, .release);
                 return self.first_error;
             }
+            if (self.cancel_on_reply) |token| token.store(true, .release);
+            if (self.advance_on_reply) |clock| try clock.advance(2 * std.time.ns_per_s);
+            if (self.missing) return null;
             return .{
                 .json = try alloc.dupe(u8, "{\"title\":\"alpha\"}"),
                 .version = 7,
@@ -43724,6 +43748,67 @@ test "api http point lookup retries bounded local readiness races" {
         try std.testing.expectError(error.Cancelled, server.lookupWithReadinessRetry(std.testing.allocator, midflight.source(), "docs", "doc:1", .{}, .read_index, .{ .cancellation = CancellationToken.fromAtomic(&canceled) }));
         try std.testing.expectEqual(@as(u32, 1), midflight.attempts);
     }
+    // A stale or custom owner can finish with an owned row or a certified
+    // absence after cancellation, including on a successful second attempt.
+    for ([_]bool{ false, true }) |missing| {
+        for ([_]bool{ false, true }) |retry| {
+            canceled.store(false, .release);
+            var late = FakeReads{ .fail_first = retry, .missing = missing, .cancel_on_reply = &canceled };
+            const token = CancellationToken.fromAtomic(&canceled);
+            try std.testing.expectError(error.Cancelled, server.lookupWithReadinessRetry(
+                std.testing.allocator,
+                late.source(),
+                "docs",
+                "doc:1",
+                .{ .cancellation = if (retry) token else null },
+                .read_index,
+                .{ .cancellation = if (retry) .none else token },
+            ));
+            try std.testing.expectEqual(@as(u32, if (retry) 2 else 1), late.attempts);
+        }
+        var simulated = try @import("vopr").vopr_io.VoprIo.init(.{});
+        defer simulated.deinit();
+        const io = simulated.io();
+        const borrow = @import("antfly_runtime_abi").io_abi.Borrow.init(&io);
+        var overrun = FakeReads{ .fail_first = false, .missing = missing, .advance_on_reply = &simulated };
+        try std.testing.expectError(error.DeadlineExceeded, server.lookupWithReadinessRetry(
+            std.testing.allocator,
+            overrun.source(),
+            "docs",
+            "doc:1",
+            .{ .execution_deadline_ns = std.time.ns_per_s, .execution_io = borrow },
+            .read_index,
+            .{},
+        ));
+        try std.testing.expectEqual(1, overrun.attempts);
+    }
+    // A renewable checkpoint can expire while its nonblocking cancellation
+    // probe remains clear. Preserve its deadline failure at delivery.
+    const Lease = struct {
+        fn stopped(_: *const anyopaque) bool {
+            return false;
+        }
+        fn check(ptr: *const anyopaque) !void {
+            const flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            if (flag.load(.acquire)) return error.DeadlineExceeded;
+        }
+    };
+    canceled.store(false, .release);
+    var fenced = FakeReads{ .fail_first = false, .cancel_on_reply = &canceled };
+    try std.testing.expectError(error.DeadlineExceeded, server.lookupWithReadinessRetry(
+        std.testing.allocator,
+        fenced.source(),
+        "docs",
+        "doc:1",
+        .{ .cancellation = .{ .ptr = &canceled, .is_cancelled_fn = Lease.stopped, .check_fn = Lease.check } },
+        .read_index,
+        .{},
+    ));
+    try std.testing.expectEqual(1, fenced.attempts);
+    canceled.store(false, .release);
+    var denied = FakeReads{ .first_error = error.RowPolicyDenied, .cancel_on_first = &canceled };
+    try std.testing.expectError(error.RowPolicyDenied, server.lookupWithReadinessRetry(std.testing.allocator, denied.source(), "docs", "doc:1", .{ .cancellation = .fromAtomic(&canceled) }, .read_index, .{}));
+    try std.testing.expectEqual(1, denied.attempts);
     var bounded = FakeReads{ .first_error = error.UnknownGroup };
     const deadline = platform_time.monotonicNs() + 10 * std.time.ns_per_ms;
     try std.testing.expectError(error.DeadlineExceeded, server.lookupWithReadinessRetry(std.testing.allocator, bounded.source(), "docs", "doc:1", .{}, .read_index, .{ .deadline_ns = deadline }));
@@ -63536,6 +63621,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
                 ) };
             }
             try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "artifact_projection_evidence") != null);
+            if (self.stop_during_evidence) self.stopped = true;
             const wire = @import("antfly_local_sources").storage_db_context_host_wire;
             const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
             const manifest = try store.encodeManifestAlloc(a, .{
@@ -63748,6 +63834,18 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         fixture.stop_during_evidence = true;
         try std.testing.expectError(error.Canceled, server.readArtifactDependencies(a_ctx, point, "entities", 7, "item", "summary", true));
         try std.testing.expectEqual(7, fixture.evidence_reads);
+
+        // The lookup options can be more restrictive than the HTTP request.
+        // Stop a projected value during the synchronous evidence handoff.
+        fixture.stopped = false;
+        var limited = named;
+        limited.execution_deadline_ns = 0;
+        try std.testing.expectError(error.DeadlineExceeded, server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", limited, document));
+        try std.testing.expectEqual(7, fixture.evidence_reads);
+        limited.execution_deadline_ns = null;
+        limited.cancellation = point.cancellation;
+        try std.testing.expectError(error.Canceled, server.filterPublicLookupArtifactProjection(a_ctx, request, "entities", "item", limited, document));
+        try std.testing.expectEqual(8, fixture.evidence_reads);
 
         // A freshness read authorizes its initial report and then polls.
         // Keep grants fixed and move the row out of scope during the poll.

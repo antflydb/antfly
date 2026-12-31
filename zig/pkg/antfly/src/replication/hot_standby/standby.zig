@@ -74,14 +74,8 @@ pub fn validateIdentity(identity: Identity) !void {
 pub fn readPersistedIdentity(alloc: Allocator, progress_wal_path: [*:0]const u8, options: OpenOptions) !?Identity {
     var progress_wal = try wal_mod.WAL.open(progress_wal_path, options.progress_wal_options);
     defer progress_wal.close();
-    const entries = try progress_wal.iterateFrom(alloc, 1);
-    defer {
-        for (entries) |entry| alloc.free(entry.data);
-        alloc.free(entries);
-    }
-    var identity: ?Identity = null;
-    for (entries) |entry| identity = (try decodeProgressRecord(entry.data)).identity;
-    return identity;
+    _ = alloc;
+    return (try Standby.ProgressScan.run(&progress_wal, null)).identity;
 }
 
 pub const Progress = struct {
@@ -134,13 +128,56 @@ pub const PromotionHandoff = struct {
     }
 };
 
+// Receiver progress ends permanently at a successful ownership transfer.
+// The last record binds that exact switch to the local receive and slot
+// stores. A key rewrap preserves their IDs. No primary append needs to
+// update this WAL, and its suffix never becomes standby replay authority.
+const Adoption = struct {
+    receive_store_id: ?[16]u8,
+    slot_store_id: ?[16]u8,
+    switch_digest: [32]u8,
+
+    const version: u16 = 2;
+    const record_len = 148;
+    const checksum_offset = record_len - 4;
+
+    fn encode(self: Adoption, identity: Identity, progress: Progress) [record_len]u8 {
+        var out: [record_len]u8 = @splat(0);
+        const base = encodeProgress(identity, progress);
+        out[0..header_crc_offset].* = base[0..header_crc_offset].*;
+        std.mem.writeInt(u16, out[version_offset..][0..2], version, .little);
+        std.mem.writeInt(u16, out[header_len_offset..][0..2], record_len, .little);
+        if (self.receive_store_id) |receive| {
+            std.mem.writeInt(u32, out[76..80], 1, .little);
+            out[80..96].* = receive;
+            out[96..112].* = self.slot_store_id.?;
+        }
+        out[112..144].* = self.switch_digest;
+        std.mem.writeInt(u32, out[checksum_offset..], Crc32.hash(out[0..checksum_offset]), .little);
+        return out;
+    }
+
+    fn decode(bytes: *const [record_len]u8) !Adoption {
+        const protected = std.mem.readInt(u32, bytes[76..80], .little);
+        if (protected > 1 or (protected == 0 and !std.mem.allEqual(u8, bytes[80..112], 0)))
+            return error.InvalidPromotionHandoff;
+        return .{
+            .receive_store_id = if (protected != 0) bytes[80..96].* else null,
+            .slot_store_id = if (protected != 0) bytes[96..112].* else null,
+            .switch_digest = bytes[112..144].*,
+        };
+    }
+};
+
 const ProgressRecord = struct {
     identity: Identity,
+    adoption: ?Adoption = null,
     progress: Progress,
 };
 
 const ProgressReplay = struct {
     identity: ?Identity = null,
+    adoption: ?Adoption = null,
     progress: Progress = .{},
 };
 
@@ -203,6 +240,8 @@ pub const Standby = struct {
     operation_mutex: std.atomic.Mutex = .unlocked,
     state_mutex: std.atomic.Mutex = .unlocked,
     consumed: bool = false,
+    adoption: ?Adoption = null,
+    adoption_uncertain: bool = false,
 
     pub fn open(
         alloc: Allocator,
@@ -242,15 +281,42 @@ pub const Standby = struct {
 
         if (options.progress_wal_options.directory_keyring != null and try standby.progress_wal.directoryStoreId() == null)
             return error.LsmDirectoryKeyRequired;
-        const replayed = try standby.replayProgress();
+        const replayed = try ProgressScan.run(&standby.progress_wal, &standby);
         standby.progress_state = replayed.progress;
-        const received_identity = try standby.validateReceivedLog();
-        if (received_identity) |received| {
+        standby.adoption = replayed.adoption;
+        const history = try standby.validateReceivedLog();
+        if (history.identity) |received| {
             standby.identity_state = try advanceOpenIdentityFromReceived(standby.identity_state, received);
         }
 
         const durable_received_lsn = standby.receive_log.lastLsn();
         const replayed_progress = standby.progress_state;
+        if (replayed.adoption) |record| {
+            // The old receiver's watermarks stop at the switch. The rest
+            // of the receive log belongs to the primary and can include
+            // locally committed rows, retained cuts and artifact journals.
+            // Never infer that those are unapplied standby records.
+            const identity_at_switch = replayed.identity orelse return error.InvalidPromotionHandoff;
+            try validateIdentityMatches(identity_at_switch, standby.identity_state);
+            if (durable_received_lsn < replayed_progress.safe_read_lsn or
+                !std.meta.eql(record.receive_store_id, standby.receive_log.directory_store_id) or
+                !std.meta.eql(record.switch_digest, try standby.switchDigest(identity_at_switch, replayed_progress.safe_read_lsn)))
+                return error.PromotedLogMismatch;
+            return standby;
+        }
+        // A v1 receiver persisted its progress after receiving each record.
+        // A WAL-only suffix at a switch could instead be a released writer's
+        // log. Refuse to turn it into authority for destructive truncation.
+        if (durable_received_lsn > replayed_progress.received_lsn and
+            replayed_progress.safe_read_lsn != 0 and replayed_progress.applied_lsn == replayed_progress.safe_read_lsn and
+            try standby.progressRecordTargetsTimelineSwitch(.{
+                .identity = replayed.identity orelse standby.identity_state,
+                .progress = .{
+                    .received_lsn = replayed_progress.safe_read_lsn,
+                    .applied_lsn = replayed_progress.safe_read_lsn,
+                    .safe_read_lsn = replayed_progress.safe_read_lsn,
+                },
+            })) return error.PromotionRecoveryRequired;
         if (standby.progress_state.received_lsn > durable_received_lsn) {
             const can_recover_truncated_promotion = try standby.progressRecordTargetsTimelineSwitch(.{
                 .identity = replayed.identity orelse standby.identity_state,
@@ -266,10 +332,10 @@ pub const Standby = struct {
         if (try standby.recoverTimelineSwitch(replayed_progress)) |timeline_recovery| {
             standby.identity_state = timeline_recovery.identity;
             standby.progress_state = timeline_recovery.progress;
-        } else if (try standby.recoverBootstrapCheckpoint(replayed_progress)) |checkpoint_progress| {
+        } else if (try standby.recoverBootstrapCheckpoint(replayed_progress, history.first_lsn)) |checkpoint_progress| {
             standby.progress_state = checkpoint_progress;
         }
-        try validateOpenIdentities(replayed.identity, received_identity, standby.identity_state);
+        try validateOpenIdentities(replayed.identity, history.identity, standby.identity_state);
         if (standby.progress_state.applied_lsn > standby.progress_state.received_lsn) return error.AppliedAheadOfReceived;
         if (standby.progress_state.safe_read_lsn > standby.progress_state.applied_lsn) return error.SafeReadAheadOfApplied;
 
@@ -363,6 +429,7 @@ pub const Standby = struct {
 
     /// The caller must hold the exclusive standby operation lease.
     pub fn receiveLocked(self: *Standby, record: replication_record.Record) !u64 {
+        try self.checkReceiver();
         if (record.kind == .timeline_switch) {
             return try self.receiveTimelineSwitch(record);
         }
@@ -434,6 +501,7 @@ pub const Standby = struct {
     pub fn bootstrapCheckpoint(self: *Standby, checkpoint_lsn: u64, payload: []const u8) !void {
         try self.lockExclusive();
         defer self.unlockExclusive();
+        try self.checkReceiver();
         if (checkpoint_lsn == 0) return error.InvalidCheckpointLsn;
         if (self.progress_state.received_lsn != 0 or
             self.progress_state.applied_lsn != 0 or
@@ -519,6 +587,7 @@ pub const Standby = struct {
         apply_fn: ApplyFn,
         options: ApplyOptions,
     ) !usize {
+        try self.checkReceiver();
         const last_lsn = self.receive_log.lastLsn();
         if (self.progress_state.applied_lsn >= last_lsn) {
             if (self.progress_state.applied_lsn < self.progress_state.received_lsn) return error.MissingReceivedRecord;
@@ -557,6 +626,7 @@ pub const Standby = struct {
     pub fn promote(self: *Standby, request: PromotionRequest) !PromotionResult {
         try self.lockExclusive();
         defer self.unlockExclusive();
+        try self.checkReceiver();
         if (request.new_timeline_id <= self.identity_state.timeline_id) return error.InvalidTimelineSwitch;
         if (request.new_epoch <= self.identity_state.epoch) return error.InvalidTimelineSwitch;
         const assessment = promotion.assessProgress(self.progress_state.received_lsn, self.progress_state.applied_lsn, .{
@@ -618,6 +688,7 @@ pub const Standby = struct {
     pub fn promotedPrimaryHandoff(self: *Standby) !PromotionHandoff {
         try self.lockExclusive();
         defer self.unlockExclusive();
+        if (self.adoption_uncertain) return error.PromotionRecoveryRequired;
         if (self.progress_state.safe_read_lsn == 0) return error.StandbyNotPromoted;
         if (self.progress_state.applied_lsn != self.progress_state.safe_read_lsn) return error.PromotionNotApplied;
 
@@ -668,12 +739,65 @@ pub const Standby = struct {
         self.operation_mutex.unlock();
     }
 
+    fn checkReceiver(self: *const Standby) !void {
+        if (self.adoption != null) return error.StandbyAlreadyPromoted;
+        if (self.adoption_uncertain) return error.PromotionRecoveryRequired;
+    }
+
+    /// Only a sealed receiver can contain a primary suffix. Call under
+    /// the operation lock before using the receive log as a writer.
+    pub fn adoptedLocked(self: *const Standby) bool {
+        return self.adoption != null;
+    }
+
+    fn switchDigest(self: *Standby, identity: Identity, lsn: u64) ![32]u8 {
+        var entry = (try self.receive_log.entryAt(self.alloc, lsn)) orelse return error.MissingPromotionSwitch;
+        defer entry.deinit(self.alloc);
+        const record = entry.record;
+        if (record.kind != .timeline_switch or record.cluster_id != identity.cluster_id or
+            record.shard_id != identity.shard_id or record.table_id != identity.table_id or
+            !recordMatchesTimeline(record, identity)) return error.PromotedLogMismatch;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(entry.encoded, &digest, .{});
+        return digest;
+    }
+
+    /// Publish the final receiver record under the same lease that hands
+    /// off the WAL. A failure after dispatch requires reopening the WAL to
+    /// determine whether the record committed. Never append a second marker.
+    pub fn sealAdoptionLocked(self: *Standby, handoff: PromotionHandoff, slot_store_id: ?[16]u8) !void {
+        if (self.adoption_uncertain) return error.PromotionRecoveryRequired;
+        try handoff.requireLog(&self.receive_log);
+        const progress = self.progress_state;
+        if (!std.meta.eql(handoff.identity, self.identity_state) or progress.received_lsn != handoff.switch_lsn or
+            progress.applied_lsn != handoff.switch_lsn or progress.safe_read_lsn != handoff.switch_lsn or
+            (handoff.receive_store_id == null) != (slot_store_id == null)) return error.InvalidPromotionHandoff;
+        const record: Adoption = .{
+            .receive_store_id = handoff.receive_store_id,
+            .slot_store_id = slot_store_id,
+            .switch_digest = try self.switchDigest(handoff.identity, handoff.switch_lsn),
+        };
+        if (self.adoption) |prior| {
+            if (!std.meta.eql(record, prior)) return error.PromotedLogMismatch;
+            return;
+        }
+        if (self.receive_log.lastLsn() != handoff.switch_lsn) return error.PromotedLogMismatch;
+        const encoded = record.encode(self.identity_state, progress);
+        // The switch must outlive the marker even when ordinary receiver
+        // traffic uses asynchronous WAL commits.
+        try self.receive_log.wal.sync(true);
+        self.adoption_uncertain = true;
+        _ = try self.progress_wal.appendSynced(&encoded);
+        self.adoption = record;
+        self.adoption_uncertain = false;
+    }
+
     /// Transfers the receive log after the caller has acquired the exclusive
     /// standby operation lease. The standby remains a valid consumed tombstone
     /// so blocked operations can fail deterministically instead of observing
     /// poisoned memory.
     pub fn consumePromotedReceiveLogLocked(self: *Standby) replication_log.ReplicationLog {
-        std.debug.assert(!self.consumed);
+        std.debug.assert(!self.consumed and self.adoption != null);
         const log = self.receive_log;
         self.progress_wal.close();
         self.alloc.free(self.progress_wal_path);
@@ -682,46 +806,49 @@ pub const Standby = struct {
         return log;
     }
 
-    fn validateReceivedLog(self: *Standby) !?Identity {
-        const entries = try self.receive_log.iterateFrom(self.alloc, 1);
-        defer replication_log.freeEntries(self.alloc, entries);
+    const ReceivedHistory = struct {
+        owner: *Standby,
+        first_lsn: u64 = 0,
+        last_lsn: u64 = 0,
+        identity: ?Identity = null,
 
-        var expected_lsn: ?u64 = null;
-        var current_identity: ?Identity = null;
-        for (entries) |entry| {
-            if (expected_lsn) |expected| {
-                if (entry.record.lsn != expected) return error.MissingReceivedRecord;
-            } else {
-                expected_lsn = entry.record.lsn;
+        fn accept(history: *@This(), record: replication_record.RecordView) !void {
+            const self = history.owner;
+            if (history.last_lsn == 0) {
+                history.first_lsn = record.lsn;
+            } else if (record.previous_lsn != history.last_lsn) return error.MissingReceivedRecord;
+            history.last_lsn = record.lsn;
+            if (record.cluster_id != self.identity_state.cluster_id) return error.WrongCluster;
+            if (!scopeDimensionMatches(self.identity_state.shard_id, record.shard_id)) return error.WrongShard;
+            if (!scopeDimensionMatches(self.identity_state.table_id, record.table_id)) return error.WrongTable;
+            if (self.adoption != null and record.lsn > self.progress_state.safe_read_lsn and
+                record.kind == .timeline_switch) return error.InvalidPromotionHandoff;
+            if (history.identity) |current| {
+                if (recordMatchesTimeline(record, current)) return;
+                if (record.kind != .timeline_switch) return error.WrongTimeline;
+                if (record.timeline_id <= current.timeline_id) return error.InvalidTimelineSwitch;
+                if (record.epoch <= current.epoch) return error.InvalidTimelineSwitch;
             }
-            if (entry.record.cluster_id != self.identity_state.cluster_id) return error.WrongCluster;
-            if (!scopeDimensionMatches(self.identity_state.shard_id, entry.record.shard_id)) return error.WrongShard;
-            if (!scopeDimensionMatches(self.identity_state.table_id, entry.record.table_id)) return error.WrongTable;
-
-            if (current_identity) |current| {
-                if (recordMatchesTimeline(entry.record, current)) {
-                    expected_lsn.? += 1;
-                    continue;
-                }
-                if (entry.record.kind != .timeline_switch) return error.WrongTimeline;
-                if (entry.record.timeline_id <= current.timeline_id) return error.InvalidTimelineSwitch;
-                if (entry.record.epoch <= current.epoch) return error.InvalidTimelineSwitch;
-            }
-
-            current_identity = .{
-                .cluster_id = entry.record.cluster_id,
+            history.identity = .{
+                .cluster_id = record.cluster_id,
                 .shard_id = self.identity_state.shard_id,
                 .table_id = self.identity_state.table_id,
-                .timeline_id = entry.record.timeline_id,
-                .epoch = entry.record.epoch,
+                .timeline_id = record.timeline_id,
+                .epoch = record.epoch,
             };
-            expected_lsn.? += 1;
         }
+    };
 
-        return current_identity;
+    fn validateReceivedLog(self: *Standby) !ReceivedHistory {
+        var history = ReceivedHistory{ .owner = self };
+        try self.receive_log.visitRecords(&history, ReceivedHistory.accept);
+        // A cursor may omit an unreadable value. A missing terminal entry
+        // must not turn a truncated view into a valid primary history.
+        if (history.last_lsn != self.receive_log.lastLsn()) return error.MissingReceivedRecord;
+        return history;
     }
 
-    fn recoverBootstrapCheckpoint(self: *Standby, replayed_progress: Progress) !?Progress {
+    fn recoverBootstrapCheckpoint(self: *Standby, replayed_progress: Progress, first_lsn: u64) !?Progress {
         if (replayed_progress.received_lsn != 0 or
             replayed_progress.applied_lsn != 0 or
             replayed_progress.safe_read_lsn != 0) return null;
@@ -729,11 +856,10 @@ pub const Standby = struct {
         const durable_received_lsn = self.receive_log.lastLsn();
         if (durable_received_lsn == 0) return null;
 
-        const entries = try self.receive_log.iterateFrom(self.alloc, 1);
-        defer replication_log.freeEntries(self.alloc, entries);
-        if (entries.len != 1) return null;
-
-        const checkpoint = entries[0].record;
+        if (first_lsn != durable_received_lsn) return null;
+        var entry = (try self.receive_log.entryAt(self.alloc, first_lsn)) orelse return error.MissingReceivedRecord;
+        defer entry.deinit(self.alloc);
+        const checkpoint = entry.record;
         if (checkpoint.kind != .checkpoint) return null;
         try self.validateRecord(checkpoint);
         if (checkpoint.lsn != durable_received_lsn) return error.MissingReceivedRecord;
@@ -784,17 +910,32 @@ pub const Standby = struct {
         if (record.epoch != self.identity_state.epoch) return error.WrongEpoch;
     }
 
-    fn replayProgress(self: *Standby) !ProgressReplay {
-        const entries = try self.progress_wal.iterateFrom(self.alloc, 1);
-        defer {
-            for (entries) |entry| self.alloc.free(entry.data);
-            self.alloc.free(entries);
+    const ProgressScan = struct {
+        owner: ?*Standby,
+        replay: ProgressReplay = .{},
+        last_lsn: u64 = 0,
+
+        fn run(wal: *wal_mod.WAL, owner: ?*Standby) !ProgressReplay {
+            var scan = ProgressScan{ .owner = owner };
+            try wal.iterateFromStreamingWithContext(1, &scan, ProgressScan.accept);
+            if (scan.last_lsn != wal.lastLsn()) return error.MissingProgressRecord;
+            return scan.replay;
         }
 
-        var replay: ProgressReplay = .{};
-        var current_identity: ?Identity = null;
-        for (entries) |entry| {
+        fn accept(scan: *@This(), entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
+            // Progress is append-only and starts at one. Missing records
+            // could conceal a transfer, including an otherwise terminal one.
+            if (entry.lsn - 1 != scan.last_lsn) return error.MissingProgressRecord;
+            scan.last_lsn = entry.lsn;
+            const replay = scan.replay;
+            const current_identity = replay.identity;
+            if (replay.adoption != null) return error.InvalidPromotionHandoff;
             const decoded = try decodeProgressRecord(entry.data);
+            const self = scan.owner orelse {
+                scan.replay.identity = decoded.identity;
+                scan.replay.adoption = decoded.adoption;
+                return .@"continue";
+            };
             if (decoded.identity.cluster_id != self.identity_state.cluster_id) return error.WrongCluster;
             if (decoded.identity.shard_id != self.identity_state.shard_id) return error.WrongShard;
             if (decoded.identity.table_id != self.identity_state.table_id) return error.WrongTable;
@@ -813,15 +954,22 @@ pub const Standby = struct {
             {
                 if (!try self.progressRecordTargetsTimelineSwitch(decoded)) return error.NonMonotonicProgress;
             }
-            current_identity = decoded.identity;
-            replay = .{
+            if (decoded.adoption != null) {
+                // The marker may only seal the immediately preceding full
+                // switch receipt. It cannot synthesize a timeline or LSN.
+                if (current_identity == null or !std.meta.eql(current_identity.?, decoded.identity) or
+                    !std.meta.eql(replay.progress, decoded.progress) or decoded.progress.received_lsn == 0 or
+                    decoded.progress.safe_read_lsn != decoded.progress.received_lsn)
+                    return error.InvalidPromotionHandoff;
+            }
+            scan.replay = .{
                 .identity = decoded.identity,
+                .adoption = decoded.adoption,
                 .progress = decoded.progress,
             };
+            return .@"continue";
         }
-
-        return replay;
-    }
+    };
 
     fn progressRecordTargetsTimelineSwitch(self: *Standby, decoded: ProgressRecord) !bool {
         if (decoded.progress.received_lsn == 0 or
@@ -961,14 +1109,19 @@ fn decodeProgress(bytes: []const u8, expected_identity: Identity) !Progress {
 
 fn decodeProgressRecord(bytes: []const u8) !ProgressRecord {
     if (bytes.len < progress_header_len) return error.EndOfStream;
-    if (bytes.len != progress_header_len) return error.TrailingBytes;
     if (!std.mem.eql(u8, bytes[0..8], &progress_magic)) return error.InvalidMagic;
     const decoded_version = std.mem.readInt(u16, bytes[version_offset..][0..2], .little);
-    if (decoded_version == 0 or decoded_version > progress_version) return error.UnsupportedVersion;
-    const decoded_header_len = std.mem.readInt(u16, bytes[header_len_offset..][0..2], .little);
-    if (decoded_header_len != progress_header_len) return error.UnsupportedHeaderLength;
-    const stored_crc = std.mem.readInt(u32, bytes[header_crc_offset..][0..4], .little);
-    if (stored_crc != Crc32.hash(bytes[0..header_crc_offset])) return error.HeaderCrcMismatch;
+    const header_len: usize = switch (decoded_version) {
+        progress_version => progress_header_len,
+        Adoption.version => Adoption.record_len,
+        else => return error.UnsupportedVersion,
+    };
+    if (bytes.len < header_len) return error.EndOfStream;
+    if (bytes.len != header_len) return error.TrailingBytes;
+    if (std.mem.readInt(u16, bytes[header_len_offset..][0..2], .little) != header_len) return error.UnsupportedHeaderLength;
+    const checksum_offset = header_len - 4;
+    const stored_crc = std.mem.readInt(u32, bytes[checksum_offset..][0..4], .little);
+    if (stored_crc != Crc32.hash(bytes[0..checksum_offset])) return error.HeaderCrcMismatch;
 
     const decoded_identity = Identity{
         .cluster_id = std.mem.readInt(u64, bytes[cluster_id_offset..][0..8], .little),
@@ -980,6 +1133,7 @@ fn decodeProgressRecord(bytes: []const u8) !ProgressRecord {
 
     return .{
         .identity = decoded_identity,
+        .adoption = if (decoded_version == Adoption.version) try Adoption.decode(bytes[0..Adoption.record_len]) else null,
         .progress = .{
             .received_lsn = std.mem.readInt(u64, bytes[received_lsn_offset..][0..8], .little),
             .applied_lsn = std.mem.readInt(u64, bytes[applied_lsn_offset..][0..8], .little),
@@ -1623,6 +1777,71 @@ test "storage.hot_standby standby promotion requires fencing and appends timelin
     try std.testing.expectEqual(@as(u64, 2), switch_payload.value.required_lsn);
     try std.testing.expect(!switch_payload.value.forced);
     try std.testing.expect(!switch_payload.value.data_loss_possible);
+}
+
+test "storage.hot_standby adopted primary rejects an unbound or nonterminal transfer" {
+    const t = std.testing;
+    const a = t.allocator;
+    const identity = Identity{ .cluster_id = 10, .timeline_id = 1, .epoch = 1 };
+    const Fault = enum { extra_progress, changed_switch, changed_store, duplicate, wrong_cut, malformed };
+    for (std.enums.values(Fault)) |fault| {
+        const paths = try testPaths(a, "adopted-transfer");
+        defer paths.deinit(a);
+        {
+            var standby = try Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{});
+            defer standby.close();
+            const promoted = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .fencing_confirmed = true });
+            const current = standby.currentProgress();
+            var adoption: Adoption = .{
+                .receive_store_id = null,
+                .slot_store_id = null,
+                .switch_digest = try standby.switchDigest(promoted.new_identity, promoted.switch_lsn),
+            };
+            var progress = current;
+            switch (fault) {
+                .changed_switch => adoption.switch_digest[0] ^= 1,
+                .changed_store => {
+                    adoption.receive_store_id = @splat(1);
+                    adoption.slot_store_id = @splat(2);
+                },
+                .wrong_cut => progress.received_lsn += 1,
+                else => {},
+            }
+            var marker = adoption.encode(promoted.new_identity, progress);
+            if (fault == .malformed) marker[112] ^= 1;
+            _ = try standby.progress_wal.append(&marker);
+            if (fault == .extra_progress) _ = try standby.progress_wal.append(&encodeProgress(promoted.new_identity, current));
+            if (fault == .duplicate) _ = try standby.progress_wal.append(&marker);
+        }
+        const expected: anyerror = switch (fault) {
+            .changed_store, .changed_switch => error.PromotedLogMismatch,
+            .malformed => error.HeaderCrcMismatch,
+            else => error.InvalidPromotionHandoff,
+        };
+        try t.expectError(expected, Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{}));
+    }
+}
+
+test "storage.hot_standby unmarked writer suffix survives ambiguous recovery without progress repair" {
+    const t = std.testing;
+    const a = t.allocator;
+    const identity = Identity{ .cluster_id = 10, .timeline_id = 1, .epoch = 1 };
+    const paths = try testPaths(a, "unmarked-writer-suffix");
+    defer paths.deinit(a);
+    {
+        var standby = try Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{});
+        defer standby.close();
+        const promoted = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .fencing_confirmed = true });
+        // A previously released writer can own this suffix. There is no
+        // progress record authorizing its removal as unfinished receive work.
+        _ = try standby.receive_log.append(a, baseRecord(promoted.new_identity, 2, "preserve"));
+    }
+    for (0..2) |_| try t.expectError(error.PromotionRecoveryRequired, Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{}));
+    var log = try replication_log.ReplicationLog.open(paths.receive_log.ptr, .{});
+    defer log.close();
+    var entry = (try log.entryAt(a, 2)) orelse return error.MissingReceivedRecord;
+    defer entry.deinit(a);
+    try t.expectEqualStrings("preserve", entry.record.payload);
 }
 
 test "storage.hot_standby promoted standby handoff truncates unapplied received records after switch" {

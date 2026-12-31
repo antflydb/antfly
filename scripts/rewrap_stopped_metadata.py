@@ -19,12 +19,20 @@ from argparse import Namespace
 import os
 from pathlib import Path
 
+from recovery.authority import pin_file
 from recovery.metadata_auth import AuthMount, default_catalog_auth
 from recovery.generations import current_generations
 from recovery.envelope_rotation import require, rewrap
+from recovery.native import native_report
+from recovery.operation_control import MAX_BYTES
+from recovery.quepaxa_compaction import verify_compaction
+from recovery.quepaxa_inventory import catalog_fields
+from recovery.quepaxa_journals import SELECTOR_NAME, resolve_catalog_generation
+from recovery.retained_inventory import directory_envelope_members
 from recovery.stopped_rotation import (
     main,
     reconcile_logged,
+    rotation_budget,
     rotation_parser,
     run_locked,
     runtime_locks,
@@ -38,7 +46,11 @@ from recovery.replica_directories import (
     raft_catalog_mount_digest,
 )
 from recovery.evidence import check_catalog_generation
-from recovery.quepaxa import catalog_targets, metadata_mount_digest
+from recovery.quepaxa import (
+    catalog_targets,
+    metadata_mount_digest,
+    require_catalog_voters,
+)
 
 
 def reconcile(args, root, fd):
@@ -101,6 +113,7 @@ def reconcile(args, root, fd):
 
 def rotate_locked(args, root, fd, check_locks, auth=None, *, independent=False):
     raft = args.backend == "raft"
+    selected = None
     if raft:
         require(
             args.wal is None
@@ -119,6 +132,27 @@ def rotate_locked(args, root, fd, check_locks, auth=None, *, independent=False):
             )
         }
         spec = dict(agent_group=args.agent_group)
+    if args.catalog_voters is not None:
+        require(not raft and args.agent_group is None, "expected a QuePaxa catalog")
+        require_catalog_voters(args.node, args.catalog_voters)
+    if os.path.lexists(root / SELECTOR_NAME):
+        require(
+            not raft and args.agent_group is None and args.catalog_voters is not None,
+            "a selected QuePaxa catalog requires --catalog-voters",
+        )
+        selected = resolve_catalog_generation(
+            root, directory_envelope_members(root, track_payloads=True)[2]
+        )
+        require(selected.snapshot is not None, "missing selected catalog snapshot")
+        # Preserve the logical WAL role when its physical generation moves.
+        targets["wal"] = targets["wal"]._replace(
+            path=str(selected.wal.relative_to(root))
+        )
+    else:
+        require(
+            args.catalog_keyring is None,
+            "catalog keyring requires a selected QuePaxa catalog",
+        )
     if args.agent_group is None and jobs_present(root, CATALOG_JOBS):
         add_catalog_jobs(targets)
     if args.voter_generation is not None:
@@ -129,13 +163,72 @@ def rotate_locked(args, root, fd, check_locks, auth=None, *, independent=False):
             targets["auth"] = auth.target()
         spec["auth"] = auth.document()
 
+    def audit_transfers(binary, generations, pins, spec):
+        # Only authenticate the catalog snapshot here. The snapshot rewrap
+        # command takes the runtime locks itself and rotates independently.
+        budget = rotation_budget()
+        target = targets["wal"]
+        keyring = (args.catalog_keyring or args.metadata[0]).absolute()
+        for path, generation in pin_file(keyring):
+            require(
+                not path.is_relative_to(root)
+                and (auth is None or not path.is_relative_to(auth.root)),
+                "keep catalog keyring outside voter root",
+            )
+            require(
+                pins.setdefault(path, generation) == generation,
+                "changed catalog keyring",
+            )
+        envelope = selected.wal / "directory.key"
+        copy = dict(
+            owner=target.owner,
+            path=str(envelope),
+            **catalog_fields(
+                target,
+                selected,
+                args.catalog_voters,
+                args.voter_generation,
+                generations,
+                {},
+            ),
+        )
+        budget.check()
+        observed = []
+        receipt = verify_compaction(
+            copy,
+            binary,
+            envelope,
+            observed,
+            budget.deadline,
+            native_report,
+            max_input_bytes=budget.max_bytes if budget.max_bytes < MAX_BYTES else None,
+            catalog_keyring=keyring,
+        )
+        charged = set()
+        for path, generation in observed:
+            if path.is_relative_to(root):
+                require(generations.get(path) == generation, "changed catalog file")
+                charged.add(path)
+            else:
+                require(pins.get(path) == generation, "changed catalog keyring")
+        spec["compactions"] = {target.path: receipt}
+        return charged
+
     def inspect_mount(root, generations, envelopes):
         require(
             envelopes == {root / t.path / "directory.key" for t in targets.values()},
             "unexpected metadata roster",
         )
         if raft:
+            require(
+                root / SELECTOR_NAME not in generations, "unexpected catalog selector"
+            )
             return raft_catalog_mount_digest(root, generations, args.node)
+        live = resolve_catalog_generation(root, generations)
+        require(
+            live == selected if selected else live.snapshot is None,
+            "changed catalog generation",
+        )
         check_catalog_generation(
             root, generations, args.voter_generation, agent_group=args.agent_group
         )
@@ -151,6 +244,8 @@ def rotate_locked(args, root, fd, check_locks, auth=None, *, independent=False):
         rewrap=rewrap,
         check_locks=check_locks,
         family="metadata",
+        packages=[selected.snapshot] if selected else (),
+        audit_transfers=audit_transfers if selected else None,
         companion=None if independent else auth,
         independent_auth=auth if independent else None,
     )
@@ -160,6 +255,17 @@ def run(argv=None, *, encoded=False):
     parser = rotation_parser(__doc__, "metadata", optional_wal=True)
     parser.add_argument("--backend", choices=("raft", "quepaxa"), default="quepaxa")
     parser.add_argument("--agent-group", type=int)
+    parser.add_argument(
+        "--catalog-voters",
+        type=int,
+        nargs="+",
+        help="Sorted three or five voter IDs for a selected QuePaxa catalog snapshot.",
+    )
+    parser.add_argument(
+        "--catalog-keyring",
+        type=Path,
+        help="Recovery keyring for the selected snapshot. Defaults to the current metadata keyring.",
+    )
     auth = parser.add_mutually_exclusive_group()
     auth.add_argument(
         "--independent-auth-root",

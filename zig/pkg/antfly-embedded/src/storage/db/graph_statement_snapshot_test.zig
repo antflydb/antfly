@@ -38,6 +38,76 @@ fn capture(database: *db_mod.DB, names: []const []const u8) !db_mod.DB.Relationa
     return database.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = names });
 }
 
+test "retained graph statement cut binds protected membership to graph aliases and the live grant" {
+    const dependencies = @import("enrichment/context_dependency_store.zig");
+    const a = std.testing.allocator;
+    var directory = try directory_mod.TestDirectory.init("graph-membership-grants");
+    defer directory.cleanup();
+    var database = try db_mod.DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 3 },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer database.close();
+    try database.addIndex(.{ .name = "g", .kind = .graph, .coverage_generation = 42, .config_json = "{}" });
+    try database.addIndex(.{ .name = "text", .kind = .full_text, .coverage_generation = 43, .config_json = "{}" });
+    try seed(&database, "before", "old", .full_index);
+
+    const prefix = try dependencies.publicationAudiencePrefixAlloc(a, "brief");
+    defer a.free(prefix);
+    const source = try std.mem.concat(a, u8, &.{ prefix, "t:1" });
+    defer a.free(source);
+    try database.core.store.put(source, "");
+    const request: types.SearchRequest = .{
+        .return_mode = .parent,
+        .filter_query_json = "{\"match_none\":{}}",
+        .authorization_filter_query_json = "{\"doc_id\":[\"root\",\"old\"]}",
+        .recorded_context_audience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{"t:1"} },
+        .index_alias_fences = &.{.{ .name = "g", .incarnation = 42 }},
+        .limit = 10,
+    };
+    var statement = blk: {
+        var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        var invalid = request;
+        invalid.index_alias_fences = &.{.{ .name = "g", .incarnation = 41 }};
+        try std.testing.expectError(error.CatalogGenerationChanged, database.captureRankedStatementAtFence(a, invalid, &fence));
+        invalid.index_alias_fences = &.{ .{ .name = "g", .incarnation = 42 }, .{ .name = "text", .incarnation = 43 } };
+        try std.testing.expectError(error.UnsupportedQueryRequest, database.captureRankedStatementAtFence(a, invalid, &fence));
+        invalid = request;
+        invalid.recorded_context_audience.?.allowed_source_ids = &.{};
+        try std.testing.expectError(error.Forbidden, database.captureRankedStatementAtFence(a, invalid, &fence));
+        break :blk try database.captureRankedStatementAtFence(a, request, &fence);
+    };
+    defer statement.deinit();
+    var anchors = request;
+    anchors.order_by = &.{.{ .field = "_id" }};
+    anchors.filter_query_json = "";
+    anchors.authorization_filter_query_json = "";
+    anchors.include_stored = false;
+    anchors.include_all_fields = false;
+    var match = blk: {
+        var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        break :blk try database.captureRankedStatementAtFence(a, anchors, &fence);
+    };
+    defer match.deinit();
+    try match.validateDelivery(a);
+    const visible = try statement.authorizeGraphKeys(a, &.{ "root", "old", "new" });
+    defer a.free(visible);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, false }, visible);
+    var resolved = request;
+    resolved.filter_query_json = "{\"doc_id\":[\"old\"]}";
+    resolved.recorded_context_audience = null; // A rewrite cannot replace the owner's authority.
+    try statement.bindScope(resolved);
+    try statement.validateDelivery(a);
+    const added_source = try std.mem.concat(a, u8, &.{ prefix, "t:2" });
+    defer a.free(added_source);
+    try database.core.store.put(added_source, "");
+    try std.testing.expectError(error.Forbidden, statement.validateDelivery(a));
+    try std.testing.expectError(error.Forbidden, match.validateDelivery(a));
+}
+
 test "retained graph statement cut preserves primary row and graph generation across mutation and index drop" {
     const a = std.testing.allocator;
     var directory = try directory_mod.TestDirectory.init("graph-statement-cut");

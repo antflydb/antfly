@@ -1084,7 +1084,7 @@ zero KMS requests to that endpoint.
   the source. Failed TLS checks and independently denied file and field keys
   must preserve the pending job and file digest. A separate recovery identity
   finishes publication and verifies nested field grants after cold reopen.
-  Two additional cases use pinned v0.3.10 document and relational exports
+  Two additional cases use pinned v0.3.12 document and relational exports
   and check the extra file key used to encrypt the private import.
 - Managed file tests interrupt rewrap before copying, after staging and
   after publication, and exercise staged cancellation. A separate writer

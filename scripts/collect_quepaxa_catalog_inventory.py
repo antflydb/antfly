@@ -35,6 +35,8 @@ def collect(
     *,
     agent_group=None,
     voter_generation=None,
+    retained_catalog_voters=(),
+    catalog_snapshot_profiles=(),
     retired_members=(),
     replica_envelopes_pin=None,
     auth_roots=(),
@@ -66,6 +68,8 @@ def collect(
             check_catalog_generation, expected=voter_generation, agent_group=agent_group
         ),
         retired_members=retired_members,
+        retained_catalog_voters=retained_catalog_voters,
+        catalog_snapshot_profiles=catalog_snapshot_profiles,
         replica_envelopes_pin=replica_envelopes_pin,
         auth_roots=auth_roots,
     )
@@ -85,6 +89,22 @@ def main():
     )
     parser.add_argument("--members", type=int, nargs="+", required=True)
     parser.add_argument("--retired-members", type=int, nargs="+", default=[])
+    parser.add_argument(
+        "--retained-catalog-voters",
+        action="append",
+        nargs=2,
+        default=[],
+        metavar=("REPLICA_ROOT", "SORTED_NODE_IDS"),
+        help="Original signing roster for a retained catalog checkpoint, e.g. 1,2,3",
+    )
+    parser.add_argument(
+        "--catalog-snapshot-profile",
+        action="append",
+        nargs=2,
+        default=[],
+        metavar=("REPLICA_ROOT", "PROFILE"),
+        help="Recovery profile for a selected catalog snapshot if different from the projection",
+    )
     for flag in ("--voter", "--retained"):
         parser.add_argument(
             flag,
@@ -106,6 +126,11 @@ def main():
             agent_group=args.agent_group,
             voter_generation=args.voter_generation,
             retired_members=args.retired_members,
+            retained_catalog_voters=[
+                (root, [int(v) for v in roster.split(",")])
+                for root, roster in args.retained_catalog_voters
+            ],
+            catalog_snapshot_profiles=args.catalog_snapshot_profile,
             replica_envelopes_pin=args.replica_envelopes,
             auth_roots=args.auth_root,
         )

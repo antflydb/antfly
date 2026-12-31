@@ -32,6 +32,36 @@ from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_protected_voter_fixture_binds_the_complete_backend_policy(backend):
+    import test_backup_restore as backup
+
+    options = backup._protected_voter(
+        backend, auth_enabled=True, owner_volume=True
+    ).values[0]
+    assert options == {
+        "backend": backend,
+        "protect_primary": True,
+        "protect_raft_transfer": backend == "raft",
+        "protect_raft_wal": backend == "raft",
+        "protect_quepaxa_replica": backend == "quepaxa",
+        "auth_enabled": True,
+        "owner_volume": True,
+    }
+    with pytest.raises(TypeError, match="enroll_store_roots"):
+        backup._protected_voter(backend, enroll_store_roots=True)
+    with pytest.raises(TypeError, match="protect_primary"):
+        backup._protected_voter(backend, protect_primary=False)
+    other = "quepaxa" if backend == "raft" else "raft"
+    with pytest.raises(ValueError, match="retain its backend"):
+        backup._protected_voter(backend, data_backend=other)
+
+
+def test_protected_voter_fixture_cannot_substitute_for_standby():
+    with pytest.raises(ValueError, match="voter backend"):
+        migration.VoterAdapter("hot_standby").protected_options()
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
     tmp_path, monkeypatch, backend
 ):
@@ -114,6 +144,108 @@ def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
         current.audit(target, ring)
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "assignment",
+        "plan",
+        "voter",
+        "revision",
+        "projection",
+        "published",
+        "receipt",
+    ],
+)
+def test_cancelled_restore_requires_the_original_plan_and_each_voter_receipt(
+    tmp_path, monkeypatch, backend, fault
+):
+    import voter_qualification as voter
+
+    target = SimpleNamespace(
+        backend=backend,
+        data_node_ids=[4, 5, 6],
+        metadata_admin_urls=["first", "owner"],
+        wait_for_metadata_work_owner=lambda: 1,
+    )
+    case = voter.Migration(
+        migration.Workload("document"),
+        migration.Evidence(backend, "document"),
+        controller=tmp_path,
+    )
+    case.source_topology = (1, {11, 12, 13})
+    groups = {31, 32, 33}
+    plan = dict(id=list(struct.pack("<QQ", 7, 1)), cohort_digest=[4] * 32)
+    projection = hashlib.sha256(
+        json.dumps(plan, separators=(",", ":")).encode()
+    ).hexdigest()
+
+    def assigned(cluster, owner, job_id, node):
+        assert cluster is target and (owner, job_id) == (2, "7")
+        return dict(
+            catalog=(2, "a" * 32),
+            staging=(7, 1),
+            plan_digest="05" * 32 if node == 6 and fault == "plan" else "03" * 32,
+            cohort_digest="04" * 32,
+            projection_sha256=projection,
+            targets={1: (2, groups, "a" * 64, None)},
+            assignments={
+                (3 if node == 6 and fault == "assignment" else 2, group)
+                for group in groups
+            },
+        )
+
+    calls = []
+
+    def observe(url, **kwargs):
+        assert url == "owner/internal/v1/catalog/restore-staging-authority"
+        request = kwargs["json"]
+        node, group = request["node_id"], request["receipt"]["owner_group"]
+        assert request["plan_id"] == plan["id"] and request["include_plan"]
+        calls.append((node, group))
+        change = fault if (node, group) == (6, 33) else None
+        current = dict(plan, altered=True) if change == "projection" else plan
+        response = dict(
+            node_id=5 if change == "voter" else node,
+            plan_id=plan["id"],
+            metadata_group_id=2,
+            metadata_incarnation="a" * 32,
+            progress=dict(
+                state="canceled",
+                revision=8 if change == "revision" else 7,
+                published_owners=int(change == "published"),
+            ),
+            job_json=json.dumps(dict(plan=current, plan_digest=[3] * 32)),
+            receipt=[34 if change == "receipt" else group] * 32,
+        )
+        return SimpleNamespace(status_code=200, json=lambda: response)
+
+    monkeypatch.setattr(voter.backup, "_wait_for_private_restore_plan", assigned)
+    monkeypatch.setattr(voter.backup, "internal_service_headers", dict)
+    monkeypatch.setattr(voter.backup, "wait_until", lambda probe, **_: probe())
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        case._pin_cancelled_groups(target, dict(job_id="7", attempt_id=2))
+        case._cancelled_receipts(target, SimpleNamespace(post=observe))
+    if fault in ("assignment", "plan"):
+        assert not calls
+        return
+    assert calls == [
+        (node, group) for node in target.data_node_ids for group in sorted(groups)
+    ]
+    if fault:
+        assert not hasattr(case, "raft_cancellation") and not case.evidence.observations
+    elif backend == "raft":
+        # A private apply projection cannot become a voting primary.
+        assert not case.cancelled_groups
+        assert case.raft_cancellation == dict(
+            plan_blake3="03" * 32, job_id="7", revision=7, groups=sorted(groups)
+        )
+    else:
+        assert case.cancelled_groups == dict.fromkeys(target.data_node_ids, groups)
+        assert case.evidence.observations["cancelled_owners"]["assignments"] == 9
+
+
 @pytest.mark.parametrize(
     "fault",
     (
@@ -128,6 +260,10 @@ def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
         "changed-data",
         "changed-wal",
         "extra-archive",
+        "changed-cancelled",
+        "unknown-projection",
+        "unverified-projection",
+        "foreign-owner",
     ),
 )
 def test_raft_departure_reconciles_retained_image_and_drained_disk(
@@ -173,8 +309,39 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
     (session / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
     cut = voter._PrimaryCut(root, (42,), stores)
     destination = tmp_path / "departing-voter"
-    departure = voter._RaftDeparture.retain(6, cut, destination, files)
+    cancelled = data.parent / "group-37"
+    cancelled.mkdir()
+    old = cancelled / "directory.key"
+    old.write_bytes(b"cancelled")
+    files[old] = voter.file_sha256(old)
+    target.process_env = {"ANTFLY_RAFT_DATA_KEYRING": "apply-ring"}
+    authority = dict(
+        node=6,
+        plan_blake3="1" * 64,
+        job_id="101",
+        revision=4,
+        groups=[36, 37],
+    )
+
+    def verify(cli, path, owner, keyring, identifier):
+        assert cli == binary and path == cancelled
+        assert owner == f"antfly/data-raft/apply/v1/{identity[12:28].hex()}/group-37"
+        assert keyring == "apply-ring" and identifier == "test"
+        return dict(sha256="4" * 64 if fault == "foreign-owner" else files[old].hex())
+
+    monkeypatch.setattr(voter.backup, "_verify_directory_key", verify)
+    if fault == "unverified-projection":
+        del files[old]
+    if fault in ("foreign-owner", "unverified-projection"):
+        with pytest.raises(AssertionError):
+            voter._RaftDeparture.retain(target, 6, cut, destination, files, authority)
+        assert not destination.exists()
+        return
+    departure = voter._RaftDeparture.retain(
+        target, 6, cut, destination, files, authority
+    )
     assert departure.archive.digest == cut.digest
+    assert departure.binding["cancelled_apply"] == dict(authority, retained=[37])
     assert not voter._retirement_settled(root)
     trash = root / ".antfly-drop-trash"
     trash.mkdir()
@@ -205,6 +372,10 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
         (destination / wal.relative_to(root) / "directory.key").write_bytes(b"other")
     elif fault == "extra-archive":
         shutil.copytree(session, destination / "extra")
+    elif fault == "changed-cancelled":
+        old.write_bytes(b"changed")
+    elif fault == "unknown-projection":
+        shutil.copytree(cancelled, data.parent / "group-99")
 
     def audit(cluster, successor, copies):
         assert cluster is target and successor == ring
@@ -225,8 +396,14 @@ def test_raft_departure_reconciles_retained_image_and_drained_disk(
 
     monkeypatch.setattr(voter, "_audit_successor", audit)
     if fault is not None:
-        with pytest.raises((ValueError, AssertionError)):
+        with pytest.raises((ValueError, AssertionError)) as rejected:
             departure.audit(target, ring)
+        if fault == "unknown-projection":
+            assert rejected.value.args == (
+                "unexpected Raft departure copy",
+                "drained",
+                {"missing": {}, "extra": {"group_apply": 1}, "unenrolled": {}},
+            )
         return
     result = departure.audit(target, ring)
     assert departure.binding.items() <= result.items()
@@ -1687,10 +1864,61 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     assert calls == [*expected, "rollback", "close"]
 
 
+@pytest.mark.parametrize("stop", ["capture", "resume", "deadline"])
+def test_standby_control_does_not_accept_a_late_or_withdrawn_page(monkeypatch, stop):
+    from retained_statement_qualification import StandbyPage
+
+    case = migration.Workload("document")
+    held = StandbyPage("primary", case, {"remote_snapshot": "native2:old"})
+    rows = case.rows | {"later": case.later}
+    requests = []
+    monkeypatch.setattr(migration.time, "monotonic", lambda: 100 + len(requests))
+
+    def post(url, *, json, timeout, **options):
+        requests.append(timeout)
+        keys = sorted(rows)[1:] if "remote_snapshot" in json else [min(rows)]
+        hits = [{"_id": k, "_source": rows[k], "_sort": [k]} for k in keys]
+        return _reader_reply(
+            responses=[{"remote_snapshot": "native2:fresh", "hits": {"hits": hits}}]
+        )
+
+    reader = SimpleNamespace(session=SimpleNamespace(post=post), api_url="promoted")
+    limits = dict(max_rows=2, max_bytes=2048, memory_bytes=4 << 20, concurrency=1)
+    boundary = {"capture": 1, "resume": 2, "deadline": None}[stop]
+    with (
+        pytest.raises(
+            RecoveryDeadlineExceeded if boundary is None else InterruptedError
+        ),
+        operation_control.admitted(
+            102 if boundary is None else 103,
+            limits,
+            cancelled=lambda: len(requests) == boundary,
+        ),
+    ):
+        held.assert_current(reader, case)
+        pytest.fail("accepted a late or withdrawn control page")
+    assert requests == {"capture": [3], "resume": [3, 2], "deadline": [2, 1]}[stop]
+
+
 @pytest.mark.parametrize("mode", migration.MODES)
 @pytest.mark.parametrize("endpoint", ["primary", "promoted"])
 @pytest.mark.parametrize(
-    "fault", [None, "missing_cut", "token", "source", "reused_cut", "stale"]
+    "fault",
+    [
+        None,
+        "missing_cut",
+        "token",
+        "source",
+        "reused_cut",
+        "stale",
+        "warmed_account",
+        "current_wrong_denial",
+        "current_header",
+        "current_version",
+        "current_profile",
+        "fresh_allowed",
+        "fresh_disclosed",
+    ],
 )
 def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
     monkeypatch, mode, endpoint, fault
@@ -1702,6 +1930,8 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
     cut = {"remote_snapshot": "native2:old", "search_after": [first]}
     page = readers.StandbyPage("primary", case, cut)
     calls = []
+    authorized = []
+    first_requests = []
 
     def session():
         def post(url, *, json, allow_redirects, **options):
@@ -1720,13 +1950,38 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
                 if fault == "source":
                     return _reader_reply(401, debug=case.later["body"])
                 return _reader_reply(401, error="unauthorized")
+            if len(calls) == 4:
+                assert [json] == authorized
+                if fault == "warmed_account":
+                    return _reader_reply(200, responses=[])
+                if fault == "current_wrong_denial":
+                    return _reader_reply(
+                        409, error="retained_query_snapshot_unavailable"
+                    )
+                if fault == "current_profile":
+                    return _reader_reply(401, profile={"count": len(case.rows)})
+                denied = _reader_reply(401, error="unauthorized")
+                if fault == "current_header":
+                    denied.headers["X-Detail"] = json["remote_snapshot"]
+                if fault == "current_version":
+                    denied.headers["x-antfly-version"] = "v1"
+                return denied
+            if len(calls) == 5:
+                assert [json] == first_requests
+                if fault == "fresh_allowed":
+                    return _reader_reply(200, responses=[])
+                if fault == "fresh_disclosed":
+                    return _reader_reply(401, debug=case.later["body"])
+                return _reader_reply(401, error="unauthorized")
             token = "native2:old" if fault == "reused_cut" else "native2:fresh"
             rows = case.rows | {"later": case.later}
             if len(calls) == 2:
                 assert "remote_snapshot" not in json
+                first_requests.append(json)
                 keys = [first]
             else:
                 assert json["remote_snapshot"] == token
+                authorized.append(json)
                 keys = sorted(case.rows if fault == "stale" else rows)[1:]
             hits = [{"_id": k, "_sort": [k], "_source": rows[k]} for k in keys]
             return _reader_reply(
@@ -1738,13 +1993,169 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
 
     monkeypatch.setattr(readers, "requests", SimpleNamespace(Session=session))
     with pytest.raises(AssertionError) if fault else nullcontext():
-        page.assert_withdrawn(
+        responses, fresh = page.assert_withdrawn(
             SimpleNamespace(url=endpoint),
             dict(key_id=1, encoded="old"),
             dict(key_id=2, encoded="sibling"),
         )
-    controls = 2 if fault in (None, "stale") else int(fault == "reused_cut")
-    assert calls == ["Bearer old", *(["Bearer sibling"] * controls)]
+        assert [r.status_code for r in responses] == [401, 200, 200, 401, 401]
+        assert fresh.origin == endpoint and [fresh.continuation] == authorized
+    expected = ["Bearer old"]
+    if fault not in ("missing_cut", "token", "source"):
+        expected.append("Bearer sibling")
+        if fault != "reused_cut":
+            expected.append("Bearer sibling")
+            if fault != "stale":
+                expected.append("Bearer old")
+                if fault in (None, "fresh_allowed", "fresh_disclosed"):
+                    expected.append("Bearer old")
+    assert calls == expected
+
+
+def test_promoted_verifier_does_not_warm_the_retained_reader(monkeypatch):
+    import test_standby as ha
+
+    users = []
+    replies = iter(
+        [
+            _reader_reply(403),
+            _reader_reply(503, code="ha_mutation_not_replicated"),
+            _reader_reply(409, error="StoreRootEnrollmentChanged"),
+        ]
+    )
+    listener = SimpleNamespace(
+        auth_url="auth",
+        request_raw=lambda *args, **kwargs: next(replies),
+        post=lambda path, body: body,
+    )
+    monkeypatch.setattr(ha, "AuthApi", lambda url, node: listener)
+    monkeypatch.setattr(ha, "_wait_for_admin_auth", lambda url: True)
+    monkeypatch.setattr(ha, "_as", lambda client, user, password: users.append(user))
+    cluster = SimpleNamespace(standby=SimpleNamespace(url="promoted"))
+    assert (
+        ha._authenticated_promoted_writer(cluster, {"pq_key_id": "a" * 64}) is listener
+    )
+    assert users == ["revoked", "admin"]
+    assert not list(replies)
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "origin",
+        "mode",
+        "membership",
+        "changed_request",
+        "reader",
+        "retired",
+        "reader_token",
+        "retired_token",
+        "changed_image",
+        "cold_disclosure",
+        "lost_cut",
+        "reissued_cut",
+        "missing_row",
+        "extra_row",
+        "warmed_disclosure",
+    ],
+)
+def test_promoted_reader_resumes_the_same_warm_page_after_restart(
+    monkeypatch, mode, fault
+):
+    import retained_statement_qualification as readers
+
+    case = next(c for c in readers.cases() if c.mode == mode)
+    rows = case.rows | {"later": case.later}
+    old = readers.StandbyPage("former", case, {"remote_snapshot": "native2:former"})
+    warm = SimpleNamespace(url="promoted")
+    cold = SimpleNamespace(url="other" if fault == "origin" else warm.url)
+    retired = {"key_id": 1, "encoded": "withdrawn"}
+    control = {"key_id": 2, "encoded": "sibling"}
+    calls = []
+    saved = []
+
+    def listener(client, credential):
+        def post(url, *, json, headers, allow_redirects, timeout):
+            assert url == f"{warm.url}/tables/{case.table}/query"
+            assert headers == {"Prefer": "retained-snapshot"} and not allow_redirects
+            if client is cold:
+                calls.append((credential["encoded"], json))
+            if credential is retired:
+                denied = _reader_reply(401, error="unauthorized")
+                if client is cold and fault == "cold_disclosure":
+                    denied.headers["X-Detail"] = json["remote_snapshot"]
+                if client is cold and fault == "warmed_disclosure" and len(calls) == 3:
+                    denied = _reader_reply(200, responses=[])
+                return denied
+            token = "native2:promoted"
+            if client is cold and fault == "lost_cut":
+                return _reader_reply(409, error="retained_query_snapshot_unavailable")
+            if "remote_snapshot" in json:
+                keys = sorted(rows)[1:]
+                if client is warm:
+                    saved.append(json)
+                elif fault == "reissued_cut":
+                    token = "native2:new"
+                elif fault == "missing_row":
+                    keys.pop()
+                elif fault == "extra_row":
+                    keys.append(keys[-1])
+            else:
+                keys = [min(rows)]
+            hits = [{"_id": key, "_source": rows[key], "_sort": [key]} for key in keys]
+            return _reader_reply(
+                responses=[{"remote_snapshot": token, "hits": {"hits": hits}}]
+            )
+
+        return nullcontext(
+            SimpleNamespace(session=SimpleNamespace(post=post), api_url=client.url)
+        )
+
+    monkeypatch.setattr(readers, "bearer_reader", listener)
+    _, promoted = old.assert_withdrawn(warm, retired, control)
+    (expected,) = saved
+    if fault == "mode":
+        case = next(c for c in readers.cases() if c.mode != mode)
+    elif fault == "membership":
+        promoted.case.rows.pop("later")
+    elif fault == "changed_request":
+        promoted.continuation["search_after"] = ["changed"]
+    elif fault == "reader":
+        control = {"key_id": 3, "encoded": "another-reader"}
+    elif fault == "retired":
+        retired = {"key_id": 4, "encoded": "another-withdrawn"}
+    elif fault == "reader_token":
+        control["encoded"] = "substituted-sibling"
+    elif fault == "retired_token":
+        retired["encoded"] = "substituted-withdrawn"
+    elif fault == "changed_image":
+        # The first row is outside the continuation. Changing both copies
+        # must still fail before serving a page from a different image.
+        first = min(case.rows)
+        for expected_rows in (case.rows, promoted.case.rows):
+            expected_rows[first]["body"] = "changed"
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        replies = promoted.assert_reopened(cold, case, retired, control)
+        assert [reply.status_code for reply in replies] == [401, 200, 401]
+    count = {
+        "cold_disclosure": 1,
+        "lost_cut": 2,
+        "reissued_cut": 2,
+        "missing_row": 2,
+        "extra_row": 2,
+        "warmed_disclosure": 3,
+        None: 3,
+    }.get(fault, 0)
+    assert (
+        calls
+        == [
+            ("withdrawn", expected),
+            ("sibling", expected),
+            ("withdrawn", expected),
+        ][:count]
+    )
 
 
 @pytest.mark.parametrize("mode", migration.MODES)
@@ -1763,14 +2174,23 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
         "mutated_expected",
         "lost_resume",
         "empty_token",
+        "replay_fresh_stale",
+        "rewrap_fresh_stale",
         "fenced_owner_served",
         "fenced_token_disclosed",
         "fenced_source_disclosed",
+        "fenced_rewrite_disclosed",
+        "fenced_header_disclosed",
+        "fenced_partial",
         "promoted_reused_token",
+        "promoted_unavailable",
+        "promoted_fresh_stale",
         "cold_reused_token",
         "cold_wrong_conflict",
         "cold_wrong_status",
         "cold_token_disclosed",
+        "cold_unavailable",
+        "cold_fresh_stale",
     ],
 )
 def test_standby_rewrite_requires_replay_and_cold_index_removal(
@@ -1791,6 +2211,7 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
     response = SimpleNamespace(status_code=201, json=lambda: receipt)
     stages = []
     pages = []
+    controls = []
     cut = "native2:before"
     first = min(workload.rows)
 
@@ -1802,6 +2223,35 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         assert json["order_by"] == [{"field": "_id"}]
         assert json["fields"] == ["body"]
         rows = workload.rows
+        if pages and json.get("remote_snapshot") != cut:
+            if stages:
+                assert endpoint == "standby"
+                phase = "cold" if "restart" in stages else "promoted"
+            else:
+                assert endpoint == "primary"
+                phase = "replay" if len(controls) < 2 else "rewrap"
+            token = "native2:" + phase
+            current = {k: row for k, (row, _) in records.items()}
+            if "remote_snapshot" not in json:
+                controls.append((phase, "capture"))
+                assert json["limit"] == 1
+                keys = [first]
+            else:
+                controls.append((phase, "resume"))
+                assert json["remote_snapshot"] == token
+                assert json["search_after"] == [first]
+                assert json["limit"] > len(current)
+                if fault == f"{phase}_unavailable":
+                    return _reader_reply(
+                        409, error="retained_query_snapshot_unavailable"
+                    )
+                if fault == f"{phase}_fresh_stale":
+                    current[key] = {"body": old}
+                keys = sorted(current)[1:]
+            hits = [{"_id": k, "_source": current[k], "_sort": [k]} for k in keys]
+            return _reader_reply(
+                responses=[{"remote_snapshot": token, "hits": {"hits": hits}}]
+            )
         if "remote_snapshot" not in json:
             assert not stages and not pages
             assert endpoint == "primary" and json["limit"] == 1
@@ -1824,6 +2274,10 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
                         message["opaque"] = cut
                     if fault == "fenced_source_disclosed":
                         message["debug"] = key
+                    if fault == "fenced_rewrite_disclosed":
+                        message["debug"] = records[key][0]["body"]
+                    if fault == "fenced_partial":
+                        message["aggregations"] = {"count": len(records)}
                 elif endpoint == "standby" and fault != "promoted_reused_token":
                     status = 409
                     message = {"error": "retained_query_snapshot_unavailable"}
@@ -1838,9 +2292,10 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
                             message["opaque"] = cut
                 else:
                     status, message = 200, {"hits": [{"body": old}]}
-                return SimpleNamespace(
-                    status_code=status, json=lambda: message, text=str(message)
-                )
+                reply = _reader_reply(status, **message)
+                if endpoint == "primary" and fault == "fenced_header_disclosed":
+                    reply.headers["X-Detail"] = cut
+                return reply
             assert endpoint == "primary" and records[key][0]["body"] != old
             pages.append("resume")
             if fault == "lost_resume" and pages.count("resume") == 1:
@@ -1981,16 +2436,18 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         ):
             assert "reader_replay" not in evidence.observations
             assert pages.count("resume") == (0 if fault == "empty_token" else 1)
-        if fault in ("refresh_after_rewrap", "reissued_token"):
+        if fault == "replay_fresh_stale":
+            assert "reader_replay" not in evidence.observations
+            assert controls[-1] == ("replay", "resume")
+        if fault in ("refresh_after_rewrap", "reissued_token", "rewrap_fresh_stale"):
             assert "reader_replay" in evidence.observations
             assert "reader_rewrap" not in evidence.observations
-        if fault in (
-            "fenced_owner_served",
-            "fenced_token_disclosed",
-            "fenced_source_disclosed",
-            "promoted_reused_token",
-        ):
+            assert controls[-1] == ("rewrap", "resume")
+        if fault.startswith(("fenced_", "promoted_")):
             assert "reader_fencing" not in evidence.observations
+        if fault in ("promoted_unavailable", "promoted_fresh_stale"):
+            assert controls[-1] == ("promoted", "resume")
+            assert stages == ["promotion"]
         if fault.startswith("cold_"):
             assert stages == ["promotion", "restart"]
             assert pages[-3:] == ["primary", "standby", "cold-standby"]
@@ -2014,6 +2471,11 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             "primary",
             "standby",
             "cold-standby",
+        ]
+        assert controls == [
+            (phase, step)
+            for phase in ("replay", "rewrap", "promoted", "cold")
+            for step in ("capture", "resume")
         ]
         for step in ("reader_replay", "reader_rewrap", "reader_fencing"):
             report = evidence.observations[step]

@@ -83,11 +83,52 @@ PROOF_TESTS = {
     "raft": "statement hybrid scale authenticates 4096 placements across a cold checkpoint",
     "quepaxa": "statement hybrid scale authenticates 4096 placements across a cold QuePaxa checkpoint",
 }
+CATALOG_RECOVERY_TESTS = (
+    "file checkpoint preserves metadata snapshot encoding and authenticates the mapped payload",
+    "file checkpoint preserves metadata snapshot cut and witness checks in streaming inspection",
+    "file checkpoint preserves metadata snapshot authority across compacted and rebuilt catalog rewrap",
+    "file checkpoint preserves metadata snapshot through interrupted compacted catalog voter rebuild",
+    "SQL command fence ordinary catalog DDL journals exact topology outcomes across cold replicas and eviction",
+    "SQL scope retirement native admission retains exact outcomes and cancellation across cold standalone Raft and snapshot owners",
+    "SQL scope retirement raced committed definition and topology commands preserve custody without blocking later entries",
+    "SQL scope retirement native drainage fences new commands preserves completion and retains exact cold proof",
+    "SQL scope retirement physical children borrow exact root custody without independent catalog publication",
+    "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history",
+    "SQL native generation retirement cold loss evidence outlives public job expiry without deciding named custody",
+    "SQL native generation retirement counted publication rejoins exact loss proof across cold verification",
+)
+
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "schema validation publication QuePaxa bootstrap binds the assignment and rejects older work after adoption",
+    "schema validation publication retained query recipes bind exact primary text selection",
+    "managed consensus snapshot preserves logical receipts and authenticates retained ciphertext copies",
+    "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry",
+    "data runtime managed source worker issues its configured grant and retires after replica removal",
+    "data runtime native reset generation two births a real owner under the current recovering Boot",
+    "distributed txn external session purpose and delivery receipts survive cold recovery without ordinary commit",
+    "initial child root receipt requires enrollment across released Raft provision and release replay",
+    "initial child root receipt requires enrollment current reporter and exact live placement",
+    "relational integrity restore staging preserves digest-only retries without accepting missing native proofs",
+    "remote metadata native report cache neutrality requires a verified report subtype",
+    "SQL native image attempts durably supersede an uninitialized reservation and reject prior UUID reuse",
+    "SQL native initial foreign-key boot admission binds the unpublished reservation",
+    "SQL native restore terminal delivery rejoins published job and exact irreversible image loss across cold reopen",
+    "SQL relation boot proof binds actual process action reporter root and clean proof",
+    "SQL relation lifetime native restore acceptance binds actual image position attempt and current initialized Boot",
+    "QuePaxa voter WAL publication pins protected enrollment and the verified snapshot until selection",
+    *CATALOG_RECOVERY_TESTS,
+    "QuePaxa data voter resumes selected snapshot after interrupted native install",
+    "QuePaxa data voter resumes selected snapshot after interrupted protected staging",
     "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen",
     "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn",
+    "relational index publication claim delivery splits actual target bytes and proves exact coverage",
+    "relational index publication snapshot key registry requires the QuePaxa delivery decoder",
+    "storage.hot_standby adopted primary preserves its WAL suffix across receiver restarts",
+    "storage.hot_standby adopted primary rejects a substituted slot store and restarts after rewrap",
+    "storage.hot_standby adopted primary rejects an unbound or nonterminal transfer",
+    "storage.hot_standby unmarked writer suffix survives ambiguous recovery without progress repair",
     "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt",
     "relational index publication hybrid proof policy follows the accepted delivery through completion",
     "schema validation publication durable ledger atomic ACKs decisions evidence and cold recovery",
@@ -147,6 +188,38 @@ STORAGE_TESTS = (
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
+    "artifact graph expansion rechecks historical target producers and rejects filtered sources",
+    "api http point lookup retries bounded local readiness races",
+    "artifact graph expansion pins membership and stored hits to the ranked shard generations",
+    "artifact graph expansion stops canceled ranked and selected reads and preserves owner denials",
+    "graph projection routes reject a generation from a displaced page owner",
+    "provisioned routed searches keep the original role and both cancellation sources through group delivery",
+    "retained graph statement cut binds protected membership to graph aliases and the live grant",
+    "retained read client search cohort binds qualified list scores and rejects ambiguous weight names",
+    "retained read client search cohort bounds authorized member vector counts and parent facets",
+    "retained read client search cohort counts the same bounded sparse and dense member union as ranking",
+    "retained read client search cohort keeps the authorized grouped reranker projection private",
+    "retained read client search cohort keeps the row and artifact grants on remote MATCH anchors",
+    "retained read client search cohort only certifies exhausted single vector windows",
+    "retained read client search cohort reserves one unambiguous text source beside a sparse list",
+    "storage.db snapshot admission binds dense members and aggregation inputs to source grants",
+    "storage.db snapshot admission binds named passage highlights and ancestors to one granted cut",
+    "storage.db snapshot admission binds primary graph membership before ordered paging",
+    "storage.db snapshot admission binds sparse document embeddings to one producer and projection",
+    "storage.db snapshot admission filters a named context ranking on the same primary cut",
+    "storage.db snapshot admission pins context hydration on a live timeline without widening public reads",
+    "storage.db snapshot admission pins named embedding values and rechecks their source grants",
+    "storage.db snapshot admission pins sparse members and parent grants across replacement",
+    "storage.db snapshot admission rechecks mixed member source grants at delivery",
+    "storage.db snapshot admission rechecks sparse source grants in mixed statement windows",
+    "retained read client search cohort keeps one pin when its completed prefix advances",
+    "retained read client search cohort rechecks cancellation and standby tenure before native row and graph callbacks",
+    "retained read client search cohort spends a distributed release once at synchronous delivery",
+    "retained read client search cohort stops wire delivery after a blocked start or first write",
+    "typed internal query workers preserve identity generation validation and discard canceled unfenced replies",
+    "artifact graph expansion retains earlier traversal grants through chained ranked inputs",
+    "artifact graph expansion preserves a fusion denial across source cutover",
+    "graph retrievers use the coordinator across groups and for a single published text owner",
     "provisioned routed searches check cancellation and lookup timeout even without a standby gate",
     "provisioned routed searches and document reads preserve standby authority through handoff",
     "provisioned routed searches stop streaming document scans at standby revocation",
@@ -201,6 +274,8 @@ AUTHORIZATION_TESTS = (
     # The grants check covers every referenced input. Projection and join
     # costing can change physical reads only after that admission succeeds.
     "SQL relation access authorizes each alias before projecting live managed fields",
+    "SQL relation access intersects managed aggregate filters with a fully public scoped WHERE",
+    "SQL relation access managed aggregate intersection preserves nullable inputs and SQL residuals",
     "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages",
     "SQL derived demand keeps set output separate from correlated lexical inputs",
     "SQL derived demand preserves existence after set comparisons grouping and paging",
@@ -324,6 +399,7 @@ def _migration_pins(row):
         if name != "retained-4":  # The detached copy shares the donor's IDs.
             yield "post-recovery stores", audit["store_ids_sha256"]
     if departure := row["post_recovery"].get("raft_departure"):
+        yield "cancelled owner plan", departure["cancelled_apply"]["plan_blake3"]
         for field in (
             "root_sha256",
             "data_sha256",
@@ -842,6 +918,7 @@ def _validate_recovered_voters(expect, row, backend):
             data_sha256=valid_nonempty_pin,
             wal_sha256=valid_nonempty_pin,
             session_sha256=valid_nonempty_pin,
+            cancelled_apply=lambda item: isinstance(item, dict),
         )
         groups = row["enrollment"]["groups"]
         _expect(
@@ -852,11 +929,34 @@ def _validate_recovered_voters(expect, row, backend):
             session_copies=lambda n: _positive(n) and n >= 2,
             session_inventory_sha256=valid_nonempty_pin,
         )
-        if canonical_json_sha256({key: departure[key] for key in binding}) != row[
-            "rewrap"
-        ]["raft_departure_sha256"] or departure["session_inventory_sha256"] in {
-            a["inventory_sha256"] for a in audits.values()
-        }:
+
+        def group_ids(values):
+            return (
+                type(values) is list
+                and all(_positive(group) and group < 1 << 63 for group in values)
+                and values == sorted(set(values))
+            )
+
+        _expect(
+            departure,
+            "cancelled_apply",
+            node=node,
+            plan_blake3=valid_nonempty_pin,
+            job_id=row["cancellation"]["job_id"],
+            revision=_positive,
+            groups=group_ids,
+            retained=group_ids,
+        )
+        private = departure["cancelled_apply"]
+        bound = canonical_json_sha256({key: departure[key] for key in binding})
+        if (
+            len(private["groups"]) != len(groups)
+            or set(private["groups"]).intersection(groups)
+            or not set(private["retained"]) <= set(private["groups"])
+            or bound != row["rewrap"]["raft_departure_sha256"]
+            or departure["session_inventory_sha256"]
+            in {a["inventory_sha256"] for a in audits.values()}
+        ):
             raise ValueError("mismatched post-recovery Raft departure")
 
 

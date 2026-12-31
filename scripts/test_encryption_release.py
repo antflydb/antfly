@@ -26,6 +26,7 @@ import pytest
 
 from recovery import encryption_qualification as migration
 from recovery import encryption_release as gate
+from recovery.zig_evidence import require_passes
 from test_local_transport import (
     _ACTIVATION_SCALE,
     _drill_envelope,
@@ -155,6 +156,48 @@ def test_release_requires_named_engine_results_in_the_statement_ladder():
     assert {
         name: names.count(name) for name in required if names.count(name) != 1
     } == {}
+
+
+def test_native_retirement_requires_each_retained_proof_in_catalog_and_release():
+    required = (
+        "SQL native generation retirement canonical fence survives repeated successor boots and rejects canceled or foreign history",
+        "SQL native generation retirement cold loss evidence outlives public job expiry without deciding named custody",
+        "SQL native generation retirement counted publication rejoins exact loss proof across cold verification",
+    )
+    checks = _engine_results()
+    summary = "Build Summary: 61/61 steps succeeded\n"
+    for name in required:
+        assert name in migration.CATALOG_RECOVERY_TESTS
+        assert name in checks
+        incomplete = "".join(row for key, row in checks.items() if key != name)
+        with pytest.raises(ValueError, match=name):
+            gate.engine_checks((incomplete + summary).splitlines())
+
+
+def test_recovery_evidence_distinguishes_test_modules_from_text_in_a_name():
+    scope = "SQL scope retirement native drainage fences new commands preserves completion and retains exact cold proof"
+    assert scope in migration.CATALOG_RECOVERY_TESTS
+    other = "another.test.required"
+    summary = "Build Summary: 61/61 steps succeeded"
+    lines = [
+        f"1/2 metadata.retirement.scope.test.test.{scope}...",
+        f"TIMING\t1\t2\t3\t4\tmetadata.retirement.scope.test.test.{scope}",
+        "OK",
+        f"2/2 module.test.{other}...OK",
+        "2 passed; 0 skipped; 0 failed; 0 leaked.",
+        summary,
+    ]
+    assert require_passes(lines, (scope, other)) == sorted((scope, other))
+    with pytest.raises(ValueError, match="missing engine evidence"):
+        require_passes(lines, (scope, "required"))
+    with pytest.raises(ValueError, match="required engine regression did not pass"):
+        require_passes([lines[0], "SKIP", *lines[3:]], (scope, other))
+    # The same header could be a test.zig module or a declaration that
+    # starts with test. A single result cannot satisfy two required names.
+    ambiguous = ["1/1 module.test.test.required...OK", summary]
+    assert require_passes(ambiguous, ("test.required",)) == ["test.required"]
+    with pytest.raises(ValueError, match="ambiguous Zig test name"):
+        require_passes(ambiguous, ("required", "test.required"))
 
 
 def test_private_projection_order_requires_the_planner_target_in_ci_and_release():
@@ -603,6 +646,42 @@ def test_raft_departure_requires_the_original_disk_and_archive(node, fault):
 
 
 @pytest.mark.parametrize(
+    "field,value",
+    [
+        ("node", 4),
+        ("job_id", "8888"),
+        ("revision", 0),
+        ("groups", [31, 33]),
+        ("groups", [31, 33, 42]),
+        ("retained", [33, 34]),
+        ("retained", [31, 31]),
+        ("retained", [31.0]),
+        ("retained", []),
+        ("retained", [31, 32, 33]),
+    ],
+)
+def test_raft_cancelled_apply_is_limited_to_assigned_groups(field, value):
+    node = next(n for n in VOTERS if migration.NODES[n][0] == "raft")
+    report = migration_evidence(node)
+    facts = report["observations"]
+    disk = facts["post_recovery"]["raft_departure"]
+    disk["cancelled_apply"][field] = value
+    # Rebuild the commitment so only the authority and membership checks
+    # decide whether this cancelled private projection is admissible.
+    binding = {
+        name: item
+        for name, item in disk.items()
+        if name not in ("removed_groups", "session_copies", "session_inventory_sha256")
+    }
+    facts["rewrap"]["raft_departure_sha256"] = migration.canonical_json_sha256(binding)
+    if field == "retained" and value in ([], [31, 32, 33]):
+        assert migration.validate(node, report) == report
+    else:
+        with pytest.raises(ValueError, match="cancelled_apply|Raft departure"):
+            migration.validate(node, report)
+
+
+@pytest.mark.parametrize(
     "node", [node for node in VOTERS if migration.NODES[node][0] == "quepaxa"]
 )
 def test_quepaxa_history_cannot_use_a_drained_raft_receipt(node):
@@ -745,7 +824,7 @@ def test_release_admits_only_bound_nonoverlapping_drills(
 
     def focused(candidate, focus):
         result = run(candidate, focus)
-        if focus == gate.local.STANDBY_FOCUS and change == "late-finish":
+        if focus == gate.local.QUEPAXA_DERIVED_FOCUS and change == "late-finish":
             result["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
         completed[focus] = datetime.fromisoformat(result["finished_at"])
         return result
@@ -914,6 +993,8 @@ def test_release_audit_rechecks_identical_byte_replacements(
         ("wrong-observation", r"invalid encryption observation resume\.job_id"),
         ("wrong-driver", "mismatched package evidence"),
         ("reused-enrollment", "reused QuePaxa enrollment inventory"),
+        ("replayed-catalog", "invalid QuePaxa catalog snapshot rotation receipt"),
+        ("missing-catalog", "incomplete QuePaxa catalog snapshot rotation"),
         ("float-version", "inconsistent release inputs"),
     ],
 )
@@ -933,7 +1014,7 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
     elif change == "future-finish":
         report["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
     elif change == "late-drill":
-        last = datetime.fromisoformat(report["standby_promotion"]["finished_at"])
+        last = datetime.fromisoformat(report["quepaxa_derived_grants"]["finished_at"])
         report["finished_at"] = (last - timedelta(microseconds=1)).isoformat()
     elif change == "overlap":
         prior = datetime.fromisoformat(report["controller_takeover"]["finished_at"])
@@ -957,9 +1038,98 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
         field = "active_store_inventory_sha256"
         copied = stores["quepaxa-document-full"][field]
         stores["quepaxa-relational-full"][field] = copied
+    elif change == "replayed-catalog":
+        receipts = report["catalog_rotation"][gate.local.CATALOG_SNAPSHOTS]
+        receipts[0]["cold_receipt_sha256"] = receipts[1]["receipt_sha256"]
+    elif change == "missing-catalog":
+        del report["catalog_rotation"][gate.local.CATALOG_SNAPSHOTS]
     elif change == "float-version":
         report["version"] = 1.0
     # Re-pin after mutation so the digest gate cannot hide semantic failures.
+    digest = _save_report(path, report)
+    with pytest.raises(ValueError, match=reason):
+        gate.audit(binary, log, path, digest, 3600)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ("missing", "inconsistent release inputs"),
+        ("swapped", "mismatched package evidence"),
+        ("partial", "mismatched package evidence"),
+        ("duplicate", "mismatched package evidence"),
+        ("binary", "mismatched package evidence"),
+        ("overlap", "out of order release drill"),
+        ("missing-storage", "mismatched package evidence"),
+        ("wrong-storage", "derived storage evidence"),
+        ("unverified-storage", "derived storage evidence"),
+        ("statement-grants", "derived grant evidence"),
+        ("missing-revocation", "incomplete packaged revocation evidence"),
+        ("missing-step", "incomplete packaged revocation checks"),
+        ("extra-step", "incomplete packaged revocation checks"),
+        ("denied-positive", "invalid packaged revocation outcome"),
+        ("allowed-revoked", "invalid packaged revocation outcome"),
+        ("denied-regrant", "invalid packaged revocation outcome"),
+        ("float-status", "invalid packaged revocation outcome"),
+    ],
+)
+def test_release_audit_requires_backend_bound_derived_grants(
+    release, backend, change, reason
+):
+    binary, log, path, report = release
+    key = f"{backend}_derived_grants"
+    other = "raft" if backend == "quepaxa" else "quepaxa"
+    drill = report[key]
+    case = (
+        "test_context_sources_auth.py::"
+        f"test_default_text_rechecks_generated_chunk_source_grants[encrypted-{backend}]"
+    )
+    storage = drill["derived_storage"]
+    steps = drill["query_revocation"][case]
+    if change == "missing":
+        del report[key]
+    elif change == "swapped":
+        report[key] = report[f"{other}_derived_grants"]
+    elif change == "partial":
+        drill["passed"].remove(case)
+        report["passed"].remove(case)
+        del storage[case], drill["query_revocation"][case]
+    elif change == "duplicate":
+        drill["passed"].append(case)
+    elif change == "binary":
+        drill["sha256"]["antfly"] = report["sha256"]["components"]
+    elif change == "overlap":
+        prior = "catalog_rotation" if backend == "raft" else "raft_derived_grants"
+        finish = datetime.fromisoformat(report[prior]["finished_at"])
+        drill["started_at"] = (finish - timedelta(microseconds=1)).isoformat()
+    elif change == "missing-storage":
+        del storage[case]
+    elif change == "wrong-storage":
+        storage[case] = {f"{other}_derived_storage": "authenticated-and-scanned"}
+    elif change == "unverified-storage":
+        storage[case] = {f"{backend}_derived_storage": "skipped"}
+    elif change == "statement-grants":
+        if backend == "quepaxa":
+            drill["quepaxa_statement_grants"].popitem()
+        else:
+            drill["quepaxa_statement_grants"] = report["quepaxa_derived_grants"][
+                "quepaxa_statement_grants"
+            ]
+    elif change == "missing-revocation":
+        del drill["query_revocation"][case]
+    elif change == "missing-step":
+        del steps["default-text-cold-revoked"]
+    elif change == "extra-step":
+        steps["unverified"] = [200]
+    elif change == "denied-positive":
+        steps["default-text-initial"][0] = 403
+    elif change == "allowed-revoked":
+        steps["default-text-cold-revoked"][-1] = 200
+    elif change == "denied-regrant":
+        steps["default-text-regranted"][-1] = 403
+    elif change == "float-status":
+        steps["default-text-revoked"][-1] = 403.0
     digest = _save_report(path, report)
     with pytest.raises(ValueError, match=reason):
         gate.audit(binary, log, path, digest, 3600)

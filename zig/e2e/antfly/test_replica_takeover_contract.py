@@ -15,11 +15,141 @@
 
 """Offline checks for the Raft and QuePaxa takeover observations."""
 
+import signal
 from types import SimpleNamespace
+from unittest.mock import Mock, call, create_autospec
 
 import pytest
 
 import replica_takeover as takeover
+
+
+@pytest.mark.parametrize(
+    "scenario", ["takeover", "refused", "no-dispatch", "failed-dispatch", "failed-turn"]
+)
+def test_takeover_pauses_once_at_admitted_dispatch_and_resumes_voters(
+    monkeypatch, scenario
+):
+    voters = [Mock() for _ in range(3)]
+    for process in voters:
+        process.poll.return_value = None
+    failed = Mock()
+    failed.poll.return_value = None
+    failed.wait.return_value = -signal.SIGKILL
+    cluster = SimpleNamespace(
+        backend="raft",
+        data_backend="raft",
+        data_procs=voters,
+        metadata_procs=[failed, Mock(), Mock()],
+        restart_crashed_node=Mock(),
+    )
+    before = takeover.Attempt(takeover.Worker(0, 7), 2, 1234, 1)
+    successor = takeover.Attempt(takeover.Worker(1, 8), 3, 1234, 1)
+
+    def signals(*expected):
+        for process in voters:
+            assert process.send_signal.call_args_list == [call(s) for s in expected]
+
+    def submit(*, before_submit):
+        signals()
+        if scenario == "refused":
+            raise RuntimeError("refused")
+        if scenario != "no-dispatch":
+            before_submit()
+            before_submit()  # Multiple dispatch hooks still own a single pause.
+            signals(signal.SIGSTOP)
+            if scenario == "failed-dispatch":
+                raise RuntimeError("failed-dispatch")
+        return {"job_id": "41"}
+
+    def observe(operation, previous=None):
+        signals(signal.SIGSTOP)
+        if scenario == "failed-turn":
+            raise RuntimeError("failed-turn")
+        return successor if previous else before
+
+    def complete():
+        signals(signal.SIGSTOP, signal.SIGCONT)
+        return {"attempt_id": successor.number}
+
+    op = Mock(target=cluster, plan=dict(backend="raft"))
+    op.submit.side_effect = submit
+    op._turn.return_value = "admitted"
+    op.complete_publication.side_effect = complete
+    monkeypatch.setattr(takeover, "wait_until", lambda probe, **_: probe())
+    monkeypatch.setattr(takeover, "observe_running", observe)
+    monkeypatch.setattr(takeover, "_observe_publication_turn", lambda _: "admitted")
+    if scenario == "takeover":
+        assert takeover.take_over(op) == (before, successor)
+        cluster.restart_crashed_node.assert_called_once_with(metadata=True, index=0)
+    elif scenario == "no-dispatch":
+        with pytest.raises(AssertionError, match="qualified restore dispatch"):
+            takeover.take_over(op)
+    else:
+        with pytest.raises(RuntimeError, match=scenario):
+            takeover.take_over(op)
+    op.submit.assert_called_once()
+    if scenario != "takeover":
+        failed.kill.assert_not_called()
+        op.complete_publication.assert_not_called()
+    if scenario in ("refused", "no-dispatch"):
+        signals()
+    else:
+        signals(signal.SIGSTOP, signal.SIGCONT)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_takeover_uses_one_independent_controller(tmp_path, monkeypatch, backend):
+    import test_replica_takeover as fixture
+
+    controller = tmp_path / "controller"
+    controller.mkdir()
+    inputs = tmp_path / "data" / "inputs"
+    inputs.mkdir(parents=True)
+    archive = inputs / "source.afe"
+    archive.write_bytes(b"offline fixture")
+    target = SimpleNamespace(
+        backend=backend,
+        data_node_ids=[4, 5, 6],
+        data_api_urls=["mock://data"],
+        fully_replicated_topology=lambda *a, **kw: (1, {10, 11, 12}),
+    )
+    operation = create_autospec(fixture.ReplicaOperation)
+    monkeypatch.setattr(fixture, "ReplicaOperation", operation)
+    monkeypatch.setattr(fixture, "take_over", lambda _: (None, None))
+    monkeypatch.setattr(fixture, "only_publication", lambda *_: {})
+    monkeypatch.setattr(
+        fixture.backup, "_assert_group_local_rows", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(fixture, "assert_index_rows", lambda *a, **kw: None)
+
+    # Stop before the live process shutdown. Both constructors above this
+    # boundary must bind to the same independently mounted operation slot.
+    class AtRelease(Exception):
+        pass
+
+    def observe(migration, cluster, topology):
+        assert cluster is target and migration.controller is controller
+        assert migration.cancelled_groups == {
+            node: set() for node in target.data_node_ids
+        }
+        raise AtRelease
+
+    monkeypatch.setattr(fixture.Migration, "wait_for_release", observe)
+    with pytest.raises(AtRelease):
+        fixture._recover(
+            target,
+            SimpleNamespace(post=None),
+            fixture.Workload("document"),
+            inputs,
+            None,
+            archive,
+            inputs / "ring",
+            None,
+            controller=controller,
+        )
+    operation.assert_called_once()
+    assert operation.call_args.kwargs["controller"] is controller
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])

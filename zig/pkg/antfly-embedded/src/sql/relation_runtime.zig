@@ -5089,6 +5089,120 @@ test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan
     }
 }
 
+test "SQL relation access managed aggregate intersection preserves nullable inputs and SQL residuals" {
+    const t = std.testing;
+    const Fixture = struct {
+        const visits = [_]?i64{ null, 3, 5 };
+        const keys = [_][]const u8{ "a", "b", "c" };
+        expected: []const ?i64,
+        honor: bool,
+        cursor: catalog.Cursor = undefined,
+        selected: [visits.len]usize = undefined,
+        count: usize = 0,
+        opened: bool = false,
+        delivered: usize = 0,
+
+        fn resolve(_: *anyopaque, _: Allocator, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            return .{
+                .id = 1,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .storage_mode = .document,
+                .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                .managed_private_columns = &.{"amount"},
+                .managed_private_projections = &.{"amount"},
+                .columns = &.{
+                    .{ .name = "visits", .path = "visits", .type = .integer, .nullable = true },
+                    .{ .name = "amount", .path = "amount", .type = .integer, .nullable = false },
+                },
+            };
+        }
+        fn capture(raw: *anyopaque, _: Allocator, scans: []const catalog.StatementScan) !catalog.StatementRead {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try t.expect(!self.opened and scans.len == 1);
+            self.opened = true;
+            const scan = scans[0];
+            try t.expectEqual(1, scan.table.managed_private_projections.len);
+            try t.expectEqualStrings("amount", scan.table.managed_private_projections[0]);
+            try t.expect(scan.request.row_goal == null and scan.request.managed_candidates == null);
+            const terms = scan.request.conditions;
+            try t.expectEqual(self.expected.len, terms.len);
+            for (terms, self.expected) |term, wanted| {
+                try t.expectEqualStrings("visits", term.column);
+                if (wanted) |value| {
+                    try t.expectEqual(.eq, term.op);
+                    try t.expectEqual(value, term.value.integer);
+                } else try t.expectEqual(.is_null, term.op);
+            }
+            // A fallback owner can return the broader population. The
+            // original SQL programs must still give the same answer.
+            rows: for (visits, 0..) |value, i| {
+                if (self.honor) for (terms) |term| {
+                    if (term.op == .is_null) {
+                        if (value != null) continue :rows;
+                    } else if (value == null or value.? != term.value.integer) continue :rows;
+                };
+                self.selected[self.count] = i;
+                self.count += 1;
+            }
+            self.cursor = .{ .ptr = self, .next = next, .close = close };
+            return .{ .ptr = self, .cursors = @as(*const [1]catalog.Cursor, &self.cursor), .close = close };
+        }
+        fn next(raw: *anyopaque, a: Allocator, limit: u32) !catalog.Page {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const end = @min(self.count, self.delivered + limit);
+            const rows = try a.alloc(catalog.Row, end - self.delivered);
+            const layout = try catalog.Row.TypedLayout.init(a, &.{ "visits", "amount" });
+            for (rows, self.selected[self.delivered..end]) |*row, i| {
+                const value: Datum = if (visits[i]) |v| Datum.json(.{ .integer = v }) else .{};
+                row.* = try catalog.Row.fromDatums(a, keys[i], layout, &.{ value, Datum.json(.{ .integer = 7 }) });
+            }
+            self.delivered = end;
+            return .{ .rows = rows, .after = if (end < self.count) rows[rows.len - 1].id else null };
+        }
+        fn backend(self: *@This()) catalog.Backend {
+            return .{ .ptr = self, .supports_expression_access_hints = true, .vtable = &.{ .resolve = resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = check, .open_statement = capture } };
+        }
+        fn close(_: *anyopaque) void {}
+        fn check(_: *anyopaque) !void {}
+    };
+    const a = t.allocator;
+    const runSql = @import("runtime.zig").execute;
+    for ([_][]const u8{
+        "SELECT d.n FROM (SELECT count(amount) FILTER (WHERE visits=$1) AS n FROM reports WHERE visits=$2) d",
+        "WITH q AS MATERIALIZED (SELECT count(CASE WHEN visits=$1 THEN amount END) AS n FROM reports WHERE visits=$2) SELECT n FROM q",
+    }) |sql| {
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        for ([_]i64{ 3, 5 }) |where| {
+            for ([_]bool{ true, false }) |honor| {
+                var fixture: Fixture = .{ .expected = &.{ where, 3 }, .honor = honor };
+                var result = try runSql(a, fixture.backend(), &compiled, &.{ .{ .integer = 3 }, .{ .integer = where } }, .{ .page_rows = 1 });
+                defer result.deinit();
+                try t.expect(fixture.opened);
+                try t.expectEqual(@as(usize, if (honor) @intFromBool(where == 3) else 3), fixture.delivered);
+                try t.expectEqual(1, result.output.rows.len);
+                try t.expectEqualStrings(if (where == 3) "1" else "0", result.output.rows[0][0].string);
+            }
+        }
+    }
+    var nullable = try @import("compiler.zig").compile(a, "SELECT d.n FROM (SELECT count(amount) FILTER (WHERE visits IS NULL) AS n FROM reports WHERE visits IS NULL) d", .{});
+    defer nullable.deinit();
+    var nulls: Fixture = .{ .expected = &.{ null, null }, .honor = true };
+    var result = try runSql(a, nulls.backend(), &nullable, &.{}, .{ .page_rows = 1 });
+    defer result.deinit();
+    try t.expectEqual(1, nulls.delivered);
+    try t.expectEqual(1, result.output.rows.len);
+    try t.expectEqualStrings("1", result.output.rows[0][0].string);
+
+    // Dropping the row with visits=5 before the WHERE residual would
+    // incorrectly hide an error from this statement.
+    var residual = try @import("compiler.zig").compile(a, "SELECT d.n FROM (SELECT count(amount) FILTER (WHERE visits=3) AS n FROM reports WHERE 10/(visits-5)>0) d", .{});
+    defer residual.deinit();
+    var errors: Fixture = .{ .expected = &.{}, .honor = true };
+    try t.expectError(error.SqlDivisionByZero, runSql(a, errors.backend(), &residual, &.{}, .{ .page_rows = 1 }));
+}
+
 test "SQL managed hash join costs private demand per alias including hidden predicates" {
     const Fixture = struct {
         fn check(_: *anyopaque) !void {}

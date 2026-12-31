@@ -2814,9 +2814,9 @@ def _setup_context_standby(cluster, monkeypatch, echo_generator):
     return api
 
 
-def _assert_standby_verifier(api, identity):
+def _assert_standby_verifier(api, identity, *, nonadmin="both_tables"):
     path = "/store-roots/enrollment-status"
-    _as(api, "both_tables", "both_tables")
+    _as(api, nonadmin, nonadmin)
     denied = api.request_raw("POST", path, json=identity, timeout=15)
     assert denied.status_code == 403, denied.text
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -3412,18 +3412,90 @@ def _seed_context_standby(
     return identity, check_revoked
 
 
-def _promote_context_standby(cluster, lsn, identity):
-    cluster.standby.restart()
-    _wait_for_standby_applied(cluster, lsn, require_live_replication=True)
-    fence = _promotion_fence_request(cluster, lsn)
-    cluster.primary.admin_post("/fence", fence)
-    cluster.standby.admin_post("/fence", fence)
-    promotion = cluster.standby.admin_post("/promotion/current-fence", {})
-    assert promotion["promotion"]["data_loss_possible"] is False
+def _authenticated_promoted_writer(cluster, identity):
     promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
     assert _wait_for_admin_auth(promoted.auth_url)
-    _assert_standby_verifier(promoted, identity)
+    # Keep the account that owns the two retained-page keys cold. The
+    # independent seeded user still has read access but cannot enroll roots.
+    _assert_standby_verifier(promoted, identity, nonadmin="revoked")
     return promoted
+
+
+def _promote_context_standby(cluster, lsn, identity):
+    from test_replication_conformance import _promote_applied_writer
+
+    receipt = _promote_applied_writer(cluster, acknowledged_lsn=lsn)
+    return _authenticated_promoted_writer(cluster, identity), receipt
+
+
+def _wait_for_promoted_primary_snapshot(
+    standby, *, timeout_s=HA_TRANSITION_RETRY_TIMEOUT_S
+):
+    # The durable write decision can precede adoption of the live primary.
+    # Only retry that startup window. The first snapshot is the proof, even
+    # if it exposes a different timeline or an unexpected WAL position.
+    deadline = time.monotonic() + timeout_s
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = standby.admin_get_response(
+                "/primary/status", request_timeout_s=min(10.0, remaining)
+            )
+        except ConnectionRefusedError:
+            pass
+        except requests.ConnectionError as error:
+            # Requests wraps urllib3's MaxRetryError. Its reason carries
+            # the underlying socket failure, not just the diagnostic text.
+            inner = error.args[0] if error.args else error
+            reason = getattr(inner, "reason", inner)
+            if not isinstance(reason, ConnectionRefusedError) and not isinstance(
+                getattr(reason, "__cause__", None), ConnectionRefusedError
+            ):
+                raise
+        else:
+            if not (
+                response.status_code == 409
+                and response.content == b"PrimaryUnavailable"
+            ):
+                document = standby._check(response)
+                assert response.status_code == 200
+                return document["snapshot"]
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(HA_TRANSITION_RETRY_INTERVAL_S, remaining))
+    raise AssertionError("promoted primary status unavailable before the deadline")
+
+
+def _restart_promoted_statement_writer(cluster, receipt, identity):
+    """Reopen the persisted promotion with no upstream or warm auth cache."""
+    from test_replication_conformance import _assert_recovered_writer
+
+    primary, standby = cluster.primary, cluster.standby
+
+    def check_fence(node):
+        current = node.admin_get("/fence/current")
+        assert current["held"] is True and current["receipt"] == receipt
+
+    tail = receipt["required_lsn"]
+    check_fence(primary)
+    check_fence(standby)
+    assert _primary_lsn(cluster) == tail
+
+    # The handoff is immutable. Statement work on the new timeline can
+    # advance its WAL after the switch. Reopen exactly that observed prefix.
+    def promoted_lsn(snapshot):
+        assert snapshot["identity"] == receipt["identity"]
+        current = snapshot["current_lsn"]
+        assert type(current) is int and current >= tail + 1
+        return current
+
+    before_restart = promoted_lsn(standby.admin_get("/primary/status")["snapshot"])
+
+    primary.stop()
+    standby.restart()
+    _assert_recovered_writer(cluster, receipt["identity"], tail)
+    check_fence(standby)
+    assert promoted_lsn(_wait_for_promoted_primary_snapshot(standby)) == before_restart
+    return _authenticated_promoted_writer(cluster, identity)
 
 
 def _check_promoted_source_revocation(client, verify, denied, check_revoked):
@@ -4251,7 +4323,7 @@ def test_standby_promotion_preserves_context_vectors(
     check_revoked(api, denied)
     lsn = _primary_lsn(cluster)
     _wait_for_standby_applied(cluster, lsn)
-    promoted = _promote_context_standby(cluster, lsn, identity)
+    promoted, _ = _promote_context_standby(cluster, lsn, identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
     pending.check_revoked(promoted, expected_ids)
     # The promoted receiver must enforce the streamed key withdrawal
@@ -4633,11 +4705,13 @@ def _check_standby_statement_grants(
     publish("streamed", replicated=True)
     pages = {}
     for case in cases:
+        responses = []
         with statements.bearer_reader(api, retired) as listener:
-            page = statements.StandbyPage.capture(listener, case)
+            page = statements.StandbyPage.capture(listener, case, responses=responses)
             write(case.table, "later", case.later, replicated=True)
-            page.resume(listener)
+            page.resume(listener, responses=responses)
             pages[case.mode] = page
+        _record_revocation(request, f"streamed-retained-{case.mode}", *responses)
         live = _standby_projection(api, case, retired)
         _record_revocation(request, f"streamed-{case.mode}-projection", live)
     echo_generator.stop()
@@ -4651,14 +4725,18 @@ def _check_standby_statement_grants(
     _confirm_answer_withdrawal(cluster, api, keys, retired["key_id"], before, response)
     lsn = _primary_lsn(cluster)
     documents = ("seeded", "streamed")
+    promoted_pages = {}
 
     def no_access(client):
         return [check(client, key, allowed=False) for key in documents]
 
-    def verify(client):
-        role = "primary" if client is api else "promoted"
+    def verify(client, *, role="promoted"):
         for case in cases:
-            pages[case.mode].assert_withdrawn(client, retired, reader)
+            observed, fresh = pages[case.mode].assert_withdrawn(client, retired, reader)
+            if role == "promoted":
+                assert case.mode not in promoted_pages
+                promoted_pages[case.mode] = fresh
+            _record_revocation(request, f"{role}-retained-{case.mode}", *observed)
             current = _standby_projection(client, case, reader)
             rejected = _standby_projection(client, case, retired, revoked=True)
             _record_revocation(
@@ -4696,10 +4774,20 @@ def _check_standby_statement_grants(
         step = "cypher" if cypher else "statement"
         _record_revocation(request, f"{role}-{step}", *reports, *refused, rejected)
 
-    verify(api)
+    verify(api, role="primary")
     check_revoked(api, no_access)
-    promoted = _promote_context_standby(cluster, lsn, identity)
+    promoted, receipt = _promote_context_standby(cluster, lsn, identity)
     _check_promoted_source_revocation(promoted, verify, no_access, check_revoked)
+    if cases:
+        assert promoted_pages.keys() == set(statements.MODES)
+        recovered = _restart_promoted_statement_writer(cluster, receipt, identity)
+        for case in cases:
+            observed = promoted_pages[case.mode].assert_reopened(
+                recovered, case, retired, reader
+            )
+            _record_revocation(request, f"cold-promoted-resume-{case.mode}", *observed)
+        verify(recovered, role="cold-promoted")
+        check_revoked(recovered, no_access)
 
 
 def test_standby_promotion_preserves_ranked_graph_grants(
@@ -5064,7 +5152,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     confirmed = api.request_raw("DELETE", path, timeout=60)
     assert confirmed.status_code == 404, confirmed.status_code
     assert _primary_lsn(cluster) == committed
-    promoted = _promote_context_standby(cluster, committed, identity)
+    promoted, _ = _promote_context_standby(cluster, committed, identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
     _record_revocation(
         request,
@@ -5589,7 +5677,7 @@ def test_standby_promotion_preserves_artifact_source_access(
     lsn, _ = _wait_for_batch_durability(cluster, mutation)
     verify(api)
     check_revoked(api, denied)
-    promoted = _promote_context_standby(cluster, lsn, identity)
+    promoted, _ = _promote_context_standby(cluster, lsn, identity)
     # Wait for failed regeneration to settle before checking retained
     # results. Replay must work without producing the missing data anew.
     _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)

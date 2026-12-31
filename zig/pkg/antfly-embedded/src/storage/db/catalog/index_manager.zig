@@ -23257,7 +23257,25 @@ pub const IndexManager = struct {
                 break :blk built;
             };
             const entry = self.entry;
-            view.* = .{ .config = entry.config, .field_name = entry.field_name, .dims = entry.dims, .metric = entry.metric, .external = entry.external, .managed_direct_field = entry.managed_direct_field, .chunk_name = null, .embedding_name = entry.embedding_name, .index = index, .apply_mutex = entry.apply_mutex, .vector_loader_context = self.source.context };
+            // Borrow the producer identity under the same catalog lease as
+            // the config. A namespace pin changes the posting reader, never
+            // the meaning of the stored document or artifact keys.
+            view.* = .{
+                .config = entry.config,
+                .field_name = entry.field_name,
+                .dims = entry.dims,
+                .metric = entry.metric,
+                .external = entry.external,
+                .managed_direct_field = entry.managed_direct_field,
+                .chunk_name = entry.chunk_name,
+                .embedding_name = entry.embedding_name,
+                .embedding_names = entry.embedding_names,
+                .supports_unit_grouping = entry.supports_unit_grouping,
+                .has_pdf_page_members = entry.has_pdf_page_members,
+                .index = index,
+                .apply_mutex = entry.apply_mutex,
+                .vector_loader_context = self.source.context,
+            };
             self.namespace_entry = view;
         }
 

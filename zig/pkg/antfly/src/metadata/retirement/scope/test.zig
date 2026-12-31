@@ -35,7 +35,9 @@ fn seedWithVersion(store: *native.RaftApplyStore, a: std.mem.Allocator, version:
     for (0..2) |i| {
         const id: u64 = 101 + i;
         const name = try std.fmt.allocPrint(a, "table:{d}", .{id});
-        const table: @import("../../domain.zig").TableRecord = .{ .table_id = id, .name = name, .min_ranges = 1 };
+        // Although seeded through the local writer, these document tables
+        // must carry their activation work to a cold replica.
+        const table: @import("../../domain.zig").TableRecord = .{ .table_id = id, .name = name, .min_ranges = 1, .requires_statement_timeline = true };
         const ranges = [_]@import("../../domain.zig").RangeRecord{.{ .table_id = id, .group_id = 301 + i, .range_id = 301 + i, .start_key = "" }};
         const command: native.SystemCatalogCommand = .{ .expected_revision = 1 + i, .mutation = .{ .action = .create, .kind = .table, .database = "tenant_ops", .name = if (i == 0) "first" else "second", .table_id = id, .storage_name = name }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = table, .ranges = &ranges } } };
         try store.applyStandaloneCommand(group, .{ .apply_system_catalog = try std.json.Stringify.valueAlloc(a, command, .{}) });
@@ -306,6 +308,8 @@ test "SQL scope retirement native admission retains exact outcomes and cancellat
                 var active_copy = try native.RaftApplyStore.init(a, .{ .root_dir = active_copy_path });
                 defer active_copy.deinit();
                 try std.testing.expect(try active_copy.snapshotBuilder().installSnapshot(scratch, group, 101, active_snapshot));
+                const restored = (try active_copy.getTable(scratch, group, selected.table)).?;
+                try std.testing.expect(restored.awaitingStatementTimeline());
                 const active_work = try std.json.parseFromSliceLeaky(?ledger.Work, scratch, try active_copy.scopeRetirementWorkJson(scratch, group, 0), .{});
                 try std.testing.expectEqualDeep(work, active_work.?);
                 try std.testing.expectEqualStrings(try store.scopeRetirementManifestJson(scratch, group, original.query.lookup), try active_copy.scopeRetirementManifestJson(scratch, group, original.query.lookup));
@@ -366,7 +370,9 @@ test "SQL scope retirement native admission fences capability stale cuts nonce s
     const blocked_bytes = try std.json.Stringify.valueAlloc(scratch, blocked, .{});
     try std.testing.expectError(error.TableTransitionActive, store.applyStandaloneCommand(group, .{ .apply_system_catalog = blocked_bytes }));
     try std.testing.expectEqual(meta.revision, (try store.systemCatalogMeta(scratch, group)).revision);
-    try std.testing.expectError(error.TableTransitionActive, store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 101, .name = "table:101", .min_ranges = 1, .schema_json = "{\"version\":2}" } }));
+    var blocked_table = (try store.getTable(scratch, group, 101)).?;
+    blocked_table.schema_json = "{\"version\":2}";
+    try std.testing.expectError(error.TableTransitionActive, store.applyStandaloneCommand(group, .{ .upsert_table = blocked_table }));
     // Disjoint namespaces in another database remain writable.
     const outside: native.SystemCatalogCommand = .{ .expected_revision = meta.revision, .mutation = .{ .action = .create, .kind = .namespace, .name = "outside_scope" } };
     try store.applyStandaloneCommand(group, .{ .apply_system_catalog = try std.json.Stringify.valueAlloc(scratch, outside, .{}) });
@@ -465,7 +471,11 @@ test "SQL scope retirement native admission rejects changed physical cuts withou
         try seed(&store, scratch);
         var request = try AdmissionHarness.request(&store, scratch, 93);
         switch (change) {
-            .definition => try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 101, .name = "table:101", .min_ranges = 2 } }),
+            .definition => {
+                var changed = (try store.getTable(scratch, group, 101)).?;
+                changed.min_ranges = 2;
+                try store.applyStandaloneCommand(group, .{ .upsert_table = changed });
+            },
             .ranges => try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 101, .group_id = 301, .range_id = 301, .start_key = "", .end_key = "z" } }),
             .incarnation => request.operation.reserve.metadata_incarnation[0] ^= 1,
         }
@@ -709,7 +719,7 @@ test "SQL scope retirement dependency intents abort every journal write and surv
             for (0..2) |i| {
                 const id: u64 = 303 + i;
                 const name = try std.fmt.allocPrint(scratch, "table:{d}", .{id});
-                const table: @import("../../domain.zig").TableRecord = .{ .table_id = id, .name = name, .min_ranges = 1, .schema_json = "{\"version\":1}" };
+                const table: @import("../../domain.zig").TableRecord = .{ .table_id = id, .name = name, .min_ranges = 1, .requires_statement_timeline = true, .schema_json = "{\"version\":1}" };
                 const ranges = [_]@import("../../domain.zig").RangeRecord{.{ .table_id = id, .group_id = 503 + i, .range_id = 503 + i, .start_key = "" }};
                 try store.applyStandaloneCommand(group, .{ .apply_system_catalog = try std.json.Stringify.valueAlloc(scratch, native.SystemCatalogCommand{ .expected_revision = 4 + i, .mutation = .{ .action = .create, .kind = .table, .database = "outside", .name = if (i == 0) "survivor" else "held_parent", .table_id = id, .storage_name = name }, .topology = .{ .create = .{ .expected_transition_generation = 0, .table = table, .ranges = &ranges } } }, .{}) });
             }

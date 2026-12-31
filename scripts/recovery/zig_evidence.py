@@ -91,6 +91,16 @@ def require_passes(lines, names, *, observe=None, exact_suite=()):
             module, test, name = ("." + prefix).partition(".test.")
             if not marker or not test or " " in module:
                 name = None
+            elif name.startswith("test."):
+                # A module named test.zig ends in .test.test.<declaration>.
+                # Resolve only this adjacent marker. A later ".test." inside
+                # a real declaration cannot turn a suffix into another result.
+                nested = name.removeprefix("test.")
+                if nested in expected:
+                    if name in expected:
+                        raise ValueError(f"ambiguous Zig test name {name}")
+                    module += ".test"
+                    name = nested
             if started or name in suite:
                 if completed or name in started:
                     raise ValueError("duplicate engine evidence for Zig suite")

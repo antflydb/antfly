@@ -115,6 +115,7 @@ from recovery.key_dependency import (
 from recovery.manifest_trust import match_trust, policy_binding, trust_pin
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
+from recovery.quepaxa import catalog_wal_owner, metadata_role
 from recovery.replica_roster import LiveReplicaOwners, PLACEMENT_FORMAT
 from recovery.replica_envelopes import (
     EnvelopeRegister,
@@ -144,11 +145,14 @@ from recovery.retained_inventory import (
     restore_spool_commitment,
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
+    check_detached_raft_snapshot,
     match_history_pin,
     native_primary_owner_groups,
+    independent_raft_snapshots,
     raft_snapshot_members,
     RAFT_TRANSPORT_SUFFIXES,
     RaftSnapshotIndex,
+    reserved_raft_snapshot_root,
     reserved_raft_transport,
 )
 from recovery.retained_inventory import (
@@ -1122,6 +1126,33 @@ def _raft_transport_walks(path, bindings):
                     yield walk
 
 
+def _unowned_raft_snapshot_walks(path, bindings, *, directory):
+    """Reconcile a detached copy against every enclosing physical walk."""
+    if "snapshots" not in path.parts:
+        return
+    for member in (path, *path.parents):
+        container = directory or member != path
+        root = reserved_raft_snapshot_root(member, directory=container)
+        if root is None:
+            continue
+        wal = root.parent / "raft-log/state-wal/directory.key"
+        for parent in member.parents:
+            walk = ("directory_walk", parent)
+            files = bindings.get(walk)
+            if files is None:
+                continue
+            # A voter audit checks the exact roster below. Independent
+            # transfer or aggregate audits cover just the named files.
+            if wal in files and (
+                ("raft_transfer_tree", root) in bindings
+                or ("raft_voter_snapshots", root) in bindings
+            ):
+                continue
+            if not container and member in files:
+                continue
+            yield walk
+
+
 def inventory_walk_conflicts(bindings, conflicts):
     """A complete walk must agree with individually pinned files in other scopes."""
     # Equal-root membership and exact file digests are already compared by
@@ -1175,6 +1206,11 @@ def inventory_walk_conflicts(bindings, conflicts):
             # another scope classified a detached or archived copy.
             if "directory_walk" in families:
                 for walk in _raft_transport_walks(path, bindings):
+                    yield walk
+                    yield key
+                for walk in _unowned_raft_snapshot_walks(
+                    path, bindings, directory=directory
+                ):
                     yield walk
                     yield key
             if journals:
@@ -1759,6 +1795,7 @@ def match_report(entry, report, start, end, now, fleet):
             or "managed_checkpoint_verification" in copy
             or "quepaxa_history" in copy
             or "quepaxa_generation" in copy
+            or "quepaxa_voter_generation" in copy
             for copy in report["copies"]
         ):
             raise ValueError("artifact owner requires a pinned inventory")
@@ -2027,6 +2064,8 @@ def match_local_inventory(
                     "transfer_recovery_profile",
                     "field_recovery_profile",
                     "primary_recovery_profile",
+                    "catalog_recovery_profile",
+                    "quepaxa_voter_generation",
                 )
             )
         ):
@@ -2035,12 +2074,22 @@ def match_local_inventory(
             )
         if not destroyed:
             match_local_artifact(item, row)
+            if item["format"] == "raft_snapshot":
+                check_detached_raft_snapshot(
+                    (inventory_dir or Path()) / item["path"], item
+                )
         if inventory_dir is not None:
             bindings.extend(
                 retained_path_bindings(
                     inventory_dir, item, row, report.get("inventory_sha256")
                 )
             )
+        # Live native repository members are registered from the complete
+        # root audit below. A destroyed manifest still owns its absent path.
+        if snapshot_paths is not None and (
+            destroyed or item["format"] != "native_repository"
+        ):
+            snapshot_paths.register(inventory_dir, item, row)
         if destroyed:
             continue
         bindings.extend(history_bindings(item, row))
@@ -2075,10 +2124,6 @@ def match_local_inventory(
             raft_packages.register(inventory_dir, item)
         if item["format"] == "native_repository":
             bindings.append(policy_binding(match_trust(item, row)))
-        # Register repository members once from the full root audit below,
-        # including orphaned blobs and repositories with no live manifest.
-        if snapshot_paths is not None and item["format"] != "native_repository":
-            snapshot_paths.register(inventory_dir, item, row)
         if item["format"] in (
             "aflite",
             "afe",
@@ -2202,6 +2247,9 @@ def match_local_inventory(
                 # The same root must have the same membership. Nested walks
                 # may cover a subset, but must agree on every shared file.
                 files = quepaxa_siblings.covered_files(envelopes, journal_files)
+                files = files.union(
+                    independent_raft_snapshots(inventory_dir, members_in_root)
+                )
                 bindings.append((("directory_walk", root), files))
             if require_voter_controls:
                 for family in VOTER_CONTROL_FAMILIES:
@@ -2488,6 +2536,29 @@ def audited_directory_stores(entry, report, scan):
     return by_ref
 
 
+def catalog_generation(member, scan, audited):
+    """Resolve the enrollment at the audited WAL, then check the rotation receipt independently."""
+    generations = []
+    for ref in member["stores"]:
+        if catalog_wal_owner(scan.directory_owners.get(ref)):
+            row = audited[ref]
+            if "quepaxa_generation" in row:
+                generation = row["quepaxa_generation"]["voter_generation"]
+            else:
+                generation = row.get("quepaxa_voter_generation")
+            generations.append(generation)
+    if len(generations) != 1:
+        raise ValueError("expected one live QuePaxa catalog WAL")
+    (generation,) = generations
+    rotation = scan.rotated_voters.get(voter_rotation.member_identity(member))
+    if (
+        isinstance(rotation, voter_rotation.RotatedMetadata)
+        and rotation.voter_generation != generation
+    ):
+        raise ValueError("QuePaxa catalog generation differs from rotation")
+    return generation or ""
+
+
 def match_voter_recovery(
     recovery,
     raw,
@@ -2762,7 +2833,11 @@ def match_voter_recovery(
             scope = member["scope_id"]
             for ref in member["stores"]:
                 owner = reports[scope][2].directory_owners.get(ref, "")
-                if isinstance(owner, str) and owner.startswith("quepaxa-wal/"):
+                if (
+                    isinstance(owner, str)
+                    and owner.startswith("quepaxa-wal/")
+                    and metadata_role(owner) is None
+                ):
                     data_owners[scope, ref] = owner
         key_index = voter_key_index(
             recovery["rolling"],
@@ -2780,15 +2855,10 @@ def match_voter_recovery(
             for voter in voters:
                 member = planned[cluster, voter]
                 scan = reports[member["scope_id"]][2]
-                pin = scan.rotated_voters.get(voter_rotation.member_identity(member))
-                generation = (
-                    pin.voter_generation
-                    if isinstance(pin, voter_rotation.RotatedMetadata)
-                    else None
+                generation = catalog_generation(
+                    member, scan, indexes[member["scope_id"]]
                 )
-                if catalog_generations.setdefault(cluster, generation or "") != (
-                    generation or ""
-                ):
+                if catalog_generations.setdefault(cluster, generation) != generation:
                     raise ValueError("inconsistent QuePaxa catalog generations")
         # Retained images can take much longer to verify than the live
         # consensus checkpoint interval. Pin those files first, then
@@ -3469,6 +3539,11 @@ def check_local_mounts(reports, restored, result, generations, verify):
             if entry["audit"] == LOCAL
         ),
         restored,
+        absences={
+            scope: scan.snapshot_paths.absences
+            for scope, (entry, _, scan) in reports.items()
+            if verify and entry["audit"] == LOCAL
+        },
     )
     if not verify:
         return
@@ -4581,11 +4656,20 @@ def reconcile(
             raise ValueError("retirement evidence changed during fleet reconciliation")
         return not checkpoint_sources or current_generations(checkpoint_sources)
 
+    def recheck_destroyed_copies():
+        # A detached copy may have no surviving parent to pin. Its name can
+        # return while the fleet walk, lease or plan checks are in progress.
+        # Check the absent names again at the decision and publication cuts.
+        if mounted is not None and mounted.absences:
+            mounted.check_absences()
+            check_budget()
+
     def check_publication():
         check_budget()
         if not check_generations():
             raise ValueError(cursor_error)
         require_plan()
+        recheck_destroyed_copies()
         remaining_seconds(
             approval_until if approval_until is not None else initial_limit
         )
@@ -4599,6 +4683,7 @@ def reconcile(
             # Preserve a cursor race observed on either side of the callback.
             cursors_current = check_generations() and cursors_current
             require_plan()
+        recheck_destroyed_copies()
         verified_at = verification_time()
         for result in results.values():
             if "recovery_transport" in result and result["status"] != UNVERIFIED:

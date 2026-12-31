@@ -3256,16 +3256,10 @@ def protected_index_cluster(request, monkeypatch):
 
     @contextmanager
     def start(backend, **options):
-        if backend not in ("raft", "quepaxa"):
-            raise ValueError("unknown index recovery backend")
         cluster = backups.ThreeByThreeBackupCluster(
             binary,
-            backend=backend,
             root_parent=root,
-            protect_primary=True,
-            protect_raft_wal=backend == "raft",
-            protect_raft_transfer=backend == "raft",
-            protect_quepaxa_replica=backend == "quepaxa",
+            **backups.VoterAdapter(backend).protected_options(),
             **options,
         )
         try:

@@ -28,6 +28,7 @@ from time import monotonic, sleep
 import requests
 
 from encryption_qualification import MODES, Workload
+from recovery import operation_control
 from recovery.evidence import canonical_json_sha256
 from test_context_sources_auth import _assert_query_withheld
 
@@ -634,28 +635,35 @@ class StandbyPage:
     origin: str
     case: Workload = field(repr=False)
     continuation: dict = field(repr=False)
+    _warm_binding: str | None = field(default=None, repr=False)
 
     @staticmethod
     def _post(session, endpoint, case, request):
-        return session.post(
+        response = session.post(
             f"{endpoint}/tables/{case.table}/query",
             headers={"Prefer": "retained-snapshot"},
             json=deepcopy(request),
-            timeout=30,
+            timeout=operation_control.request_timeout(30),
             allow_redirects=False,
         )
+        operation_control.check()
+        return response
 
-    @classmethod
-    def capture(cls, backend, case):
-        # Workload is frozen but its source dictionaries are mutable. A
-        # caller's in-place rewrite must never change the expected page.
-        case = deepcopy(case)
-        first = {
+    @staticmethod
+    def _first_request():
+        return {
             "query": {"match_all": {}},
             "order_by": [{"field": "_id"}],
             "fields": ["body"],
             "limit": 1,
         }
+
+    @classmethod
+    def capture(cls, backend, case, *, responses=None):
+        # Workload is frozen but its source dictionaries are mutable. A
+        # caller's in-place rewrite must never change the expected page.
+        case = deepcopy(case)
+        first = cls._first_request()
         response = cls._post(backend.session, backend.api_url, case, first)
         assert response.status_code == 200, (case.mode, response.status_code)
         (page,) = response.json()["responses"]
@@ -671,6 +679,8 @@ class StandbyPage:
         ):
             raise AssertionError("standby reader did not capture a native continuation")
         assert hit["_sort"]
+        if responses is not None:
+            responses.append(response)
         return cls(
             backend.api_url,
             case,
@@ -682,7 +692,7 @@ class StandbyPage:
             ),
         )
 
-    def resume(self, backend):
+    def resume(self, backend, *, responses=None):
         assert backend.api_url == self.origin
         response = self._post(
             backend.session, self.origin, self.case, self.continuation
@@ -691,11 +701,13 @@ class StandbyPage:
         (page,) = response.json()["responses"]
         if page["remote_snapshot"] != self.continuation["remote_snapshot"]:
             raise AssertionError("standby reader changed its retained token")
-        # Include the now-rewritten middle key and exclude the later insert.
+        # Compare the complete tail of this cut, including any rewritten row.
         resumed = [[hit["_id"], hit["_source"]] for hit in page["hits"]["hits"]]
         expected = [[key, self.case.rows[key]] for key in sorted(self.case.rows)[1:]]
         if resumed != expected:
             raise AssertionError("standby reader returned a different image")
+        if responses is not None:
+            responses.append(response)
         return dict(
             page_sha256=canonical_json_sha256(page["remote_snapshot"]),
             resumed_rows=len(resumed),
@@ -703,64 +715,131 @@ class StandbyPage:
             resumed_sha256=canonical_json_sha256(resumed),
         )
 
-    def _assert_withheld(self, response):
-        withheld = (
-            '"hits"',
-            '"_source"',
-            *self.case.rows,
-            *(row["body"] for row in self.case.rows.values()),
-            self.case.later["body"],
-            self.continuation["remote_snapshot"],
+    def assert_current(self, reader, current, *, responses=None):
+        """Prove the same retained-query surface serves the post-replay image."""
+        assert (current.mode, current.table) == (self.case.mode, self.case.table)
+        fresh = StandbyPage.capture(
+            reader,
+            replace(current, rows=current.rows | {"later": current.later}),
+            responses=responses,
         )
-        if any(value in response.text for value in withheld):
-            raise AssertionError("fenced standby reader disclosed retained data")
+        if (
+            fresh.continuation["remote_snapshot"]
+            == self.continuation["remote_snapshot"]
+        ):
+            raise AssertionError("new reader reused the pre-write cut")
+        fresh.resume(reader, responses=responses)
+        return fresh
 
-    def assert_promoted_unavailable(self, backend):
+    def _assert_withheld(self, response, status, current):
+        _assert_query_withheld(
+            response,
+            ('"remote_snapshot"', '"_id"', '"row"', '"body"', '"later"'),
+            (status,),
+        )
+        withheld = (
+            "native2:",
+            *(key for key in self.case.rows if key != "later"),
+            *(row["body"] for row in self.case.rows.values()),
+            *(row["body"] for row in current.rows.values()),
+            self.case.later["body"],
+        )
+        if any(name.lower() == "x-antfly-version" for name in response.headers) or any(
+            value in content
+            for content in (response.text, *response.headers.values())
+            for value in withheld
+        ):
+            raise AssertionError("denied standby reader disclosed retained data")
+
+    def assert_promoted_unavailable(self, backend, current):
         # The promoted host has the same data, but never owned this cut.
         assert backend.api_url != self.origin
         promoted = self._post(
             backend.session, backend.api_url, self.case, self.continuation
         )
-        self._assert_withheld(promoted)
-        assert promoted.status_code == 409, (self.case.mode, promoted.status_code)
+        self._assert_withheld(promoted, 409, current)
         assert promoted.json() == {"error": "retained_query_snapshot_unavailable"}
+        # A listener rejecting every continuation cannot prove fencing.
+        self.assert_current(backend, current)
         return promoted.status_code
+
+    def _binding(self, credential, control):
+        # Private to the fixture. Bind the exact request, expected image and
+        # both bearer values, even if a credential is replaced under the same
+        # key ID. Neither the binding nor its inputs go into the receipt.
+        return canonical_json_sha256(
+            [
+                self.origin,
+                self.case.mode,
+                self.case.table,
+                self.case.rows,
+                self.continuation,
+                (credential["key_id"], credential["encoded"]),
+                (control["key_id"], control["encoded"]),
+            ]
+        )
 
     def assert_withdrawn(self, client, credential, control):
         # This credential was valid when the primary issued and resumed the
         # page. Its withdrawal must win even on a listener missing that cut.
         assert credential["key_id"] != control["key_id"]
-        with bearer_reader(client, credential) as reader:
-            denied = self._post(
-                reader.session, reader.api_url, self.case, self.continuation
-            )
-        self._assert_withheld(denied)
-        _assert_query_withheld(
-            denied, ('"remote_snapshot"', "native2:", '"later"'), (401,)
-        )
-        assert "X-Antfly-Version" not in denied.headers
-        # Use the same query surface with a second key from the same account.
-        # Its new cut must include the write performed after the old capture.
-        current = replace(self.case, rows=self.case.rows | {"later": self.case.later})
-        with bearer_reader(client, control) as reader:
-            fresh = StandbyPage.capture(reader, current)
-            if (
-                fresh.continuation["remote_snapshot"]
-                == self.continuation["remote_snapshot"]
-            ):
-                raise AssertionError("new reader reused the withdrawn cut")
-            fresh.resume(reader)
+        responses = []
+        with bearer_reader(client, credential) as withdrawn:
 
-    def assert_fenced(self, backend):
+            def deny(request, current):
+                response = self._post(
+                    withdrawn.session, withdrawn.api_url, self.case, request
+                )
+                self._assert_withheld(response, 401, current)
+                responses.append(response)
+
+            deny(self.continuation, self.case)
+            with bearer_reader(client, control) as reader:
+                fresh = self.assert_current(reader, self.case, responses=responses)
+            # The sibling key just resumed this valid cut on this listener.
+            # Its warmed account must not restore authority to the retired key.
+            deny(fresh.continuation, fresh.case)
+            deny(self._first_request(), fresh.case)
+        # Keep the sibling's exact page for the promoted listener's restart.
+        # A newly captured page on the cold process proves a different claim.
+        return responses, replace(
+            fresh, _warm_binding=fresh._binding(credential, control)
+        )
+
+    def assert_reopened(self, client, current, credential, control):
+        """Retry the promoted writer's warm continuation with both identities."""
+        assert client.url == self.origin
+        assert (self.case.mode, self.case.table) == (current.mode, current.table)
+        current.assert_rows(self.case.rows, include_later=True)
+        if self._warm_binding != self._binding(credential, control):
+            raise AssertionError("standby restart changed the warm page or its readers")
+        responses = []
+        with bearer_reader(client, credential) as withdrawn:
+
+            def deny():
+                response = self._post(
+                    withdrawn.session, self.origin, self.case, self.continuation
+                )
+                self._assert_withheld(response, 401, current)
+                responses.append(response)
+
+            # Check both before and after the successful reader warms the
+            # account. No first-page request can replace the original cut.
+            deny()
+            with bearer_reader(client, control) as reader:
+                self.resume(reader, responses=responses)
+            deny()
+        return responses
+
+    def assert_fenced(self, backend, current):
         assert backend.api_url != self.origin
         former = self._post(backend.session, self.origin, self.case, self.continuation)
-        self._assert_withheld(former)
-        assert former.status_code == 503, (self.case.mode, former.status_code)
+        self._assert_withheld(former, 503, current)
         assert former.json()["code"] == "read_requires_primary"
         return dict(
             page_sha256=canonical_json_sha256(self.continuation["remote_snapshot"]),
             former_status=former.status_code,
-            promoted_status=self.assert_promoted_unavailable(backend),
+            promoted_status=self.assert_promoted_unavailable(backend, current),
         )
 
 

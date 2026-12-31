@@ -1,4 +1,129 @@
-# Encryption qualification after [PR #2289](https://github.com/antflydb/antfly/pull/2289)
+# Encryption qualification after [PR #2300](https://github.com/antflydb/antfly/pull/2300)
+
+[PR #2341](https://github.com/antflydb/antfly/pull/2341) continues the
+work after the admin merge of `df4c6857a3` at `28c6cb863b`. The checkpoint
+includes the QuePaxa recovery work from #2333. Checks were still pending
+at merge time. Keep results from older binaries separate from the merged
+tree's qualification.
+
+### Released inputs for #2341
+
+Use [v0.3.12](https://github.com/antflydb/antfly/releases/tag/v0.3.12) for
+released upgrades. The [fixture generator](../../py/packages/embedded/tests/data/write_plaintext_v0312.py)
+requires the published Darwin arm64 CLI `d9c0ce1e605d` and library
+`f08d60b9c5b6`. The embedded directory and Lite archive share the ZIP
+`b3cb70d8cafa`. The SDKs use the same document export `60b03b18c4df`.
+The 1,025-row relational case pins the decompressed export `48cf0070ae3b`.
+Historical reports below identify the actual versions used at the time.
+
+With the stripped Debug CLI `330ff341ff1e` and library `247cbe1867f7`
+from `f51c3d852c`, all 106 Python migration, protected table and archive
+cases passed in 91.97 seconds. The separate released embedded runner
+verified its 28-case manifest in 17.70 seconds. Those cases overlap the
+Python suite. The CLI also verified a frozen v0.3.12 root signature for
+status only and rejected enrollment, altered signatures and changed
+identities before contacting the loopback metadata service.
+
+### Local recovery checks after #2300
+
+The same `330ff341ff1e` CLI passed both Raft migrations in 499.52
+seconds and all four controller takeover cases in 186.86 seconds. Each
+case verified its own remount on encrypted APFS (arm64, Darwin 27.0.0).
+The migration check accounts for data left by a canceled restore by
+matching the original assignment, storage owner and cold inventory.
+For takeover, the data voters pause at the first verified dispatch
+after the controller claims the request.
+
+Raft and QuePaxa each passed the live 65-group statement paging
+case in a combined 152.02 seconds. This exercises a page boundary.
+The separate 4,096-range tests below measure proof size and recovery.
+The earlier CLI predates the changes to staged WAL publication and
+graph authorization on this branch.
+
+The installed Darwin arm64 wheel built against that library passed
+115 cases in 69.67 seconds, including the v0.3.12 fixtures. The SHA-256
+of the local development wheel starts with `1fed2706ef03`. A separate
+signed restore test took 173.69 seconds. It checked portable encrypted
+backup, restore admission and replay with Go, npm (CJS and ESM), Python,
+Rust and the Zig CLI. Neither result qualifies a published package.
+
+All six plaintext migrations passed in 1,085.82 seconds, each with an
+encrypted APFS remount. The four v0.3.12 Raft verifier cases passed in
+260.12 seconds. These results use the same `330ff341ff1e` CLI.
+
+### Rebuilding the checkpoint
+
+An unavailable historical Raft activation returned an optional value
+after its caller changed to require a boolean. This prevented a fresh
+CLI build at the #2300 checkpoint. Commit `7c518fb739` returns a negative
+decision and the CI statement job now builds the CLI. Use a corrected
+build for recovery exercises.
+
+The stripped Debug CLI `fcf2b598145e` built from `fb617bd79f` passed
+the compacted QuePaxa catalog test in 57.28 seconds. The drill rotated
+three independent voter envelopes at positions 290, 406 and 504, retried
+each rewrap and matched each receipt after a cold reopen on the mounted
+encrypted APFS volume. The later change to catch up a lagging
+survivor has separate coverage in the interrupted rebuild test.
+
+### Catalog, retirement and authorization checks
+
+All four v0.3.12 Raft verifier cases passed again with `fcf2b598145e`
+in 276.11 seconds. The CLI from `c7b9760dcc` (`8881eb6c477a`) exercised
+the strict local GCS and S3 routes against fake-gcs-server and MinIO.
+The two cases took 51.43 and 57.07 seconds respectively. Each observed
+53 requests to proxy `444fa098d770` over TLS 1.3 with
+`SecP384r1MLKEM1024` and an ML-DSA-87 fixture leaf. Provider connections
+and hosted identities remain unverified.
+
+A targeted stripped Debug run at `e9d0f32644` passed 134 tests across
+four invocations with zero skips and zero leaks. All twelve mandatory
+catalog and SQL recovery declarations were present. The cold SQL loss
+fixtures now supply the enrolled verifier and detached proof. Both
+missing and altered proofs are rejected. The release parser recognizes
+the adjacent module and declaration markers in `test.zig` test names.
+
+The CLI and embedded library at `590fc3c017` (`6dcabff527c1` and
+`c031eb84204b`) passed all 128 focused build steps including 47 native
+checks. On Darwin 27.0.0 arm64, the two catalog checks took 76.08 seconds
+together. The three rolling stops recovered through positions 268, 389
+and 487. In the separate [rebuild case](../../zig/e2e/antfly/test_catalog_rebuild_recovery.py),
+voter 2 had missed updates beyond position 202. All three rebuilt
+selectors covered position 253. The first cold quorum of voters 2 and
+3 read position 244. After another write, voters 1 and 3 read position
+333. The replacement image matched its rewrap digest after a physical
+APFS remount. The fixture reconstructs the interrupted state between
+selector publication and peer-generation enrollment on a stopped voter.
+A further 49.51-second run checked the specific denials for incorrect
+credentials and a foreign enrollment intent.
+
+Both live standby promotion tests for retained statement grants passed
+in 71.23 seconds. Both same-backend standby migrations passed in
+159.83 seconds with two encrypted APFS remounts. They checked a fresh
+read alongside the old token after replay, rewrap and promotion.
+The broad offline run passed 9,057 tests in 401.14
+seconds with deprecation warnings treated as errors. The later split
+between mount and remount evidence passed 685 focused checks. Separate
+encrypted QuePaxa runs uncovered HTTP 422 on allowed artifact vector
+and generated graph requests. Those paths need another live check.
+
+The same CLI passed all 32 secondary index recovery cases on encrypted
+APFS in 1,301.88 seconds. Raft covered 14 protected transfers, two
+directory cases and two volume cases. QuePaxa covered 14 protected
+replica cases. Each backend ran four cases with five data voters.
+Both [index proof restarts](../../zig/e2e/antfly/test_index_source_proof.py)
+passed in 85.29 seconds using the shared voter configuration. The
+[statement paging tests](../../zig/e2e/antfly/test_encrypted_statement_pages.py)
+each recorded 65 distinct groups in a combined 146.23 seconds.
+
+The mounted key retirement check at `c1e794eecb` retains the identities
+of destroyed backups, including individual native manifests. A path
+that reappears, becomes an alias or conflicts with a restored volume
+blocks retirement. All 3,525 retirement and retained backup tests passed
+in 123.31 seconds with the `590fc3c017` CLI and library. Offline receipt
+validation alone cannot establish that a mounted copy stayed absent.
+
+### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
 admin override while checks were outstanding. The merge and checkpoint
@@ -12,7 +137,7 @@ Historical archive interoperability experiments and native return
 benchmarks below are excluded from release qualification. Retained
 files from those experiments still count toward key retirement.
 
-## Current acceptance criteria for PR #2300
+## Current acceptance criteria for PR #2341
 
 The [storage and authorization checks](#december-30-utc-storage-and-authorization-checks),
 [lifecycle and query results](#december-30-utc-lifecycle-and-query-planning)
@@ -22,14 +147,38 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-130 engine regressions. They include separate 4,096-range proof recovery
+201 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
 publication, owner rediscovery, voter fallback, cancellation evidence,
-common public filters across aggregates, interrupted QuePaxa learner
+scoped public filters before managed aggregation, journal proof floors
+for split delivery and QuePaxa, interrupted QuePaxa learner
 transfers, graph filters with row grants and active table replacement
-fences. The scale fixture bounds preparation validation to 256 KiB of
+fences. The gates also cover voter journal and checkpoint publication,
+rewrap cleanup, graph denials at cutover, canceled point reads and
+native restore evidence across cold reopen. Four hot standby checks
+require the promoted primary to preserve its log through two restarts and
+a key rewrap, refuse a substituted slot store, reject malformed ownership
+records and preserve any suffix whose ownership is uncertain.
+
+The sixth packaged drill
+requires both rolling catalog rotation and encrypted voter replacement.
+Check the three cold receipts, the replacement disk remount, and quorum
+reads with each survivor separately. A mounted-only result cannot stand
+in for the replacement disk remount.
+
+The last two release drills check all 45 encrypted Raft and 50 encrypted
+QuePaxa derived access cases. The checks include the storage receipt
+for every case, the expected sequence of allowed and denied requests
+and the two QuePaxa statement-grant receipts. The protected index,
+statement paging and key retirement fixtures use the same primary,
+journal and snapshot settings from the [voter adapter](../../zig/e2e/antfly/encryption_qualification.py).
+The [controller tests](../../scripts/test_operation_replica.py) also
+exercise lost restore submission replies, pause and resume during a
+paginated reconciliation, and rejection of a job seen before dispatch.
+
+The scale fixture bounds preparation validation to 256 KiB of
 scratch at 4,096 ranges. This limit applies to checking for duplicate
 groups and storage domains. The encoded commands, proof pages and retained
 signatures have separate budgets.

@@ -60,12 +60,19 @@ def record_volume_evidence(
     verifier_remount=False,
     metadata_key_remount=False,
     migration_remount=False,
+    checkpoint_remount=False,
 ):
     """Report the filesystem used by this process's encrypted disk fixture."""
     profile = {"darwin": "apfs", "linux": "luks2-ext4"}[sys.platform]
     if (
         sum(
-            (archive_remount, verifier_remount, metadata_key_remount, migration_remount)
+            (
+                archive_remount,
+                verifier_remount,
+                metadata_key_remount,
+                migration_remount,
+                checkpoint_remount,
+            )
         )
         > 1
     ):
@@ -79,6 +86,8 @@ def record_volume_evidence(
         marker = "encrypted_standby_metadata_key_remount"
     elif migration_remount:
         marker = "encrypted_migration_remount"
+    elif checkpoint_remount:
+        marker = "encrypted_checkpoint_remount"
     request.node.user_properties.append((marker, profile))
 
 
@@ -95,6 +104,44 @@ def encrypted_disk(name, *, size_gib=4):
         if sys.platform == "darwin"
         else _luks_disk(name, size_gib)
     )
+
+
+@contextmanager
+def migration_disks(name):
+    """Keep the operation slot mounted while the data volume goes offline."""
+    with (
+        encrypted_disk("migration-control", size_gib=1) as (controller, _),
+        encrypted_disk(name, size_gib=8) as (work, offline),
+    ):
+        assert controller.is_mount() and work.is_mount()
+        identity = controller.stat()
+        assert identity.st_dev != work.stat().st_dev
+        remounted = False
+
+        def check_controller():
+            assert controller.is_mount() and os.path.samestat(
+                identity, controller.stat()
+            )
+
+        @contextmanager
+        def cold_reopen():
+            nonlocal remounted
+            assert not remounted and work.is_mount()
+            check_controller()
+            with offline():
+                assert not work.is_mount()
+                check_controller()
+                yield
+                check_controller()
+            # The data device number may change on reattach. The controller's
+            # device and inode must remain stable through cold verification.
+            assert work.is_mount() and identity.st_dev != work.stat().st_dev
+            check_controller()
+            remounted = True
+
+        yield controller, work, cold_reopen
+        check_controller()
+        assert remounted, "migration did not recover across a volume remount"
 
 
 @contextmanager

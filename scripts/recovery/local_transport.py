@@ -151,9 +151,14 @@ RAFT_CATALOG_CASE = (
 QUEPAXA_CATALOG_CASE = (
     "test_backup_restore.py::test_encrypted_quepaxa_rolling_catalog_rotation"
 )
+COMPACTED_CATALOG_FOCUS = "quepaxa-compacted-catalog-rotation"
+COMPACTED_CATALOG_TEST = "test_encrypted_quepaxa_compacted_catalog_rotation"
+COMPACTED_CATALOG_CASE = f"test_backup_restore.py::{COMPACTED_CATALOG_TEST}"
+CATALOG_SNAPSHOTS = "quepaxa_catalog_snapshots"
 CATALOG_CASES = {
     RAFT_CATALOG_CASE: "raft_catalog_rotation",
     QUEPAXA_CATALOG_CASE: "quepaxa_catalog_rotation",
+    COMPACTED_CATALOG_CASE: "quepaxa_compacted_catalog_rotation",
 }
 DISCONNECT_CASES = {
     f"test_backup_restore.py::test_encrypted_commit_disconnect_cold_receipt[{backend}]": backend
@@ -311,6 +316,7 @@ RECLAIM_CASES = {
 MANAGED_SQL_FOCUS = "encrypted-managed-sql"
 STANDBY_FOCUS = "encrypted-standby-recovery"
 STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
+STANDBY_STATEMENT_CASE = "test_standby_promotion_preserves_statement_grants"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
 ROLL_UPGRADE_FOCUS = "released-raft-rolling"
@@ -332,9 +338,9 @@ RELEASED_CLI_VERSION = "0.3.12"
 # The embedded upgrade consumes a frozen export, not a separate writer binary.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
 EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
-EMBEDDED_FIXTURE = "plaintext-v0.3.10.zip"
+EMBEDDED_FIXTURE = "plaintext-v0.3.12.zip"
 EMBEDDED_FIXTURE_SHA256 = (
-    "31b544e1dfbf93a81e5cd27950d0c77a0ffb6a99ea5d0ad1adae80119fe318f6"
+    "b3cb70d8cafa1a1fb6fc6898864ca3bd69d6db668fa77930d8f6427f59527ce6"
 )
 EMBEDDED_SOURCES = ("directory", "lite-v7-export")
 PEER_FOCUS = "consensus-peer-tls"
@@ -398,6 +404,7 @@ VOLUME_FOCUSES = (
     MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
+    COMPACTED_CATALOG_FOCUS,
     migration.FOCUS,
     migration.TAKEOVER_FOCUS,
     STATEMENT_FOCUS,
@@ -527,6 +534,7 @@ QUEPAXA_STATEMENT_CASES = frozenset(
     f"[encrypted-quepaxa-{shards}]"
     for shards in (1, 3)
 )
+QUEPAXA_STATEMENT_GRANT = "remote-warm-current-cold-both-revoked"
 
 
 def derived_matrix(backend):
@@ -827,7 +835,7 @@ FOCUSED = {
             "test_standby_promotion_preserves_context_vectors": (None,),
             "test_standby_promotion_preserves_artifact_source_access": (None,),
             "test_standby_promotion_preserves_ranked_graph_grants": (None,),
-            "test_standby_promotion_preserves_statement_grants": (None,),
+            STANDBY_STATEMENT_CASE: (None,),
             "test_standby_promotion_preserves_cypher_statement_grants": (None,),
         },
     },
@@ -956,6 +964,12 @@ FOCUSED = {
             PENDING_TEST: ("hot_standby",),
         }
     },
+    COMPACTED_CATALOG_FOCUS: {
+        "test_backup_restore": {COMPACTED_CATALOG_TEST: (None,)},
+        quepaxa_qualification.REBUILD_MODULE: {
+            quepaxa_qualification.REBUILD_TEST: (None,)
+        },
+    },
     REPLICA_FOCUS: {
         "test_index_source_proof": {
             "test_encrypted_index_source_reproof_after_restart": (
@@ -1021,6 +1035,7 @@ FOCUSED = {
             **SESSION_CASES,
             "test_encrypted_raft_rolling_catalog_rotation": (None,),
             "test_encrypted_quepaxa_rolling_catalog_rotation": (None,),
+            COMPACTED_CATALOG_TEST: (None,),
             "test_encrypted_commit_disconnect_cold_receipt": ("raft", "quepaxa"),
             "test_quepaxa_encrypted_frozen_replacement": ("full-history", "checkpoint"),
             quepaxa_qualification.TEST: quepaxa_qualification.MODES,
@@ -1282,6 +1297,7 @@ ARCHIVE_REMOUNT_CASES = (
     | expected_cases(FOCUSED[INDEX_UPGRADE_FOCUS])
     | expected_cases({"test_backup_restore": REPLICA_ARCHIVE_TESTS})
 )
+CHECKPOINT_REMOUNT_CASES = frozenset({quepaxa_qualification.REBUILD_CASE})
 STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
     FOCUSED[STANDBY_UPGRADE_FOCUS]
 )
@@ -1846,29 +1862,32 @@ def query_revocation_steps(test):
             "primary-digest-index": ("200:200:403:403",),
             "promoted-digest-index": ("200:200:403:403",),
         }
-    if name == "test_standby_promotion_preserves_statement_grants":
+    if name == STANDBY_STATEMENT_CASE:
         # The seed exercises SQL grants. In active HA, SQL POST is fenced
-        # before auth. Only the document and row projections can establish
-        # that the live withdrawal survived replay and promotion.
-        return {
-            "selector-regrant": ("200:403:200",),
-            "seed-sql-document": ("200:403:200",),
-            "seed-sql-relational": ("200:403:200",),
-            "streamed-document-projection": ("200",),
-            "streamed-relational-projection": ("200",),
-            "primary-document-projection": ("200:401",),
-            "primary-relational-projection": ("200:401",),
-            "promoted-document-projection": ("200:401",),
-            "promoted-relational-projection": ("200:401",),
-            "primary-sql-guard-document": ("503:503",),
-            "primary-sql-guard-relational": ("503:503",),
-            "promoted-sql-guard-document": ("503:503",),
-            "promoted-sql-guard-relational": ("503:503",),
-            "primary-statement": ("200:200:403:403:401",),
-            "promoted-statement": ("200:200:403:403:401",),
-            "primary-digest-index": ("200:200:403:403",),
-            "promoted-digest-index": ("200:200:403:403",),
-        }
+        # before auth. Retained queries and projections must still check
+        # credentials on the live primary, promotion and cold recovery.
+        # Preserve execution order in JUnit. Both warm pages must be
+        # resumed before any fresh projection or query on the cold writer.
+        steps = {f"seed-sql-{mode}": ("200:403:200",) for mode in migration.MODES}
+        steps["selector-regrant"] = ("200:403:200",)
+        for mode in migration.MODES:
+            steps[f"streamed-retained-{mode}"] = ("200:200",)
+            steps[f"streamed-{mode}-projection"] = ("200",)
+        for role in ("primary", "promoted", "cold-promoted"):
+            if role == "cold-promoted":
+                # Reuse the warm writer's continuation first. The revoked
+                # key must be denied on either side of the sibling's resume.
+                for mode in migration.MODES:
+                    steps[f"cold-promoted-resume-{mode}"] = ("401:200:401",)
+            for mode in migration.MODES:
+                # Old continuation denied, sibling captures and resumes,
+                # retired key denied on both sibling cut and a new query.
+                steps[f"{role}-retained-{mode}"] = ("401:200:200:401:401",)
+                steps[f"{role}-{mode}-projection"] = ("200:401",)
+                steps[f"{role}-sql-guard-{mode}"] = ("503:503",)
+            steps[f"{role}-digest-index"] = ("200:200:403:403",)
+            steps[f"{role}-statement"] = ("200:200:403:403:401",)
+        return steps
     if name in (
         "test_standby_promotion_preserves_context_vectors",
         "test_standby_promotion_preserves_ranked_graph_grants",
@@ -1920,6 +1939,8 @@ def query_revocations(case, unmatched):
         observed[step] = [int(status) for status in valid[value].split(":")]
     if missing := expected.keys() - observed.keys():
         raise ValueError(f"missing query revocation evidence: {test}/{sorted(missing)}")
+    if test == STANDBY_STATEMENT_CASE and list(observed) != list(expected):
+        raise ValueError(f"invalid query revocation order: {test}")
     return observed
 
 
@@ -2588,21 +2609,29 @@ CASE_EVIDENCE = {
 # or contradictory copy elsewhere cannot be treated as diagnostic metadata.
 ARCHIVE_MARKER = "encrypted_archive_destination_remount"
 CHECKPOINT_MARKER = "encrypted_checkpoint_volume"
+REMOUNT_MARKER = "encrypted_checkpoint_remount"
 STANDBY_MARKER = "encrypted_standby_verifier_remount"
 METADATA_MARKER = "encrypted_standby_metadata_key_remount"
 MIGRATION_MARKER = "encrypted_migration_remount"
 VOLUME_MARKERS = {
     ARCHIVE_MARKER,
     CHECKPOINT_MARKER,
+    REMOUNT_MARKER,
     STANDBY_MARKER,
     METADATA_MARKER,
     MIGRATION_MARKER,
 }
-DERIVED_MARKERS = {"raft_derived_storage", "quepaxa_derived_storage"}
+DERIVED_STORAGE_RECEIPTS = {
+    "Raft": {"raft_derived_storage": "authenticated-and-scanned"},
+    "QuePaxa": {"quepaxa_derived_storage": "authenticated-and-scanned"},
+}
+DERIVED_MARKERS = set().union(*DERIVED_STORAGE_RECEIPTS.values())
 CASE_MEASUREMENTS = {
     *VOLUME_MARKERS,
     *DERIVED_MARKERS,
     *CATALOG_CASES.values(),
+    CATALOG_SNAPSHOTS,
+    quepaxa_qualification.CATALOG_REBUILD,
     *CUTOVER_METRICS,
     "commit_disconnect",
     "local_managed_rotation",
@@ -2628,6 +2657,69 @@ def index_case_evidence(report):
                 entries.add(prop)
                 break
     return pending
+
+
+def validate_catalog_snapshots(report):
+    """Bind each encrypted generation and its cold receipt to the same restart."""
+    steps = report.get(CATALOG_CASES[COMPACTED_CATALOG_CASE])
+    snapshots = report.get(CATALOG_SNAPSHOTS)
+    if not all(
+        isinstance(rows, list) and len(rows) == 3 for rows in (steps, snapshots)
+    ):
+        raise ValueError("incomplete QuePaxa catalog snapshot rotation")
+    digests = {
+        "selector_sha256",
+        "source_sha256",
+        "package_sha256",
+        "receipt_sha256",
+        "cold_receipt_sha256",
+    }
+    nodes = set()
+    generations = set()
+    selectors = set()
+    receipts = set()
+    packages = set()
+    previous = 0
+    for step, snapshot in zip(steps, snapshots, strict=True):
+        if (
+            not isinstance(step, dict)
+            or step.keys() != {"voter", "applied_through"}
+            or not isinstance(snapshot, dict)
+            or snapshot.keys()
+            != {"voter", "generation_id", "snapshot_index", "cut_index", *digests}
+            or any(
+                type(n) is not int
+                for n in (
+                    step["voter"],
+                    step["applied_through"],
+                    snapshot["voter"],
+                    snapshot["snapshot_index"],
+                    snapshot["cut_index"],
+                )
+            )
+            or step["voter"] != snapshot["voter"]
+            or not previous < step["applied_through"] < 2**64
+            or not 0 < snapshot["snapshot_index"] <= snapshot["cut_index"] < 2**64
+            or snapshot["cut_index"] > step["applied_through"]
+            or not isinstance(snapshot["generation_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{32}", snapshot["generation_id"])
+            or not all(valid_nonempty_pin(snapshot[field]) for field in digests)
+            or snapshot["receipt_sha256"] != snapshot["cold_receipt_sha256"]
+        ):
+            raise ValueError("invalid QuePaxa catalog snapshot rotation receipt")
+        nodes.add(step["voter"])
+        generations.add(snapshot["generation_id"])
+        selectors.add(snapshot["selector_sha256"])
+        receipts.add(snapshot["receipt_sha256"])
+        packages.update((snapshot["source_sha256"], snapshot["package_sha256"]))
+        previous = step["applied_through"]
+    # These voters publish independent local, randomly encrypted checkpoints.
+    if (
+        nodes != {1, 2, 3}
+        or len(packages) != 6
+        or any(len(values) != 3 for values in (generations, selectors, receipts))
+    ):
+        raise ValueError("repeated QuePaxa catalog snapshot rotation identity")
 
 
 def verify_results(path, matrix, *, require_volume=False, selection=None):
@@ -2689,21 +2781,19 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             if prop.get("name") in DERIVED_MARKERS
         ]
         if consensus := DERIVED_STORAGE_CASES.get(name):
-            if checks != [
-                (f"{consensus.lower()}_derived_storage", "authenticated-and-scanned")
-            ]:
+            # Check multiplicity before normalizing the observed property.
+            if checks != list(DERIVED_STORAGE_RECEIPTS[consensus].items()):
                 raise ValueError(
                     f"missing or invalid {consensus} storage evidence: {name}"
                 )
+            timings.setdefault("derived_storage", {})[name] = dict(checks)
         elif checks:
             raise ValueError(f"misplaced derived storage evidence: {name}")
         if name in QUEPAXA_STATEMENT_CASES:
             properties = case.findall(
                 "./properties/property[@name='quepaxa_statement_grants']"
             )
-            if [p.get("value") for p in properties] != [
-                "remote-warm-current-cold-both-revoked"
-            ]:
+            if [p.get("value") for p in properties] != [QUEPAXA_STATEMENT_GRANT]:
                 raise ValueError(f"invalid QuePaxa statement grant evidence: {name}")
             pending["quepaxa_statement_grants"].difference_update(properties)
             timings.setdefault("quepaxa_statement_grants", {})[name] = properties[
@@ -2714,8 +2804,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
         expected_marker = (
             CHECKPOINT_MARKER if mounted or name in VOLUME_ONLY_CASES else None
         )
-        if name in migration.NODES:
+        if name in migration.NODES or name in migration.TAKEOVER_NODES:
             expected_marker = MIGRATION_MARKER
+        elif name in CHECKPOINT_REMOUNT_CASES:
+            expected_marker = REMOUNT_MARKER
         elif name in ARCHIVE_REMOUNT_CASES:
             expected_marker = ARCHIVE_MARKER
         elif name == f"test_standby.py::{STANDBY_METADATA_CASE}":
@@ -2926,6 +3018,27 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings[expected_key] = [
                 {"voter": node, "applied_through": cut} for node, cut in steps
             ]
+        snapshots = case.findall(f"./properties/property[@name='{CATALOG_SNAPSHOTS}']")
+        if name == COMPACTED_CATALOG_CASE or snapshots:
+            if name != COMPACTED_CATALOG_CASE or len(snapshots) != 1:
+                raise ValueError(
+                    "missing or misplaced QuePaxa catalog snapshot evidence"
+                )
+            timings[CATALOG_SNAPSHOTS] = json.loads(
+                snapshots[0].get("value", ""), object_pairs_hook=unique_fields
+            )
+            validate_catalog_snapshots(timings)
+        rebuild_key = quepaxa_qualification.CATALOG_REBUILD
+        rebuild = case.findall(f"./properties/property[@name='{rebuild_key}']")
+        if name == quepaxa_qualification.REBUILD_CASE or rebuild:
+            if name != quepaxa_qualification.REBUILD_CASE or len(rebuild) != 1:
+                raise ValueError(
+                    "missing or misplaced QuePaxa catalog rebuild evidence"
+                )
+            timings[rebuild_key] = json.loads(
+                rebuild[0].get("value", ""), object_pairs_hook=unique_fields
+            )
+            quepaxa_qualification.validate_catalog_rebuild(timings)
         if name in DISCONNECT_CASES or receipts:
             backend = DISCONNECT_CASES.get(name)
             valid = {
@@ -3264,6 +3377,7 @@ def qualify_focused(
         RECLAIM_FOCUS,
         DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
+        COMPACTED_CATALOG_FOCUS,
         migration.FOCUS,
         migration.TAKEOVER_FOCUS,
         STATEMENT_FOCUS,
@@ -3356,13 +3470,16 @@ def qualify_focused(
         }
         if focus in (
             migration.FOCUS,
+            migration.TAKEOVER_FOCUS,
             STANDBY_FOCUS,
             STANDBY_UPGRADE_FOCUS,
             PEER_DISK_FOCUS,
             DATA_ACCOUNT_FOCUS,
         ):
             report["volume_recovery"]["verified_remounts"] = len(cases)
-        elif remounts := len(ARCHIVE_REMOUNT_CASES.intersection(cases)):
+        elif remounts := len(
+            (ARCHIVE_REMOUNT_CASES | CHECKPOINT_REMOUNT_CASES).intersection(cases)
+        ):
             # Replica recovery also includes mounted-only cases. Count only
             # the selected cases that supplied a destination remount receipt.
             report["volume_recovery"]["verified_remounts"] = remounts

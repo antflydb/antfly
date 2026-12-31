@@ -1374,14 +1374,21 @@ test "SQL prepared native retirement bounds release work to one confirmed unadmi
 
     const Driver = struct {
         probe: Probe,
+        expire_on_failure: bool = false,
+        pauses: usize = 0,
         pub fn check(self: *@This()) !void {
             try self.probe.context.ensureActive();
         }
         pub fn step(self: *@This()) !bool {
-            return drainUnadmitted(&self.probe, t.allocator, 7, .foreground);
+            return drainUnadmitted(&self.probe, t.allocator, 7, .foreground) catch |err| {
+                if (self.expire_on_failure) self.probe.context.deadline_ns = 0;
+                return err;
+            };
         }
-        pub fn pause(_: *@This()) !void {
-            return error.TestUnexpectedResult;
+        pub fn pause(self: *@This()) !void {
+            self.pauses += 1;
+            if (self.pauses > 1) return error.TestUnexpectedResult;
+            try self.check();
         }
     };
     for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown }) |err| {
@@ -1391,8 +1398,29 @@ test "SQL prepared native retirement bounds release work to one confirmed unadmi
         try session_completion.drainSealedSession(&driver);
         try t.expectEqual(2, driver.probe.calls);
         try t.expectEqual(2, driver.probe.steps);
+        try t.expectEqual(0, driver.pauses);
     }
-    for ([_]anyerror{ error.LockOwnerChanged, error.ExternalTransactionDecisionChanged, error.Canceled, error.DeadlineExceeded }) |err| {
+    // A bounded release pass can time out while the original command
+    // still has time. Pause, then reacquire the proof for that same seal.
+    // Expiry of the caller itself must prevent both the pause and retry.
+    for ([_]bool{ false, true }) |expire| {
+        var driver: Driver = .{
+            .probe = .{ .native_failure = error.DeadlineExceeded, .complete_at = 2 },
+            .expire_on_failure = expire,
+        };
+        if (expire) {
+            try t.expectError(error.DeadlineExceeded, session_completion.drainSealedSession(&driver));
+            try t.expectEqual(0, driver.pauses);
+            try t.expectEqual(1, driver.probe.calls);
+            try t.expectEqual(1, driver.probe.steps);
+        } else {
+            try session_completion.drainSealedSession(&driver);
+            try t.expectEqual(1, driver.pauses);
+            try t.expectEqual(2, driver.probe.calls);
+            try t.expectEqual(2, driver.probe.steps);
+        }
+    }
+    for ([_]anyerror{ error.LockOwnerChanged, error.ExternalTransactionDecisionChanged, error.Canceled }) |err| {
         var driver: Driver = .{ .probe = .{ .native_failure = err } };
         try t.expectError(err, session_completion.drainSealedSession(&driver));
         try t.expectEqual(1, driver.probe.calls);

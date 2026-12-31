@@ -668,10 +668,10 @@ def _cancel_interrupted_copy(db, path, job, secret, options, schema, request: _M
 
 
 def released_field_export():
-    # Unmodified v0.3.10 arm64 CLI (158465942293) wrote a v7 Lite file
+    # Unmodified v0.3.12 arm64 CLI (d9c0ce1e605d) wrote a v7 Lite file
     # using lite init and lite batch, then ran lite export on the closed file.
-    source = Path(__file__).with_name("data") / "field-v0.3.10.afb"
-    digest = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954"
+    source = Path(__file__).with_name("data") / "field-v0.3.12.afb"
+    digest = "60b03b18c4df37878f4fd0b4e22d08147c457eb5cadbb0878df980c741195718"
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
     return source, digest
 
@@ -801,11 +801,11 @@ def _column_schemas():
 
 
 def released_column_export(tmp_path):
-    # v0.3.10 Darwin arm64 CLI 158465942293. Reproduce with lite init,
+    # v0.3.12 Darwin arm64 CLI d9c0ce1e605d. Reproduce with lite init,
     # lite schema set (_column_schemas()[0]), one lite batch containing
     # the rows below (notes as Base64), then lite check and lite export.
-    archive = Path(__file__).with_name("data") / "columns-v0.3.10.afb.gz"
-    digest = "497c37941b18e543a2910f643e74f020c6c7fa69988d57dd3f8961b7cdd12105"
+    archive = Path(__file__).with_name("data") / "columns-v0.3.12.afb.gz"
+    digest = "48cf0070ae3b9ba8ec11b45ceaf84f8acfc3cbe8ee23282f872ea66530cc7138"
     source = tmp_path / "released.afb"
     source.write_bytes(gzip.decompress(archive.read_bytes()))
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest

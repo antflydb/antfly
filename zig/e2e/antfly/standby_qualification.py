@@ -575,7 +575,9 @@ def _replay(backend, workload, monkeypatch, evidence):
     assert rewritten[0] == changed and rewritten[1] != version
     updated = replace(workload, rows=workload.rows | {rewritten_key: changed})
     _standby_rows(backend.owner, updated, include_later=True)
-    evidence.record_reader("reader_replay", lsn=lsn, **page.resume(backend))
+    retained = page.resume(backend)
+    page.assert_current(backend, updated)
+    evidence.record_reader("reader_replay", lsn=lsn, **retained)
     evidence.record(
         "acknowledgement",
         lsn=lsn,
@@ -622,12 +624,12 @@ def _promote(
     assert ha._primary_lsn(cluster) == lsn
     # The token survived replay, cold open and the metadata rewrap. It
     # must still be usable immediately before we fence this exact owner.
-    evidence.record_reader(
-        "reader_rewrap", lsn=lsn, **acknowledged.retained_page.resume(backend)
-    )
+    acknowledged.retained_page.assert_current(backend, workload)
+    retained = acknowledged.retained_page.resume(backend)
+    evidence.record_reader("reader_rewrap", lsn=lsn, **retained)
     backend.restart()
     check()
-    denied = acknowledged.retained_page.assert_fenced(backend)
+    denied = acknowledged.retained_page.assert_fenced(backend, workload)
     fence = cluster.standby.admin_get("/fence/current")["receipt"]
     assert fence["required_lsn"] == fence["observed_lsn"] == lsn
     evidence.record(
@@ -649,7 +651,7 @@ def _promote(
     check()
     # A cold promoted writer must not adopt the previous owner's page
     # when it recovers the table and the original acknowledgement.
-    acknowledged.retained_page.assert_promoted_unavailable(backend)
+    acknowledged.retained_page.assert_promoted_unavailable(backend, workload)
     evidence.record_reader(
         "reader_fencing",
         switch_lsn=lsn + 1,

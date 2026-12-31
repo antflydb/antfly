@@ -17,12 +17,11 @@
 
 import json
 import os
-from contextlib import contextmanager
 
 import pytest
 
 from e2e_scheduler import e2e_resource
-from encrypted_volumes import encrypted_disk, record_volume_evidence
+from encrypted_volumes import migration_disks, record_volume_evidence
 from encryption_qualification import CASES, qualify
 
 
@@ -48,35 +47,10 @@ def _marks(backend):
     ],
 )
 def test_replication_encryption_lifecycle(request, monkeypatch, backend, mode):
-    # The operation slot belongs to the controller. Its device and inode
-    # must stay fixed even if the data disk reattaches under a new number.
-    with (
-        encrypted_disk("migration-control", size_gib=1) as (controller, _),
-        encrypted_disk("replication-migration", size_gib=8) as (work, offline),
-    ):
-        assert controller.is_mount() and work.is_mount()
-        identity = controller.stat()
-        assert identity.st_dev != work.stat().st_dev
-        remounted = False
-
-        @contextmanager
-        def cold_reopen():
-            nonlocal remounted
-            assert not remounted and work.is_mount()
-            with offline():
-                assert not work.is_mount()
-                assert controller.is_mount() and os.path.samestat(
-                    identity, controller.stat()
-                )
-                yield
-            assert work.is_mount()
-            remounted = True
-
+    with migration_disks("replication-migration") as (controller, work, cold_reopen):
         result = qualify(
             work, cold_reopen, monkeypatch, backend, mode, controller=controller
         )
-        assert controller.is_mount() and os.path.samestat(identity, controller.stat())
-        assert remounted, "migration did not recover across a volume remount"
     record_volume_evidence(request, migration_remount=True)
     request.node.user_properties.append(
         ("encryption_migration", json.dumps(result, sort_keys=True))

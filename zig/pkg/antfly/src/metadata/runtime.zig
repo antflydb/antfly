@@ -1501,7 +1501,7 @@ pub fn runFromIterator(
         });
         defer catalog_io.deinit();
         const recovery = @import("quepaxa_rebuild.zig");
-        if (cli.rebuild_profile_path) |plan| return recovery.rebuild(alloc, catalog_io.io(), plan, profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
+        if (cli.rebuild_profile_path) |plan| return recovery.rebuild(alloc, catalog_io.io(), plan, profile.value, node, peers, resolved.replica_root_dir, &metadata_root_lock, key, storageKernelContextHandle(storage_kernel_context));
         const scoped = try recovery.peerKey(alloc, catalog_io.io(), resolved.replica_root_dir, profile.value, key);
         const catalog_options: CatalogOptions = .{
             .profile = profile.value,

@@ -5040,7 +5040,7 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const key: [32]u8 = @splat(89);
     const profile: host_module.Profile = .{ .group = group, .incarnation = @splat('3'), .mode = .provision };
     var roots: [3][]const u8 = undefined;
-    var locks: [3]?std.Io.File = @splat(null);
+    var locks: [3]?runtime.MetadataRootLock = @splat(null);
     var hosts: [3]?*Server.Host = @splat(null);
     var servers: [3]?*Server = @splat(null);
     const shutdown = antfly.common.runtime_lifecycle.ShutdownDeadline;

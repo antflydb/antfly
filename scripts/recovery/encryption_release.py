@@ -28,6 +28,7 @@ from pathlib import Path
 from . import encryption_qualification as contract
 from . import local_transport as local
 from . import quepaxa_enrollment as rolling
+from . import quepaxa_qualification
 from .authority import PinnedInventory, open_pinned
 from .evidence import canonical_json_sha256, fresh_observation
 from .generations import current_generations
@@ -184,10 +185,12 @@ def _matches_receipt(row, expected):
     )
 
 
-def _require_volumes(report, cases, *, remounted=False):
-    expected = {**local.volume_environment(), "verified_cases": len(cases)}
-    if remounted:
-        expected["verified_remounts"] = len(cases)
+def _require_volumes(report, cases, *, remounts=None):
+    expected = {
+        **local.volume_environment(),
+        "verified_cases": len(cases),
+        "verified_remounts": len(cases) if remounts is None else remounts,
+    }
     if not _matches_receipt(report.get("volume_recovery"), expected):
         raise ValueError(f"incomplete or mismatched volumes for {report['scope']}")
 
@@ -281,23 +284,31 @@ def _standby_promotion(report, pins):
     cases = local.expected_cases(local.FOCUSED[focus])
     require_matrix(report, f"local-loopback/{focus}", pins, cases)
     checked = _require_revocations(report, cases)
-    _require_volumes(report, cases, remounted=True)
+    _require_volumes(report, cases)
 
     # SQL is admitted before seeding. The active HA listener fences SQL
-    # POST. Require the authenticated projections after replay and promotion.
-    statement = "test_standby.py::test_standby_promotion_preserves_statement_grants"
+    # POST. Check retained pages and projections through cold promotion.
+    statement = f"test_standby.py::{local.STANDBY_STATEMENT_CASE}"
     required = {
         name
         for mode in contract.MODES
         for name in (
             f"seed-sql-{mode}",
             f"streamed-{mode}-projection",
-            f"primary-{mode}-projection",
-            f"promoted-{mode}-projection",
-            f"primary-sql-guard-{mode}",
-            f"promoted-sql-guard-{mode}",
+            f"streamed-retained-{mode}",
+            f"cold-promoted-resume-{mode}",
         )
     }
+    for role in ("primary", "promoted", "cold-promoted"):
+        required.update((f"{role}-statement", f"{role}-digest-index"))
+        for mode in contract.MODES:
+            required.update(
+                (
+                    f"{role}-{mode}-projection",
+                    f"{role}-retained-{mode}",
+                    f"{role}-sql-guard-{mode}",
+                )
+            )
     if not required <= checked.get(statement, {}).keys():
         raise ValueError("incomplete standby projection or SQL fence evidence")
 
@@ -310,7 +321,7 @@ def _migration(report, pins):
         contract.NODES,
         "encryption_migrations",
     )
-    _require_volumes(report, contract.NODES, remounted=True)
+    _require_volumes(report, contract.NODES)
     contract.validate_migrations(report["encryption_migrations"])
 
 
@@ -321,6 +332,55 @@ def _enrollment(report, pins):
     rolling.validate_enrollments(report["quepaxa_enrollment"])
 
 
+def _catalog_rotation(report, pins):
+    cases = {local.COMPACTED_CATALOG_CASE, quepaxa_qualification.REBUILD_CASE}
+    require_matrix(
+        report, f"local-loopback/{local.COMPACTED_CATALOG_FOCUS}", pins, cases
+    )
+    _require_volumes(report, cases, remounts=1)
+    local.validate_catalog_snapshots(report)
+    quepaxa_qualification.validate_catalog_rebuild(report)
+
+
+def _derived_drill(focus, consensus):
+    # The backend and full matrix come from the release contract, never the
+    # submitted case names. A focused subset can still run independently.
+    backend = consensus.lower()
+    cases = local.expected_cases(local.derived_matrix(f"encrypted-{backend}"))
+    fields = {
+        "version",
+        "scope",
+        "started_at",
+        "finished_at",
+        "sha256",
+        "passed",
+        "derived_storage",
+        "query_revocation",
+    }
+    statements = {}
+    if consensus == "QuePaxa":
+        fields.add("quepaxa_statement_grants")
+        statements = dict.fromkeys(
+            local.QUEPAXA_STATEMENT_CASES, local.QUEPAXA_STATEMENT_GRANT
+        )
+
+    def verify(report, pins):
+        require_matrix(
+            report, f"local-loopback/{focus}", pins, cases, "derived_storage"
+        )
+        expected = local.DERIVED_STORAGE_RECEIPTS[consensus]
+        if any(receipt != expected for receipt in report["derived_storage"].values()):
+            raise ValueError(f"invalid packaged {consensus} derived storage evidence")
+        _require_revocations(report, cases)
+        if (
+            report.keys() != fields
+            or report.get("quepaxa_statement_grants", {}) != statements
+        ):
+            raise ValueError(f"invalid packaged {consensus} derived grant evidence")
+
+    return f"{backend}_derived_grants", focus, verify
+
+
 # Run and replay share the same ordered checks. Validate each scope before
 # admitting the next drill. No receipt can replace a missing or partial scope.
 _DRILLS = (
@@ -329,6 +389,9 @@ _DRILLS = (
     ("rolling_enrollment", rolling.FOCUS, _enrollment),
     ("remote_reads", local.REMOTE_DOCUMENT_FOCUS, _remote_reads),
     ("standby_promotion", local.STANDBY_FOCUS, _standby_promotion),
+    ("catalog_rotation", local.COMPACTED_CATALOG_FOCUS, _catalog_rotation),
+    _derived_drill(local.RAFT_DERIVED_FOCUS, "Raft"),
+    _derived_drill(local.QUEPAXA_DERIVED_FOCUS, "QuePaxa"),
 )
 _SCOPE = "local-loopback/encryption-release"
 

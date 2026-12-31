@@ -530,6 +530,9 @@ pub fn prepareCompletion(alloc: std.mem.Allocator, txn: anytype, group: u64, req
         (owner.source_completed and head.completed_sources == 0) or (!owner.source_completed and head.completed_sources == head.owner_count)) return error.InvalidCatalogRecord;
     try request.consumed.requireHead(prefix_.head);
     try request.consumed.requireSource(prefix_.binding, prefix_.header);
+    // Report an incoming receipt without its countersignature as stale on
+    // first delivery and on retries. Reserve corruption for retained bytes.
+    SourceRecord.requireCompletionPolicy(request.consumed.consumption_mldsa87) catch return error.IndexOwnerReceiptChanged;
     var next = head;
     var source_bytes: ?[]u8 = null;
     errdefer if (source_bytes) |bytes| alloc.free(bytes);

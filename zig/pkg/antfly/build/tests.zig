@@ -727,7 +727,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("transaction-completion-test", "Verify frozen distributed completion evidence and committed frame contracts").dependOn(&run_transaction_completion_tests.step);
     const successor_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[2],
-        .filters = &.{ "metadata.quepaxa_successor_reconciliation.", "QuePaxa merge recovery" },
+        .filters = &.{ "metadata.quepaxa_successor_reconciliation.", "QuePaxa merge recovery", "file checkpoint preserves metadata snapshot" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("quepaxa-successor-reconciliation-test", "Verify QuePaxa learner transfer, range recovery and successor retries").dependOn(&b.addRunArtifact(successor_tests).step);
@@ -991,6 +991,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed table file initial cohort checks enrolled voter keys",
             "managed table file acknowledgment authenticates",
             "SQL relation boot proof",
+            "SQL relation lifetime native restore acceptance",
+            "SQL native image attempts durably",
+            "SQL native restore terminal delivery",
             "SQL relation boot requires complete recovery and fallible clean shutdown proof",
             "initial FK retirement ACK signature",
             "hosted initial FK retirement page signature",
@@ -3999,6 +4002,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "api http server join partition worker tracks matched right ids",
         "query builder runtime preflight injects mandatory row filter",
         "artifact graph expansion",
+        "api http point lookup retries bounded local readiness races",
         "distributed graph root probe retires resolved keys between shard waves",
         "reranker templates render media into image documents",
         "artifact repair body",

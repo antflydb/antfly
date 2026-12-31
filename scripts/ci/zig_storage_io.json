@@ -651,7 +651,7 @@
     ["beginAtomicWrite", "beginAtomicWriteWithPermit"],
     ["materializeWithSink", "createFilePortable", "writer"],
     ["indexSegmentFromSinkBuilder", "beginAtomicWrite", "finishMapped", "finishSource"],
-    ["prepareMergedSegmentToFileWithSourceMap", "beginAtomicWrite", "finishMapped", "finishSource"],
+    ["prepareMergedSegmentToFileWithOptions", "beginAtomicWrite", "finishMapped", "finishSource"],
     ["mapSegmentFile", "mmap", "openat"],
     ["authenticatedScratchDirectory", "privateScratchDirectory"],
     ["loadSegmentRange", "openImmutableSource"],
@@ -1113,6 +1113,10 @@
   "antfly/src/metadata/fk_initial_retirement_contract.zig": [
     ["loadFromDir", "openFile"]
   ],
+  "antfly/src/metadata/quepaxa_catalog_checkpoint.zig": [
+    ["open", "openFile", "openFile", "openFile"],
+    ["inspect", "snapshot_files.create"]
+  ],
   "antfly/src/metadata/quepaxa_catalog_runtime.zig": [
     ["lockMetadataRoot", "createFile"]
   ],
@@ -1120,9 +1124,11 @@
     ["restoreProjection", "openFile"]
   ],
   "antfly/src/metadata/quepaxa_rebuild.zig": [
-    ["publish", "createFile", "writePositionalAll", "rename"],
+    ["publish", "snapshot_files.replaceControl"],
+    ["pending", "openFile"],
     ["seed", "rename"],
-    ["rebuild", "rename"]
+    ["rebuildPlanned", "renamePreserve"],
+    ["stageGeneration", "snapshot_files.create", "snapshot_files.replaceControl"]
   ],
   "antfly/src/metadata/quepaxa_replica_host.zig": [
     ["compactLiveCatalog", "snapshot_files.create"],
@@ -1323,6 +1329,9 @@
   ],
   "antfly/src/replication/file_snapshot_artifact.zig": [
     ["createWithApplicationManifest", "openFile"]
+  ],
+  "antfly/src/replication/hot_standby/promoted_restart_test.zig": [
+    ["exerciseRestart", "writeFile", "writeFile"]
   ],
   "antfly/src/replication/hot_standby/replay_floor.zig": [
     ["load", "openFile"],

@@ -228,13 +228,9 @@ def test_data_voter_account_rotation(
     cluster = _AccountCluster(
         binary,
         root_parent=work,
-        backend=backend,
         auth_enabled=True,
         shared_bootstrap_admin=True,
-        protect_primary=True,
-        protect_raft_transfer=backend == "raft",
-        protect_raft_wal=backend == "raft",
-        protect_quepaxa_replica=backend == "quepaxa",
+        **backups.VoterAdapter(backend).protected_options(),
     )
     table = "account_rotation"
     policy = {"resource": table, "resource_type": "table", "type": "read"}

@@ -563,7 +563,11 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 add(
                     name,
                     descriptor.key_reference,
-                    copy["quepaxa_transfer"]["transfer_scope"],
+                    (
+                        copy["quepaxa_generation"]["catalog_owner"]
+                        if name == "catalog_snapshot"
+                        else copy["quepaxa_transfer"]["transfer_scope"]
+                    ),
                     transfer_suites[name],
                     descriptor=descriptor,
                 )

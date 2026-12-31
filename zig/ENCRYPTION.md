@@ -9,7 +9,9 @@ The choice depends on who may read the data. Volume encryption protects an offli
 [PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
 baseline. [PR #2274](https://github.com/antflydb/antfly/pull/2274) and
 [PR #2289](https://github.com/antflydb/antfly/pull/2289) extended it.
-[PR #2300](https://github.com/antflydb/antfly/pull/2300) tracks the
+[PR #2300](https://github.com/antflydb/antfly/pull/2300) merged the
+encryption and recovery checkpoint.
+[PR #2341](https://github.com/antflydb/antfly/pull/2341) tracks the
 remaining checks. See the [qualification record](../docs/plans/encryption-follow-up.md)
 for the revision, build and environment behind each result. Local runs cover
 specific fixtures. Hosted recovery and deployed TLS require separate evidence.
@@ -78,7 +80,9 @@ with the old primary offline and checks the original acknowledgement,
 promotion fence, rows and index. The subsequent archive inventory still
 includes both roles.
 
-The report must include six verified cases and six verified remounts.
+The migration report must include six verified cases and six verified
+remounts. The controller takeover report independently requires four
+verified remounts, one for each voter backend and storage model.
 A mounted volume alone cannot establish recovery. The [release check](../scripts/recovery/encryption_release.py)
 also requires migration, controller takeover and standby checks to use
 the same filesystem profile, kernel and architecture.
@@ -124,12 +128,30 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -B -m recovery.encryption_rel
 ```
 
 The auditor checks the original input digests, reparses the component
-log, and verifies all five drills in order. They cover migration,
+log, and verifies eight drills in order. The first five cover migration,
 controller takeover, rolling QuePaxa enrollment, remote reads and
-standby promotion. The oldest start time determines freshness. A
-`consistent` result preserves the original observation window. It
-cannot extend that window or qualify a changed binary, a different
-enrollment driver, partial results or a hosted deployment.
+standby promotion.
+
+The sixth drill covers two compacted catalog recovery cases in QuePaxa.
+Rolling rotation requires distinct journals and snapshot envelopes on three voters, with one matching
+cold receipt per voter. [Voter replacement](e2e/antfly/test_catalog_rebuild_recovery.py)
+replays an interrupted selector publication and changes the replacement
+voter’s keys. It must remount the encrypted volume and recover a committed
+prefix with each survivor in turn. The combined receipt must show two
+verified cases and one physical remount.
+
+The final two drills exercise derived data access on encrypted Raft and
+QuePaxa clusters. Each requires the complete backend-specific set of
+cases and evidence of authenticated storage from each case. The auditor
+also checks the expected successful and denied reads at revocation
+boundaries and the QuePaxa statement grants on warm and cold readers.
+During development, run individual cases with `recovery.local_transport`.
+A selected case cannot satisfy the release gate.
+
+The oldest start time determines freshness. A `consistent` result
+preserves the original observation window. It cannot extend that window
+or qualify a changed binary, a different enrollment driver, partial
+results or a hosted deployment.
 
 ### Who can read maintenance jobs
 
@@ -1516,7 +1538,7 @@ path with its deployed clients and identities.
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, both directions of each adjacency index, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. The native public document path covers policy-selected CREATE, point lookup, single-range batch and DELETE in the default namespace. A six-process packaged test exercised cold recovery, voter outage during deletion, and background reclamation alongside a same-name successor. [Managed directory primaries](#managed-directory-primaries) QuePaxa replacement recovered document and relational tables and their qualified indexes after coordinator takeover. Linux arm64 and macOS arm64 packages also recovered split successor groups and cross-range index updates. [Replacement drill](#replacing-an-encrypted-quepaxa-data-voter) | Repeat packaged cold recovery and reclamation across platforms and larger fleets. Extend qualification to the remaining membership, retained history, secondary index, artifact and temporary storage paths. |
 | Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. Embedded and six-process tests verified independent decryption roles for nested document fields and binary columns. They exercised archive restore, prepared SQL reads after grant revocation, and mixed-version enrollment. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The cluster also supports multiple protected relational columns under one shared policy. Tests verified selective writes and receipt recovery across data-leader failover after upgrading an older metadata voter and data replica. The tests scan each enrolled data replica for the raw and base64-encoded private values. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches, public SQL and opt-in SQL over granted binary columns through C and Python. An embedded public equality index can require its own read role. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) Packaged cluster tests checked source grants and row images on artifact projections, dependency reports and reverse impact. [Context source authorization](e2e/antfly/test_context_sources_auth.py) | Qualify larger managed SQL range results and joins. Extend coordinated reads to additional storage backends and more complex protected query plans. Extend inherited row authorization qualification across remaining graph traversal, search and embedding paths. |
-| Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog, agent, and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Check deployed clients, proxies, storage and KMS connections. Verify activation on each deployed voter set and recover signed artifacts from additional released versions under their original enrollment. The [proof inventory](../docs/plans/encryption-follow-up.md#december-28-utc-proof-inventory-and-activation) distinguishes domain checks from released test vectors. |
+| Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog, agent, and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Check deployed clients, proxies, storage and KMS connections. Verify activation on each deployed voter set and recover the v0.3.12 signed fixtures under their original enrollment. The [proof inventory](../docs/plans/encryption-follow-up.md#december-28-utc-proof-inventory-and-activation) distinguishes domain checks from released test vectors. |
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. A QuePaxa native restore with overwrite replaces the primary and change-journal data keys on all three voters while retaining the table name. [Named table rotation](#rotating-a-named-tables-wrapping-keys) · [QuePaxa table rotation](#rotating-quepaxa-table-data-keys) | Qualify live IAM recovery and fleet-wide rotation. Extend managed-field migration to larger datasets and clustered owners and reconcile retained copies before retiring a key. |
 
 Packaged cold-recovery cases passed with the complete-image
@@ -5507,8 +5529,8 @@ root. Private signing checkpoints stay on the data owner and must be
 recoverable alongside the metadata enrollment.
 
 The [historical CLI fixture](e2e/antfly/test_cli.py) uses a public
-store-root proof signed by the released v0.3.10 binary. CLI
-`8e15385819ce` verified that proof for a status lookup. It rejected
+store-root proof signed by the released v0.3.12 binary `d9c0ce1e605d`.
+CLI `330ff341ff1e` verified that proof for a status lookup. It rejected
 fresh enrollment and changes to the signature, store ID or PQ key ID
 before contacting the loopback metadata service. This check covers
 the historical store-root proof only.
@@ -5784,7 +5806,7 @@ key establishment and signature policies.
 ### Migrate an existing plaintext Lite file
 
 Use `lite encrypt` when the current CLI can open the plaintext file.
-For the v7 layout shipped with v0.3.10, follow the
+For the v7 layout shipped with v0.3.12, follow the
 [portable export procedure](#migrate-a-released-lite-root-from-a-portable-export).
 
 Quiesce the writer for cutover and keep the source on protected storage.
@@ -5840,7 +5862,7 @@ Record the SHA-256 digest of the completed export in trusted recovery
 inventory before transferring it.
 
 ```sh
-/path/to/v0.3.10/antfly lite export /protected/old.aflite --out /protected/root.afb
+/path/to/v0.3.12/antfly lite export /protected/old.aflite --out /protected/root.afb
 shasum -a 256 /protected/root.afb
 ```
 
@@ -9009,7 +9031,7 @@ were `26a8828f978f` and `7be779b311ba`. The Linux x86-64 packaging job
 runs this check before sealing its snapshot. Registry installation and
 other host platforms need separate evidence.
 
-The same gate stages a v0.3.10 plaintext export, removes the source and
+The same gate stages a v0.3.12 plaintext export, removes the source and
 publishes the verified copy after restart. It adds two protected binary
 columns and backs up both tables. A CommonJS reader checks that missing
 or incorrect authority leaves the target catalog unchanged. After restore,
@@ -11358,7 +11380,7 @@ table = db.protected_table("reports")
 assert receipt["file_id"] == table.key_dependencies(operator_secret=issuer_secret)["file_id"]
 ```
 
-For a v0.3.10 Lite database, use the original release’s `antfly lite export`
+For a v0.3.12 Lite database, use the original release’s `antfly lite export`
 on the offline copy. Keep the plaintext export on an encrypted volume.
 Pass its `.afb` path and digest to the same call. The suffix selects the
 portable reader, which imports up to 16 GiB into an encrypted private
@@ -11584,15 +11606,15 @@ the attempted row was absent. Writes succeeded both before reservation
 and after retry or cancellation. These runs used a local KMS fixture.
 
 The [embedded archive tests](../py/packages/embedded/tests/test_protected_archives.py)
-use a digest-pinned plaintext export from the released v0.3.10 Lite CLI.
+use a digest-pinned plaintext export from the released v0.3.12 Lite CLI.
 The current SDK stages a protected field migration, closes the database,
 removes the plaintext export and publishes the verified migration on
 reopen. It writes a second row, seals both rows in an encrypted archive
 and removes the source database. After restore, the test removes the
 archive and transfer key, reopens the destination and checks redacted
 and decrypted reads for both rows. A separate interpreter also verifies
-nested field redaction. Stripped ReleaseFast SDK `8bed4df69d52` passed
-this sequence. Intermediate protected formats from PR builds are outside
+nested field redaction. Stripped Debug SDK `247cbe1867f7` passed
+this sequence with the v0.3.12 export. Intermediate protected formats from PR builds are outside
 the release migration contract.
 
 Retain both keys through an ambiguous publication and retry after reopening.
@@ -14787,7 +14809,7 @@ intermediate encrypted formats.
 The [standby drill](e2e/antfly/test_standby.py) runs separate document and
 relational cases. The released primary captures a plaintext seed, releases
 its slot and stops. A fresh candidate standby opens that seed offline and
-checks the original rows. The v0.3.10 and v0.3.12 HA listeners fence
+checks the original rows. The v0.3.12 HA listeners fence
 `POST /rows/query`, so the relational case probes the `by_body` index
 on cold standalone opens of the released and candidate binaries.
 
@@ -14844,7 +14866,7 @@ for intermediate encrypted builds or qualify every signed proof family.
 
 #### Released embedded plaintext upgrades
 
-The `released-embedded-upgrade` focus checks the frozen v0.3.10 directory
+The `released-embedded-upgrade` focus checks the frozen v0.3.12 directory
 and Lite v7 export with the candidate CLI and native library. Run from
 the repository root, setting `ANTFLY_BIN` and `ANTFLY_LIBRARY` to those
 two build outputs.
@@ -15253,11 +15275,53 @@ an in-flight connection.
 
 Use [rewrap_stopped_metadata.py](../scripts/rewrap_stopped_metadata.py)
 on one exclusively offline epoch-one catalog or agent root. Fence the
-service first. The advisory directory lock only coordinates cooperating
-rotation commands. Keep the plan, executable and four private single-key
+service first. The rotation tool takes the runtime and replica locks in
+startup order and rechecks their identities before publication.
+Keep the plan, executable and four private single-key
 rings outside that root. Use distinct IDs and material for the current
 and successor WAL and projection keys. Add `--agent-group "$agent_group"`
 and use the agent incarnation when operating on an agent voter.
+
+If the catalog has a `quepaxa-voter-wal.v1` selector, verify and rewrap
+its checkpoint **before** planning the WAL and projection changes. The
+checkpoint has its own envelope. The metadata projection can switch
+wrapping keys without changing the selected checkpoint.
+
+Use the stopped voter's approved catalog incarnation, ordered membership,
+local node and selected generation. The native command accepts the 64 hex
+digits encoding the 32 ASCII bytes of the catalog incarnation. The WAL
+selector ID is a separate 32-digit hex value. Neither value is the optional
+transport generation. Supply `ANTFLY_QUEPAXA_PEER_KEY` through the protected
+runtime environment. Use the original enrollment on a retained disk.
+
+```bash
+catalog_args=(--catalog-node "$voter_id" --catalog-voters "$sorted_csv")
+if [[ -n "${voter_generation:-}" ]]; then
+  catalog_args+=(--voter-generation "$voter_generation")
+fi
+verify=("$ANTFLY_BINARY" storage verify-quepaxa-compaction "$replica"
+  "$incarnation_hex" "$catalog_application" "$catalog_group" 1)
+"${verify[@]}" "${catalog_args[@]}" --catalog-keyring "$metadata_current"
+"$ANTFLY_BINARY" storage rewrap-quepaxa-catalog "$replica" \
+  "$incarnation_hex" "$selector_id" "$metadata_current" "$metadata_next" \
+  "${catalog_args[@]}"
+"${verify[@]}" "${catalog_args[@]}" --catalog-keyring "$metadata_next"
+```
+
+Verify the selected cut, snapshot index, owner, payload digest and
+ciphertext digest across the change. The wrapping key and whole-file
+digest should change on the first rewrap. Retrying the same command
+authenticates the installed file and returns `changed=false`. A snapshot
+can predate the selected WAL cut. Confirm replay through the approved
+position by cold recovery before retiring a key.
+
+For the directory rotation below, append `--catalog-voters 1 2 3` with
+the actual sorted three- or five-voter roster and
+`--catalog-keyring "$metadata_next"` to `rotate` before **every** invocation,
+including plan creation. Keep the verified selector and package unchanged.
+Stop and resume the original rebuild if a selected journal contains
+`quepaxa-rebuild.pending`. Mixing sender generations or deleting that
+marker can leave the voter without an authenticated replay path.
 
 After a catalog rebuild, supply `--voter-generation "$voter_generation"`
 at planning time and on every retry. Take this value from the approved
@@ -15395,6 +15459,16 @@ Every live disk must carry that approved generation. Older disks remain
 eligible for `--retained` with their original markers. Strict replay
 checks the native WAL and metadata projection as a pair on each disk.
 They must agree on the incarnation, application, group, epoch and node.
+
+A selected WAL also pins its selector, the encrypted checkpoint bytes,
+the signing roster and the transport generation. The collector defaults
+to the metadata recovery profile for this checkpoint. Supply
+`--catalog-snapshot-profile "$replica" "$profile"` if a rewrap or retained
+copy uses another key. Use `--retained-catalog-voters "$previous" 1,2,3`
+when the original roster differs. Independent physical copies each count
+toward retirement, even when their selectors match. Unclaimed journals,
+partial transfers, pending rebuilds and abandoned rewrap files block the
+inventory. Stop the voter and complete its operation before collecting again.
 
 ```sh
 python3.12 scripts/collect_quepaxa_catalog_inventory.py \
@@ -16614,7 +16688,7 @@ reclaimed. Deployments still need to fence membership and lease changes
 through the unlink.
 
 The [offline fleet tests](../scripts/test_managed_lifecycle.py) pair a
-current Lite member with a released v0.3.10 document or relational export.
+current Lite member with a released v0.3.12 document or relational export.
 They resume after a lost migration reply with the plaintext source removed,
 rotate in batches, verify recovery, reclaim the predecessor and reopen
 with only the replacement table keys. The relational case checks redacted
@@ -17737,14 +17811,14 @@ the writer keeps the original binding if the authenticated schema
 normalizes to the proposed schema. A changed schema cannot reuse it.
 
 **Upgrades from released plaintext stores.** Quiesce the source and
-retain a rollback copy before opening it with a new writer. For a v0.3.10
+retain a rollback copy before opening it with a new writer. For a v0.3.12
 directory, use the read-only export below before any new writes. Mixing
 old and current document revision records in one image prevents migration.
 The importer preserves the old revision counters without inventing content
 proofs. It checks the original schema digest before comparing the decoded
 schema with the current SQL plan.
 
-For a v0.3.10 Lite file (format 7), use that release’s embedded SDK and
+For a v0.3.12 Lite file (format 7), use that release’s embedded SDK and
 native library to open the file and call `db.backup_to_file(path)` with a
 fresh `.afb` path on an encrypted volume. This export contains plaintext.
 Use a separate process with the current CLI to seal the embedded image.
@@ -20063,9 +20137,41 @@ table grant before capture. In each restricted case, the destination's
 public fields remain readable while both briefs and their derived results
 stay hidden.
 
+#### Recovering a promoted writer
+
+The timeline switch fixes the standby's final read position. The primary
+can append past that position. During adoption, Antfly flushes the switch
+and appends a terminal ownership record to the local progress WAL before
+allowing primary writes. The record identifies the timeline, epoch, switch
+position and digest. On protected storage it also binds the receive log
+and slot store to their directory IDs. Rewrapping those directories
+preserves the IDs. Keep all three directories and their key references
+together when backing up or restoring a promoted writer.
+
+On restart the [receiver](pkg/antfly/src/replication/hot_standby/standby.zig)
+checks the records through the durable log tail. The
+[primary](pkg/antfly/src/replication/hot_standby/primary.zig) must reopen
+the same protected slot store before continuing at the next log position.
+The receiver's last safe read stays at the original switch. An older binary
+that only understands progress records at version 1 cannot read the
+version 2 ownership record. Upgrade recovery tools before promoting.
+
+If restart reports `PromotionRecoveryRequired`, keep both writers fenced.
+Preserve copies of the receive log, progress WAL, slots and database.
+After an interrupted ownership change, reopen the intact set with the
+same build to determine whether the record committed. If a log suffix
+exists without evidence of which writer owns it, recovery stops before
+truncation. Do not delete progress, reset slots or truncate to the switch.
+Reconcile the suffix against the original writer's durable history and
+acknowledgements before selecting a verified recovery source. An older
+seed alone cannot establish that all later writes are present.
+
 The [standby scope](../scripts/recovery/local_transport.py) covers context
 vectors, artifact sources, ranked graphs, SQL and Cypher statements.
-The statement cases check both seeded and replicated publications.
+The statement cases check both seeded and replicated publications. For
+document and relational reads, the cold promoted writer must deny a revoked
+key, serve the authorized sibling's saved continuation and deny the same
+revoked key again, before running fresh queries.
 A sixth case checks metadata seed activation and retirement.
 Run the scope from the repository root on macOS or Linux with the
 encrypted volume fixture prerequisites.
@@ -20238,7 +20344,7 @@ path waits for the reporting voter’s acknowledged Raft status to cover
 the receipt before returning a capacity or outbox vote. The catalog
 independently validates the current owner when accepting the vote.
 
-The v0.3.10 release stops at metadata decoder 100. It cannot produce a
+The v0.3.12 release stops at metadata decoder 100. It cannot produce a
 logical publication capture or a pending purge. The [released verifier
 upgrade test](e2e/antfly/test_backup_restore.py) uses a current leader
 with one released follower to check the admission boundary. Both the

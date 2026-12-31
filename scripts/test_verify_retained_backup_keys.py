@@ -5157,6 +5157,13 @@ def test_raft_transport_probe_limits_sparse_reads_and_rejects_short_io(
         ("invalid_digest", 2),
         ("replaced_during_scan", 2),
         ("staged", 2),
+        ("detached_stage", 2),
+        ("detached_active", 2),
+        ("detached_retained", 2),
+        ("detached_bound", 1),
+        ("orphan_named", 2),
+        ("orphan_claimed", 2),
+        ("orphan_bad_cut", 2),
         ("transport_spool", 2),
         ("unexpected_directory", 2),
         ("unexpected_retained_directory", 2),
@@ -5230,6 +5237,34 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         copies = [dict(copies[0], owner="opaque")]
     if change == "staged":
         current.with_suffix(".snap.tmp-1").touch()
+    extra = None
+    if change.startswith(("detached_", "orphan_")):
+        # The WAL is absent from the copied subtree. Even identical bytes
+        # need their own audit because rewrap can later split the names.
+        relative = {
+            "detached_stage": "detached/snapshots/state-27-2.snap.tmp-1",
+            "detached_active": "detached/snapshots/state-27-2.snap",
+            "detached_retained": f"detached/snapshots/retained/{retained.name}",
+            "detached_bound": "archive/group-17/node-4/snapshots/state-27-2.snap",
+            "orphan_named": "group-18/node-4/snapshots/interrupted",
+            "orphan_claimed": "group-18/node-4/snapshots/state-27-2.snap",
+            "orphan_bad_cut": "archive/snapshots/state-28-2.snap",
+        }[change]
+        extra = node / relative
+        extra.parent.mkdir(parents=True)
+        if change == "detached_bound":
+            extra.write_bytes(b"old-wrap")
+        else:
+            extra.hardlink_to(current)
+        if change in ("orphan_claimed", "orphan_bad_cut", "detached_bound"):
+            copies.append(
+                dict(
+                    copies[1],
+                    ref="detached",
+                    path=str(extra),
+                    sha256=hashlib.sha256(extra.read_bytes()).hexdigest(),
+                )
+            )
     if change == "transport_spool":
         # The HTTP store is rooted beside the group tree. Fully verified
         # state and retained receipts cannot clear its separate transfer.
@@ -5251,7 +5286,8 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         report = {
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "wrapping_key_id": "old"
-            if change in ("historical", "conflicting_alias") and path == retained
+            if (change in ("historical", "conflicting_alias") and path == retained)
+            or (change == "detached_bound" and path == extra)
             else "current",
         }
         if path.name == "directory.key":
@@ -5308,9 +5344,14 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         assert report["copies"][-1]["status"] == "requires_key"
     elif exit_code == 2:
         assert coverage["status"] == "unverified"
+        if change.startswith(("detached_", "orphan_")):
+            assert coverage["reason"] == "incomplete_raft_snapshots"
     else:
         assert coverage["status"] == "verified"
-        assert coverage["raft_snapshot_refs"] == ["current", "retained"]
+        refs = ["current", "retained"]
+        if change == "detached_bound":
+            refs.insert(1, "detached")
+        assert coverage["raft_snapshot_refs"] == refs
         assert coverage["envelope_count"] == 1
         fleet.match_local_inventory(
             inventory.read_bytes(), report, inventory_dir=tmp_path
@@ -5326,9 +5367,8 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
             )
             == report["status"]
         )
-        assert [r["ref"] for _, r in scan.matches] == (
-            ["retained"] if change == "historical" else []
-        )
+        retiring = {"historical": ["retained"], "detached_bound": ["detached"]}
+        assert [r["ref"] for _, r in scan.matches] == retiring.get(change, [])
         with pytest.raises(ValueError):
             fleet.local_dependencies(report["copies"][-1], True)
         # A replay may have no access to the original disk. It must still
@@ -5354,6 +5394,7 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         ("frozen", 1),
         ("shared", 1),
         ("logical", 0),
+        ("uncertified_stage", 2),
         ("missing_primary", 2),
         ("missing_frozen", 2),
         ("invalid_primary", 2),
@@ -5376,6 +5417,9 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
 )
 def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expected):
     snapshot = tmp_path / "state-27-2.snap"
+    if change == "uncertified_stage":
+        snapshot = tmp_path / "snapshots/state-27-2.snap.tmp-123"
+        snapshot.parent.mkdir()
     snapshot.write_bytes(b"encrypted snapshot")
     wal = tmp_path / "wal.json"
     transfer = tmp_path / "transfer.json"
@@ -5391,7 +5435,12 @@ def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expe
         "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
     }
     scope = "cd" * 16
-    copy = dict(**identity, ref="cut", path=snapshot.name, transfer_scope=scope)
+    copy = dict(
+        **identity,
+        ref="cut",
+        path=str(snapshot.relative_to(tmp_path)),
+        transfer_scope=scope,
+    )
     inventory = tmp_path / "inventory.json"
     args = [str(inventory), "--retiring-key", "old", "--directory-keyring", str(wal)]
     if change != "missing_keyring":
@@ -5406,6 +5455,7 @@ def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expe
 
     def verify(command, timeout):
         assert timeout > 0 and change not in ("missing_keyring", "unknown_profile")
+        assert change != "uncertified_stage"
         assert command[1:8] == [
             "storage",
             "verify-raft-snapshot",
@@ -5471,6 +5521,12 @@ def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expe
         assert row["status"] == "unverified"
     else:
         fleet.match_local_inventory(inventory.read_bytes(), report)
+        if change == "logical":
+            interrupted = dict(copy, path="snapshots/state-27-2.snap.tmp-123")
+            with pytest.raises(ValueError, match="detached Raft snapshot"):
+                fleet.match_local_inventory(
+                    json.dumps(dict(version=1, copies=[interrupted])).encode(), report
+                )
         references, _, _ = fleet.local_dependencies(row, False)
         if change == "shared":
             assert retained_bindings.raft_transfer_keys(row) == ("new", "old")

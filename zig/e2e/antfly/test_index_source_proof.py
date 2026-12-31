@@ -1138,30 +1138,7 @@ def test_index_source_requires_enrolled_countersignature():
 
 
 @pytest.mark.parametrize("owner_link_fault", ["index_source"], indirect=True)
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [
-        pytest.param(
-            {
-                "backend": "raft",
-                "auth_enabled": True,
-                "enroll_store_roots": True,
-                "protect_primary": True,
-                "protect_raft_transfer": True,
-                "protect_raft_wal": True,
-                "owner_volume": True,
-            },
-            id="raft",
-        ),
-        backups._quepaxa_backend(
-            auth_enabled=True,
-            enroll_store_roots=True,
-            protect_quepaxa_replica=True,
-            owner_volume=True,
-        ),
-    ],
-    indirect=True,
-)
+@backups._protected_replication_backends(auth_enabled=True, owner_volume=True)
 def test_encrypted_index_source_reproof_after_restart(
     faulted_merge_cluster, owner_link_fault
 ):

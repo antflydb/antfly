@@ -16,6 +16,7 @@
 """Recover generated and external vectors after guarded merges and QuePaxa rollback."""
 
 import base64
+import hashlib
 import os
 import secrets
 import struct
@@ -154,6 +155,57 @@ def test_encrypted_mixed_merge_retries_after_generated_page_refusal(
     )
 
 
+def _assert_statement_seal(seal):
+    """Direct parent replies carry the full ML-DSA-87 witness, even on retry."""
+    assert isinstance(seal, dict)
+    assert set(seal) == {"classical", "digest", "witness"}
+
+    def decode(field, size):
+        encoded = seal[field]
+        assert isinstance(encoded, str) and len(encoded) == (size * 8 + 5) // 6, field
+        raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+        assert base64.b64encode(raw).rstrip(b"=") == encoded.encode(), field
+        assert len(raw) == size and any(raw), field
+        return raw
+
+    classical = decode("classical", 64)
+    witness = decode("witness", 2592 + 4627)
+    assert any(witness[:2592]) and any(witness[2592:])
+    assert (
+        decode("digest", 32)
+        == hashlib.sha256(
+            b"antfly/statement/evidence/v1" + classical + witness
+        ).digest()
+    )
+
+
+def test_merge_requires_bound_statement_witness():
+    def encode(value):
+        return base64.b64encode(value).rstrip(b"=").decode()
+
+    classical = b"c" * 64
+    witness = b"p" * 2592 + b"s" * 4627
+    seal = {
+        "classical": encode(classical),
+        "witness": encode(witness),
+        "digest": encode(
+            hashlib.sha256(
+                b"antfly/statement/evidence/v1" + classical + witness
+            ).digest()
+        ),
+    }
+    _assert_statement_seal(seal)
+    for invalid in (
+        list(classical),
+        {k: v for k, v in seal.items() if k != "witness"},
+        {**seal, "witness": encode(witness[:-1])},
+        {**seal, "witness": encode(witness[:-1] + b"x")},
+        {**seal, "classical": encode(b"a" * 64)},
+    ):
+        with pytest.raises(AssertionError):
+            _assert_statement_seal(invalid)
+
+
 class _ParentReplies:
     """Observe signed parent outcomes and lose a receiver seal after apply."""
 
@@ -218,7 +270,7 @@ class _ParentReplies:
         # FrozenWire signs the committed prefix only for QuePaxa. Raft
         # signs the ordered term/index and explicitly sends a null prefix.
         assert backend in ("raft", "quepaxa")
-        widths = {"plan": 32, "bounds": 32, "copy": 32, "signature": 64}
+        widths = {"plan": 32, "bounds": 32, "copy": 32}
         if backend == "quepaxa":
             widths["prefix_hash"] = 32
         for proof in (left, right):
@@ -226,6 +278,7 @@ class _ParentReplies:
             assert proof["index"] > 0 and proof["term"] > 0
             if backend == "raft":
                 assert proof["prefix_hash"] is None
+            _assert_statement_seal(proof["signature"])
             for field, width in widths.items():
                 value = proof[field]
                 assert isinstance(value, list) and len(value) == width, field
@@ -247,7 +300,7 @@ class _ParentReplies:
             group, proof = self.ineligible
         assert group == expected_group and proof["sequence"] == 0
         owner = proof["owner"]
-        assert any(owner["signature"])
+        _assert_statement_seal(owner["signature"])
         assert bool(owner.get("quepaxa")) == (backend == "quepaxa")
         if backend == "raft":
             assert owner["term"] > 0
