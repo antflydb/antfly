@@ -2670,6 +2670,28 @@ Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a data voter
 
+The [December 31 APFS run](results/hosted-disk-full-2026-12-31-debug-macos-arm64.jsonl)
+passed 21 checks on one stripped Debug binary on macOS arm64 with local
+inference disabled. QuePaxa ran five repetitions each with a full WAL,
+a full voter and a full projection. Raft ran the projection case twice.
+The four remaining checks covered the QuePaxa catalog with its original
+log, compacted log, isolated projection and isolated WAL.
+
+All 17 data cases reached the expected outcome on the first pressure
+write. Every WAL fault was confirmed in the target voter's log. Each
+projection-only write committed and a healthy replica served the result.
+After restart both survivors returned the original result on the first
+replay of each identified increment. The count stayed at three until a
+fresh increment advanced it to four. All four catalog majorities recovered
+three receipts and accepted a fresh mutation.
+
+The WAL fixture requires a new failed append for the selected group and
+voter. An unknown write outcome alone cannot establish that the append
+was attempted. If the fault has yet to fire, the fixture can present the
+same request and idempotency key again within the original 35 seconds.
+The evidence records each status in `fault_write_statuses`. Projection
+writes and cold receipt checks still use one attempt.
+
 At `9976d5058a`, stripped Debug servers with local inference disabled passed
 [13 checks on macOS arm64 with APFS](results/hosted-disk-full-2026-12-30-debug-macos-arm64.jsonl)
 and [12 on Linux arm64 with tmpfs](results/hosted-disk-full-2026-12-30-debug-linux-arm64.jsonl).

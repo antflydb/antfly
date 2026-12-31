@@ -1599,7 +1599,7 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
             if (receiver == .merge_producer) {
                 const scope = receiver.merge_producer;
                 if (parents.len != 1) return error.InvalidTimelineOwner;
-                try scope.requireParticipant(scope.donor);
+                try scope.validate();
             }
             if (slot >= parents.len) return error.InvalidTimelineOwner;
             if (parents.len == 1) {
@@ -1630,10 +1630,12 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
     if (receiver == .merge_producer) {
         const scope = receiver.merge_producer;
         const canonical = @import("db/online_source_contract.zig").namespaceBytes;
-        proof.update("antfly/statement-merge/producer/v1");
-        var transition: [8]u8 = undefined;
-        std.mem.writeInt(u64, &transition, scope.transition, .big);
-        proof.update(&transition);
+        proof.update("antfly/statement-merge/producer/v2");
+        var groups: [24]u8 = undefined;
+        std.mem.writeInt(u64, groups[0..8], scope.transition, .big);
+        std.mem.writeInt(u64, groups[8..16], scope.donor_group, .big);
+        std.mem.writeInt(u64, groups[16..24], scope.receiver_group, .big);
+        proof.update(&groups);
         proof.update(&canonical(scope.donor));
         proof.update(&canonical(scope.receiver));
     }
@@ -1656,6 +1658,49 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
         std.mem.writeInt(u128, row[64..80], @backingInt(parent.closed), .big);
     }
     return bytes;
+}
+
+test "db ordered timeline merge distinguishes sibling groups sharing a namespace" {
+    const Scope = @FieldType(Receiver, "merge_producer");
+    var scope = Scope{
+        .transition = 8,
+        .donor_group = 41,
+        .receiver_group = 42,
+        .donor = .{ .table_id = 7, .shard_id = 41, .range_id = 6 },
+        .receiver = .{ .table_id = 7, .shard_id = 41, .range_id = 6 },
+    };
+    const shared = scope.donor;
+    try std.testing.expectEqual(Scope.Side.donor, try scope.side(41, shared));
+    try std.testing.expectEqual(Scope.Side.receiver, try scope.side(42, shared));
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.side(43, shared));
+    try scope.requireProducer(43, shared);
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.requireProducer(41, shared));
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.requireProducer(42, shared));
+
+    const bounds: [32]u8 = @splat(4);
+    const parent: Progress = .{
+        .owner = .{ .lineage = @splat(1), .incarnation = @splat(2) },
+        .position = .{ .term = 3, .index = 7 },
+        .last = Time.tick(5),
+        .closed = Time.tick(5),
+        .seal = .{ .plan = @splat(3), .bounds = bounds },
+    };
+    const entry: Entry = .{ .owner = parent.owner, .term = 3, .index = 8, .predecessor = 7 };
+    const record = try successorRecord(entry, bounds, &.{parent}, .{ .merge_producer = scope });
+    std.mem.swap(u64, &scope.donor_group, &scope.receiver_group);
+    const reversed = try successorRecord(entry, bounds, &.{parent}, .{ .merge_producer = scope });
+    try std.testing.expect(!std.meta.eql(record, reversed));
+
+    scope.receiver_group = scope.donor_group;
+    try std.testing.expectError(error.InvalidTimelineOwner, successorRecord(entry, bounds, &.{parent}, .{ .merge_producer = scope }));
+    scope.receiver_group = 0;
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.validate());
+    scope.receiver_group = 41;
+    scope.receiver.range_id += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.validate());
+    scope.receiver.shard_id = 51;
+    try std.testing.expectError(error.InvalidTimelineOwner, scope.side(41, shared));
+    try std.testing.expectEqual(Scope.Side.receiver, try scope.side(41, scope.receiver));
 }
 
 /// Input is the complete authenticated parent cover from the transition.

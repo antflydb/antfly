@@ -20,9 +20,11 @@
 const std = @import("std");
 const raft = @import("raft_engine").core;
 const batch = @import("raft_batch.zig");
+const statement_entry = @import("statement_entry.zig");
 const statement_route = @import("statement_route.zig");
 const protocol = @import("../common/data_raft_protocol.zig");
-const dependencies = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+const sources = @import("antfly_local_sources");
+const dependencies = sources.storage_db_enrichment_context_dependency_store;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const max_intent_bytes = 128 * 1024;
@@ -99,16 +101,29 @@ pub const History = struct {
         return true;
     }
 
-    pub fn candidate(self: History, expected: Scope) ?Pin {
+    /// Keep only offsets and a single scan budget between acquisitions of
+    /// the owner lock. Never retain a borrowed entry over a storage call.
+    pub const Search = struct {
+        end: usize = std.math.maxInt(usize),
+        remaining: usize = 1024 * 1024,
+    };
+
+    pub fn nextCandidate(self: History, expected: Scope, search: *Search) ?Pin {
         if (!self.unchanged(expected)) return null;
-        var remaining: usize = 1024 * 1024;
-        var index: usize = @intCast(@min(self.status.applied_index, self.stable));
-        while (index != 0) : (index -= 1) {
-            const entry = self.entries[index - 1];
+        search.end = @intCast(@min(search.end, self.status.applied_index, self.stable));
+        while (search.end != 0) {
+            search.end -= 1;
+            const entry = self.entries[search.end];
             if (entry.data.len > max_intent_bytes) continue;
-            if (entry.data.len > remaining) return null;
-            remaining -= entry.data.len;
-            if (std.mem.indexOf(u8, entry.data, "\"carries_statement_audience\":true") == null) continue;
+            if (entry.data.len > search.remaining) {
+                search.end = 0;
+                return null;
+            }
+            search.remaining -= entry.data.len;
+            // Stamped commands carry the JSON as a string in statement_rows.
+            // Both encodings require full verification outside the lock.
+            if (std.mem.indexOf(u8, entry.data, "\"carries_statement_audience\":true") == null and
+                std.mem.indexOf(u8, entry.data, "\\\"carries_statement_audience\\\":true") == null) continue;
             return .{ .scope = expected, .index = entry.index, .term = entry.term, .digest = digest(entry.data) };
         }
         return null;
@@ -139,16 +154,37 @@ pub const Pin = struct {
             std.mem.eql(u8, &self.digest, &digest(entry.data));
     }
 
-    /// The literal field scan is only a candidate lookup. Require the
-    /// identical committed projection and a typed statement intent.
-    pub fn verify(self: Pin, a: std.mem.Allocator, durable: u16, bytes: []const u8) !bool {
+    /// Only the exact applied entry can establish reader support. A valid
+    /// publication may also carry the marker, but only an intent establishes
+    /// a floor. Return false to search past a non-intent, and fail closed
+    /// on a changed projection, incompatible decoder or invalid envelope.
+    pub fn verify(
+        self: Pin,
+        a: std.mem.Allocator,
+        durable: u16,
+        bytes: []const u8,
+        target: ?statement_entry.Target,
+    ) !bool {
         if (durable < protocol.batch_context_inherited_rows_protocol_version or
-            bytes.len > max_intent_bytes or !std.mem.eql(u8, &self.digest, &digest(bytes))) return false;
-        if (!batch.looksLikeEnvelope(bytes)) return false;
+            bytes.len > max_intent_bytes or !std.mem.eql(u8, &self.digest, &digest(bytes))) return error.LeaderUnavailable;
+        if (statement_entry.looksLikeEntry(bytes)) {
+            const mounted = target orelse return error.LeaderUnavailable;
+            if (durable < protocol.statement_version or mounted.fence.route.group_id != self.scope.group) return error.LeaderUnavailable;
+            var decoded = try statement_entry.decode(a, mounted, bytes);
+            defer decoded.deinit(a);
+            const rows = decoded.rows orelse return false;
+            return hasIntent(a, rows.req);
+        }
+        if (target != null or !batch.looksLikeEnvelope(bytes)) return error.LeaderUnavailable;
         var decoded = try batch.decodeForApply(a, bytes);
         defer decoded.deinit(a);
         if (decoded != .batch or decoded.batch.protocol_barrier_version != null) return false;
-        const command = decoded.batch.batch.req.context_dependency orelse return false;
+        return hasIntent(a, decoded.batch.batch.req);
+    }
+
+    fn hasIntent(a: std.mem.Allocator, req: sources.storage_db_types.BatchRequest) !bool {
+        const command = req.context_dependency orelse return false;
+        try sources.storage_db_types.validateContextDependencyCommand(req);
         if (!command.carries_statement_audience) return false;
         for (command.puts) |put| {
             const key = try a.alloc(u8, put.key.len / 2);
@@ -371,6 +407,11 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         try t.expect(!checked.matches(history));
     }
 
+    fn firstCandidate(history: History, scope: Scope) ?Pin {
+        var search: History.Search = .{};
+        return history.nextCandidate(scope, &search);
+    }
+
     test "raft model protocol preflight checks the artifact reader independently of the batch floor after cold voter loss" {
         const t = std.testing;
         const a = t.allocator;
@@ -381,10 +422,14 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         const encoded = try std.fmt.allocPrint(a, "{x}", .{key});
         defer a.free(encoded);
         const value = std.fmt.bytesToHex("{\"statement_coverage\":true}", .lower);
-        const intent = try batch.encode(a, "docs", .{ .context_dependency = .{
-            .puts = &.{.{ .key = encoded, .value = &value }},
-            .carries_statement_audience = true,
-        } });
+        const req: sources.storage_db_types.BatchRequest = .{
+            .sync_level = .write,
+            .context_dependency = .{
+                .puts = &.{.{ .key = encoded, .value = &value }},
+                .carries_statement_audience = true,
+            },
+        };
+        const intent = try batch.encode(a, "docs", req);
         defer a.free(intent);
         var entries = [_]raft.Entry{
             .{ .term = 1, .index = 1 },
@@ -408,15 +453,15 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
             .entries = &entries,
         };
         const scope = history.scope().?;
-        const pin = history.candidate(scope).?;
+        const pin = firstCandidate(history, scope).?;
         try t.expect(scope.eligible(floor, effect, 1));
         try t.expect(!scope.eligible(floor, effect, 0));
         try t.expect(!scope.eligible(floor + 1, effect, 1));
         try t.expect(!scope.eligible(floor, effect + 1, 1));
         try t.expect(pin.matches(history));
-        try t.expect(try pin.verify(a, floor, intent));
-        try t.expect(!try pin.verify(a, floor - 1, intent));
-        try t.expect(!try pin.verify(a, floor, intent[1..]));
+        try t.expect(try pin.verify(a, floor, intent, null));
+        try t.expectError(error.LeaderUnavailable, pin.verify(a, floor - 1, intent, null));
+        try t.expectError(error.LeaderUnavailable, pin.verify(a, floor, intent[1..], null));
 
         // Even a valid command and literal field must identify a real intent.
         const other = try batch.encode(a, "docs", .{ .context_dependency = .{
@@ -426,13 +471,81 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         defer a.free(other);
         entries[1].data = other;
         try t.expect(!pin.matches(history));
-        try t.expect(!try history.candidate(scope).?.verify(a, floor, other));
+        try t.expect(!try firstCandidate(history, scope).?.verify(a, floor, other, null));
         entries[1].data = intent;
+
+        // Completing the first publication records a covered source. The
+        // audience update also sets the statement flag, reads and removes
+        // the intent, but does not itself establish an admission floor.
+        const prefix = try dependencies.publicationAudiencePrefixAlloc(a, "summary");
+        defer a.free(prefix);
+        const covered = try dependencies.coveredPublicationIdentityAlloc(a, "srv:99");
+        defer a.free(covered);
+        const publication = try std.mem.concat(a, u8, &.{ prefix, covered });
+        defer a.free(publication);
+        try t.expect(try dependencies.statementPublicationEffect(a, publication, ""));
+        const audience = try std.fmt.allocPrint(a, "{x}", .{publication});
+        defer a.free(audience);
+        const finalize = try batch.encode(a, "docs", .{ .context_dependency = .{
+            .puts = &.{.{ .key = audience, .value = "" }},
+            .reads = &.{.{ .key = encoded, .digest = "" }},
+            .deletes = &.{encoded},
+            .carries_statement_audience = true,
+        } });
+        defer a.free(finalize);
+        entries[2].data = finalize;
+        var search: History.Search = .{};
+        const latest = history.nextCandidate(scope, &search).?;
+        try t.expect(!try latest.verify(a, floor, finalize, null));
+        const admitted = history.nextCandidate(scope, &search).?;
+        try t.expectEqualDeep(pin, admitted);
+        try t.expect(try admitted.verify(a, floor, intent, null));
+        try t.expect(history.nextCandidate(scope, &search) == null);
+        search = .{ .remaining = finalize.len + intent.len - 1 };
+        try t.expectEqualDeep(latest, history.nextCandidate(scope, &search).?);
+        try t.expect(history.nextCandidate(scope, &search) == null);
+        entries[2].data = "";
+
+        // Hosted groups use a stamped statement_rows string. Neither the
+        // escaped marker nor the outer batch field proves a reader floor.
+        const realm: [32]u8 = @splat('a');
+        const timeline = try sources.common_topology_records.TableRecord.StatementTimeline.derive(realm, 1, 3);
+        var fence: sources.metadata_catalog_route_contract.CatalogRouteFence = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = realm,
+            .catalog_revision = 10,
+            .table_id = 1,
+            .topology_epoch = 7,
+            .statement_timeline = timeline,
+            .route = .{ .group_id = scope.group, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+        };
+        const target: statement_entry.Target = .{
+            .table = "docs",
+            .fence = &fence,
+            .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+        };
+        const stamped = try statement_entry.encode(a, target, .{ .rows = .{
+            .lineage = timeline.lineage,
+            .physical = 123,
+            .dependency = @fromBackingInt(1 << 98),
+        } }, req);
+        defer a.free(stamped);
+        entries[1].data = stamped;
+        const stamped_pin = firstCandidate(history, scope).?;
+        const version = protocol.statement_version;
+        try t.expect(try stamped_pin.verify(a, version, stamped, target));
+        try t.expectError(error.LeaderUnavailable, stamped_pin.verify(a, floor, stamped, target));
+        try t.expectError(error.LeaderUnavailable, stamped_pin.verify(a, version, stamped, null));
+        try t.expectError(error.LeaderUnavailable, stamped_pin.verify(a, version, intent, target));
+        fence.route.group_id += 1;
+        try t.expectError(error.LeaderUnavailable, stamped_pin.verify(a, version, stamped, target));
+        entries[1].data = intent;
+        try t.expect(!stamped_pin.matches(history));
 
         inline for (.{ "learners", "learners_next", "voters_outgoing" }) |field| {
             var changed = history;
             @field(changed.status.conf_state, field) = @constCast(&[_]u64{4});
-            try t.expect(changed.candidate(scope) == null);
+            try t.expect(firstCandidate(changed, scope) == null);
         }
         var replaced = history;
         replaced.status.conf_state.voters = @constCast(&[_]u64{ 4, 2, 3 });
@@ -450,7 +563,7 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         replaced.entries = entries[1..];
         try t.expect(!pin.matches(replaced));
         entries[0].index = 2;
-        try t.expect(history.candidate(scope) == null);
+        try t.expect(firstCandidate(history, scope) == null);
         entries[0].index = 1;
         entries[0].entry_type = .conf_change;
         try t.expect(!pin.matches(history));
@@ -459,14 +572,14 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         try t.expect(!pin.matches(history));
         entries[3].entry_type = .normal;
         history.stable = 1;
-        try t.expect(history.candidate(scope) == null);
+        try t.expect(firstCandidate(history, scope) == null);
         history.stable = 3;
         history.pending_conf = 1;
         history.status.applied_index = 1;
-        try t.expect(history.candidate(scope) == null);
+        try t.expect(firstCandidate(history, scope) == null);
         history.status.applied_index = 3;
         history.status.hard.commit_index = 1;
-        try t.expect(history.candidate(scope) == null);
+        try t.expect(firstCandidate(history, scope) == null);
     }
 };
 comptime {

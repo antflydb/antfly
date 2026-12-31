@@ -3833,7 +3833,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const statement_worker_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{ "statement recovery", "metadata state leaves terminal rows", "metadata service can apply reconciliation plan proposals", "metadata split admission", "metadata reconciler retires only completed serving restore fetches", "metadata reconciler plans an automatic split from fresh group status", "metadata reconciler keeps primary placement while a requested split", "QuePaxa split planning", "metadata merge admission", "metadata reconciler nominates a statement merge", "metadata http service linearizable reads leave elections", "metadata read batches close before submission", "linearizable metadata read tracker", "metadata service cancels read barriers", "transition service invalidates completed observations", "metadata table topology protocol requires", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
+        .filters = &.{ "statement recovery", "metadata state leaves terminal rows", "metadata service can apply reconciliation plan proposals", "metadata split admission", "table topology admission separates ", "metadata reconciler retires only completed serving restore fetches", "metadata reconciler plans an automatic split from fresh group status", "metadata reconciler keeps primary placement while a requested split", "QuePaxa split planning", "metadata merge admission", "metadata reconciler nominates a statement merge", "metadata http service linearizable reads leave elections", "metadata read batches close before submission", "linearizable metadata read tracker", "metadata service cancels read barriers", "transition service invalidates completed observations", "metadata table topology protocol requires", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const statement_worker_run = addFilteredTestRunArtifact(b, statement_worker_tests);
@@ -4093,6 +4093,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HTTP connection record",
         "HTTP connection DISCARD",
         "HTTP connection directory",
+        "HTTP connection pgwire notification identity",
+        "pgwire notification bind resolves lost replies",
         "HTTP connection recovers",
         "remote transaction sessions share commits",
         "remote transaction compare retries only a proven refusal",
@@ -5802,6 +5804,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http server drop table observes metadata absence",
             "api http server retries only pre-admission public table drop failures",
             "catalog receipt observation ",
+            "table topology admission separates ",
             "catalog journal recovers an exact outcome",
             "catalog journal recovers SQL DDL before preview",
             "catalog index drop reads",
@@ -10002,7 +10005,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = db_test_mod,
         // Use a unique prefix for the producer shutdown test. Zig's
         // response-file parser splits a filter containing an apostrophe.
-        .filters = &.{ "db text merge descriptor admission failures retry without quarantine", "db text merge shutdown cancels a worker blocked on descriptor admission", "db text merge backpressure drains sustained segment debt to low watermark", "db text merge producer admission isolates quarantined dimensions", "db manual text producers merge capacity without optional workers", "db bulk ingest keeps full text merge maintenance live", "db text merge structural pause rejects manual turns", "db text merge stop does not deadlock against a producer", "text merge publication handoff releases index lease before global contention", "db delete full text index drains active merge before closing generation", "db close retains", "db close stops text admission before joining derived publishers", "db structural mutation autonomously retries transient maintenance restart failures" },
+        .filters = &.{ "db text merge descriptor admission failures retry without quarantine", "db text merge shutdown cancels a worker blocked on descriptor admission", "db text merge backpressure drains sustained segment debt to low watermark", "db text merge producer admission isolates quarantined dimensions", "db manual text producers merge capacity without optional workers", "db bulk ingest keeps full text merge maintenance live", "db text merge structural pause rejects manual turns", "db text merge stop does not deadlock against a producer", "text merge pause cancels a borrowed build", "text merge publication handoff releases index lease before global contention", "db delete full text index drains active merge before closing generation", "db close retains", "db close stops text admission before joining derived publishers", "db structural mutation autonomously retries transient maintenance restart failures" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("lite-merge-publication-runtime-test", "Verify incremental merge publication handoff and shutdown")

@@ -500,6 +500,7 @@ pub const Adapter = struct {
     supports_range_guards: bool = false,
     observed_execution_started: bool = false,
     begin_prepared_completion_only: bool = false,
+    begin_context: ?*const operation.RequestContext = null,
     rollback_for_commit: bool = false,
     failed_commit_completion: @FieldType(operation.RequestContext, "sql_completion") = null,
     connection_id: ?[32]u8 = null,
@@ -510,7 +511,13 @@ pub const Adapter = struct {
 
     fn connectionMutation(self: *Adapter, scope: sql.Scope, action: connections.Action) !void {
         const store = self.registry.durable orelse return error.SqlConnectionUnavailable;
-        _ = try connections.mutateWithCommand(store, action, scope.principal, self.node_id, platform_time.realtimeNs() / std.time.ns_per_ms, self.command_fence);
+        // BEGIN, its durable record and the bind all use the statement
+        // budget. A compensating abort may run after that budget expires.
+        const control: operation.RequestContext = switch (action) {
+            .begin, .bind => if (self.begin_context) |context| context.* else .{},
+            else => .{},
+        };
+        _ = try connections.mutateCommandControlled(store, action, scope.principal, self.node_id, platform_time.realtimeNs() / std.time.ns_per_ms, self.command_fence, control);
     }
 
     pub fn owner(self: *Adapter) sql.Owner {
@@ -559,7 +566,7 @@ pub const Adapter = struct {
             .expected_revision = self.connection_revision orelse return error.SqlConnectionChanged,
             .txn_id = txn_id,
         } }) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
-        const opened = self.registry.beginAdmittedWithSettingsAndId(self.alloc, .{ .prepared_completion_only = self.begin_prepared_completion_only, .sql = .{
+        const opened = self.registry.beginAdmittedControlled(self.alloc, .{ .prepared_completion_only = self.begin_prepared_completion_only, .sql = .{
             .database = scope.database,
             .namespace = scope.namespace,
             .isolation = options.isolation,
@@ -567,7 +574,7 @@ pub const Adapter = struct {
             .deferrable = options.deferrable,
             .search_path_active = self.connection_search_path,
             .search_path_committed = self.connection_search_path,
-        } }, self.node_id, if (scope.principal.len == 0) null else scope.principal, self.connection_overlay, self.connection_id, txn_id) catch |err| {
+        } }, self.node_id, if (scope.principal.len == 0) null else scope.principal, self.connection_overlay, self.connection_id, txn_id, if (self.begin_context) |context| context.* else .{}) catch |err| {
             if (self.connection_id) |connection| self.connectionMutation(scope, .{ .abort_begin = .{ .id = connection, .txn_id = txn_id } }) catch {};
             // The replicated registry rejected admission before BEGIN. Use
             // the shared retryable capacity diagnostic for both SQL frontends.

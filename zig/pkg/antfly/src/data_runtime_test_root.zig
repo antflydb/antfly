@@ -7281,6 +7281,7 @@ const QuePaxaWorkHandoff = struct {
             const BarrierFixture = struct {
                 const routes = @import("metadata/http_routes.zig");
                 reject: bool = true,
+                merge: bool = true,
                 active: [32]u8 = undefined,
 
                 fn authorizeSource(raw: *anyopaque, _: std.mem.Allocator, input: routes.StatementPreparationRequest, context: app.public_api.operation.RequestContext) anyerror!routes.StatementSourceGrant {
@@ -7303,6 +7304,7 @@ const QuePaxaWorkHandoff = struct {
                         .metadata_group = binding.metadata_group,
                         .incarnation = binding.metadata_incarnation,
                         .round = if (fixture.reject) @splat(0) else input.barrier_round.?,
+                        .merge = fixture.merge,
                         .activation = input.digest,
                         .receiver = input.split_receiver.?,
                     };
@@ -7321,6 +7323,17 @@ const QuePaxaWorkHandoff = struct {
             try inspected.verifyPrefix(inspection.round, binding.table_id, group, signer.pin(), replacement_route.quepaxa.?);
             try std.testing.expectEqual(pending_cut.proof.applied_index, try voters[1].replica.appliedIndex());
             barrier_fixture.reject = false;
+            {
+                // A majority can still inspect the live timeline. The
+                // merge must not order a new barrier that would let
+                // metadata freeze it without every successor decoder.
+                network.isolated.store(members[0].node_id, .release);
+                defer network.isolated.store(0, .release);
+                const live = try successor.orderBarrier(request, pending_cut, inspection);
+                try std.testing.expect(!live.drained);
+                try std.testing.expectError(error.ApplicationDecoderUnavailable, successor.orderBarrier(request, pending_cut, barrier));
+                try std.testing.expectEqual(pending_cut.proof.applied_index, try voters[1].replica.appliedIndex());
+            }
             const pending_proof = try successor.orderBarrier(request, pending_cut, barrier);
             try std.testing.expect(!pending_proof.drained);
             try std.testing.expectEqual(pending_cut.proof.applied_index + 1, pending_proof.quepaxa.?.index);
@@ -7415,6 +7428,8 @@ const QuePaxaWorkHandoff = struct {
             catalog_fixture.snapshot.split_transitions = &transitions;
             defer catalog_fixture.snapshot.split_transitions = &.{};
             barrier.round = @splat(62);
+            // An ordinary split still admits a barrier with a quorum.
+            barrier_fixture.merge = false;
             const drained_proof = try successor.orderBarrier(request, observed, barrier);
             try std.testing.expect(drained_proof.drained);
             try drained_proof.verifyPrefix(activation.splitBarrierChallenge(barrier.round, barrier_fixture.active), binding.table_id, group, signer.pin(), replacement_route.quepaxa.?);

@@ -13213,6 +13213,22 @@ fn captureGraphQueryTransportAlloc(
     };
 }
 
+// A single retriever takes the public filter path. With several lists,
+// accept the same row predicates (including public "ids") before binding
+// each filter to its scorer. Keep canonical worker predicates intact.
+fn listFilterJsonAlloc(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
+    if (db_mod.validateStructuredFilterValueAlloc(alloc, value)) |_| {
+        return std.json.Stringify.valueAlloc(alloc, value, .{});
+    } else |err| if (err == error.OutOfMemory) return err;
+
+    const json = try normalizePublicStoredFilterQueryAlloc(alloc, value);
+    errdefer alloc.free(json);
+    const canonical = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer canonical.deinit();
+    try db_mod.validateStructuredFilterValueAlloc(alloc, canonical.value);
+    return json;
+}
+
 /// Parses `_list_filters`: `{list: structured filter}`. Each filter must be a
 /// row-decidable structured filter; text-index clauses cannot narrow one list.
 fn parseListFiltersAlloc(alloc: std.mem.Allocator, body: []const u8) ![]db_mod.types.ListFilter {
@@ -13231,13 +13247,12 @@ fn parseListFiltersAlloc(alloc: std.mem.Allocator, body: []const u8) ![]db_mod.t
     var it = filters.object.iterator();
     while (it.next()) |entry| {
         if (entry.key_ptr.len == 0) return error.InvalidQueryRequest;
-        db_mod.validateStructuredFilterValueAlloc(alloc, entry.value_ptr.*) catch |err| return switch (err) {
+        const list = try alloc.dupe(u8, entry.key_ptr.*);
+        errdefer alloc.free(list);
+        const json = listFilterJsonAlloc(alloc, entry.value_ptr.*) catch |err| return switch (err) {
             error.OutOfMemory => err,
             else => error.UnsupportedQueryRequest,
         };
-        const list = try alloc.dupe(u8, entry.key_ptr.*);
-        errdefer alloc.free(list);
-        const json = try std.json.Stringify.valueAlloc(alloc, entry.value_ptr.*, .{});
         errdefer alloc.free(json);
         try out.append(alloc, .{ .list = list, .filter_query_json = json });
     }
@@ -22980,6 +22995,28 @@ test "api query contract per-index distances release rewritten list filters when
     try std.testing.expectEqual(2, calls);
     try std.testing.expectError(error.InvalidQueryRequest, parseListFiltersAlloc(std.testing.allocator,
         \\{"_list_filters":{"a":{"doc_id":["one"]},"":{"doc_id":["two"]}}}
+    ));
+}
+
+test "api query contract preserves public IDs on just the filtered semantic list across a worker hop" {
+    const a = std.testing.allocator;
+    var request = try parsePublicQueryRequest(a, null, "docs",
+        \\{"retrievers":{"t":{"text":{"query":{"match":{"field":"title","text":"x"}}}},
+        \\ "v":{"semantic":{"index":"vec","vector":[1,0]},"filter":{"ids":["k"]}}}}
+    );
+    defer request.deinit(a);
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, request.req);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    for ([_]db_mod.types.SearchRequest{ request.req, worker.req }) |req| {
+        try std.testing.expectEqual(0, req.filter_query_json.len);
+        try std.testing.expectEqual(1, req.list_filters.len);
+        try std.testing.expectEqualStrings("vec", req.list_filters[0].list);
+        try std.testing.expectEqualStrings("{\"doc_id\":[\"k\"]}", req.list_filters[0].filter_query_json);
+    }
+    try std.testing.expectError(error.UnsupportedQueryRequest, parseListFiltersAlloc(a,
+        \\{"_list_filters":{"vec":{"ids":[]}}}
     ));
 }
 

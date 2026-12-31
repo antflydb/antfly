@@ -65,14 +65,7 @@ pub const NodeWalProtection = struct {
 pub const WalReplicaStateConfig = struct {
     pub const OwnerBuffer = protection.OwnerBuffer;
 
-    // A folded checkpoint is a single, potentially multi-MiB value. Probing
-    // the entire block for compression during prefix reclamation stalls the
-    // next Ready on every replica at once. Keep these short-lived runs raw.
-    // Readers still honor the codec stored in each existing block.
-    wal: wal_mod.WalOptions = .{
-        .backend = .lsm,
-        .disable_compression = true,
-    },
+    wal: wal_mod.WalOptions = wal_mod.replica_options,
     managed_row_log: bool = false,
     // Transport and pending Ready budgets both count the entire frame.
     // Include its witness before dropping any history needed by a follower.

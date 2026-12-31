@@ -1175,6 +1175,46 @@ def test_cluster_placement_requires_the_selected_voter_pool(data_backend):
     assert topology(cluster, "docs", shard_count=1, node_ids=(4, 5, 6)) is None
 
 
+@pytest.mark.parametrize("data_backend", ["raft", "quepaxa"])
+def test_fixed_placement_cannot_drift_while_voter_reports_catch_up(data_backend):
+    snapshots = [_replicated_cluster_snapshot(groups=(71,)) for _ in range(3)]
+    cluster = _topology_cluster(
+        data_backend=data_backend,
+        repair_placements=True,
+        table_ids={"docs": 7},
+        metadata_snapshots=lambda: snapshots,
+    )
+    for snapshot in snapshots:
+        snapshot["merged_group_statuses"][0].update(
+            leader_known=data_backend == "raft", voter_set_known=True
+        )
+    topology = (7, {71})
+
+    def observe():
+        return backups.ThreeByThreeBackupCluster.fully_replicated_topology(
+            cluster, "docs", shard_count=1, fixed_topology=topology
+        )
+
+    lagging = snapshots[0]["merged_group_statuses"][0]
+    lagging.update(leader_known=False, voter_set_known=False)
+    assert observe() is None
+    last = snapshots[2]
+    for row, field, changed in (
+        (last["tables"][0], "table_id", 8),
+        (last["merged_group_statuses"][0], "healthy_voter_reports", 2),
+        (last["merged_group_statuses"][0], "voter_count", 4),
+        (last["ranges"][0], "group_id", 72),
+        (last["placement_intents"][0]["record"], "local_node_id", 7),
+    ):
+        original = row[field]
+        row[field] = changed
+        with pytest.raises(AssertionError, match="docs"):
+            observe()
+        row[field] = original
+    lagging.update(leader_known=data_backend == "raft", voter_set_known=True)
+    assert observe() == topology
+
+
 def test_cluster_restore_refreshes_physical_identity_before_topology(monkeypatch):
     response = SimpleNamespace(
         status_code=200,

@@ -195,6 +195,10 @@ pub const CaptureQueue = struct {
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
         route_lookup_ns: u64 = 0,
         route_descriptors_ns: u64 = 0,
+        // The joined side is prepared before the ranked admission wave.
+        route_join_catalog_ns: u64 = 0,
+        route_join_local_ns: u64 = 0,
+        route_join_remote_ns: u64 = 0,
         // The policy interval is nested in route_descriptors_ns.
         descriptor_policy_ns: u64 = 0,
         descriptor_policy_checks: usize = 0,
@@ -328,13 +332,16 @@ pub const CaptureQueue = struct {
         total: *u64,
         start: u64,
 
-        pub fn begin(turn: ?*Turn, comptime part: enum { lookup, descriptors }) ?RouteTimer {
+        pub fn begin(turn: ?*Turn, comptime part: enum { lookup, descriptors, join_catalog, join_local, join_remote }) ?RouteTimer {
             const t = turn orelse return null;
             if (t.phase_start == null or t.phase != .route) return null;
             return .{
                 .total = switch (part) {
                     .lookup => &t.route_lookup_ns,
                     .descriptors => &t.route_descriptors_ns,
+                    .join_catalog => &t.route_join_catalog_ns,
+                    .join_local => &t.route_join_local_ns,
+                    .join_remote => &t.route_join_remote_ns,
                 },
                 .start = time.monotonicNs(),
             };
@@ -372,6 +379,10 @@ test "retained read client search cohort measures route lookups and descriptors 
     turn.startPhase(.route, 0, 10);
     const first = Timer.begin(&turn, .lookup).?;
     first.endAt(first.start + 4);
+    const catalog = Timer.begin(&turn, .join_catalog).?;
+    catalog.endAt(catalog.start + 1);
+    const local = Timer.begin(&turn, .join_local).?;
+    local.endAt(local.start + 2);
     turn.stopPhaseAt(17);
     turn.failAttempt();
     turn.startPhase(.route, 0, 30);
@@ -379,13 +390,19 @@ test "retained read client search cohort measures route lookups and descriptors 
     second.endAt(second.start + 5);
     const descriptors = Timer.begin(&turn, .descriptors).?;
     descriptors.endAt(descriptors.start + 8);
+    const remote = Timer.begin(&turn, .join_remote).?;
+    remote.endAt(remote.start + 2);
     turn.stopPhaseAt(45);
+    try std.testing.expectEqual(1, turn.route_join_catalog_ns);
+    try std.testing.expectEqual(2, turn.route_join_local_ns);
+    try std.testing.expectEqual(2, turn.route_join_remote_ns);
     try std.testing.expectEqual(9, turn.route_lookup_ns);
     try std.testing.expectEqual(8, turn.route_descriptors_ns);
     try std.testing.expectEqual(22, turn.phase_ns[@backingInt(CaptureQueue.Turn.Phase.route)]);
     try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.route)]);
     turn.startPhase(.admit, 1, 45);
     try std.testing.expect(Timer.begin(&turn, .descriptors) == null);
+    try std.testing.expect(Timer.begin(&turn, .join_local) == null);
     turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.admit)] = 2;
     turn.failAttempt();
     try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.route)]);

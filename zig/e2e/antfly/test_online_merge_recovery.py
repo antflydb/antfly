@@ -22,21 +22,25 @@ case interrupts all advertised owner Raft links while leaving processes alive.
 """
 
 import json
-import os
+import socket
 import subprocess
 import threading
 import time
 from collections import deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 import requests
 import test_backup_restore as backups
 import test_cdc as cdc
-from helpers import PhaseTimings, precommit_batch_retry_delay, wait_until
+from helpers import (
+    PhaseTimings,
+    post_dag_batch,
+    precommit_batch_retry_delay,
+    wait_until,
+)
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 pg_cdc_source = cdc.pg_cdc_source
@@ -537,10 +541,7 @@ class OwnerLinkFault:
         self.failed_owner_responses = deque(maxlen=128)
         self.owner_progress = deque(maxlen=32)
         self.merge_progress = deque(maxlen=32)
-        self.merge_work_discoveries = deque(maxlen=64)
-        self.merge_admission_responses = deque(maxlen=32)
         self.merge_admission_facts = deque(maxlen=32)
-        self.previous_data_nodes = set()
         self.owner_timings = {}
         self.status_delay_s = 0.0
         self.initial_fk_lagging_voter = None
@@ -675,10 +676,6 @@ class OwnerLinkFault:
             if self.matches_dag_evidence_read(body):
                 self.dag_evidence_replies.append((index, response.status_code))
             path = body.get("_fault_path", "")
-            if path.endswith("/quepaxa/work-owner") and body.get(
-                "minimum_decoder_version"
-            ):
-                self.merge_work_discoveries.append((index, path, response.status_code))
             if "/internal/" in path and hasattr(response, "elapsed"):
                 operation = body.get("operation", {})
                 label = path.partition("?")[0].rsplit("/", 1)[-1]
@@ -739,29 +736,28 @@ class OwnerLinkFault:
                     pass
             operation = body.get("operation")
             if (
-                path.endswith("/online-merge-io")
+                response.status_code == 200
+                and path.endswith("/online-merge-io")
                 and isinstance(operation, dict)
                 and "admission" in operation
             ):
-                self.merge_admission_responses.append((path, response.status_code))
-                if response.status_code == 200:
-                    try:
-                        value = response.json()
-                        artifact = value.get("artifact_catalog") or {}
-                        self.merge_admission_facts.append(
-                            (
-                                index,
-                                operation["admission"],
-                                value.get("eligible"),
-                                value.get("integrity") is not None,
-                                artifact.get("epoch"),
-                                artifact.get("effect_protocol"),
-                                artifact.get("semantic_digest"),
-                                value.get("dag_enrollment") is not None,
-                            )
+                try:
+                    value = response.json()
+                    artifact = value.get("artifact_catalog") or {}
+                    self.merge_admission_facts.append(
+                        (
+                            index,
+                            operation["admission"],
+                            value.get("eligible"),
+                            value.get("integrity") is not None,
+                            artifact.get("epoch"),
+                            artifact.get("effect_protocol"),
+                            artifact.get("semantic_digest"),
+                            value.get("dag_enrollment") is not None,
                         )
-                    except ValueError:
-                        pass
+                    )
+                except ValueError:
+                    pass
             if (
                 response.status_code == 200
                 and path.endswith("/online-merge-io")
@@ -2527,6 +2523,83 @@ def dag_work_links(request, monkeypatch):
     yield from _proxy_links(params, monkeypatch, DagWorkProbe(), peers_only=True)
 
 
+class RollingStatementDecoderFault(OwnerLinkFault):
+    """Withhold statement capability from the voters awaiting restart."""
+
+    def __init__(self):
+        super().__init__("rolling-decoder")
+        self.groups = set()
+        self.pending = set()
+        self.rejected = set()
+
+    def arm(self, groups, voters):
+        with self.lock:
+            self.groups.update(groups)
+            self.pending.update(voters)
+
+    def upgraded(self, voter):
+        with self.lock:
+            self.pending.remove(voter)
+            self.rejected.clear()
+
+    def block_peer(self, path, body):
+        # QPN1 statement_probe (kind 45) carries sender, recipient and group.
+        # A pending voter can itself own the shard. Block probes in both
+        # directions, leaving reads, votes and ordinary log replication live.
+        if path != "/quepaxa/v1/peer" or len(body) < 29 or body[:5] != b"QPN1\x2d":
+            return False
+        sender, receiver, group = (
+            int.from_bytes(body[i : i + 8], "little") for i in (5, 13, 21)
+        )
+        with self.lock:
+            if group not in self.groups:
+                return False
+            blocked = self.pending.intersection((sender, receiver))
+            self.rejected.update(blocked)
+            return bool(blocked)
+
+    def blocked_voters(self):
+        with self.lock:
+            return set(self.rejected)
+
+
+def test_rolling_statement_decoder_fault_is_scoped_to_the_merge_roster():
+    fault = RollingStatementDecoderFault()
+    fault.arm((10, 11), (6, 7))
+
+    def blocked(sender, receiver, group, kind=45):
+        header = (
+            b"QPN1"
+            + bytes([kind])
+            + b"".join(n.to_bytes(8, "little") for n in (sender, receiver, group))
+        )
+        return fault.block_peer("/quepaxa/v1/peer", header)
+
+    assert not blocked(4, 7, 12)
+    assert not blocked(4, 7, 10, kind=1)
+    assert not blocked(4, 7, 10, kind=11)
+    assert not blocked(4, 5, 10)
+    assert blocked(6, 4, 10) and blocked(5, 7, 11)
+    assert fault.blocked_voters() == {6, 7}
+    fault.upgraded(6)
+    assert not fault.blocked_voters()
+    assert not blocked(6, 4, 10)
+    assert blocked(6, 7, 11)
+    assert fault.blocked_voters() == {7}
+    fault.upgraded(7)
+    assert not blocked(6, 7, 11)
+
+
+@pytest.fixture
+def rolling_statement_decoders(request, monkeypatch):
+    yield from _proxy_links(
+        request.node.callspec.params,
+        monkeypatch,
+        RollingStatementDecoderFault(),
+        peers_only=True,
+    )
+
+
 class StatementMergeFault(OwnerLinkFault):
     """Interrupt an exact table's sealed copy or successor installation."""
 
@@ -2698,6 +2771,58 @@ def inject_owner_link_fault(window, params, monkeypatch):
     yield from _proxy_links(params, monkeypatch, fault_type(window))
 
 
+class _OwnerProxyServer(ThreadingHTTPServer):
+    daemon_threads = False
+
+    def __init__(self, *args):
+        self._connections = set()
+        self._connections_lock = threading.Lock()
+        super().__init__(*args)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        with self._connections_lock:
+            self._connections.add(connection)
+        return connection, address
+
+    def close_request(self, request):
+        with self._connections_lock:
+            self._connections.discard(request)
+        super().close_request(request)
+
+    def server_close(self):
+        # The accept loop has stopped. An abruptly killed peer may leave
+        # its handler blocked on the next HTTP/1.1 request indefinitely.
+        # Interrupt those reads before ThreadingMixIn joins the handlers.
+        with self._connections_lock:
+            for connection in self._connections:
+                with suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
+        super().server_close()
+
+
+def test_owner_proxy_joins_idle_connections_during_teardown():
+    waiting = threading.Event()
+    finished = threading.Event()
+
+    def idle(connection, _address, _server):
+        connection.settimeout(3)
+        waiting.set()
+        try:
+            if not connection.recv(1):
+                finished.set()
+        except TimeoutError:
+            pass
+
+    with _OwnerProxyServer(("127.0.0.1", 0), idle) as server:
+        with socket.create_connection(server.server_address, timeout=3):
+            server.process_request(*server.get_request())
+            assert waiting.wait(3)
+            server.server_close()
+            assert finished.is_set()
+            assert not server._connections
+
+
 def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
     window = fault.window
     proxy_raft = (
@@ -2718,16 +2843,6 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
     control_endpoints = 0 if peers_only else 3 if proxy_catalog else data_voters
     upstreams = [None] * (control_endpoints + (data_voters if proxy_raft else 0))
-    previous = None
-    if fault.window == "rolling-release":
-        previous = os.environ.get("ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN")
-        if previous is None:
-            pytest.skip(
-                "set ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN to a stripped five-voter build before merge support"
-            )
-        previous = Path(previous).resolve()
-        assert previous.is_file(), previous
-        fault.previous_data_nodes.update(range(data_voters))
 
     def handler(index):
         is_owner = index < control_endpoints
@@ -2760,8 +2875,7 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
                 # through unchanged unless the quorum outage is active.
                 control = {}
                 if is_owner and self.command == "POST" and "/internal/" in self.path:
-                    # Test-only metadata: the original wire bytes below
-                    # are forwarded unchanged to the actual owner.
+                    # Keep test-only metadata out of the forwarded request.
                     control = (
                         fault.index_control(self.path, body)
                         if fault.window == "index_source"
@@ -2955,8 +3069,7 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
     with ExitStack() as cleanup:
         urls = []
         for index in range(len(upstreams)):
-            server = ThreadingHTTPServer(("127.0.0.1", 0), handler(index))
-            server.daemon_threads = False
+            server = _OwnerProxyServer(("127.0.0.1", 0), handler(index))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             cleanup.callback(thread.join)
@@ -2990,8 +3103,6 @@ def _proxy_links(params, monkeypatch, fault, *, peers_only=False):
             if not peers_only:
                 upstreams[index] = cluster.data_urls[index]
                 result.extend(["--api-advertise-url", urls[index]])
-            if index in fault.previous_data_nodes:
-                result[0] = str(previous)
             if proxy_raft:
                 raft_index = index + control_endpoints
                 upstreams[raft_index] = (
@@ -4452,12 +4563,14 @@ def test_online_merge_recovers_cold_donor_after_cutover(
     [backups._quepaxa_backend(test_id="quepaxa-five", data_voters=5)],
     indirect=True,
 )
-@pytest.mark.parametrize("owner_link_fault", ["rolling-release"], indirect=True)
 def test_five_voter_merge_waits_for_rolling_data_upgrade(
-    faulted_merge_cluster, owner_link_fault
+    rolling_statement_decoders, three_by_three_backup_cluster
 ):
-    cluster = faulted_merge_cluster
-    fault = owner_link_fault
+    cluster = three_by_three_backup_cluster
+    fault = rolling_statement_decoders
+
+    def before_submit(_table, donor, receiver):
+        fault.arm((donor, receiver), cluster.data_node_ids)
 
     def after_accept(cluster, table_id, donor, receiver, table_name, documents):
         def transition():
@@ -4473,14 +4586,6 @@ def test_five_voter_merge_waits_for_rolling_data_upgrade(
                         return record
             return None
 
-        def old_work_rejected():
-            with fault.lock:
-                return any(
-                    status == 400
-                    and path.endswith(f"/groups/{donor}/quepaxa/work-owner")
-                    for _, path, status in fault.merge_work_discoveries
-                )
-
         def require_queued():
             record = wait_until(transition, timeout_s=15, interval_s=0.25)
             assert (
@@ -4491,35 +4596,23 @@ def test_five_voter_merge_waits_for_rolling_data_upgrade(
             process = cluster.data_procs[index]
             process.kill()
             process.wait(timeout=10)
-            fault.previous_data_nodes.remove(index)
             cluster.restart_crashed_node(metadata=False, index=index)
+            fault.upgraded(cluster.data_node_ids[index])
 
-        assert wait_until(old_work_rejected, timeout_s=30, interval_s=0.1), (
-            cluster.debug_logs()
+        assert wait_until(fault.blocked_voters, timeout_s=30, interval_s=0.1), (
+            transition(),
+            cluster.debug_logs(),
         )
         require_queued()
         for index in range(4):
             upgrade(index)
             require_queued()
 
-        # Observe a new attempt after the fourth upgraded mount is ready.
-        with fault.lock:
-            fault.merge_work_discoveries.clear()
-            fault.merge_admission_responses.clear()
-
-        def last_previous_voter_blocks_admission():
-            with fault.lock:
-                return any(
-                    index == 4 and status == 400 and f"/groups/{donor}/" in path
-                    for index, path, status in fault.merge_work_discoveries
-                ) or any(
-                    status == 503 and f"/groups/{donor}/" in path
-                    for path, status in fault.merge_admission_responses
-                )
-
-        assert wait_until(
-            last_previous_voter_blocks_admission, timeout_s=30, interval_s=0.1
-        ), cluster.debug_logs()
+        # The final voter must still prevent a new statement decision,
+        # even with a majority of capable voters and a writable quorum.
+        assert wait_until(fault.blocked_voters, timeout_s=30, interval_s=0.1) == {
+            cluster.data_node_ids[4]
+        }, (transition(), cluster.debug_logs())
         during_upgrade = {
             "0:during-upgrade": {"title": "acknowledged during the upgrade"}
         }
@@ -4531,15 +4624,13 @@ def test_five_voter_merge_waits_for_rolling_data_upgrade(
         documents.update(during_upgrade)
         require_queued()
         upgrade(4)
-        assert wait_until(fault.observed, timeout_s=90, interval_s=0.1), (
-            cluster.debug_logs()
-        )
-        record = wait_until(transition, timeout_s=15, interval_s=0.25)
-        assert record and record["online"]["phase"] == "release", record
-        fault.heal()
-        return record["online"]
 
-    backups._exercise_online_document_merge(cluster, after_accept=after_accept)
+    backups._exercise_online_document_merge(
+        cluster,
+        expect_statement=True,
+        before_submit=before_submit,
+        after_accept=after_accept,
+    )
 
 
 @pytest.mark.parametrize(
@@ -4858,7 +4949,24 @@ def test_five_voter_merge_recovers_active_dag(
     _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority)
 
 
-def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority):
+@backups.both_replication_backends
+@pytest.mark.parametrize(
+    "owner_link_fault", [pytest.param("merge_page", id="snapshot")], indirect=True
+)
+@pytest.mark.parametrize("authority", ["donor", "receiver", "third-shard"])
+def test_active_dag_merge_after_two_splits(
+    faulted_merge_cluster, owner_link_fault, authority
+):
+    # All three physical ranges inherit one ordinal namespace. The two
+    # merge participants and the independent producer must stay distinct.
+    _exercise_active_graph_merge(
+        faulted_merge_cluster, owner_link_fault, authority, split_keys=("m", "3")
+    )
+
+
+def _exercise_active_graph_merge(
+    faulted_merge_cluster, owner_link_fault, authority, *, split_keys=()
+):
     dag = authority is not None
     cluster = faulted_merge_cluster
     # Activation selects the leftmost shard. Exercise the three placements
@@ -4907,9 +5015,14 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
             voters = range(len(cluster.data_api_urls))
         for voter in voters:
             base = cluster.data_api_urls[voter]
-            response = session.post(
-                f"{base}/tables/{table}/query", json=query, timeout=10
-            )
+            try:
+                response = session.post(
+                    f"{base}/tables/{table}/query", json=query, timeout=10
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                # Retry only this read within the caller's convergence wait.
+                cluster.assert_processes_alive()
+                return False
             if response.status_code in (404, 503, 504):
                 return False
             assert response.ok, (
@@ -5027,6 +5140,7 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
         cluster,
         documents=documents,
         indexes=None if dag else {"network": index},
+        split_keys=split_keys,
         reverse_merge=authority == "receiver",
         first_merge_range=1 if authority == "third-shard" else 0,
         before_merge=require_seeded_edge,
@@ -5036,10 +5150,10 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
     )
 
     def require_cycle(session, voter, key, field, neighbor):
-        response = session.post(
+        response = post_dag_batch(
+            session,
             f"{cluster.data_api_urls[voter]}/tables/{table}/batch",
-            json={"inserts": {key: {field: [neighbor]}}},
-            timeout=30,
+            {"inserts": {key: {field: [neighbor]}}},
         )
         assert response.status_code == 409, (
             key,
@@ -5075,6 +5189,23 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
             lambda: has_edge(cluster, session, table, target), timeout_s=45
         ), cluster.debug_logs()
 
+        if split_keys:
+            # One transaction has source effects on both surviving groups.
+            # Losing either contribution would admit the closing edge after
+            # restart even though both documents are durably visible.
+            backups._seed_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                {
+                    "0:chain-a": {"neighbors": ["z:chain-b"]},
+                    "z:chain-b": {"neighbors": ["0:chain-c"]},
+                    "0:chain-c": {"label": "terminal"},
+                },
+                sync_level="full_index",
+            )
+            require_cycle(session, 1, "0:chain-c", "neighbors", "0:chain-a")
+
         # Recover the receiver's graph or the surviving DAG authority
         # without the voter that owned it before the restart.
         assert surviving_group is not None
@@ -5094,6 +5225,10 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
         ), cluster.debug_logs()
         if dag:
             require_cycle(session, voters[0], target, "neighbors", source)
+            if split_keys:
+                require_cycle(
+                    session, voters[-1], "0:chain-c", "neighbors", "0:chain-a"
+                )
             if authority == "donor":
                 require_cycle(session, voters[0], target, "neighbors", "z:untouched")
                 require_cycle(
@@ -5334,10 +5469,10 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
         timings.mark("verify.post_cutover_cascade")
 
 
-@pytest.mark.parametrize("lost_reply", [False, True])
+@pytest.mark.parametrize("reply", ["unknown", "lost", "deadline"])
 @pytest.mark.parametrize("first_outcome", ["not-proposed-v1", "not-applied-v1"])
 def test_merge_admission_observes_uncertain_submission_without_replaying(
-    lost_reply, first_outcome
+    reply, first_outcome
 ):
     attempts, observations = [], []
     now = [0.0]
@@ -5345,9 +5480,13 @@ def test_merge_admission_observes_uncertain_submission_without_replaying(
     def submit(remaining):
         attempts.append(remaining)
         assert len(attempts) <= 2, "uncertain mutation was resubmitted"
-        if len(attempts) == 2 and lost_reply:
+        if len(attempts) == 2 and reply == "lost":
             raise requests.Timeout("reply lost")
         result = requests.Response()
+        if len(attempts) == 2 and reply == "deadline":
+            result.status_code = 504
+            result._content = b"request deadline exceeded"
+            return result
         result.status_code = 503
         result._content = b"metadata authority unavailable"
         result.headers["X-Antfly-Raft-Mutation-Outcome"] = (

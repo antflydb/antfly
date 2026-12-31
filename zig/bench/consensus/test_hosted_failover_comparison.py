@@ -28,6 +28,7 @@ from hosted_catalog_recovery import (
     crash_payload,
     check_unconfirmed_sequence,
     create_mixed_catalog_objects,
+    drive_wal_fault,
     journal_counters,
     journal_deltas,
     longest_ack_gap_ms,
@@ -197,6 +198,83 @@ class RelocationOutcomeTests(unittest.TestCase):
                     self.assertEqual(
                         verify_relocated_transactions("api", tables, attempts), {"k"}
                     )
+
+
+class WalPressureTests(unittest.TestCase):
+    marker = b"warning: QuePaxa WAL full group_id=12 voter=100 available_bytes=1024\n"
+
+    def setUp(self):
+        self.path = Mock()
+        self.log = io.BytesIO(self.marker)
+        self.path.open.return_value = self.log
+        self.batch = {"sync_level": "write", "transforms": [{"key": "first"}]}
+        self.headers = {"Idempotency-Key": "12:full-disk"}
+        for name in ("json_request", "time.sleep", "time.monotonic"):
+            mock = patch("hosted_catalog_recovery." + name)
+            setattr(self, name.split(".")[-1], mock.start())
+            self.addCleanup(mock.stop)
+
+    def drive(self):
+        return drive_wal_fault(
+            "http://writer/batch",
+            self.batch,
+            self.headers,
+            self.path,
+            len(self.marker),
+            12,
+            100,
+        )
+
+    def test_unknown_response_before_wal_fault_keeps_identity_and_deadline(self):
+        def send(*args, **kwargs):
+            self.log.seek(0, io.SEEK_END)
+            if self.json_request.call_count == 1:
+                self.log.write(b"lsm maintenance failed: error.NoSpaceLeft\n")
+                self.log.write(self.marker.replace(b"voter=100", b"voter=101"))
+                return 409, b'{"code":"transaction_outcome_unknown","retryable":true}'
+            self.log.write(self.marker)
+            return 503, b"unavailable"
+
+        self.json_request.side_effect = send
+        self.monotonic.side_effect = [10, 10, 11, 12]
+        self.assertEqual(self.drive(), [409, 503])
+        self.assertEqual(self.json_request.call_count, 2)
+        for call, timeout in zip(
+            self.json_request.call_args_list, (35, 33), strict=True
+        ):
+            self.assertEqual(call.args, ("http://writer/batch", "POST", self.batch))
+            self.assertEqual(call.kwargs, {"headers": self.headers, "timeout": timeout})
+
+    def test_prior_wal_marker_and_failed_request_do_not_prove_this_fault(self):
+        self.monotonic.side_effect = [10, 10, 45]
+        self.json_request.return_value = 504, b"timeout"
+        with self.assertRaisesRegex(AssertionError, "WAL fault not observed"):
+            self.drive()
+        self.json_request.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_an_unretryable_conflict_cannot_drive_a_second_probe(self):
+        self.monotonic.side_effect = [10, 10]
+        self.json_request.return_value = (
+            409,
+            b'{"code":"transaction_outcome_unknown","retryable":false}',
+        )
+        with self.assertRaises(AssertionError):
+            self.drive()
+        self.json_request.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_rejects_anonymous_or_successful_pressure_writes(self):
+        self.headers.clear()
+        with self.assertRaisesRegex(AssertionError, "identified write"):
+            self.drive()
+        self.json_request.assert_not_called()
+        self.headers["Idempotency-Key"] = "12:full-disk"
+        self.monotonic.side_effect = [10, 10]
+        self.json_request.return_value = 201, b'{"status":"committed"}'
+        with self.assertRaises(AssertionError):
+            self.drive()
+        self.json_request.assert_called_once()
 
 
 class ComparisonTests(unittest.TestCase):

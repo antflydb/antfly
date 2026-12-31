@@ -946,6 +946,45 @@ pub const Plan = struct {
         return found;
     }
 
+    /// A normal TRUNCATE pins the catalog directly. A recovery cohort
+    /// instead binds it through each lost image, including when the range
+    /// being fenced belongs to a different, still-live owner.
+    pub fn nativeGenerationIncarnation(self: Plan, metadata_group: u64) ?[32]u8 {
+        var pinned = self.expected_incarnation;
+        for (self.targets) |target| if (target.native_reset) |guard| {
+            if (guard.before.metadata_group_id != metadata_group) return null;
+            const incarnation = guard.before.identity.metadata_incarnation;
+            if (pinned) |prior| if (!std.meta.eql(prior, incarnation)) return null;
+            pinned = incarnation;
+        };
+        return pinned;
+    }
+
+    /// Both ends must belong to the same native store. A lost predecessor
+    /// has no live image to fence and must keep using its loss proof.
+    pub fn nativeGenerationPredecessor(self: Plan, group: u64) ?CatalogPredecessor {
+        if (self.catalog_binding != null or self.preparing_sources or self.source_location.len != 0 or self.source_connection.len != 0) return null;
+        var found: ?CatalogPredecessor = null;
+        for (self.targets) |target| {
+            const old = target.replace orelse continue;
+            if (old.ranges.len != 1 or old.ranges[0].group_id != group) continue;
+            if (found != null or !target.empty_generation or target.native_reset != null or target.schema_only_snapshot != null or
+                target.catalog_binding == null or target.ranges.len != 1 or old.fences.len != 1 or target.generation_handoffs.len != 1) return null;
+            const prior = old.table.sql_persistence orelse return null;
+            const next = target.table.sql_persistence orelse return null;
+            var expected = prior;
+            expected.data_generation = std.math.add(u64, prior.data_generation, 1) catch return null;
+            expected.generation_instance = next.generation_instance;
+            const fence = old.fences[0];
+            if (!next.eql(expected) or !std.mem.eql(u8, old.table.name, target.table.name) or
+                fence.role != .rewrite_source or fence.owner_group_id != group or fence.peer_group_id != target.ranges[0].group_id or
+                fence.namespace.table_id != old.table.table_id or fence.namespace.shard_id != tables.rangeDocIdentityShardId(old.ranges[0]) or
+                fence.namespace.range_id != tables.rangeDocIdentityRangeId(old.ranges[0])) return null;
+            found = .{ .target = target, .table = old.table, .range = old.ranges[0], .fence = fence };
+        }
+        return found;
+    }
+
     pub fn catalogCancelPredecessor(self: Plan, completed: u32) !?CatalogPredecessor {
         var ordinal: usize = completed;
         if (!self.preparing_sources) for (self.targets) |target| {
@@ -2134,6 +2173,18 @@ pub fn ownerBootstrapForRangeIndex(alloc: std.mem.Allocator, plan: Plan, plan_di
 pub const MappedEmptyGenerationHandoff = struct {
     command: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.GenerationHandoffInstall,
     expected_receipt_digest: Digest,
+
+    pub fn requireReceipt(
+        self: MappedEmptyGenerationHandoff,
+        namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace,
+        installed: @import("antfly_local_sources").storage_db_restore_staging_contract.GenerationAdmissionReceipt,
+    ) !Digest {
+        try (try installed.position()).requireNamespace(namespace);
+        if (!std.meta.eql(installed.scope, self.command.scope) or
+            !std.meta.eql(installed.source_summary_digest, self.command.source_summary_digest) or
+            !std.meta.eql(installed.logical_digest, self.expected_receipt_digest)) return error.RestoreSourceProofMissing;
+        return installed.logical_digest;
+    }
 };
 
 pub fn mappedEmptyGenerationHandoffForGroup(alloc: std.mem.Allocator, plan: Plan, plan_digest: Digest, group_id: u64) !?MappedEmptyGenerationHandoff {
@@ -2421,39 +2472,49 @@ pub const RewriteDonorAuthority = struct {
                 else => return mismatch,
             }
         } else {
-            const target = for (job.plan.targets) |target| {
-                if (!target.empty_generation or target.native_reset != null) continue;
-                const old = target.replace orelse continue;
-                if (old.table.table_id != expected.namespace.table_id) continue;
-                for (old.fences) |admitted| {
-                    if (admitted.eql(expected)) break;
-                } else continue;
-                break target;
-            } else return mismatch;
-            const range = for (target.replace.?.ranges) |range| {
-                if (range.group_id == expected.owner_group_id) break range;
-            } else return mismatch;
-            const handoff = try generationHandoffForOldRange(target, range);
-            switch (self.action) {
-                .cancel_fence => command.action = .cancel,
-                .begin_generation => {
-                    if (handoff == null and job.state != .cutover) return mismatch;
-                    if (handoff != null) command.generation_handoff = .{ .plan_id = job.plan.id, .plan_digest = job.plan_digest };
-                    command.graph_retirement = try graphSealScopeForOldRange(a, job.plan, job.plan_digest, target, range);
-                },
-                .seal_graph => {
-                    command.action = .seal_graph_retirement;
-                    command.graph_retirement = try graphSealScopeForOldRange(a, job.plan, job.plan_digest, target, range) orelse return mismatch;
-                },
-                .seal_handoff => {
-                    const cut = handoff orelse return mismatch;
-                    command.action = .seal_generation_handoff;
-                    command.generation_handoff_seal = .{ .plan_digest = job.plan_digest, .admissions_digest = cut.admissions_digest, .retired_digest = cut.retired_digest, .retired_count = cut.retired_count };
-                },
-                else => return mismatch,
-            }
+            command = try generationCommand(a, job, expected, self.action);
         }
         if (!std.mem.eql(u8, &digest, &try controlDigest(a, command))) return mismatch;
+    }
+
+    /// Reconstruct one donor control from the retained job. Replicated
+    /// donors verify its digest and native donors apply this exact command.
+    pub fn generationCommand(a: std.mem.Allocator, job: Job, expected: Fence, action: Action) !topology.Command {
+        const mismatch = error.RestoreStagingScopeChanged;
+        if (!action.allows(job.state) or expected.role != .rewrite_source) return mismatch;
+        var command: topology.Command = .{ .fence = expected, .action = .begin };
+        const target = for (job.plan.targets) |target| {
+            if (!target.empty_generation or target.native_reset != null) continue;
+            const old = target.replace orelse continue;
+            if (old.table.table_id != expected.namespace.table_id) continue;
+            for (old.fences) |admitted| {
+                if (admitted.eql(expected)) break;
+            } else continue;
+            break target;
+        } else return mismatch;
+        const range = for (target.replace.?.ranges) |range| {
+            if (range.group_id == expected.owner_group_id) break range;
+        } else return mismatch;
+        const handoff = try generationHandoffForOldRange(target, range);
+        switch (action) {
+            .cancel_fence => command.action = .cancel,
+            .begin_generation => {
+                if (handoff == null and job.state != .cutover) return mismatch;
+                if (handoff != null) command.generation_handoff = .{ .plan_id = job.plan.id, .plan_digest = job.plan_digest };
+                command.graph_retirement = try graphSealScopeForOldRange(a, job.plan, job.plan_digest, target, range);
+            },
+            .seal_graph => {
+                command.action = .seal_graph_retirement;
+                command.graph_retirement = try graphSealScopeForOldRange(a, job.plan, job.plan_digest, target, range) orelse return mismatch;
+            },
+            .seal_handoff => {
+                const cut = handoff orelse return mismatch;
+                command.action = .seal_generation_handoff;
+                command.generation_handoff_seal = .{ .plan_digest = job.plan_digest, .admissions_digest = cut.admissions_digest, .retired_digest = cut.retired_digest, .retired_count = cut.retired_count };
+            },
+            else => return mismatch,
+        }
+        return command;
     }
 
     pub fn requireJob(self: RewriteDonorAuthority, a: std.mem.Allocator, job: Job, plan_id: Id) !void {
@@ -2535,6 +2596,25 @@ pub const AuthorityRequest = struct {
     }
 };
 
+pub const NativeGenerationControl = enum {
+    inspect,
+    begin,
+    cancel,
+    seal_graph,
+    seal_handoff,
+    install,
+
+    pub fn donor(self: NativeGenerationControl) ?RewriteDonorAuthority.Action {
+        return switch (self) {
+            .inspect, .install => null,
+            .begin => .begin_generation,
+            .cancel => .cancel_fence,
+            .seal_graph => .seal_graph,
+            .seal_handoff => .seal_handoff,
+        };
+    }
+};
+
 pub const AuthorityResponse = struct {
     node_id: u64,
     plan_id: Id,
@@ -2606,6 +2686,47 @@ pub const AuthorityResponse = struct {
             !std.mem.eql(u8, &job.value.plan.id, &self.plan_id) or
             !std.mem.eql(u8, &job.value.plan_digest, &try job.value.plan.digest(alloc))) return error.RestoreActivationDecisionMissing;
         try job.value.plan.validate(alloc);
+        return job;
+    }
+
+    /// A surviving native relation needs a normal handoff, even when a
+    /// different member of its FK cohort lost its image. Join the exact
+    /// phase, owner, old fence and private successor before opening either.
+    pub fn nativeGenerationControl(
+        self: AuthorityResponse,
+        alloc: std.mem.Allocator,
+        request: AuthorityRequest,
+        table: []const u8,
+        descriptor: records.RelationPersistence.Descriptor,
+        fence: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence,
+        action: NativeGenerationControl,
+    ) !std.json.Parsed(Job) {
+        const missing = error.RestoreActivationDecisionMissing;
+        try self.validate(request);
+        if (!request.include_plan or request.receipt != null or request.rewrite_donor != null or
+            request.owner_group != fence.owner_group_id or request.node_id != descriptor.owner_node_id) return missing;
+        const state = (self.progress orelse return missing).state;
+        const donor = action.donor();
+        if (donor) |step| {
+            if (!step.allows(state) or fence.role != .rewrite_source) return missing;
+        } else if (fence.role != .rewrite_destination or
+            state != (if (action == .inspect) State.validating else State.activating)) return missing;
+        var job = try self.controlJob(alloc, state);
+        errdefer job.deinit();
+        const plan = job.value.plan;
+        const incarnation = plan.nativeGenerationIncarnation(self.metadata_group_id) orelse return missing;
+        if (!std.meta.eql(incarnation, self.metadata_incarnation)) return missing;
+        const old = plan.nativeGenerationPredecessor(if (donor != null) fence.owner_group_id else fence.peer_group_id) orelse return missing;
+        const owner_table = if (donor != null) old.table else old.target.table;
+        if (!std.mem.eql(u8, owner_table.name, table) or !descriptor.eql(owner_table.sql_persistence.?)) return missing;
+        if (donor != null) {
+            if (!old.fence.eql(fence)) return missing;
+        } else {
+            const range = old.target.ranges[0];
+            const scope = try ownerScope(alloc, plan, job.value.plan_digest, old.target, range);
+            const admitted = try emptyGenerationDestinationFence(plan, old.target, range, old.target.generation_handoffs[0], scope);
+            if (!admitted.eql(fence)) return missing;
+        }
         return job;
     }
 
@@ -3130,6 +3251,66 @@ pub fn authorityNodeKey(buf: []u8, metadata_group_id: u64, id: Id, node_id: u64)
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:restore_staging:{d}:authority:{s}:{d}", .{ metadata_group_id, std.fmt.bytesToHex(id, .lower), node_id });
 }
 
+fn exerciseNativeGenerationControl(input: Plan) !void {
+    const a = std.testing.allocator;
+    var plan = input;
+    plan.expected_incarnation = @splat('a');
+    const prior: records.RelationPersistence.Descriptor = .{
+        .kind = .unlogged,
+        .owner_node_id = 12,
+        .owner_store_id = 19,
+        .generation_instance = @splat(1),
+        .data_generation = 2,
+    };
+    var next = prior;
+    next.data_generation += 1;
+    var targets = [_]Target{input.targets[0]};
+    targets[0].replace.?.table.sql_persistence = prior;
+    targets[0].table.sql_persistence = next;
+    targets[0].catalog_binding = .{ .kind = .table, .id = 10, .parent_id = 3, .name = "docs", .storage_name = "docs" };
+    plan.targets = &targets;
+    try plan.validate(a);
+    const source = targets[0].replace.?.fences[0];
+    const digest = try plan.digest(a);
+    const scope = try ownerScope(a, plan, digest, targets[0], targets[0].ranges[0]);
+    const dest = try emptyGenerationDestinationFence(plan, targets[0], targets[0].ranges[0], targets[0].generation_handoffs[0], scope);
+    const job: Job = .{ .plan = plan, .plan_digest = digest, .state = .validating };
+    const request: AuthorityRequest = .{ .node_id = 12, .owner_group = source.owner_group_id, .plan_id = plan.id, .include_plan = true };
+    var authority: AuthorityResponse = .{
+        .node_id = 12,
+        .plan_id = plan.id,
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('a'),
+        .metadata_epoch = 1,
+        .progress = .{ .state = .validating },
+        .job_json = try std.json.Stringify.valueAlloc(a, job, .{}),
+    };
+    defer authority.deinit(a);
+    var donor = try authority.nativeGenerationControl(a, request, "docs", prior, source, .begin);
+    defer donor.deinit();
+    const begin = try RewriteDonorAuthority.generationCommand(a, donor.value, source, .begin_generation);
+    try std.testing.expectEqual(digest, begin.generation_handoff.?.plan_digest);
+    try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeGenerationControl(a, request, "docs", prior, source, .cancel));
+    try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeGenerationControl(a, request, "docs", prior, source, .seal_handoff));
+    var destination = request;
+    destination.owner_group = dest.owner_group_id;
+    var checked = try authority.nativeGenerationControl(a, destination, "docs", next, dest, .inspect);
+    defer checked.deinit();
+    try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeGenerationControl(a, destination, "docs", next, dest, .install));
+    try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeGenerationControl(a, destination, "docs", prior, dest, .inspect));
+    var stale = dest;
+    stale.catalog_digest[0] ^= 1;
+    try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeGenerationControl(a, destination, "docs", next, stale, .inspect));
+    authority.progress.?.revision += 1;
+    try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeGenerationControl(a, destination, "docs", next, dest, .inspect));
+    authority.progress.?.revision -= 1;
+    authority.metadata_incarnation = @splat('b');
+    try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeGenerationControl(a, request, "docs", prior, source, .begin));
+    try std.testing.expectError(error.RestoreActivationDecisionMissing, authority.nativeGenerationControl(a, destination, "docs", next, dest, .inspect));
+    targets[0].table.sql_persistence.?.owner_store_id += 1;
+    try std.testing.expect(plan.nativeGenerationPredecessor(source.owner_group_id) == null);
+}
+
 test "relational integrity restore staging empty generation binds old fences without source artifacts" {
     const alloc = std.testing.allocator;
     const id = try idForAttempt(7, 1);
@@ -3140,6 +3321,7 @@ test "relational integrity restore staging empty generation binds old fences wit
     var targets = [_]Target{.{ .source_table_id = 9, .empty_generation = true, .table = .{ .table_id = 10, .name = "docs", .schema_json = "{}" }, .ranges = &.{.{ .table_id = 10, .group_id = 401, .range_id = 401, .doc_identity_shard_id = 401, .doc_identity_range_id = 401, .start_key = "" }}, .generation_handoffs = &.{empty_handoff}, .replace = .{ .table = old, .ranges = &.{old_range}, .fences = &.{fence} } }};
     const plan: Plan = .{ .id = id, .cohort_digest = @splat(3), .targets = &targets };
     try plan.validate(alloc);
+    try exerciseNativeGenerationControl(plan);
     targets[0].generation_handoffs = &.{};
     try std.testing.expectError(error.InvalidRestoreStaging, plan.validate(alloc));
     targets[0].generation_handoffs = &.{empty_handoff};

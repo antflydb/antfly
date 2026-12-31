@@ -531,6 +531,15 @@ The catalog lifecycle scenario requires seven metadata operations and four
 data gateway operations on both engines. Exercising a route only through
 one listener cannot satisfy the other listener's check.
 
+The [graph and resolution scenarios](test_resolution.py) run ranked graph
+queries through every data gateway on one and three shards. Only one
+document has a vector. The text list in the hybrid query matches only
+its neighbors. Starting the traversal from the wrong list changes the
+final order. The tests check that a filter can remove the only seed,
+that a list filter cannot restore an excluded row and that MATCH bindings
+and stored projections agree. The recovery case repeats the graph lookup
+after restarting the data processes.
+
 The [artifact model replacement tests](test_distributed_artifact_replay.py)
 require both engines to accept a model change through the data gateway
 and advance its reprocessing job. The base case restarts the accepting

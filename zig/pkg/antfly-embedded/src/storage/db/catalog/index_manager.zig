@@ -2520,6 +2520,7 @@ pub const IndexManager = struct {
     };
 
     pub const TextMergeTask = struct {
+        cancellation: CancellationToken = .none,
         index_name: []u8,
         persistent: *persistent_mod.PersistentIndex,
         source: []TextMergeSourceSegment,
@@ -31184,6 +31185,7 @@ pub const IndexManager = struct {
     }
 
     pub fn executeTextMergeTask(alloc: Allocator, task: *const TextMergeTask) !TextMergeResult {
+        try task.cancellation.check();
         const maintenance_io = @import("../../benchmark_device_io.zig").Maintenance.begin(.text_merge);
         defer if (maintenance_io) |trace| trace.finish();
         const started_ns = platform_time.monotonicNs();
@@ -31204,13 +31206,12 @@ pub const IndexManager = struct {
         defer if (owns_source_map) source_map.deinit();
 
         if (comptime builtin.os.tag != .freestanding) {
-            if (task.persistent.prepareMergedSegmentToFileWithSourceMap(
+            if (task.persistent.prepareMergedSegmentToFileWithOptions(
                 task_alloc,
                 task.mergeAllocator(),
                 task.snapshot,
                 task.merge_indices,
-                deleted_docs,
-                &source_map,
+                .{ .deleted_docs = deleted_docs, .source_map = &source_map, .cancellation = task.cancellation },
             )) |prepared| {
                 var output_bytes: u64 = 0;
                 for (prepared) |*segment| output_bytes +|= @intCast(segment.data.len());
@@ -31246,6 +31247,7 @@ pub const IndexManager = struct {
 
         const merged = merger_mod.mergeSegmentsBounded(task_alloc, task.snapshot, task.merge_indices, .{
             .target_segment_bytes = activeTextMergePolicy().max_segment_size,
+            .cancellation = task.cancellation,
             .deleted_docs = deleted_docs,
             .source_map = &source_map,
         }) catch |err| {
@@ -32496,7 +32498,7 @@ pub const IndexManager = struct {
     }
 
     fn estimateTextMergeWorkingSetBytes(seg: *const index_mod.SegmentEntry, native_scratch: bool, provenance: bool) !u64 {
-        const layout = seg.layoutStats(false);
+        const layout = seg.layoutBytes();
 
         // Native plans retain per-input navigation and caches, not one
         // coordinate or sort-key object per document. The task allocator

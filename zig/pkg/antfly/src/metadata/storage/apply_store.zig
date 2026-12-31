@@ -24944,14 +24944,20 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
         .upsert_restore_job = .{ .key = retained_key, .value = "retained" },
     });
     defer std.testing.allocator.free(retained_command);
+    // This image is installed on a different voter. Keep the transition
+    // contract identical to the portable table recorded in the log.
+    var table = testTransitionTableRecord();
+    table.schema_json = catalog_snapshot_row_schema;
+    var contract = test_transition_table_contract;
+    contract.schema_json = table.schema_json;
     const table_command = try encodeTransitionCommand(std.testing.allocator, .{
-        .upsert_table = testTransitionTableRecord(),
+        .upsert_table = table,
     });
     defer std.testing.allocator.free(table_command);
     const source_range_command = try encodeTransitionCommand(std.testing.allocator, .{
         .upsert_range = testTransitionRangeRecord(
             101,
-            test_transition_table_contract.source_identity,
+            contract.source_identity,
             "a",
             "z",
         ),
@@ -24968,7 +24974,7 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
                 .phase = .prepare,
                 .split_key = "m",
                 .source_range_end = "z",
-                .table_contract = test_transition_table_contract,
+                .table_contract = contract,
             },
         },
     });
@@ -24983,7 +24989,6 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
 
     var source = try ApplyStore.init(std.testing.allocator, .{ .root_dir = source_root });
     defer source.deinit();
-    try seedLegacySplitTable(&source, group_id);
     try source.snapshotBuilder().applyBatch(.{
         .group_id = group_id,
         .commit_index = 4,
@@ -25035,6 +25040,10 @@ test "metadata raft apply store snapshot replaces one complete projection and pr
     defer target.freeSplitTransitions(std.testing.allocator, splits);
     try std.testing.expectEqual(@as(usize, 1), splits.len);
     try std.testing.expectEqual(@as(u64, 71), splits[0].transition_id);
+    const restored = (try target.getTable(std.testing.allocator, group_id, table.table_id)).?;
+    defer metadata_table_manager.freeTable(std.testing.allocator, restored);
+    try std.testing.expectEqualStrings(table.schema_json, restored.schema_json);
+    try std.testing.expectEqualStrings(restored.schema_json, splits[0].table_contract.schema_json);
     const batch = (try target.latestCheckpoint(group_id)).?;
     try std.testing.expectEqualDeep(AppliedMetadataCheckpoint.fromInput(4, .snapshot, snapshot), batch);
     const installed_snapshot = try target.snapshotBuilder().buildSnapshot(std.testing.allocator, group_id);
@@ -59965,12 +59974,10 @@ pub const ApplyStore = struct {
     /// tombstone jointly bind plan, group, and node; no whole-plan decode or
     /// retained-history scan is needed for each owner progress poll.
     /// Replicated predecessors use the ordinary topology batch route. A live
-    /// native UNLOGGED predecessor can request only its exact schema-only
-    /// overwrite control while the old table is reserved for cutover or
-    /// cancellation. An unchanged external FK parent may request its
-    /// exact owner group while it still has a live placement. That scope is
-    /// intentionally not kept after placement removal, unlike a new target's
-    /// historical placement grant needed for terminal status reads.
+    /// native predecessor can request only its exact overwrite or generation
+    /// handoff control while both images are reserved. An unchanged FK
+    /// parent may request its exact owner group only while its placement is
+    /// live. New targets retain a historical grant for terminal status reads.
     pub fn restoreStagingAuthorityAllowed(self: *ApplyStore, alloc: std.mem.Allocator, metadata_group_id: u64, id: restore_staging.Id, node_id: u64, owner_group: ?u64) !bool {
         if (node_id == 0) return false;
         var txn = try self.store.beginReadTxn();
@@ -59983,7 +59990,7 @@ pub const ApplyStore = struct {
             const reservation = (try stagingGet(&txn, try restore_staging.identityKey(&key, metadata_group_id, .group, requested_group))) orelse
                 (try stagingGet(&txn, try restore_staging.identityKey(&key, metadata_group_id, .parent_group, requested_group)));
             if (reservation == null or !std.mem.eql(u8, reservation.?, &id))
-                return self.nativeSnapshotPredecessorAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, requested_group);
+                return self.nativePredecessorAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, requested_group);
         }
         if (try self.restoreStagingRaftAuthorityAllowedTxn(&txn, metadata_group_id, id, node_id, owner_group)) return true;
         if (owner_group) |group| {
@@ -59992,7 +59999,7 @@ pub const ApplyStore = struct {
         return self.restoreStagingNativeAuthorityAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, owner_group);
     }
 
-    fn nativeSnapshotPredecessorAllowedTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, id: restore_staging.Id, node: u64, requested: u64) !bool {
+    fn nativePredecessorAllowedTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, id: restore_staging.Id, node: u64, requested: u64) !bool {
         var key: [320]u8 = undefined;
         const bytes = (try stagingGet(txn, try rangeKeyForGroup(&key, group, requested))) orelse return false;
         const range = try decodeRangeRecord(alloc, bytes);
@@ -60007,16 +60014,24 @@ pub const ApplyStore = struct {
         const a = arena.allocator();
         const raw_progress = (try stagingGet(txn, try restore_staging.progressKey(&key, group, id))) orelse return false;
         const progress = try std.json.parseFromSliceLeaky(restore_staging.Progress, a, raw_progress, .{});
-        if (progress.revision == 0 or (progress.state != .cutover and progress.state != .canceling)) return false;
+        if (progress.revision == 0 or (progress.state != .validating and progress.state != .cutover and progress.state != .canceling)) return false;
         const raw = (try stagingGet(txn, try restore_staging.jobKey(&key, group, id))) orelse return false;
         if (raw.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreStaging;
         const job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, raw, .{ .allocate = .alloc_always });
         if (!std.meta.eql(job.plan.id, id)) return false;
         try job.validateRetained(a);
-        const old = (try job.plan.nativeSnapshotPredecessor(requested)) orelse return false;
+        const generation = job.plan.nativeGenerationPredecessor(requested);
+        const old = generation orelse blk: {
+            if (progress.state == .validating) return false;
+            break :blk (try job.plan.nativeSnapshotPredecessor(requested)) orelse return false;
+        };
+        const incarnation = if (generation != null)
+            job.plan.nativeGenerationIncarnation(group) orelse return false
+        else
+            job.plan.expected_incarnation orelse return false;
         const descriptor = old.table.sql_persistence.?;
         if (descriptor.owner_node_id != node or !metadata_table_manager.rangeRecordsEqual(old.range, range) or
-            !try metadataIncarnationMatchesTxn(txn, group, job.plan.expected_incarnation.?)) return false;
+            !try metadataIncarnationMatchesTxn(txn, group, incarnation)) return false;
         const next = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .table, old.target.table.table_id))) orelse return false;
         if (!std.mem.eql(u8, next, &id)) return false;
         const target_group = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .group, old.target.ranges[0].group_id))) orelse return false;
@@ -60030,6 +60045,7 @@ pub const ApplyStore = struct {
             boot.generation != image.boot_generation or boot.reporter_incarnation != image.reporter_incarnation or
             !std.meta.eql(boot.identity, image.identity) or !std.meta.eql(boot.instance, image.binding.native_instance) or
             !entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor)) return false;
+        if (generation != null and !std.meta.eql(boot.instance, old.target.table.sql_persistence.?.generation_instance)) return false;
         return image.binding.table_id == range.table_id and image.binding.shard_id == metadata_table_manager.rangeDocIdentityShardId(range) and
             image.binding.range_id == metadata_table_manager.rangeDocIdentityRangeId(range);
     }
@@ -75963,7 +75979,7 @@ test "metadata raft apply store schema reader floor is transactional monotonic a
     other.node_id = 2;
     other.reporter_incarnation = 22;
     other.schema_reader.semantic_ceiling = 29;
-    const table: metadata.TableRecord = .{ .table_id = 7, .name = "reader_floor_rows", .schema_json = "{}" };
+    const table: metadata.TableRecord = .{ .table_id = 7, .name = "reader_floor_rows", .schema_json = catalog_snapshot_row_schema };
     const snapshot = snapshot: {
         var store = try ApplyStore.init(a, .{ .root_dir = root });
         defer store.deinit();
@@ -76077,6 +76093,7 @@ test "metadata raft apply store schema reader floor is transactional monotonic a
     const visible = (try reopened.getTableByNameTxn(a, &txn, 21, table.name)).?;
     defer metadata_table_manager.freeTable(a, visible);
     try std.testing.expectEqual(table.table_id, visible.table_id);
+    try std.testing.expectEqualStrings(table.schema_json, visible.schema_json);
 }
 
 test "system catalog schema reader floor advancement fences an uploaded baseline before activation" {
@@ -116443,7 +116460,7 @@ fn exerciseNativeSnapshotPredecessor(a: std.mem.Allocator, store: *ApplyStore, g
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
             try txn.put(try restore_staging.identityKey(&key, group, .group, 44), &previous);
-            try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+            try std.testing.expect(!try store.nativePredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
         }
         try std.testing.expect(!try store.restoreStagingAuthorityAllowed(a, group, plan.id, 2, request.owner_group));
         try std.testing.expect(!try store.restoreStagingAuthorityAllowed(a, group, plan.id, request.node_id, null));
@@ -116478,13 +116495,13 @@ fn exerciseNativeSnapshotPredecessor(a: std.mem.Allocator, store: *ApplyStore, g
         var txn = try store.store.beginWriteTxn();
         defer txn.abort();
         try txn.put(try restore_staging.jobKey(&key, group, plan.id), "malformed");
-        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        try std.testing.expect(!try store.nativePredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
         try txn.put(try restore_staging.progressKey(&key, group, plan.id), try std.json.Stringify.valueAlloc(a, restore_staging.Progress{ .state = .cutover }, .{}));
         try txn.put(try restore_staging.identityKey(&key, group, .old_table, table.table_id), &previous);
-        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        try std.testing.expect(!try store.nativePredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
         try txn.put(try restore_staging.identityKey(&key, group, .old_table, table.table_id), &plan.id);
         try txn.delete(try rangeKeyForGroup(&key, group, range.group_id));
-        try std.testing.expect(!try store.nativeSnapshotPredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
+        try std.testing.expect(!try store.nativePredecessorAllowedTxn(a, &txn, group, plan.id, request.node_id, range.group_id));
     }
 }
 

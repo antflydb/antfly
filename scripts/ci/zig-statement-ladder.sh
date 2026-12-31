@@ -1129,6 +1129,7 @@ run_case test_owner_link_resolution_evidence_distinguishes_status_and_participan
 run_case test_dag_activation_probe_does_not_probe_its_own_forwarded_requests activation-forward test_online_merge_recovery
 run_case test_dag_activation_probe_defers_only_the_first_armed_binding_read activation-busy test_online_merge_recovery
 run_case test_owner_link_fault_drops_only_one_sealed_vote_observation sealed-vote-probe test_online_merge_recovery
+run_case test_rolling_statement_decoder_fault_is_scoped_to_the_merge_roster merge-decoder-probe test_online_merge_recovery
 run_case test_dag_assignment_rechecks_shards_displaced_by_a_later_handoff assignment-handoff test_graph
 for retry in False True; do
     run_case "test_split_ack_fault_tracks_the_observed_write[$retry]" "seal-retry-$retry" test_hourly_split
@@ -1187,6 +1188,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         run_case test_selected_artifact_field_logical_queries_find_published_pdf_pages projected-pages test_artifacts 3
         ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_five_voter_merge_waits_for_rolling_data_upgrade merge-decoder-upgrade test_online_merge_recovery
         ANTFLY_E2E_QUEPAXA=1 run_case test_published_restore_merges_online merge-restored test_backup_restore 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_document_truncate truncate-rejoined test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement scope-retirement test_system_catalog 2
@@ -1235,7 +1237,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
             ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_encrypted_mixed_merge_retries_after_generated_page_refusal generated-vector-rollback test_encrypted_mixed_merge 2
         )
     fi
-    ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 4
+    ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 8
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_PAGE=1 run_case test_statement_merge_resumes_after_metadata_owner_loss merge-interrupted test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_statement_merge_rolls_back_ineligible_page merge-rollback test_statement_merge 2
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_grouped_generation_survives_cold_data_quorum grouped-cold test_grouped_sources 2

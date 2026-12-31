@@ -113,7 +113,18 @@ pub const SplitReplicationContext = struct {
         // A distinct tag makes old readers reject the batch rather than
         // silently applying documents without their bound candidates.
         bootstrap_vectors,
+        // An old decoder must never acknowledge a completed bootstrap
+        // while silently dropping its constraint roster.
+        dag_checkpoint,
     };
+
+    pub const DagBindings = @import("../../graph/dag_authority.zig").SourceFenceCommand.RemoteBindings;
+    pub const max_dag_bytes = 1024 * 1024;
+
+    /// The materialized rows already participate in the parent's ledger.
+    /// Keep the child private until its ordered successor installs this
+    /// exact producer set. A delta checkpoint cannot change the binding.
+    dag_bindings: ?DagBindings = null,
 
     transition_id: u64,
     attempt_epoch: u64,
@@ -133,10 +144,48 @@ pub const SplitReplicationContext = struct {
     /// sequence contract for already persisted requests.
     previous_sequence: ?u64 = null,
 
-    // Released QuePaxa split import decoders reject unknown JSON fields.
-    // Keep document-only operations byte-compatible during rolling upgrades.
+    pub fn validateDagCheckpoint(self: @This(), checkpoint: ?SplitReplicationCheckpoint) !void {
+        if ((self.operation == .dag_checkpoint) != (self.dag_bindings != null)) return error.InvalidBatchRequest;
+        const roster = self.dag_bindings orelse return;
+        const marker = checkpoint orelse return error.InvalidBatchRequest;
+        if (marker.kind != .destination_complete or self.bootstrap_sequence != self.sequence or self.previous_sequence != null or
+            self.transition_id == 0 or self.attempt_epoch == 0 or self.source_group_id == 0 or self.destination_group_id == 0 or
+            self.source_group_id == self.destination_group_id or self.vectors.len != 0 or
+            marker.transition_id != self.transition_id or marker.attempt_epoch != self.attempt_epoch or
+            marker.source_group_id != self.source_group_id or marker.destination_group_id != self.destination_group_id or
+            marker.delta_sequence != self.sequence) return error.InvalidBatchRequest;
+        const source = @import("../../graph/dag_authority.zig").SourceIdentity;
+        const namespace = @import("online_source_contract.zig").namespaceBytes(self.identity_namespace);
+        if (roster.source_group != source.override(namespace, self.destination_group_id) or
+            !std.mem.eql(u8, namespace[0..8], roster.authority_namespace[0..8]) or
+            std.mem.readInt(u64, roster.authority_namespace[8..16], .big) == 0 or
+            std.mem.readInt(u64, roster.authority_namespace[16..24], .big) == 0 or
+            std.mem.readInt(u64, roster.authority_namespace[8..16], .big) == self.destination_group_id)
+            return error.IdentityNamespaceMismatch;
+        if (roster.producers.len == 0 or roster.producers.len > 64) return error.InvalidBatchRequest;
+        var count: usize = 0;
+        for (roster.producers, 0..) |producer, i| {
+            if (producer.generation == 0 or producer.name.len == 0 or
+                (producer.config_json orelse return error.InvalidBatchRequest).len == 0 or
+                !std.meta.eql(producer.table_identity, roster.producers[0].table_identity) or
+                producer.edge_types.len == 0) return error.InvalidBatchRequest;
+            for (roster.producers[0..i]) |prior| if (std.mem.eql(u8, producer.name, prior.name)) return error.InvalidBatchRequest;
+            count += producer.edge_types.len;
+            if (count > 64) return error.GraphConstraintCapacity;
+            try @TypeOf(producer).requireDomains(producer.edge_types, producer.fields);
+        }
+        // Apply stores this exact value. A roster above the durable limit
+        // must fail before agreement, while the child is still private.
+        var buf: [1024]u8 = undefined;
+        var size = std.Io.Writer.Discarding.init(&buf);
+        std.json.Stringify.value(self, .{ .emit_strings_as_arrays = true }, &size.writer) catch unreachable;
+        if (size.fullCount() > max_dag_bytes) return error.GraphConstraintCapacity;
+    }
+
+    // Omit unused sidecars on ordinary document imports.
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "vectors") and self.vectors.len == 0;
+        return (std.mem.eql(u8, name, "vectors") and self.vectors.len == 0) or
+            (std.mem.eql(u8, name, "dag_bindings") and self.dag_bindings == null);
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
@@ -278,10 +327,14 @@ pub const MergeReplicationCheckpoint = struct {
     page_source_catalogs: ?@import("artifact_inventory.zig").Catalogs = null,
     /// Statement copies carry the frozen allocator even if no row survives.
     timeline_version_floor: u64 = 0,
+    /// Split siblings share an ordinal namespace. Bind the copy to the
+    /// other physical owner certified by the frozen donor receipt.
+    timeline_sibling_domain: ?[16]u8 = null,
     /// Private, ordered bootstrap step. Never supplied by the batch API.
     timeline_dag_page: ?[]const u8 = null,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        if (std.mem.eql(u8, field, "timeline_sibling_domain")) return self.timeline_sibling_domain == null;
         if (std.mem.eql(u8, field, "timeline_dag_page")) return self.timeline_dag_page == null;
         return std.mem.eql(u8, field, "timeline_version_floor") and self.timeline_version_floor == 0;
     }

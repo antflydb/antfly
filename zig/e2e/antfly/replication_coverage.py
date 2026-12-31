@@ -247,6 +247,7 @@ class Recorder:
             "scale_out_scaling_cluster",
             "split_scaling_cluster",
             "manual_merge_cluster",
+            "resolution_cluster",
         ):
             cluster = item.funcargs.get(name)
             if name == "scale_out_scaling_cluster" and cluster is not None:

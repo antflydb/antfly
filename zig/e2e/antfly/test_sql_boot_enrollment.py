@@ -75,11 +75,16 @@ def _metadata_runs(server):
 
 
 def _single_range_enforced(api, table):
-    response = requests.get(
-        f"{api}/tables/{table}/constraints/status",
-        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-        timeout=5,
-    )
+    # The caller owns the bounded convergence wait. A single slow
+    # status read supplies no evidence that the range is ready.
+    try:
+        response = requests.get(
+            f"{api}/tables/{table}/constraints/status",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=5,
+        )
+    except requests.Timeout:
+        return False
     if not response.ok:
         return False
     status = response.json()
@@ -89,6 +94,39 @@ def _single_range_enforced(api, table):
         and len(ranges) == 1
         and ranges[0]["state"] == "enforced"
     )
+
+
+def test_enforcement_poll_needs_positive_evidence_after_timeout(monkeypatch):
+    class Status:
+        ok = True
+
+        def __init__(self, state):
+            self.state = state
+
+        def json(self):
+            return {"state": "enforced", "ranges": [{"state": self.state}]}
+
+    replies = iter(
+        [
+            requests.ReadTimeout(),
+            Status("installing"),
+            Status("enforced"),
+            requests.ConnectionError(),
+        ]
+    )
+
+    def read(*args, **kwargs):
+        result = next(replies)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(requests, "get", read)
+    assert not _single_range_enforced("http://unused.invalid", "child")
+    assert not _single_range_enforced("http://unused.invalid", "child")
+    assert _single_range_enforced("http://unused.invalid", "child")
+    with pytest.raises(requests.ConnectionError):
+        _single_range_enforced("http://unused.invalid", "child")
 
 
 def _sql(server, statement, *, api_url=None, recovery_probe=False):
@@ -1225,13 +1263,19 @@ def test_raft_sql_boot_resumes_private_fk_with_replicated_parent(
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        pytest.param({"backend": "raft", "auth_enabled": True}, id="raft"),
-        _quepaxa_backend(auth_enabled=True),
+        # This test observes the transition from registration to enrollment.
+        # The shared cluster otherwise enrolls every store before yielding.
+        pytest.param(
+            {"backend": "raft", "auth_enabled": True, "snapshot_enrollment_nodes": ()},
+            id="raft",
+        ),
+        _quepaxa_backend(auth_enabled=True, snapshot_enrollment_nodes=()),
         pytest.param(
             {
                 "backend": "raft",
                 "auth_enabled": True,
                 "owner_volume": True,
+                "snapshot_enrollment_nodes": (),
                 "protect_raft_wal": True,
                 "protect_primary": True,
                 "protect_raft_transfer": True,
@@ -1243,6 +1287,7 @@ def test_raft_sql_boot_resumes_private_fk_with_replicated_parent(
             auth_enabled=True,
             owner_volume=True,
             protect_quepaxa_replica=True,
+            snapshot_enrollment_nodes=(),
         ),
     ],
     indirect=True,
@@ -1253,7 +1298,10 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     cluster = three_by_three_backup_cluster
     if cluster.backend == "quepaxa":
         baseline = cluster.metadata_snapshot(0)["status"]
-        assert baseline.get("store_registration_protocol_version", 0) == 0
+        # The initial split decoder already supports signed registrations.
+        # Root enrollment must advance the independent native FK lifetime
+        # capability without advancing the ordinary table command ceiling.
+        assert baseline["store_registration_protocol_version"] == 391
     node = cluster.data_node_ids[0]
     writer = cluster.data_api_urls[0]
     protected = (
@@ -1263,7 +1311,7 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     if cluster.backend == "quepaxa":
         for index in range(len(cluster.metadata_procs)):
             status = cluster.metadata_snapshot(index)["status"]
-            assert status["store_registration_protocol_version"] >= 342
+            assert status["store_registration_protocol_version"] >= 401
             assert (
                 status["table_topology_protocol_version"]
                 == baseline["table_topology_protocol_version"]
@@ -2269,10 +2317,7 @@ def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, sta
             return True
         # A ready boot alone does not establish that the surviving gateway
         # can reach the replacement's signed binding and enforced primary key.
-        try:
-            return _single_range_enforced(writer, "lost_parent")
-        except requests.Timeout:
-            return False
+        return _single_range_enforced(writer, "lost_parent")
 
     assert wait_until(parent_ready, timeout_s=90), cluster.debug_logs()
     assert cluster.data_procs[0].pid == pid and cluster.data_procs[0].poll() is None
@@ -2465,7 +2510,6 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
 
         original = roster(cluster.last_metadata_snapshots[0])
         (incoming,) = set(cluster.data_node_ids) - original
-        outgoing = max(original)
         index = cluster.data_node_ids.index(incoming)
         writer = cluster.data_api_urls[index]
         docs = {"before": {"body": os.urandom(32).hex()}}
@@ -2542,6 +2586,14 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
                 timeout_s=60,
             ), cluster.debug_logs()
 
+        # Drain the incumbent leader. Only a retained voter can grant
+        # the encrypted snapshot to the learner, even before promotion.
+        outgoing = (
+            max(original)
+            if cluster.backend == "quepaxa"
+            else int(cluster.wait_for_group_leader(group)["leader_store_id"])
+        )
+        assert outgoing in original
         response = requests.put(
             f"{cluster.metadata_admin_urls[leader - 1]}/internal/v1/nodes/{outgoing}/shutdown",
             headers=internal_service_headers(),
@@ -2584,7 +2636,20 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
             status.raise_for_status()
             return status.json()["safe_to_terminate"]
 
-        assert wait_until(replaced, timeout_s=90), cluster.debug_logs()
+        assert wait_until(replaced, timeout_s=90), (
+            outgoing,
+            incoming,
+            [
+                [
+                    (i["record"]["local_node_id"], i["serving_state"])
+                    for i in snapshot["placement_intents"]
+                    if int(i["record"]["group_id"]) == group
+                ]
+                for snapshot in cluster.last_metadata_snapshots
+                if snapshot
+            ],
+            cluster.debug_logs(),
+        )
         snapshot = cluster.last_metadata_snapshots[0]
         _assert_local_rows_at(
             cluster, snapshot, [cluster.data_urls[index]], topology, docs
@@ -2592,7 +2657,7 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
         assert observe(cache_id)["initialized"] == receipt
         close_owner()
         observe(phase="clean")
-        survivor = min(original)
+        survivor = min(original - {outgoing})
         for i, proc in enumerate(cluster.data_procs):
             if i != index:
                 proc.kill()

@@ -25,6 +25,15 @@ const managed_embedder = @import("antfly_local_sources").inference_managed_embed
 const metadata_table_manager = @import("table_manager.zig");
 const topology_protocol = @import("topology_protocol.zig");
 const transition_commit = @import("transition_commit.zig");
+const beforeTopologyIntent = @import("authority.zig").beforeTopologyIntent;
+
+/// These reads run under the table lane before the first proposal. The same
+/// errors from the apply wait or a projection check cannot authorize replay.
+fn validateAdmissionCut(svc: anytype, request: operation.RequestContext, readiness: anytype) !void {
+    try request.ensureActive();
+    svc.ensureLinearizableReadWithContext(request) catch |err| return beforeTopologyIntent(err);
+    svc.validateTableTopologyProtocolReadinessWithContext(request, readiness) catch |err| return beforeTopologyIntent(err);
+}
 
 pub fn lockTableCatalogMutation(svc: anytype, table_name: []const u8) void {
     const Service = @TypeOf(svc.*);
@@ -181,30 +190,28 @@ pub fn createWithReceipt(
         table.read_schema_json,
     );
     if (table.schema_reader_requirements != null)
-        try @import("table_workflow.zig").preflightTableRecordWithContext(svc, request, table);
+        @import("table_workflow.zig").preflightTableRecordWithContext(svc, request, table) catch |err| return beforeTopologyIntent(err);
 
     // Decoder capability probes perform remote I/O. Complete them before
     // entering the catalog lane, then revalidate their term/membership token
     // under the lane immediately before deriving the admission snapshot.
-    const protocol_readiness = try svc.ensureTableTopologyProtocolReadyWithContext(
+    const protocol_readiness = svc.ensureTableTopologyProtocolReadyWithContext(
         request,
         if ((req.storage orelse @import("antfly_local_sources").common_table_storage.Settings{}).engine == .object) topology_protocol.object_table_engine_version else topology_protocol.atomic_table_topology_version,
-    );
+    ) catch |err| return beforeTopologyIntent(err);
     lockTableCatalogMutation(svc, table_name);
     var catalog_locked = true;
     defer if (catalog_locked) unlockTableCatalogMutation(svc, table_name);
-    try request.ensureActive();
     const original_table_id = table.table_id;
     // Read the durable fence on the leader while holding the catalog mutation
     // lock. Its generation is both the apply precondition and the storage
     // incarnation salt, so a recreate cannot reuse paths owned by an earlier
     // drop even when post-commit cleanup is delayed or the caller crashes.
-    try svc.ensureLinearizableReadWithContext(request);
-    try svc.validateTableTopologyProtocolReadinessWithContext(request, protocol_readiness);
+    try validateAdmissionCut(svc, request, protocol_readiness);
     if (comptime @hasDecl(@typeInfo(@TypeOf(svc)).pointer.child, "resolveTableCreateIdentity")) {
-        table.table_id = try svc.resolveTableCreateIdentity(table.table_id);
+        table.table_id = svc.resolveTableCreateIdentity(table.table_id) catch |err| return beforeTopologyIntent(err);
     }
-    const transition_generation = try svc.captureTableCreateGeneration(alloc, table.table_id);
+    const transition_generation = svc.captureTableCreateGeneration(alloc, table.table_id) catch |err| return beforeTopologyIntent(err);
     // Apply advances this exact generation once when it inserts the table,
     // including object tables with no ranges.
     const created_generation = std.math.add(u64, transition_generation, 1) catch return error.TableTransitionGenerationExhausted;
@@ -285,20 +292,15 @@ pub fn restore(
         const target = owned_target.value;
         return @import("../system_catalog/operations.zig").restore(svc, alloc, request, target, table, ranges);
     }
-    const protocol_readiness = try svc.ensureTableTopologyProtocolReadyWithContext(
+    const protocol_readiness = svc.ensureTableTopologyProtocolReadyWithContext(
         request,
         topology_protocol.restoreAdmissionDecoderVersion(ranges, topology_protocol.atomic_table_topology_version),
-    );
+    ) catch |err| return beforeTopologyIntent(err);
     lockTableCatalogMutation(svc, table.name);
     var catalog_locked = true;
     defer if (catalog_locked) unlockTableCatalogMutation(svc, table.name);
-    try request.ensureActive();
-    try svc.ensureLinearizableReadWithContext(request);
-    try svc.validateTableTopologyProtocolReadinessWithContext(request, protocol_readiness);
-    const admission = try svc.captureTableRestoreAdmission(
-        alloc,
-        table,
-    );
+    try validateAdmissionCut(svc, request, protocol_readiness);
+    const admission = svc.captureTableRestoreAdmission(alloc, table) catch |err| return beforeTopologyIntent(err);
     const destination_ranges = try deriveRestoreDestinationRanges(
         alloc,
         table,
@@ -343,19 +345,17 @@ pub fn drop(
 ) !DropResult {
     const table_name = target.name;
     try request.ensureActive();
-    const protocol_readiness = try svc.ensureTableTopologyProtocolReadyWithContext(
+    const protocol_readiness = svc.ensureTableTopologyProtocolReadyWithContext(
         request,
         topology_protocol.atomic_table_topology_version,
-    );
+    ) catch |err| return beforeTopologyIntent(err);
     lockTableCatalogMutation(svc, table_name);
     var catalog_locked = true;
     defer if (catalog_locked) unlockTableCatalogMutation(svc, table_name);
-    try request.ensureActive();
-    try svc.ensureLinearizableReadWithContext(request);
-    try svc.validateTableTopologyProtocolReadinessWithContext(request, protocol_readiness);
+    try validateAdmissionCut(svc, request, protocol_readiness);
     var admission = svc.captureTableDropAdmission(alloc, table_name) catch |err| {
         if (err == error.TableNotFound and target.expected_table_id != null) return error.TableDropBindingChanged;
-        return err;
+        return beforeTopologyIntent(err);
     };
     defer admission.deinit(alloc);
     target.check(admission.table_id) catch return error.TableDropBindingChanged;
@@ -365,7 +365,7 @@ pub fn drop(
         if (comptime !@hasDecl(@typeInfo(@TypeOf(svc)).pointer.child, "projectedStore"))
             return error.TableTopologyProtocolUpgradeRequired;
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        break :blk (try store.systemCatalogMeta(alloc, svc.metadata_group_id)).revision;
+        break :blk (store.systemCatalogMeta(alloc, svc.metadata_group_id) catch |err| return beforeTopologyIntent(err)).revision;
     } else null;
     try target.checkCreation(admission.expected_transition_generation, revision);
 
@@ -391,4 +391,89 @@ pub fn drop(
     };
     admission.range_group_ids = &.{};
     return result;
+}
+
+test "table topology admission separates a missing read cut from a lost apply reply" {
+    const Request = operation.RequestContext;
+    const Backend = struct {
+        const Receipt = struct { index: u64 };
+        const Stage = enum { decoder, read, revalidate, generation, submitted, projection };
+
+        stage: Stage,
+        submissions: u8 = 0,
+        locked: bool = false,
+
+        pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), _: Request, required: u16) !u16 {
+            try std.testing.expect(!self.locked);
+            if (self.stage == .decoder) return error.MetadataSnapshotUnavailable;
+            return required;
+        }
+
+        pub fn lockCatalogMutation(self: *@This()) void {
+            std.debug.assert(!self.locked);
+            self.locked = true;
+        }
+
+        pub fn unlockCatalogMutation(self: *@This()) void {
+            std.debug.assert(self.locked);
+            self.locked = false;
+        }
+
+        pub fn ensureLinearizableReadWithContext(self: *@This(), _: Request) !void {
+            try std.testing.expect(self.locked);
+            if (self.stage == .read) return error.MetadataLinearizableReadTimeout;
+        }
+
+        pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), _: Request, _: u16) !void {
+            if (self.stage == .revalidate) return error.MetadataSnapshotHeadMismatch;
+        }
+
+        pub fn captureTableCreateGeneration(self: *@This(), _: std.mem.Allocator, _: u64) !u64 {
+            if (self.stage == .generation) return error.MetadataSnapshotUnavailable;
+            return 1;
+        }
+
+        pub fn captureTableDropAdmission(self: *@This(), a: std.mem.Allocator, name: []const u8) !@import("table_topology_projection.zig").DropAdmission {
+            if (self.stage == .generation) return error.MetadataSnapshotUnavailable;
+            return .{
+                .table_id = 81,
+                .expected_name = try a.dupe(u8, name),
+                .expected_transition_generation = 1,
+                .range_membership = .{ .count = 0, .digest = @splat(0) },
+                .range_group_ids = &.{},
+            };
+        }
+
+        pub fn proposeTransitionCommandWithReceipt(self: *@This(), _: @import("storage/mod.zig").TransitionCommand) !Receipt {
+            try std.testing.expect(self.locked);
+            self.submissions += 1;
+            return .{ .index = 42 };
+        }
+
+        pub fn waitForTransitionAppliedWithContext(self: *@This(), _: Receipt, _: Request) !void {
+            if (self.stage == .submitted) return error.MetadataLinearizableReadTimeout;
+        }
+
+        pub fn verifyTableCreateProjection(_: *@This(), _: std.mem.Allocator, _: metadata_table_manager.TableRecord, _: []const metadata_table_manager.RangeRecord) anyerror!void {
+            return error.MetadataSnapshotUnavailable;
+        }
+
+        pub fn verifyTableDropProjection(_: *@This(), _: std.mem.Allocator, _: u64) anyerror!void {
+            return error.MetadataSnapshotUnavailable;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    for (std.enums.values(Backend.Stage)) |stage| {
+        const submitted = stage == .submitted or stage == .projection;
+        const expected = if (submitted) error.MetadataMutationOutcomeUnknown else error.MetadataMutationNotApplied;
+        var service = Backend{ .stage = stage };
+        try std.testing.expectError(expected, createWithReceipt(&service, alloc, .{}, "docs", .{ .num_shards = 2 }));
+        try std.testing.expect(!service.locked);
+        try std.testing.expectEqual(@as(u8, @intFromBool(submitted)), service.submissions);
+        service.submissions = 0;
+        try std.testing.expectError(expected, drop(&service, alloc, .{}, .{ .name = "docs", .expected_table_id = 81 }));
+        try std.testing.expect(!service.locked);
+        try std.testing.expectEqual(@as(u8, @intFromBool(submitted)), service.submissions);
+    }
 }

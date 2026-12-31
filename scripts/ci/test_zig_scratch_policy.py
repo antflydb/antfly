@@ -6188,7 +6188,11 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         begin = function_flow(
             session.split("pub const Adapter = struct", 1)[1], "begin"
         )
-        self.assertIn("self.registry.beginAdmittedWithSettingsAndId(", begin)
+        self.assertIn("self.registry.beginAdmittedControlled(", begin)
+        self.assertIn(
+            "self.connection_id,txn_id,if(self.begin_context)|context|context.*else.{})",
+            begin,
+        )
         self.assertIn("self.admitted=opened.guard;", begin)
         source = (root / "execution/execution.zig").read_text()
         finish = function_flow(source, "finishStatement")
@@ -6236,9 +6240,20 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             "markExternalPreparationReceiptAcknowledged",
         ):
             with self.subTest(route=route):
-                method = route + "Controlled"
-                self.assertNotIn("." + route + "(", coordinator)
-                self.assertIn("." + method + "(", coordinator)
+                if route == "markExternalPreparationReceiptAcknowledged":
+                    method = route
+                    self.assertIn(
+                        "." + route + "(server.alloc,txn_id,bytes,context)",
+                        "".join(token.value for token in tokens(coordinator)),
+                    )
+                    self.assertIn(
+                        "if(!std.mem.eql(u8,retained,expected_seal))returnerror.ExternalTransactionDecisionChanged;",
+                        function_flow(sessions, method),
+                    )
+                else:
+                    method = route + "Controlled"
+                    self.assertNotIn("." + route + "(", coordinator)
+                    self.assertIn("." + method + "(", coordinator)
                 flow = function_flow(sessions, method)
                 self.assertIn(".lockControlled(context)", flow)
                 self.assertIn(".loadSessionCloneControlled(alloc,txn_id,context)", flow)
@@ -11434,8 +11449,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     ): 1,
                     ("table_writes.zig", "implementationTests"): 3,
                     # Includes hierarchy, vector routing, graph anchor grants
-                    # and role or grant loss at the group handoff.
-                    ("table_reads.zig", "consumerTests"): 39,
+                    # and role or grant loss at the group handoff, plus the
+                    # graph fusion and page projection request fixtures.
+                    ("table_reads.zig", "consumerTests"): 41,
                     ("internal_group_operations.zig", "consumerTests"): 1,
                     ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,

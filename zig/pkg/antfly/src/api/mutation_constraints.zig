@@ -490,6 +490,8 @@ test "mutation constraint plan only journals cycle rejection for a reserved iden
     }
     try std.testing.expectEqual(10, keyed.abortAction(error.IntentConflict, 10).abort);
     try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, pending.afterAbort(aborted, 2, error.HttpConnectionClosing));
+    try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, pending.afterAbort(aborted, 2, error.PreDecisionNotProposed));
+    try std.testing.expectError(error.GraphCycle, pending.afterAbort(aborted, 2, error.GraphCycle));
     try std.testing.expectError(error.GraphConstraintBusy, pending.afterAbort(aborted, 1, error.IntentConflict));
     try std.testing.expectError(error.IntentConflict, activation.afterAbort(aborted, 1, error.IntentConflict));
     try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, keyed.afterAbort(aborted, 1, error.GraphCycle));

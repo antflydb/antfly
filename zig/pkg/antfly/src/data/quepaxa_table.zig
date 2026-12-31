@@ -2991,6 +2991,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.meta.eql(grant.incarnation, fence.metadata_incarnation orelse return error.InvalidTimelineOwner) or
                 !std.meta.eql(grant.round, barrier.round)) return error.InvalidTableTransitionFence;
             if (!std.meta.eql(grant.activation, installed.value.logical_digest)) return error.InvalidTableTransitionFence;
+            // A merge freezes the table as soon as every parent reports
+            // drainage. Check all current voters before signing that proof
+            // so a rolling upgrade cannot strand a frozen table. Successor
+            // installation checks the actual roster again at proposal time.
+            if (grant.merge) try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
             const binding = current.observed.progress.binding;
             const verifier = read.verifierFor(group);
             const head = try verifier.rollbackHead(timeline.lineage, installed.value.bounds, binding);
@@ -3156,7 +3161,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     sample.end(.admission_probe_ns);
                     sample.end(.statement_admission_ns);
                 };
-                break :capture captureMountedStatement(ptr, read, &prefix) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+                break :capture captureMountedStatement(ptr, read, &prefix) catch |err| {
+                    // Only the direct row path can renew peer addresses here.
+                    // No proposal or receipt evaluation has run for this attempt.
+                    if (submission == .rows and err == error.QuorumUnavailable) return error.MountedRowQuorumMiss;
+                    return @import("statement_recovery.zig").beforeMountedProposal(err);
+                };
             };
             const expected: *const TableHost.StatementCut = switch (submission) {
                 .prepared => |prior| blk: {
@@ -4177,6 +4187,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // source is fenced. No live mutation tail may cross this cut.
                 if (coordinated and replication.operation == .delta) return error.IntegrityHandoffSequenceChanged;
             }
+            try runtime.DataServer.validateSplitDagCatalog(a, replication, batch.split_checkpoint, contract, table.statement_timeline != null, snapshot.status.metadata_incarnation);
+            if (replication.operation == .dag_checkpoint) try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
             var descriptor = try owner.loadSplitDestinationDescriptor(a, group, contract, table.storage);
             defer descriptor.deinit(a);
 
@@ -4273,6 +4285,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!range.contains(row.key) or row.prepared_domain != null or row.json_null_fields.len != 0) return error.InvalidBatchRequest;
             }
             for (batch.deletes) |key| if (!range.contains(key)) return error.InvalidBatchRequest;
+            try replication.validateDagCheckpoint(batch.split_checkpoint);
             if ((replication.operation == .bootstrap_vectors) != (replication.vectors.len != 0))
                 return error.InvalidBatchRequest;
             switch (replication.operation) {
@@ -4286,7 +4299,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (!phase.allowsSplitReplay() or replication.bootstrap_sequence != null or
                         previous >= replication.sequence or batch.split_checkpoint != null) return error.InvalidBatchRequest;
                 },
-                .checkpoint => {
+                .checkpoint, .dag_checkpoint => {
                     const checkpoint = batch.split_checkpoint orelse return error.InvalidBatchRequest;
                     if (batch.writes.len != 0 or batch.deletes.len != 0 or replication.previous_sequence != null or
                         checkpoint.kind == .source_ack or checkpoint.transition_id != replication.transition_id or
@@ -5081,6 +5094,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .shard_id = expected.shard_id,
                     .range_id = expected.range_id,
                 })) return error.IdentityNamespaceMismatch;
+                try local.storage_db_dag_activation_contract.authority.SourceIdentity.requireGroup(req, fence.route.group_id);
                 try validateOwnedControl(a, req);
             } else if (req.relational_index_owner_control) |command| {
                 if (work_token == null) return error.ShardWorkChanged;
@@ -5421,7 +5435,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         }) |_| return;
                     }
                     const online_merge = if (work.control) |private| private.* == .merge else false;
-                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null or work.identity != null);
+                    // admit() restricts these to an exact work-owned
+                    // control without rows. Recheck the authoritative
+                    // source transition immediately before ordering it.
+                    const owned_split_control = req.split_transition != null or req.split_checkpoint != null;
+                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null or work.identity != null or owned_split_control);
                     if (work.identity) |identity| {
                         const refusal: ?anyerror = policy: {
                             if (!self.binding.native_first) {
@@ -5905,7 +5923,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
-            _ = try self.checkRouting(table, fence, &routing, .{}, null, false);
+            // This prefix-pinned split read has no graph mutation. The
+            // transition, source range and work grant are checked below.
+            _ = try self.checkRouting(table, fence, &routing, .{}, null, true);
             const source_range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .bootstrap = record.table_contract });
             var pinned = try self.pinSplitRead(a, fence, quorum, record);
             defer if (pinned) |*pin| pin.lease.deinit();
@@ -6035,7 +6055,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
-            _ = try self.checkRouting(table, fence, &routing, .{}, null, false);
+            // This prefix-pinned split read has no graph mutation. The
+            // transition, source range and work grant are checked below.
+            _ = try self.checkRouting(table, fence, &routing, .{}, null, true);
             const range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .replay = record.table_contract });
             var pinned = try self.pinSplitRead(a, fence, quorum, record);
             defer if (pinned) |*pin| pin.lease.deinit();

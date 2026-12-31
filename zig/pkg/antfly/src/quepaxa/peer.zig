@@ -252,6 +252,9 @@ pub fn Peer(comptime Log: type) type {
         voter_snapshot_transfers: [n]VoterSnapshotTransfer = @splat(.{}),
         mutex: std.Io.Mutex = .init,
         maintenance_draining: bool = false,
+        // Nonzero only inside applyProjectionLocked. The mutex excludes
+        // changes to the recorder for that entire interval.
+        applying_vote_bound: std.atomic.Value(u64) = .init(0),
         projection_retry_after_ns: ?i96 = null,
         transport_mutex: std.Io.Mutex = .init,
         read_probes: ReadProbeBatch = .{},
@@ -324,6 +327,14 @@ pub fn Peer(comptime Log: type) type {
             var range_storage: std.Io.Writer.Allocating = .init(a);
             defer range_storage.deinit();
             const message: Wire.Message = blk: {
+                // A fresh ordinary probe needs only the recorder's durable
+                // upper bound. It can linearize at this load while the
+                // application is busy. The reader still has to recover and
+                // apply the quorum prefix before it can serve a snapshot.
+                if (receiver == null and req.message == .read_probe) {
+                    const upper = self.applying_vote_bound.load(.seq_cst);
+                    if (upper != 0) break :blk .{ .read_bound = upper };
+                }
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
                 if (receiver) |node| {
@@ -1285,6 +1296,61 @@ pub fn Peer(comptime Log: type) type {
         /// against that prefix must repeat its check if another command wins.
         pub fn submitAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
             return self.submitValueAfter(prefix, request_id, bytes, random, max_rounds, false);
+        }
+
+        pub const FreshRequest = union(enum) { identified: u128, slot_bound: u64 };
+
+        /// The caller owns a fresh, private request ID or slot nonce. Identified
+        /// retries must use submitAfter so a prior attempt is never ruled out here.
+        /// Keep the binding check and the start of a new proposal under one
+        /// lock. If an earlier writer has bound this slot, only help that
+        /// writer. No bytes for the new request reach the WAL or the wire.
+        pub fn submitFreshAfter(self: *Self, prefix: u64, request: FreshRequest, bytes: []const u8, random: std.Random, max_rounds: usize, submitted: ?*bool) !u64 {
+            try self.validateProposalSize(bytes.len);
+            const index = try std.math.add(u64, prefix, 1);
+            const value = switch (request) {
+                .identified => |id| Log.digest(id, bytes),
+                .slot_bound => |nonce| Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes),
+            };
+            const prior = if (submitted) |sent| sent.* else false;
+            var helping = false;
+            const started: Start = blk: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                if (self.log.committed != prefix) return error.PrefixChanged;
+                if (self.log.sealed != null) return error.ConfigurationSealed;
+                if (try self.log.resumePreferred(index)) |bound| {
+                    if (bound.proposal.value != value) {
+                        helping = true;
+                        break :blk .{ .proposal = bound };
+                    }
+                }
+                if (submitted) |sent| sent.* = true;
+                break :blk switch (request) {
+                    .identified => |id| self.startLocked(prefix, id, bytes, false, value) catch |err| {
+                        if (err == error.PrefixChanged) if (submitted) |sent| {
+                            sent.* = prior;
+                        };
+                        return err;
+                    },
+                    .slot_bound => |nonce| switch (try self.log.proposeSlotBoundAfter(prefix, nonce, bytes)) {
+                        .committed => |at| .{ .committed = at },
+                        .proposal => |proposal| .{ .proposal = proposal.pending },
+                    },
+                };
+            };
+            const chosen = self.finishAfter(started, value, random, max_rounds) catch |err| {
+                if (err == error.PrefixChanged) if (submitted) |sent| {
+                    sent.* = prior;
+                };
+                if (helping) switch (err) {
+                    error.ProposalBudgetExhausted, error.QuorumUnavailable, error.PayloadUnavailable => return error.ProposalNotStarted,
+                    else => {},
+                };
+                return err;
+            };
+            if (submitted) |sent| sent.* = true;
+            return chosen;
         }
 
         /// Submit within the authenticated key's original shard and
@@ -2517,6 +2583,13 @@ pub fn Peer(comptime Log: type) type {
                 if (std.Io.Clock.now(.awake, self.io).nanoseconds < deadline) return error.ApplyStorageFull;
                 self.projection_retry_after_ns = null;
             }
+            // Application can take seconds while a cold index is being
+            // rebuilt. The log is read-only here. Publish the highest vote
+            // (which can exceed the committed and applied cursors), then
+            // withdraw it before releasing the lock, including on error.
+            const upper = if (self.log.sealed == null) self.log.readUpperBound() catch 0 else 0;
+            self.applying_vote_bound.store(upper, .seq_cst);
+            defer self.applying_vote_bound.store(0, .seq_cst);
             return self.log.applyOneRetained(self.alloc, sink, retained) catch |err| {
                 if (@as(anyerror, err) == error.ApplyStorageFull)
                     self.projection_retry_after_ns = std.Io.Clock.now(.awake, self.io).nanoseconds + 250 * std.time.ns_per_ms;

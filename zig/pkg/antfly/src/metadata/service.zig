@@ -12047,7 +12047,14 @@ pub const MetadataHttpService = struct {
             for (round.ranges) |route| {
                 if (route.group == receiver) break;
             } else return error.InvalidTimelineOwner;
-            grant = .{ .metadata_group = self.metadata_group_id, .incarnation = round.incarnation, .round = nonce, .receiver = receiver, .activation = input.digest };
+            grant = .{
+                .metadata_group = self.metadata_group_id,
+                .incarnation = round.incarnation,
+                .round = nonce,
+                .receiver = receiver,
+                .activation = input.digest,
+                .merge = round.check.merge,
+            };
             break :locked round.check;
         };
         check.require_unfrozen = true;
