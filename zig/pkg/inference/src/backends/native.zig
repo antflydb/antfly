@@ -146,7 +146,7 @@ const c = struct {
 pub const Io = std.Io;
 pub const Cancelable = std.Io.Cancelable;
 
-const ObservedGemm = enum { normal, transposed, transposed_f16 };
+const ObservedGemm = enum { normal, transposed, transposed_f16, transposed_bf16 };
 fn observedGemm(comptime family: ObservedGemm, io: ?Io, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: anytype, beta: f32, c_out: []f32) Cancelable!void {
     const observed = @import("../execution/runtime_observation.zig");
     if (!observed.kernelEnabled()) {
@@ -154,6 +154,7 @@ fn observedGemm(comptime family: ObservedGemm, io: ?Io, m: usize, n: usize, k: u
             .normal => if (io) |active| try linalg.sgemm(active, m, n, k, alpha, a, b, beta, c_out) else linalg.sgemmSync(m, n, k, alpha, a, b, beta, c_out),
             .transposed => if (io) |active| try linalg.sgemmTransB(active, m, n, k, alpha, a, b, beta, c_out) else linalg.sgemmTransBSync(m, n, k, alpha, a, b, beta, c_out),
             .transposed_f16 => if (io) |active| try linalg.sgemmTransBF16Weights(active, m, n, k, alpha, a, b, beta, c_out) else linalg.sgemmTransBF16WeightsSync(m, n, k, alpha, a, b, beta, c_out),
+            .transposed_bf16 => if (io) |active| try linalg.sgemmTransBBf16Weights(active, m, n, k, alpha, a, b, beta, c_out) else linalg.sgemmTransBBf16WeightsSync(m, n, k, alpha, a, b, beta, c_out),
         }
         return;
     }
@@ -168,6 +169,7 @@ noinline fn observedGemmEnabled(comptime family: ObservedGemm, io: ?Io, m: usize
         .normal => if (io) |active| try linalg.sgemmObserved(active, m, n, k, alpha, a, b, beta, c_out, evidence) else linalg.sgemmSyncObserved(m, n, k, alpha, a, b, beta, c_out, evidence),
         .transposed => if (io) |active| try linalg.sgemmTransBObserved(active, m, n, k, alpha, a, b, beta, c_out, evidence) else linalg.sgemmTransBSyncObserved(m, n, k, alpha, a, b, beta, c_out, evidence),
         .transposed_f16 => if (io) |active| try linalg.sgemmTransBF16WeightsObserved(active, m, n, k, alpha, a, b, beta, c_out, evidence) else linalg.sgemmTransBF16WeightsSyncObserved(m, n, k, alpha, a, b, beta, c_out, evidence),
+        .transposed_bf16 => if (io) |active| try linalg.sgemmTransBBf16WeightsObserved(active, m, n, k, alpha, a, b, beta, c_out, evidence) else linalg.sgemmTransBBf16WeightsSyncObserved(m, n, k, alpha, a, b, beta, c_out, evidence),
     }
 }
 
@@ -316,6 +318,15 @@ pub fn sgemmTransBF16Weights(
     c_out: []f32,
 ) Cancelable!void {
     return observedGemm(.transposed_f16, io, m, n, k, alpha, a, b, beta, c_out);
+}
+
+/// SGEMM with BF16 weights widened on chip; always uses linalg.
+pub fn sgemmTransBBf16Weights(io: Io, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const linalg.Bf16, beta: f32, c_out: []f32) Cancelable!void {
+    return observedGemm(.transposed_bf16, io, m, n, k, alpha, a, b, beta, c_out);
+}
+
+pub fn sgemmTransBBf16WeightsSync(m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const linalg.Bf16, beta: f32, c_out: []f32) void {
+    observedGemm(.transposed_bf16, null, m, n, k, alpha, a, b, beta, c_out) catch unreachable;
 }
 
 // --- Sync escape hatches ---

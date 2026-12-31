@@ -4116,7 +4116,7 @@ fn tensorF32View(self: *NativeCompute, tensor: *const tensor_mod.Tensor) !Weight
 /// f32 and use system BLAS instead of the direct f16 kernel.
 const f16_direct_gemm_max_rows_with_blas: usize = 32;
 
-const SourceLinearFamily = enum { aligned_f16, borrowed_f32, converted_f32, packed_bf16 };
+const SourceLinearFamily = enum { aligned_f16, direct_bf16, borrowed_f32, converted_f32, packed_bf16 };
 const SourceLinearGeometry = struct { rows: usize, in_dim: usize, out_dim: usize };
 const SourceLinearWorkspacePlan = struct {
     family: SourceLinearFamily,
@@ -4130,7 +4130,7 @@ const SourceLinearWorkspacePlan = struct {
 
     pub fn init(family: SourceLinearFamily, geometry: SourceLinearGeometry, use_blas: bool) !SourceLinearWorkspacePlan {
         var plan = SourceLinearWorkspacePlan{ .family = family, .geometry = geometry, .use_blas = use_blas };
-        if (geometry.rows == 0 or geometry.out_dim == 0 or family == .aligned_f16) return plan;
+        if (geometry.rows == 0 or geometry.out_dim == 0 or family == .aligned_f16 or family == .direct_bf16) return plan;
         // Preserve the original 8 MiB-derived geometry even when borrowed
         // weights eliminate the allocation/copy. SourceLinearGeometry is a performance
         // policy; actual owned bytes are a separate accounting quantity.
@@ -4152,6 +4152,8 @@ const SourceLinearWorkspacePlan = struct {
         };
         const family: SourceLinearFamily = if (tensor.dtype == .f16 and (geometry.rows < f16_direct_gemm_max_rows_with_blas or !use_blas) and tensor.asFloat16IfAligned() != null)
             .aligned_f16
+        else if (tensor.dtype == .bf16 and (geometry.rows < f16_direct_gemm_max_rows_with_blas or !use_blas) and bf16WordsIfAligned(tensor) != null)
+            .direct_bf16
         else if (borrowTensorF32IfAligned(tensor) != null)
             .borrowed_f32
         else
@@ -4166,6 +4168,13 @@ const SourceLinearWorkspacePlan = struct {
         return .{ .weights = floats[0..self.weight_elements], .output = floats[self.weight_elements..][0..self.output_elements] };
     }
 };
+
+/// A BF16 matrix's words, where they are two-byte aligned.
+fn bf16WordsIfAligned(tensor: *const tensor_mod.Tensor) ?[]const linalg.Bf16 {
+    if (tensor.dtype != .bf16 or !tensor.isAlignedFor(u16)) return null;
+    const aligned: []align(@alignOf(u16)) const u8 = @alignCast(tensor.data);
+    return std.mem.bytesAsSlice(linalg.Bf16, aligned);
+}
 
 fn useStoredBf16Prefill(compute: *const NativeCompute, tensor: *const tensor_mod.Tensor, geometry: SourceLinearGeometry) bool {
     return tensor.dtype == .bf16 and compute.bf16_decoder_prefill and compute.quantized_activation_policy != .strict_f32 and
@@ -4262,6 +4271,17 @@ fn linearNoBiasSourceTensorWithWorkspace(
         }
     }
 
+    // BF16 weights below the BLAS row bound widen on chip, as F16 weights
+    // do: a decode step read every BF16 matrix through a per-call F32
+    // conversion slab (LightOnOCR-3 0.8B: 4.5 tok/s on an M4 Max CPU).
+    if (tensor.dtype == .bf16 and (rows < f16_direct_gemm_max_rows_with_blas or !native.useBlas())) {
+        if (bf16WordsIfAligned(tensor)) |words| {
+            if (prepared) |plan| if (plan.family != .direct_bf16) return error.PreparedKernelBindingChanged;
+            try self.dispatchSgemmTransBBf16Weights(rows, out_dim, in_dim, 1.0, input, words, 0.0, output);
+            return;
+        }
+    }
+
     // Stable contiguous F32 source rows need no conversion buffer. Preserve
     // the existing block geometry and GEMM calls; borrowing changes only the
     // source address. Overlapping output keeps the historical staging path.
@@ -4278,7 +4298,7 @@ fn linearNoBiasSourceTensorWithWorkspace(
         return;
     };
     const scratch_plan = if (prepared) |selected| selected.* else try SourceLinearWorkspacePlan.init(if (borrowed_weight != null) .borrowed_f32 else .converted_f32, .{ .rows = rows, .in_dim = in_dim, .out_dim = out_dim }, native.useBlas());
-    if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or scratch_plan.family == .packed_bf16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
+    if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or scratch_plan.family == .direct_bf16 or scratch_plan.family == .packed_bf16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
     const block_rows = scratch_plan.block_rows;
     const scratch_bytes = scratch_plan.byte_size;
     var legacy_scratch: ?NativeCompute.LinearScratch = null;
@@ -5127,6 +5147,23 @@ pub const NativeCompute = struct {
             return native.sgemmTransBF16Weights(io, m, n, k, alpha, a, b, beta, c_out);
         }
         native.sgemmTransBF16WeightsSync(m, n, k, alpha, a, b, beta, c_out);
+    }
+
+    inline fn dispatchSgemmTransBBf16Weights(
+        self: *const NativeCompute,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: []const f32,
+        b: []const linalg.Bf16,
+        beta: f32,
+        c_out: []f32,
+    ) error{Canceled}!void {
+        if (self.io) |io| {
+            return native.sgemmTransBBf16Weights(io, m, n, k, alpha, a, b, beta, c_out);
+        }
+        native.sgemmTransBBf16WeightsSync(m, n, k, alpha, a, b, beta, c_out);
     }
 
     /// Backend deinit also destroys self and requires an allocator-created
