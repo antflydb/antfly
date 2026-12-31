@@ -3431,6 +3431,13 @@ pub const CudaCompute = struct {
     /// generative rerankers): one weight copy, and no projection left on the
     /// SIMT kernel for want of a packed copy.
     q8_packed_projections: bool = false,
+    /// Those projections are held as BF16 instead (dequantized once at
+    /// load, still one copy) and run through the vendor BF16 GEMM. On the
+    /// GB10 the vendor GEMM is 1.9-2.9x faster than the int8 activation tiles
+    /// at a reranker's shapes (1,728 rows of 1,024 -> 3,072: 152 against
+    /// 250 us; 633 rows of 2,048 -> 6,144: 173 against 369 us) and needs no
+    /// quantize pass; the activations keep BF16 rather than int8 precision.
+    q8_bf16_projections: bool = false,
     /// Several-row projections over those weights take the int8 activation
     /// tiles; false keeps the F16 tensor-core kernel (the dev CLI's
     /// `--q8-tc` arm).
@@ -7114,7 +7121,7 @@ pub const CudaCompute = struct {
                 return;
             }
             if (self.q8_packed_projections and q8PackedProjectionWeight(owned_key, storage) and cudaTensorCoreQuantAvailable(self))
-                return self.insertQ8PackedProjection(owned_key, storage);
+                return if (self.q8_bf16_projections) self.insertBf16WeightFromQuantizedStorage(owned_key, storage) else self.insertQ8PackedProjection(owned_key, storage);
             const elem_count = try elementCountFromShape(storage.shape);
             const shape = try self.allocator.dupe(i64, storage.shape);
             errdefer self.allocator.free(shape);
@@ -10123,6 +10130,60 @@ test "Q8_0 packed-only uploads take decoder layer projections and keep tables ra
     storage.shape = &.{ 2048, 1024 };
     storage.tensor_type = .{ .known = .Q4_0 };
     try std.testing.expect(!q8PackedProjectionWeight("model.layers.0.self_attn.q_proj.weight", storage));
+}
+
+test "CUDA prefill-only Q8_0 projections held as BF16 are one dequantized copy on the vendor GEMM" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (!cudaTensorCoreQuantAvailable(&compute)) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const in_dim = 256;
+    const out_dim = 128;
+    const rows = 40;
+    const blocks = in_dim / 32;
+    var raw: [out_dim * blocks * 34]u8 = undefined;
+    for (0..out_dim * blocks) |block| {
+        const scale: f16 = @floatCast(0.01 + 0.001 * @as(f32, @floatFromInt(block % 7)));
+        std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
+        for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 31 + i * 17) % 255)) - 127)));
+    }
+    const name = "model.layers.0.mlp.down_proj.weight";
+    compute.q8_packed_projections = true;
+    compute.q8_bf16_projections = true;
+    const loaded = weight_source_mod.LoadedWeight{
+        .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+        .quantized = true,
+        .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &raw, .shape = &.{ out_dim, in_dim }, .allocator = a },
+    };
+    try compute.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
+    compute.q8_packed_projections = false;
+    compute.q8_bf16_projections = false;
+    const entry = compute.resident_weights.getPtr(name).?;
+    try std.testing.expect(isBf16Weight(entry) and entry.quant_type == null and entry.tc_quant == null);
+    try std.testing.expectEqual(@as(usize, out_dim * in_dim * 2), entry.buffer.len);
+
+    var dequantized: [out_dim * in_dim]f32 = undefined;
+    try quant_codec.dequantizeToFloat32(.{ .known = .Q8_0 }, &raw, &dequantized);
+    var input_values: [rows * in_dim]f32 = undefined;
+    for (&input_values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 101)) - 50)) / 64.0;
+    const input = try cb.fromFloat32Shape(&input_values, &.{ rows, in_dim });
+    defer cb.free(input);
+    const weight = try cb.getWeight(name);
+    defer cb.free(weight);
+    const output = try cb.linearNoBias(input, weight, rows, in_dim, out_dim);
+    defer cb.free(output);
+    const got = try cb.toFloat32(output, a);
+    defer a.free(got);
+    // The input values are exact in BF16; the weights are rounded to BF16
+    // once, so the vendor GEMM is within a BF16-sized tolerance of the F64
+    // sum over the dequantized Q8_0 weights.
+    for (0..rows) |r| for (0..out_dim) |c| {
+        var want: f64 = 0;
+        for (0..in_dim) |k| want += @as(f64, input_values[r * in_dim + k]) * dequantized[c * in_dim + k];
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), got[r * out_dim + c], 0.02 * (1 + @abs(@as(f32, @floatCast(want)))));
+    };
 }
 
 test "CUDA packed-only Q8_0 projections take tensor cores at one row and the int8 tiles bit for bit at several" {

@@ -1064,6 +1064,7 @@ pub fn prepareWithOptions(
     // keep the tensor-core layout alone (one weight copy).
     cuda_compute.q8_packed_projections = (cuda_profile == .causal_transformer or cuda_profile == .qwen3_vl_generation) and
         source_task == .classifier and model_manifest.isQwen3GenerativeReranker();
+    cuda_compute.q8_bf16_projections = cuda_compute.q8_packed_projections;
     cuda_compute.qualified_span_fp32 = model_manifest.gliner_specialty_profile != null;
     if (model_manifest.gliner_specialty_profile) |profile| {
         // Model admission reserves this exact shared sequential GEMM bound.
