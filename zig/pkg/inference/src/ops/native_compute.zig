@@ -7936,8 +7936,22 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
 /// ARM Q4_K builds no prepared copy: its projections read the GGUF blocks
 /// (`linearQ4KRawQ8KActivationDispatch`). Packed experts keep theirs.
 fn q4KReadsGgufBlocks(storage: *const QuantizedStorage) bool {
+    if (builtin.is_test and q4k_prepared_copies_for_test) return false;
     return builtin.cpu.arch == .aarch64 and storage.packed_expert == null and storage.tensor_type.eql(.{ .known = .Q4_K });
 }
+
+/// Tests of the prepared Q4_K programs (still the x86 route) build and
+/// dispatch the prepared copies on ARM too.
+var q4k_prepared_copies_for_test = false;
+fn preparedQ4KCopiesForTest() PreparedQ4KCopiesForTest {
+    q4k_prepared_copies_for_test = true;
+    return .{};
+}
+const PreparedQ4KCopiesForTest = struct {
+    fn done(_: @This()) void {
+        q4k_prepared_copies_for_test = false;
+    }
+};
 
 fn preparedKBlockAdditionalBytes(storage: *const QuantizedStorage) usize {
     const known = switch (storage.tensor_type) {
@@ -27496,8 +27510,7 @@ fn linearNoBiasQ4KRawQ8KActivation(allocator: std.mem.Allocator, io: ?std.Io, in
 /// ARM Q4_K projections read the GGUF blocks: any row count, no packed
 /// experts, the automatic activation policy.
 fn useQ4KRawQ8K(storage: *const QuantizedStorage, policy: QuantizedActivationPolicy, rows: usize, in_dim: usize, out_dim: usize) bool {
-    if (comptime builtin.cpu.arch != .aarch64) return false;
-    if (policy != .automatic or storage.packed_expert != null or !storage.tensor_type.eql(.{ .known = .Q4_K })) return false;
+    if (policy != .automatic or !q4KReadsGgufBlocks(storage)) return false;
     if (storage.shape.len != 2 or storage.shape[0] != out_dim or storage.shape[1] != in_dim) return false;
     return rows > 0 and in_dim % 256 == 0 and storage.raw_bytes.len == out_dim * (in_dim / 256) * q4_k_raw_block_bytes;
 }
@@ -46913,6 +46926,8 @@ test "linear q4_k kernel computes direct matmul" {
 }
 
 test "prepared q4_k headers preserve quantized linear output" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 2;
     const in_dim = 256;
@@ -46963,6 +46978,8 @@ test "prepared q4_k headers preserve quantized linear output" {
 }
 
 test "q4_q5_k prepared panel f32 path matches row-major prepared path" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 1;
     const in_dim = 256;
@@ -47394,6 +47411,8 @@ test "ARM Q4_K decoder activation route matches dequantized SGEMM" {
 }
 
 test "q4_q5_k small-row activation quant route is wired" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 1;
     const in_dim: usize = 768;
@@ -47735,6 +47754,8 @@ test "q6_k prepared q8_k grouped pair and triple panel16 paths match singles" {
 //   - the M-tail single-row fallback (last row when rows is odd)
 //   - both the 4-col main tile and the N-head/N-tail single-col path
 test "q4_k mr=2 row tile matches scalar reference for odd rows + mixed col tile" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 5; // odd: exercises the M-tail
     const in_dim: usize = 256;
@@ -47823,6 +47844,8 @@ test "aligned quant column chunks preserve panel16 groups" {
 }
 
 test "quantized storage budget bytes include prepared q4_k cache" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const tensor_type: gguf_tensor_types.TensorType = .{ .known = .Q4_K };
     const block_size = gguf_tensor_types.bytesPerBlock(tensor_type).?;
@@ -47854,6 +47877,8 @@ test "quantized storage budget bytes include prepared q4_k cache" {
 }
 
 test "quantized storage budget bytes include packed q4_k qkv panel16 cache" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const tensor_type: gguf_tensor_types.TensorType = .{ .known = .Q4_K };
     const block_size = gguf_tensor_types.bytesPerBlock(tensor_type).?;
@@ -47923,6 +47948,8 @@ test "quantized storage budget bytes include packed q4_k qkv panel16 cache" {
 }
 
 test "prepared q4_k tiled range matches full tiled output" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     inline for (.{ gguf_tensor_types.KnownTensorType.Q4_K, gguf_tensor_types.KnownTensorType.Q6_K }) |kind| {
         const allocator = std.testing.allocator;
         const rows = 2;
@@ -48149,6 +48176,8 @@ test "prepared q4_k fused triple kernel matches biased separate matmuls" {
 }
 
 test "prepared q4_k packed qkv panel16 triple kernel matches unpacked triple dot" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 3;
     const in_dim = 768;
@@ -48255,6 +48284,8 @@ test "prepared q4_k packed qkv panel16 triple kernel matches unpacked triple dot
 }
 
 test "prepared q4_q5 packed qkv physical panel16 kernel does not read separate panels" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 6;
     const in_dim = 768;
@@ -48387,6 +48418,8 @@ test "prepared q4_q5 packed qkv physical panel16 kernel does not read separate p
 }
 
 test "prepared q4_q5 packed qkv panel16 covers mr tails and multiple panels" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const cases = [_]struct {
         rows: usize,
@@ -48648,6 +48681,8 @@ test "prepared q5_k packed qkv panel16 mr2 uses packed cache" {
 }
 
 test "prepared q4_q5 packed qkv panel16 production dispatch uses packed cache" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 6;
     const in_dim = 768;
@@ -48935,6 +48970,8 @@ fn expectAutoPackedQKVDispatchBucket(
 }
 
 test "auto packed qkv panel16 production dispatch follows selector buckets" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     try expectAutoPackedQKVDispatchBucket(allocator, .Q4_K, 1, 768, 768, .packed_mr1);
     try expectAutoPackedQKVDispatchBucket(allocator, .Q5_K, 2, 512, 512, .packed_mr2);
@@ -49257,6 +49294,8 @@ test "prepared q6_k q8_k activation linear output stays close to f32-input path"
 }
 
 test "prepared q4_q5_k q8_k activation linear output stays close to f32-input path" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows = 4;
     const in_dim = 256;
@@ -49918,6 +49957,8 @@ test "panel16 mr8 selector is limited to measured q4/q5 clap text buckets" {
 }
 
 test "q4_k panel16 mr8 activation range matches prepared f32 path" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const rows: usize = 77;
     const in_dim: usize = 768;
@@ -49981,6 +50022,8 @@ test "q4_k panel16 mr8 activation range matches prepared f32 path" {
 }
 
 test "packed qkv panel16 cache eligibility does not require fused triple fallback" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const allocator = std.testing.allocator;
     const out_dim = prepared_k_panel16_nr;
     const in_dim = 256;
@@ -57208,6 +57251,8 @@ test "K16 shared owner independent F64 tails guards and timing" {
 }
 
 test "Q4Q5 shared owners independent F64 tails guards and timing" {
+    const prepared_q4k = preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     const a = std.testing.allocator;
     const timing = platform.env.getenvBoolDefault("ANTFLY_U_Q4Q5_BENCH", false);
     setQ4Q5Panel16DirectOverrideForBench(true);
