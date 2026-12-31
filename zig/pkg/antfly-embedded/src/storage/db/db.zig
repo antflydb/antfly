@@ -105220,7 +105220,11 @@ test "source vector table reuses unchanged enrichment source hash" {
 }
 
 test "source vector table rejects delayed enrichment after source update deletion or recreation" {
-    const alloc = std.testing.allocator;
+    // Twelve independent DB lifetimes. Keep leak and ownership checks
+    // without collecting a stack trace on each allocation in every case.
+    var fixture: @import("../test_allocator.zig").TestAllocator = .{};
+    defer fixture.deinit();
+    const alloc = fixture.allocator();
     const Mutation = enum { update, delete, recreate };
     const Provider = struct {
         db: ?*DB = null,
@@ -105259,7 +105263,7 @@ test "source vector table rejects delayed enrichment after source update deletio
                 var db = try DB.open(alloc, std.mem.span(path), .{
                     .table_storage = settings,
                     .start_index_workers = false,
-                    .enrichment = .{ .owner_id = "fenced-provider", .dense_embedder = .{ .ptr = &provider, .dense_embed_fn = Provider.embed } },
+                    .enrichment = .{ .owner_id = "fenced-provider", .sync_wait_timeout_ms = 5_000, .dense_embedder = .{ .ptr = &provider, .dense_embed_fn = Provider.embed } },
                 });
                 defer db.close();
                 provider.db = &db;
@@ -105269,7 +105273,12 @@ test "source vector table rejects delayed enrichment after source update deletio
                     .config_json = if (chunked) "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"chunk_name\":\"body_chunks_v1\",\"chunk_size\":64,\"chunk_overlap\":0,\"embedding_name\":\"body_dense_v1\"}}" else "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense_v1\"}}",
                 });
                 try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"old source\"}" }}, .sync_level = .write });
-                try db.runUntilIdle();
+                // No provider backoff is expected here. Use the bounded
+                // visibility wait so a replay loop fails at the offending case.
+                db.runUntilIdleWithoutWaitingForEnrichmentRetries() catch |err| {
+                    std.debug.print("delayed enrichment chunked={} storage={s} mutation={s}\n", .{ chunked, @tagName(settings.dense_embeddings), @tagName(mutation) });
+                    return err;
+                };
                 try std.testing.expect(provider.changed);
                 if (db.core.index_manager.densePostingWalAuthoritativeByName("dv_v1")) {
                     const covered = db.core.index_manager.denseIndex("dv_v1").?.index.experimentalPostingDurableAppliedSequence().?;
