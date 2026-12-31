@@ -656,6 +656,7 @@ class Rotate(ManagedAdapter):
                 progress,
                 secret,
                 cancel=False,
+                deadline=ctx.deadline,
                 pin_candidate=pin.pin_active,
                 pin_reservation=pin.pin_rotation_reservation,
                 resuming=ctx.dispatched() if publish else ctx.retry,
@@ -700,7 +701,7 @@ class Rotate(ManagedAdapter):
             count = response["rows_copied"]
             if publish:
                 return self._published(table, progress, secret, pin)
-            policy = table.policy()
+            policy = native._rotation_policy(table, ctx.deadline)
             file_id = native._rotation_file(policy, plan)
             require(
                 response["file_id"] == plan["expected_file_id"]
@@ -806,14 +807,18 @@ class Rotate(ManagedAdapter):
                     evidence={"unpublished": True, "cancelled_version": version},
                 )
             if "file_id" not in progress:
-                candidate = native._unacknowledged_successor(table, self.plan)
+                candidate = native._unacknowledged_successor(
+                    table, self.plan, deadline=ctx.deadline
+                )
                 if candidate is None:
                     return super().cancel(ctx, progress)
                 return Step(
                     dict(progress, file_id=candidate, phase="cancelling"), done=False
                 )
             state = dict(progress, phase="cancelling")
-            native._require_rotation_file(table, self.plan, state, secret, cancel=True)
+            native._require_rotation_file(
+                table, self.plan, state, secret, cancel=True, deadline=ctx.deadline
+            )
             check()
             result = native._cancel_rotation(
                 table,

@@ -1067,6 +1067,7 @@ def _active_inventory(
             "managed table identity mismatch",
         )
         pin_active(inventory["table_id"], active[0]["version"])
+        check_deadline(deadline)
     # Inventory records a suffix and presence, not the underlying inode.
     # Hold the retained file (or its absence) across the same checks as the
     # active file. No caller may publish or mutate inside this observation.
@@ -1076,6 +1077,7 @@ def _active_inventory(
         # Offline inventory closes the active writer before authentication.
         # Keep that cut through both reads, publication and database close.
         pin_active(inventory["table_id"], active[0]["version"])
+        check_deadline(deadline)
 
 
 def migration_reservations(db, secret):
@@ -1130,6 +1132,7 @@ def _verified_job(db, plan, receipt, secret, pin_stage=None, *, operation_id=Non
         # Discovery authenticates the reservation without opening its file.
         # Hold the native stage through close and fleet acknowledgement.
         pin_stage(job["table_id"], job["stage_id"])
+        operation_control.check()
     return job
 
 
@@ -1162,6 +1165,7 @@ def _published_migration(
     ) as (active, _, _, _):
         receipt = _bind_active(state, active)
     _require(plan["table"] in db.list_tables(), "migration no longer published")
+    check_deadline(deadline)
     return receipt
 
 
@@ -2135,11 +2139,18 @@ def _rotation_file(policy, plan, *, rows=None, before_first_receipt=False):
     return candidate
 
 
-def _unacknowledged_successor(table, plan):
+def _rotation_policy(table, deadline):
+    check_deadline(deadline)
+    policy = table.policy()
+    check_deadline(deadline)
+    return policy
+
+
+def _unacknowledged_successor(table, plan, *, deadline):
     # A crash can leave a signed reservation before even the source
     # fence or candidate file exists. Bind cancellation to that exact
     # successor, including after native cleanup loses its reply.
-    policy = table.policy()
+    policy = _rotation_policy(table, deadline)
     candidate = _cancelled_version(policy, plan)
     job = policy.get("field_rekey")
     if job is not None and job["rows_copied"] is None:
@@ -2155,6 +2166,7 @@ def _require_rotation_file(
     secret,
     *,
     cancel,
+    deadline,
     pin_candidate=None,
     pin_reservation=None,
     resuming=False,
@@ -2162,7 +2174,8 @@ def _require_rotation_file(
     """Return the first-page reservation or a published (file, row count)."""
     if cancel and "rows" not in state:
         _require(
-            _unacknowledged_successor(table, plan) == state.get("file_id"),
+            _unacknowledged_successor(table, plan, deadline=deadline)
+            == state.get("file_id"),
             "rotation successor changed",
         )
         return
@@ -2170,7 +2183,7 @@ def _require_rotation_file(
         # A one-page rotation can reach cutover before even the first page
         # receipt arrives. Only the exact signed operation can settle it.
         if resuming and not cancel:
-            policy = table.policy()
+            policy = _rotation_policy(table, deadline)
             job = policy.get("field_rekey")
             if job is not None and job["rows_copied"] is None:
                 # Native admission can commit before the first page returns.
@@ -2178,6 +2191,7 @@ def _require_rotation_file(
                 version = _rotation_file(policy, plan, before_first_receipt=True)
                 if pin_reservation is not None:
                     pin_reservation(policy["policy"]["table_id"], version)
+                    check_deadline(deadline)
                 return version, None
             if (
                 job is not None
@@ -2193,7 +2207,7 @@ def _require_rotation_file(
     if not cancel and pin_candidate is not None:
         # The offline executor knows the physical mount. Pin the writable
         # candidate directly instead of scanning every table on each page.
-        policy = table.policy()
+        policy = _rotation_policy(table, deadline)
         job = policy.get("field_rekey")
         if job is not None and job["rows_copied"] is None:
             _require(
@@ -2201,7 +2215,9 @@ def _require_rotation_file(
                 "rotation successor changed",
             )
             pin_candidate(policy["policy"]["table_id"], state["file_id"])
+            check_deadline(deadline)
             return
+    check_deadline(deadline)
     files = table.file_inventory(operator_secret=secret)["file_generations"]
     observed = [
         (item["role"], item["presence"])
@@ -2223,7 +2239,7 @@ def _require_rotation_file(
         len(observed) == 1 and observed[0] in allowed,
         "rotation successor missing or changed",
     )
-    policy = table.policy()
+    policy = _rotation_policy(table, deadline)
     role = observed[0][0]
     if role == "cancelled":
         _require(
@@ -2372,7 +2388,7 @@ def _rotate(
     if state["phase"] != "staged":
         result = step()
         rows = result["rows_copied"]
-        policy = table.policy()
+        policy = _rotation_policy(table, deadline)
         candidate = _rotation_file(policy, plan)
         _require(
             result["file_id"] == plan["expected_file_id"]
@@ -3399,10 +3415,17 @@ def advance(
             if state["phase"] != "cancelling":
                 if "rows" in state:
                     _require_rotation_file(
-                        table, plan, state, operator_secret, cancel=True
+                        table,
+                        plan,
+                        state,
+                        operator_secret,
+                        cancel=True,
+                        deadline=deadline,
                     )
                 else:
-                    candidate = _unacknowledged_successor(table, plan)
+                    candidate = _unacknowledged_successor(
+                        table, plan, deadline=deadline
+                    )
                     if candidate is not None:
                         state = dict(state, file_id=candidate)
                 state = save(dict(state, phase="cancelling"))
@@ -3449,6 +3472,7 @@ def advance(
                 state,
                 operator_secret,
                 cancel=cancel,
+                deadline=deadline,
                 pin_candidate=pin_candidate,
                 pin_reservation=pin_reservation,
                 resuming=resuming,
