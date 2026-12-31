@@ -461,6 +461,7 @@ pub const silu_product_f16 = nativeProfile("silu_product_f16", "silu_product_f16
 /// Element-wise precision boundaries (`lib/tile` `precision_boundary_f32`).
 pub const precision_boundary_entries = .{
     .clamp = "antfly_clamp_f32",
+    .clamp_narrow_f16 = "antfly_clamp_narrow_f16",
     .widen = "antfly_widen_16bit_f32",
     .nonfinite_f16 = "antfly_mark_nonfinite_f16",
     .split = "antfly_split_bf16_terms_toward_zero",

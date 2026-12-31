@@ -91,6 +91,23 @@ pub const Kernel = struct {
         ctx.noteKernelLaunch();
     }
 
+    /// `launch` then F16 narrowing (round to nearest even), into `output`
+    /// (`count` F16 values).
+    pub fn narrowF16(self: *Kernel, ctx: *context.CudaContext, input: driver.CUdeviceptr, output: driver.CUdeviceptr, count: usize, lower: ?f32, upper: ?f32) !void {
+        if (count > std.math.maxInt(u32)) return error.InvalidTensorShape;
+        if (count == 0) return;
+        try self.prepare(ctx);
+        var src = input;
+        var dst = output;
+        var n: u32 = @intCast(count);
+        var lo = lower orelse -std.math.inf(f32);
+        var hi = upper orelse std.math.inf(f32);
+        var flags: u32 = @as(u32, @intFromBool(lower != null)) | (@as(u32, @intFromBool(upper != null)) << 1);
+        var args = [_]?*anyopaque{ &src, &dst, &n, &lo, &hi, &flags };
+        try ctx.launchKernel(self.program.function(.clamp_narrow_f16), @intCast((count + 255) / 256), 1, 1, 256, 1, 1, 0, ctx.stream, &args, null);
+        ctx.noteKernelLaunch();
+    }
+
     pub fn launch(self: *Kernel, ctx: *context.CudaContext, input: driver.CUdeviceptr, output: driver.CUdeviceptr, count: usize, lower: ?f32, upper: ?f32) !void {
         if (count > std.math.maxInt(u32)) return error.InvalidTensorShape;
         if (count == 0) return;

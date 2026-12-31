@@ -2594,6 +2594,53 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
     }
 }
 
+test "CUDA clipped linear gives the bits of clamp, F16-weight linear, clamp" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // A vision projection shape and a small one; every bound combination.
+    for ([_][3]usize{ .{ 9_882, 768, 768 }, .{ 37, 64, 96 } }) |shape| {
+        const rows = shape[0];
+        const in_dim = shape[1];
+        const out_dim = shape[2];
+        const input = try a.alloc(f32, rows * in_dim);
+        defer a.free(input);
+        for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 211)) - 105)) / 19;
+        const weights = try a.alloc(f16, out_dim * in_dim);
+        defer a.free(weights);
+        for (weights, 0..) |*value, i| value.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) / 64);
+        const x = try cb.fromFloat32Shape(input, &.{ @intCast(rows), @intCast(in_dim) });
+        defer cb.free(x);
+        const w = (try cb.fromConstantBytes(std.mem.sliceAsBytes(weights), .f16, &.{ @intCast(out_dim), @intCast(in_dim) })) orelse return error.SkipZigTest;
+        defer cb.free(w);
+        for ([_]u32{ 0, 1, 2, 3, 4, 8, 12, 15 }) |flags| {
+            const params: ops.ClippedLinearParams = .{ .rows = @intCast(rows), .in_dim = @intCast(in_dim), .out_dim = @intCast(out_dim), .flags = flags, .input_min = -3.5, .input_max = 2.25, .output_min = -1.5, .output_max = 4 };
+            const fused = (try cb.clippedLinear(x, w, params)) orelse {
+                if (compute.cublaslt == null) return error.SkipZigTest;
+                return error.ClippedLinearDeclined;
+            };
+            defer cb.free(fused);
+            const lower_in: ?f32 = if (flags & 1 != 0) params.input_min else null;
+            const upper_in: ?f32 = if (flags & 2 != 0) params.input_max else null;
+            const clamped = if (lower_in != null or upper_in != null) (try cb.clampScalar(x, lower_in, upper_in)).? else x;
+            defer if (clamped != x) cb.free(clamped);
+            const product = try cb.linearNoBias(clamped, w, rows, in_dim, out_dim);
+            defer cb.free(product);
+            const lower_out: ?f32 = if (flags & 4 != 0) params.output_min else null;
+            const upper_out: ?f32 = if (flags & 8 != 0) params.output_max else null;
+            const reference = if (lower_out != null or upper_out != null) (try cb.clampScalar(product, lower_out, upper_out)).? else product;
+            defer if (reference != product) cb.free(reference);
+            const got = try cb.toFloat32(fused, a);
+            defer a.free(got);
+            const want = try cb.toFloat32(reference, a);
+            defer a.free(want);
+            for (want, got) |expected, actual| try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+        }
+    }
+}
+
 test "CUDA RMS norm rows up to 1024 wide match an F64 reference, one warp a row" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;

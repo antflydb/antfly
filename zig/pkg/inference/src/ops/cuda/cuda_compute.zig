@@ -14381,6 +14381,57 @@ fn tryCublasLtF16Linear(
     return true;
 }
 
+/// `clamp(linear(clamp(input)))` on the F16-weight cuBLASLt route that
+/// `linearNoBiasInto` takes for these shapes: the input clamp is folded into
+/// the F32 to F16 activation narrowing (the bits of clamping, then narrowing)
+/// and the output clamp runs once in place on the product, so the clipped
+/// projection costs one staging pass and the GEMM instead of three F32 passes
+/// around it. Every other route, and SiLU outputs, decline to the caller's
+/// clamp, linear, clamp.
+fn clippedLinearOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, p: ops.ClippedLinearParams) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    try p.validate();
+    if (p.flags & 16 != 0) return null;
+    const input = tensorFromCt(input_ct);
+    const weight = tensorFromCt(weight_ct);
+    const rows: usize = p.rows;
+    const in_dim: usize = p.in_dim;
+    const out_dim: usize = p.out_dim;
+    if (input.dtype != .f32 or input.quant_type != null or input.elem_count != rows * in_dim) return null;
+    if (!isF16Weight(weight) or weight.quant_type != null or weight.elem_count != out_dim * in_dim) return null;
+    // Only where `linearNoBiasInto` itself reaches `tryCublasLtF16Linear`.
+    if (rows <= 1 or rows == self.causal_decode_rows or boundaryMixedWeight(self, weight) != null or
+        reducedRowPairProjection(self) or weightBf16MirrorForRows(self, weight, rows) != null or
+        (self.gemma4.projector_precision != .standard and weight.gemma4_projector_weight) or
+        (self.gemma4.e4b_sm89_qualified and in_dim == 2560 and out_dim == 10752)) return null;
+    const staged = try acquireF16ActivationForCublasLt(self, input, rows, in_dim) orelse return null;
+    const blas = &(self.cublaslt orelse return null);
+    var output = try OwnedF32Output.alloc2(self, rows, out_dim, rows * out_dim);
+    defer output.deinit();
+    var plan = blas.preflightUntunedDense(&self.ctx, .{ .precision = .f16, .rows = rows, .in_dim = in_dim, .out_dim = out_dim }, .{ .dst = output.buffer, .input = staged, .weight = weight.buffer, .workspace = cublasLtWorkspace(self) }) catch |err| switch (err) {
+        error.CublasLtUnsupported => return null,
+        else => return err,
+    };
+    defer plan.deinit();
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    const input_lower: ?f32 = if (p.flags & 1 != 0) p.input_min else null;
+    const input_upper: ?f32 = if (p.flags & 2 != 0) p.input_max else null;
+    if (input_lower != null or input_upper != null) {
+        try self.scalar_clamp_kernel.narrowF16(&self.ctx, input.buffer.ptr, staged.ptr, rows * in_dim, input_lower, input_upper);
+        self.stats.f16_cublaslt_activation_staging_calls += 1;
+    } else try convertF16ActivationForCublasLt(self, input, staged, rows, in_dim);
+    try plan.submit(&self.ctx);
+    self.stats.f16_cublaslt_linear_calls += 1;
+    self.stats.launch_linear += 1;
+    const output_lower: ?f32 = if (p.flags & 4 != 0) p.output_min else null;
+    const output_upper: ?f32 = if (p.flags & 8 != 0) p.output_max else null;
+    if (output_lower != null or output_upper != null) {
+        try self.scalar_clamp_kernel.launch(&self.ctx, output.buffer.ptr, output.buffer.ptr, rows * out_dim, output_lower, output_upper);
+        self.stats.launch_elementwise += 1;
+    }
+    return output.intoTensor();
+}
+
 fn tryCublasLtF16BiasLinear(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: buffer_mod.DeviceBuffer, bias: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) !bool {
     const staged = try acquireF16ActivationForCublasLt(self, input, rows, in_dim) orelse return false;
     const blas = &(self.cublaslt orelse return false);
@@ -37340,6 +37391,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .runAttentionOutputResidual = &runAttentionOutputResidualOp,
     .multiplyScalar = &multiplyScalar,
     .clampScalar = &clampScalar,
+    .clippedLinear = &clippedLinearOp,
     .addScalar = &addScalar,
     .siluMultiply = &siluMultiply,
     .activationMultiply = &activationMultiply,
