@@ -546,6 +546,35 @@ objects with map output enabled. This adds a link pass without recompiling
 the server. Staging checks the executable digest and requires internal
 storage names. See [release symbolication](../RELEASE.md) for lookup.
 
+For a local size investigation, use `-Dserver-analysis-map=true` with
+`-Dstrip=true` in a planned server build. This implies `-Dserver-link-map`
+and requests data sections on Linux. Keep `zig-out/antfly.analysis.map`
+private because it contains local paths and data symbol names. The ordinary
+release map omits those records. Save the binary and the analysis map together
+before switching configurations. From `zig/`, compare existing pairs with
+
+```sh
+python3 tools/analyze_server_size.py zig-out/bin/antfly zig-out/antfly.analysis.map \
+  --before old/antfly old/antfly.analysis.map --top 20
+```
+
+The JSON report verifies the binary digest, groups live linker ranges by
+archive or standalone object, and shows byte deltas relative to the earlier
+pair. Use `--raw` only for original Apple ld or ELF LLD maps whose binary
+you have verified independently. ELF results depend on the input section
+granularity. The report counts matching function names separately from
+identical linked bytes, and compares data ranges of at least 64 bytes.
+For each match spanning units it counts bytes outside the largest unit.
+These figures overlap. Relocations, specialization and inlining can change
+the instructions. The specialization list uses Zig naming patterns and can
+include anonymous functions. Confirm any savings in an actual link.
+
+For a faster check, run `python3 tools/measure_runtime_tables.py` on macOS
+or Linux with the pinned Zig. It compares stripped five-unit programs with
+local and shared Unicode and AAC data, checks equal results and reports
+median paired timings. Build times include cache hits. The maximum compiler
+RSS is for library steps only. The full server is unnecessary for this check.
+
 The following measurements predate compile-time stripping of the server.
 The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)
