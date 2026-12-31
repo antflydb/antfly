@@ -4328,9 +4328,11 @@ fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor,
         if (!try cb.bindCleanupEpoch(epoch)) return error.BackendOperationCleanupUnavailable;
     }
     if (control) |active| try active.check();
-    const mel = try cb.fromFloat32Shape(first.asFloat32(), &mel_shape);
-    defer cb.free(mel);
-    const encoded = try whisper_arch.encoderForwardTensor(cb, allocator, config, mel, batch, frames);
+    const encoded = (if (whisperEncoderPlanned(self)) try plannedWhisperEncoder(self, cb, allocator, config, first.asFloat32(), mel_shape) else null) orelse eager: {
+        const mel = try cb.fromFloat32Shape(first.asFloat32(), &mel_shape);
+        defer cb.free(mel);
+        break :eager try whisper_arch.encoderForwardTensor(cb, allocator, config, mel, batch, frames);
+    };
     defer cb.free(encoded);
     const hidden = try cb.primReshape(encoded, &.{ first.shape[0], std.math.cast(i64, rows) orelse return error.ResourceLimitExceeded, config.d_model });
     errdefer cb.free(hidden);
@@ -8592,6 +8594,37 @@ fn runDeciderReadout(
     decider_mod.trace.mark("readout head");
     result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(rows), @intCast(decider_mod.max_options) }, logits);
     return result;
+}
+
+/// Whether Whisper's encoder runs through a plan on this backend: native,
+/// where the planned forward is no slower than the eager one with identical
+/// outputs (docs/design/inference/plan-execution.md, "Whisper encoder on
+/// native plans"). Metal and CUDA keep the eager encoder until measured.
+fn whisperEncoderPlanned(self: *const ArchSession) bool {
+    return self.backend_type == .native and plan_mod.requested();
+}
+
+/// Whisper's encoder through a plan kept between requests (one per input
+/// shape), its output detached back to `cb`: the forward is ComputeBackend
+/// ops end to end, so any backend can take the plan. Null when the forward
+/// needs an entry plans cannot represent; the caller then runs it on `cb`.
+fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, config: whisper_arch.Config, mel: []const f32, shape: [3]i32) !?ops.CT {
+    const cache = try planCache(self);
+    const Forward = struct {
+        allocator: std.mem.Allocator,
+        config: whisper_arch.Config,
+        mel: []const f32,
+        shape: [3]i32,
+
+        pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
+            const features = try backend.fromFloat32Shape(f.mel, &f.shape);
+            defer backend.free(features);
+            return whisper_arch.encoderForwardTensor(backend, f.allocator, f.config, features, @intCast(f.shape[0]), @intCast(f.shape[2]));
+        }
+    };
+    const key = plan_mod.key("whisper-encoder", &[_]usize{ @intCast(shape[0]), @intCast(shape[1]), @intCast(shape[2]) });
+    const forward = Forward{ .allocator = allocator, .config = config, .mel = mel, .shape = shape };
+    return plan_mod.runDetached(allocator, cb.*, cache, key, .fallback, Forward, forward);
 }
 
 /// A Decider decoder forward through a plan kept between requests
