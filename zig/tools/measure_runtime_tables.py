@@ -60,7 +60,7 @@ def build(mode, shared):
     if result.returncode:
         sys.exit(result.stdout)
     elapsed = time.monotonic() - start
-    peaks = re.findall(r"compile lib table-.*?MaxRSS:([0-9]+)M", result.stdout)
+    peaks = re.findall(r"compile lib table-.*?success .*?MaxRSS:([0-9]+)M", result.stdout)
     peak = max(map(int, peaks)) if peaks else "cached"
     dest = ROOT / ".zig-cache" / f"table-probe-{mode}-{name}"
     shutil.copy2(ROOT / "zig-out/bin/table-probe", dest)

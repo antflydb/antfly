@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Private to native units built together by the same Zig compiler.
-//! Export an aligned pointer because Zig slices and u21 are not C ABI types.
+//! Export the array storage directly. Zig slices and u21 are not C ABI types.
 //! Fixed lengths keep the consumer from evaluating the generated arrays in
 //! Debug. The owner checks each length against the actual initializer.
 pub const native: ?type = switch (@import("builtin").os.tag) {
@@ -49,12 +49,14 @@ pub const Table = enum {
     }
 
     pub inline fn get(comptime self: Table, comptime T: type) *const [self.count()]T {
-        const address = @extern(*const *align(@alignOf(T)) const anyopaque, .{ .name = self.symbol(), .visibility = .hidden });
-        return @ptrCast(address.*);
+        const address = @extern(*align(@alignOf(T)) const [self.count() * @sizeOf(T)]u8, .{ .name = self.symbol(), .visibility = .hidden });
+        return @ptrCast(address);
     }
 
     pub fn provide(comptime self: Table, comptime array: anytype) void {
         if (array.len != self.count()) @compileError("update runtime table length for " ++ @tagName(self));
-        @export(&@as(*const anyopaque, array), .{ .name = self.symbol(), .visibility = .hidden });
+        const Array = @TypeOf(array.*);
+        const bytes: *align(@alignOf(Array)) const [@sizeOf(Array)]u8 = @ptrCast(array);
+        @export(bytes, .{ .name = self.symbol(), .visibility = .hidden });
     }
 };
