@@ -1254,10 +1254,6 @@ class HybridProofPolicy(unittest.TestCase):
             ],
             # Out-of-line fixtures also run through the scanner.
             meta + "storage/apply_store.zig": [("testSchemaRootAdoption", "root")],
-            meta + "schema_validation/ledger.zig": [
-                ("adoptionRequest", ")"),
-                ("nativeAdoptionRequestForHeader", ")"),
-            ],
             lifecycle + "restore_terminal.zig": [
                 ("testTerminalReopen", "replacement"),
                 ("testTerminalReopen", "last"),
@@ -1443,7 +1439,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("signPhysical", "proof", 2, 1),
                 ("signOrderedDelivery", "proof", 2, 1),
                 ("signRaftAudit", ")", 2, 1),
-                ("signedHistoricalReceipt", ")", 2, 1),
+                ("receiptComponent", ")", 2, 1),
                 ("fencedAck", ")", 2, 1),
             ],
             meta + "replication_initialization_attestation.zig": [
@@ -1461,6 +1457,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("signQuePaxa", "proof", 2, 1),
             ],
             meta + "schema_validation/ledger.zig": [
+                ("resign", "proof", 2, 1),
                 ("bootstrapRequest", "CertifiedPreparation", 4, 1),
                 ("bootstrapRequest", "SignedPreparation", 7, 2),
                 ("parentRequest", "SignedSnapshotParent", 6, 1),
@@ -1540,12 +1537,15 @@ class HybridProofPolicy(unittest.TestCase):
                 ("testSchemaValidationProof", "SignedSnapshotParent", 6, 1),
                 ("resignSchemaReceipt", "proof", 2, 1),
                 ("testSchemaValidationProof", "proof", 2, 6),
-                ("testNativeClaimDelivery", "proof", 2, 7),
+                ("signClaimFixture", "proof", 2, 1),
+                ("signClosureFixture", "proof", 2, 1),
+                ("signConsumptionFixture", "proof", 2, 1),
+                ("seedClaimFixtureAck", "proof", 2, 1),
+                ("testNativeClaimDelivery", "proof", 2, 4),
                 ("testIndexClaimActivation", "proof", 2, 1),
-                ("testSourceCatalog", "proof", 2, 2),
-                ("testRaftSourceAcceptance", "proof", 2, 6),
-                ("testNativeAcceptance", "proof", 2, 14),
-                ("testDurableSourceCompletion", "proof", 2, 4),
+                ("testSourceCatalog", "proof", 2, 1),
+                ("testRaftSourceAcceptance", "proof", 2, 2),
+                ("testDurableSourceCompletion", "proof", 2, 3),
                 ("testNativeCancellationWitness", "proof", 2, 1),
                 ("testNativeCancellationWitness", "cleanup_proof", 2, 1),
                 ("testNativeCancellationWitness", "current", 2, 1),
@@ -1740,6 +1740,7 @@ class HybridProofPolicy(unittest.TestCase):
                     # Includes nativeReporterTestKey, gated by builtin.is_test.
                     "antfly/src/metadata/storage/apply_store.zig": 12,
                     "antfly/src/metadata/schema_validation/attestation.zig": 1,
+                    "antfly/src/metadata/schema_validation/ledger.zig": 1,
                     "antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig": 2,
                     "antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig": 1,
                     "antfly/src/metadata/sql/relation_lifecycle/target_images.zig": 1,
@@ -1768,7 +1769,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("metadata/query_population_job.zig", "testLostNative"),
                 (
                     "metadata/relational_index/publication.zig",
-                    "signedHistoricalReceipt",
+                    "receiptComponent",
                 ),
                 ("metadata/relational_index/publication.zig", "fencedAck"),
                 ("metadata/schema_validation/attestation.zig", "root"),
@@ -1887,7 +1888,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ),
                 (
                     "storage/db/relational/schema_change/schema_root_contract.zig",
-                    "decodeFrame",
+                    "decode",
                     "pq_codec",
                 ),
                 (
@@ -2041,10 +2042,17 @@ class HybridProofPolicy(unittest.TestCase):
             signer.index("pq.sign(&digest,image_context)"),
             signer.index("root.sign(&commitment(digest,&encoded))"),
         )
-        frame = function_flow(wire, "decodeFrame")
+        frame = function_flow(wire, "decode")
+        self.assertNotIn("decodeHistorical", wire)
+        self.assertNotIn("historical_magic", wire)
+        self.assertNotIn("qualified-root-image/v1", wire)
+        self.assertIn(
+            "elsereturnerror.InvalidSchemaValidationJob",
+            function_flow(wire, "signatureDigest"),
+        )
         for operation in (
             "verifySignature(public_key,&commitment(",
-            "codec.verify(verifier,&digest,image_context,raw)",
+            "codec.verify(public,&digest,image_context,raw)",
         ):
             self.assertLess(
                 frame.index(operation),
@@ -2058,12 +2066,30 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn(
             "tryresult.signQualified(opened.root,&pq)", function_flow(producer, "seal")
         )
-        self.assertNotIn("decodeHistorical", function_flow(producer, "load"))
-        metadata = ROOT / "antfly/src/metadata"
-        live = function_flow(
-            (metadata / "storage/apply_store.zig").read_text(),
-            "verifySchemaValidationObservationTxnMode",
+        self.assertNotIn("decodeHistorical", producer)
+        self.assertIn(
+            "tryEvidence.decode(opened.alloc,previous,opened.root.public_key,&trypq.verifier());",
+            function_flow(producer, "seal"),
         )
+        metadata = ROOT / "antfly/src/metadata"
+        apply = (metadata / "storage/apply_store.zig").read_text()
+        owner = apply.split("const SchemaValidationOwnerReadContext = struct {", 1)[1]
+        permission = function_flow(owner, "authorize")
+        self.assertLess(
+            permission.index("schema_validation.readRetainedPreparation("),
+            permission.index("if(self.witness)"),
+        )
+        preparation = function_flow(
+            (metadata / "schema_validation/ledger.zig").read_text(),
+            "readRetainedPreparation",
+        )
+        self.assertLess(
+            preparation.index("preparation.verifyFor("),
+            preparation.index("verifyPointCountersignature("),
+        )
+        live = function_flow(apply, "verifySchemaValidationObservationTxnMode")
+        self.assertNotIn("mode!=.retained", live)
+        self.assertNotIn("evidence.schema_validation_mldsa87!=null", live)
         self.assertLess(
             live.index("constpublic=tryself.requireRootCountersignatureTxn("),
             live.index("image.verifyCountersignature(public)"),
@@ -2072,12 +2098,12 @@ class HybridProofPolicy(unittest.TestCase):
             (metadata / "schema_validation/retained.zig").read_text(), "verifyReceipt"
         )
         self.assertIn(
-            "(image.image_mldsa87==null)!=(receipt.schema_validation_mldsa87==null)",
+            "if(image.image_mldsa87==nullorimage.value.signing_root!=receipt.proof.identity.root_incarnation)",
             historical,
         )
         self.assertLess(
-            historical.index("hybrid.ReleasedRecord.schemaVerifier("),
-            historical.index("image.verifyCountersignature(public.?)"),
+            historical.index("hybrid.retainedRootVerifier("),
+            historical.index("image.verifyCountersignature(public)"),
         )
 
     def test_local_audits_authenticate_before_parsing(self):
@@ -3969,11 +3995,15 @@ class HybridProofPolicy(unittest.TestCase):
             "constbytes=encodedorelsereturnerror.Forbidden;",
             function_flow(codec, "requiredBytes"),
         )
-        # Old schema rows have their own enrollment and signature checks.
+        # Every retained schema receipt uses the original enrolled verifier.
         retained = (root / "schema_validation/retained.zig").read_text()
         self.assertIn(
-            "constpublic=tryhybrid.ReleasedRecord.schemaVerifier(a,reader,group,receipt);"
-            "if(public==null)returnfalse;receipt.verifyCountersignature(a,public)",
+            "if(receipt.schema_validation_mldsa87==null)returnerror.InvalidCatalogRecord;",
+            function_flow(retained, "verifyReceipt"),
+        )
+        self.assertIn(
+            "constpublic=tryhybrid.retainedRootVerifier(a,reader,group,receipt.proof.identity);"
+            "receipt.verifyCountersignature(a,public)",
             function_flow(retained, "verifyReceipt"),
         )
 
@@ -4014,10 +4044,21 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(store, "checkManagedTableFileTxn"),
         )
 
-        for method in ("verifyManagedLiveFile", "verifyManagedFileRecord"):
-            self.assertIn(
-                "entry.installed.?.verifyEnrollment(", function_flow(store, method)
-            )
+        self.assertIn(
+            "entry.installed.?.verifyEnrollment(",
+            function_flow(store, "verifyManagedLiveFile"),
+        )
+        self.assertIn(
+            "if(entry.installed)|*ack|{"
+            "constpublic=tryhybrid.retainedRootVerifier(a,reader,group,identity);"
+            "tryack.verifyEnrollment(public);tryentry.verifyHybridRotationProofs(a,public);"
+            "}else{_=tryhybrid.retainedEnrollment(a,reader,group,identity);}",
+            function_flow(store, "verifyManagedFileRecord"),
+        )
+        self.assertIn(
+            "self.installedorelsereturnerror.StoreRootEnrollmentChanged;",
+            function_flow(managed, "validateRotation"),
+        )
 
     def test_native_recovery_binding_uses_one_request_across_clock_domains(self):
         src = ROOT / "antfly/src"
@@ -4312,8 +4353,11 @@ class HybridProofPolicy(unittest.TestCase):
                 ("storage/apply_store.zig", "persistRootEnrollmentTxn"),
                 ("storage/apply_store.zig", "validateSnapshotRootEnrollment"),
                 ("storage/apply_store.zig", "exerciseManagedCheckpointArchive"),
+                ("storage/apply_store.zig", "testIndexClaimActivation"),
                 ("storage/apply_store.zig", "expectReturnTargetPreflight"),
                 ("storage/apply_store.zig", "exerciseNativeSettlement"),
+                ("schema_validation/ledger.zig", "enrollPreparation"),
+                ("schema_validation/ledger.zig", "testBootstrapRootRecovery"),
             ],
         )
 
@@ -4469,8 +4513,8 @@ class HybridProofPolicy(unittest.TestCase):
         schema = (root / "schema_validation/retained.zig").read_text()
         for source, name, resolver in (
             (store, "verifyRetainedCohortProofs", ".retainedRootVerifier("),
-            (store, "verifyManagedFileRecord", ".ReleasedRecord.managedFileVerifier("),
-            (schema, "verifyReceipt", ".ReleasedRecord.schemaVerifier("),
+            (store, "verifyManagedFileRecord", ".retainedRootVerifier("),
+            (schema, "verifyReceipt", ".retainedRootVerifier("),
         ):
             flow = function_flow(source, name)
             self.assertIn(resolver, flow)
@@ -4531,15 +4575,10 @@ class HybridProofPolicy(unittest.TestCase):
         publication = (root / "relational_index/publication.zig").read_text()
         point = function_flow(publication, "readRetainedProof")
         self.assertLess(
-            point.index("storedProof("), point.index(".retainedEnrollment(")
+            point.index("storedProof("), point.index(".retainedRootVerifier(")
         )
         self.assertLess(
-            point.index(".retainedEnrollment("),
-            point.index(".ReleasedRecord.indexOwnerVerifier("),
-        )
-        self.assertLess(
-            point.index(".ReleasedRecord.indexOwnerVerifier("),
-            point.index(".requireVerifier("),
+            point.index(".retainedRootVerifier("), point.index(".requireVerifier(")
         )
         self.assertNotIn("pub fn storedProof(alloc:", publication)
         store = (root / "storage/apply_store.zig").read_text()
@@ -4660,36 +4699,24 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertIn("returnenrolledKey(id,raw);", lookup)
 
-        # Every exception has a concrete released record and a closed set
-        # of consumers. A promoted owner must still match its original claim.
-        exceptions = {
-            "indexOwnerVerifier": (
-                "if(!confirmed.matchesClaim(signed.proof.identity))returnerror.InvalidCatalogRecord;",
-                "signed.mldsa87==null",
-            ),
-            "indexDeliveryVerifier": (
-                "constconfirmed=tryretainedEnrollment(a,reader,group,claim);",
-                "encoded==null",
-            ),
-            "schemaVerifier": (
-                "constconfirmed=tryretainedEnrollment(a,reader,group,receipt.proof.identity);",
-                "receipt.schema_validation_mldsa87==null",
-            ),
-            "managedFileVerifier": (
-                "constconfirmed=tryretainedEnrollment(a,reader,group,entry.plan.identity);",
-                "!entry.hasHybridInstallation()and!entry.hasHybridRotationProofs()",
-            ),
-        }
-        for name, (enrollment, condition) in exceptions.items():
+        # A cached identity is useful only for the full owner scan. No
+        # signature or missing verifier may opt into classical recovery.
+        self.assertNotIn("pub const ReleasedRecord", source)
+        owner = function_flow(source, "retainedOwnerVerifier")
+        self.assertIn(")!*constkeys.PqPublicKey{", owner)
+        self.assertIn(
+            "if(!confirmed.matchesClaim(claim))returnerror.InvalidCatalogRecord;"
+            "returnretainedVerifier(reader,group,confirmed);",
+            owner,
+        )
+        for name, field in (
+            ("requireVerifier", "encoded"),
+            ("requireBinding", "binding"),
+        ):
             flow = function_flow(source, name)
-            self.assertTrue(
-                flow.endswith(
-                    f"{{{enrollment}if({condition})returnnull;"
-                    "returntryretainedVerifier(reader,group,confirmed);}"
-                ),
-                flow,
-            )
-        reviewed = set(exceptions) | {"retainedVerifier"}
+            for value in ("trusted", field):
+                self.assertIn(f"{value}orelsereturnerror.InvalidHybridProof;", flow)
+        reviewed = {"retainedVerifier", "retainedOwnerVerifier"}
         direct = []
         for path in root.parent.rglob("*.zig"):
             text = path.read_text()
@@ -4702,32 +4729,20 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertCountEqual(
             direct,
             [
-                ("metadata/hybrid_proof.zig", name, "retainedVerifier")
-                for name in (*exceptions, "retainedRootVerifier")
-            ]
-            + [
+                (
+                    "metadata/hybrid_proof.zig",
+                    "retainedRootVerifier",
+                    "retainedVerifier",
+                ),
+                (
+                    "metadata/hybrid_proof.zig",
+                    "retainedOwnerVerifier",
+                    "retainedVerifier",
+                ),
                 (
                     "metadata/relational_index/publication.zig",
-                    name,
-                    "indexOwnerVerifier",
-                )
-                for name in ("readRetainedProof", "verifyOwned")
-            ]
-            + [
-                (
-                    "metadata/relational_index/delivery_journal.zig",
-                    "requireEnrollment",
-                    "indexDeliveryVerifier",
-                ),
-                (
-                    "metadata/schema_validation/retained.zig",
-                    "verifyReceipt",
-                    "schemaVerifier",
-                ),
-                (
-                    "metadata/storage/apply_store.zig",
-                    "verifyManagedFileRecord",
-                    "managedFileVerifier",
+                    "verifyOwned",
+                    "retainedOwnerVerifier",
                 ),
             ],
         )
@@ -4751,25 +4766,21 @@ class HybridProofPolicy(unittest.TestCase):
             ROOT / "antfly/src/metadata/relational_index/publication.zig"
         ).read_text()
         flow = function_flow(source, "verifyOwned")
-        # Reset only between owners. A new physical root in the same owner's
-        # receipt chain must inherit the previous stage's signature floor.
-        self.assertEqual(flow.count("hybrid_required="), 2)
-        self.assertLess(
-            flow.index("for(prepared.owners,"), flow.index("varhybrid_required=false;")
-        )
-        self.assertLess(
-            flow.index("varhybrid_required=false;"), flow.index("for(owner.receipts,")
-        )
+        # Even the first receipt on the first root must carry the envelope.
+        stored = source.split("pub const StoredProof = struct", 1)[1]
+        decoder = function_flow(stored, "decode")
         self.assertIn(
-            "constsigned=retained.signed;"
-            "if(hybrid_requiredandsigned.mldsa87==null)returnerror.InvalidCatalogRecord;"
-            "hybrid_required=signed.mldsa87!=null;",
-            flow,
+            "if(!std.mem.startsWith(u8,raw,hybrid_magic))returnerror.InvalidCatalogRecord;",
+            decoder,
+        )
+        self.assertLess(
+            decoder.index("hybrid_proof.verify(.index_owner_ack,"),
+            decoder.index("decoded.signed.mldsa87=binding;"),
         )
         self.assertIn(
             "if(cached_enrollment==nullor!cached_enrollment.?.matchesClaim(signed.proof.identity)){"
             "cached_enrollment=tryhybrid_proof.retainedEnrollment(a,txn,group,signed.proof.identity);}"
-            "constverifier=tryhybrid_proof.ReleasedRecord.indexOwnerVerifier(txn,group,cached_enrollment.?,&signed);"
+            "constverifier=tryhybrid_proof.retainedOwnerVerifier(txn,group,cached_enrollment.?,signed.proof.identity);"
             "signed.requireVerifier(verifier)catchreturnerror.InvalidCatalogRecord;",
             flow,
         )
@@ -4783,7 +4794,7 @@ class HybridProofPolicy(unittest.TestCase):
         source = (root / "delivery_journal.zig").read_text()
         check = function_flow(source, "requireEnrollment")
         self.assertIn(
-            "constpublic=tryhybrid_proof.ReleasedRecord.indexDeliveryVerifier(alloc,reader,group,proof.identity,encoded);"
+            "constpublic=tryhybrid_proof.retainedRootVerifier(alloc,reader,group,proof.identity);"
             "hybrid_proof.requireVerifier(encoded,public)catchreturnerror.InvalidCatalogRecord;",
             check,
         )
@@ -4849,30 +4860,55 @@ class HybridProofPolicy(unittest.TestCase):
             .read_text()
             .split("pub const SourceRecord = struct {", 1)[1]
         )
+        head = function_flow(stored, "requireHead")
         self.assertIn(
-            "data.requireTargetPolicy(signed.closure_mldsa87!=null)",
-            function_flow(stored, "requireHead"),
+            "if(signed.closure_mldsa87==null)returnerror.InvalidCatalogRecord;", head
+        )
+        self.assertIn("data.requireTargetPolicy(true)", head)
+        completion = function_flow(stored, "requireCompletionPolicy")
+        self.assertIn(
+            "consumption_mldsa87orelsereturnerror.InvalidCatalogRecord;", completion
+        )
+        self.assertIn(
+            'encoded.len!=@import("../hybrid_proof.zig").encoded_len', completion
         )
         for method in ("encode", "decode"):
             self.assertIn("tryrequireHead(", function_flow(stored, method))
         for method in ("peek", "completed"):
             self.assertIn("tryrequireCompletionPolicy(", function_flow(stored, method))
 
-    def test_standby_only_accepts_exact_replay_of_historical_index_proofs(self):
+    def test_standby_rechecks_original_enrollment_even_for_identical_index_proofs(self):
         source = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
         standby = function_flow(source, "verifyStandbyIndexProofTxn")
-        retry = standby.index(
-            "if(trystagingGet(txn,key))|prior|{if(std.mem.eql(u8,prior,raw))return;}"
+        self.assertNotIn("return;", standby)
+        self.assertIn(
+            "if(!std.mem.startsWith(u8,raw,index_publication.StoredProof.hybrid_magic))"
+            "returnerror.InvalidMetadataHAEffect;",
+            standby,
         )
-        required = standby.index(
-            "if(!hybrid)returnerror.InvalidMetadataHAEffect;", retry
-        )
-        self.assertIn("tryindex_publication.proofKey(", standby[required:])
+        self.assertIn("tryindex_publication.proofKey(", standby)
         self.assertIn(
             "requiredOwnerVerifierTxn(txn,group,retained.signed.proof.identity,.index_publication)",
-            standby[required:],
+            standby,
         )
-        self.assertIn("requireVerifier(public)", standby[required:])
+        self.assertIn("tryretained.signed.requireVerifier(public)", standby)
+        delivery = function_flow(source, "verifyStandbyIndexDeliveryTxn")
+        self.assertNotIn("return;", delivery)
+        self.assertIn(
+            "if(retained.completion!=null)returnerror.InvalidMetadataHAEffect;",
+            delivery,
+        )
+        for witness in ("record.signed.value", "part.target", "completion"):
+            self.assertIn(
+                f"tryself.requireIndexDeliveryVerifierTxn(txn,group,{witness});",
+                delivery,
+            )
+        for body in (
+            standby,
+            delivery,
+            function_flow(source, "requireIndexDeliveryVerifierTxn"),
+        ):
+            self.assertNotIn("requireIndexOwnerRootProofTxn(", body)
 
     def test_initial_fk_journal_pins_the_submitted_hybrid_binding(self):
         root = ROOT / "antfly/src/data"
@@ -5451,7 +5487,6 @@ class HybridProofPolicy(unittest.TestCase):
         }
         replay = {
             "acknowledgedFkVerifierTxn": "acknowledged_fk_retirement",
-            "replayedIndexVerifierTxn": "index_publication",
         }
         reviewed = {"negotiate", "verifierForReplay"}
         observed = []
@@ -5481,15 +5516,10 @@ class HybridProofPolicy(unittest.TestCase):
                     "activation.version,tryenrolledKeyRowTxn(txn,group,enrolled));",
                     function_flow(source, name),
                 )
-        self.assertCountEqual(
-            [
-                owner
-                for owner, method in operations(source, {"replayedIndexVerifierTxn"})
-                if method == "replayedIndexVerifierTxn"
-            ],
-            ["requireIndexDeliveryVerifierTxn"],
-        )
+        self.assertNotIn("replayedIndexVerifierTxn", source)
         for name in (
+            "requireIndexDeliveryVerifierTxn",
+            "verifyStandbyIndexProofTxn",
             "prepareRelationalIndexOwnerAckTxn",
             "nativeIndexAckSigningViewTxn",
             "raftIndexSigningViewModeTxn",

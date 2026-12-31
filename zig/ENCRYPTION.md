@@ -19838,11 +19838,10 @@ The storage client resolves its verifier from the prepared root only
 on completion. For live adoption, metadata checks the image and the
 owner observation against the same enrolled verifier.
 
-An ASRP v1 image can constrain installation lineage when resealing
-after a fresh audit. It cannot complete a new audit. Historical catalog
-verification accepts a released classical image paired with a classical
-observation. A hybrid epoch needs both countersignatures and the
-original enrollment. A mixed pair fails verification.
+Recovery and resealing require ASRP v2 and a countersigned owner
+observation. An image without its ML-DSA-87 signature fails before
+installation. The ASRP v1 image and classical schema and index receipts
+predate the current design but never shipped in a release.
 
 The inventory detects new direct calls for review. It does not certify
 a proof family's signing or historical recovery policy.
@@ -19868,9 +19867,8 @@ Upgrade data owners before activating the policy. Preparation, native
 observation, Raft observation, snapshot parent and bootstrap use separate
 signature contexts. Bootstrap authenticates the enclosed preparation and
 the outer certificate. Every new receipt requires both signatures and an
-enrolled ML-DSA-87 verifier. Rechecking an accepted classical observation at install
-or publish still checks live owner authority. A retained countersignature
-must verify if present. A snapshot carrying hybrid evidence requires
+enrolled ML-DSA-87 verifier. Installation and publication also check
+live owner authority. A snapshot carrying schema receipts requires
 decoder 380 or later, and a retained fenced plan requires 381.
 
 The [packaged schema test](e2e/antfly/test_pgwire_replication.py) on
@@ -19883,10 +19881,10 @@ metadata import requires separate qualification.
 
 A live [proof policy](pkg/antfly/src/metadata/hybrid_proof.zig) requires
 an activated decoder, a prepared reporter and the enrolled ML-DSA-87
-verifier. Admission cannot select a classical floor. Before activation,
-only the replay of a committed index delivery and the observation of an
-already acknowledged foreign key retirement can use the corresponding
-released owner decisions. A historical decision grants no signing rights.
+verifier. Admission cannot select a classical floor. Only observation
+of an already acknowledged foreign key retirement can use the released
+owner decision before activation. A historical decision grants no
+signing rights.
 
 The shared historical verifier resolves the original store ID and root incarnation for schema receipts,
 managed replica cohorts and managed file installation and rotation records.
@@ -19897,14 +19895,16 @@ The [owner acknowledgment test](pkg/antfly/src/metadata/storage/apply_store.zig)
 verified status and replay after cold reopen, then removed the original
 ML-DSA verifier on Raft or the enrollment on the native path. Both status
 and replay rejected the incomplete records.
-A retained classical receipt still needs its original enrollment. For
-hybrid evidence, the public ML-DSA-87 key must also match the enrolled
-fingerprint. Live admission separately checks the current reporter.
-New retained readers call `retainedRootVerifier`, which always returns
-a key on success. The four `ReleasedRecord` readers isolate the older
-index owner, index delivery, schema and managed file layouts. They
-inspect the stored evidence after the corresponding lineage checks.
-A missing or changed verifier for a countersigned record fails recovery.
+The original public ML-DSA-87 key must match the enrolled fingerprint
+even after key rotation or reporter replacement. Point reads use
+`retainedRootVerifier`. An index recovery scan uses `retainedOwnerVerifier`
+to check the claimed root against the enrollment cached in that transaction.
+Live admission separately checks the current reporter.
+
+An uninstalled managed file reservation records a plan and its original
+enrollment. It cannot carry rotation history or serve as installation
+evidence. Once installed, the file requires a countersigned receipt and
+the matching verifier for every rotation in its history.
 
 For managed tables, a file offer, reservation work list or checkpoint
 rollout depends on the entire signed cohort. Verify each member against
@@ -19931,7 +19931,7 @@ two public records from a checkpoint copy and used the independent
 archive below to reconstruct the original checkpoint before import.
 
 [Checkpoint verification](pkg/antfly/src/metadata/schema_validation/retained.zig)
-checks each retained classical or hybrid preparation, observation, historical proof,
+checks both signatures on every preparation, observation, historical proof,
 parent and root epoch against the public enrollment of the original
 signing store and root incarnation. This includes completed jobs. Keep
 that enrollment and its public verifier for as long as recovery depends
@@ -19943,15 +19943,12 @@ It cannot be removed or replaced by another identity.
 
 Snapshot installation checks the staged ledger before committing its
 watermark. Both snapshots and HA checkpoints enforce the decoder
-required by the records they contain. Classical evidence accepted before
-activation remains readable. A hybrid schema receipt uses a separate
+required by the records they contain. A schema receipt uses a separate
 Ed25519 signing domain that commits to the presence of ML-DSA-87.
-ML-DSA-87 covers the resulting physical proof. Removing the
-countersignature changes the message checked by the classical verifier.
-The bootstrap certificate and its enclosed preparation each bind their
-own mode. This replaces the earlier PR-only hybrid schema encoding.
-Recovery still requires the authenticated historical checkpoint and
-original public enrollment.
+ML-DSA-87 covers the resulting physical proof. The bootstrap certificate
+and its enclosed preparation each require both signatures. Recovery
+requires the authenticated historical checkpoint and original public
+enrollment.
 
 #### Archiving public verifiers for a metadata standby checkpoint
 
@@ -20114,8 +20111,8 @@ The [schema ledger replacement test](pkg/antfly/src/metadata/schema_validation/l
 archives a hybrid ready acknowledgment, adopts two replacement physical
 images and cold-opens the ledger. The checkpoint decoder verifies the
 historical acknowledgment against the original signing root. It rejects
-a changed countersignature or a missing original verifier while continuing
-to read a separate classical receipt with its own enrollment. This uses
+a changed countersignature, a missing original verifier or an archived
+receipt that carries only the classical component. This uses
 a ledger fixture. Replacing the schema owner during pending validation
 in a packaged cluster remains a separate drill.
 
@@ -20586,8 +20583,8 @@ enrolled key fingerprint and the digest of the canonical receipt and
 witnesses. Keep the full proof with the metadata. Recovery grants carry
 only the fingerprint and evidence digest and check the resulting commitment
 against the accepted owner state. A missing or mismatched signing key
-blocks the acknowledgment. Earlier receipts remain readable under the
-historical policy.
+blocks the acknowledgment. Recovery requires the AIPQ envelope even
+when the inner AIPR or AIVP component is independently well formed.
 
 The [hybrid proof module](pkg/antfly/src/metadata/hybrid_proof.zig)
 also handles target claims, source delivery closures and [source consumption
@@ -20608,11 +20605,11 @@ batch. This transient response cannot authorize publication or consumption.
 The durable steps use separate proofs.
 A source owner signs the consumed prefix from its committed journal.
 Metadata checks the signature and current owner before accepting the
-next batch or completing the source. If enrollment activates after a
-classical delivery, a new completion still requires the countersignature.
-Standby replay preserves previously accepted bytes and checks a new
-completion independently. Recovery verifies retained hybrid proofs
-against the enrolled key and preserves historical classical receipts.
+next batch or completing the source. Recovery and standby replay check
+the closure, every target and any completion against their original
+enrollments. Even an identical replay requires the enrolled verifiers.
+Completing a delivery preserves the accepted closure bytes and adds a
+separately countersigned completion.
 The [architecture checks](../scripts/ci/test_zig_scratch_policy.py)
 inventory direct delivery and completion command constructors and require
 the same serialized bytes to pass live validation before standalone apply
@@ -20620,9 +20617,9 @@ or cluster proposal. They also trace the validation request through the
 storage client and owner. Dynamic command construction and runtime
 behavior need separate review.
 
-The stripped Debug publication suite covers native and Raft receipts,
-activation between delivery and completion, tampering, cross-domain
-substitution, standby replay and recovery.
+The publication suite covers native and Raft receipts, missing
+countersignatures, tampering, cross-domain substitution, standby replay
+and recovery.
 
 Stripped Debug CLI `efdef9185a8a` passed both encrypted
 [index source drills](e2e/antfly/test_index_source_proof.py) on local

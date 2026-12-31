@@ -8622,8 +8622,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try resignSchemaReceipt(&destination, root, &pq);
         const request: schema_validation.roots.Request = .{ .lookup = .fromHead(update.head), .ordinal = owner.ordinal, .revision = update.head.revision, .owner_digest = try schema_validation.parent.ownerDigest(update.owner, update.head), .expected_epoch = 0, .lineage = .{ .retained_parent = try parent_request.id() }, .proposal = .{ .audited = .{ .destination = image, .observation = destination } } };
         const retained = @import("../schema_validation/retained.zig");
-        // Repair the classical signature after each change. A valid signed
-        // observation cannot substitute for the image's own countersignature.
+        // A valid observation cannot substitute for the image's own
+        // countersignature, even when the classical signature is reissued.
         for ([_]bool{ false, true }) |strip| {
             var candidate = request;
             const changed = &candidate.proposal.audited.destination;
@@ -8632,9 +8632,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             } else {
                 const first = &changed.image_mldsa87.?[0];
                 first.* = if (first.* == '0') '1' else '0';
+                changed.signature = try root.sign(&try changed.signatureDigest());
             }
-            changed.signature = try root.sign(&try changed.signatureDigest());
-            try std.testing.expectError(error.IndexOwnerReceiptChanged, schema_validation.prepareRootAdoption(txn, candidate, context));
+            const denied = if (strip) error.InvalidSchemaValidationJob else error.IndexOwnerReceiptChanged;
+            try std.testing.expectError(denied, schema_validation.prepareRootAdoption(txn, candidate, context));
             const invalid = try schema_validation.roots.EpochRecord.init(.{ .request = candidate, .source_owner = update.owner });
             try std.testing.expectError(error.InvalidCatalogRecord, retained.verifyRecord(store.alloc, txn, head.metadata_group_id, .root_epoch, invalid.slice()));
         }
@@ -9003,11 +9004,19 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             };
             const permission_owner: @import("../schema_validation/publication.zig").Owner = .{ .ordinal = 0, .binding = permission_binding, .physical_root_incarnation = 17 };
             try permission_owner.validate(head);
-            const retained = try attestation.SignedPreparation.sign(.{ .binding = permission_binding, .physical_root_incarnation = 17, .position = cut }, proof.identity, proof.reporter_incarnation, proof.authority, proof.root_generation, null, root);
+            const component = try attestation.SignedPreparation.sign(.{ .binding = permission_binding, .physical_root_incarnation = 17, .position = cut }, proof.identity, proof.reporter_incarnation, proof.authority, proof.root_generation, null, root);
             const preparation_key: schema_validation.Key = .{ .group = group, .table = head.table_id, .id = head.id, .kind = .preparation };
-            const encoded_preparation = try schema_validation.PreparationRecord.init(retained);
-            try txn.put(try preparation_key.encode(&key_buf), encoded_preparation.slice());
             const authority = ApplyStore.SchemaValidationOwnerReadContext{ .store = store, .group = group };
+            var hybrid = component;
+            try hybrid.countersign(root, &pq);
+            const incomplete = try schema_validation.PreparationRecord.init(component);
+            try txn.put(try preparation_key.encode(&key_buf), incomplete.slice());
+            try std.testing.expectError(error.InvalidCatalogRecord, authority.authorize(&txn, head, permission_owner, .begin));
+            var fresh_authority = authority;
+            fresh_authority.witness = .{ .preparation = hybrid };
+            try std.testing.expectError(error.InvalidCatalogRecord, fresh_authority.authorize(&txn, head, permission_owner, .begin));
+            const encoded_preparation = try schema_validation.PreparationRecord.init(hybrid);
+            try txn.put(try preparation_key.encode(&key_buf), encoded_preparation.slice());
             try authority.authorize(&txn, head, permission_owner, .begin);
             {
                 // Before a local begin exists, the current reporter can supply
@@ -9017,7 +9026,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 restarted.reporter_incarnation += 1;
                 _ = try store.updateListingStoreTxn(&txn, group, current.store_id, restarted);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, authority.authorize(&txn, head, permission_owner, .begin));
-                var fresh = try attestation.SignedPreparation.sign(retained.value, proof.identity, restarted.reporter_incarnation, proof.authority, proof.root_generation, null, root);
+                var fresh = try attestation.SignedPreparation.sign(component.value, proof.identity, restarted.reporter_incarnation, proof.authority, proof.root_generation, null, root);
                 try fresh.countersign(root, &pq);
                 var resumed: ApplyStore.SchemaValidationOwnerReadContext = .{ .store = store, .group = group, .witness = .{ .preparation = fresh } };
                 try resumed.authorize(&txn, head, permission_owner, .begin);
@@ -9106,7 +9115,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try lifecycle.release(&txn, group, head.table_id, prior_lock);
                 try lifecycle.acquire(&txn, group, head.table_id, .{ .kind = .schema_validation, .id = head.id });
                 const writer_context: ApplyStore.SchemaValidationContext = .{ .store = store, .group = group };
-                var destination = retained;
+                var destination = component;
                 destination.value.physical_root_incarnation = 97;
                 try resignSchemaReceipt(&destination, root, &pq);
                 const request: schema_validation.roots.Request = .{
@@ -9209,26 +9218,23 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 var activation: topology_protocol.Activation = .{ .version = ProofPolicy.schema_validation.version() - 1, .incarnation = proof.identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
                 const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
                 try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
-                var hybrid = retained;
-                try hybrid.countersign(root, &pq);
-                var fresh = authority;
-                fresh.witness = .{ .preparation = hybrid };
+                var fresh = fresh_authority;
                 try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, fresh.authorize(&txn, head, permission_owner, .begin));
                 activation.version = ProofPolicy.schema_validation.version();
                 try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
-                // A retained classical preparation remains valid, but cannot
-                // be presented again as a fresh witness after activation.
+                // Activation cannot make a single-signature preparation
+                // sufficient for a new witness or a retained record.
                 try authority.authorize(&txn, head, permission_owner, .begin);
                 try fresh.authorize(&txn, head, permission_owner, .begin);
-                fresh.witness = .{ .preparation = retained };
+                fresh.witness = .{ .preparation = component };
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, fresh.authorize(&txn, head, permission_owner, .begin));
-                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationPreparationTxn(&txn, group, permission_binding, 17, retained, null));
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationPreparationTxn(&txn, group, permission_binding, 17, component, null));
                 try store.verifySchemaValidationPreparationTxn(&txn, group, permission_binding, 17, hybrid, null);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, historical_observation, null));
                 var observation = signed;
                 _ = try store.verifySchemaValidationObservationTxn(&txn, group, binding, observation, null);
                 const context: ApplyStore.SchemaValidationContext = .{ .store = store, .group = group };
-                _ = try context.recheckStage(&txn, binding, historical_observation, null);
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, context.recheckStage(&txn, binding, historical_observation, null));
                 _ = try context.recheckStage(&txn, binding, observation, null);
                 const Archive = struct {
                     const Reader = struct {
@@ -9264,13 +9270,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         try std.testing.expectError(error.InvalidCatalogRecord, result);
                     }
                 };
-                try Archive.check(a, &txn, group, .preparation, retained, true);
+                try Archive.check(a, &txn, group, .preparation, component, false);
                 try Archive.check(a, &txn, group, .preparation, hybrid, true);
                 var stripped = hybrid;
                 stripped.schema_validation_mldsa87 = null;
                 try Archive.check(a, &txn, group, .preparation, stripped, false);
                 var damaged: Archive.Reader = .{ .base = &txn, .verifier = null };
-                try Archive.check(a, &damaged, group, .preparation, retained, true);
                 try Archive.check(a, &damaged, group, .preparation, hybrid, false);
                 const wrong_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(15))).public_key.toBytes();
                 damaged.verifier = &wrong_public;
@@ -9281,10 +9286,9 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 damaged.verifier = &public;
                 damaged.enrollment = try std.json.Stringify.valueAlloc(a, successor, .{});
                 try Archive.check(a, &damaged, group, .preparation, hybrid, false);
-                try Archive.check(a, &damaged, group, .preparation, retained, false);
-                try Archive.check(a, &damaged, group, .proof, historical_observation, false);
+                try Archive.check(a, &damaged, group, .proof, observation, false);
                 damaged.missing = true;
-                try Archive.check(a, &damaged, group, .preparation, retained, false);
+                try Archive.check(a, &damaged, group, .preparation, hybrid, false);
                 try Archive.check(a, &damaged, group, .proof, observation, false);
                 // A standby and a voter must both retain the classical root
                 // across promotion. A new incarnation cannot replace it.
@@ -9309,7 +9313,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 replacement.proof = try replacement.proof.sign(root, try replacement.evidenceDigest());
                 try replacement.countersign(root, &pq);
                 try Archive.check(a, &txn, group, .preparation, replacement, true);
-                try Archive.check(a, &txn, group, .proof, historical_observation, true);
+                try Archive.check(a, &txn, group, .proof, historical_observation, false);
                 try Archive.check(a, &txn, group, .proof, observation, true);
                 var history: schema_validation.roots.HistoricalProof = .{ .epoch = 0, .first_saved_epoch = 1, .signed = observation };
                 try Archive.check(a, &txn, group, .proof_history, history, true);
@@ -9321,8 +9325,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try Archive.check(a, &txn, group, .proof_history, history, false);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, context.recheckStage(&txn, binding, observation, null));
                 if (historical_parent) |source| {
-                    // Both the ready ACK and its replacement root predate
-                    // activation. The live reporter is still mandatory.
+                    // Durable signatures cannot replace the live reporter
+                    // required for a new installation decision.
                     const recorded = try schema_validation.readHead(&txn, .fromHead(head));
                     const accepted = try schema_validation.readOwner(&txn, recorded, permission_owner.ordinal);
                     try schema_validation.requireCurrentStageAuthority(&txn, recorded, accepted, .ready, context);
@@ -9437,6 +9441,42 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     }
 
+    fn claimFixtureSigner(root: StoreRootSigning.State) !StoreRootSigning.PqIdentity {
+        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+        return .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+    }
+
+    fn signClaimFixture(a: std.mem.Allocator, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity, claim: *index_publication.SignedClaimDelivery) !void {
+        claim.claim_mldsa87 = null;
+        claim.proof = try claim.proof.sign(root, try claim.outcome.deliveryDigest());
+        try claim.countersign(a, pq);
+    }
+
+    fn signClosureFixture(a: std.mem.Allocator, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity, closure: *@import("../relational_index/source_delivery.zig").Signed) !void {
+        const digest = try closure.data.digest();
+        closure.proof = try closure.proof.sign(root, digest);
+        closure.closure_mldsa87 = try @import("../hybrid_proof.zig").signAlloc(.index_source_closure, a, pq, closure.proof, digest, digest);
+    }
+
+    fn signConsumptionFixture(a: std.mem.Allocator, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity, consumed: *index_delivery.Consumed) !void {
+        consumed.consumption_mldsa87 = null;
+        consumed.proof = try consumed.proof.sign(root, try consumed.digest());
+        try consumed.countersign(a, pq);
+    }
+
+    fn seedClaimFixtureAck(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity, proof: index_publication.RootProof, owner: *index_progress.OwnerState, receipt: index_progress.Receipt) !void {
+        const physical = receipt.owner;
+        var ack: index_publication.Ack = .{
+            .table_id = physical.namespace.table_id,
+            .expected_revision = 1,
+            .signed = .{ .receipt = receipt, .proof = try proof.sign(root, try receipt.digest()) },
+        };
+        try ack.countersign(a, pq);
+        owner.attestations[@backingInt(receipt.action)] = try ack.signed.commitment();
+        var buf: [192]u8 = undefined;
+        try txn.put(try index_publication.proofKey(&buf, group, ack.table_id, physical.ordinal, receipt.action), (try ack.storedProof()).slice());
+    }
+
     fn testNativeClaimDelivery(store: *ApplyStore, group: u64, head: index_progress.Head, owner: index_progress.OwnerState, current: metadata.StoreRecord, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, proof: index_publication.RootProof) !void {
         const local = @import("antfly_local_sources");
         const control = local.storage_db_relational_index_owner_control;
@@ -9476,7 +9516,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         };
         const command: control.ClaimCommand = .{ .binding = binding, .claims = &.{.{ .tuple = "logical-tuple", .parent_table = dispatch.value.table_name, .parent_key = "row", .schema_version = 2 }} };
         const outcome: control.ClaimOutcome = .{ .binding = binding, .claims_digest = try command.digest(), .position = .{ .namespace = binding.fence.namespace, .sequence = 7 }, .duplicate = false, .claims_added = 1 };
-        const signed: index_publication.SignedClaimDelivery = .{ .outcome = try control.DeliveredClaims.fromNative(outcome), .proof = try proof.sign(root, try outcome.deliveryDigest()) };
+        var signed: index_publication.SignedClaimDelivery = .{ .outcome = try control.DeliveredClaims.fromNative(outcome), .proof = try proof.sign(root, try outcome.deliveryDigest()) };
         const Source = local.storage_db_relational_index_owner_job.private_claims.SourceStream;
         var source = try Source.PreparedSource.init(store.alloc, binding, .{ .table_name = dispatch.value.table_name, .generation = @splat(1), .schema_version = 2, .tuple_fingerprint = @splat(2), .nulls_not_distinct = false }, @splat(9), .building, &.{.{ .key = "row", .tuple = "logical-tuple" }});
         defer source.deinit();
@@ -9487,7 +9527,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const body = try store.alloc.dupe(u8, source.payload);
         var source_read: control.SourceRead = .{ .binding = binding, .batch = try Source.OwnedBatch.takePayload(store.alloc, binding, try Source.Header.decode(&source_header, binding, 1), body) };
         defer source_read.deinit();
-        const signed_source: index_publication.SignedSourceBatch = .{ .binding = binding, .header = source_read.batch.?.header, .proof = try proof.sign(root, try source_read.digest()) };
+        var signed_source: index_publication.SignedSourceBatch = .{ .binding = binding, .header = source_read.batch.?.header, .proof = try proof.sign(root, try source_read.digest()) };
         try signed_source.verifyFor(&source_read);
         var wrong_source = signed_source;
         wrong_source.proof = signed.proof;
@@ -9506,8 +9546,19 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         defer subset.deinit();
         var closed = try complete.prepare(store.alloc, &source_read, &subset, .{ .ordinal = 1, .batch_digest = source_read.batch.?.header.digest(), .targets = .{ .items = &.{.{ .index = 0, .signed = signed }} } }, .{});
         defer closed.deinit();
-        const closed_signed: complete.Signed = .{ .data = closed.data, .proof = try proof.sign(root, try closed.data.digest()) };
+        var closed_signed: complete.Signed = .{ .data = closed.data, .proof = try proof.sign(root, try closed.data.digest()) };
         try testIndexClaimActivation(store, group, reserved.head, reserved.owner, current, root, closed_signed, signed_source, &source_read);
+        var fixture_region = std.heap.ArenaAllocator.init(store.alloc);
+        defer fixture_region.deinit();
+        const fixture_alloc = fixture_region.allocator();
+        const pq = try claimFixtureSigner(root);
+        try signed.countersign(fixture_alloc, &pq);
+        const source_digest = try source_read.digest();
+        signed_source.source_mldsa87 = try @import("../hybrid_proof.zig").signAlloc(.index_source_batch, fixture_alloc, &pq, signed_source.proof, source_digest, source_digest);
+        var signed_part = closed.data.parts.items[0];
+        signed_part.target = signed;
+        closed_signed.data.parts.items = &.{signed_part};
+        try signClosureFixture(fixture_alloc, root, &pq, &closed_signed);
         const Fault = enum { none, signature, claims, binding, candidate, canceled, active_job, lifecycle, range, reporter, root_identity, root_generation, reader_role, reader_unknown, source_mode, source_namespace, source_cut, source_unknown, native_binding };
         inline for (std.meta.tags(Fault)) |fault| {
             var txn = try store.store.beginWriteTxn();
@@ -9527,13 +9578,13 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     changed_command.binding.owner_digest[0] ^= 1;
                     changed.outcome.binding = changed_command.binding;
                     changed.outcome.claims_digest = try changed_command.digest();
-                    changed.proof = try changed.proof.sign(root, try changed.outcome.deliveryDigest());
+                    try signClaimFixture(fixture_alloc, root, &pq, &changed);
                 },
                 .candidate => {
                     changed_command.binding.integrity_candidate[0] ^= 1;
                     changed.outcome.binding = changed_command.binding;
                     changed.outcome.claims_digest = try changed_command.digest();
-                    changed.proof = try changed.proof.sign(root, try changed.outcome.deliveryDigest());
+                    try signClaimFixture(fixture_alloc, root, &pq, &changed);
                 },
                 .canceled => try txn.put(try index_publication.headKey(&buf, group, head.table_id), &try (try reserved.head.cancel(reserved.head.revision, .requested)).encode()),
                 .active_job => try txn.put(try index_publication.activeKey(&buf, group, head.table_id), &@as([16]u8, @splat(9))),
@@ -9576,7 +9627,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             }
             switch (fault) {
                 .none => {
-                    try std.testing.expectEqual(try closed_signed.proof.commitment(try closed.data.digest()), try store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, closed_signed));
+                    try std.testing.expectEqual(try closed_signed.commitment(), try store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, closed_signed));
                     runtimes[0].source_authority.?.sequence = 10;
                     _ = try store.updateListingStoreTxn(&txn, group, current.store_id, changed_current);
                     try testNativeAcceptance(store, &txn, group, closed_signed, &source_read, &subset, root, proof);
@@ -9587,12 +9638,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     try std.testing.expectEqualDeep(owner.owner, routes.items[0].owner);
                     // Source signatures never replace independent target proof
                     // verification in the accepting metadata transaction.
-                    const parts = @constCast(closed.data.parts.items);
-                    parts[0].target.proof.signature[0] ^= 1;
+                    var invalid = signed_part;
+                    invalid.target.proof.signature[0] ^= 1;
                     var forged = closed_signed;
-                    forged.proof = try proof.sign(root, try closed.data.digest());
+                    forged.data.parts.items = &.{invalid};
+                    try signClosureFixture(fixture_alloc, root, &pq, &forged);
                     try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, forged));
-                    parts[0].target.proof.signature[0] ^= 1;
                 },
                 .signature, .claims, .binding, .candidate => {},
                 .canceled, .active_job, .lifecycle, .range => try std.testing.expectError(error.GenerationPublicationChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, closed_signed)),
@@ -9613,8 +9664,6 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const identity = classical.proof.identity;
         const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
         const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
-        const http = @import("../../api/store_root_enrollment_http.zig");
-        const upgrade = try record_reader.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
         var part = classical.data.parts.items[0];
         try part.target.countersign(a, &pq);
         var hybrid = classical;
@@ -9638,7 +9687,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, source_only.data.requireTargetPolicy(true));
         const wire = try std.json.Stringify.valueAlloc(a, index_delivery.Request{ .signed = hybrid }, .{});
         try std.testing.expectEqual(topology_protocol.index_ack_pq_version, @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(wire));
-        for ([_]bool{ false, true }) |historical| {
+        {
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
             var buf: [192]u8 = undefined;
@@ -9648,32 +9697,35 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var activation: topology_protocol.Activation = .{ .version = topology_protocol.index_ack_pq_version - 1, .incarnation = identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
             const key = try ApplyStore.topologyActivationKeyForGroup(&buf, group);
             try txn.put(key, try std.json.Stringify.valueAlloc(a, activation, .{}));
-            try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, hybrid));
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceBatchTxn(&txn, group, batch, source_read));
-            var legacy = try store.prepareRelationalIndexSourceAcceptanceTxn(&txn, group, .{ .signed = classical });
-            defer legacy.deinit();
-            if (historical) try legacy.stage(&txn, group);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.prepareRelationalIndexSourceAcceptanceTxn(&txn, group, .{ .signed = classical }));
             activation.version = topology_protocol.index_ack_pq_version;
             try txn.put(key, try std.json.Stringify.valueAlloc(a, activation, .{}));
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceBatchTxn(&txn, group, signed_source, source_read));
             try std.testing.expectEqual(try batch.commitment(source_read), try store.verifyRelationalIndexSourceBatchTxn(&txn, group, batch, source_read));
-            const source_key = try index_delivery.sourceKey(&buf, group, head.table_id, owner.owner.ordinal);
-            if (historical) {
-                try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, legacy.source_bytes.?);
-            } else {
-                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, legacy.source_bytes.?));
-                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, classical));
-                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, target_only));
-                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, source_only));
-                var prepared = try store.parseRelationalIndexSourceAcceptanceTxn(&txn, group, wire);
-                defer prepared.deinit();
-                try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, prepared.source_bytes.?);
-                try prepared.stage(&txn, group);
-            }
+            var source_buf: [192]u8 = undefined;
+            const source_key = try index_delivery.sourceKey(&source_buf, group, head.table_id, owner.owner.ordinal);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, classical));
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, target_only));
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, source_only));
+            var prepared = try store.parseRelationalIndexSourceAcceptanceTxn(&txn, group, wire);
+            defer prepared.deinit();
+            try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, prepared.source_bytes.?);
+            try prepared.stage(&txn, group);
+            // A new reporter cannot issue the old closure. Standby replay
+            // still verifies the original enrollment, even for exact bytes.
+            var replacement = current;
+            replacement.reporter_incarnation += 1;
+            _ = try store.updateListingStoreTxn(&txn, group, replacement.store_id, replacement);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexSourceDeliveryTxn(&txn, group, hybrid));
+            try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, prepared.source_bytes.?);
             const retained = try index_progress.OwnerState.decode(try txn.get(try index_publication.ownerKey(&buf, group, head.table_id, owner.owner.ordinal)));
             var image: index_publication.RetainedNativeImage = .{};
             _ = try index_delivery.verifyOwner(a, &txn, group, head, retained, identity.metadata_incarnation, &image);
+            var key_row: [256]u8 = undefined;
+            try txn.delete(try store_root_enrollment.pqKey(&key_row, group, identity.store_id, identity.root_incarnation));
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, prepared.source_bytes.?));
         }
     }
 
@@ -9689,22 +9741,21 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var key_buf: [160]u8 = undefined;
         const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
         const owner = ack.signed.receipt.owner;
-        const classical = try index_publication.StoredProof.encode(ack.signed, ack.validation, ack.installation, ack.cancellation, ack.terminal);
+        const classical = try ack.signed.encodeDurable();
         var buf: [160]u8 = undefined;
         const key = try index_publication.proofKey(&buf, group, ack.table_id, owner.ordinal, ack.signed.receipt.action);
-        // A root awaiting enrollment cannot submit fresh evidence on an
-        // activated cluster. Previously stored bytes can still be replayed.
+        // A byte-for-byte retry never legitimizes an unsealed receipt.
         activation.version = topology_protocol.index_ack_pq_version;
         try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
         try std.testing.expectError(error.IndexOwnerReceiptChanged, store.requireIndexDeliveryVerifierTxn(&txn, group, ack.signed));
         try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice()));
         try txn.put(key, classical.slice());
-        try store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice());
+        try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice()));
         try txn.delete(key);
         activation.version -= 1;
         try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
-        try store.requireIndexDeliveryVerifierTxn(&txn, group, ack.signed);
-        try store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice());
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, store.requireIndexDeliveryVerifierTxn(&txn, group, ack.signed));
+        try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice()));
         try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, upgrade, .{}));
         // This one enrollment negotiates three independent protocol cuts.
         // A newer decoder on the caller cannot advance a durable grant.
@@ -9750,6 +9801,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const prepared = try store.prepareRelationalIndexOwnerAckTxn(&txn, group, encoded);
         try store.verifyStandbyIndexProofTxn(&txn, group, key, prepared.proof_bytes.slice());
         try prepared.stage(&txn, group);
+        try store.verifyStandbyIndexProofTxn(&txn, group, key, prepared.proof_bytes.slice());
         try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexProofTxn(&txn, group, key, classical.slice()));
         const retained = try index_publication.StoredProof.decode(a, try txn.get(key));
         try retained.signed.requireVerifier(&public);
@@ -9758,6 +9810,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         // classical signer, even if a particular grant is not active yet.
         var key_row: [256]u8 = undefined;
         try txn.delete(try store_root_enrollment.pqKey(&key_row, group, identity.store_id, identity.root_incarnation));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.verifyStandbyIndexProofTxn(&txn, group, key, prepared.proof_bytes.slice()));
         activation.version = ProofPolicy.index_publication.version() - 1;
         try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
         try std.testing.expectError(error.IndexOwnerReceiptChanged, store.requireIndexDeliveryVerifierTxn(&txn, group, ack.signed));
@@ -9836,7 +9889,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     };
 
-    fn testSourceCatalog(scratch: std.mem.Allocator, group: u64, initial: []const u8, activation: []const u8, enrollment: []const u8, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity, legacy: @import("../relational_index/source_delivery.zig").Signed) !void {
+    fn testSourceCatalog(scratch: std.mem.Allocator, group: u64, initial: []const u8, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity, signed: @import("../relational_index/source_delivery.zig").Signed) !void {
         const operations = @import("../../system_catalog/operations.zig");
         const Source = @import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream;
         const a = std.testing.allocator;
@@ -9846,17 +9899,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var clone = try ApplyStore.init(a, .{ .root_dir = path });
         defer clone.deinit();
         try std.testing.expect(try clone.snapshotBuilder().installSnapshot(a, group, 100, initial));
-        try clone.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
-        try clone.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = enrollment });
         var svc: SourceCatalog = .{ .metadata_group_id = group, .store = &clone };
-
-        var part = legacy.data.parts.items[0];
-        try part.target.countersign(scratch, pq);
-        var signed = legacy;
-        signed.data.parts.items = &.{part};
-        const digest = try signed.data.digest();
-        signed.proof = try signed.proof.sign(root, digest);
-        signed.closure_mldsa87 = try @import("../hybrid_proof.zig").signAlloc(.index_source_closure, scratch, pq, signed.proof, digest, digest);
         const request: index_delivery.Request = .{ .signed = signed };
         const accepted = try svc.submitAndReplay(operations.acceptRelationalIndexSource, request);
         try std.testing.expect(try accepted.isAccepted(request));
@@ -9870,7 +9913,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expect(try completed.isCompleted(completion));
     }
 
-    fn testRaftSourceAcceptance(store: *ApplyStore, group: u64, head: index_progress.Head, owner: index_progress.OwnerState, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, proof: index_publication.RootProof, activate_pq: bool) !void {
+    fn testRaftSourceAcceptance(store: *ApplyStore, group: u64, head: index_progress.Head, owner: index_progress.OwnerState, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, proof: index_publication.RootProof) !void {
+        var fixture_region = std.heap.ArenaAllocator.init(store.alloc);
+        defer fixture_region.deinit();
+        const fixture_alloc = fixture_region.allocator();
+        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+        const pq = try claimFixtureSigner(root);
         const local = @import("antfly_local_sources");
         const control = local.storage_db_relational_index_owner_control;
         const Source = local.storage_db_relational_index_owner_job.private_claims.SourceStream;
@@ -9890,9 +9938,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const cut: local.storage_db_receipt_position.Position = .{ .raft = .{ .term = 2, .index = 5 + i } };
             const receipt: index_progress.Receipt = .{ .owner = owner.owner, .action = action, .position = cut, .candidate_digest = head.candidate_digest, .reservation_digest = head.reservation_digest, .evidence_digest = try local.storage_db_relational_index_raft_contract.effectEvidence(binding, if (action == .fenced) .fenced else .reserved, cut) };
             state = try index_progress.acknowledge(state.head, state.owner, state.head.revision, receipt);
-            const signed: index_publication.SignedReceipt = .{ .receipt = receipt, .proof = try proof.sign(root, try receipt.digest()) };
-            state.owner.attestations[@backingInt(action)] = try signed.commitment();
-            try txn.put(try index_publication.proofKey(&buf, group, head.table_id, owner.owner.ordinal, action), &try signed.encode());
+            try seedClaimFixtureAck(fixture_alloc, &txn, group, root, &pq, proof, &state.owner, receipt);
         }
         try txn.put(try index_publication.headKey(&buf, group, head.table_id), &try state.head.encode());
         try txn.put(try index_publication.ownerKey(&buf, group, head.table_id, owner.owner.ordinal), &try state.owner.encode());
@@ -9911,7 +9957,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const delivered: control.DeliveredClaims = .{ .binding = binding, .claims_digest = try command.digest(), .position = .{ .raft = .{ .term = 2, .index = 8 } }, .duplicate = true };
         var closed = try complete.prepare(store.alloc, &read, &subset, .{ .ordinal = 1, .batch_digest = read.batch.?.header.digest(), .targets = .{ .items = &.{.{ .index = 0, .signed = .{ .outcome = delivered, .proof = try proof.sign(root, try delivered.deliveryDigest()) } }} } }, .{});
         defer closed.deinit();
-        const signed: complete.Signed = .{ .data = closed.data, .proof = try proof.sign(root, try closed.data.digest()) };
+        var signed: complete.Signed = .{ .data = closed.data, .proof = proof };
+        var part = closed.data.parts.items[0];
+        try part.target.countersign(fixture_alloc, &pq);
+        signed.data.parts.items = &.{part};
+        try signClosureFixture(fixture_alloc, root, &pq, &signed);
         const initial = try store.buildMetadataSnapshotTxn(store.alloc, &txn, group, null);
         defer store.alloc.free(initial);
         try testDurableSourceAcceptance(store.alloc, group, initial, .{ .signed = signed });
@@ -9923,33 +9973,20 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const query = index_delivery.Query.from(.{ .signed = signed });
         var bad = consumed;
         bad.position.raft.term = 1;
-        bad.proof = try proof.sign(root, try bad.digest());
+        try signConsumptionFixture(fixture_alloc, root, &pq, &bad);
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, index_delivery.prepareCompletion(store.alloc, &txn, group, .{ .query = query, .consumed = bad }, ApplyStore.SourceDeliveryAuthority{ .store = store }));
         bad = consumed;
         bad.position.raft.index = 11;
-        bad.proof = try proof.sign(root, try bad.digest());
+        try signConsumptionFixture(fixture_alloc, root, &pq, &bad);
         try std.testing.expectError(error.IndexOwnerReceiptChanged, index_delivery.prepareCompletion(store.alloc, &txn, group, .{ .query = query, .consumed = bad }, ApplyStore.SourceDeliveryAuthority{ .store = store }));
         consumed.proof.signature[0] ^= 1;
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, index_delivery.prepareCompletion(store.alloc, &txn, group, .{ .query = query, .consumed = consumed }, ApplyStore.SourceDeliveryAuthority{ .store = store }));
         consumed.proof.signature[0] ^= 1;
-        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
-        const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
-        if (activate_pq) {
-            // Activate between accepting a classical closure and consuming it.
-            var region = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer region.deinit();
-            const a = region.allocator();
-            const http = @import("../../api/store_root_enrollment_http.zig");
-            const upgrade = try record_reader.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, proof.identity, root, pq), .{});
-            const activation: topology_protocol.Activation = .{ .version = topology_protocol.index_ack_pq_version, .incarnation = proof.identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
-            const activation_bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
-            const enrollment_bytes = try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{});
-            try testSourceCatalog(a, group, initial, activation_bytes, enrollment_bytes, root, &pq, signed);
-            try txn.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group), activation_bytes);
-            try store.applyStoreRootEnrollmentTxn(&txn, group, enrollment_bytes);
+        {
+            const a = fixture_alloc;
+            try testSourceCatalog(a, group, initial, root, &pq, signed);
             const source_key = try index_delivery.sourceKey(&buf, group, head.table_id, owner.owner.ordinal);
-            const stripped = try index_delivery.SourceRecord.completed(a, accepted.source_bytes.?, consumed);
-            try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, stripped));
+            try std.testing.expectError(error.InvalidCatalogRecord, index_delivery.SourceRecord.completed(a, accepted.source_bytes.?, consumed));
             try std.testing.expectError(error.IndexOwnerReceiptChanged, index_delivery.prepareCompletion(a, &txn, group, .{ .query = query, .consumed = consumed }, ApplyStore.SourceDeliveryAuthority{ .store = store }));
             try consumed.countersign(a, &pq);
             const encoded = try std.json.Stringify.valueAlloc(a, index_delivery.CompletionRequest{ .query = query, .consumed = consumed }, .{});
@@ -9959,7 +9996,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, fresh.source_bytes.?);
             try fresh.stage(&txn, group);
             try store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, fresh.source_bytes.?);
-            try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, stripped));
+            // Once sealed, the accepted source alone cannot undo completion.
+            try std.testing.expectError(error.InvalidMetadataHAEffect, store.verifyStandbyIndexDeliveryTxn(&txn, group, source_key, accepted.source_bytes.?));
             const replay = try a.dupe(u8, fresh.source_bytes.?);
             var restored = try index_delivery.SourceRecord.decode(store.alloc, replay);
             defer restored.deinit();
@@ -9972,7 +10010,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             _ = try index_delivery.verifyOwner(a, &txn, group, final_head, final_owner, proof.identity.metadata_incarnation, &image);
             _ = try index_delivery.frozenTarget(a, &txn, group, final_head, final_owner, proof.identity.metadata_incarnation);
 
-            // A pre-activation closure and a countersigned completion share
+            // A countersigned closure and its independent completion share
             // one retained root. Delivery, owner ACK and snapshot readers
             // must all accept the full enrollment record size.
             const identity_key = try store_root_enrollment.key(&buf, group, proof.identity.store_id, proof.identity.root_incarnation);
@@ -9987,10 +10025,6 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try txn.put(identity_key, padded);
             try std.testing.expectError(error.InvalidCatalogRecord, index_publication.verifyJob(a, &txn, group, head.table_id));
             try txn.put(identity_key, padded[0..original_len]);
-        } else {
-            var completed = try index_delivery.prepareCompletion(store.alloc, &txn, group, .{ .query = query, .consumed = consumed }, ApplyStore.SourceDeliveryAuthority{ .store = store });
-            defer completed.deinit();
-            try completed.stage(&txn, group);
         }
         const finished = try index_progress.Head.decode(try txn.get(try index_publication.headKey(&buf, group, head.table_id)));
         try std.testing.expectEqual(@as(u16, 1), finished.completed_sources);
@@ -10011,11 +10045,9 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         permission.raft_signing = try store.raftIndexSigningViewTxn(&txn, group, proof.identity.metadata_incarnation, owner.owner, reporter, finished.reader_requirements);
         const lookup: index_publication.OwnerRequest = .{ .table_id = head.table_id, .group_id = owner.owner.group_id, .id = head.plan_id, .operation = .validate, .raft_reporter = reporter };
         var scope: index_publication.RaftLocalScope = .{ .group_id = owner.owner.group_id, .namespace = owner.owner.namespace, .reporter = reporter, .reporter_incarnation = proof.reporter_incarnation, .replica_id = proof.authority.raft, .replica_catalog_revision = 1, .root_generation = proof.root_generation, .leader_term = 2, .completed_index = 10 };
-        if (!activate_pq) {
-            try std.testing.expect(permission.raft_signing == null);
-            try std.testing.expectError(error.IndexOwnerReceiptChanged, permission.signRaftAudit(lookup, audit, 9, scope, root));
-            return;
-        }
+        var missing_signer = permission;
+        missing_signer.raft_signing = null;
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, missing_signer.signRaftAudit(lookup, audit, 9, scope, root));
         var ack_arena = std.heap.ArenaAllocator.init(store.alloc);
         defer ack_arena.deinit();
         const scratch = ack_arena.allocator();
@@ -10483,6 +10515,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
     }
 
     fn testNativeAcceptance(store: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, signed: @import("../relational_index/source_delivery.zig").Signed, read: *const @import("antfly_local_sources").storage_db_relational_index_owner_control.SourceRead, subset: *@import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.delivery.Subset, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, proof: index_publication.RootProof) !void {
+        var fixture_region = std.heap.ArenaAllocator.init(store.alloc);
+        defer fixture_region.deinit();
+        const fixture_alloc = fixture_region.allocator();
+        const pq = try claimFixtureSigner(root);
         const journal = @import("../relational_index/delivery_journal.zig");
         const complete = @import("../relational_index/source_delivery.zig");
         const local = @import("antfly_local_sources");
@@ -10495,10 +10531,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var retained_owner = try index_progress.OwnerState.decode(try txn.get(try index_publication.ownerKey(&proof_buf, group, binding.fence.namespace.table_id, binding.ordinal)));
         for ([_]index_progress.Action{ .fenced, .reserved }, 0..) |action, i| {
             const receipt: index_progress.Receipt = .{ .owner = retained_owner.owner, .action = action, .position = .{ .native = .{ .namespace = binding.fence.namespace, .sequence = 5 + i } }, .candidate_digest = binding.integrity_candidate, .reservation_digest = binding.integrity_reserved, .evidence_digest = @splat(8) };
-            const retained: index_publication.SignedReceipt = .{ .receipt = receipt, .proof = try proof.sign(root, try receipt.digest()) };
             try std.testing.expectEqual(retained_owner.receipts[@backingInt(action)], try receipt.digest());
-            retained_owner.attestations[@backingInt(action)] = try retained.commitment();
-            try txn.put(try index_publication.proofKey(&proof_buf, group, binding.fence.namespace.table_id, binding.ordinal, action), &try retained.encode());
+            try seedClaimFixtureAck(fixture_alloc, txn, group, root, &pq, proof, &retained_owner, receipt);
         }
         try txn.put(try index_publication.ownerKey(&proof_buf, group, binding.fence.namespace.table_id, binding.ordinal), &try retained_owner.encode());
         const initial_snapshot = try store.buildMetadataSnapshotTxn(store.alloc, txn, group, null);
@@ -10543,16 +10577,16 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         defer store.alloc.free(mutable_parts);
         retagged.data.parts.items = mutable_parts;
         mutable_parts[0].target.outcome.position.native.sequence = 8;
-        mutable_parts[0].target.proof = try proof.sign(root, try mutable_parts[0].target.outcome.deliveryDigest());
-        retagged.proof = try proof.sign(root, try retagged.data.digest());
+        try signClaimFixture(fixture_alloc, root, &pq, &mutable_parts[0].target);
+        try signClosureFixture(fixture_alloc, root, &pq, &retagged);
         try std.testing.expectEqual(try signed.data.logicalDigest(), try retagged.data.logicalDigest());
         var reattested = try store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = retagged });
         defer reattested.deinit();
         try std.testing.expect(!reattested.changed);
         try std.testing.expectEqualDeep(first.head, reattested.head);
         mutable_parts[0].target.outcome.claims_digest[0] ^= 1;
-        mutable_parts[0].target.proof = try proof.sign(root, try mutable_parts[0].target.outcome.deliveryDigest());
-        retagged.proof = try proof.sign(root, try retagged.data.digest());
+        try signClaimFixture(fixture_alloc, root, &pq, &mutable_parts[0].target);
+        try signClosureFixture(fixture_alloc, root, &pq, &retagged);
         try std.testing.expectError(error.GenerationPublicationChanged, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = retagged }));
 
         const scope = read.batch.?.scope;
@@ -10569,10 +10603,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var next_target = signed.data.parts.items[0].target;
         next_target.outcome.position.native.sequence = 8;
         next_target.outcome.claims_digest = try next_command.digest();
-        next_target.proof = try proof.sign(root, try next_target.outcome.deliveryDigest());
+        try signClaimFixture(fixture_alloc, root, &pq, &next_target);
         var next = try complete.prepare(store.alloc, &next_read, subset, .{ .ordinal = 2, .batch_digest = next_read.batch.?.header.digest(), .targets = .{ .items = &.{.{ .index = 0, .signed = next_target }} } }, .{});
         defer next.deinit();
-        const next_signed: complete.Signed = .{ .data = next.data, .proof = try proof.sign(root, try next.data.digest()) };
+        var next_signed: complete.Signed = .{ .data = next.data, .proof = proof };
+        try signClosureFixture(fixture_alloc, root, &pq, &next_signed);
         for (0..3) |fault| {
             var changed_next = next_signed;
             const bytes = &changed_next.data.header.bytes;
@@ -10583,7 +10618,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 else => unreachable,
             }
             std.crypto.hash.Blake3.hash(bytes[0..288], bytes[288..320], .{});
-            changed_next.proof = try proof.sign(root, try changed_next.data.digest());
+            try signClosureFixture(fixture_alloc, root, &pq, &changed_next);
             try std.testing.expectError(error.GenerationPublicationChanged, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = changed_next }));
         }
         try std.testing.expectError(error.PrivateIndexSourceConsumptionRequired, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = next_signed }));
@@ -10597,22 +10632,22 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             .position = .{ .native = .{ .namespace = binding.fence.namespace, .sequence = 9 } },
             .proof = proof,
         };
-        consumed.proof = try proof.sign(root, try consumed.digest());
+        try signConsumptionFixture(fixture_alloc, root, &pq, &consumed);
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, index_delivery.prepareCompletion(store.alloc, txn, group, .{ .query = index_delivery.Query.from(.{ .signed = signed }), .consumed = consumed }, ApplyStore.SourceDeliveryAuthority{ .store = store }));
         var forged = consumed;
         forged.decision_digest[0] ^= 1;
-        forged.proof = try proof.sign(root, try forged.digest());
+        try signConsumptionFixture(fixture_alloc, root, &pq, &forged);
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = next_signed, .consumed = forged }));
         forged = consumed;
         forged.rows += 1;
-        forged.proof = try proof.sign(root, try forged.digest());
+        try signConsumptionFixture(fixture_alloc, root, &pq, &forged);
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = next_signed, .consumed = forged }));
         forged = consumed;
         forged.proof.signature[0] ^= 1;
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = next_signed, .consumed = forged }));
         forged = consumed;
         forged.position.native.sequence = 11;
-        forged.proof = try proof.sign(root, try forged.digest());
+        try signConsumptionFixture(fixture_alloc, root, &pq, &forged);
         try std.testing.expectError(error.IndexOwnerReceiptChanged, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = next_signed, .consumed = forged }));
         var second = try store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = next_signed, .consumed = consumed });
         defer second.deinit();
@@ -10633,7 +10668,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         @memcpy(after_ready.data.header.bytes[112..145], &try (local.storage_db_receipt_position.Position{ .native = .{ .namespace = binding.fence.namespace, .sequence = 9 } }).encode());
         @memcpy(after_ready.data.header.bytes[256..288], &next_signed.data.header.digest());
         std.crypto.hash.Blake3.hash(after_ready.data.header.bytes[0..288], after_ready.data.header.bytes[288..320], .{});
-        after_ready.proof = try proof.sign(root, try after_ready.data.digest());
+        try signClosureFixture(fixture_alloc, root, &pq, &after_ready);
         try std.testing.expectError(error.GenerationPublicationChanged, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = after_ready, .consumed = consumed }));
         try std.testing.expectError(error.GenerationPublicationChanged, store.prepareRelationalIndexSourceAcceptanceTxn(txn, group, .{ .signed = signed }));
         var eof = consumed;
@@ -10642,7 +10677,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         eof.decision_digest = second.head.decision_digest;
         eof.rows = second.head.rows;
         eof.position.native.sequence = 10;
-        eof.proof = try proof.sign(root, try eof.digest());
+        try signConsumptionFixture(fixture_alloc, root, &pq, &eof);
         const completion: index_delivery.CompletionRequest = .{ .query = index_delivery.Query.from(.{ .signed = next_signed }), .consumed = eof };
         try testDurableSourceCompletion(store.alloc, group, initial_snapshot, .{ .signed = signed }, .{ .signed = next_signed, .consumed = consumed }, completion, root);
         var sealed = try index_delivery.prepareCompletion(store.alloc, txn, group, completion, ApplyStore.SourceDeliveryAuthority{ .store = store });
@@ -10659,6 +10694,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
     }
 
     fn testDurableSourceCompletion(alloc: std.mem.Allocator, group: u64, initial: []const u8, first: index_delivery.Request, second: index_delivery.Request, request: index_delivery.CompletionRequest, signing_root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+        var ack_arena = std.heap.ArenaAllocator.init(alloc);
+        defer ack_arena.deinit();
+        const scratch = ack_arena.allocator();
+        const pq = try claimFixtureSigner(signing_root);
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/source-completion", .{tmp.sub_path});
@@ -10734,7 +10773,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     4 => bad.consumed.position.native.sequence = 11,
                     else => unreachable,
                 }
-                if (fault != 0) bad.consumed.proof = try bad.consumed.proof.sign(.{ .seed = @splat(9), .public_key = request.consumed.proof.identity.public_key, .root_incarnation = request.consumed.proof.identity.root_incarnation }, try bad.consumed.digest());
+                if (fault != 0) try signConsumptionFixture(scratch, signing_root, &pq, &bad.consumed);
                 const bad_bytes = try std.json.Stringify.valueAlloc(alloc, bad, .{});
                 defer alloc.free(bad_bytes);
                 const expected_error = switch (fault) {
@@ -10839,8 +10878,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     .audit = .{ .root_incarnation = signing_root.root_incarnation, .physical_root_incarnation = 9, .expectation_digest = try expected.digest(), .inventory = .{ .phase = .ready, .rows = expected.rows, .inventory_xor = expected.inventory_xor, .claim_rows = expected.rows, .claim_xor = expected.inventory_xor, .claim_cursor = claim.claimKey(), .cursor = local.storage_db_relational_index_owner_job.private_claims.inventoryKey(claim), .chain = @splat(7) }, .generation = .{ .phase = .ready, .counts = @splat(request.consumed.rows), .chain = @splat(7), .cursor_digest = Integrity.hash("") }, .inventory_canonical_digest = @splat(5), .generation_canonical_digest = @splat(8), .source_members = request.consumed.rows, .canonical_position = .{ .native = .{ .namespace = second.signed.data.source.fence.namespace, .sequence = canonical_sequence } }, .checkpoint_digest = @splat(6) },
                 };
                 const digest_ = try outcome.readyDigest();
-                const signed: index_publication.SignedAudit = .{ .outcome_digest = digest_, .proof = try request.consumed.proof.sign(signing_root, digest_) };
+                var signed: index_publication.SignedAudit = .{ .outcome_digest = digest_, .proof = try request.consumed.proof.sign(signing_root, digest_) };
+                // The ACK covers its inner audit, while the separate audit
+                // request must carry its own enrolled countersignature.
                 validation_witness = .{ .outcome = outcome, .signed = signed };
+                try signed.countersign(scratch, &pq);
                 const before_head = try head.encode();
                 const before_owner = try owner.encode();
                 try std.testing.expectEqual(try signed.commitment(outcome), try reopened.verifyRelationalIndexAuditTxn(&txn, group, signed, outcome));
@@ -10848,6 +10890,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     var stale = signed;
                     if (fault == 0) stale.proof.root_generation += 1 else stale.proof.reporter_incarnation += 1;
                     stale.proof = try stale.proof.sign(signing_root, digest_);
+                    stale.audit_mldsa87 = null;
+                    try stale.countersign(scratch, &pq);
                     try std.testing.expectError(error.IndexOwnerReceiptChanged, reopened.verifyRelationalIndexAuditTxn(&txn, group, stale, outcome));
                 }
                 var changed = outcome;
@@ -10868,7 +10912,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         else => unreachable,
                     }
                     const changed_digest = try changed.readyDigest();
-                    const forged: index_publication.SignedAudit = .{ .outcome_digest = changed_digest, .proof = try signed.proof.sign(signing_root, changed_digest) };
+                    var forged: index_publication.SignedAudit = .{ .outcome_digest = changed_digest, .proof = try signed.proof.sign(signing_root, changed_digest) };
+                    try forged.countersign(scratch, &pq);
                     try std.testing.expectError(error.IndexOwnerReceiptChanged, reopened.verifyRelationalIndexAuditTxn(&txn, group, forged, changed));
                 }
                 try std.testing.expectEqualSlices(u8, &before_head, try txn.get(try index_publication.headKey(&buf, group, head.table_id)));
@@ -10880,20 +10925,6 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             incomplete.completion_revision = 0;
             try std.testing.expectError(error.GenerationPublicationChanged, index_delivery.targetExpectation(alloc, &txn, group, incomplete, owner, request.consumed.metadata_incarnation));
         }
-        // Continue with a live enrolled signer once the retained source has
-        // completed. Its historical delivery records remain unchanged.
-        var ack_arena = std.heap.ArenaAllocator.init(alloc);
-        defer ack_arena.deinit();
-        const scratch = ack_arena.allocator();
-        const identity = validation_witness.?.signed.proof.identity;
-        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
-        const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = signing_root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
-        const http = @import("../../api/store_root_enrollment_http.zig");
-        const upgrade = try record_reader.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, identity, signing_root, pq), .{});
-        var activation = (try reopened.topologyActivation(group)).?;
-        activation.version = ProofPolicy.index_publication.version();
-        try reopened.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
-        try reopened.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try upgrade.toDomain(), .{}) });
         const accepted = try testNativeValidationAck(alloc, scratch, pq, &reopened, group, validation_witness.?, signing_root);
         reopened_active = false;
         reopened.deinit();
@@ -12132,7 +12163,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer store.deinit();
             try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, self.group, 100, self.snapshot));
             if (self.proof.authority == .raft) {
-                for ([_]bool{ false, true }) |activate_pq| try testRaftSourceAcceptance(&store, self.group, self.head, self.owner, self.root, self.proof, activate_pq);
+                try testRaftSourceAcceptance(&store, self.group, self.head, self.owner, self.root, self.proof);
                 return;
             }
             var current = try record_reader.parseFromSlice(metadata.StoreRecord, a, self.current_json, .{ .allocate = .alloc_always });
@@ -12317,13 +12348,14 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 const upgrade = try record_reader.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, identity, root, pq), .{});
                 const pq_request = try upgrade.toDomain();
                 try testSchemaValidationProof(&store, group, prepared.owners[0].owner, current, root, ack.signed.proof, pq, pq_request);
-                scenario.* = try ClaimScenario.capture(a, &store, group, prepared.head, prepared.owners[0], current, root, ack.signed.proof);
                 try testIndexAckActivation(&store, group, pq, pq_request, &ack, classical);
                 const activated = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = ProofPolicy.index_publication.version(), .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) }, .{});
                 try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activated });
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, classical));
                 try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, pq_request, .{}) });
                 const after_upgrade = try store.standaloneRevisionState();
+                scenario.* = try ClaimScenario.capture(a, &store, group, prepared.head, prepared.owners[0], current, root, ack.signed.proof);
+
                 try ack.countersign(scratch, &pq);
                 const bytes = try std.json.Stringify.valueAlloc(scratch, ack, .{});
                 try std.testing.expect(bytes.len <= index_publication.max_ack_bytes);
@@ -13564,6 +13596,7 @@ test "relational index publication terminal replacement bounds owner retention a
     defer txn.abort();
     var expected: ?[index_progress.Head.encoded_len]u8 = null;
     var buf: [160]u8 = undefined;
+    const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
     for (1..33) |attempt| {
         var plan = if (attempt % 2 == 0) single else multiple;
         plan.id = @splat(0);
@@ -13632,19 +13665,31 @@ test "relational index publication terminal replacement bounds owner retention a
                     const grant: index_publication.CancellationReleaseGrant = .{ .canceled = accepted.cancellation.?.record, .cleanup_proof = accepted.signed.proof, .predecessor_pq = accepted.signed.mldsa87, .decision_digest = try index_publication.cancellationReleaseDecisionDigest(group, accepted.signed.proof.identity.metadata_incarnation, head) };
                     receipt = try grant.intent().receiptAt(receipt.position);
                 }
-                const signed = try index_publication.testing.signedHistoricalReceipt(receipt, plan.table_guard.incarnation);
-                const enrollment_key = try store_root_enrollment.key(&buf, group, signed.proof.identity.store_id, signed.proof.identity.root_incarnation);
+                var sealed: index_publication.Ack = .{
+                    .table_id = plan.before.table_id,
+                    .expected_revision = head.revision,
+                    .signed = try index_publication.testing.receiptComponent(receipt, plan.table_guard.incarnation),
+                    .cancellation = cancellation_witness,
+                };
+                const signer = sealed.signed.proof.identity;
+                const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = signer.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+                try sealed.countersign(a, &pq);
+                defer sealed.freeCountersignature(a);
+                const enrollment_key = try store_root_enrollment.key(&buf, group, signer.store_id, signer.root_incarnation);
                 if ((try ApplyStore.stagingGet(&txn, enrollment_key)) == null) {
-                    const enrollment_bytes = try std.json.Stringify.valueAlloc(a, signed.proof.identity, .{});
+                    var identity = signer;
+                    identity.pq_key_id = pq.key_id;
+                    const enrollment_bytes = try std.json.Stringify.valueAlloc(a, identity, .{});
                     defer a.free(enrollment_bytes);
                     try txn.put(enrollment_key, enrollment_bytes);
+                    try txn.put(try store_root_enrollment.pqKey(&buf, group, signer.store_id, signer.root_incarnation), &public);
                 }
                 var ack = try index_progress.PreparedAck.prepare(&try head.encode(), &try owner.encode(), head.revision, receipt);
                 var next_owner = try index_progress.OwnerState.decode(&ack.next_owner);
-                next_owner.attestations[@backingInt(action)] = try signed.commitment();
+                next_owner.attestations[@backingInt(action)] = try sealed.signed.commitment();
                 ack.next_owner = try next_owner.encode();
                 try ack.stage(&txn, hk, ok);
-                const proof_bytes = try index_publication.StoredProof.encode(signed, null, null, cancellation_witness, null);
+                const proof_bytes = try sealed.storedProof();
                 try txn.put(try index_publication.proofKey(&buf, group, plan.before.table_id, @intCast(i), action), proof_bytes.slice());
             }
         }
@@ -37775,26 +37820,29 @@ pub const ApplyStore = struct {
         const raw_cluster = (try relationOptional(reader, try metadataIncarnationKeyForGroup(&key, group))) orelse return error.InvalidCatalogRecord;
         const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
         if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidCatalogRecord;
-        const verifier = try @import("../hybrid_proof.zig").ReleasedRecord.managedFileVerifier(a, reader, group, &entry);
-        if (verifier) |public| {
-            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(public);
+        const hybrid = @import("../hybrid_proof.zig");
+        if (entry.installed) |*ack| {
+            const public = try hybrid.retainedRootVerifier(a, reader, group, identity);
+            try ack.verifyEnrollment(public);
             try entry.verifyHybridRotationProofs(a, public);
+        } else {
+            // A reservation binds an enrolled owner but has no installation
+            // receipt. validateStored rejects rotations without an installation.
+            _ = try hybrid.retainedEnrollment(a, reader, group, identity);
         }
         if (plan.cohort_digest != null) {
             const cohort = try requireManagedCohortFilePlan(a, reader, plan);
-            const selected = cohort.replica;
             if (entry.rotation) |rotation| {
                 if (rotation.request.live and rotation.completion == .none)
                     try requireManagedRotationSlot(a, reader, plan, cohort.bytes, true);
             }
-            const resumed = if (entry.installed) |ack| ack.root.reporter_incarnation != selected.reporter_incarnation else false;
-            return .{ .entry = entry, .version = if (entry.hasHybridInstallation()) ProofPolicy.managed_file.version() else entry.rotationProtocolVersion() orelse if (resumed)
-                topology_protocol.managed_file_provision_ticket_version
+            return .{ .entry = entry, .version = if (entry.installed != null)
+                @max(ProofPolicy.managed_file.version(), entry.rotationProtocolVersion() orelse 0)
             else
                 topology_protocol.managed_cohort_file_version };
         }
         if (try relationOptional(reader, try managed_birth.rangeKey(&key, group, plan.group.group_id)) != null) return error.InvalidCatalogRecord;
-        return .{ .entry = entry, .version = if (entry.hasHybridInstallation()) ProofPolicy.managed_file.version() else topology_protocol.managed_table_file_version };
+        return .{ .entry = entry, .version = if (entry.installed != null) ProofPolicy.managed_file.version() else topology_protocol.managed_table_file_version };
     }
 
     fn requireStandardManagedFilePlacementTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, plan: managed_file.Plan, store: metadata.StoreRecord) !void {
@@ -41182,8 +41230,8 @@ pub const ApplyStore = struct {
         // previous source bytes. Check its own pin before accepting it.
         if (signed.proof.native_pin != null)
             _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.index_command_fence_version);
-        const public = self.replayedIndexVerifierTxn(txn, group, signed.proof.identity) catch |err| switch (err) {
-            error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
+        const public = self.requiredOwnerVerifierTxn(txn, group, signed.proof.identity, .index_publication) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
         signed.requireVerifier(public) catch return error.IndexOwnerReceiptChanged;
@@ -41193,17 +41241,14 @@ pub const ApplyStore = struct {
         const next = try index_delivery.SourceRecord.peek(self.alloc, raw);
         if (try stagingGet(txn, key)) |previous| {
             const retained = try index_delivery.SourceRecord.peek(self.alloc, previous);
-            // Preserve the historical policy of the accepted batch. A new
-            // completion is an independent decision under current enrollment.
-            if (std.mem.eql(u8, previous, raw)) return;
-            if (retained.completion != null) return error.InvalidMetadataHAEffect;
-            if (std.mem.eql(u8, next.signed_bytes, retained.signed_bytes)) {
-                // Only the completion length and its JSON may change.
-                const immutable = index_delivery.SourceRecord.prefix_len - 4;
-                if (!std.mem.eql(u8, previous[0..immutable], raw[0..immutable])) return error.InvalidMetadataHAEffect;
-                const completion = next.completion orelse return error.InvalidMetadataHAEffect;
-                try self.requireIndexDeliveryVerifierTxn(txn, group, completion);
-                return;
+            // An exact replay still has to authenticate the original signer.
+            // A completion may change only the length and its JSON.
+            if (!std.mem.eql(u8, previous, raw)) {
+                if (retained.completion != null) return error.InvalidMetadataHAEffect;
+                if (std.mem.eql(u8, next.signed_bytes, retained.signed_bytes)) {
+                    const immutable = index_delivery.SourceRecord.prefix_len - 4;
+                    if (next.completion == null or !std.mem.eql(u8, previous[0..immutable], raw[0..immutable])) return error.InvalidMetadataHAEffect;
+                }
             }
         }
         _ = try self.requireTopologyActivationTxn(txn, group, @import("../schema_reader_wire.zig").indexDeliveryDecoderVersion(next.signed_bytes));
@@ -41218,36 +41263,15 @@ pub const ApplyStore = struct {
     }
 
     fn verifyStandbyIndexProofTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, key: []const u8, raw: []const u8) !void {
-        const hybrid = std.mem.startsWith(u8, raw, index_publication.StoredProof.hybrid_magic);
-        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.index_publication_head_version);
-        if (index_publication.StoredProof.hasNativePin(raw) and activation.version < topology_protocol.index_command_fence_version)
-            return error.InvalidMetadataHAEffect;
-        if (!ProofPolicy.index_publication.active(activation.version)) {
-            if (hybrid) return error.InvalidMetadataHAEffect;
-            return;
-        }
-        if (try stagingGet(txn, key)) |prior| {
-            if (std.mem.eql(u8, prior, raw)) return;
-        }
-        if (!hybrid) return error.InvalidMetadataHAEffect;
+        if (!std.mem.startsWith(u8, raw, index_publication.StoredProof.hybrid_magic)) return error.InvalidMetadataHAEffect;
+        if (index_publication.StoredProof.hasNativePin(raw))
+            _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.index_command_fence_version);
         const retained = try index_publication.StoredProof.decode(self.alloc, raw);
         const receipt = retained.signed.receipt;
         var buf: [160]u8 = undefined;
         if (!std.mem.eql(u8, key, try index_publication.proofKey(&buf, group, receipt.owner.namespace.table_id, receipt.owner.ordinal, receipt.action))) return error.InvalidMetadataHAEffect;
         const public = try self.requiredOwnerVerifierTxn(txn, group, retained.signed.proof.identity, .index_publication);
         try retained.signed.requireVerifier(public);
-    }
-
-    /// Standby delivery may replay proof bytes committed before activation.
-    /// Issuers and fresh ACKs must use requiredOwnerVerifierTxn.
-    /// Fetch the borrowed verifier last. Further txn reads can invalidate it.
-    fn replayedIndexVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
-        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-        const minimum = if (enrolled.pq_key_id != null) topology_protocol.pq_store_root_version else topology_protocol.index_publication_head_version;
-        const activation = try self.requireTopologyActivationTxn(txn, group, minimum);
-        // The cut applies to every owner, including those awaiting enrollment.
-        // Only replay before the cut may resolve a classical verifier.
-        return ReleasedProof.index_publication.verifierForReplay(activation.version, try enrolledKeyRowTxn(txn, group, enrolled));
     }
 
     fn prepareRelationalIndexOwnerAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !IndexOwnerAck {
@@ -41625,7 +41649,7 @@ pub const ApplyStore = struct {
         return self.verifySchemaValidationObservationTxnMode(txn, group_id, binding, signed, requirements, .fresh, null);
     }
 
-    const SchemaObservationMode = enum { fresh, cleanup, retained };
+    const SchemaObservationMode = enum { fresh, cleanup };
 
     fn verifySchemaValidationObservationTxnMode(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, signed: @import("../schema_validation/attestation.zig").SignedObservation, requirements: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements, mode: SchemaObservationMode, destination: ?*const @import("antfly_local_sources").storage_db_relational_schema_root_contract.Evidence) !@import("../schema_validation/attestation.zig").VerifiedObservation {
         try binding.validate();
@@ -41637,14 +41661,10 @@ pub const ApplyStore = struct {
                 if (evidence.rooted.root_generation == 0 or evidence.proof.root_generation != evidence.rooted.root_generation or
                     (binding.authority == .native) != (evidence.proof.authority == .native)) return error.SchemaValidationJobChanged;
                 try evidence.proof.verify(try evidence.evidenceDigest());
-                // Only the ledger can select a previously admitted stage.
-                // A later activation cannot invalidate its classical proof.
-                // Retained hybrid evidence must still authenticate in full.
-                if (mode != .retained or evidence.schema_validation_mldsa87 != null) {
-                    const public = try self.requireRootCountersignatureTxn(self.alloc, txn, group_id, evidence);
-                    // The audit image and observation must share the enrolled key.
-                    if (destination) |image| image.verifyCountersignature(public) catch return error.IndexOwnerReceiptChanged;
-                }
+                // Publication rechecks are live owner decisions. Historical
+                // replay uses the ledger's original enrollment independently.
+                const public = try self.requireRootCountersignatureTxn(self.alloc, txn, group_id, evidence);
+                if (destination) |image| image.verifyCountersignature(public) catch return error.IndexOwnerReceiptChanged;
                 const cut: @import("antfly_local_sources").storage_db_receipt_position.Position = if (comptime @hasField(@TypeOf(observation), "sequence"))
                     .{ .native = .{ .namespace = binding.fence.namespace, .sequence = observation.sequence } }
                 else
@@ -42901,10 +42921,9 @@ pub const ApplyStore = struct {
             const expected = if (published) owner.binding.after_public else owner.binding.before_public;
             if (table.table_id != physical_table or table.storage_migration != null or table.read_schema_json.len != 0 or
                 !std.mem.eql(u8, &contract.hash(table.schema_json), &expected)) return error.GenerationPublicationChanged;
-            const key: schema_validation.Key = .{ .group = self.group, .table = head.table_id, .id = head.id, .kind = .preparation, .ordinal = owner.ordinal };
-            const preparation = try schema_validation.PreparationRecord.decode(try txn.get(try key.encode(&buf)));
-            try preparation.verifyFor(owner.binding, owner.initialRoot());
-            if (!std.mem.eql(u8, &preparation.proof.identity.metadata_incarnation, &head.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+            // A fresh observation can refresh reporter authority only after
+            // the original preparation verifies against its retained root.
+            const preparation = try schema_validation.readRetainedPreparation(txn, .fromHead(head), owner);
             if (self.witness) |witness| {
                 if (owner.root_epoch != 0) _ = try schema_validation.readRootEpoch(txn, head, owner, owner.root_epoch);
                 // Fresh facts must name the ALREADY accepted physical root.
@@ -42945,9 +42964,8 @@ pub const ApplyStore = struct {
                 }
                 return;
             }
-            // The ledger already admitted these records under the activation
-            // at the time of publication. Recheck live owner authority without
-            // imposing today's signature floor on retained history.
+            // Recheck current serving authority separately from the original
+            // enrollment used to authenticate the retained epoch.
             if (owner.root_epoch != 0) {
                 const epoch = try schema_validation.readRootEpoch(txn, head, owner, owner.root_epoch);
                 if (epoch.request.proposal == .native_bootstrap) {
@@ -43695,7 +43713,7 @@ pub const ApplyStore = struct {
             return self.store.verifySchemaValidationObservationTxn(txn, self.group, binding, signed, required);
         }
         pub fn recheckStage(self: @This(), txn: *docstore.DocStore.Txn, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, signed: @import("../schema_validation/attestation.zig").SignedObservation, required: ?@import("antfly_local_sources").common_schema_readers.ReaderRequirements) !@import("../schema_validation/attestation.zig").VerifiedObservation {
-            return self.store.verifySchemaValidationObservationTxnMode(txn, self.group, binding, signed, required, .retained, null);
+            return self.store.verifySchemaValidationObservationTxn(txn, self.group, binding, signed, required);
         }
         pub fn verifyAdoption(self: @This(), txn: *docstore.DocStore.Txn, head: @import("../schema_validation/publication.zig").Head, owner: @import("../schema_validation/publication.zig").Owner, signed: @import("../schema_validation/attestation.zig").SignedObservation, destination: *const @import("antfly_local_sources").storage_db_relational_schema_root_contract.Evidence) !@import("../schema_validation/attestation.zig").VerifiedObservation {
             // Only THIS writer's irreversible pre-install cancellation may
@@ -87680,8 +87698,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         } else if (std.mem.startsWith(u8, row.key, proof_prefix)) {
             if (index_publication.StoredProof.hasNativePin(row.value))
                 required_version = @max(required_version, topology_protocol.index_command_fence_version);
-            if (std.mem.startsWith(u8, row.value, index_publication.StoredProof.hybrid_magic))
-                required_version = @max(required_version, ProofPolicy.index_publication.version());
+            if (!std.mem.startsWith(u8, row.value, index_publication.StoredProof.hybrid_magic)) return error.InvalidMetadataSnapshot;
+            required_version = @max(required_version, ProofPolicy.index_publication.version());
         } else if (std.mem.startsWith(u8, row.key, heads_prefix)) {
             const head = try index_progress.Head.decode(row.value);
             const decided = head.phase == .installing or head.phase == .releasing or head.phase == .published;
@@ -95094,6 +95112,20 @@ test "managed table file journal fences metadata voters, encrypted placements, s
         try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(a, group, .{ .observe = reserve }));
         try store.applyStandaloneCommand(group, decoded);
         _ = try store.managedTableFileControlJson(scratch, group, .{ .observe = reserve });
+        {
+            // A plan can predate enrollment of the second key. The first
+            // installation must authenticate both signatures against it.
+            var txn = try store.store.beginReadTxn();
+            defer txn.abort();
+            var address_buf: [192]u8 = undefined;
+            const address = try plan.key(&address_buf);
+            const pending = try scratch.dupe(u8, try txn.get(address));
+            const reserved = try ApplyStore.verifyManagedFileRecord(scratch, &txn, group, address, pending);
+            try std.testing.expect(reserved.entry.installed == null);
+            try std.testing.expectEqual(topology_protocol.managed_table_file_version, reserved.version);
+            const installed = try std.json.Stringify.valueAlloc(scratch, managed_file.Entry{ .plan = plan, .installed = ack }, .{});
+            try std.testing.expectError(error.InvalidCatalogRecord, ApplyStore.verifyManagedFileRecord(scratch, &txn, group, address, installed));
+        }
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
         const pq_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
             .version = topology_protocol.managed_file_installation_pq_version,
@@ -95375,10 +95407,7 @@ test "schema validation publication fences new admission but preserves exact rep
             // The snapshot writer rejects an unattested signer before the
             // installer has a chance to detect the orphaned preparation.
             try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(a, &txn, group, null));
-            const signer = proofs[0].proof.identity;
-            var enrollment_buf: [128]u8 = undefined;
-            const enrollment_key = try store_root_enrollment.key(&enrollment_buf, group, signer.store_id, signer.root_incarnation);
-            try txn.put(enrollment_key, try std.json.Stringify.valueAlloc(a, signer, .{}));
+            try schema_validation.testEnrollPreparation(&txn, prepared.head);
             break :blk try store.buildMetadataSnapshotTxn(a, &txn, group, null);
         };
         const good = blk: {
@@ -95413,6 +95442,7 @@ test "schema validation publication fences new admission but preserves exact rep
         const PriorAdmission = struct {
             pub fn admit(_: @This(), _: anytype, _: plan_mod.Plan, _: []const attestation.SignedPreparation) !void {}
         };
+        try schema_validation.testEnrollPreparation(&txn, prepared.head);
         try schema_validation.begin(a, &txn, &prepared, &proofs, &.{input}, PriorAdmission{});
         try txn.commit();
     }
