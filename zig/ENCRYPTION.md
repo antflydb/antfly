@@ -1407,6 +1407,17 @@ reproduce the v0.3.12 layout. The [released job drills](../docs/plans/encryption
 also resumed native and portable jobs admitted by v0.3.10 and v0.3.12
 Raft clusters. Those results belong to the earlier candidate recorded
 there. Rerun `released-restore-jobs` on the package being qualified.
+
+A released Raft worker could reserve fresh tables before the catalog
+tracked document statement timelines. Both the named source connection
+and its location must be present in the retained plan. To complete such
+a job, the coordinator binds a new publication to the committed catalog incarnation
+and the existing plan digest. Metadata verifies the source seals, checks
+both receipts for every shard and derives the destination timeline
+requirements from the table definitions. Only the destination table
+records receive new markers. The signed plan and receipts stay unchanged.
+A bare publish cannot enroll an unmarked document. This upgrade excludes
+overwrites, SQL rewrites and jobs that import an active timeline.
 [Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Schema scratch tests](pkg/antfly-embedded/src/storage/schema_spool.zig)
 
 ## Hosted deployment responsibilities
@@ -9358,6 +9369,21 @@ Security barriers, row policies and non-repeatable
 expressions keep their evaluation requirements. Every private reference
 still participates in admission and revocation checks.
 
+An ungrouped aggregate over a managed table can check a public condition
+before opening private inputs. Every aggregate must require the same
+bound condition, including parameter positions. For example, both
+`count(notes) FILTER (WHERE visits = $1)` and
+`count(CASE WHEN visits = $1 THEN notes END)` can reject a row by
+`visits` before opening `notes`. Each requires the grant on `notes`
+even when no rows match. The conditional form requires a single branch,
+a NULL fallback and a reducer that ignores NULL. An array aggregate
+must preserve its NULL elements.
+
+The original expressions still run on each returned row so a fallback
+scan may safely return extra rows. Grouped queries retain groups with
+no matches. This optimization skips queries with a separate `WHERE`,
+different conditions, an unconditional input or a private condition.
+
 To reproduce the comparison, run the [managed SQL benchmark](../scripts/bench/managed_sql_encryption.py)
 from the checkout with the embedded SDK test dependencies. Use a private
 scratch directory on an encrypted volume and the library digest recorded
@@ -9373,7 +9399,11 @@ python3 scripts/bench/managed_sql_encryption.py \
 `--check` verifies results and counters without recording latency. The
 harness repeats a selective predicate with and without an index grant,
 checks a miss and a public top-K, then runs public and protected joins
-and a grouped private expression. Two pairs of set queries return identical
+and a grouped private expression. A count and a sum sharing a public
+filter must open one cell per matching row. A miss must open zero and
+return a count of zero. Counting a materialized producer without reading
+any of its columns must keep its row count and open zero private cells.
+Two pairs of set queries return identical
 aggregates using public lengths or measured private lengths. With two
 independent scans the private case must open two cells per input row.
 With two consumers of one shared scan it must open one. Both public cases
@@ -13891,6 +13921,15 @@ checks. Resume the repair and collect a new inventory after it finishes.
 The `.progress` file alone contains offsets and hashes. It requires no
 additional key. The [inventory tests](../scripts/test_quepaxa_journals.py)
 check that the recovery tools recognize native transfer filenames.
+
+The QuePaxa document and relational migration drills also interrupt a
+learner copy after a durable write. Version 4 of the migration evidence
+binds the learner receipt to the incoming voter, backup, plan, group,
+cut and confirmed byte count. The verifier reconstructs the `QPSPOOL1`
+progress record and checks its digest. Retrying the same cut must reuse
+the file and preserve its contents. A different donor may then supply a
+different cut. Activation has to cover both cuts and the progress file
+must be removed. A canceled plan cannot supply the completed receipt.
 
 For a stopped QuePaxa data voter, collect the WAL selected by
 `quepaxa-voter-wal.v1`. The inventory pins the selector, generation ID,
