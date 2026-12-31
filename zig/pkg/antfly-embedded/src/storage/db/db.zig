@@ -71565,6 +71565,13 @@ pub const DB = struct {
             visibility.exclusion_query_json = "";
             visibility.exclusion_text = null;
             const scope = reader.parent_scope orelse ordinal_scope orelse try resolveFilter(arena, reader.db, reader.txn, visibility, reader.generation, reader.needs_visibility, null, reader.owner_range, reader.scope_bound, &BindingMap.empty);
+            // A graph identity stamp reserves no rows. Preserve the owner
+            // generation and the normal delivery checks without walking
+            // every primary document just to report an empty relation.
+            if (membership and histograms == null and scope.include == .none) {
+                try reader.validateCurrent();
+                return .{ .request = req, .result = .{ .alloc = a, .hits = &.{}, .total_hits = 0, .read_revision = reader.revision, .target_revision = reader.target, .identity_read_generation = reader.generation } };
+            }
             const Batch = aggregations_mod.ExactDateHistograms.ProjectedBatch;
             const Scan = struct {
                 pin: *const PrimaryScan,
@@ -72829,10 +72836,40 @@ pub const DB = struct {
     /// Check kinds under apply ownership after checking every incarnation
     /// and the current audience in searchRequestAtCurrentIdentityGeneration.
     fn requirePrimaryGraphAliases(self: *DB, req: types.SearchRequest) !void {
+        // A ranked traversal can subsequently enumerate MATCH anchors or
+        // hydrate a bounded set of selected IDs. It must retain *all* input
+        // incarnations, even though this read only consumes the primary.
+        const selected_rows = req.filter_doc_ids_positive or (!req.include_stored and req.order_by.len == 1);
+        var graph = false;
         for (req.index_alias_fences) |binding| {
             const cfg = self.core.index_manager.get(binding.name) orelse return error.CatalogGenerationChanged;
-            if (cfg.kind != .graph) return error.UnsupportedQueryRequest;
+            switch (cfg.kind) {
+                .graph => graph = true,
+                .full_text, .dense_vector, .sparse_vector => if (!selected_rows) return error.UnsupportedQueryRequest,
+                .algebraic => return error.UnsupportedQueryRequest,
+            }
         }
+        if (!graph) return error.UnsupportedQueryRequest;
+    }
+
+    /// A generated graph may be the only protected component of a
+    /// primary-document text ranking. Both the actual scoring index and a
+    /// graph must be among the already validated incarnation fences.
+    fn primaryGraphSeed(self: *DB, req: types.SearchRequest, reader: *TextStatement) bool {
+        const source = reader.source orelse return false;
+        if (reader.parent_source != null or reader.asset != null or req.hierarchy_grouped_matches or
+            req.return_mode != .member or req.aggregations_json.len != 0 or
+            db_query_projection.buildSearchFieldSelectionPlan(req).special.any()) return false;
+        const text = self.core.index_manager.textIndexEntry(source.name) orelse return false;
+        if (!text.coversPrimaryDocuments() or text.isPrivacyProjection()) return false;
+        var scored = false;
+        var graph = false;
+        for (req.index_alias_fences) |binding| {
+            if (std.mem.eql(u8, binding.name, source.name)) scored = true;
+            const cfg = self.core.index_manager.get(binding.name) orelse return false;
+            if (cfg.kind == .graph) graph = true;
+        }
+        return scored and graph;
     }
 
     const AudiencePopulation = enum { scored, sparse, graph_membership };
@@ -72844,8 +72881,14 @@ pub const DB = struct {
         const audience = req.recorded_context_audience orelse return;
         const grouped_passages = reader.asset != null and reader.passages and
             req.hierarchy_grouped_matches and req.return_mode == .parent_with_chunks;
-        if (reader.reservation != null or reader.peers.len != 0 or
-            (!reader.mixed_members and !grouped_passages and vectors.len == 0 and population == .scored)) return error.UnsupportedQueryRequest;
+        if (reader.peers.len != 0) return error.UnsupportedQueryRequest;
+        if (!reader.mixed_members and !grouped_passages and vectors.len == 0 and population == .scored) {
+            if (!self.primaryGraphSeed(req, reader)) return error.UnsupportedQueryRequest;
+            // This grant belongs to the selected publication. Never align it
+            // to a reserved replacement after checking the ledger below.
+            reader.discardReservations();
+        }
+        if (reader.reservation != null) return error.UnsupportedQueryRequest;
         if (reader.source != null or vectors.len == 0)
             try self.requirePublicationAudienceAt(&reader.txn, audience);
         for (vectors) |*pin| {
@@ -73049,7 +73092,7 @@ pub const DB = struct {
         // never returns documents and primaryStatementRows proves ID order.
         const graph_membership = membership and req.index_alias_fences.len != 0 and
             (req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
-                (!req.include_stored and req.order_by.len == 1));
+                req.filter_doc_ids_positive or (!req.include_stored and req.order_by.len == 1));
         if (membership) {
             // Only normalize the generic capability probe. The primary
             // transaction retains the grant for both capture and delivery.

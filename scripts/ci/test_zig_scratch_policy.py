@@ -10026,7 +10026,18 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
     def test_filter_and_ranked_producers_follow_the_physical_read(self):
         scope = (ROOT / "antfly/src/api/context_index_access.zig").read_text()
-        selection = function_flow(scope, "selectAlloc")
+        self.assertIn(
+            "selectForStatementAlloc(a,indexes_json,request,false)",
+            function_flow(scope, "selectAlloc"),
+        )
+        server = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        self.assertIn(
+            "scope.selectForStatementAlloc(a,table.indexes_json,query.*,tables_api.hasDocumentStatementOwner(&table))",
+            function_flow(server, "requireContextIndexQueryRead"),
+        )
+        selection = function_flow(scope, "selectForStatementAlloc")
+        self.assertIn("tables_api.liveDocumentStatement(active,request)", selection)
+        self.assertIn("activeandtables_api.graphIdentityOnly(request)", selection)
         self.assertIn(
             "trycollectFilterTextIndex(a,&membership,request,catalog)", selection
         )
@@ -10056,7 +10067,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         walk = function_flow(scope, "producerScopeAlloc")
         self.assertIn("trywalk.pushGraph(target,source.graph.graph_index)", walk)
         self.assertIn("trywalk.pushRanked(target,source.search)", walk)
-        selection = function_flow(scope, "selectAlloc")
+        selection = function_flow(scope, "selectForStatementAlloc")
         self.assertIn("selected_inputs:IndexInputs=", selection)
         self.assertIn("tryselected_inputs.collect(a,name,config)", selection)
         inputs = function_flow(

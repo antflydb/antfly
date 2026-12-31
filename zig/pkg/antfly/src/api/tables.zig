@@ -2309,8 +2309,12 @@ pub fn primaryReachablePage(alloc: std.mem.Allocator, req: db_mod.types.SearchRe
         try @import("distributed_reachable.zig").hasPredicate(alloc, req);
 }
 
+pub fn hasDocumentStatementOwner(table: *const metadata_table_manager.TableRecord) bool {
+    return table.statement_timeline != null and table.storage.engine == .local;
+}
+
 pub fn timelineDocumentStatement(table: *const metadata_table_manager.TableRecord, req: db_mod.types.SearchRequest) bool {
-    return liveDocumentStatement(table.statement_timeline != null and table.storage.engine == .local, req);
+    return liveDocumentStatement(hasDocumentStatementOwner(table), req);
 }
 
 /// A first ID page or count on an active timeline uses the primary reader.
@@ -2349,10 +2353,22 @@ pub fn graphRequestHasRetrievalLane(req: db_mod.types.SearchRequest) bool {
     };
 }
 
+/// The graph coordinator needs the source identity generation even when
+/// no hit list seeds the graph. This operation has no ranked text input.
+pub fn graphIdentityOnly(req: db_mod.types.SearchRequest) bool {
+    return req.graph_queries.len != 0 and !graphRequestHasRetrievalLane(req) and
+        req.graph_retrievers.len == 0 and req.graph_metric_queries.len == 0 and
+        req.graph_metric_rerank == null and req.aggregations_json.len == 0 and
+        req.relation_aggregations_json.len == 0 and req.doc_value_aggregations_json.len == 0 and
+        req.hierarchy_children == null and req.document_authority_mode == .none and
+        req.native_query_cut == null and req.remote_snapshot == null and req.lake_read == null and
+        req.read_mode != .snapshot;
+}
+
 // A traversal owns its graph callbacks and edge clock. Its explicit
 // match-all retrieval still reads primary rows, exactly like a document
-// query. A graph-only request instead uses match-none for a generation
-// stamp and must never grow an implicit document scan.
+// query. A graph-only request instead takes an empty generation stamp
+// and must never grow an implicit document scan.
 pub fn graphPrimaryPage(active: bool, req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
     if (!active or req.graph_queries.len == 0 or !graphRequestHasRetrievalLane(req)) return null;
     var rows = req;
@@ -2420,7 +2436,7 @@ pub fn routeQueryRequestToActiveReadIndex(
     // Choose the base reader before assigning an incidental text index.
     // The graph coordinator must make the same choice after admission.
     const primary = timelinePrimaryRows(table, req.*) or
-        graphPrimaryPage(table.statement_timeline != null and table.storage.engine == .local, req.*) != null;
+        graphPrimaryPage(hasDocumentStatementOwner(table), req.*) != null;
     if (!primary and (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*))) return;
     const hybrid_background = !primary and try needsHybridBackground(alloc, req.*);
     if (!hybrid_background and !queryNeedsPrimaryTextIndex(req.*)) return;
