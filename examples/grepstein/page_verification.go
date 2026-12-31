@@ -554,6 +554,9 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 		if errors.As(err, &upstream) && upstream.StatusCode == 404 && version == "0" {
 			continue
 		}
+		if qualificationUnauthorized(err) {
+			return err
+		}
 		if err != nil || version == "0" || h.Get("X-Antfly-Version") != version {
 			return fmt.Errorf("%s: review state changed during qualification", c.snapshot.ID)
 		}
