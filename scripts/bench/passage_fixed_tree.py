@@ -51,6 +51,7 @@ POLICIES = {
     "selected": {"SELECTED_POSTING_READS": 1},
     "adaptive": {"ADAPTIVE_POSTING_READS": 1},
     "mapped": {"ORDERED_POSTING_READS": 0},
+    "shipping": {},
     "window256": {"WINDOW_POSTING_READS": 1},
     "lsm32": {},
     "lsm16": {},
@@ -59,6 +60,15 @@ POLICIES = {
     "lsm16-adaptive": {"ADAPTIVE_POSTING_READS": 1},
 }
 PROBE = Path(__file__).with_name("passage_tree_probe.py").read_text()
+
+
+def policy_flags(arm):
+    # Keep the original ordered control and all its single-factor variants
+    # comparable across the default change. Only shipping inherits the binary.
+    flags = {"ANTFLY_EXPERIMENT_" + k: v for k, v in POLICIES[arm].items()}
+    if arm != "shipping":
+        flags.setdefault("ANTFLY_EXPERIMENT_ORDERED_POSTING_READS", 1)
+    return flags
 
 
 def cache_mib(arm):
@@ -365,7 +375,7 @@ def exercised(row, control_bypasses=0):
             for s in row["stage_io"].values()
         ):
             return False
-    if row["arm"] == "mapped":
+    if row["arm"] in ("mapped", "shipping"):
         if not row.get("stage_io") or row["posting_requests"]["windows"]:
             return False
         if any(
@@ -466,7 +476,9 @@ def run(args):
         raise ValueError("counter, guard and no-scan require --prime controls")
     if args.trace_stages and args.callers != 1:
         raise ValueError("stage attribution requires a single caller")
-    if {"mapped", "window256"}.intersection(args.arms) and not args.trace_stages:
+    if {"mapped", "shipping", "window256"}.intersection(
+        args.arms
+    ) and not args.trace_stages:
         raise ValueError("posting policy comparison requires stage attribution")
     if docker("ps", "-q"):
         raise RuntimeError("benchmark requires an idle VM")
@@ -570,7 +582,7 @@ def run(args):
             name = f"{i:02d}-{arm}"
             stage = name
             hold = args.hold_mib - (args.release_mib if arm == "relief" else 0)
-            flags = {"ANTFLY_EXPERIMENT_" + k: v for k, v in POLICIES[arm].items()}
+            flags = policy_flags(arm)
             lines = execute(
                 owner,
                 dict(

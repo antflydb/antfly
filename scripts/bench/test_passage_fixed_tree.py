@@ -156,17 +156,35 @@ class FixedTree(unittest.TestCase):
         row["stage_io"]["repeat"]["ordered_postings"]["spans"] = 20
         self.assertFalse(fixture.exercised(row))
 
+    def test_ordered_control_is_independent_of_the_worker_default(self):
+        key = "ANTFLY_EXPERIMENT_ORDERED_POSTING_READS"
+        self.assertEqual(fixture.policy_flags("shipping"), {})
+        self.assertEqual(fixture.policy_flags("mapped"), {key: 0})
+        self.assertEqual(fixture.policy_flags("control"), {key: 1})
+        for arm in (
+            "window256",
+            "selected",
+            "adaptive",
+            "resident16",
+            "lsm16-adaptive",
+        ):
+            self.assertEqual(fixture.policy_flags(arm)[key], 1)
+
     def test_mapped_policy_requires_admission_and_no_ordered_work(self):
         row = self.row()
-        row.update(arm="mapped", flags={"ANTFLY_EXPERIMENT_ORDERED_POSTING_READS": 0})
-        self.assertFalse(fixture.exercised(row))
-        row["stage_io"] = {
-            p: dict(scan_admission=dict(spans=20), ordered_postings=dict(spans=0))
-            for p in ["indexed", "repeat"]
-        }
-        self.assertTrue(fixture.exercised(row))
-        row["stage_io"]["repeat"]["ordered_postings"]["spans"] = 1
-        self.assertFalse(fixture.exercised(row))
+        for arm in ("mapped", "shipping"):
+            row.update(arm=arm, flags=fixture.policy_flags(arm), stage_io={})
+            self.assertFalse(fixture.exercised(row))
+            row["stage_io"] = {
+                p: dict(scan_admission=dict(spans=20), ordered_postings=dict(spans=0))
+                for p in ["indexed", "repeat"]
+            }
+            self.assertTrue(fixture.exercised(row))
+            row["stage_io"]["repeat"]["ordered_postings"]["spans"] = 1
+            self.assertFalse(fixture.exercised(row))
+            row["stage_io"]["repeat"]["ordered_postings"]["spans"] = 0
+            row["stage_io"]["indexed"]["scan_admission"]["spans"] = 0
+            self.assertFalse(fixture.exercised(row))
 
     def test_adaptive_flat_path_must_use_changed_window(self):
         def active():
