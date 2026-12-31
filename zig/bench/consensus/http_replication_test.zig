@@ -1436,6 +1436,39 @@ fn exerciseColdRead(limit: ?std.Io.Limit) !void {
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
 
+test "QuePaxa HTTP read admission repairs a local vote that arrived before frozen capture" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    // Force the reader to be the other recorder in the write quorum.
+    cluster.stop(2);
+    const reader = &cluster.peers[1];
+    var rng = std.Random.DefaultPrng.init(725);
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/local-vote", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+    var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+
+    try std.testing.expectEqual(0, try reader.readBarrier(&sink, rng.random(), 0, 0));
+    const previous = try reader.captureFrozenPrefix(&sink);
+    try std.testing.expectEqual(1, try cluster.peers[0].submit(1, "put:r=one", rng.random(), 64));
+    try std.testing.expectEqual(1, try reader.log.readUpperBound());
+    // No announcement follows the vote. Repeated captures cannot
+    // advance storage or certify the previously admitted prefix.
+    for (0..4) |_| try std.testing.expectError(error.ReadUnavailable, reader.captureFrozenPrefix(&sink));
+    try std.testing.expectEqual(0, reader.log.committed);
+    try std.testing.expectEqual(0, try sink.appliedIndex(group_id));
+    try std.testing.expectError(error.ReadUnavailable, reader.validateFrozenPrefix(&sink, previous));
+
+    try std.testing.expectEqual(1, try reader.readBarrier(&sink, rng.random(), 1, 64));
+    const current = try reader.captureFrozenPrefix(&sink);
+    try std.testing.expectEqual(1, current.index);
+    try std.testing.expectEqual(1, try reader.validateFrozenPrefix(&sink, current));
+    try std.testing.expectError(error.ReadUnavailable, reader.validateFrozenPrefix(&sink, previous));
+}
+
 test "QuePaxa HTTP read quorum includes a voter blocked in projection without publishing its application" {
     const io = std.testing.io;
     const Sink = struct {

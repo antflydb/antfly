@@ -2010,6 +2010,29 @@ stops one voter, stalls another during apply and then fails its storage
 callback. The reader recovers both decisions. The stalled voter retains
 its prior application cursor and its next probe observes a newer vote.
 
+### Statement reads during application
+
+A voter can record a new vote between a quorum read and the local
+snapshot. While storage is frozen, the reader can check the applied
+prefix but cannot repair it. In the [HTTP test](../../bench/consensus/http_replication_test.zig),
+the reader records a vote for slot one with the third voter offline.
+Four capture attempts leave its committed and applied positions at zero.
+A fresh quorum read applies the command. The reader can then certify
+slot one and still rejects the old proof.
+
+The [shared statement reader](../../pkg/antfly/src/api/search_cohort.zig)
+keeps the other shards pinned. After four failed prefix checks it
+repeats admission once for that shard outside the storage fence. The
+original retry count and deadline still apply. Only a prefix failure
+counts toward the four misses. A capture reporting backpressure does
+not count.
+
+The [encrypted merge test](../../e2e/antfly/test_encrypted_mixed_merge.py)
+previously returned HTTP 504 during setup. The case passed on both
+engines at `bfa56880dd`. Three more QuePaxa runs returned HTTP 200 for
+all 750 timed queries. The longest took 2.83 seconds. These runs used
+a stripped Debug server and the original five-second admission budget.
+
 ### WAL compaction during catch-up
 
 On both engines the [active journal](../../pkg/antfly/src/storage/wal_runtime.zig)
