@@ -264,6 +264,9 @@ const State = struct {
     graph: *const Graph,
     publishing: bool = false,
     exact_predicate: ?struct { conditions: usize, interval: bool } = null,
+    // A single scan can be under several SELECT frames. Only the frame
+    // whose entire WHERE was admitted may further narrow its reducer input.
+    reduction_where: ?*const scalar.Program = null,
     conditions: [64]std.ArrayList(catalog.Condition) = @splat(.empty),
     hints: [64]std.ArrayList(@import("../storage/relational_index.zig").ExpressionEqualityHint) = @splat(.empty),
     primary_keys: [64]?[]const u8 = @splat(null),
@@ -424,7 +427,6 @@ const State = struct {
             }
         }
         if (bound.scalars.predicate) |*program| try self.prepareProgram(self.relation.root, null, null, program, bound.scalars.columns, .predicate);
-        try self.prepareReductionFilter(bound);
         for (self.graph.entries, 0..) |entry, index| {
             try checkpoint(self);
             switch (entry.node.operation) {
@@ -438,6 +440,7 @@ const State = struct {
                 else => {},
             }
         }
+        try self.prepareReductionFilter(bound);
         for (self.join_inputs, 0..) |input, i| {
             if (input.terms.items.len != 0 or self.conditions[i].items.len != 0) {
                 try self.prepareJoinBounds();
@@ -721,10 +724,21 @@ const State = struct {
             source = query.source;
         }
         if (source.operation != .scan or source.operation.scan.index != 0 or source.restrictsPushdown() or
-            statement.predicate != null or statement.limit != null or statement.offset != null or
+            statement.limit != null or statement.offset != null or
             statement.scalar_cardinality_limit or frame.window != null) return;
         const aggregate = frame.aggregate orelse return;
-        if (aggregate.input.predicate != null or aggregate.constant_count != 0) return;
+        if (aggregate.constant_count != 0) return;
+        if (aggregate.input.predicate) |*where| {
+            // A partial WHERE could still read private values, raise an
+            // error or have effects on rows excluded by FILTER. Require
+            // this invocation's exact bound predicate, including its slots.
+            const admitted = self.reduction_where orelse return;
+            const frame_where = if (frame.scalars.predicate) |*program| program else return;
+            if (statement.predicate == null or admitted != frame_where or
+                admitted.instructions.ptr != where.instructions.ptr or admitted.root != where.root or
+                where.externalEffects() or !where.repeatable()) return;
+            for (self.conditions[0].items) |condition| if ((try scan.table.column(condition.column)).read_type_guard) return;
+        } else if (statement.predicate != null or frame.scalars.predicate != null) return;
         const guard = aggregate.commonInputFilter() orelse return;
         for (aggregate.input.projections) |optional| if (optional) |*program| {
             if (program.externalEffects() or !program.repeatable()) return;
@@ -775,16 +789,21 @@ const State = struct {
                 .checkpoint = checkpoint,
                 .clock_values = self.backend.clock_values,
             });
+            const complete_conditions = facts.complete_public_conditions and !facts.primary_interval and
+                facts.primary_key == null and facts.conditions.len <= 256 -| self.conditions[index].items.len;
             if (purpose == .aggregate_filter) {
                 // Keep the SQL FILTER or CASE and the original grants intact.
                 // A partial predicate cannot prune reducer inputs, confer a
                 // top-K proof, or seed join bounds.
-                if (!facts.complete_public_conditions or facts.primary_interval or facts.primary_key != null or
-                    facts.conditions.len > 256 -| self.conditions[index].items.len) return;
+                if (!complete_conditions) return;
                 for (facts.conditions) |condition| if ((try scan.table.column(condition.column)).read_type_guard) return;
                 try self.conditions[index].appendSlice(self.a, facts.conditions);
+                self.exact_predicate = null;
                 return;
             }
+            if (complete_conditions and on == null and source.operation == .scan and self.relation.scans.len == 1 and
+                scan.request.conditions.len == 0 and self.conditions[index].items.len == 0)
+                self.reduction_where = program_;
             if (owner == null and on == null and self.relation.scans.len == 1 and
                 facts.complete_public_conditions and scan.request.conditions.len == 0 and
                 self.conditions[index].items.len == 0 and self.canNarrowId(.{ .scan = index, .column = "_id" }))
@@ -1120,6 +1139,8 @@ test "SQL relation access authorizes each alias before projecting live managed f
         .{ .sql = "SELECT count(notes) FILTER (WHERE visits = 128) FROM reports", .grants = &.{1} },
         .{ .sql = "SELECT d.n FROM (SELECT count(notes) FILTER (WHERE visits=3) AS n FROM reports) d", .grants = &.{1} },
         .{ .sql = "WITH q AS MATERIALIZED (SELECT count(CASE WHEN visits=3 THEN notes END) AS n FROM reports) SELECT n FROM q", .grants = &.{1} },
+        .{ .sql = "SELECT d.n FROM (SELECT count(notes) FILTER (WHERE visits=3) AS n FROM reports WHERE visits=5) d", .grants = &.{1} },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT count(CASE WHEN visits=3 THEN notes END) AS n FROM reports WHERE visits>=2 AND balance>0) SELECT n FROM q", .grants = &.{3} },
         .{ .sql = "SELECT count(CASE WHEN visits = 128 THEN notes END) FROM reports", .grants = &.{1} },
         .{ .sql = "SELECT count(CASE WHEN balance > 0 THEN notes END) FROM reports", .grants = &.{3} },
         .{ .sql = "SELECT sum(balance) FILTER (WHERE visits = 3),count(notes) FILTER (WHERE visits = 3) FROM reports", .grants = &.{3} },
@@ -1669,6 +1690,53 @@ test "SQL relation access narrows only a single managed aggregate input before d
                 try t.expectEqual(catalog.Condition.Op.eq, term.op);
                 try t.expectEqual(3, term.value.integer);
             }
+        }
+    }
+}
+
+test "SQL relation access intersects managed aggregate filters with a fully public scoped WHERE" {
+    const t = std.testing;
+    const a = t.allocator;
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const reduce = "count(notes) FILTER (WHERE visits=3) AS n";
+    const Case = struct { sql: []const u8, narrowed: bool = false };
+    for ([_]Case{
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records WHERE active) d", .narrowed = true },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT count(CASE WHEN visits=3 THEN notes END) AS n FROM records WHERE active) SELECT n FROM q", .narrowed = true },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records WHERE active AND balance>0) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records WHERE active AND visits+1>2) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records WHERE active AND gen_random_uuid() IS NOT NULL) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records WHERE active GROUP BY visits) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT " ++ reduce ++ " FROM records WHERE active LIMIT 1) d" },
+        .{ .sql = "SELECT d.n,d.m FROM (SELECT " ++ reduce ++ ",count(*) AS m FROM records WHERE active) d" },
+        .{ .sql = "SELECT d.n FROM (SELECT count(notes) FILTER (WHERE visits=3 AND balance>0) AS n FROM records WHERE active) d" },
+    }) |case| {
+        errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const owned = arena.allocator();
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        const bound = try @import("describe.zig").bind(owned, backend, &compiled, &.{});
+        const original = bound.relation.?.scans[0];
+        const plan = try preparePlan(owned, a, backend, &bound, &.{});
+        try t.expect(!plan.exact_filter);
+        try t.expectEqual(1, plan.scans.len);
+        const scan = plan.scans[0];
+        try t.expectEqual(0, original.request.conditions.len);
+        try t.expectEqualDeep(original.request.fields, scan.request.fields);
+        try t.expectEqualDeep(original.table.managed_private_projections, scan.table.managed_private_projections);
+        try t.expect(scan.request.row_goal == null and scan.request.managed_candidates == null);
+        const terms = scan.request.conditions;
+        try t.expectEqual(@as(usize, if (case.narrowed) 2 else 1), terms.len);
+        try t.expectEqualStrings("active", terms[0].column);
+        try t.expectEqual(.eq, terms[0].op);
+        try t.expect(terms[0].value.bool);
+        if (case.narrowed) {
+            try t.expectEqualStrings("visits", terms[1].column);
+            try t.expectEqual(.eq, terms[1].op);
+            try t.expectEqual(3, terms[1].value.integer);
         }
     }
 }
