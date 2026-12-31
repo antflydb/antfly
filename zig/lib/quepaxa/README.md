@@ -1404,6 +1404,19 @@ and a revision for worker callbacks. The planning view retains table identity,
 SQL persistence, ranges and merged group status while omitting definitions.
 Neither view replaces a complete admin snapshot.
 
+A restarted data voter may keep its identity and move to a different peer
+port. A public read can route through another replica while the local writer
+still has the old address. If the admission read for a direct row mutation
+cannot obtain a quorum, the writer checks the registered peer addresses
+once within the request deadline. It can update an existing route for the
+same group and metadata incarnation. A newer local update takes precedence
+over a delayed reply, and discovery cannot reopen a removed route.
+
+Only an address change permits a new admission attempt. The writer still
+has to verify the mount, establish a fresh quorum and check the receipt
+against the applied prefix. This path ends before proposal. After possible
+submission an uncertain outcome still requires reconciliation.
+
 A routing notification wakes waiters to read the durable cursor. A caller
 that needs proof of absence must also pass the backend's read barrier.
 Graph journal admission returns the active decoder version, metadata group

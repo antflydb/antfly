@@ -3154,7 +3154,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     sample.end(.admission_probe_ns);
                     sample.end(.statement_admission_ns);
                 };
-                break :capture captureMountedStatement(ptr, read, &prefix) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+                break :capture captureMountedStatement(ptr, read, &prefix) catch |err| {
+                    // Only the direct row path can renew peer addresses here.
+                    // No proposal or receipt evaluation has run for this attempt.
+                    if (submission == .rows and err == error.QuorumUnavailable) return error.MountedRowQuorumMiss;
+                    return @import("statement_recovery.zig").beforeMountedProposal(err);
+                };
             };
             const expected: *const TableHost.StatementCut = switch (submission) {
                 .prepared => |prior| blk: {

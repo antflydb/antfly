@@ -35905,6 +35905,7 @@ pub const DataServer = struct {
         };
         var refresh_projection = false;
         var retried_stale_vote = false;
+        var refreshed_peers = false;
         const visibility_target: AppliedTarget = while (true) {
             try cancellation.check();
             try fence.admission_cancellation.check();
@@ -35974,6 +35975,7 @@ pub const DataServer = struct {
                 .mounted => |current| if (current != mounted) return no_mount,
                 else => return no_mount,
             }
+            const routes = if (direct and !refreshed_peers) shards.endpoints.observe() else null;
             const proposal_time = self.dataRaftRealtimeNs();
             const root = mounted.submitMutation(.{
                 .batch_effects = batch_effects,
@@ -36000,6 +36002,21 @@ pub const DataServer = struct {
                     .history_commit_ns = if (@import("history_clock_entry.zig").eligible(req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
                 },
             }) catch |err| switch (err) {
+                error.MountedRowQuorumMiss => {
+                    // A restart may have moved a voter's HTTP listener. Leave
+                    // the mount before discovery. Only changed addresses merit
+                    // one new admission read under the original fence and clock.
+                    const observed = routes orelse return no_mount;
+                    refreshed_peers = true;
+                    try cancellation.check();
+                    try candidate.admission_cancellation.check();
+                    const changed = self.refreshMountedPeerAddresses(shards, observed, candidate, owner_budget) catch |failure| switch (failure) {
+                        error.OutOfMemory, error.Canceled, error.Cancelled => return failure,
+                        else => return no_mount,
+                    };
+                    if (!changed) return no_mount;
+                    continue;
+                },
                 // A producer-bound vote may be prepared once more only after
                 // a deterministic rejection in the chosen command result.
                 // A dispatch failure says nothing about the outcome.
@@ -50335,6 +50352,56 @@ pub const DataServer = struct {
             intent.store_id == registration.store_id;
     }
 
+    fn shardPeerAddress(snapshot: *const antfly.metadata_api.AdminSnapshot, intent: antfly.raft.PlacementIntent) ?antfly.raft.PeerEndpoint {
+        const store = findSnapshotStore(snapshot.stores, intent.store_id) orelse return null;
+        if (store.node_id != intent.record.local_node_id or store.raft_url.len == 0) return null;
+        return .{ .protocol = .http, .address = store.raft_url };
+    }
+
+    fn refreshMountedPeerAddresses(
+        self: *DataServer,
+        host: *@import("quepaxa_shards.zig").Host,
+        observed: antfly.raft.MemoryPeerResolver.Observation,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+    ) !bool {
+        const registration = self.store_registration orelse return false;
+        const remote = self.remote_metadata orelse return false;
+        // Keep room for the new probe. Discovery is coalesced with other
+        // routing misses and never acquires the replica reconciliation lock.
+        var discovery = budget;
+        const now = discovery.nowNs();
+        const remaining = (discovery.deadline_ns orelse return false) -| now;
+        discovery.deadline_ns = now +| @min(remaining / 2, std.time.ns_per_s);
+        const owner = (try remote.peerSnapshotAfterMiss(.{ .clock = discovery })) orelse return false;
+        defer owner.release();
+        return refreshShardPeerAddresses(&host.endpoints, observed, &owner.snapshot, registration.node_id, fence, discovery);
+    }
+
+    fn refreshShardPeerAddresses(
+        endpoints: *antfly.raft.MemoryPeerResolver,
+        observed: antfly.raft.MemoryPeerResolver.Observation,
+        snapshot: *const antfly.metadata_api.AdminSnapshot,
+        local_node: u64,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+    ) !bool {
+        try budget.checkpoint();
+        try fence.admission_cancellation.check();
+        if (fence.metadata_incarnation == null or fence.metadata_group_id != snapshot.status.metadata_group_id or
+            !std.meta.eql(fence.metadata_incarnation, snapshot.status.metadata_incarnation)) return false;
+        const group = fence.route.group_id;
+        var changed = false;
+        for (snapshot.placement_intents, 0..) |intent, i| {
+            try budget.checkpointIndex(i);
+            if (intent.record.group_id != group or intent.record.bootstrap_mode != .quepaxa_genesis or
+                intent.record.local_node_id == local_node) continue;
+            const endpoint = shardPeerAddress(snapshot, intent) orelse continue;
+            if (try endpoints.refreshExisting(observed, group, intent.record.local_node_id, &.{endpoint})) changed = true;
+        }
+        return changed;
+    }
+
     fn syncQuePaxaShards(
         self: *DataServer,
         host: *@import("quepaxa_shards.zig").Host,
@@ -50491,9 +50558,8 @@ pub const DataServer = struct {
         for (snapshot.placement_intents) |intent| {
             const group = intent.record.group_id;
             if (!desired.contains(group)) continue;
-            const store = findSnapshotStore(snapshot.stores, intent.store_id) orelse continue;
-            if (store.node_id != intent.record.local_node_id or store.raft_url.len == 0) continue;
-            try host.endpoints.upsert(group, store.node_id, &.{.{ .protocol = .http, .address = store.raft_url }});
+            const endpoint = shardPeerAddress(snapshot, intent) orelse continue;
+            try host.endpoints.upsert(group, intent.record.local_node_id, &.{endpoint});
         }
         if (!changed or desired.count() == 0) return;
         const remote = self.remote_metadata orelse return error.MissingMetadataApi;
@@ -59894,31 +59960,46 @@ const RemoteMetadataSource = struct {
     }
 
     fn cachedSnapshotViewWithin(self: *RemoteMetadataSource, comptime peers: bool, max_age_ms: ?u64) !?antfly.metadata_api.AdminSnapshot {
-        lockAtomic(&self.cache_mutex);
+        const owner = (try self.pinSnapshotView(peers, max_age_ms, null)) orelse return null;
+        defer owner.release();
+        return try cloneAdminSnapshotOwned(self.alloc, owner.snapshot);
+    }
+
+    fn pinSnapshotView(self: *RemoteMetadataSource, comptime peers: bool, max_age_ms: ?u64, budget: ?antfly.metadata_http_client.RequestBudget) !?*ControlSnapshotOwner {
+        try self.lockWithBudget(&self.cache_mutex, budget);
+        defer self.cache_mutex.unlock();
         const compact = peers and self.cached_peer_snapshot != null;
-        const snapshot = if (compact) self.cached_peer_snapshot else self.cached_snapshot;
-        if (max_age_ms) |age| if (self.awakeMs() -| self.cached_snapshot_at_ms > age) {
-            self.cache_mutex.unlock();
-            return null;
-        };
-        if (snapshot == null or (!peers and (snapshot.?.peer_view or snapshot.?.planning_view))) {
-            self.cache_mutex.unlock();
-            return null;
+        const snapshot = (if (compact) self.cached_peer_snapshot else self.cached_snapshot) orelse return null;
+        if (max_age_ms) |age| {
+            const captured = if (peers) self.control_read_generation_at_ms else self.cached_snapshot_at_ms;
+            if (self.awakeMs() -| captured > age) return null;
         }
+        if (!peers and (snapshot.peer_view or snapshot.planning_view)) return null;
         const slot = if (compact) &self.cached_peer_snapshot_owner else &self.cached_snapshot_owner;
         const owner = slot.* orelse owner: {
-            const created = self.alloc.create(ControlSnapshotOwner) catch |err| {
-                self.cache_mutex.unlock();
-                return err;
-            };
-            created.* = .{ .alloc = self.alloc, .snapshot = snapshot.? };
+            const created = try self.alloc.create(ControlSnapshotOwner);
+            created.* = .{ .alloc = self.alloc, .snapshot = snapshot };
             slot.* = created;
             break :owner created;
         };
         owner.retain();
-        self.cache_mutex.unlock();
-        defer owner.release();
-        return try cloneAdminSnapshotOwned(self.alloc, owner.snapshot);
+        return owner;
+    }
+
+    /// Share the control reader's single-flight refresh. Pin the store records
+    /// as well as the public routes since a peer port may change on its own.
+    fn peerSnapshotAfterMiss(self: *RemoteMetadataSource, caller: antfly.public_api.table_router.RouteBudget) !?*ControlSnapshotOwner {
+        var signal: antfly.common.http.http_common.RequestCancellation = undefined;
+        const budget = try self.discoveryBudget(caller, &signal);
+        if (try self.cachedControlReadGeneration(budget)) |observed| {
+            defer observed.release();
+            const fresh = try self.refreshControlReadGenerationAfterMiss(observed, caller);
+            fresh.release();
+        } else {
+            const fresh = try self.acquireControlReadGeneration(caller);
+            fresh.release();
+        }
+        return self.pinSnapshotView(true, metadata_snapshot_cache_ttl_ms, budget);
     }
 
     fn fetchSnapshotForHead(self: *RemoteMetadataSource, head: antfly.metadata_api.MetadataHead) !antfly.metadata_api.AdminSnapshot {
@@ -88700,6 +88781,63 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 2), fake.calls);
         }
 
+        test "system catalog read peer refresh changes only mounted QuePaxa addresses in the admitted incarnation" {
+            const t = std.testing;
+            var endpoints = antfly.raft.MemoryPeerResolver.init(t.allocator);
+            defer endpoints.deinit();
+            try endpoints.upsert(77, 2, &.{.{ .protocol = .http, .address = "http://previous" }});
+            const observed = endpoints.observe();
+            var stores = [_]antfly.metadata.StoreRecord{.{ .store_id = 10, .node_id = 2, .raft_url = "http://restarted" }};
+            var intents = [_]antfly.raft.PlacementIntent{.{ .store_id = 10, .record = .{ .group_id = 77, .replica_id = 2, .local_node_id = 2, .bootstrap_mode = .quepaxa_genesis } }};
+            const snapshot: antfly.metadata_api.AdminSnapshot = .{
+                .peer_view = true,
+                .status = .{ .metadata_group_id = 9, .metadata_incarnation = "11111111111111111111111111111111".*, .metrics = .{} },
+                .tables = &.{},
+                .ranges = &.{},
+                .stores = &stores,
+                .placement_intents = &intents,
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+            var fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 9,
+                .metadata_incarnation = snapshot.status.metadata_incarnation,
+                .catalog_revision = 2,
+                .table_id = 3,
+                .topology_epoch = 4,
+                .route = .{ .group_id = 77, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 77, .range_id = 6 } },
+            };
+            const refresh = DataServer.refreshShardPeerAddresses;
+            try t.expectError(error.CatalogRoutingSnapshotTimeout, refresh(&endpoints, observed, &snapshot, 1, fence, .{ .deadline_ns = 0 }));
+            var canceled: std.atomic.Value(bool) = .init(true);
+            fence.admission_cancellation = .fromAtomic(&canceled);
+            try t.expectError(error.Canceled, refresh(&endpoints, observed, &snapshot, 1, fence, .{}));
+            fence.admission_cancellation = .none;
+            fence.metadata_incarnation = "22222222222222222222222222222222".*;
+            try t.expect(!try refresh(&endpoints, observed, &snapshot, 1, fence, .{}));
+            fence.metadata_incarnation = snapshot.status.metadata_incarnation;
+            stores[0].node_id = 3;
+            try t.expect(!try refresh(&endpoints, observed, &snapshot, 1, fence, .{}));
+            stores[0].node_id = 2;
+            try t.expect(!try refresh(&endpoints, observed, &snapshot, 2, fence, .{}));
+            try t.expectEqual(observed, endpoints.observe());
+            try t.expect(try refresh(&endpoints, observed, &snapshot, 1, fence, .{}));
+            try t.expect(!try refresh(&endpoints, endpoints.observe(), &snapshot, 1, fence, .{}));
+            const address = try endpoints.resolver().resolveHttpUri(t.allocator, 77, 2, "/probe");
+            defer t.allocator.free(address);
+            try t.expectEqualStrings("http://restarted/probe", address);
+            // A slower refresh cannot undo a newer control update or
+            // resurrect a retired endpoint, even with valid old placement.
+            try endpoints.upsert(77, 2, &.{.{ .protocol = .http, .address = "http://newest" }});
+            try t.expect(try refresh(&endpoints, observed, &snapshot, 1, fence, .{}));
+            const newest = try endpoints.resolver().resolveHttpUri(t.allocator, 77, 2, "/probe");
+            defer t.allocator.free(newest);
+            try t.expectEqualStrings("http://newest/probe", newest);
+            try t.expect(endpoints.remove(77, 2));
+            try t.expect(!try refresh(&endpoints, observed, &snapshot, 1, fence, .{}));
+            try t.expectEqual(@as(u64, 0), endpoints.resolver().routeGeneration(77, 2).?);
+        }
+
         test "system catalog read peer routing honors expired and canceled admission budgets" {
             const alloc = std.testing.allocator;
             var backend = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .{});
@@ -88910,6 +89048,7 @@ fn consumerTests() type {
             server.quepaxa_shards = null;
             var reported = [_]antfly.metadata.reconciler.MergedGroupStatus{.{ .group_id = 77, .leader_known = true, .leader_store_id = 10 }};
             fake.snapshot.merged_group_statuses = &reported;
+            stores[0].raft_url = "http://new-peer";
             const hosted: DataServer.ControlRouteOwner = .{ .node = 2, .hosted = true };
             const blocked = try server.acquireControlPeers(&source, 77, hosted, .{});
             defer blocked.release();
@@ -88929,6 +89068,12 @@ fn consumerTests() type {
                 reused.release();
             }
             try std.testing.expectEqual(failed_head_calls + 1, fake.head_calls);
+            try std.testing.expectEqual(@as(usize, 1), fake.captures);
+            // A concurrent mounted read can pin the same refresh without
+            // cloning the full catalog or issuing a second request.
+            const peer_owner = (try source.peerSnapshotAfterMiss(.{})).?;
+            defer peer_owner.release();
+            try std.testing.expectEqualStrings("http://new-peer", peer_owner.snapshot.stores[0].raft_url);
             try std.testing.expectEqual(@as(usize, 1), fake.captures);
             // A real compact routing revision bypasses cooldown immediately.
             source.cached_routing_snapshot = try RemoteMetadataSource.RoutingGeneration.create(alloc, .{ .metadata_group_id = 9, .metadata_incarnation = snapshot.status.metadata_incarnation, .catalog_revision = 2, .tables = &.{}, .ranges = &.{} }, .{});
