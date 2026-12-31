@@ -21664,3 +21664,61 @@ ceiling, which is the lane's contract.
 - Resident derived relative tables (Metal's optimized policy) on native:
   each request still projects its relative buckets (24 small GEMMs at 16
   words).
+
+## Gemma 4 E2B and E4B on native plans, 2026-12-30
+
+Native Gemma 4 decoded through the eager decoder (`plannedStepsRequested`
+admitted Gemma on Metal and CUDA only) and prefilled eagerly (planned prompt
+chunks were offered by Metal and CUDA only). Both now run planned on native:
+E2B and E4B take planned steps by default (`ANTFLY_GPT_PLAIN_KV=0` keeps the
+eager decoder as the measurement arm), and native offers planned prompt
+chunks (`BackendTraits.planned_prefill`), so every native generation model
+whose prefill the gate admits (not Qwen 3.5) takes them.
+
+### Results (wolfspider M4 Max, CPU, ReleaseFast pruned `gpt` dev CLI)
+
+`gpt generate --backend native --ignore-eos`, 64 tokens, chat template,
+medians of the warm passes of three, under the wolfspider lock and the
+timing slot. llama.cpp is `llama-server -ngl 0 --device none` (CPU) from
+`~/ref/llama.cpp-build`, `/v1/chat/completions`, same prompt and token
+count, its own timings. Gemma 4 E2B QAT Q4_0 GGUF. Every row's token ids are
+identical between our arms.
+
+Decode, tokens per second:
+
+| Prompt tokens | Eager | Planned steps | llama.cpp CPU |
+|---|---|---|---|
+| 55 | 30.5 | 34.9 | 127.1 |
+| 1,021 | 22.0 | 24.4 | 108.4 |
+| 4,012 | 16.0 | 17.3 | 88.8 |
+| 16,000 | 7.4 | 7.6 | 38.7 |
+
+Prefill, ms (eager and planned decode both prefill eagerly in this table;
+llama.cpp's prompt timing):
+
+| Prompt tokens | Eager prefill | llama.cpp CPU |
+|---|---|---|
+| 55 | 662 | 45 |
+| 1,021 | 2,431 | 589 |
+| 4,012 | 21,680 | 2,703 |
+| 16,000 | 337,797 | 21,351 |
+
+Planned against eager prompt chunks (separate session, both arms planned
+decode): 667 against 667 ms at 55 tokens, 2,419 against 2,466 at 1,021,
+18,138 against 23,685 at 4,012 (9.9 against 10.9 GiB peak RSS), same token
+ids. Qwen3 0.6B (Q4_K_M) at 1,021 tokens: 17,990 against 18,133 ms, same ids.
+E4B planned steps at 55 tokens: 19.9 against 16.9 tok/s, same ids.
+
+Peak RSS of our E2B runs: 8.0 GiB at 55 tokens, 8.7 at 1k, 10.6 at 4k,
+13.8 at 16k (llama-server not measured).
+
+### Not done
+
+- Native is 3.6 to 5.1x behind llama.cpp's CPU decode and 4 to 16x behind
+  its prefill on either route. Both routes share the native kernels (the
+  Q4_0 projections and the attention); closing it is native kernel work with
+  a per-kernel profile against llama.cpp's CPU kernels.
+- Qwen3 0.6B's native prefill (18 s at 1k tokens, against 2.4 s for E2B)
+  points at its Q4_K path; not attributed.
+- The 128k maximum context was not run (16k prefill already takes 5.6
+  minutes on native).
