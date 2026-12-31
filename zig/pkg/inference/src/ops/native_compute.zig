@@ -7943,7 +7943,7 @@ fn q4KReadsGgufBlocks(storage: *const QuantizedStorage) bool {
 /// Tests of the prepared Q4_K programs (still the x86 route) build and
 /// dispatch the prepared copies on ARM too.
 var q4k_prepared_copies_for_test = false;
-fn preparedQ4KCopiesForTest() PreparedQ4KCopiesForTest {
+pub fn preparedQ4KCopiesForTest() PreparedQ4KCopiesForTest {
     q4k_prepared_copies_for_test = true;
     return .{};
 }
@@ -46967,7 +46967,8 @@ test "prepared q4_k headers preserve quantized linear output" {
     try std.testing.expectEqual(block_count * prepared_q4_k_block_bytes, storage.preparedBytes(.row_major_blocks).?.len);
 
     var prepared_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
-    try std.testing.expect(try linearNoBiasQuantized(null, &storage, &input, &prepared_output, rows, in_dim, out_dim));
+    // The F32-activation prepared program.
+    try std.testing.expect(try linearNoBiasQuantizedWithPolicy(.strict_f32, null, &storage, &input, &prepared_output, rows, in_dim, out_dim));
 
     var raw_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
     try linearNoBiasQuantizedGeneric(null, &input, weight_raw, &raw_output, rows, in_dim, out_dim, tensor_type, &dotQ4_KBlock);
@@ -47793,7 +47794,8 @@ test "q4_k mr=2 row tile matches scalar reference for odd rows + mixed col tile"
     try prepareNativeQuantizedStorage(&storage);
 
     var prepared_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
-    try std.testing.expect(try linearNoBiasQuantized(null, &storage, &input, &prepared_output, rows, in_dim, out_dim));
+    // The F32-activation prepared program.
+    try std.testing.expect(try linearNoBiasQuantizedWithPolicy(.strict_f32, null, &storage, &input, &prepared_output, rows, in_dim, out_dim));
 
     var ref_output: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
     try linearNoBiasQuantizedGeneric(null, &input, weight_raw, &ref_output, rows, in_dim, out_dim, tensor_type, &dotQ4_KBlock);

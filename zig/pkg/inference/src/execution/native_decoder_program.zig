@@ -2028,6 +2028,10 @@ fn prepareAuthoredSingleProjections(backend: *const ops.ComputeBackend, data: *N
 }
 
 test "native authored complete mixed Q4_K Q5_K single projections preserve original kernels pages reset and zero hot allocation" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const cfg = try TestModel.parsedLlamaConfig(std.testing.allocator, 256, 2, false);
     try nativeAuthoredDecodeStorageSteps(cfg, 11, 6, true);
@@ -2097,6 +2101,10 @@ test "native authored mixed KBlock retained source views route metadata and assi
 }
 
 test "native authored all Q4_K Q5_K projection matrices retain original joint pair kernels pages reset and zero hot allocation" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const cfg = try TestModel.parsedLlamaConfig(std.testing.allocator, 256, 2, false);
     try nativeAuthoredDecodeProjectionSteps(cfg, 11, 6, true, true);
@@ -2116,18 +2124,30 @@ test "native authored paired KBlock joint metadata both assigned slots and share
 }
 
 test "native authored natural Q4_K Q5_K shared activation pair and single pack banks preserve full original output without hot allocator" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const cfg = try TestModel.parsedLlamaPackedConfig(std.testing.allocator, 2);
     try nativeAuthoredDecodeProjectionSteps(cfg, 7, 5, true, true);
 }
 
 test "native authored natural Q4_K Q5_K single activation pack Frame bank preserves full original output without hot allocator" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     const cfg = try TestModel.parsedLlamaPackedConfig(std.testing.allocator, 2);
     try nativeAuthoredDecodeStorageSteps(cfg, 7, 5, true);
 }
 
 test "native authored complete Q4_K Q5_K matrices including embedding and tied head retain original bytes pages reset and no hot allocation" {
+    // ARM Q4_K reads its GGUF blocks and declines the authored program;
+    // these cover the prepared-kernel route it keeps elsewhere.
+    const prepared_q4k = Native.preparedQ4KCopiesForTest();
+    defer prepared_q4k.done();
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
     inline for (.{ false, true }) |tied| {
         const cfg = try TestModel.parsedLlamaPackedConfigWithTying(std.testing.allocator, 2, tied);
