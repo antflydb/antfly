@@ -96,9 +96,13 @@ def require_transfer_coverage(generations, approved=()):
     if actual != expected or any(
         not generations[p][2] or not stat.S_ISREG(p.lstat().st_mode) for p in actual
     ):
-        extra = sorted({p.name for p in actual - expected})
+        # Learner spool names can contain a node identifier and image digest.
+        extra = actual - expected
         raise ValueError(
-            f"unaccounted or missing QuePaxa snapshot package (unexpected={extra[:4]}, missing={len(expected - actual)})"
+            "unaccounted or missing QuePaxa snapshot package "
+            f"(unexpected={len(extra)}, "
+            f"unexpected_partial={sum(p.name.endswith('.partial') for p in extra)}, "
+            f"missing={len(expected - actual)})"
         )
 
 

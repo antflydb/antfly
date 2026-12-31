@@ -22,10 +22,12 @@ from pathlib import Path
 
 import pytest
 
+from recovery.quepaxa_compaction import verify_compaction
 from recovery.quepaxa_journals import (
     TRANSFER_NAMES,
     check_result_journals,
     confirmed_learner_progress,
+    require_transfer_coverage,
     resolve_generation,
     transfer_member,
 )
@@ -144,6 +146,73 @@ def test_initial_voter_ignores_unpublished_candidate(voter, monkeypatch):
     assert initial.wal == voter / "wal"
     assert initial.checkpoint_dir == voter
     assert initial.selector_sha256 is initial.generation_id is initial.snapshot is None
+
+
+def test_transfer_coverage_counts_packages_without_learner_identifiers(voter):
+    (voter / ("node-1234-learner-" + "ab" * 32 + ".snapshot")).write_bytes(b"package")
+    (voter / "node-1234-learner.partial").write_bytes(b"stage")
+    with pytest.raises(ValueError, match="QuePaxa snapshot package") as error:
+        require_transfer_coverage(walk(voter), [voter / "quepaxa-handoff-archive.v1"])
+    message = str(error.value)
+    assert "(unexpected=2, unexpected_partial=1, missing=1)" in message
+    assert "1234" not in message and "ab" * 32 not in message
+
+
+@pytest.mark.parametrize(
+    "fault,diagnostic",
+    [
+        ("initial", "initial_wal=True"),
+        ("stage", "unselected_generations=1"),
+        ("other_wal", "unselected_generations=1, extra_keys=1"),
+        ("extra", "extra_keys=16"),
+        ("required", "missing_dependencies=1"),
+        ("raft", "raft_snapshot_members=1"),
+        ("selected_key", "missing_key=True"),
+        ("source", "wrong_source=True"),
+    ],
+)
+def test_compaction_rejects_unaccounted_members_before_replay(voter, fault, diagnostic):
+    # Resolution may ignore a private stage. Retirement must account for the
+    # complete stopped root, even before a staged WAL acquires its envelope.
+    selected = select(voter, selector_bytes(b"QWG3"))
+    source = selected / "wal/directory.key"
+    if fault != "selected_key":
+        source.write_bytes(b"envelope")
+    if fault != "initial":
+        (voter / "wal").rmdir()
+    if fault in ("stage", "other_wal"):
+        candidate = voter / ("quepaxa-wal-" + "ab" * 16)
+        candidate.mkdir()
+        if fault == "other_wal":
+            (candidate / "wal").mkdir()
+            (candidate / "wal/directory.key").write_bytes(b"staged")
+    if fault == "extra":
+        for i in range(16):
+            extra = voter / f"private-volume-{i}"
+            extra.mkdir()
+            (extra / "directory.key").write_bytes(b"secret")
+    if fault == "required":
+        other = voter / "private-volume/wal"
+        other.mkdir(parents=True)
+        (other / "wal.protection").write_bytes(b"marker")
+    if fault == "raft":
+        (voter / "snapshots").mkdir()
+        (voter / "snapshots/private-volume").write_bytes(b"snapshot")
+    if fault == "source":
+        source = selected / "private-volume/directory.key"
+    copy = {
+        "owner": "quepaxa-wal/" + "ce" * 32 + "/2/13/1/4",
+        "quepaxa_generation": {"id": "01" * 16},
+    }
+    observed = []
+    with pytest.raises(ValueError, match="unexpected QuePaxa generation") as error:
+        verify_compaction(copy, "unused", source, observed, 0, pytest.fail)
+    assert not observed
+    message = str(error.value)
+    assert diagnostic in message
+    assert len(message) < 256
+    assert "private-volume" not in message and str(voter) not in message
+    assert "ab" * 16 not in message and "01" * 16 not in message
 
 
 @pytest.mark.parametrize(
