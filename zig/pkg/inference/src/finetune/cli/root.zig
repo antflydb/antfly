@@ -87,6 +87,7 @@ const train_eval_reranker_lora_surrogate_cached = @import("../train/train_eval_r
 const train_eval_reranker_lora_top_layer_cached_surrogate = @import("../train/train_eval_reranker_lora_top_layer_cached_surrogate.zig");
 const train_gliner2_autodiff = @import("../train/train_gliner2_autodiff.zig");
 const train_gliner25 = @import("../train/train_gliner25.zig");
+const train_diffusiongemma = @import("../train/train_diffusiongemma.zig");
 const train_glide = @import("../train/train_glide.zig");
 const train_laya = @import("../train/train_laya.zig");
 
@@ -112,6 +113,7 @@ const commands = [_]Command{
     .{ .domain = "adapter", .action = "export", .subject = "embeddinggemma2-lora", .adapter_argv0 = "export-embeddinggemma2-lora", .main_fn = export_embedding_gemma2_lora.main },
     .{ .domain = "eval", .action = "run", .subject = "embeddinggemma2-retrieval", .adapter_argv0 = "eval-embeddinggemma2-retrieval", .main_fn = eval_embedding_gemma2_retrieval.main },
     .{ .domain = "dataset", .action = "prepare", .subject = "embeddinggemma2-lora", .adapter_argv0 = "prepare-embeddinggemma2-lora-inputs", .main_fn = prepare_embedding_gemma2_lora_inputs.main },
+    .{ .domain = "train", .action = "run", .subject = "diffusiongemma", .adapter_argv0 = "train-diffusiongemma", .main_fn = train_diffusiongemma.main },
     .{ .domain = "train", .action = "run", .subject = "glide", .adapter_argv0 = "train-glide", .main_fn = train_glide.main },
     .{ .domain = "train", .action = "run", .subject = "laya", .adapter_argv0 = "train-laya", .main_fn = train_laya.main },
     .{ .domain = "train", .action = "run", .subject = "gliner25", .adapter_argv0 = "train-gliner25", .main_fn = train_gliner25.main },
@@ -403,6 +405,7 @@ fn usage() void {
         \\  antfly inference finetune workflow <workflow> ...
         \\
         \\examples:
+        \\  antfly inference finetune train diffusiongemma /tmp/diffusiongemma-job.json
         \\  antfly inference finetune train glide /tmp/glide-job.json
         \\  antfly inference finetune train laya /tmp/laya-job.json
         \\  antfly inference finetune run /tmp/recipe.json

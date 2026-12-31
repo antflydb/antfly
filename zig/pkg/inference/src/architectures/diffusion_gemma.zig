@@ -2497,13 +2497,20 @@ pub const TextModel = struct {
     }
 
     pub fn refineWithRotaryTables(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, soft_embeddings: ?CT, control: ?*const Control, tables: ?*RotaryTableCache) !CT {
+        const hidden = try self.refinementHidden(cb, ids, cache, soft_embeddings, control, tables);
+        defer cb.free(hidden);
+        return self.outputLogits(cb, hidden, self.final_norm, ids.len);
+    }
+
+    /// Frozen decoder features before the trainable final RMSNorm.
+    pub fn refinementHidden(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, soft_embeddings: ?CT, control: ?*const Control, tables: ?*RotaryTableCache) !CT {
         if (ids.len != @import("../pipelines/block_diffusion.zig").canvas_length or cache.len != self.layers.len or cache.len == 0 or cache[0].positions == 0) return error.InvalidShape;
         const embeddings = try self.embed(cb, ids);
         defer cb.free(embeddings);
         const conditioned = try self.conditioning.forward(cb, embeddings, soft_embeddings, ids.len);
         defer cb.free(conditioned);
         var hidden = try roundBf16(cb, conditioned);
-        defer cb.free(hidden);
+        errdefer cb.free(hidden);
         for (self.layers, cache, 0..) |stored_layer, *entry, i| {
             var layer = stored_layer;
             layer.attention.pass_rotary = tables;
@@ -2514,12 +2521,16 @@ pub const TextModel = struct {
             if (comptime @import("builtin").is_test) try captureRefinementLayer(cb, hidden, .decoder, i);
         }
         if (control) |c| try c.check();
-        const rounded = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, hidden, self.final_norm, self.cfg.hidden_size, self.cfg.norm_eps));
+        return hidden;
+    }
+
+    pub fn outputLogits(self: TextModel, cb: *const ops.ComputeBackend, hidden: CT, norm: CT, rows: usize) !CT {
+        const rounded = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, hidden, norm, self.cfg.hidden_size, self.cfg.norm_eps));
         defer cb.free(rounded);
         // Each full-canvas F32 tensor is 256 MiB. Release each intermediate
         // after its last consumer so the backend can reuse the allocation.
         const input = input: {
-            const logits = try linearPublishedBf16(cb, rounded, self.embedding, ids.len, self.cfg.hidden_size, self.cfg.vocab_size);
+            const logits = try linearPublishedBf16(cb, rounded, self.embedding, rows, self.cfg.hidden_size, self.cfg.vocab_size);
             defer cb.free(logits);
             break :input try scaled(cb, logits, 1.0 / self.cfg.final_logit_softcapping);
         };

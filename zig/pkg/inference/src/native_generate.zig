@@ -8519,7 +8519,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     trace("end", "manifest");
     trace("begin", "tokenizer");
     const loader = @import("models/tokenizer_loader.zig");
-    var loaded = try loader.loadSelected(allocator, opts.model_dir, &manifest, try loader.select(allocator, opts.model_dir, manifest), .{ .artifacts = construction.artifacts() });
+    var loaded = try loader.loadDiffusionGemma(allocator, opts.model_dir, &manifest, construction.artifacts());
     defer loaded.deinit(allocator);
     const tokenizer = if (loaded.hf) |h| h.tokenizer() else if (loaded.sp) |sp| sp.tokenizer() else return error.NoTokenizerFound;
     trace("end", "tokenizer");

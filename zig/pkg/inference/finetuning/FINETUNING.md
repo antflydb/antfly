@@ -719,6 +719,48 @@ For Gemma4 multimodal GRPO, add `model.projector_path` and use prompt rows with 
 > **Relocated:** The 37-item completed-work changelog and remaining-work list that previously lived here (51 lines) is preserved verbatim in [docs/design/inference/history/finetuning-implementation-log.md](../../../../docs/design/inference/history/finetuning-implementation-log.md).
 
 
+## DiffusionGemma text and image-conditioned fine-tuning
+
+`antfly inference finetune train diffusiongemma job.json` tunes the decoder's final RMSNorm scale (`output_norm.weight`) on CUDA. Supply a single DiffusionGemma text GGUF with an F32 output norm and a tokenizer, plus separate training and evaluation JSONL files. A job can point directly to the GGUF or to its model directory. Both forms recognize an adjacent `mmproj.gguf`. The export includes the tokenizer sidecars used for training, including SentencePiece models and added tokens.
+
+```json
+{
+  "model_path": "/models/diffusiongemma/model.gguf",
+  "train_file": "/data/train.jsonl",
+  "eval_file": "/data/eval.jsonl",
+  "output_dir": "/runs/diffusiongemma",
+  "epochs": 1,
+  "learning_rate": 0.001,
+  "seed": 17
+}
+```
+
+Each JSONL row contains a prompt formatted as it will be served and its response, including any desired end-of-turn marker. For example:
+
+```json
+{"prompt":"<|turn>user\nWhat color is snow?<turn|>\n<|turn>model\n","response":"White.<turn|>"}
+```
+
+For image-conditioned text responses, place the matching DiffusionGemma vision projector in the model directory as `mmproj.gguf`, or set `projector_path` in the job. Each `<|image|>` in the formatted prompt corresponds to one image. Use `image_path` for one image or `image_paths` for up to eight images in prompt order. Relative image paths resolve against the JSONL file that contains the row. Text and image examples can share a dataset.
+
+```json
+{"prompt":"<|turn>user\n<|image|>What color is the cup?<turn|>\n<|turn>model\n","image_path":"images/cup.png","response":"Blue.<turn|>"}
+```
+
+Image examples train the model to produce text, such as captions or visual question answers. Training uses the serving image processor and the frozen vision projector. The encoder receives the projected image features and the decoder learns from corrupted response tokens. The exported directory includes the projector for image-conditioned generation.
+
+```sh
+antfly inference generate /runs/diffusiongemma "What color is the cup?" --image images/cup.png --backend cuda
+```
+
+The encoder reads the prompt and any preceding complete response blocks. On each 256-token canvas the trainer replaces a random subset of response tokens with vocabulary noise and minimizes cross-entropy for their original tokens at the same positions. Unused positions contain noise and contribute no loss. The decoder trains on one refinement pass per canvas with the initial self-conditioning state. Each canvas produces one AdamW update. Evaluation replays the same corruption seed before and after training.
+
+The output directory must be new. Allow disk space for a copy of the base GGUF. The job writes `model.gguf`, ready for text generation, and `report.json` with the update count, supervised token counts, and held-out mean negative log-likelihood. For example:
+
+```sh
+antfly inference generate /runs/diffusiongemma "What color is snow?" --backend cuda
+```
+
 ## Architecture
 
 ```

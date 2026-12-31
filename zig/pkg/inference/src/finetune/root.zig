@@ -26,6 +26,7 @@ pub const embedding_gemma2_cuda = @import("embedding_gemma2_cuda.zig");
 pub const embedding_gemma2_export = @import("embedding_gemma2_export.zig");
 pub const embedding_gemma2_checkpoint = @import("embedding_gemma2_checkpoint.zig");
 pub const embedding_gemma2_adapter_state = @import("embedding_gemma2_adapter_state.zig");
+pub const diffusiongemma_training = @import("diffusiongemma_training.zig");
 pub const glide_training = @import("glide_training.zig");
 pub const laya_job = @import("laya/job.zig");
 pub const laya_evaluate = @import("laya/evaluate.zig");
@@ -102,6 +103,7 @@ pub const runners = @import("runners.zig");
 
 test {
     _ = lora;
+    _ = diffusiongemma_training;
     // The isolated model-training root imports inference_internal as a separate
     // module, whose tests Zig does not discover. Keep these model-backed tests
     // reachable from the main inference test root as well.
