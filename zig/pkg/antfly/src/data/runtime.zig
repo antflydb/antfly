@@ -38696,30 +38696,40 @@ pub const DataServer = struct {
             return source;
         }
 
-        /// The current route and its ordered head must already have been
-        /// applied by the source. A later install, write or successor cannot
-        /// be justified by an earlier observation of the same voter IDs.
-        fn covers(self: DrainingVoter, observed: @import("merge_membership_admission.zig").Observation) bool {
+        /// The departing reporter must have applied this installation.
+        /// Head movement after that report requires a separate check of the
+        /// full retained suffix against the same installed logical route.
+        fn covers(self: DrainingVoter, observed: @import("merge_membership_admission.zig").Observation, installed: @FieldType(@import("statement_route.zig").Record, "installed")) bool {
             const head = observed.statement_head orelse return false;
             return head.seal == null and observed.statement_drain == null and observed.source_scope == null and
                 observed.receiver == null and observed.statement_target != null and
-                head.position.index != 0 and head.position.index <= self.applied and self.applied <= observed.applied_index and
-                head.position.term != 0 and head.position.term <= self.term;
+                installed.index != 0 and installed.term != 0 and installed.index <= self.applied and installed.term <= self.term and
+                installed.index <= head.position.index and installed.term <= head.position.term and
+                self.applied <= observed.applied_index and head.position.index <= observed.applied_index and
+                (head.position.index > self.applied or head.position.term <= self.term);
         }
 
         fn requireInstalled(self: DrainingVoter, a: std.mem.Allocator, projection: *DataRaftApplyStore, group: u64, incarnation: [32]u8, observed: @import("merge_membership_admission.zig").Observation) !Confirmed {
             if (comptime !linked_storage) return error.ReadUnavailable;
             const protocol = @import("../common/data_raft_protocol.zig");
-            if (!self.covers(observed) or !protocol.isMountedStatementFloor(try projection.raftBatchProtocolVersionForRequest(group)))
+            if (!protocol.isMountedStatementFloor(try projection.raftBatchProtocolVersionForRequest(group)))
                 return error.MembershipChangeFenced;
             const projected = try projection.installedStatementRoute(a, group);
             defer projected.deinit();
-            const head = observed.statement_head.?.position;
             const route = &projected.value;
-            if (route.installed.index > head.index or route.installed.term > head.term or
-                !std.meta.eql(route.fence.metadata_incarnation orelse return error.TopologyChanged, incarnation) or
+            if (!self.covers(observed, route.installed)) return error.MembershipChangeFenced;
+            const head = observed.statement_head.?.position;
+            if (!std.meta.eql(route.fence.metadata_incarnation orelse return error.TopologyChanged, incarnation) or
                 !std.meta.eql(try route.target().admissionDigest(a), observed.statement_target.?)) return error.TopologyChanged;
-            return .{ .receipt = self, .head_index = head.index, .head_term = head.term };
+            return .{
+                .receipt = self,
+                .head_index = head.index,
+                .head_term = head.term,
+                .continuation = if (head.index > self.applied)
+                    try @import("statement_close.zig").Stamp.Route.capture(&route.fence)
+                else
+                    null,
+            };
         }
 
         /// Only the mounted projection can turn the catalog's report into
@@ -38728,10 +38738,12 @@ pub const DataServer = struct {
             receipt: DrainingVoter,
             head_index: u64,
             head_term: u64,
+            continuation: ?@import("statement_close.zig").Stamp.Route = null,
 
-            /// Recheck the stable prefix under the owner lock. The log can be
-            /// compacted through the confirmed cut. After that cut only election
-            /// no-ops and, for replay or promotion, this exact learner may follow.
+            /// Recheck the stable prefix under the owner lock. Compaction
+            /// may reach the reporter but cannot hide a later command. Only
+            /// already applied data on this route can advance its head.
+            /// The single permitted membership entry is this exact learner.
             fn current(self: Confirmed, group: anytype, applied: u64, learner: ?u64) bool {
                 const core = &group.raw_node.raft;
                 const status = group.status();
@@ -38746,8 +38758,10 @@ pub const DataServer = struct {
                 const offset: usize = @intCast(self.receipt.applied - base);
                 if (offset != 0 and entries[offset - 1].index != self.receipt.applied) return false;
                 var previous = if (offset == 0) base_term else entries[offset - 1].term;
-                if (self.head_index == 0 or self.head_index > self.receipt.applied or
-                    self.head_term == 0 or self.head_term > previous or previous > self.receipt.term) return false;
+                const advanced = self.head_index > self.receipt.applied;
+                if (self.head_index == 0 or self.head_index > applied or self.head_term == 0 or
+                    previous == 0 or previous > self.receipt.term or self.head_term > term or
+                    advanced != (self.continuation != null) or (!advanced and self.head_term > previous)) return false;
                 // Check the exact term wherever the head is still addressable.
                 // A compaction through the head retains its term in the boundary.
                 if (self.head_index <= base) {
@@ -38755,12 +38769,18 @@ pub const DataServer = struct {
                 } else {
                     const head = entries[@intCast(self.head_index - base - 1)];
                     if (head.index != self.head_index or head.term != self.head_term) return false;
+                    if (advanced and (head.entry_type != .normal or head.data.len == 0)) return false;
                 }
                 var added = false;
                 for (entries[offset..], 0..) |entry, i| {
                     if (entry.index != self.receipt.applied + i + 1 or entry.term < previous or entry.term > term) return false;
                     previous = entry.term;
                     if (entry.entry_type == .normal and entry.data.len == 0) continue;
+                    if (entry.entry_type == .normal and entry.index <= self.head_index) {
+                        const route = self.continuation orelse return false;
+                        if (!@import("statement_entry.zig").continuesAppliedRoute(entry.data, route)) return false;
+                        continue;
+                    }
                     if (added or !@import("merge_membership_admission.zig").Addition.canonicalEntry(entry, learner orelse return false, false)) return false;
                     added = true;
                 }
@@ -39105,7 +39125,13 @@ pub const DataServer = struct {
             if (!source.current(group, applied, conf.learners[0])) return;
         }
         if (!self.dataRaftProtocolProbeActive(deadline, cancellation) or self.background_jobs_shutdown.load(.acquire)) return;
-        try group.admitSnapshotTransfer(term, conf);
+        // A learner can install a checkpoint newer than the lost voter's
+        // report. Preserve the intervening log until promotion validates
+        // the original enrollment, logical route and committed suffix again.
+        if (retained) |source|
+            try group.admitLearnerSnapshotTransfer(term, conf, source.receipt.applied)
+        else
+            try group.admitSnapshotTransfer(term, conf);
         if (conf.learners.len == 1) try host.runtime_host.requestLearnerCheckpoint(group_id);
     }
 
@@ -85634,12 +85660,14 @@ fn consumerTests() type {
                 .statement_target = @as([32]u8, @splat(4)),
                 .statement_head = .{ .position = .{ .term = 2, .index = 6 }, .seal = null },
             };
-            try t.expect(source.covers(observed));
+            const installed = observed.statement_head.?.position;
+            try t.expect(source.covers(observed, installed));
             observed.statement_head.?.position.index = 7;
-            try t.expect(!source.covers(observed));
+            try t.expect(!source.covers(observed, observed.statement_head.?.position));
+            try t.expect(source.covers(observed, installed));
             observed.statement_head.?.position.index = 6;
             observed.statement_drain = @as([32]u8, @splat(1));
-            try t.expect(!source.covers(observed));
+            try t.expect(!source.covers(observed, installed));
             var changes = [_]raft_engine.core.ConfChangeSingle{.{ .node_id = 4, .change_type = .add_learner_node }};
             const learner = try (raft_engine.core.ConfChangeV2{ .changes = &changes }).encode(a);
             defer a.free(learner);
@@ -85667,6 +85695,72 @@ fn consumerTests() type {
             try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 4));
             suffix[0] = .{ .index = 7, .term = 3, .entry_type = .conf_change_v2, .data = learner };
             try t.expect(!confirmed.matches(6, 2, &suffix, 8, 3, 4));
+        }
+
+        test "raft model encrypted statement replacement validates missed writes against the original mounted route" {
+            const t = std.testing;
+            const a = t.allocator;
+            const entries = @import("statement_entry.zig");
+            const Stamp = @import("statement_close.zig").Stamp;
+            const realm: [32]u8 = @splat('5');
+            const timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(realm, 1, 3);
+            var fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = realm,
+                .catalog_revision = 10,
+                .table_id = 1,
+                .topology_epoch = 7,
+                .statement_timeline = timeline,
+                .route = .{ .group_id = 91, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+            };
+            const target: entries.Target = .{
+                .table = "docs",
+                .fence = &fence,
+                .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+            };
+            const clock: Stamp.Payload = .{ .rows = .{ .lineage = timeline.lineage, .physical = 33, .dependency = @fromBackingInt(1) } };
+            var request: antfly.db.types.BatchRequest = .{ .timestamp_ns = 17, .writes = &.{.{ .key = "x", .value = "{}" }} };
+            if (comptime @hasField(antfly.db.types.BatchRequest, "source_producer")) request.source_producer = .ordinary;
+            const row = try entries.encode(a, target, clock, request);
+            defer a.free(row);
+            const tagged = try entries.identifiedRows(a, 51, @splat(9), row);
+            defer a.free(tagged);
+            const close = try entries.encode(a, target, .{ .close = @fromBackingInt(44) }, null);
+            defer a.free(close);
+            var changes = [_]raft_engine.core.ConfChangeSingle{.{ .node_id = 4, .change_type = .add_learner_node }};
+            const learner = try (raft_engine.core.ConfChangeV2{ .changes = &changes }).encode(a);
+            defer a.free(learner);
+            var suffix = [_]raft_engine.core.Entry{
+                .{ .index = 7, .term = 2, .data = row },
+                .{ .index = 8, .term = 3 },
+                .{ .index = 9, .term = 3, .data = tagged },
+                .{ .index = 10, .term = 3, .data = close },
+                .{ .index = 11, .term = 3, .entry_type = .conf_change_v2, .data = learner },
+            };
+            var confirmed: DataServer.DrainingVoter.Confirmed = .{
+                .receipt = .{ .reporter = 7, .generation = 11, .root = 81, .key = @splat(3), .term = 2, .applied = 6, .leader = false },
+                .head_index = 10,
+                .head_term = 3,
+            };
+            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4));
+            confirmed.continuation = try Stamp.Route.capture(&fence);
+            try t.expect(confirmed.matches(6, 2, suffix[0..4], 10, 3, null));
+            try t.expect(confirmed.matches(6, 2, &suffix, 11, 3, 4));
+            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 5));
+            try t.expect(!confirmed.matches(7, 2, suffix[1..], 11, 3, 4));
+            confirmed.head_index = 9;
+            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4));
+            confirmed.head_index = 10;
+            fence.topology_epoch += 1;
+            const next = try entries.encode(a, target, clock, request);
+            defer a.free(next);
+            for ([_][]const u8{ next, "{\"table\":\"docs\",\"batch\":null,\"statement_v1\":0}", "{\"statement_freeze\":{}}", "{\"statement_v1\":\"install\"}" }) |other| {
+                suffix[0].data = @constCast(other);
+                try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4));
+            }
+            suffix[0].data = row;
+            suffix[3].data = &.{};
+            try t.expect(!confirmed.matches(6, 2, &suffix, 11, 3, 4));
         }
 
         test "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain" {
