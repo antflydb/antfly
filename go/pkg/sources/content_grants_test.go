@@ -289,7 +289,7 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	request := Request{Mode: ImportModeSource, Config: SourceConfig(`{"resource":"gmail","label_ids":["INBOX"]}`)}
 	inv := Inventory{Objects: []Item{{Metadata: map[string]any{"acquisition": `{"resource":"gmail","container":"alice@example.com","id":"retained","attachment":"part"}`}}}}
 	account := "alice@example.com"
-	repeated, removed := false, false
+	repeated, removed, empty := false, false, false
 	status := 200
 	pages := 0
 	c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
@@ -305,6 +305,9 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 			}
 			require.Equal(t, []string{"INBOX"}, q["labelIds"])
 			pages++
+			if empty {
+				return 200, map[string]any{}
+			}
 			if q.Get("pageToken") == "" {
 				return 200, map[string]any{"messages": []map[string]string{{"id": "new"}}, "nextPageToken": "second"}
 			}
@@ -323,11 +326,15 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	})
 	require.NoError(t, c.AuthorizeInventory(t.Context(), request, inv))
 	removed = true
-	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInvalidInput)
+	err := c.AuthorizeInventory(t.Context(), request, inv)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.ErrorIs(t, err, ErrSourceSelectionChanged)
 	removed = false
 	status = 503
 	var provider *ProviderHTTPError
-	require.ErrorAs(t, c.AuthorizeInventory(t.Context(), request, inv), &provider)
+	err = c.AuthorizeInventory(t.Context(), request, inv)
+	require.ErrorAs(t, err, &provider)
+	require.NotErrorIs(t, err, ErrSourceSelectionChanged)
 	require.True(t, provider.Retryable())
 	require.Equal(t, 6, pages)
 
@@ -346,15 +353,32 @@ func TestGmailRetainedSelectionRequiresLiveParent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	require.ErrorAs(t, c.AuthorizeInventory(ctx, request, inv), &provider)
+	err = c.AuthorizeInventory(ctx, request, inv)
+	require.ErrorAs(t, err, &provider)
+	require.NotErrorIs(t, err, ErrSourceSelectionChanged)
 	require.True(t, provider.RateLimited())
 	require.False(t, provider.AntflyRetryAfter().Before(start.Add(time.Minute)))
 	status = 200
 	repeated = true
 	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInventoryIncomplete)
 	repeated = false
+	empty = true
+	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrSourceSelectionChanged)
+	for _, bad := range []string{
+		`{"resource":"gmail","container":"bob@example.com","id":"retained"}`,
+		`{"resource":"gmail","container":"alice@example.com","id":"bad/id"}`,
+		`malformed`,
+	} {
+		mixed := Inventory{Objects: []Item{inv.Objects[0], {Metadata: map[string]any{"acquisition": bad}}}}
+		err = c.AuthorizeInventory(t.Context(), request, mixed)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+	}
 	account = "bob@example.com"
-	require.ErrorIs(t, c.AuthorizeInventory(t.Context(), request, inv), ErrInvalidInput)
+	err = c.AuthorizeInventory(t.Context(), request, inv)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.NotErrorIs(t, err, ErrSourceSelectionChanged)
+	empty = false
 	account = "alice@example.com"
 	require.NoError(t, c.AuthorizeInventory(t.Context(), request, inv))
 }

@@ -261,21 +261,32 @@ def test_catalog_reopens_after_admin_listener_conflict(three_by_three_backup_clu
         # Neither a surviving warm voter nor the two other disks alone can
         # satisfy the next write. The failed owner must reopen for a quorum.
         cluster.restart_cold_majority(metadata=True, voters=(owner, (owner + 1) % 3))
-        after = backups._create_cluster_table_when_admitted(
+        # Exercise the cold quorum with a catalog write that does not start
+        # a new document timeline. Raft requires live decoder votes from
+        # every member for that additional step, even after a prior CREATE.
+        offline = (owner + 2) % 3
+        quorum = backups._create_cluster_table_when_admitted(
             cluster,
             session,
-            "after_bind_failure",
-            {"num_shards": 1},
-            offline_metadata=(owner + 2) % 3,
+            "quorum_after_bind_failure",
+            {"num_shards": 1, "schema": backups._indexed_body_schema()},
+            offline_metadata=offline,
         )
-        required = {int(before["table_id"]), int(after["table_id"])}
+        required = {int(before["table_id"]), int(quorum["table_id"])}
         assert len(required) == 2
 
-        def has_both_tables():
+        def has_tables():
             snapshot = cluster.metadata_snapshot(owner, request_timeout_s=5)
             return required <= {int(row["table_id"]) for row in snapshot["ranges"]}
 
-        assert wait_until(has_both_tables, timeout_s=45), cluster.debug_logs()
+        assert wait_until(has_tables, timeout_s=45), cluster.debug_logs()
+        cluster.restart_crashed_node(metadata=True, index=offline)
+        after = backups._create_cluster_table_when_admitted(
+            cluster, session, "after_bind_failure", {"num_shards": 1}
+        )
+        required.add(int(after["table_id"]))
+        assert len(required) == 3
+        assert wait_until(has_tables, timeout_s=45), cluster.debug_logs()
 
 
 @pytest.fixture

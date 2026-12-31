@@ -4604,11 +4604,15 @@ pub const ApiHttpClient = struct {
                 });
                 return error.RaftBatchWriteTransportOutcomeUnknown;
             }
-            // A peer may be rotating certificates or have no executor capacity.
-            // Rerouting is safe only with transport proof that the write was
-            // never sent. The next peer must meet the same TLS policy.
+            // An unclassified I/O error alone says nothing about delivery.
+            // Require explicit pre-send evidence before trying another peer
+            // under the same TLS and routing policy.
             if (forwarding != null and delivery == .not_sent) switch (err) {
-                error.TlsAlert, error.ConcurrencyUnavailable => return error.LeaderUnavailable,
+                error.TlsAlert, error.ConcurrencyUnavailable, error.Unexpected => {
+                    if (db_mod.types.write_stall_trace.enabled())
+                        std.log.info("antfly_stall_point group={d} phase=batch_forward_not_sent err={s}", .{ group_id, @errorName(err) });
+                    return error.LeaderUnavailable;
+                },
                 else => {},
             };
             return err;
@@ -4710,6 +4714,8 @@ pub const ApiHttpClient = struct {
                 {
                     // A decoder refusal must unwind the backup cohort instead
                     // of retrying leadership until its deadline expires.
+                    if (forwarding != null and std.mem.eql(u8, resp.body, internal_batch_forwarding.producer_unavailable_body))
+                        return error.CommitRequirementUnavailable;
                     if (forwarding != null and std.mem.eql(u8, resp.body, internal_batch_forwarding.backup_decoder_unavailable_body))
                         return error.ApplicationDecoderUnavailable;
                     if (forwarding != null and std.mem.eql(u8, std.mem.trim(u8, resp.body, " \t\r\n"), internal_batch_forwarding.admission_unavailable_body))
@@ -5375,7 +5381,16 @@ pub const ApiHttpClient = struct {
             409 => return remoteGroupTxnPrepareConflictError(resp.body),
             400 => return error.InvalidBatchRequest,
             413 => return error.TransactionTooLarge,
-            else => return error.UnexpectedHttpStatus,
+            else => {
+                // A response without an admission proof cannot authorize a
+                // retry. Record its status without logging participant data.
+                const Diagnostic = struct {
+                    var gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+                };
+                if (Diagnostic.gate.admit(platform_time.monotonicNs()))
+                    std.log.warn("unexpected transaction prepare response group_id={d} status={d}", .{ group_id, resp.status });
+                return error.UnexpectedHttpStatus;
+            },
         }
     }
 
@@ -8583,6 +8598,8 @@ fn consumerTests() type {
                     marked_not_proposed,
                     marked_decoder_unavailable,
                     unmarked_decoder_unavailable,
+                    marked_producer_unavailable,
+                    unmarked_producer_unavailable,
                     marked_owner_unavailable,
                     unmarked_owner_unavailable,
                     unmarked_timeout,
@@ -8593,6 +8610,8 @@ fn consumerTests() type {
                     capacity_after_send,
                     tls_before_send,
                     tls_after_send,
+                    unexpected_before_send,
+                    unexpected_after_send,
                     refused_after_send,
                     failure_unknown,
                 };
@@ -8622,10 +8641,15 @@ fn consumerTests() type {
                             }},
                         ),
                         .unmarked_decoder_unavailable => try http_route_helpers.textResponse(alloc, 503, internal_batch_forwarding.backup_decoder_unavailable_body),
-                        .marked_owner_unavailable, .marked_decoder_unavailable => try http_route_helpers.textResponseWithHeaders(
+                        .unmarked_producer_unavailable => try http_route_helpers.textResponse(alloc, 503, internal_batch_forwarding.producer_unavailable_body),
+                        .marked_owner_unavailable, .marked_decoder_unavailable, .marked_producer_unavailable => try http_route_helpers.textResponseWithHeaders(
                             alloc,
                             503,
-                            if (self.mode == .marked_owner_unavailable) internal_batch_forwarding.admission_unavailable_body else internal_batch_forwarding.backup_decoder_unavailable_body,
+                            switch (self.mode) {
+                                .marked_owner_unavailable => internal_batch_forwarding.admission_unavailable_body,
+                                .marked_producer_unavailable => internal_batch_forwarding.producer_unavailable_body,
+                                else => internal_batch_forwarding.backup_decoder_unavailable_body,
+                            },
                             &.{.{
                                 .name = internal_batch_forwarding.outcome_header,
                                 .value = internal_batch_forwarding.outcome_not_proposed_v1,
@@ -8666,6 +8690,14 @@ fn consumerTests() type {
                             tracker.markMayHaveBeenSent();
                             return error.TlsAlert;
                         },
+                        .unexpected_before_send => {
+                            tracker.markNotSent();
+                            return error.Unexpected;
+                        },
+                        .unexpected_after_send => {
+                            tracker.markMayHaveBeenSent();
+                            return error.Unexpected;
+                        },
                         .refused_after_send => {
                             tracker.markMayHaveBeenSent();
                             return error.ConnectionRefused;
@@ -8694,6 +8726,11 @@ fn consumerTests() type {
 
             executor.mode = .marked_not_proposed;
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .marked_producer_unavailable;
+            try std.testing.expectError(error.CommitRequirementUnavailable, OutcomeExecutor.fetch(&client));
+            executor.mode = .unmarked_producer_unavailable;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, OutcomeExecutor.fetch(&client));
 
             executor.mode = .marked_decoder_unavailable;
             try std.testing.expectError(error.ApplicationDecoderUnavailable, OutcomeExecutor.fetch(&client));
@@ -8728,6 +8765,11 @@ fn consumerTests() type {
             executor.mode = .tls_before_send;
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
             executor.mode = .tls_after_send;
+            try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .unexpected_before_send;
+            try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
+            executor.mode = .unexpected_after_send;
             try std.testing.expectError(error.RaftBatchWriteTransportOutcomeUnknown, OutcomeExecutor.fetch(&client));
 
             executor.mode = .refused_after_send;

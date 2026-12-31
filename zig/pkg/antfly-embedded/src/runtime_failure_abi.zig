@@ -1205,6 +1205,8 @@ pub const Status = enum(u32) {
     timeline_row_policy_forbidden = 1249,
     timeline_row_policy_mutation_unsupported = 1250,
     timeline_row_policy_unsupported = 1251,
+    timeline_topology_busy = 1252,
+    timeline_unique_constraint_violation = 1253,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

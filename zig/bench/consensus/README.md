@@ -1311,8 +1311,9 @@ Run from `zig/` on an otherwise idle host. Supply a new output directory.
 The runner selects the same combined executable for both roles and checks
 its SHA-256 before and after every trial. Two rounds reverse engine order
 to reduce bias from running one engine first. Each engine starts with a
-fresh cluster for independent writes, contended writes, concurrent catalog
-changes, metadata voter loss with one or four catalog clients, and data voter loss.
+fresh cluster for independent writes, row lifecycle, contended writes, concurrent
+catalog changes, metadata voter loss with one or four catalog clients, and data
+voter loss.
 
 ```sh
 zig build antfly -Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false
@@ -1329,8 +1330,16 @@ after the fault. For metadata loss, update acknowledgement and catalog
 commit times are reported separately. Allocated storage appears only when
 both voter roles report block counts in every trial for that engine and profile.
 
-By default each trial uses 16 clients and 25 indexed writes and strong reads
-per client. Use `--profile contended --pairs-per-client 150 --rounds 4` to run
+The default uses 16 clients and 25 iterations each. The `row_lifecycle`
+profile runs an update, insert and delete in each iteration. A strong read
+follows every mutation. Each client owns a counter and reuses a second key
+after deleting it. The runner reports separate p99s for all six operations,
+total data operations per second and the longest gap across all write
+acknowledgments. It verifies the counters, deleted keys and full-text index
+again after cold recovery. Use `--profile row_lifecycle --pairs-per-client 25`
+for 1,200 writes and 1,200 reads per trial.
+
+Other mixed profiles issue one write and one read per iteration. Use `--profile contended --pairs-per-client 150 --rounds 4` to run
 only the shared-key workload with 2,400 increments and 2,400 strong reads
 per trial. The driver alternates engine order and verifies the requested
 counts after restart. The sampler reports host CPU utilization over the
@@ -2601,6 +2610,17 @@ cannot safely replay the write or conclude it committed from that status.
 These runs used the same stripped Debug binary with local inference off
 (`e53d990205ae5305ad2736d70a1a972c0f80d11e78755872ed812cc45b64dd72`).
 
+A second stripped Debug build
+(`df5e2b55bbf229e21d90c4b6f30077b9f664a49c70d5f37d7b43a06c714be22d`)
+passed all four histories again. The checker ordered 100 acknowledged
+writes and 252 strong reads, including 183 that overlapped writes.
+The QuePaxa single-writer run recovered value 27 after a dropped HTTP 409.
+The two Raft runs recovered 26 after the same status. The QuePaxa
+two-writer run recovered 26 after a dropped HTTP 503. Marker 26 survived
+all four restarts. Retry decisions must use the admission and outcome
+information in the response when it is available. Clients that lose the
+reply must reconcile any operation that may have been submitted.
+
 #### Indexed inserts during a data writer crash
 
 Run the same public API workload against either full stack by setting
@@ -2649,6 +2669,18 @@ on every row. The first new acknowledgement ranged from 3.068 to 4.359 s for
 Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a data voter
+
+At `9976d5058a`, stripped Debug servers with local inference disabled passed
+[13 checks on macOS arm64 with APFS](results/hosted-disk-full-2026-12-30-debug-macos-arm64.jsonl)
+and [12 on Linux arm64 with tmpfs](results/hosted-disk-full-2026-12-30-debug-linux-arm64.jsonl).
+Each platform ran the QuePaxa data WAL and full-voter cases three times
+each. Both engines served a committed read through a healthy replica while
+the table store was full. Each data majority recovered a count of three,
+replayed the identified increments without changing the count, then advanced
+it to four. All four QuePaxa catalog layouts on each platform recovered
+three acknowledged receipts and accepted a new mutation. These runs
+exercise filesystem exhaustion and restart. A physical power cut remains
+a separate test.
 
 The [December 28 stripped Debug runs](results/hosted-disk-full-2026-12-28-debug-macos-arm64.jsonl)
 filled the table store twice per engine on macOS arm64. Each voter served
@@ -2724,18 +2756,28 @@ update in the same process. It then cold-restarts that majority, verifies
 that both identified writes replay exactly once, and checks a fresh update
 through point reads, scans, and queries.
 
+The fixture identifies a failed consensus append from the affected
+voter's WAL capacity observer. This includes failures before the file
+writer runs. It checks that recovery starts only after space returns.
+The voter must also sync a temporary file in the WAL directory before
+giving up its current owner. An increase in reported free blocks alone
+can occur while sync still fails.
+
 In the table-store case, the healthy writer acknowledges the increment
 while the other voter's table WAL fails to append it. The affected voter
-must refuse a direct strong read. Its public gateway must return the new
+must refuse a direct strong read. QuePaxa shares a 250 ms delay between
+attempts to replay a full projection, so a large blocked entry leaves
+time for quorum probes. Raft keeps heartbeat responses for the persisted
+term flowing while its apply queue is full. The public gateway must return the new
 count and the exact payload through a healthy replica. After the writer
 stops and space returns, the original process must apply the committed
 entry and accept a new increment. The surviving pair must recover the
 count after a cold restart and serve the next increment through point
 reads, scans and queries.
 
-Ordinary Raft tables in this fixture reject `Idempotency-Key`. The driver
-sends each Raft increment once. QuePaxa also replays identified writes
-before and after restart and checks that the count stays unchanged.
+Both engines replay the original increment using its `Idempotency-Key`
+through a healthy pair, through the repaired voter and through both voters
+after a cold restart. Each replay must leave the document count unchanged.
 Both data and catalog scenarios inspect the affected voter's log for
 errors that background workers could not carry across the runtime boundary.
 
@@ -3802,6 +3844,19 @@ return the counter at exactly two before and after retry. At each cold
 quorum, including after the repair donor goes offline, both gateways replay
 every live counter’s initial insert and subsequent increments. Each replay
 must return the original JSON response and leave the counter unchanged.
+
+On December 29, a four-client run with `--replacement-count 66` passed
+on a shared macOS arm64 host. Across the 64 live cutovers, the clients
+acknowledged 256 inserts and 952 increments. Both members of each cold
+majority replayed the identified writes with the original responses and
+verified every counter. Voter 100 missed all 64 live cutovers, recovered
+with voter 169, then recovered its next write with voter 168 after 169 went
+offline. The longest gap between acknowledgments during a live cutover
+was 3.884 seconds. This was a recovery test with request tracing enabled.
+
+The stripped Debug executable included the routing fixes in `8e042a6fca`
+and used `-Dlocal-inference=false -Dtest-ttl-handoff=true`. Its SHA-256 was
+`7b5bd1ed38836ff88a376ec615d83a9300265ee0c81af52ec1f56862932fe4f7`.
 
 On December 24, the [extended runs](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-placement-churn-2026-12-24-macos-arm64.jsonl)
 passed with 16 and 32 replacements on a shared macOS arm64 machine using

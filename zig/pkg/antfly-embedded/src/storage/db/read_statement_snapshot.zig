@@ -33,6 +33,7 @@ pub const Implementation = struct {
     }
     read_at_ns: u64 = 0,
     graphs: []Graph = &.{},
+    text: ?Source.text_rows.Projection = null,
     graph_allocator: ?@import("std").mem.Allocator = null,
     /// Optional immutable index authority captured with the primary cut.
     /// Legacy delayed SQL readers deliberately retain only the primary path.
@@ -48,6 +49,7 @@ pub const Implementation = struct {
 
     pub fn deinit(self: *@This()) void {
         if (self.indexes) |*indexes| indexes.deinit();
+        if (self.text) |text| text.deinit();
         for (self.graphs) |*graph| graph.deinit();
         if (self.graph_allocator) |alloc| alloc.free(self.graphs);
         if (self.row_policy_lease) |*lease| lease.release();

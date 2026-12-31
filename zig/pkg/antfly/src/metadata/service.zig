@@ -3939,6 +3939,21 @@ fn carriesConstraintNameAdmission(bytes: []const u8) bool {
     return @import("constraint_name_wire.zig").requiresOccupancy(bytes, relation_catalog.max_command_bytes);
 }
 
+test "relation mutation admission separates catalog envelope revisions from constraint name reservations" {
+    const a = std.testing.allocator;
+    const protocol = metadata_topology_protocol;
+    const Command = metadata_storage.raft_apply_store.SystemCatalogCommand;
+    for (1..Command.max_envelope_version + 1) |version| {
+        const plain = try std.json.Stringify.valueAlloc(a, .{ .version = version, .constraint_name_admission = @as(?u64, null) }, .{});
+        defer a.free(plain);
+        try std.testing.expect(try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = plain }) < protocol.constraint_occupancy_decoder_version);
+    }
+    const named = "{\"version\":2,\"constraint_name_admission\":{\"namespace_id\":2}}";
+    try std.testing.expectEqual(protocol.constraint_occupancy_decoder_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = named }));
+    for ([_][]const u8{ "{\"version\":0}", "{\"version\":65535}", "{\"version\":2,\"constraint_name_admission\":{}}" }) |invalid|
+        try std.testing.expectEqual(protocol.current_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = invalid }));
+}
+
 test "relation mutation admission projects naming capability without materializing schema bytes" {
     const a = std.testing.allocator;
     const large = try a.alloc(u8, 64 * 1024);
@@ -3970,8 +3985,9 @@ fn restoreAudienceBindingsDecoderVersion(bytes: []const u8) u16 {
 /// Unsupported primary key policies and allocation failures abort admission.
 pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
     const wire = @import("schema_reader_wire.zig");
-    if (encoded == .apply_sql_prepared_transaction and wire.requiresStatementTransaction(encoded.apply_sql_prepared_transaction))
-        return metadata_topology_protocol.statement_version;
+    if (encoded == .apply_sql_prepared_transaction) {
+        if (wire.statementTransactionDecoder(encoded.apply_sql_prepared_transaction)) |version| return version;
+    }
     if (encoded == .apply_fk_generation_publication and wire.requiresHistoricalReferences(encoded.apply_fk_generation_publication) and
         wire.requiresSqlRelationPersistence(encoded.apply_fk_generation_publication)) return metadata_topology_protocol.native_fk_loss_version;
     const ledger = @import("schema_validation/ledger.zig");
@@ -4028,8 +4044,10 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             // SQL catalog envelopes can carry an operation-specific command
             // without a generic resource mutation.
             const Header = struct {
+                version: u16 = 1,
                 mutation: ?Mutation = null,
                 topology: ?CatalogTopologyFeatures = null,
+                constraint_name_admission: ?struct { namespace_id: u64 } = null,
                 sql_security_label: ?struct { selinux_approval: ?struct {} = null } = null,
             };
             var parsed = record_reader.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -4037,6 +4055,14 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            // A catalog revision identifies its SQL operation. It is not the
+            // version of a foreign-key plan. Project the naming proof directly
+            // while reading the header and fail closed on unknown envelopes.
+            const CatalogCommand = metadata_storage.raft_apply_store.SystemCatalogCommand;
+            if (parsed.value.version == 0 or parsed.value.version > CatalogCommand.max_envelope_version)
+                return metadata_topology_protocol.current_version;
+            if (parsed.value.constraint_name_admission != null)
+                required = @max(required, metadata_topology_protocol.constraint_occupancy_decoder_version);
             if (@import("schema_reader_wire.zig").requiresIndexRetirement(bytes))
                 required = @max(required, metadata_topology_protocol.index_command_fence_version);
             // A second catalog capability cannot lower the SELinux floor.
@@ -4159,7 +4185,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
     if (required < metadata_topology_protocol.constraint_occupancy_decoder_version) {
         const named = switch (command) {
             .compare_and_replace_table => |cas| if (cas.relation_guard) |guard| guard.constraint_name_admission != null else false,
-            .apply_system_catalog, .apply_fk_initial_create, .apply_fk_generation_publication, .apply_restore_staging => |bytes| carriesConstraintNameAdmission(bytes),
+            .apply_fk_initial_create, .apply_fk_generation_publication, .apply_restore_staging => |bytes| carriesConstraintNameAdmission(bytes),
             .create_restore_job_with_staging => |request| carriesConstraintNameAdmission(request.plan_json),
             else => false,
         };
@@ -5903,6 +5929,18 @@ fn resumesStatementSplit(commands: []const metadata_storage.TransitionCommand) b
     };
 }
 
+// In-process replicas and the local slot of a hosted quorum execute the
+// same decoder. Independently deployed peers must supply their own vote.
+fn localTopologyDecoderStatus(group_id: u64, node_id: u64, incarnation: ?metadata_mod.MetadataClusterIncarnation) metadata_api.TableTopologyProtocolStatus {
+    return .{
+        .statement_decoder = true,
+        .metadata_group_id = group_id,
+        .table_topology_protocol_version = metadata_topology_protocol.current_version,
+        .metadata_incarnation = incarnation,
+        .metadata_raft_local_node_id = node_id,
+    };
+}
+
 // All statement commands require the same voter capability. A split also
 // identifies its numeric floor and whether a prior activation is sufficient.
 const DecoderProbe = enum {
@@ -5941,16 +5979,6 @@ const DecoderProbe = enum {
         return self == .topology or self == .recovery;
     }
 };
-
-fn localTopologyDecoderStatus(group: u64, node: u64, incarnation: metadata_mod.MetadataClusterIncarnation) metadata_api.TableTopologyProtocolStatus {
-    return .{
-        .statement_decoder = true,
-        .metadata_group_id = group,
-        .table_topology_protocol_version = metadata_topology_protocol.current_version,
-        .metadata_incarnation = incarnation,
-        .metadata_raft_local_node_id = node,
-    };
-}
 
 fn hasRemoteMetadataPeer(local_node_id: u64, peers: []const ReallocationProtocolPeer) bool {
     for (peers) |peer| if (peer.node_id != local_node_id) return true;
@@ -6032,6 +6060,27 @@ test "metadata table topology protocol requires timeline decoding before fresh C
     const direct = metadata_storage.TransitionCommand{ .upsert_table = command.apply_table_topology.create.table };
     try std.testing.expect(try DecoderProbe.inspect(a, &.{command}) == .statement);
     try std.testing.expect(try DecoderProbe.inspect(a, &.{direct}) == .statement);
+}
+
+test "metadata table topology protocol requires a named decoder vote even at the current version" {
+    // Coordinated admission discovers this hook through @hasDecl.
+    // Both service types must expose it to the generic proposal path.
+    try std.testing.expect(@hasDecl(MetadataService, "admitTopologyDecoders"));
+    try std.testing.expect(@hasDecl(MetadataHttpService, "admitTopologyDecoders"));
+    const Numeric = struct {
+        pub fn cachedCoordinatedDecoderReadiness(_: *@This(), version: u16) !TableTopologyProtocolReadiness {
+            return tableTopologyProtocolReadiness(3, version, null, &.{1});
+        }
+    };
+    var service: Numeric = .{};
+    const version = metadata_topology_protocol.current_version;
+    const numeric = try coordinatedDecoderReadiness(&service, .{}, version, .topology);
+    try std.testing.expectEqual(version, numeric.required_version);
+    const local = localTopologyDecoderStatus(7, 1, null);
+    for ([_]DecoderProbe{ .statement, .recovery }) |probe| {
+        try std.testing.expect(probe.accepts(local));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, coordinatedDecoderReadiness(&service, .{}, version, probe));
+    }
 }
 
 test "metadata table topology protocol requires timeline decoding for system catalog reservations" {
@@ -6142,6 +6191,17 @@ test "metadata table topology protocol requires live statement votes except for 
     }
 }
 
+fn coordinatedDecoderReadiness(service: anytype, request: api_operation.RequestContext, required_version: u16, probe: DecoderProbe) !TableTopologyProtocolReadiness {
+    const Service = @TypeOf(service.*);
+    if (comptime @hasDecl(Service, "admitTopologyDecoders"))
+        return service.admitTopologyDecoders(request, required_version, probe);
+    // A cached numeric floor alone cannot establish a named capability.
+    if (probe != .topology) return error.TableTopologyProtocolUpgradeRequired;
+    if (comptime @hasDecl(Service, "cachedCoordinatedDecoderReadiness"))
+        return service.cachedCoordinatedDecoderReadiness(required_version);
+    return error.TableTopologyProtocolUpgradeRequired;
+}
+
 fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []const metadata_storage.TransitionCommand, request: api_operation.RequestContext) !CoordinatedDecoderAdmission {
     // Reject malformed requirement facts before acquiring the runtime/apply
     // lock. Keep payload scanning out of final append's cheap group-ID checks.
@@ -6173,24 +6233,15 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
     const probe = try DecoderProbe.inspect(service.alloc, commands);
     required_version = @max(required_version, probe.minimumVersion());
     if (probe == .topology and required_version == 0) return .{ .source_mutation = has_source };
-    if (comptime !@hasDecl(@TypeOf(service.*), "cachedCoordinatedDecoderReadiness"))
-        return error.TableTopologyProtocolUpgradeRequired;
-    // A live statement vote already proves the numeric floor, current
-    // term and the full protected roster. Only a previously admitted
-    // recovery can reuse the named vote for that exact roster.
+    // The local admission must retain the vote from the same observation
+    // that certified the roster. Numeric readiness alone cannot authorize it.
     var local_vote: ?metadata_api.TableTopologyProtocolStatus = null;
-    const readiness = if (probe != .topology) blk: {
-        if (comptime @TypeOf(service.*) == MetadataService) {
-            const local = try service.observeLocalDecoders(request, required_version, probe);
+    const readiness = if (comptime @TypeOf(service.*) == MetadataService) blk: {
+        const local = try service.observeLocalDecoders(request, required_version, probe);
+        if (probe != .topology)
             local_vote = local.statement_vote orelse return error.TableTopologyProtocolUpgradeRequired;
-            break :blk local.readiness;
-        }
-        if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
-        break :blk try service.probeTopologyDecoders(request, required_version, false, false, probe);
-    } else if (comptime @TypeOf(service.*) == MetadataHttpService)
-        try service.ensureTableTopologyProtocolReadyMode(request, required_version, true, true)
-    else
-        try service.cachedCoordinatedDecoderReadiness(required_version);
+        break :blk local.readiness;
+    } else try coordinatedDecoderReadiness(service, request, required_version, probe);
     for (commands) |command| if (command == .apply_relation_reconciliation) {
         const intent = try @import("relation_reconciliation_command.zig").Command.decode(command.apply_relation_reconciliation);
         try validateRelationCapabilityProof(intent, readiness);
@@ -8961,6 +9012,12 @@ pub const MetadataService = struct {
         if (!tableTopologyReadinessEqual(expected, current)) return error.NotLeader;
     }
 
+    pub fn admitTopologyDecoders(self: *MetadataService, request: api_operation.RequestContext, required_version: u16, probe: DecoderProbe) !TableTopologyProtocolReadiness {
+        // The in-process roster shares this executable. Capture its live
+        // term, incarnation and membership for revalidation through append.
+        return (try self.observeLocalDecoders(request, required_version, probe)).readiness;
+    }
+
     pub fn cachedCoordinatedDecoderReadiness(self: *MetadataService, required_version: u16) !TableTopologyProtocolReadiness {
         // In-process replicas all use this binary; this check is local only.
         return self.ensureTableTopologyProtocolReadyWithContext(.{}, required_version);
@@ -11622,6 +11679,14 @@ pub const MetadataHttpService = struct {
         }
     }
 
+    pub fn admitTopologyDecoders(self: *MetadataHttpService, request: api_operation.RequestContext, required_version: u16, probe: DecoderProbe) !TableTopologyProtocolReadiness {
+        // Only recovery of a previously admitted transition may reuse a
+        // named vote for the same protected roster.
+        if (probe != .topology)
+            return self.probeTopologyDecoders(request, required_version, false, false, probe);
+        return self.ensureTableTopologyProtocolReadyMode(request, required_version, true, true);
+    }
+
     pub fn cachedCoordinatedDecoderReadiness(self: *MetadataHttpService, required_version: u16) !TableTopologyProtocolReadiness {
         return self.ensureTableTopologyProtocolReadyMode(.{}, required_version, true, true);
     }
@@ -12207,6 +12272,15 @@ pub const MetadataHttpService = struct {
                 const count = (try store.getTableTransitionFence(group, current.table_id)).range_membership.count;
                 if (count < 2 or count > 4096) return error.InvalidTableTransitionFence;
                 request.deadline_ns = deadline +| count * 2 * std.time.ns_per_s;
+                // Keep both routes live until every donor checkpoint has
+                // been sealed for this receiver. The source worker drains
+                // interrupted deliveries and records the handoff proof.
+                if ((try store.sourceCheckpointActorsFiltered(group, row.donor_group_id, null, true)).len != 0) {
+                    // Parent discovery uses the installer's IO clock. The
+                    // source worker and its HTTP transports run on platform
+                    // time, which can have a different origin on Darwin.
+                    if (!try self.prepareOnlineMergeSourceCheckpoints(a, row, try request.platformDeadline())) return;
+                }
                 return orderSplitAdmission(self, a, term, row, inspector, request);
             }
         } else if (row.phase == .prepare or row.phase == .replay_deltas) {
@@ -12990,7 +13064,10 @@ pub const MetadataHttpService = struct {
         for (prior.ranges) |route| {
             const proof = try driver.discoverProof(false, row.table_contract.table_name, prior.table, route.group, nonce, placements, stores, false, signed, .{ .selected = route }) orelse return error.ReadUnavailable;
             if (!std.meta.eql(proof.placement, route.placement) or proof.primary_root != route.primary_root) return error.StatementPlacementChanged;
-            debt = debt or !proof.drained;
+            if (!proof.drained) {
+                std.log.debug("statement barrier did not drain table={d} group={d} merge={}", .{ prior.table, route.group, merging });
+                debt = true;
+            }
         }
         try driver.checkpoint();
         if (merging) {
@@ -14544,7 +14621,7 @@ pub const MetadataHttpService = struct {
     pub fn admitFreshNativeReplicationBootstrap(self: *MetadataHttpService, deadline_ns: ?u64) !void {
         try ensureCdcWorkPermit(self);
         if (self.cdc_payload_store == null) return error.SourcePayloadStorageUnavailable;
-        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{ .deadline_ns = deadline_ns }, @import("source_control.zig").payload_prewrite_protocol_version);
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{ .deadline_ns = deadline_ns }, @import("source_control.zig").native_bootstrap_decoder_floor);
     }
 
     pub fn commitNativeReplicationSnapshotPage(
@@ -16677,24 +16754,8 @@ pub const MetadataHttpService = struct {
             try store_view.materialize(self.alloc);
             snapshot.stores = try self.cloneProjectedStoresWithActivityLocked(self.alloc, store_view.stores);
         } else {
-            var control_groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
-            defer control_groups.deinit(self.alloc);
-            for (snapshot.ranges) |range| try control_groups.put(self.alloc, range.group_id, {});
-            for (snapshot.placement_intents) |intent| try control_groups.put(self.alloc, intent.record.group_id, {});
-            for (snapshot.split_transitions) |transition| {
-                try control_groups.put(self.alloc, transition.source_group_id, {});
-                try control_groups.put(self.alloc, transition.destination_group_id, {});
-            }
-            for (snapshot.merge_transitions) |transition| {
-                try control_groups.put(self.alloc, transition.donor_group_id, {});
-                try control_groups.put(self.alloc, transition.receiver_group_id, {});
-            }
-            const ids = try self.alloc.alloc(u64, control_groups.count());
-            defer self.alloc.free(ids);
-            var it = control_groups.keyIterator();
-            for (ids) |*id| id.* = it.next().?.*;
             const store = self.projectedStore() orelse return error.MissingMetadataStore;
-            snapshot.stores = try store.readControlStores(self.alloc, self.metadata_group_id, ids);
+            snapshot.stores = try metadata_api.readControlStores(self.alloc, store, &snapshot);
         }
         try budget.checkpoint();
         snapshot.local_bootstrap_statuses = try self.listLocalBootstrapStatuses(self.alloc);
@@ -30220,6 +30281,7 @@ test "source control requires its coordinated decoder floor before metadata prop
         contract.epoch_attempt_retirement_protocol_version,
         contract.epoch_attempt_progress_protocol_version,
         metadata_topology_protocol.source_restore_guard_version,
+        contract.stream_progress_protocol_version,
     };
     for (floors[0 .. floors.len - 1], floors[1..]) |previous, next|
         try std.testing.expect(previous < next);
@@ -30255,6 +30317,14 @@ test "source control requires its coordinated decoder floor before metadata prop
     const retained = try contract.encodeWrite(a, write);
     defer a.free(retained);
     try std.testing.expectEqual(contract.manifest_protocol_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_source_control = retained }));
+    write.mutation.reserve.source_commit_at_ms = 10;
+    const timed = try contract.encodeWrite(a, write);
+    defer a.free(timed);
+    try std.testing.expectEqual(contract.stream_progress_protocol_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_source_control = timed }));
+    write.mutation = .{ .commit = .{ .sequence = 1, .receipt_digest = @splat(6), .reference = "committed", .applied_at_ms = 11 } };
+    const committed = try contract.encodeWrite(a, write);
+    defer a.free(committed);
+    try std.testing.expectEqual(contract.stream_progress_protocol_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_source_control = committed }));
 }
 
 test "changefeed control requires its coordinated decoder floor before metadata proposal" {

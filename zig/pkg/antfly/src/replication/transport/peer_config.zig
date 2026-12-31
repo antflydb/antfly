@@ -40,6 +40,7 @@ pub fn forwardingConfig(peer: transport.StdHttpExecutorConfig) @import("../../co
     return .{
         .connect_timeout_ms = peer.connect_timeout_ms,
         .tls_key_exchange = peer.tls_key_exchange,
+        .https_profile = peer.https_profile,
         .tls_ca_file = peer.tls_ca_file,
         .cache_resolved_addresses = peer.cache_resolved_addresses,
         .keep_alive = true,
@@ -55,7 +56,13 @@ pub fn configurePeerTls(configured: transport.StdHttpExecutorConfig, setting: ?[
     var result = configured;
     if (setting) |raw| {
         const Policy = @FieldType(transport.StdHttpExecutorConfig, "tls_key_exchange");
-        const minimum = std.meta.stringToEnum(Policy, raw) orelse return error.InvalidRaftTlsKeyExchange;
+        // A catalog may use HTTP between metadata voters while storage
+        // advertises only strict HTTPS endpoints. Keep scheme admission
+        // separate so this setting can never relax a TLS-only host.
+        const minimum = if (std.mem.eql(u8, raw, "mlkem1024_mldsa87_on_tls")) blk: {
+            result.https_profile = .mlkem1024_mldsa87;
+            break :blk Policy.hybrid_on_tls;
+        } else std.meta.stringToEnum(Policy, raw) orelse return error.InvalidRaftTlsKeyExchange;
         result.tls_key_exchange = @fromBackingInt(@max(@backingInt(configured.tls_key_exchange), @backingInt(minimum)));
     }
     result.tls_ca_file = configured.tls_ca_file orelse ca_file;

@@ -252,6 +252,7 @@ pub fn Peer(comptime Log: type) type {
         voter_snapshot_transfers: [n]VoterSnapshotTransfer = @splat(.{}),
         mutex: std.Io.Mutex = .init,
         maintenance_draining: bool = false,
+        projection_retry_after_ns: ?i96 = null,
         transport_mutex: std.Io.Mutex = .init,
         read_probes: ReadProbeBatch = .{},
         capability_probes: ReadProbeBatch = .{},
@@ -2062,6 +2063,8 @@ pub fn Peer(comptime Log: type) type {
 
         /// A staging hint only. Cutover obtains a new proof after marking.
         pub fn checkMaintenanceQuorum(self: *Self) !void {
+            // The only voter cannot leave a serving quorum behind.
+            if (n == 1) return error.ApplicationDecoderUnavailable;
             var others: [n - 1]u64 = undefined;
             var count: usize = 0;
             for (self.log.config.members) |node| {
@@ -2483,7 +2486,7 @@ pub fn Peer(comptime Log: type) type {
             // recoverable apply attempt. Cancellation resumes between entries.
             const protection = self.io.swapCancelProtection(.blocked);
             defer _ = self.io.swapCancelProtection(protection);
-            if (!try self.log.applyOneRetained(self.alloc, sink, retained)) return error.MissingReadyEntry;
+            if (!try self.applyProjectionLocked(sink, retained)) return error.MissingReadyEntry;
             if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
             remaining.* -= 1;
             return .advanced;
@@ -2499,7 +2502,24 @@ pub fn Peer(comptime Log: type) type {
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
             if (try self.resumeApplicationCompletion(sink)) return true;
-            return self.log.applyOne(self.alloc, sink);
+            return self.applyProjectionLocked(sink, null);
+        }
+
+        // All follower lanes, read repairs and proposal completions contend
+        // for the same apply lock. Re-decoding a large committed entry on
+        // every lane under ENOSPC can starve the voter's quorum probes.
+        // Share the cooldown without sleeping under the lock. Only the
+        // projection's replayable failure qualifies, never a WAL error.
+        fn applyProjectionLocked(self: *Self, sink: anytype, retained: ?*const Log.LearnedFrame) !bool {
+            if (self.projection_retry_after_ns) |deadline| {
+                if (std.Io.Clock.now(.awake, self.io).nanoseconds < deadline) return error.ApplyStorageFull;
+                self.projection_retry_after_ns = null;
+            }
+            return self.log.applyOneRetained(self.alloc, sink, retained) catch |err| {
+                if (@as(anyerror, err) == error.ApplyStorageFull)
+                    self.projection_retry_after_ns = std.Io.Clock.now(.awake, self.io).nanoseconds + 250 * std.time.ns_per_ms;
+                return err;
+            };
         }
     };
 }

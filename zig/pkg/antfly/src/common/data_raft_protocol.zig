@@ -96,8 +96,10 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
 
 // A durable statement group retains this marker on both engines.
 // This marker covers the complete ordered language including schema and
-// index changes, owner retirement, predecessor and DAG fences. Neither
-// the generation capability (126) nor drafts 127–136 are valid barriers.
+// index changes, owner retirement, predecessor and DAG fences. Raft activation
+// also requires the independent statement audience reader on every replica.
+// Neither the generic batch floor nor snapshot support establishes this.
+// Earlier drafts 127–136 are not valid barriers.
 // It grants no permission to transfer a protected checkpoint.
 // A registry-owned transaction carries its reservation on prepare and
 // the immutable registry time on commit. Do not drop either on replay.
@@ -371,6 +373,7 @@ fn completionEnvelopeVersion(a: @import("std").mem.Allocator, bytes: []const u8,
 }
 /// Version 43 preserves ordinary/legacy origin on the private row envelope.
 pub const batch_row_producer_protocol_version: u16 = 43;
+
 /// Version 45 preserves labelled BEGIN/PREPARE without history completion.
 pub const batch_nonhistory_producer_protocol_version: u16 = 45;
 fn isNonhistoryProducer(value: anytype) bool {
@@ -625,7 +628,9 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
 
     test "data raft protocol requires labelled rows before history activation" {
         const expect = @import("std").testing.expect;
+        for ([_]u16{ 0, 30, 32, 33, 35, batch_row_producer_protocol_version, batch_protocol_version, statement_version }) |version| try expect(!releasedRowDecoder(version));
         for ([_]u16{ 31, 34 }) |version| {
+            try expect(releasedRowDecoder(version));
             try expect(version < batch_row_producer_protocol_version);
             try expect(version < batch_history_control_protocol_version);
             try expect(version < batch_history_policy_protocol_version);

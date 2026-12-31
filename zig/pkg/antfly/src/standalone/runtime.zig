@@ -798,6 +798,47 @@ const MetadataStoragePolicy = struct {
     }
 };
 
+/// Public API fixtures with direct storage writers need the same catalog
+/// policy as the standalone process. A replicated catalog would wait for
+/// statement activation by data voters that these fixtures never start.
+pub const DirectWriterTestCatalog = if (builtin.is_test) struct {
+    inner: LocalStandaloneMetadata,
+
+    pub fn init(a: std.mem.Allocator, root: []const u8, path: []const u8, runtime: *antfly.db.background_runtime.BackendRuntime) !@This() {
+        var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://127.0.0.1:8080", root, path, runtime, null, .local);
+        errdefer metadata.deinit();
+        try metadata.initializeEmptyCatalog();
+        var cancellation: antfly.common.runtime_lifecycle.CancellationSource = .{};
+        try metadata.awaitInitialRelationPublication(std.testing.io, cancellation.token());
+        return .{ .inner = metadata };
+    }
+
+    pub fn deinit(self: *@This()) void {
+        self.inner.deinit();
+    }
+
+    pub fn catalog(self: *@This()) antfly.public_api.table_catalog.CatalogSource {
+        return self.inner.catalogSource();
+    }
+
+    pub fn status(self: *@This()) antfly.public_api.http_server.StatusSource {
+        return self.inner.statusSource();
+    }
+
+    pub fn runRound(self: *@This()) !void {
+        try LocalStandaloneMetadata.runRound(&self.inner);
+    }
+
+    pub fn projection(self: *@This()) LocalStandaloneMetadata.CdcService {
+        return .{ .metadata = &self.inner };
+    }
+
+    pub fn schemaProgress(self: *@This(), alloc: std.mem.Allocator) ![]antfly.metadata.SchemaProgressRecord {
+        const store = self.inner.lifecycle_store orelse return error.MissingMetadataStore;
+        return store.listSchemaProgress(alloc, group_ids.main_metadata_group_id);
+    }
+} else void;
+
 const LocalStandaloneMetadata = struct {
     const TrackedInitialOwner = struct {
         child_table_id: u64,
@@ -1180,6 +1221,13 @@ const LocalStandaloneMetadata = struct {
             self.closeLegacyCatalogRows();
         }
         return self;
+    }
+
+    fn initializeEmptyCatalog(self: *LocalStandaloneMetadata) !void {
+        if (self.manager.tables.count() != 0) return;
+        var mutation = try self.beginCatalogMutationLocked();
+        defer mutation.deinit(self);
+        try mutation.commit(self);
     }
 
     pub fn deinit(self: *LocalStandaloneMetadata) void {
@@ -8487,11 +8535,7 @@ pub fn runFromIterator(
     defer local_metadata.deinit();
     // An empty instance has a real catalog too. Publish it before readiness so
     // stopped-volume inspection can distinguish empty state from missing state.
-    if (local_metadata.manager.tables.count() == 0) {
-        var mutation = try local_metadata.beginCatalogMutationLocked();
-        defer mutation.deinit(&local_metadata);
-        try mutation.commit(&local_metadata);
-    }
+    try local_metadata.initializeEmptyCatalog();
     local_metadata.vector_source_storage_allowed = !hot_standby_role_requested;
     // Native owners already replicate their scoped mutations, but metadata
     // publication and lifecycle checkpoints must share the HA authority too.

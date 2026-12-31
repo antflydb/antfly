@@ -5238,6 +5238,7 @@ pub const ApiHttpServer = struct {
 
     const CatalogJoinExecution = struct {
         server: *ApiHttpServer,
+        primary: ?struct { table: []const u8, label: []const u8 } = null,
         resolver: *CatalogQueryResolver,
         source: table_reads.TableReadSource,
         identity: ?AuthenticatedIdentity,
@@ -5326,7 +5327,11 @@ pub const ApiHttpServer = struct {
         }
         fn plain(ptr: *anyopaque, alloc: std.mem.Allocator, source: table_reads.TableReadSource, table: []const u8, body: []const u8, filter: ?[]const u8, deadline: ?u64, cancellation: ?CancellationToken) anyerror!query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.server.executePlainPublicTableQuery(alloc, source, table, body, filter, self.identity, deadline, queryEmbeddingSecurityScope(self.identity), cancellation, null, self.resolver);
+            const label = if (self.primary) |primary|
+                if (std.mem.eql(u8, primary.table, table)) primary.label else null
+            else
+                null;
+            return self.server.executePlainPublicTableQuery(alloc, source, table, body, filter, self.identity, deadline, queryEmbeddingSecurityScope(self.identity), cancellation, label, self.resolver);
         }
         fn dispatch(ptr: *anyopaque, alloc: std.mem.Allocator, source: table_reads.TableReadSource, table: []const u8, body: []const u8, filter: ?[]const u8, deadline: ?u64, cancellation: ?CancellationToken) anyerror![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -18029,6 +18034,7 @@ pub const ApiHttpServer = struct {
                 }
             }
             self.validateTableWritesAgainstSchemaWithContext(request, table_name, req.writes) catch |err| switch (err) {
+                error.CatalogOccupancyNotReady => return error.WritePrecommitReadUnavailable,
                 error.InvalidBatchRequest => return error.InvalidBatchRequest,
                 error.RelationalCheckViolation => return error.RelationalCheckViolation,
                 error.TableNotFound => return error.NotFound,
@@ -18205,10 +18211,9 @@ pub const ApiHttpServer = struct {
             // the exact catalog incarnation is installed instead of leaking a
             // storage-layer IndexNotFound as an internal 500.
             error.IndexNotFound => return error.WriteUnavailable,
-            // A fresh read could not be pinned across a generation transition
-            // (the retry wrapper's form of GenerationTransitionActive), as when
-            // an owner is still opening after DDL.
-            error.StorageBusy, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.GenerationTransitionActive, error.StorageReadTemporarilyUnavailable => return error.WriteUnavailable,
+            // A read failure at commit might be a receipt lookup. Only
+            // pre-dispatch markers establish that it is safe to resubmit.
+            error.StorageBusy, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.GenerationTransitionActive => return error.WriteUnavailable,
             error.HASyncCommitWouldBlock,
             error.HASyncCommitWaitLimitExceeded,
             error.HASyncCommitWaitMissingContext,
@@ -19026,12 +19031,13 @@ pub const ApiHttpServer = struct {
             };
             var execution = CatalogJoinExecution{
                 .server = self,
+                .primary = if (response_label) |label| .{ .table = table_name, .label = label } else null,
                 .source = source,
                 .resolver = resolver,
                 .identity = authenticated_identity,
                 .request = join_request,
             };
-            var join_ctx = self.joinContext().withNativeExecutionDeadline(request_deadline_ns).withCancellation(cancellation).withResponseLabel(response_label);
+            var join_ctx = self.joinContext().withNativeExecutionDeadline(request_deadline_ns).withCancellation(cancellation);
             join_ctx.query_execution = execution.context();
             const json = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources);
             {
@@ -35516,7 +35522,7 @@ test "staged table restore worker uses shared dependency complete cohort" {
 
 test "staged restore worker rejects distributed document migration before reservation" {
     for ([_]bool{ false, true }) |portable| {
-        try @import("restore_worker_fixture.zig").runWithPolicy(RestoreWorkerTestDriver, false, null, null, .{ .portable = portable, .migration = true, .restart_after_commit = true });
+        try @import("restore_worker_fixture.zig").runStandaloneMigration(RestoreWorkerTestDriver, portable);
     }
 }
 
@@ -36997,7 +37003,7 @@ fn boundedRetrySleepNs(
     return sleep_ns;
 }
 
-fn testMetadataServiceSourceWithoutLifecycle(svc: *metadata_service.MetadataService) StatusSource {
+fn testMetadataOnlySource(svc: *metadata_service.MetadataService) StatusSource {
     const Tables = table_callbacks.Callbacks(metadata_service.MetadataService, .assist);
     const V = struct {
         fn status(ptr: *anyopaque) anyerror!metadata_api.MetadataStatus {
@@ -37008,6 +37014,21 @@ fn testMetadataServiceSourceWithoutLifecycle(svc: *metadata_service.MetadataServ
         fn adminSnapshot(ptr: *anyopaque) anyerror!metadata_api.AdminSnapshot {
             const service: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
             return try service.adminSnapshot();
+        }
+
+        // This fixture has a real catalog and no data owners. No
+        // background round can install a statement baseline. Evaluate
+        // the real predicate once instead of sleeping for its deadline.
+        fn waitCatalog(ptr: *anyopaque, request: CatalogWait) !void {
+            var snapshot = try adminSnapshot(ptr);
+            defer freeAdminSnapshot(ptr, &snapshot);
+            if (request.demand == .lifecycle) {
+                if (!request.demand.lifecycle.matchesProjection(tables_api.findTableByName(&snapshot, request.name)))
+                    return error.TableVisibilityTimeout;
+                return;
+            }
+            if (!try request.demand.matches(std.testing.allocator, &snapshot, request.name, .local))
+                return error.TableVisibilityTimeout;
         }
 
         fn cachedAdminSnapshot(ptr: *anyopaque) anyerror!?metadata_api.AdminSnapshot {
@@ -37024,6 +37045,7 @@ fn testMetadataServiceSourceWithoutLifecycle(svc: *metadata_service.MetadataServ
         .ptr = svc,
         .vtable = &.{
             .status = V.status,
+            .wait_catalog = V.waitCatalog,
             .admin_snapshot = V.adminSnapshot,
             .cached_admin_snapshot = V.cachedAdminSnapshot,
             .free_admin_snapshot = V.freeAdminSnapshot,
@@ -37038,6 +37060,17 @@ fn testMetadataServiceSourceWithoutLifecycle(svc: *metadata_service.MetadataServ
             .drop_index = Tables.dropIndex,
         },
     };
+}
+
+fn expectPendingStatementCreate(svc: *metadata_service.MetadataService, response: anytype) !void {
+    try std.testing.expectEqual(@as(u16, 202), response.status);
+    try std.testing.expectEqualStrings("1", response.header("Retry-After").?);
+    try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_committed_visibility_pending, response.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expect(response.header(http_common.metadata_mutation_not_admitted_header) == null);
+    var snapshot = try svc.adminSnapshot();
+    defer svc.freeAdminSnapshot(&snapshot);
+    const record = tables_api.findTableByName(&snapshot, "docs") orelse return error.TableNotFound;
+    try std.testing.expect(record.awaitingStatementTimeline());
 }
 
 pub fn freeOwnedStrings(alloc: std.mem.Allocator, values: []const []const u8) void {
@@ -54489,6 +54522,7 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     const Fake = struct {
         db: *db_mod.DB,
         committed: bool = false,
+        bindings_pending: bool = false,
         snapshot_failure: ?anyerror = null,
         read_failure: ?anyerror = null,
         commit_failure: ?anyerror = null,
@@ -54498,6 +54532,15 @@ test "api http server coordinated batch outcomes retain prepared names and confl
         tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 701, .name = "lifetime_rows", .placement_role = "data", .schema_json = public_schema }},
         ranges: [1]metadata_table_manager.RangeRecord = .{.{ .table_id = 701, .group_id = 702, .start_key = "" }},
 
+        fn pendingCatalog(ptr: *anyopaque, allocator: std.mem.Allocator, _: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (call) {
+                .write_validation => if (self.bindings_pending) return std.json.Stringify.valueAlloc(allocator, .{ .schema_json = "" }, .{}),
+                .resolve_many => try std.testing.expect(self.bindings_pending),
+                else => return error.UnexpectedCall,
+            }
+            return error.CatalogOccupancyNotReady;
+        }
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
         }
@@ -54574,9 +54617,24 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     }
     try std.testing.expectEqual(@as(usize, 2), fake.snapshots_released);
     const calls = fake.commit_calls;
+    {
+        // Either read can encounter an unpublished catalog directory just
+        // after table creation. Neither has reached the batch writer.
+        var callbacks = server.source.vtable.*;
+        callbacks.system_catalog = Fake.pendingCatalog;
+        const original = server.source.vtable;
+        server.source.vtable = &callbacks;
+        defer server.source.vtable = original;
+        const batch: db_mod.types.BatchRequest = .{ .writes = &.{.{ .key = "new-row", .value = "{}" }} };
+        for ([_]bool{ false, true }) |pending| {
+            fake.bindings_pending = pending;
+            try std.testing.expectError(error.WritePrecommitReadUnavailable, ApiHttpServer.executePublicTableBatch(&server, alloc, "lifetime_rows", batch, .{}));
+            try std.testing.expectEqual(calls, fake.commit_calls);
+        }
+    }
     var retained: ?integrity.Prepared = null;
     defer if (retained) |*prepared| prepared.deinit();
-    for ([_]anyerror{ error.MetadataSnapshotHeadMismatch, error.CatalogProjectionRefreshRequired }) |snapshot_failure| {
+    for ([_]anyerror{ error.MetadataSnapshotHeadMismatch, error.CatalogProjectionRefreshRequired, error.CatalogOccupancyNotReady }) |snapshot_failure| {
         fake.snapshot_failure = snapshot_failure;
         try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
         try std.testing.expect(retained == null);
@@ -54613,9 +54671,14 @@ test "api http server coordinated batch outcomes retain prepared names and confl
         try std.testing.expectEqual(calls, fake.commit_calls);
     }
     fake.read_failure = null;
-    fake.commit_failure = error.CommitDecisionUnknown;
-    try std.testing.expectError(error.CommitDecisionUnknown, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
-    try std.testing.expectEqual(calls + 1, fake.commit_calls);
+    // A catalog error from the writer cannot prove pre-admission rejection.
+    for ([_]anyerror{ error.CommitDecisionUnknown, error.CatalogOccupancyNotReady }, 1..) |failure, attempted| {
+        fake.commit_failure = failure;
+        try std.testing.expectError(failure, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
+        try std.testing.expectEqual(calls + attempted, fake.commit_calls);
+        if (retained) |*prepared| prepared.deinit();
+        retained = null;
+    }
 }
 
 test "api http server stale no-FK catalog cannot take uncoordinated batch path" {
@@ -54976,7 +55039,20 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expect(expired.header("Retry-After") == null);
         try std.testing.expectEqual(@as(usize, 2), writes.batch_commit_calls);
     }
-    const unknown_causes = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
+    const unknown_causes = [_]anyerror{
+        error.QuorumUnavailable,
+        error.Timeout,
+        error.DeadlineExceeded,
+        error.ReadUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        error.HttpConnectionClosing,
+        error.DurabilityOutcomeUnknown,
+        error.CatalogOccupancyNotReady,
+        error.AddressUnavailable,
+        error.ClientShuttingDown,
+        error.RaftBatchWriteOutcomeUnknown,
+        error.RaftBatchWritePartialOutcome,
+    };
     for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;
         const calls_before = writes.batch_commit_calls;
@@ -61802,12 +61878,15 @@ test "api http server table visibility helper prefers metadata lifecycle wait" {
     try std.testing.expectEqual(@as(u32, 1), source.lifecycle_wait_calls.load(.monotonic));
 }
 
-test "api http server create table with local writes waits for projected presence without lifecycle" {
+test "api http server create table with local writes waits for projected write quorum" {
     const alloc = std.testing.allocator;
 
     const FakeSource = struct {
         created: bool = false,
-        lifecycle_wait_calls: std.atomic.Value(u32) = .init(0),
+        reports: [1]metadata_table_manager.GroupStatusReport = undefined,
+        stores: [1]metadata_table_manager.StoreRecord = undefined,
+        merged: [1]metadata_reconciler.MergedGroupStatus = undefined,
+        quorum_wait_calls: std.atomic.Value(u32) = .init(0),
 
         fn iface(self: *@This()) StatusSource {
             return .{
@@ -61828,6 +61907,10 @@ test "api http server create table with local writes waits for projected presenc
 
         fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            const now = platform_time.realtimeNs() / std.time.ns_per_ms;
+            self.reports[0] = .{ .group_id = 10, .local_voter = true, .local_leader = true, .voter_count = 1, .updated_at_millis = now };
+            self.stores[0] = .{ .store_id = 20, .node_id = 30, .role = "data", .live = true, .health_class = "healthy", .group_statuses = &self.reports };
+            self.merged[0] = .{ .group_id = 10, .leader_known = true, .leader_store_id = 20, .updated_at_millis = now };
             return .{
                 .status = .{ .metadata_group_id = 1, .metrics = .{} },
                 .tables = if (self.created)
@@ -61849,17 +61932,7 @@ test "api http server create table with local writes waits for projected presenc
                     }})[0..])
                 else
                     @constCast((&[_]metadata_table_manager.RangeRecord{})[0..]),
-                .stores = if (self.created)
-                    @constCast((&[_]metadata_table_manager.StoreRecord{.{
-                        .store_id = 20,
-                        .node_id = 30,
-                        .group_statuses = @constCast((&[_]metadata_table_manager.GroupStatusReport{.{
-                            .group_id = 10,
-                            .local_voter = true,
-                        }})[0..]),
-                    }})[0..])
-                else
-                    @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
+                .stores = if (self.created) &self.stores else &.{},
                 .placement_intents = if (self.created)
                     @constCast((&[_]raft_reconciler.PlacementIntent{.{
                         .record = .{
@@ -61868,17 +61941,11 @@ test "api http server create table with local writes waits for projected presenc
                             .local_node_id = 30,
                         },
                         .store_id = 20,
+                        .peer_node_ids = &.{30},
                     }})[0..])
                 else
                     @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
-                .merged_group_statuses = if (self.created)
-                    @constCast((&[_]metadata_reconciler.MergedGroupStatus{.{
-                        .group_id = 10,
-                        .leader_known = true,
-                        .leader_store_id = 20,
-                    }})[0..])
-                else
-                    @constCast((&[_]metadata_reconciler.MergedGroupStatus{})[0..]),
+                .merged_group_statuses = if (self.created) &self.merged else &.{},
                 .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
                 .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
             };
@@ -61894,11 +61961,13 @@ test "api http server create table with local writes waits for projected presenc
 
         fn waitCatalog(ptr: *anyopaque, input: CatalogWait) !void {
             const table_name = input.name;
-            const expected = input.demand.lifecycle;
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
-            try std.testing.expectEqual(TableVisibility.present, expected);
-            _ = self.lifecycle_wait_calls.fetchAdd(1, .monotonic);
+            try std.testing.expect(input.demand == .write_quorum);
+            var snapshot = try adminSnapshot(ptr);
+            defer freeAdminSnapshot(ptr, &snapshot);
+            try std.testing.expect(try input.demand.matches(std.testing.allocator, &snapshot, table_name, .local));
+            _ = self.quorum_wait_calls.fetchAdd(1, .monotonic);
         }
     };
 
@@ -61954,7 +62023,7 @@ test "api http server create table with local writes waits for projected presenc
     defer invalid_resp.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 400), invalid_resp.status);
     try std.testing.expect(!source.created);
-    try std.testing.expectEqual(@as(u32, 0), source.lifecycle_wait_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), source.quorum_wait_calls.load(.monotonic));
 
     var invalid_producer_resp = try executeHttpxTestRequest(&server, .{
         .method = .POST,
@@ -61968,7 +62037,7 @@ test "api http server create table with local writes waits for projected presenc
     try std.testing.expectEqual(@as(u16, 400), invalid_producer_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, invalid_producer_resp.body, "producer") != null);
     try std.testing.expect(!source.created);
-    try std.testing.expectEqual(@as(u32, 0), source.lifecycle_wait_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), source.quorum_wait_calls.load(.monotonic));
 
     const create_body = try test_contract_helpers.encodeCreateTableRequest(alloc, "docs table");
     defer alloc.free(create_body);
@@ -61980,7 +62049,7 @@ test "api http server create table with local writes waits for projected presenc
     });
     defer resp.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
-    try std.testing.expectEqual(@as(u32, 0), source.lifecycle_wait_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), source.quorum_wait_calls.load(.monotonic));
 
     // The metadata definition is already committed when local materialization
     // runs. A local failure must hand off repair and return a non-replayable
@@ -66046,6 +66115,7 @@ test "api http server serves table metadata routes against real metadata service
         defer svc.freeAdminSnapshot(&derived_snapshot);
         const derived_table = tables_api.findTableByName(&derived_snapshot, "derived_orders") orelse
             return error.MissingDerivedTable;
+        try std.testing.expect(derived_table.requires_statement_timeline);
         try std.testing.expect(std.mem.indexOf(u8, derived_table.indexes_json, "\"derive_from_schema\"") == null);
         try std.testing.expect(std.mem.indexOf(u8, derived_table.indexes_json, "\"capability_fingerprint\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, derived_table.indexes_json, "\"group_fields\"") != null);
@@ -66053,7 +66123,7 @@ test "api http server serves table metadata routes against real metadata service
     var derived_drop = try embedded_source.dropTableExact(std.testing.allocator, "derived_orders");
     derived_drop.deinit(std.testing.allocator);
 
-    var server = ApiHttpServer.init(std.testing.allocator, .{}, testMetadataServiceSourceWithoutLifecycle(&svc), null, null);
+    var server = ApiHttpServer.init(std.testing.allocator, .{}, testMetadataOnlySource(&svc), null, null);
     defer server.deinit();
 
     const create_body = try test_contract_helpers.encodeCreateTableRequest(std.testing.allocator, "docs table");
@@ -66065,9 +66135,13 @@ test "api http server serves table metadata routes against real metadata service
         .body = create_body,
     });
     defer create_resp.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u16, 200), create_resp.status);
-    try std.testing.expectEqualStrings("application/json", create_resp.content_type.?);
-    var parsed_create = try std.json.parseFromSlice(metadata_openapi.Table, std.testing.allocator, create_resp.body, .{
+    try expectPendingStatementCreate(&svc, &create_resp);
+    // Metadata is inspectable even before the first data owner is ready.
+    var projected = try executeHttpxTestRequest(&server, .{ .method = .GET, .uri = "/tables/docs" });
+    defer projected.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 200), projected.status);
+    try std.testing.expectEqualStrings("application/json", projected.content_type.?);
+    var parsed_create = try std.json.parseFromSlice(metadata_openapi.Table, std.testing.allocator, projected.body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed_create.deinit();
@@ -66267,7 +66341,7 @@ test "api http server create table with replication sources returns encoded tabl
     try svc.campaignMetadataGroup();
     try svc.runRound();
 
-    var server = ApiHttpServer.init(std.testing.allocator, .{}, testMetadataServiceSourceWithoutLifecycle(&svc), null, null);
+    var server = ApiHttpServer.init(std.testing.allocator, .{}, testMetadataOnlySource(&svc), null, null);
     defer server.deinit();
 
     const create_body =
@@ -66293,9 +66367,13 @@ test "api http server create table with replication sources returns encoded tabl
         .body = create_body,
     });
     defer create_resp.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u16, 200), create_resp.status);
-    try std.testing.expectEqualStrings("application/json", create_resp.content_type.?);
-    var parsed_create = try std.json.parseFromSlice(metadata_openapi.Table, std.testing.allocator, create_resp.body, .{
+    try expectPendingStatementCreate(&svc, &create_resp);
+    // Metadata is inspectable even before the first data owner is ready.
+    var projected = try executeHttpxTestRequest(&server, .{ .method = .GET, .uri = "/tables/docs" });
+    defer projected.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 200), projected.status);
+    try std.testing.expectEqualStrings("application/json", projected.content_type.?);
+    var parsed_create = try std.json.parseFromSlice(metadata_openapi.Table, std.testing.allocator, projected.body, .{
         .ignore_unknown_fields = true,
     });
     defer parsed_create.deinit();

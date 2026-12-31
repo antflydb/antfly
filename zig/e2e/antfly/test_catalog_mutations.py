@@ -209,7 +209,7 @@ def test_uncertain_absence_never_authorizes_another_create(monkeypatch):
     session, events = harness(
         monkeypatch, [response(404)], [requests.Timeout("lost reply")]
     )
-    with pytest.raises(AssertionError, match="deadline exceeded"):
+    with pytest.raises(AssertionError, match="deadline exceeded.*submission.*Timeout"):
         run(session)
     assert events.count("POST") == 1
 

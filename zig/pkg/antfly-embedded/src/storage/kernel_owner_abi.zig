@@ -126,7 +126,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // reports physical work even on an empty or scoring-only page.
 // Version 177 carries the same point-read deadline and cancellation
 // through the synchronous owner call as the caller's read barrier.
-pub const abi_version: u32 = 177;
+// Version 178 carries the donor and receiver identities to surviving
+// statement producers during ordered merge installation.
+pub const abi_version: u32 = 178;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1884,7 +1886,7 @@ pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, req
 
 pub const StatementProgressRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, row_clock, _ } = .binding,
+    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, row_clock, history_probe, _ } = .binding,
     table_name: BorrowedBytes = .{},
     group_id: u64 = 0,
     lineage: [16]u8 = @splat(0),
@@ -1918,6 +1920,7 @@ pub const StatementParentResult = extern struct {
     plan: [32]u8 = @splat(0),
     bounds: [32]u8 = @splat(0),
     copy: [32]u8 = @splat(0),
+    drain: [16]u8 = @splat(0),
 };
 
 /// Internal Raft apply boundary. The host authenticates the complete
@@ -1929,9 +1932,20 @@ pub const StatementSuccessorRequest = extern struct {
     retained: u32 = 0,
     parents: [2]Parent = @splat(.{}),
     copy: Copy = .{},
+    producer: Producer = .{},
+
     // Present only for the source. An empty end means an unbounded parent.
     split_key: BorrowedBytes = .{},
     original_end: BorrowedBytes = .{},
+
+    pub const Producer = extern struct {
+        transition: u64 = 0,
+        table: u64 = 0,
+        donor_shard: u64 = 0,
+        donor_range: u64 = 0,
+        receiver_shard: u64 = 0,
+        receiver_range: u64 = 0,
+    };
 
     pub const Parent = extern struct {
         domain: [16]u8 = @splat(0),

@@ -81,10 +81,10 @@ pub fn capture(db: anytype) !contract.Statement {
     retained.* = .{ .alloc = db.alloc, .db = db, .value = try db.captureRelationalStatementSnapshot() };
     return .{ .handle = issue(.statement, retained), .schema_version = retained.value.schema_version, .document = retained.value.document };
 }
-pub fn captureWithGraphs(db: anytype, names: []const []const u8) !contract.Statement {
+pub fn captureWithIndexes(db: anytype, indexes: types.StatementIndexes) !contract.Statement {
     const retained = try db.alloc.create(StatementOwner);
     errdefer db.alloc.destroy(retained);
-    retained.* = .{ .alloc = db.alloc, .db = db, .value = try db.captureRelationalStatementSnapshotWithGraphs(names) };
+    retained.* = .{ .alloc = db.alloc, .db = db, .value = try db.captureRelationalStatementSnapshotWithIndexes(indexes) };
     return .{ .handle = issue(.statement, retained), .schema_version = retained.value.schema_version, .document = retained.value.document };
 }
 pub fn graphSnapshotPage(db: anytype, handle: contract.Handle, a: A, request: Types.graph_snapshot.Request) !Types.graph_snapshot.Page {

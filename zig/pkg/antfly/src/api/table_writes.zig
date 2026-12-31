@@ -6441,7 +6441,10 @@ pub const ReplicatedBatcher = struct {
     ) !db_mod.types.mutation_admission.Claim {
         try fence.validate();
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
-        if (identity.id == 0 or identity.receipt_only or req.sync_level != .write or !req.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        if (identity.id == 0 or identity.receipt_only or req.sync_level != .write or !req.hasOnlyIdentifiedDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        if (req.commit_requires == .direct_enrichments and
+            (fence.statement_timeline == null or identity.windowed_incarnation != null or intent != .rows))
+            return error.IdentifiedBatchUnsupported;
         if (identity.windowed_incarnation) |incarnation| {
             if (intent != .rows) return error.IdentifiedBatchUnsupported;
             const fn_ptr = self.vtable.batch_group_windowed orelse return error.IdentifiedBatchUnsupported;
@@ -6740,6 +6743,9 @@ pub const ProvisionedTableWriteSource = struct {
         /// admitted eventually, but observing an existing group cannot replace
         /// its exact wake generation, retry deadline, or owner backoff.
         observe_debt,
+        /// A new repair has been persisted. Protect it from the previous
+        /// owner's final audit, but do not reenter the DB from this hook.
+        enqueue_intent,
         /// The caller has released every structural and DB lease that could
         /// conflict with repair, so the runtime may admit the queued work
         /// immediately instead of waiting for its control-loop poll.
@@ -12172,7 +12178,30 @@ pub const ProvisionedTableWriteSource = struct {
         return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, .ordinary);
     }
 
-    pub const ProposalPhase = enum { ordinary, begin, decision };
+    pub const ProposalPhase = enum {
+        ordinary,
+        begin,
+        decision,
+        delivery,
+
+        pub fn classify(req: db_mod.types.BatchRequest, ordered: bool) ProposalPhase {
+            const txn = req.transaction orelse return .ordinary;
+            return switch (txn) {
+                .begin => .begin,
+                .resolve => |resolve| blk: {
+                    // Only the first retained coordinator COMMIT carries
+                    // votes. Without them, resolveRetainedStatement requires
+                    // an existing coordinator decision or a frozen follower.
+                    // A move must drain these deliveries before it can seal.
+                    if (ordered and txn.retainedOwner() != null and resolve.status == .committed and
+                        resolve.statement_time != null and resolve.completion_votes.len == 0)
+                        break :blk .delivery;
+                    break :blk .decision;
+                },
+                else => .ordinary,
+            };
+        }
+    };
 
     pub fn acquireProposalAdmission(
         self: *ProvisionedTableWriteSource,
@@ -12198,7 +12227,7 @@ pub const ProvisionedTableWriteSource = struct {
         phase: ProposalPhase,
         routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
     ) !RoutedWriteAdmission {
-        return self.admitProposal(alloc, table_name, fence, deadline_ns, cancellation, phase == .decision, routing_out) catch |err|
+        return self.admitProposal(alloc, table_name, fence, deadline_ns, cancellation, phase, routing_out) catch |err|
             return table_catalog.catalogAdmissionFailure(phase == .begin, err);
     }
 
@@ -12209,9 +12238,13 @@ pub const ProvisionedTableWriteSource = struct {
         fence: metadata_api.CatalogRouteFence,
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
-        decision: bool,
+        phase: ProposalPhase,
         routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
     ) !RoutedWriteAdmission {
+        // Both paths keep the local group guard. Only a new decision
+        // requires a transition-free catalog. Delivery still validates
+        // the current route, table incarnation and participant admission.
+        const decision = phase == .decision or phase == .delivery;
         try fence.validate();
         try fence.requireStatementReady();
         const admission_deadline_ns = if (self.catalog.routeFenceDeadline(fence)) |fence_deadline|
@@ -12232,7 +12265,7 @@ pub const ProvisionedTableWriteSource = struct {
         errdefer admission.deinit();
         try cancellation.check();
         try fence.admission_cancellation.check();
-        if (decision) {
+        if (phase == .decision) {
             // A transition can freeze an owner without changing its range list.
             // Validate transition state and the route on one cut while holding
             // the group and table gates through Raft index assignment.
@@ -14019,12 +14052,15 @@ pub const ProvisionedTableWriteSource = struct {
                 }
                 const targeted_repair = self.fenceRuntimeStatusForRepairEdgeBestEffort(table_name, event.repair);
                 if (!targeted_repair) self.markRepairHandoffPendingBestEffort(table_name, group_id);
-                // Preserve every exact debt edge even while structural
-                // reconciliation owns the table status fence. This level
-                // observation only updates the deduplicated exact-debt queue;
-                // the structural owner emits a runnable signal after it has
-                // transferred status authority and released admission.
-                self.notifyLocalIndexRepairDebt(table_name, group_id, .observe_debt);
+                // Artifact baseline adoption can create repair work without
+                // a subsequent structural handoff. A previous audit must not
+                // consume this new intent. Keep progress and observer replay
+                // level-triggered, including replay of revision one.
+                const action: LocalIndexRepairDebtAction = if (event.repair != null and event.repair.?.created)
+                    .enqueue_intent
+                else
+                    .observe_debt;
+                self.notifyLocalIndexRepairDebt(table_name, group_id, action);
                 self.notifyLocalChange(table_name, .data);
                 return;
             },
@@ -25241,7 +25277,11 @@ pub const ProvisionedTableWriteSource = struct {
         if (req.source_admission != null) return error.UnsupportedOperation;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try ensurePreDecisionContextActive(context);
-        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), context.deadline_ns);
+        try @import("sql/execution/graph_vote.zig").require(alloc, self.catalog, table_name, req.asBatch(txn_id, topology_epoch), .{
+            .deadline_ns = context.deadline_ns,
+            .io = context.deadline_io,
+            .cancellation = context.cancellation,
+        });
         if ((req.range_guards.len != 0 or req.dag_domains.len != 0) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         var guarded_admission: ?RoutedWriteAdmission = null;
         defer if (guarded_admission) |*admission| admission.deinit();
@@ -35997,6 +36037,39 @@ test "distributed txn acknowledgement windows restrict local projection waits to
     }
 }
 
+test "statement proposal admission distinguishes retained delivery from a first commit" {
+    const Phase = ProvisionedTableWriteSource.ProposalPhase;
+    var req: db_mod.types.BatchRequest = .{
+        .sync_level = .write,
+        .transaction = .{ .resolve = .{
+            .txn_id = @splat(2),
+            .status = .committed,
+            .commit_version = 99,
+            .statement_time = @splat(3),
+        } },
+    };
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    const resolve = &req.transaction.?.resolve;
+    resolve.completion_owner = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .namespace = @splat(1),
+        .table_binding = @splat(2),
+        .root_generation = 0,
+        .group_id = 9,
+        .topology_epoch = 5,
+    };
+    try std.testing.expectEqual(Phase.delivery, Phase.classify(req, true));
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, false));
+    resolve.completion_votes = &.{@splat(3)};
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    resolve.completion_votes = &.{};
+    resolve.statement_time = null;
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    resolve.status = .aborted;
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+}
+
 test "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" {
     var source = ProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource());
     defer source.deinit();
@@ -37185,6 +37258,8 @@ fn consumerTests() type {
             }, .references = &.{} };
             for ([_]distributed_txn.TableCommitRequest{
                 .{ .table_name = "docs", .bound_catalog_incarnation = @splat(1) },
+                .{ .table_name = "docs", .source_producer = .legacy_cdc },
+                .{ .table_name = "docs", .source_producer = .scoped_source },
                 .{ .table_name = "docs", .document_revision_handoffs = &.{handoff} },
                 .{ .table_name = "docs", .row_policy_principal_proof = "retained-proof" },
                 protected,
@@ -45701,7 +45776,7 @@ fn implementationTests() type {
                 fn onDebt(ptr: *anyopaque, _: []const u8, group_id: u64, action: ProvisionedTableWriteSource.LocalIndexRepairDebtAction) void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     switch (action) {
-                        .observe_debt => {
+                        .observe_debt, .enqueue_intent => {
                             self.notification_count += 1;
                             self.observation_count += 1;
                             if (group_id == 7003) self.unrelated_observation_count += 1;
@@ -56926,7 +57001,7 @@ fn implementationTests() type {
                         .cancel => self.cancel_count += 1,
                         .clear_cancel => self.clear_cancel_count += 1,
                         .signal_runnable => self.runnable_count += 1,
-                        .observe_debt, .remove => {},
+                        .observe_debt, .enqueue_intent, .remove => {},
                     }
                 }
             };
@@ -58480,7 +58555,7 @@ fn implementationTests() type {
                     std.debug.assert(std.mem.eql(u8, table_name, "docs"));
                     std.debug.assert(group_id == 7001);
                     switch (action) {
-                        .observe_debt => self.notification_count += 1,
+                        .observe_debt, .enqueue_intent => self.notification_count += 1,
                         .signal_runnable => {
                             self.notification_count += 1;
                             self.runnable_signal_count += 1;
@@ -59230,6 +59305,23 @@ fn implementationTests() type {
             try std.testing.expectEqual(changes_before_progress, hooks.changes);
 
             source.retireCachesAfterIndexRepairCompletion("docs", .{ .cleared_debt = true }, false);
+            try std.testing.expectEqual(@as(u64, 10), read_cache.table_epochs.get("docs").?);
+
+            var pending: db_mod.QueryVisibilityEvent = .{
+                .change = .index_repair_pending,
+                .repair = .{
+                    .index_name = "semantic_idx",
+                    .revision = 1,
+                    .created = true,
+                    .previous_admission = .serviceable,
+                    .admission = .serviceable,
+                },
+            };
+            ProvisionedTableWriteSource.onManagedDerivedVisibilityEvent(&source, "docs", 7001, null, pending);
+            try std.testing.expectEqual(ProvisionedTableWriteSource.LocalIndexRepairDebtAction.enqueue_intent, hooks.debt.?);
+            pending.repair.?.created = false;
+            ProvisionedTableWriteSource.onManagedDerivedVisibilityEvent(&source, "docs", 7001, null, pending);
+            try std.testing.expectEqual(ProvisionedTableWriteSource.LocalIndexRepairDebtAction.observe_debt, hooks.debt.?);
             try std.testing.expectEqual(@as(u64, 10), read_cache.table_epochs.get("docs").?);
         }
 

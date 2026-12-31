@@ -1638,7 +1638,12 @@ pub const ParticipantPlan = struct {
 };
 
 pub fn requiresCoordinatedBatch(req: distributed_txn.TableCommitRequest) bool {
-    return constraintsFor(req).coordinated();
+    // Even one shard must carry CDC producer identity through BEGIN and
+    // PREPARE. The atomic row endpoint accepts only ordinary effects.
+    return switch (req.source_producer) {
+        .legacy_cdc, .scoped_source => true,
+        .ordinary, .unlabelled => constraintsFor(req).coordinated(),
+    };
 }
 
 pub fn identifiedDocument(tables: []const distributed_txn.TableCommitRequest, sync: db_mod.types.SyncLevel) !db_mod.types.BatchRequest {
@@ -1646,7 +1651,7 @@ pub fn identifiedDocument(tables: []const distributed_txn.TableCommitRequest, sy
         return error.IdentifiedBatchUnsupported;
     var rows = routedDocumentBatch(tables[0], sync);
     rows.seed_report = null;
-    if (!rows.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+    if (!rows.hasOnlyIdentifiedDocumentEffects()) return error.IdentifiedBatchUnsupported;
     return rows;
 }
 

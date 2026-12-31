@@ -300,6 +300,19 @@ pub fn searchRequestRequiresComposedSearch(req: types.SearchRequest) bool {
     return base_result_sets > 1;
 }
 
+/// Group a single dense member list at its pinned storage owner. A fused
+/// ranking needs a separate, global unit reduction and cannot use this path.
+pub fn pinnedVectorUnits(req: types.SearchRequest) bool {
+    return req.hierarchy_group_level == .unit and
+        (if (req.hierarchy_grouped_matches) req.return_mode == .unit_with_chunks else req.return_mode == .unit) and
+        req.limit > 0 and !req.count_only and req.dense_queries.len == 1 and
+        req.aggregations_json.len == 0 and req.order_by.len == 0 and req.highlight == null and
+        !hasStatementText(req) and isDefaultMatchAll(req.query) and req.field_projection_json.len == 0 and
+        req.list_filters.len == 0 and req.doc_filter_bindings.len == 0 and
+        !req.hierarchy_include_unit and !req.hierarchy_include_source and
+        types.canonicalHierarchyExecutionWithinBudget(req) and directSingleVectorRequest(req) != null;
+}
+
 /// Canonical single-vector execution shape, shared by admission and execution.
 /// A match-all text sentinel contributes no retrieval lane in this shape.
 pub fn directSingleVectorRequest(req: types.SearchRequest) ?types.SearchRequest {

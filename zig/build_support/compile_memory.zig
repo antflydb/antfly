@@ -69,7 +69,9 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-build-info", .darwin_debug = 98 * MB, .linux_debug = 94 * MB, .darwin_fast = 103 * MB, .linux_fast = 123 * MB },
         .{ .name = "antfly-debug-entry", .darwin_debug = 442 * MB },
         .{ .name = "antfly-server-entry", .darwin_fast = 471 * MB },
-        .{ .name = "antfly-native-executable-runtime", .darwin_debug = 169 * MB, .darwin_fast = 168 * MB },
+        // Both Darwin profiles compile the same fast ubsan_rt root with
+        // bundled compiler-rt. A cold ARM64 build peaked at 228,212,736 B.
+        .{ .name = "antfly-native-executable-runtime", .darwin_debug = 228_212_736, .darwin_fast = 228_212_736 },
         .{ .name = "antfly", .linux_debug = 4 * GB, .darwin_fast = 1_871_790_080 },
     };
 

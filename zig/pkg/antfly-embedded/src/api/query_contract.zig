@@ -6238,8 +6238,8 @@ const HierarchyPayload = struct {
         "source_artifact_key", "resolution_artifact", "resolution_artifact_key", "resolver",
         "resolver_table",      "mention",             "canonical",
     };
-    const unit_names = [_][]const u8{ "unit_id", "_parent_unit_key", "_source_artifact_name", "_source_field", "provenance" };
-    const unit_keys = [_][]const u8{ "id", "key", "artifact_name", "source_field", "provenance" };
+    const unit_names = hierarchy_navigation.unit_names;
+    const unit_keys = hierarchy_navigation.unit_keys;
     const names = unit_names ++ [_][]const u8{ "_schema", "_parent_doc_key" } ++ evidence_names;
     const Fields = [names.len]?[]const u8;
 
@@ -8756,7 +8756,9 @@ fn buildProfileValue(
         // "Shared IR"); JSON, SQL and Cypher requests that agree share it.
         var plan_arena = std.heap.ArenaAllocator.init(alloc);
         defer plan_arena.deinit();
-        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), table_name, req);
+        // Expose the same catalog label as the response. Revision tokens and
+        // storage routing still bind the physical identity.
+        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), req.response_table_name orelse table_name, req);
         const plan_json = try @import("query_plan.zig").encodeAlloc(plan_arena.allocator(), plan);
         const plan_value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, plan_json, .{ .allocate = .alloc_always });
         try parsed.value.object.put(alloc, "plan", plan_value);

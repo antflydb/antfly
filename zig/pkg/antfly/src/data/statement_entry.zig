@@ -71,6 +71,15 @@ pub const Target = struct {
     }
 
     // Prepared bytes may only be reused for the exact admitted catalog.
+    /// Handoff controls run under the installed route. The current mounted
+    /// schema may have advanced since installation. Check its physical
+    /// identity, but never stamp newer catalog bytes with an older revision.
+    pub fn forHandoff(installed: Target, a: std.mem.Allocator, mounted: Target) !struct { target: Target, digest: [32]u8 } {
+        const digest = try installed.admissionDigest(a);
+        if (!std.meta.eql(digest, try mounted.admissionDigest(a))) return error.InvalidTimelineOwner;
+        return .{ .target = installed, .digest = digest };
+    }
+
     pub fn catalogDigest(self: Target, a: std.mem.Allocator) ![32]u8 {
         var observed = self;
         observed.descriptor = self.mountedDescriptor();
@@ -312,7 +321,7 @@ const RegistryCommand = struct {
     fn metadataOnly(rows: Request) bool {
         const tx = rows.transaction orelse return false;
         switch (tx) {
-            .begin, .acknowledge => {},
+            .begin, .acknowledge, .publish_completion => {},
             .acknowledge_many => |ack| if (ack.dag_receipt_release != null or ack.replication_source_ack != null) return false,
             else => return false,
         }
@@ -327,6 +336,39 @@ const RegistryCommand = struct {
             return false;
         }
         const operation = rows.transaction orelse return error.InvalidTimelineRecord;
+        if (operation.retainedOwner() != null) {
+            if (fence.statement_timeline == null or fence.route.execution != .replicated or
+                rows.restore_staging_scope != null or rows.restore_staging_plan_id != null)
+                return error.InvalidTimelineOwner;
+            // New votes require the exact admitted route. Recovery can
+            // finish a sealed publication under a refreshed catalog epoch,
+            // but never for a different physical participant.
+            const routed = try operation.completionRoutingOwner(fence.topology_epoch);
+            try @import("../api/source_owner_scope.zig").requireFence(routed, fence.*);
+            if (operation != .prepare) try batch.validateCompletionControlRequest(rows);
+            switch (operation) {
+                .begin => |b| {
+                    if (b.completion_admission == null or b.topology_epoch != fence.topology_epoch or
+                        b.sql_locks != null or b.document_revision_scope != null) return error.InvalidTimelineDecision;
+                },
+                .prepare => |p| {
+                    if (p.topology_epoch != fence.topology_epoch or p.replication_source_permit != null or
+                        p.external_activation or p.dag_source_seal_version != null or p.dag_domains.len != 0)
+                        return error.InvalidTimelineVote;
+                    return true;
+                },
+                .resolve => |r| {
+                    if (r.replication_source_permit != null or r.status == .pending or r.commit_version == 0 or
+                        r.statement_abort_group != 0 or (r.status == .committed) != (r.statement_time != null))
+                        return error.InvalidTimelineDecision;
+                },
+                .publish_completion => {},
+                .acknowledge_many => |ack| if (ack.dag_receipt_release != null or ack.replication_source_ack != null)
+                    return error.InvalidTimelineDecision,
+                else => return error.UnsupportedTimelineEffect,
+            }
+            return false;
+        }
         const owner = operation.externalOwner() orelse return error.InvalidTimelineOwner;
         try owner.validate();
         if (!std.meta.eql(fence.metadata_incarnation orelse return error.InvalidTimelineOwner, owner.metadata_incarnation) or
@@ -470,6 +512,17 @@ pub const Participant = struct {
 
     fn validateAt(self: Participant, a: std.mem.Allocator, fence: *const Fence) !void {
         const index = try self.validate(a, fence.route.group_id);
+        if (self.operation == .prepare) {
+            if (self.operation.prepare.prepared_v1) |input| {
+                if (input.guarded) |guarded| {
+                    var command: Request = .{};
+                    guarded.restore(&command);
+                    const trigger_admission = local.sql_catalog.trigger_native_admission;
+                    try trigger_admission.requireOwnerGroup(command, fence.route.group_id);
+                    try trigger_admission.requireOwnerTable(command, fence.table_id);
+                }
+            }
+        }
         const lineages = self.lineages orelse return;
         if (lineages.len != self.groups.len) return error.InvalidTimelineDecision;
         const authority = fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -577,7 +630,10 @@ pub const Participant = struct {
                 if (revision == 0 or predicate.expected_content_digest == null) return error.InvalidTimelineVote;
             const requirement = predicate.row_policy_requirement;
             if (requirement == .native and !predicate.unique_absence) continue;
-            if (prepared.policy == null) return error.InvalidTimelineVote;
+            // SQL supplies the mutation kind for both protected and
+            // unprotected tables. The storage owner checks its policy gate
+            // against the original principal proof when applying this vote.
+            if (!prepared.hasSqlBinding()) return error.InvalidTimelineVote;
             const effect = keys.getPtr(predicate.key) orelse return error.InvalidTimelineVote;
             if (effect.* == .guarded or requirement.isDelete() != (effect.* == .delete) or
                 (requirement != .native and requirement.isInsert() != predicate.unique_absence) or
@@ -587,14 +643,22 @@ pub const Participant = struct {
 
         // hasInput admits packet-free guards only with literal keys.
         // The statement digest already binds their complete predicate set.
-        const bytes = prepared.prepared_enrichments_json orelse return;
+        if (prepared.guarded) |proof| {
+            try proof.validate();
+            for (proof.trigger_receipts) |receipt| try receipt.validate(a);
+        }
+        const bytes = prepared.prepared_enrichments_json orelse {
+            for (rows) |row| if (try local.storage_db_artifact_seeds.documentHasSeedMember(a, row.value))
+                return error.InvalidTimelineVote;
+            return;
+        };
         if (bytes.len > max_bytes) return error.InvalidTimelineVote;
         const Packet = local.storage_db_execution_resources.PreparedEnrichments;
         const parsed = try record_reader.parseFromSlice(Packet, a, bytes, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         const packet = parsed.value;
         if (!packet.supportedVersion() or (packet.mode == .direct) != (prepared.commit_requires == .direct_enrichments) or
-            packet.graph_writes.len != 0 or packet.graph_deletes.len != 0 or
+            (prepared.guarded == null and (packet.graph_writes.len != 0 or packet.graph_deletes.len != 0)) or
             (packet.mode == .seeds and packet.producers.len != 0)) return error.InvalidTimelineVote;
 
         // The private packet cannot introduce a second primary key space
@@ -612,15 +676,22 @@ pub const Participant = struct {
         const writes = try a.alloc(local.storage_db_selected_root.db.types.BatchWrite, rows.len);
         defer a.free(writes);
         for (writes, rows) |*dest, row| dest.* = .{ .key = row.key, .value = row.value };
-        const original = Request{
+        var original = Request{
             .document_version_scheme = prepared.document_version_scheme,
-            .schema_version = if (prepared.policy) |policy| policy.schema_version else null,
             .writes = writes,
             .deletes = deletes,
             .transforms = prepared.transforms,
             .predicates = prepared.predicates,
         };
+        if (prepared.guarded) |guarded| guarded.restore(&original);
         if (!std.meta.eql(try Packet.requestDigest(a, original), packet.request_digest)) return error.InvalidTimelineVote;
+        if (prepared.guarded != null) {
+            // Restoring a packet substitutes its edge arrays. Check those
+            // bytes against the same digest before storage sees them.
+            original.graph_writes = packet.graph_writes;
+            original.graph_deletes = packet.graph_deletes;
+            if (!std.meta.eql(try Packet.requestDigest(a, original), packet.request_digest)) return error.InvalidTimelineVote;
+        }
         if (packet.mode == .seeds) {
             try local.storage_db_artifact_seeds.validateSeedOnlyDocuments(a, original, packet.seed_only_documents);
         } else if (packet.seed_only_documents.len != 0) return error.InvalidTimelineVote;
@@ -629,7 +700,12 @@ pub const Participant = struct {
     // Existing PREPARE bytes are durable and their canonical digest must
     // still match. Omit the new extension entirely for literal participants.
     fn encodeBodyAlloc(self: Participant, a: std.mem.Allocator) ![]u8 {
-        const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = self.operation != .prepare and self.operation != .begin };
+        // A missing range-counter generation is an explicit absence proof.
+        const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = switch (self.operation) {
+            .prepare => |vote| if (vote.prepared_v1) |input| input.guarded != null else false,
+            .begin => false,
+            else => true,
+        } };
         if (self.lineages == null) return std.json.Stringify.valueAlloc(a, .{
             .id = self.id,
             .groups = self.groups,
@@ -728,10 +804,14 @@ pub const Participant = struct {
                     if (p.prepared_v1) |prepared| {
                         switch (@as(anyerror, err)) {
                             error.VersionConflict, error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return .version_conflict,
+                            error.UniqueConstraintViolation => if (prepared.requiresUniqueAbsence()) return .unique_constraint_violation,
                             else => {},
                         }
-                        if (prepared.policy != null) {
-                            if (visibility.Rejection.policyDecision(err)) |denied| return denied;
+                        // A policy may become active between admission and
+                        // ordered apply. Persist the refusal before advancing
+                        // the log even if the caller supplied no principal.
+                        if (visibility.Rejection.policyDecision(err)) |denied| {
+                            if (canRecordPolicyRefusal(prepared, denied)) return denied;
                         }
                     }
                     return err;
@@ -780,11 +860,15 @@ pub fn proposeParticipant(a: std.mem.Allocator, target: Target, before: Proof, p
     return encodeParticipant(a, target, command);
 }
 
+fn canRecordPolicyRefusal(vote: visibility.PreparedVoteV1, reason: visibility.Rejection) bool {
+    return vote.hasPolicy() or (vote.hasSqlBinding() and reason == .row_policy_authentication_required);
+}
+
 pub fn encodeParticipant(a: std.mem.Allocator, target: Target, command: Participant) ![]u8 {
     // Raw participant commands prove no session or policy admission.
     if (command.operation == .begin and command.operation.begin.retention != null) return error.InvalidSourceAdmission;
     if (command.operation == .prepare) if (command.operation.prepare.prepared_v1) |vote| {
-        if (vote.policy != null) return error.InvalidSourceAdmission;
+        if (vote.hasSqlBinding()) return error.InvalidSourceAdmission;
     };
     if (command.operation == .decision or command.operation == .complete or command.operation == .purge) return error.InvalidTimelineDecision;
     return encodeCommand(a, target, command);
@@ -904,9 +988,14 @@ pub fn applyParticipantWithAdmission(a: std.mem.Allocator, db: anytype, table: [
             if (parsed.value.operation.prepare.prepared_v1 == null) return error.InvalidTimelineRecord;
             return error.TimelineVersionConflict;
         },
+        .unique_constraint_violation => {
+            const prepared = parsed.value.operation.prepare.prepared_v1 orelse return error.InvalidTimelineRecord;
+            if (!prepared.requiresUniqueAbsence()) return error.InvalidTimelineRecord;
+            return error.TimelineUniqueConstraintViolation;
+        },
         else => {
             const prepared = parsed.value.operation.prepare.prepared_v1 orelse return error.InvalidTimelineRecord;
-            if (prepared.policy == null) return error.InvalidTimelineRecord;
+            if (!canRecordPolicyRefusal(prepared, reason)) return error.InvalidTimelineRecord;
             return reason.policyFailure();
         },
     }
@@ -928,6 +1017,7 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
     if (try db.timelineRejection(receipt, lineage)) |reason| switch (reason) {
         .intent_conflict => return error.IntentConflict,
         .version_conflict => return if (frozen) error.TimelineVersionConflict else error.InvalidTimelineRecord,
+        .topology_busy => return error.TimelineTopologyBusy,
         else => return error.InvalidTimelineRecord,
     };
     return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, order) catch |err| {
@@ -937,10 +1027,16 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
         const rejected: visibility.Rejection = switch (err) {
             error.IntentConflict => .intent_conflict,
             error.StalePreparedTimelineVote => if (frozen) .version_conflict else return err,
+            error.TimelineTopologyBusy => .topology_busy,
             else => return err,
         };
         try db.recordTimelineRejectionWithAdmission(receipt, lineage, rejected, order);
-        return if (rejected == .version_conflict) error.TimelineVersionConflict else error.IntentConflict;
+        return switch (rejected) {
+            .version_conflict => error.TimelineVersionConflict,
+            .intent_conflict => error.IntentConflict,
+            .topology_busy => error.TimelineTopologyBusy,
+            else => unreachable,
+        };
     };
 }
 
@@ -998,7 +1094,9 @@ pub const SealCommand = struct {
             break :release held;
         } else try split.Frozen.expectedSeal(plan, parent, sequence);
         switch (action) {
-            .freeze => if (point.seal != null) return error.TimelineSealed,
+            .freeze => if (point.seal) |held| {
+                if (!expected.finishesDrain(held) or group != plan.source or !merging) return error.TimelineSealed;
+            },
             .release => if (!std.meta.eql(point.seal orelse return error.InvalidTimelineOwner, expected)) return error.InvalidTimelineOwner,
         }
         const command = SealCommand{
@@ -1023,6 +1121,9 @@ pub const SealCommand = struct {
         try self.seal.validate();
         if (self.predecessor.term == 0 or self.predecessor.index == 0 or std.mem.allEqual(u8, &self.prior_cut, 0))
             return error.InvalidTimelineRecord;
+        if (self.seal.drain) |cut| {
+            if (!self.merge or cut.receiver == group) return error.InvalidTimelineRecord;
+        }
         if (self.merge) {
             if (self.split != null or std.mem.allEqual(u8, &self.seal.copy, 0)) return error.InvalidTimelineRecord;
             return;
@@ -1282,6 +1383,7 @@ pub const MergeCopy = struct {
     };
     const Effect = union(enum) {
         checkpoint: Control,
+        ledger: struct { checkpoint: Control, page: []const u8 },
         writes: []const Document,
         deletes: []const []const u8,
     };
@@ -1337,17 +1439,21 @@ pub const MergeCopy = struct {
         req.* = base;
         if (rows.len != 0) try bindDocuments(arena, req, rows);
         try req.requireTimelineMerge();
-        const effect: Effect = if (req.merge_checkpoint) |cp| .{ .checkpoint = .{
-            .kind = cp.kind,
-            .base_start = cp.receiver_base_start,
-            .base_end = cp.receiver_base_end,
-            .merged_start = cp.merged_start,
-            .merged_end = cp.merged_end,
-            .donor = cp.page_source.?.namespace,
-            .donor_index = cp.page_source.?.applied_index,
-            .donor_copy = cp.page_source.?.pin_digest,
-            .version_floor = cp.timeline_version_floor,
-        } } else if (rows.len == 0) .{ .deletes = req.deletes } else .{ .writes = rows };
+        const effect: Effect = if (req.merge_checkpoint) |cp| blk: {
+            const control = Control{
+                .kind = cp.kind,
+                .base_start = cp.receiver_base_start,
+                .base_end = cp.receiver_base_end,
+                .merged_start = cp.merged_start,
+                .merged_end = cp.merged_end,
+                .donor = cp.page_source.?.namespace,
+                .donor_index = cp.page_source.?.applied_index,
+                .donor_copy = cp.page_source.?.pin_digest,
+                .version_floor = cp.timeline_version_floor,
+            };
+            if (cp.timeline_dag_page) |page| break :blk .{ .ledger = .{ .checkpoint = control, .page = page } };
+            break :blk .{ .checkpoint = control };
+        } else if (rows.len == 0) .{ .deletes = req.deletes } else .{ .writes = rows };
         const cmd = MergeCopy{
             .prefix = .{ .predecessor = prior.position, .bounds = bounds, .last = encodeTime(prior.last), .closed = encodeTime(prior.closed) },
             .context = req.merge_replication.?,
@@ -1385,7 +1491,8 @@ pub const MergeCopy = struct {
         };
         var size: usize = 0;
         switch (self.effect) {
-            .checkpoint => |cp| {
+            .checkpoint, .ledger => {
+                const cp = if (self.effect == .ledger) self.effect.ledger.checkpoint else self.effect.checkpoint;
                 if (!std.meta.eql(self.prefix.bounds, local.storage_statement_read_fence.RankedRead.rangeDigest(cp.base_start, cp.base_end)))
                     return error.InvalidTimelineOwner;
                 size = cp.base_start.len +| cp.base_end.len +| cp.merged_start.len +| cp.merged_end.len;
@@ -1401,6 +1508,7 @@ pub const MergeCopy = struct {
                     .merged_end = cp.merged_end,
                     .bootstrap_applied_index = if (cp.kind == .bootstrap_complete) cp.donor_index else 0,
                     .timeline_version_floor = cp.version_floor,
+                    .timeline_dag_page = if (self.effect == .ledger) self.effect.ledger.page else null,
                     .page_source = .{ .namespace = cp.donor, .applied_index = cp.donor_index, .pin_digest = cp.donor_copy },
                     .page_receiver_namespace = self.context.identity_namespace,
                 };
@@ -1492,9 +1600,10 @@ pub const Owned = struct {
     seal_body: ?[]u8 = null,
     // A validated control can lose its admission epoch while queued in Raft.
     // Only deterministic fence decisions may advance the no-effect checkpoint.
-    control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error || visibility.Rejection.PolicyRejection || sql_locks.Rejection) = null,
+    control_rejection: ?(error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged, ArtifactCatalogEpochChanged, ArtifactCatalogScopeChanged, InvalidArtifactCatalogCommand } || @import("../api/dag_errors.zig").Error || visibility.Rejection.PolicyRejection || sql_locks.Rejection || error{UniqueConstraintViolation}) = null,
     topology_body: ?[]u8 = null,
     owner_control_body: ?[]u8 = null,
+    permits_history_drain: bool = false,
     merge_copy: ?MergeCopy.Prefix = null,
     merge_copy_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
@@ -1517,6 +1626,17 @@ pub const Owned = struct {
     rows: ?*batch.OwnedBatchRequest,
 
     const trace_enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+
+    /// Only the storage owner's recorded refusal can complete this slot.
+    /// A raw storage error still needs application or recovery.
+    pub fn acceptPrepareRejection(self: *Owned, err: anyerror) bool {
+        if (self.participant_effect != .frozen_prepare or self.registry) return false;
+        self.control_rejection = switch (err) {
+            error.TimelineUniqueConstraintViolation => error.UniqueConstraintViolation,
+            else => visibility.Rejection.recordedPolicyFailure(err) orelse return false,
+        };
+        return true;
+    }
 
     pub fn applyDescriptor(self: *const Owned, route: Descriptor) Descriptor {
         return self.catalog.project(route);
@@ -1617,9 +1737,10 @@ pub fn checkGroupedOwner(fence: *const Fence, command: local.storage_db_group_so
 fn checkOwner(fence: *const Fence, rows: ?Request) !void {
     const req = rows orelse return;
     try excludeMergeInputs(req);
-    if (req.row_policy_publication) |publication| {
-        if (publication.table_id != fence.table_id or publication.owner_group_id != fence.route.group_id or
-            fence.protocol == Fence.decision_protocol) return error.InvalidTimelineOwner;
+    if (req.row_policy_publication) |policy| {
+        if (fence.protocol == Fence.decision_protocol) return error.InvalidTimelineOwner;
+        if (policy.table_id != fence.table_id or policy.owner_group_id != fence.route.group_id)
+            return error.IdentityNamespaceMismatch;
     }
     if (req.group_source) |command| return checkGroupedOwner(fence, command);
     const ns = visibility.ArtifactEffect.namespace(req) orelse return;
@@ -1941,6 +2062,7 @@ fn requireLiteralControl(control: anytype) !void {
             std.mem.eql(u8, name, "begin_timestamp") or std.mem.eql(u8, name, "created_at_ns") or
             std.mem.eql(u8, name, "participants") or std.mem.eql(u8, name, "status") or std.mem.eql(u8, name, "commit_version") or std.mem.eql(u8, name, "statement_abort_group")) continue;
         const field = @field(control, name);
+        if (comptime @hasField(@TypeOf(control), "begin_timestamp") and std.mem.eql(u8, name, "retain_terminal")) continue;
         if (comptime std.mem.eql(u8, name, "ordinary_producer")) {
             if (!field) return error.InvalidSourceAdmission;
             continue;
@@ -2077,7 +2199,8 @@ fn validatePrepare(target: Target, clock: visibility.RowClock, rows: Request, ob
     try requireLiteralControl(p);
     if (p.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
     if (observed.phase != .begun or observed.count == 0 or observed.count > 64 or observed.ordinal >= observed.count or observed.groups[observed.ordinal] != target.fence.route.group_id) return error.InvalidTimelineVote;
-    if (ordinary.prepared_enrichments_json != null or ordinary.predicates.len != 0 or ordinary.row_policy_principal_proof.len != 0)
+    if (ordinary.prepared_enrichments_json != null or ordinary.predicates.len != 0 or
+        visibility.PreparedVoteV1.Guarded.required(ordinary))
         return try visibility.PreparedVoteV1.capture(ordinary, .participant);
     try check(.{ .rows = clock }, ordinary);
     return null;
@@ -2155,8 +2278,9 @@ pub const StagedPrepare = struct {
 };
 
 pub fn transactionId(req: Request) !?[16]u8 {
-    // The metadata admission has no native coordinator roster to probe or expire.
-    if (req.transaction) |txn| if (txn.externalOwner() != null) return null;
+    // Registry and retained history each have their own recovery authority.
+    // Neither can be resolved or expired by the ordinary statement worker.
+    if (req.transaction) |txn| if (txn.externalOwner() != null or txn.retainedOwner() != null) return null;
     return if (req.transaction) |txn| switch (txn) {
         .begin => |b| b.txn_id,
         .prepare => |p| p.txn_id,
@@ -2201,7 +2325,7 @@ fn proposeAdmittedMutation(a: std.mem.Allocator, target: Target, before: Proof, 
         return proposeRows(a, target, before, probe, now, clock, rows);
     };
     try admitMutation(target, before, probe, now, last_index, clock);
-    if (transaction.externalOwner() != null) {
+    if (transaction.externalOwner() != null or transaction.retainedOwner() != null) {
         if (readback != null or plan != null) return error.InvalidTimelineDecision;
         return RegistryCommand.encode(a, target, probe, clock, rows);
     }
@@ -2718,7 +2842,13 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
         if (wire.catalog.control_generation) |origin| expected.lsm_root_generation = origin;
         var control = try parseOwnerControl(a, target.table, target.fence, expected, payload.owner_control, body);
         defer control.deinit();
-        return .{ .stamp = wire.statement_v1, .rows = null, .owner_control_body = try a.dupe(u8, body), .operation_tag = "owner_control" };
+        return .{
+            .stamp = wire.statement_v1,
+            .rows = null,
+            .owner_control_body = try a.dupe(u8, body),
+            .permits_history_drain = control == .history_control and control.history_control.value().history_control.command.permitsMergeDrain(),
+            .operation_tag = "owner_control",
+        };
     }
     if (payload == .topology) {
         if (action != null) return error.InvalidTimelineRecord;
@@ -2861,7 +2991,28 @@ fn checkPrepareRejection(a: std.mem.Allocator, target: Target, probe: visibility
 
     const parsed = try Participant.parse(a, target.fence, (try Stamp.decode(stamp, target.fence)).participant, body);
     defer parsed.deinit();
-    if (parsed.value.operation.prepare.prepared_v1.?.policy != null) {
+    const packet = parsed.value.operation.prepare.prepared_v1.?;
+    var duplicate = Owner{ .current = probe, .failure = error.UniqueConstraintViolation, .busy = true };
+    for (packet.predicates) |predicate| {
+        if (!predicate.unique_absence) continue;
+        // The committed PREPARE must retain the duplicate-key outcome
+        // before the caller can observe it, even if the row is later gone.
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, applyParticipantWithAdmission(a, &duplicate, target.table, target.fence, receipt, stamp, body, true));
+        try std.testing.expectEqual(0, duplicate.size);
+        duplicate.busy = false;
+        try std.testing.expectError(error.TimelineUniqueConstraintViolation, applyParticipantWithAdmission(a, &duplicate, target.table, target.fence, receipt, stamp, body, true));
+        var reopened = Owner{ .current = probe, .failure = null, .bytes = duplicate.bytes, .size = duplicate.size };
+        try std.testing.expectError(error.TimelineUniqueConstraintViolation, applyParticipant(a, &reopened, target.table, target.fence, receipt, stamp, body));
+        try std.testing.expectEqual(0, reopened.votes);
+        break;
+    } else {
+        try std.testing.expectError(error.UniqueConstraintViolation, applyParticipantWithAdmission(a, &duplicate, target.table, target.fence, receipt, stamp, body, true));
+        try std.testing.expectEqual(0, duplicate.size);
+        duplicate.size = visibility.Rejection.unique_constraint_violation.encode(receipt, &duplicate.bytes).len;
+        try std.testing.expectError(error.InvalidTimelineRecord, applyParticipant(a, &duplicate, target.table, target.fence, receipt, stamp, body));
+        try std.testing.expectEqual(1, duplicate.votes);
+    }
+    if (packet.hasPolicy()) {
         var waiting = Owner{ .current = probe, .failure = error.RowPolicyReadersActive };
         try std.testing.expectError(error.RowPolicyReadersActive, applyParticipantWithAdmission(a, &waiting, target.table, target.fence, receipt, stamp, body, true));
         try std.testing.expectEqual(0, waiting.size);
@@ -2890,6 +3041,13 @@ fn checkPrepareRejection(a: std.mem.Allocator, target: Target, probe: visibility
         var unsigned = Owner{ .current = probe, .failure = error.RowPolicyDenied };
         try std.testing.expectError(error.RowPolicyDenied, applyParticipantWithAdmission(a, &unsigned, target.table, target.fence, receipt, stamp, body, true));
         try std.testing.expectEqual(0, unsigned.size);
+        if (parsed.value.operation.prepare.prepared_v1.?.hasSqlBinding()) {
+            unsigned.failure = error.RowPolicyAuthenticationRequired;
+            try std.testing.expectError(error.TimelineRowPolicyAuthenticationRequired, applyParticipantWithAdmission(a, &unsigned, target.table, target.fence, receipt, stamp, body, true));
+            var restored = Owner{ .current = unsigned.current, .bytes = unsigned.bytes, .size = unsigned.size, .failure = null };
+            try std.testing.expectError(error.TimelineRowPolicyAuthenticationRequired, applyParticipantWithAdmission(a, &restored, target.table, target.fence, receipt, stamp, body, true));
+            try std.testing.expectEqual(0, restored.votes);
+        }
     }
 
     for ([_]anyerror{ error.EnrichmentSourceChanged, error.ArtifactCatalogDrift, error.VersionConflict, error.IntentConflict }) |cause| {
@@ -2953,6 +3111,56 @@ fn checkGraphReplayAdmission(a: std.mem.Allocator, target: Target, probe: visibi
     const member = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, target.fence.route.group_id);
     defer a.free(member);
     const RegistryCase = struct { tx: @typeInfo(@FieldType(Request, "transaction")).optional.child, needs_indexes: bool };
+    const sid = target.fence.route.identity_namespace;
+    var namespace: [24]u8 = undefined;
+    std.mem.writeInt(u64, namespace[0..8], sid.table_id, .big);
+    std.mem.writeInt(u64, namespace[8..16], sid.shard_id, .big);
+    std.mem.writeInt(u64, namespace[16..24], sid.range_id, .big);
+    const retained: local.storage_transaction_completion.RoutedOwner = .{
+        .metadata_group_id = target.fence.metadata_group_id,
+        .metadata_incarnation = target.fence.metadata_incarnation.?,
+        .group_id = target.fence.route.group_id,
+        .namespace = namespace,
+        .table_binding = @splat(11),
+        .root_generation = target.descriptor.lsm_root_generation,
+        .topology_epoch = epoch,
+    };
+    for ([_]RegistryCase{
+        .{ .tx = .{ .resolve = .{
+            .txn_id = id,
+            .status = .committed,
+            .commit_version = 11,
+            .statement_time = commit,
+            .completion_votes = &.{ encodeTime(Time.tick(2)), commit },
+            .completion_owner = retained,
+        } }, .needs_indexes = true },
+        .{ .tx = .{ .acknowledge_many = .{ .txn_id = id, .participants = &.{member}, .completion_owner = retained } }, .needs_indexes = false },
+    }) |case| {
+        var req: Request = .{ .timestamp_ns = 1, .transaction = case.tx };
+        // Only retained history may finish this transaction. Never let an
+        // ordinary statement timeout synthesize a new decision.
+        try std.testing.expect(try transactionId(req) == null);
+        const bytes = try RegistryCommand.encode(a, target, probe, clock, req);
+        defer a.free(bytes);
+        var entry = try decode(a, target, bytes);
+        defer entry.deinit(a);
+        try std.testing.expect(entry.registry and entry.participant_body != null);
+        try std.testing.expectEqual(case.needs_indexes, entry.needsGraphReplayIndexes());
+        var moved = target.fence.*;
+        moved.metadata_incarnation = @splat('b');
+        try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+        moved = target.fence.*;
+        moved.topology_epoch += 1;
+        if (case.tx == .resolve) {
+            try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+            req.transaction.?.resolve.completion_votes = &.{encodeTime(Time.tick(3))};
+            try std.testing.expectError(error.InvalidBatchRequest, RegistryCommand.encode(a, target, probe, clock, req));
+        } else {
+            try std.testing.expect(!try RegistryCommand.validate(req, &moved));
+            moved.route.group_id += 1;
+            try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+        }
+    }
     for ([_]RegistryCase{
         .{ .tx = .{ .begin = .{
             .txn_id = id,
@@ -3030,6 +3238,16 @@ fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, pro
     var request: mutation.Submission = .{ .id = 42, .intent = .rows };
     const fp = request_identity.digest("increment");
     const original = Identified{ .submission = &request, .receipt = .{ .key = @splat(1), .digest = fp } };
+    {
+        var direct = rows;
+        direct.commit_requires = .direct_enrichments;
+        const normal = try Identified.bind(a, 42, "docs", rows, &request);
+        const prepared = try Identified.bind(a, 42, "docs", direct, &request);
+        try std.testing.expect(!std.meta.eql(normal.receipt.digest, prepared.receipt.digest));
+        try std.testing.expect(!direct.hasOnlyOrdinaryDocumentEffects());
+        direct.prepared_enrichments_json = "{}";
+        try std.testing.expectError(error.IdentifiedBatchUnsupported, Identified.bind(a, 42, "docs", direct, &request));
+    }
     const key: MutationAttempt.Key = .{ .durable = original };
     const Required = @import("batch_requirements.zig").BatchRequirements;
     const required = Required.init(rows, 1, .vote);
@@ -3055,6 +3273,9 @@ fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, pro
         // The first conditional write won its slot during a duplicate's
         // owner preflight. A stable cut may reject. An accepted suffix or
         // a newly applied position must instead resample the receipt.
+        var pending: Port = .{ .freeze_error = error.CommitRequirementUnavailable };
+        try std.testing.expectError(error.CommitRequirementUnavailable, MutationAttempt.prepare(proof, cut, .anonymous, &rows, required, &pending));
+        try std.testing.expectEqual(0, pending.dispatched);
         var race: Port = .{ .freeze_error = error.VersionConflict };
         const failed = try MutationAttempt.prepare(proof, cut, key, &rows, required, &race);
         try std.testing.expect((try failed.order(a, at, rows, &race)).before_dispatch == error.VersionConflict);
@@ -3349,9 +3570,106 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     {
         // A second table may be the transaction's only writer. The read
         // set on this participant still owns its ordered predicate vote.
+        var guarded = req;
+        guarded.transforms = &.{};
+        guarded.predicates = &.{};
+        guarded.prepared_enrichments_json = null;
+        guarded.normalized_graph_rows = true;
+        guarded.range_guards = &.{.{ .bucket = 19, .generation = null }};
+        guarded.graph_writes = &.{.{
+            .index_name = "links",
+            .source = "left",
+            .target = "right",
+            .edge_type = "cites",
+            .edge_id = "explicit",
+            .owner_document = "left",
+        }};
+        const guarded_encoded = try encodePrepare(a, target, probe, clock, guarded, observed);
+        defer a.free(guarded_encoded.bytes);
+        var guarded_decoded = try decode(a, target, guarded_encoded.bytes);
+        defer guarded_decoded.deinit(a);
+        const guarded_prepared = try Participant.parse(a, target.fence, (try Stamp.decode(&guarded_decoded.stamp, target.fence)).participant, guarded_decoded.participant_body.?);
+        defer guarded_prepared.deinit();
+        var guarded_intent: local.storage_db_types.TransactionIntentRequest = .{};
+        try guarded_prepared.value.operation.prepare.prepared_v1.?.restore(&guarded_intent);
+        try std.testing.expectEqualDeep(guarded.graph_writes, guarded_intent.graph_writes);
+        try std.testing.expectEqualDeep(guarded.range_guards, guarded_intent.range_guards);
+        try std.testing.expect(guarded_intent.normalized_graph_rows);
+        var invalid = guarded;
+        invalid.range_guards = &.{.{ .bucket = 65535, .generation = 2 }};
+        try std.testing.expectError(error.InvalidRangeTrackingProof, encodePrepare(a, target, probe, clock, invalid, observed));
+        invalid = guarded;
+        invalid.graph_writes = &.{};
+        try std.testing.expect(!guarded_encoded.input.?.sameInput((try validatePrepare(target, clock, invalid, observed)).?));
+        invalid.source_producer = .legacy_cdc;
+        try std.testing.expectError(error.InvalidSourceAdmission, encodePrepare(a, target, probe, clock, invalid, observed));
+        const guarded_standalone = try literalEnvelope(guarded);
+        try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&guarded_standalone));
+    }
+    {
+        var insert = req;
+        insert.transforms = &.{};
+        insert.prepared_enrichments_json = null;
+        insert.row_policy_database = "default";
+        insert.row_policy_admitted_at_seconds = 23;
+        insert.row_policy_principal_proof = "policy";
+        insert.writes = &.{.{ .key = "x", .value = "{}" }};
+        for ([_]local.storage_db_types.TransactionVersionPredicate{
+            .{ .key = "x", .expected_version = 0, .unique_absence = true },
+            .{ .key = "x", .expected_version = 0, .unique_absence = true, .row_policy_requirement = .insert_select },
+        }) |reservation| {
+            insert.predicates = &.{reservation};
+            const encoded = try encodePrepare(a, target, probe, clock, insert, observed);
+            defer a.free(encoded.bytes);
+            var decoded = try decode(a, target, encoded.bytes);
+            defer decoded.deinit(a);
+            const parsed = try Participant.parse(a, target.fence, (try Stamp.decode(&decoded.stamp, target.fence)).participant, decoded.participant_body.?);
+            defer parsed.deinit();
+            const operation = parsed.value.operation.prepare;
+            try std.testing.expectEqual(1, operation.writes.len);
+            const row = operation.writes[0];
+            var intent: local.storage_db_types.TransactionIntentRequest = .{
+                .writes = &.{.{ .key = row.key, .value = row.value }},
+            };
+            try operation.prepared_v1.?.restore(&intent);
+            try std.testing.expectEqualDeep(insert.predicates, intent.predicates);
+            try checkPrepareRejection(a, target, probe, &decoded.stamp, decoded.participant_body.?);
+            try std.testing.expect(!decoded.acceptPrepareRejection(error.UniqueConstraintViolation));
+            try std.testing.expect(decoded.control_rejection == null);
+            try std.testing.expect(decoded.acceptPrepareRejection(error.TimelineUniqueConstraintViolation));
+            try std.testing.expectEqual(error.UniqueConstraintViolation, decoded.control_rejection.?);
+            try std.testing.expectEqualStrings(insert.row_policy_principal_proof, intent.row_policy_principal_proof);
+        }
+        for ([_]local.storage_db_types.TransactionVersionPredicate{
+            .{ .key = "y", .expected_version = 0, .unique_absence = true },
+            .{ .key = "x", .expected_version = 1, .unique_absence = true },
+            .{ .key = "x", .expected_version = 0, .unique_absence = true, .row_policy_requirement = .update },
+            .{ .key = "x", .expected_version = 1, .row_policy_requirement = .delete },
+        }) |bad| {
+            insert.predicates = &.{bad};
+            try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, insert, observed));
+        }
+    }
+    {
         var guard = req;
         guard.transforms = &.{};
         guard.prepared_enrichments_json = null;
+        var reindex = guard;
+        reindex.row_policy_principal_proof = "policy";
+        reindex.row_policy_database = "default";
+        reindex.row_policy_admitted_at_seconds = 23;
+        reindex.predicates = &.{.{ .key = "doc", .expected_version = 3, .expected_content_digest = @splat(7) }};
+        const protected = try encodePrepare(a, target, probe, clock, reindex, observed);
+        defer a.free(protected.bytes);
+        var reindex_decoded = try decode(a, target, protected.bytes);
+        defer reindex_decoded.deinit(a);
+        const reindex_vote = try Participant.parse(a, target.fence, (try Stamp.decode(&reindex_decoded.stamp, target.fence)).participant, reindex_decoded.participant_body.?);
+        defer reindex_vote.deinit();
+        const policy_vote = reindex_vote.value.operation.prepare.prepared_v1.?;
+        try std.testing.expectEqualDeep(reindex.predicates, policy_vote.predicates);
+        try std.testing.expectEqualStrings("policy", policy_vote.guarded.?.row_policy_principal_proof);
+        reindex.predicates = &.{.{ .key = "doc", .expected_version = 1, .row_policy_requirement = .update }};
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, reindex, observed));
         var staged = try StagedPrepare.init(a, target, proof, probe, clock, guard, observed);
         defer staged.deinit(a);
         const catalog = try target.catalogDigest(a);
@@ -3403,6 +3721,58 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
             try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, .{ .rows = clock }, plain));
         }
     }
+    // The SQL column binding belongs to the ordered PREPARE even if
+    // no policy, trigger or graph guard accompanies the document.
+    for ([_]u32{ 0, 7 }) |version| {
+        var document = req;
+        document.writes = &.{.{ .key = "x", .value = "{}" }};
+        document.transforms = &.{};
+        document.schema_version = version;
+        document.predicates = &.{.{ .key = "x", .expected_version = 7, .row_policy_requirement = .update_select }};
+        var frozen = packet;
+        frozen.seed_only_documents = &.{};
+        frozen.request_digest = try Packet.requestDigest(a, document);
+        const postimage = try std.json.Stringify.valueAlloc(a, frozen, .{});
+        defer a.free(postimage);
+        document.prepared_enrichments_json = postimage;
+
+        var staged = try StagedPrepare.init(a, target, proof, probe, clock, document, observed);
+        defer staged.deinit(a);
+        const catalog = try target.catalogDigest(a);
+        var changed = document;
+        changed.schema_version = version + 1;
+        try std.testing.expectError(error.InvalidTimelineVote, staged.take(target, ready, 7, changed, catalog));
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, changed, observed));
+        changed.schema_version = null;
+        try std.testing.expectError(error.InvalidTimelineVote, staged.take(target, ready, 7, changed, catalog));
+
+        const bytes = try staged.take(target, ready, 7, document, catalog);
+        defer a.free(bytes);
+        var decoded_document = try decode(a, target, bytes);
+        defer decoded_document.deinit(a);
+        const hash = (try Stamp.decode(&decoded_document.stamp, target.fence)).participant;
+        const parsed = try Participant.parse(a, target.fence, hash, decoded_document.participant_body.?);
+        defer parsed.deinit();
+        const vote = parsed.value.operation.prepare.prepared_v1.?;
+        try std.testing.expect(vote.hasSqlBinding() and !vote.hasPolicy());
+        try std.testing.expectError(error.InvalidSourceAdmission, encodeParticipant(a, target, parsed.value));
+        try checkPrepareRejection(a, target, probe, &decoded_document.stamp, decoded_document.participant_body.?);
+        var intent: local.storage_db_types.TransactionIntentRequest = .{ .writes = &.{.{ .key = "x", .value = "{}" }} };
+        try vote.restore(&intent);
+        try std.testing.expectEqual(@as(?u32, version), intent.schema_version);
+        try std.testing.expectEqualDeep(document.predicates, intent.predicates);
+        try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.captureFrozenRow(try literalEnvelope(document)));
+
+        document.prepared_enrichments_json = null;
+        document.writes = &.{};
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, document, observed));
+        document.predicates = req.predicates;
+        const guarded = try encodePrepare(a, target, probe, clock, document, observed);
+        defer a.free(guarded.bytes);
+        try std.testing.expectEqual(@as(?u32, version), guarded.input.?.guarded.?.schema_version);
+        document.predicates = &.{};
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, document, observed));
+    }
     {
         // A tenant data participant can share a decision with an ordinary
         // grant and stream participant. Rebuild the exact policy-bearing
@@ -3438,7 +3808,9 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, altered, observed));
         altered = secured;
         altered.row_policy_principal_proof = "";
-        try std.testing.expectError(error.UnsupportedTimelineEffect, encodePrepare(a, target, probe, clock, altered, observed));
+        // The schema alone can be encoded. An incomplete principal binding
+        // is still invalid even if it has a valid schema version.
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, altered, observed));
         altered = secured;
         altered.transaction.?.prepare.ordinary_producer = false;
         try std.testing.expectError(error.InvalidSourceAdmission, encodePrepare(a, target, probe, clock, altered, observed));
@@ -3463,7 +3835,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         try std.testing.expectEqual(secured.row_policy_admitted_at_seconds, rebuilt.row_policy_admitted_at_seconds);
         try std.testing.expectEqual(secured.schema_version, rebuilt.schema_version);
         var stripped = parsed.value;
-        stripped.operation.prepare.prepared_v1.?.policy = null;
+        stripped.operation.prepare.prepared_v1.?.guarded = null;
         const changed_body = try stripped.encodeBodyAlloc(a);
         defer a.free(changed_body);
         try std.testing.expectError(error.InvalidTimelineRecord, Participant.parse(a, target.fence, hash, changed_body));
@@ -3742,6 +4114,28 @@ fn checkRoster(a: std.mem.Allocator, target: Target) !void {
     defer a.free(ordinary);
     try std.testing.expect(std.mem.indexOf(u8, ordinary, "lineages") == null);
     try std.testing.expect(std.mem.indexOf(u8, ordinary, "retention") == null);
+    {
+        var retained = packet;
+        retained.operation.begin.retention = .session;
+        const bytes = try retained.encodeBodyAlloc(a);
+        defer a.free(bytes);
+        const decoded = try Participant.parse(a, target.fence, Participant.digest(bytes), bytes);
+        defer decoded.deinit();
+        try std.testing.expect(decoded.value.operation.begin.retention == .session);
+        try std.testing.expectError(error.InvalidTimelineRecord, Participant.parse(a, target.fence, Participant.digest(ordinary), bytes));
+        var tx = Request{ .transaction = .{ .begin = .{
+            .ordinary_producer = true,
+            .txn_id = id,
+            .begin_timestamp = 3,
+            .created_at_ns = 2,
+            .topology_epoch = target.fence.topology_epoch,
+            .participants = &.{single},
+            .retain_terminal = true,
+        } } };
+        try requireLiteralControl(tx.transaction.?.begin);
+        tx.transaction.?.begin.source_checkpoint = true;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, requireLiteralControl(tx.transaction.?.begin));
+    }
     packet.lineages = rosterLineages(&state);
     packet.operation.begin.retention = .session;
     {
@@ -3833,7 +4227,21 @@ fn checkMergeCheckpoints(temp: std.mem.Allocator, target: Target, prior: visibil
         try std.testing.expectEqualDeep(request.merge_checkpoint, captured.request.merge_checkpoint);
         try std.testing.expect(checked.rows == null and !checked.closes_frontier and checked.independentStorageApply());
         try std.testing.expect(checked.needsGraphReplayIndexes());
+        request.merge_checkpoint.?.timeline_dag_page = "ledger\x00\xff";
+        if (kind != .begin_copy) {
+            try std.testing.expectError(error.InvalidMergeCheckpoint, MergeCopy.encode(temp, target, prior, bounds, request));
+            continue;
+        }
+        const ledger = try MergeCopy.encode(temp, target, prior, bounds, request);
+        var owned = try decode(temp, target, ledger);
+        defer owned.deinit(temp);
+        const stamp = try Stamp.decode(&owned.stamp, target.fence);
+        const step = try MergeCopy.parse(temp, target.fence, stamp.merge_copy, owned.merge_copy_body.?);
+        try std.testing.expectEqualDeep(request.merge_checkpoint, step.request.merge_checkpoint);
+        try std.testing.expect(!std.meta.eql(stamp.merge_copy, payload.merge_copy));
+        try std.testing.expectError(error.InvalidTimelineRecord, MergeCopy.parse(temp, target.fence, payload.merge_copy, owned.merge_copy_body.?));
     }
+    request.merge_checkpoint.?.timeline_dag_page = null;
     try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encode(temp, target, prior, @splat(7), request));
 }
 
@@ -4054,6 +4462,20 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         var wrong_root = baseline;
         wrong_root.descriptor.lsm_root_generation += 1;
         try std.testing.expectError(error.InvalidTimelineOwner, decode(a, wrong_root, entry));
+        // A freshly mounted index need not be present at the frozen route's
+        // catalog revision. The serialized control must replay on that route.
+        var mounted = updated;
+        mounted.fence = baseline.fence;
+        const mixed = try encode(a, mounted, schema_close, null);
+        defer a.free(mixed);
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, baseline, mixed));
+        const handoff = try baseline.forHandoff(a, mounted);
+        try std.testing.expectEqual(try baseline.admissionDigest(a), handoff.digest);
+        const control = try encode(a, handoff.target, schema_close, null);
+        defer a.free(control);
+        var decoded_control = try decode(a, baseline, control);
+        defer decoded_control.deinit(a);
+        try std.testing.expectError(error.InvalidTimelineOwner, baseline.forHandoff(a, wrong_root));
         updated.descriptor.schema_json = "invalid";
         const invalid = try encode(a, updated, schema_close, null);
         defer a.free(invalid);
@@ -4188,8 +4610,17 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         try std.testing.expectEqualStrings(install.row_policy_install_bundle, decoded.rows.?.req.row_policy_install_bundle);
         try std.testing.expect(!decoded.needsGraphReplayIndexes());
         install.row_policy_publication.?.owner_group_id += 1;
-        try std.testing.expectError(error.InvalidTimelineOwner, encode(a, target, payload, install));
+        try std.testing.expectError(error.IdentityNamespaceMismatch, encode(a, target, payload, install));
         install.row_policy_publication.?.owner_group_id = fence.route.group_id;
+        install.row_policy_publication.?.table_id += 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, encode(a, target, payload, install));
+        install.row_policy_publication.?.table_id = fence.table_id;
+        var decision_fence = target.fence.*;
+        decision_fence.protocol = Fence.decision_protocol;
+        try std.testing.expectError(error.InvalidTimelineOwner, checkOwner(&decision_fence, install));
+        install.writes = req.writes;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, install));
+        install.writes = &.{};
         install.deletes = &.{"x"};
         try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, install));
     }
@@ -4217,6 +4648,74 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         notice.group_source.?.namespace[23] ^= 1;
         notice.group_source.?.action = .acknowledge;
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, notice));
+    }
+    {
+        var activation: Request = .{ .sync_level = .write, .activate_range_tracking = true };
+        const command = try encode(a, target, payload, activation);
+        defer a.free(command);
+        var recovered = try decode(a, target, command);
+        defer recovered.deinit(a);
+        try std.testing.expect(recovered.rows.?.req.activate_range_tracking);
+        try std.testing.expectEqual(@as(u64, 0), recovered.rows.?.req.timestamp_ns);
+        activation.writes = req.writes;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, activation));
+        activation.writes = &.{};
+        activation.timestamp_ns = 10;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, activation));
+    }
+    {
+        const ns = fence.route.identity_namespace;
+        var review: Request = .{ .sync_level = .write, .resolver_review = .{
+            .namespace = local.storage_db_online_source_contract.namespaceBytes(.{
+                .table_id = ns.table_id,
+                .shard_id = ns.shard_id,
+                .range_id = ns.range_id,
+            }),
+            .resolver = "concepts",
+            .document = "source",
+            .source_artifact = "raw",
+            .resolution_artifact = "resolved",
+            .local_id = "candidate",
+            .expected_hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            .config_generation = 2,
+            .curation_revision = 3,
+            .decision = .suppressed,
+            .table = "items",
+            .key = "",
+        } };
+        const bytes = try encode(a, target, payload, review);
+        defer a.free(bytes);
+        var decoded = try decode(a, target, bytes);
+        defer decoded.deinit(a);
+        try std.testing.expectEqualDeep(review.resolver_review, decoded.rows.?.req.resolver_review);
+        review.resolver_review.?.namespace[23] ^= 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, encode(a, target, payload, review));
+        review.resolver_review.?.namespace[23] ^= 1;
+        review.writes = &.{.{ .key = "injected", .value = "{}" }};
+        try std.testing.expectError(error.InvalidResolverCurationRequest, encode(a, target, payload, review));
+    }
+    {
+        const cleanup = (local.storage_db_selected_root.db.types.GraphEndpointCleanupStatus{
+            .guards = &.{.{ .endpoint = "01", .generation = 4 }},
+            .graph_deletes = &.{.{ .index_name = "links", .source = "00", .target = "01", .edge_type = "link" }},
+        }).request();
+        const command = try encode(a, target, payload, cleanup);
+        defer a.free(command);
+        var decoded = try decode(a, target, command);
+        defer decoded.deinit(a);
+        try std.testing.expect(decoded.needsGraphReplayIndexes());
+        try std.testing.expectEqualDeep(cleanup.graph_endpoint_cleanup_guards, decoded.rows.?.req.graph_endpoint_cleanup_guards);
+        try std.testing.expectEqualDeep(cleanup.graph_deletes, decoded.rows.?.req.graph_deletes);
+        var injected = cleanup;
+        injected.deletes = &.{"00"};
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, injected));
+        injected = cleanup;
+        injected.graph_endpoint_cleanup_guards = &.{};
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, injected));
+        injected = cleanup;
+        injected.graph_endpoint_cleanup_planned = false;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, injected));
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, cleanup));
     }
     {
         const plan: Request = .{ .context_dependency = .{ .reads = &.{.{ .key = "00" }} }, .sync_level = .write };

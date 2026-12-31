@@ -1669,6 +1669,19 @@ pub const Session = struct {
         try self.replicationWrite(bytes, deadline);
     }
     fn replicationCopy(self: *Session, a: std.mem.Allocator, statement: []const u8, owner: backend.ReplicationSession, command_value: replication_commands.Command) !void {
+        // Another connection can drop or resume this slot as soon as it
+        // receives CopyDone. Drain publication and run the lease release
+        // before exposing that completion, including on unbuffered writers.
+        const deadline = try self.runReplicationStream(a, statement, owner, command_value);
+        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, self.limits.replication_write_ms) * std.time.ns_per_ms));
+        try self.message('c', "");
+        try self.command("COPY 0");
+        try self.command("START_REPLICATION");
+        try self.writer.flush();
+        self.replication_copy_active = false;
+    }
+
+    fn runReplicationStream(self: *Session, a: std.mem.Allocator, statement: []const u8, owner: backend.ReplicationSession, command_value: replication_commands.Command) !i64 {
         const limits = self.limits;
         if (limits.replication_timeout_ms == 0 or limits.replication_keepalive_ms == 0 or limits.replication_keepalive_ms >= limits.replication_timeout_ms or limits.replication_poll_ms == 0 or limits.replication_callback_ms == 0 or limits.replication_write_ms == 0) return error.InvalidParameter;
         var deadline = self.replicationNow() +| @as(i64, limits.replication_timeout_ms) * std.time.ns_per_ms;
@@ -1800,21 +1813,10 @@ pub const Session = struct {
                 },
             }
         }
-        // The input task returned exactly at CopyDone, so no next-command
-        // bytes were consumed. Cancellation joins only the outstanding timer.
-        while (select.cancel()) |remaining| switch (remaining) {
-            .input => |result| {
-                var value = result catch continue;
-                value.deinit(self.alloc);
-            },
-            .tick => {},
-        };
-        self.setAbsoluteDeadline(@min(deadline, self.replicationNow() +| @as(i64, limits.replication_write_ms) * std.time.ns_per_ms));
-        try self.message('c', "");
-        try self.command("COPY 0");
-        try self.command("START_REPLICATION");
-        try self.writer.flush();
-        self.replication_copy_active = false;
+        // The input task stopped exactly at CopyDone. Deferred cancellation
+        // joins the timer before the stream closes and leaves pipelined input
+        // for the next command.
+        return deadline;
     }
 
     fn replicationCommand(self: *Session, a: std.mem.Allocator, statement: []const u8, command_value: replication_commands.Command) !void {

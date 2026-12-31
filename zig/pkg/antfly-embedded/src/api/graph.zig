@@ -2583,6 +2583,22 @@ test "public graph metric borrowed wire reverse-only contributions fence data cu
     try std.testing.expect(partial.resume_cursor.?.reverse_generation != fresh.resume_cursor.?.reverse_generation);
 }
 
+test "public graph metric borrowed wire rejected direction reports zero physical scans" {
+    const a = std.testing.allocator;
+    var index = try graph_mod.GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = .mem });
+    defer index.close();
+    var pinned = try index.beginEdgeReadContext(.out);
+    defer pinned.deinit();
+    var observed: ?usize = null;
+    try std.testing.expectError(error.InvalidQueryRequest, readGraphEdgesInContext(a, &pinned, .{
+        .index_name = @constCast("g"),
+        .key = @constCast("root"),
+        .direction = .in,
+        .physical_scan_observation = &observed,
+    }, 1));
+    try std.testing.expectEqual(@as(?usize, 0), observed);
+}
+
 test "public graph metric borrowed wire contributor selection retains pinned snapshot" {
     const a = std.testing.allocator;
     var index = try graph_mod.GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = .mem, .ttl_duration_ns = 1000 });

@@ -28,6 +28,29 @@ pub const Outcome = enum {
     }
 };
 
+/// Losing a peer connection can interrupt the request or its reply. This
+/// identifies a transport failure without establishing a delivery state.
+pub fn isPeerConnectionFailure(err: anyerror) bool {
+    return switch (err) {
+        error.ConnectionRefused,
+        error.ConnectionFailed,
+        error.ConnectionReset,
+        error.ConnectionResetByPeer,
+        error.ConnectionAborted,
+        error.ConnectionClosed,
+        error.HttpConnectionClosing,
+        error.BrokenPipe,
+        error.EndOfStream,
+        error.UnexpectedEof,
+        error.NotConnected,
+        error.UpstreamResponseTruncated,
+        error.HostUnreachable,
+        error.NetworkUnreachable,
+        => true,
+        else => false,
+    };
+}
+
 /// Classify one failed HTTP attempt before considering any prior attempts,
 /// transaction state or request identity. Explicit send evidence overrides
 /// the error name. Older executors can prove only a refused connection.
@@ -40,7 +63,7 @@ pub fn transportFailure(delivery: @import("antfly_local_sources").common_http_ht
 }
 
 test "transport failure preserves possible delivery even on connection refusal" {
-    for ([_]anyerror{ error.Timeout, error.ConnectionRefused, error.ConnectionResetByPeer, error.Canceled }) |err| {
+    for ([_]anyerror{ error.Timeout, error.ConnectionRefused, error.ConnectionResetByPeer, error.HttpConnectionClosing, error.UpstreamResponseTruncated, error.Canceled }) |err| {
         try std.testing.expect(transportFailure(.not_sent, err).mayResubmit());
         try std.testing.expectEqual(Outcome.unknown, transportFailure(.may_have_been_sent, err));
         try std.testing.expectEqual(err == error.ConnectionRefused, transportFailure(.unknown, err).mayResubmit());
@@ -57,6 +80,7 @@ pub fn batchFailure(err: anyerror) Outcome {
 /// Transport errors during commit can occur on a later RPC even when a
 /// connection attempt failed. They cannot establish non-admission.
 pub fn classifyBatchFailure(err: anyerror) ?Outcome {
+    if (isPeerConnectionFailure(err)) return .unknown;
     return switch (err) {
         error.TopologyChanged,
         error.PreDispatchDecisionAdmissionUnavailable,
@@ -80,7 +104,12 @@ pub fn classifyBatchFailure(err: anyerror) ?Outcome {
         error.AbortDecisionNotDurable,
         error.CommitDecisionUnknown,
         error.DurabilityOutcomeUnknown,
+        // A lost quorum can interrupt both a read and an in-flight
+        // proposal. Only the caller that observed the phase can retry it.
+        error.QuorumUnavailable,
+        error.CatalogOccupancyNotReady,
         error.ReadUnavailable,
+        error.StorageReadTemporarilyUnavailable,
         error.RaftBatchWriteOutcomeUnknown,
         error.RaftBatchWritePartialOutcome,
         error.Timeout,
@@ -97,6 +126,9 @@ pub fn classifyBatchFailure(err: anyerror) ?Outcome {
 /// A resumed identity may have an earlier decision even if this attempt
 /// failed before dispatch.
 pub fn preDispatchRoutingError(err: anyerror, fresh: bool) anyerror {
+    // The failed RPC looked up a route or admission cut. Only a fresh
+    // request rules out an earlier attempt under the same identity.
+    if (fresh and isPeerConnectionFailure(err)) return error.PreDispatchDecisionAdmissionUnavailable;
     return switch (err) {
         error.CatalogGenerationChanged => if (fresh) error.PreDispatchCatalogGenerationChanged else err,
         // A routing deadline before the first dispatch cannot leave a
@@ -106,7 +138,9 @@ pub fn preDispatchRoutingError(err: anyerror, fresh: bool) anyerror {
         error.CatalogRoutingSnapshotTimeout,
         error.CatalogRoutingUnavailable,
         error.CatalogProjectionRefreshRequired,
+        error.CatalogOccupancyNotReady,
         error.MetadataSnapshotHeadMismatch,
+        error.QuorumUnavailable,
         error.ReadUnavailable,
         error.StorageReadTemporarilyUnavailable,
         error.GroupLeaderUnavailable,
@@ -118,14 +152,14 @@ pub fn preDispatchRoutingError(err: anyerror, fresh: bool) anyerror {
 }
 
 test "stateless retry requires evidence of rejection" {
-    for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable }) |err| {
+    for ([_]anyerror{ error.Timeout, error.DeadlineExceeded, error.QuorumUnavailable, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.CatalogOccupancyNotReady, error.HttpConnectionClosing, error.ConnectionResetByPeer }) |err| {
         try std.testing.expect(batchFailure(preDispatchRoutingError(err, true)).mayResubmit());
-        try std.testing.expect(!batchFailure(preDispatchRoutingError(err, false)).mayResubmit());
+        try std.testing.expectEqual(@as(?Outcome, .unknown), classifyBatchFailure(preDispatchRoutingError(err, false)));
         try std.testing.expect(!batchFailure(err).mayResubmit());
     }
     try std.testing.expectEqual(Outcome.committed, batchFailure(error.CommitVisibilityNotSatisfied));
     try std.testing.expectEqual(Outcome.applied, batchFailure(error.HASyncCommitWaitLimitExceeded));
-    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.AbortDecisionNotDurable, error.CommitDecisionUnknown, error.DurabilityOutcomeUnknown }) |err|
+    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.AbortDecisionNotDurable, error.CommitDecisionUnknown, error.DurabilityOutcomeUnknown, error.CatalogOccupancyNotReady, error.QuorumUnavailable }) |err|
         try std.testing.expectEqual(Outcome.unknown, classifyBatchFailure(err).?);
     for ([_]Outcome{ .committed, .applied, .unknown }) |stage| try std.testing.expect(!stage.mayResubmit());
 }

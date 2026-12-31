@@ -928,7 +928,26 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypt
             defer state.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), state.entries.items.len);
         }
+        // The first durable insertion preceded observer attachment. Both
+        // intents are at revision one, but only the second is a new wake.
+        const Observer = struct {
+            created: usize = 0,
+            replayed: usize = 0,
+
+            fn changed(ptr: *anyopaque, event: engine.QueryVisibilityEvent) void {
+                if (event.change != .index_repair_pending) return;
+                const repair = event.repair orelse return;
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (repair.created) self.created += 1 else self.replayed += 1;
+            }
+        };
+        var observer: Observer = .{};
+        db.setQueryVisibilityHook(.{ .ptr = &observer, .on_change = Observer.changed });
+        defer db.setQueryVisibilityHook(null);
+        try std.testing.expectEqual(@as(usize, 1), observer.replayed);
+        try std.testing.expectEqual(@as(usize, 0), observer.created);
         try engine.test_support.refreshArtifactProjections(engine.test_support.dbPointer(&db), alloc, "historic", plan.plan(), .{ .time_budget_ns = null });
+        try std.testing.expectEqual(@as(usize, 1), observer.created);
         var before = try db.loadIndexRepairState(alloc);
         defer before.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 2), before.entries.items.len);
@@ -941,6 +960,7 @@ fn checkBoundedAdoption(comptime mode: enum { text, local, replicated }, encrypt
         var after = try db.loadIndexRepairState(alloc);
         defer after.deinit(alloc);
         try std.testing.expectEqual(before.control_revision, after.control_revision);
+        try std.testing.expectEqual(@as(usize, 1), observer.created);
     }
     const first = (try engine.test_support.indexRepairIdForIndex(engine.test_support.dbPointer(&db), alloc, "first")).?;
     const second = (try engine.test_support.indexRepairIdForIndex(engine.test_support.dbPointer(&db), alloc, "second")).?;

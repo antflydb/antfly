@@ -152,6 +152,15 @@ pub const Range = struct {
         try writePlacementJson(self, writer, &.{"quepaxa"});
     }
 
+    /// The Raft placement planner assigns the outgoing replica's slot
+    /// to its replacement. Only a distinct node AND store can reuse it
+    /// as a different replica. A remount at the selected site must keep
+    /// the exact prepared roots. QuePaxa pins voter identity to its roster.
+    pub fn bindsPlacement(self: Range, member: Placement) bool {
+        return member.replica == self.placement.replica and
+            (self.quepaxa != null or member.node == self.placement.node or member.store == self.placement.store);
+    }
+
     pub fn domain(self: Range, table: u64) ![16]u8 {
         const binding = visibility.Binding{ .root = self.primary_root, .namespace = .{
             .table_id = table,
@@ -279,7 +288,7 @@ pub const Intent = struct {
             return error.InvalidTimelineOwner;
         // Moving the selected database requires a new metadata preparation.
         // A different replica must never adopt its peer's physical root.
-        if (p.replica == expected.placement.replica) {
+        if (expected.bindsPlacement(p)) {
             if (!std.meta.eql(mounted, expected)) return error.InvalidTimelineOwner;
         } else {
             if (p.root == expected.placement.root) return error.InvalidTimelineOwner;
@@ -770,6 +779,18 @@ pub const Split = struct {
                 if (range.group == parent) return .{ .primary = i };
             }
             return error.InvalidTimelineOwner;
+        }
+
+        pub fn mergeScope(self: *const Prepared) @FieldType(visibility.Receiver, "merge_producer") {
+            std.debug.assert(self.kind == .merge);
+            const pair = self.prior.ranges[self.parent_start..][0..2];
+            const donor = pair[1 - self.receiver_slot];
+            const receiver = pair[self.receiver_slot];
+            return .{
+                .transition = self.transition,
+                .donor = .{ .table_id = self.prior.table, .shard_id = donor.shard, .range_id = donor.range },
+                .receiver = .{ .table_id = self.prior.table, .shard_id = receiver.shard, .range_id = receiver.range },
+            };
         }
 
         fn isMergeParent(self: *const Prepared, group: u64) bool {
@@ -1403,7 +1424,7 @@ pub const Split = struct {
                     .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = parent_group, .destination_group_id = prepared.destination, .bootstrap_complete = true },
                     .sequence = sequence,
                 },
-            } } else .{ .retained = 0 },
+            } } else if (prepared.kind == .merge) .{ .merge_producer = prepared.mergeScope() } else .{ .retained = 0 },
             .bounds = next.bounds,
         };
     }
@@ -2768,7 +2789,12 @@ test "metadata raft apply store statement frontier installs and recovers a two-p
         const neighbor = plan.next.ranges[2];
         const local_pos = local.storage_db_apply_receipts.OrderedApplyReceipt{ .term = if (neighbor.quepaxa) |cfg| cfg.epoch else 4, .index = 11 };
         const change = try Split.successor(plan, neighbor, f.proofs[3], f.keys[3], seq, 0, local_pos);
-        try std.testing.expect(change.receiver.retained == 0 and change.parents().len == 1);
+        try std.testing.expect(change.receiver == .merge_producer and change.parents().len == 1);
+        try std.testing.expectEqualDeep(plan.mergeScope(), change.receiver.merge_producer);
+        const proof = try visibility.successorRecord(change.entry, change.bounds, change.parents(), change.receiver);
+        var stale = change.receiver;
+        stale.merge_producer.donor.range_id += 1;
+        try std.testing.expect(!std.meta.eql(proof, try visibility.successorRecord(change.entry, change.bounds, change.parents(), stale)));
         try std.testing.expectEqualDeep(f.proofs[3].progress, change.parent);
         try std.testing.expectError(error.InvalidTableTransitionFence, Split.successorPair(plan, neighbor, proofs, keys, seq, local_pos));
     }
@@ -3462,6 +3488,31 @@ test "metadata raft apply store statement frontier binds mounted split copies an
     const route = Range{ .group = 8, .shard = 4, .range = 5, .bounds = @splat(6), .primary_root = 11, .placement = placement, .quepaxa = config };
     const prior = Intent{ .metadata_group = 1, .incarnation = @splat('1'), .table = 9, .generation = 2, .definition = @splat(12), .baseline = 1, .ranges = &.{route} };
     const alternate = Placement{ .node = 2, .store = 3, .replica = 2, .version = 3, .root = 8 };
+    // A replacement inherits the slot, never the selected voter's roots
+    // or its local metadata version counter.
+    var replacement = alternate;
+    replacement.replica = placement.replica;
+    replacement.version = 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, prior.mountedRange(8, replacement, 12, config));
+    var selected = route;
+    selected.quepaxa = null;
+    var raft_prior = prior;
+    raft_prior.ranges = &.{selected};
+    var incoming = selected;
+    incoming.placement = replacement;
+    incoming.primary_root = 12;
+    try std.testing.expectEqualDeep(selected, try raft_prior.validateMountedRange(incoming));
+    for (0..4) |alias| {
+        var invalid_mount = incoming;
+        switch (alias) {
+            0 => invalid_mount.placement.node = placement.node,
+            1 => invalid_mount.placement.store = placement.store,
+            2 => invalid_mount.placement.root = placement.root,
+            3 => invalid_mount.primary_root = selected.primary_root,
+            else => unreachable,
+        }
+        try std.testing.expectError(error.InvalidTimelineOwner, raft_prior.validateMountedRange(invalid_mount));
+    }
     const round = prior.logicalDigest();
     const inspected = try OwnerProof.signPrefix(round, 9, 8, placement, 11, prefix, &signer, false);
     try std.testing.expect(!try prior.alternateParent(8, inspected));

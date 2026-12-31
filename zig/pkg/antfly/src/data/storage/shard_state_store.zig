@@ -1678,13 +1678,14 @@ pub fn stageStatementHead(alloc: std.mem.Allocator, group: u64, effect: Statemen
     if (effect.term == 0 or effect.index == 0) return error.InvalidTimelinePosition;
     const key = try std.fmt.allocPrint(alloc, effect_key_format, .{group});
     errdefer alloc.free(key);
-    const value = try alloc.alloc(u8, if (seal == null) 16 else 112);
+    const value = try alloc.alloc(u8, if (seal == null) 16 else if (seal.?.drain == null) 112 else 128);
     errdefer alloc.free(value);
     if (seal) |cut| {
         try cut.validate();
         value[16..48].* = cut.plan;
         value[48..80].* = cut.bounds;
         value[80..112].* = cut.copy;
+        if (cut.drain) |boundary| boundary.encode(value[112..128]);
     }
     std.mem.writeInt(u64, value[0..8], effect.term, .little);
     std.mem.writeInt(u64, value[8..16], effect.index, .little);
@@ -1693,8 +1694,13 @@ pub fn stageStatementHead(alloc: std.mem.Allocator, group: u64, effect: Statemen
 
 fn decodeStatementSeal(value: []const u8) !?statement_visibility.SourceSeal {
     if (value.len == 16) return null;
-    if (value.len != 112) return error.InvalidGroupStateSnapshot;
-    const seal = statement_visibility.SourceSeal{ .plan = value[16..48].*, .bounds = value[48..80].*, .copy = value[80..112].* };
+    if (value.len != 112 and value.len != 128) return error.InvalidGroupStateSnapshot;
+    const seal = statement_visibility.SourceSeal{
+        .plan = value[16..48].*,
+        .bounds = value[48..80].*,
+        .copy = value[80..112].*,
+        .drain = if (value.len == 128) .decode(value[112..128]) else null,
+    };
     try seal.validate();
     return seal;
 }

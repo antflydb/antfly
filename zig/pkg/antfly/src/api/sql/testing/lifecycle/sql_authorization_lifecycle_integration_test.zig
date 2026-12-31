@@ -479,3 +479,66 @@ test "mounted SQL original authorization preserves PostgreSQL matrices credentia
     for (originals, reference.value.cases) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
     try fixture.runWithState(Campaign, .{ .entries = reference.value.cases, .identity_defaults = reference.value.identity_defaults });
 }
+
+test "SQL role admission observes a lost reply once and never replays a proven rejection" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        failure: anyerror = error.MetadataMutationNotApplied,
+        attempts: usize = 0,
+        observations: usize = 0,
+
+        fn status(_: *anyopaque) !@import("../../../../metadata/api.zig").MetadataStatus {
+            return error.UnexpectedStatusRequest;
+        }
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, call: @import("../../../../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (call) {
+                .sql_authorization_read => return std.json.Stringify.valueAlloc(alloc, @import("../../../../system_catalog/authorization.zig").Snapshot{
+                    .revision = 1,
+                    .head = 1,
+                    .next_id = 3,
+                    .incarnation = @splat(7),
+                    .roles = &.{null},
+                    .objects = &.{},
+                }, .{}),
+                .sql_authorization_mutate => {
+                    self.attempts += 1;
+                    return self.failure;
+                },
+                .sql_authorization_outcome => {
+                    self.observations += 1;
+                    return error.MetadataSnapshotUnavailable;
+                },
+                else => return error.UnexpectedCatalogOperation,
+            }
+        }
+    };
+    var probe: Probe = .{};
+    var gateway = http.ApiHttpServer.init(a, .{}, .{ .ptr = &probe, .vtable = &.{
+        .supports_sql_authorization = true,
+        .status = Probe.status,
+        .system_catalog = Probe.catalog,
+    } }, null, null);
+    defer gateway.deinit();
+    gateway.embedding_provider_runtime.io = std.testing.io;
+    var identity: ?http.AuthenticatedIdentity = null;
+    var adapter: @import("../../execution/execution.zig").Adapter = .{ .server = &gateway, .identity = &identity, .context = .{} };
+    defer adapter.releaseExecutionOwners();
+    var parsed = try local.sql_compiler.compile(a, "CREATE ROLE enrollment_reader", .{});
+    defer parsed.deinit();
+    const execute = @import("../../catalog/authorization_ddl.zig").execute;
+    const allocators: local.sql_catalog.DdlAllocators = .{ .result = a, .scratch = a };
+    try std.testing.expectError(error.MetadataMutationNotApplied, execute(&adapter, allocators, parsed.statement.catalog_ddl));
+    try std.testing.expectEqual(1, probe.attempts);
+    try std.testing.expectEqual(0, probe.observations);
+
+    probe.failure = error.MetadataMutationOutcomeUnknown;
+    const result = try execute(&adapter, allocators, parsed.statement.catalog_ddl);
+    const receipt = result.catalog_receipt orelse return error.MissingAuthorizationReceipt;
+    defer receipt.deinit(a);
+    try std.testing.expectEqual(.unknown, receipt.state);
+    try std.testing.expect(receipt.recovery_token.len != 0);
+    try std.testing.expectEqual(2, probe.attempts);
+    try std.testing.expectEqual(1, probe.observations);
+}

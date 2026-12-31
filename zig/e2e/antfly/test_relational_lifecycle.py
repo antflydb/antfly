@@ -217,7 +217,7 @@ def test_distributed_retirement_retry_after_owner_loss(
     api.post(path, {"num_shards": 1, "schema": _schema()})
     read_committed_document(api, f"{path}/documents/row", 404)
     _enforced(api, "retry_retirement")
-    api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}})
+    api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}, "sync_level": "write"})
     target = _schema()
     target.pop("unique_constraints")
     worker = cluster.wait_for_metadata_work_owner()
@@ -314,7 +314,7 @@ def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):
         assert created.status_code in (200, 201, 202), created.text
         read_committed_document(api, f"{path}/documents/row", 404)
     _enforced(api, "retiring", prefix)
-    api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}})
+    api.post(f"{path}/batch", {"inserts": {"row": {"id": 1}}, "sync_level": "write"})
     assert read_committed_document(api, f"{path}/documents/row") == {"id": 1}
     target = _schema()
     target.pop("unique_constraints")
@@ -354,7 +354,10 @@ def _assert_constraint_retirement(api, drop, prefix="/tables", cluster=None):
     assert published()
     if not drop:
         # Claims were drained and policy published, not merely hidden in status.
-        api.post(f"{path}/batch", {"inserts": {"duplicate": {"id": 1}}})
+        api.post(
+            f"{path}/batch",
+            {"inserts": {"duplicate": {"id": 1}}, "sync_level": "write"},
+        )
         assert read_committed_document(api, f"{path}/documents/row") == {"id": 1}
         assert read_committed_document(api, f"{path}/documents/duplicate") == {"id": 1}
 
@@ -450,7 +453,10 @@ def _assert_check_repair(api, prefix="/tables", *, cluster=None):
     # Keep the DDL gateway free to lag the writer. Reading every replica
     # before the PUT would mask a schema install overtaking row replay.
     writer = type(api)(api.s, cluster.data_api_urls[1], None) if cluster else api
-    writer.post(f"{prefix}/checks/batch", {"inserts": {"old": {"id": -1}}})
+    writer.post(
+        f"{prefix}/checks/batch",
+        {"inserts": {"old": {"id": -1}}, "sync_level": "write"},
+    )
     assert read_committed_document(writer, f"{prefix}/checks/documents/old") == {
         "id": -1
     }
@@ -544,7 +550,7 @@ def test_distributed_index_repair_proof_survives_restart(
     scoped = "/databases/default/namespaces/public" + path
     api.post(table, {"num_shards": 1, "schema": schema})
     read_committed_document(api, table + "/documents/doc", 404)
-    api.post(table + "/batch", {"inserts": {"doc": {"id": 1}}})
+    api.post(table + "/batch", {"inserts": {"doc": {"id": 1}}, "sync_level": "write"})
     assert read_committed_document(api, table + "/documents/doc") == {"id": 1}
 
     def ready(client, address):
@@ -614,7 +620,9 @@ def test_distributed_failed_index_retry(three_by_three_backup_cluster, replicate
     read_committed_document(api, table + "/documents/doc", 404)
     # Backfill adds framing to the 1 MiB column, exceeding the stored key limit.
     row = {"id": 1, "s": "x" * (1024 * 1024)}
-    api.post(table + "/batch", {"inserts": {"doc": row}})
+    # The default only acknowledges proposal. Require commit before the
+    # immediate read-index check and the schema backfill.
+    api.post(table + "/batch", {"inserts": {"doc": row}, "sync_level": "write"})
     assert read_committed_document(api, table + "/documents/doc") == row
     schema["relational_indexes"] = [{"name": "by_s", "keys": [{"column": "s"}]}]
     api.put(table + "/schema", schema)

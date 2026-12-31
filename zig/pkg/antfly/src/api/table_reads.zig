@@ -508,6 +508,9 @@ const StatementViews = std.ArrayList(table_read_source.RelationalReadView);
 fn openStatementView(views: *StatementViews, native: anytype, input: table_read_source.RelationalStatementScan, alloc: std.mem.Allocator, proof_alloc: std.mem.Allocator) ![]const @import("antfly_local_sources").api_range_read_guards.Proof {
     const view = try native.open(alloc, input.from, input.to, input.opts);
     views.appendAssumeCapacity(view);
+    if (input.opts.relational_query) |query| if (query.text_filter) |text| {
+        if (!std.meta.eql(view.text_filter_digest, @as(?[32]u8, text.digest()))) return error.UnsupportedSqlExecution;
+    };
     if (!input.opts.include_range_proofs) return &.{};
     try checkScanOptionsActive(input.opts);
     return view.rangeProofs(proof_alloc);
@@ -2866,6 +2869,7 @@ pub const BoundTableReadSource = struct {
         table: []u8,
         schema_version: u32,
         graph_indexes: []const []const u8 = &.{},
+        text_index: bool = false,
 
         fn freeGraphIndexes(self: *@This()) void {
             for (self.graph_indexes) |name| self.alloc.free(name);
@@ -2980,7 +2984,7 @@ pub const BoundTableReadSource = struct {
             // The last native open or proof can finish after cancellation.
             // Retain cleanup ownership until every participant is ready.
             try checkScanOptionsActive(input.opts);
-            return .{ .view = try CursorCleanup.combineWithBudget(alloc, views.items, true, join_budget), .owner_proofs = proofs };
+            return .{ .view = try CursorCleanup.combineWithBudget(alloc, views.items, row_query.text_filter == null, join_budget), .owner_proofs = proofs };
         }
 
         fn close(ptr: *anyopaque) void {
@@ -3956,7 +3960,7 @@ pub const ProvisionedTableReadSource = struct {
             const req = self.request.*;
             // Both readers belong to this single owner fence. Traversal
             // starts only after the cohort releases every acquisition fence.
-            const graph = if (self.graph_indexes.len == 0) null else try self.held.?.captureSnapshotWithGraphs(a, self.graph_indexes);
+            const graph = if (self.graph_indexes.len == 0) null else try self.held.?.captureSnapshotWithIndexes(a, .{ .graphs = self.graph_indexes });
             if (self.prepared_remote) |*remote| {
                 remote.pin(self.held.?) catch |err| {
                     // Release the apply fence before either cleanup RPC.
@@ -5426,7 +5430,7 @@ pub const ProvisionedTableReadSource = struct {
                     try checkQueryDeadline(group.request.*);
                     const route = group.catalog_fence;
                     if (route.route.group_id != cut.prepared.group_ids[i] or route.topology_epoch != cut.prepared.topology_epoch) return error.TopologyChanged;
-                    dst.* = try (group.held orelse return error.SqlStatementSnapshotRequired).captureSnapshot(c.alloc);
+                    dst.* = try (group.held orelse return error.SqlStatementSnapshotRequired).captureSnapshotWithIndexes(c.alloc, .{ .graphs = cut.graph_indexes, .text = cut.text_index, .deadline_ns = c.opts.execution_deadline_ns, .cancellation = c.opts.cancellation });
                     initialized += 1;
                 }
                 try checkScanOptionsActive(c.opts);
@@ -5483,7 +5487,7 @@ pub const ProvisionedTableReadSource = struct {
             partial = try alloc.alloc(SnapshotCohort.OwnerSnapshot, cut.prepared.group_ids.len);
             for (partial) |*snapshot| {
                 try checkScanOptionsActive(opts);
-                snapshot.* = participants[fence_index].fence.captureSnapshotWithGraphs(alloc, cut.graph_indexes) catch |err| {
+                snapshot.* = participants[fence_index].fence.captureSnapshotWithIndexes(alloc, .{ .graphs = cut.graph_indexes, .text = cut.text_index, .deadline_ns = opts.execution_deadline_ns, .cancellation = opts.cancellation }) catch |err| {
                     if (err == error.ReadUnavailable) return false;
                     return err;
                 };
@@ -5579,7 +5583,7 @@ pub const ProvisionedTableReadSource = struct {
                 alloc.free(name);
                 return err;
             };
-            cut.* = .{ .alloc = alloc, .source = self, .prepared = prepared, .table = name, .schema_version = target.schema_version, .snapshots = &.{}, .graph_indexes = graph_indexes };
+            cut.* = .{ .alloc = alloc, .source = self, .prepared = prepared, .table = name, .schema_version = target.schema_version, .snapshots = &.{}, .graph_indexes = graph_indexes, .text_index = target.text_index };
             initialized += 1;
             // Ownership passed to cuts; following errors unwind it there.
             prepared = .{ .alloc = alloc, .routes = &.{}, .group_ids = &.{}, .metadata_group_id = 0, .metadata_incarnation = null, .table_id = 0, .catalog_revision = 0, .topology_epoch = 0, .activity = null };
@@ -7034,21 +7038,38 @@ pub const ProvisionedTableReadSource = struct {
         start_ns: u64,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
+        return ownerRankedResult(query_api.QueryResponse, origin, alloc, table, span, ranges, requested, consistency, start_ns, delivery);
+    }
+
+    fn ownerRankedResult(
+        comptime Result: type,
+        origin: anytype,
+        alloc: std.mem.Allocator,
+        table: []const u8,
+        span: anytype,
+        ranges: []const *const metadata_table_manager.RangeRecord,
+        requested: db_mod.types.SearchRequest,
+        consistency: raft_mod.ReadConsistency,
+        start_ns: u64,
+        delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+    ) !?Result {
         var req = requested;
         // A metadata-only coordinator never owns a local range. Its local
         // barrier need not implement capture. Each data owner supplies its
         // own frozen fence through the existing ranked-pin protocol.
         const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
         const remote_only = if (comptime hosted) origin.router.localNodeId() == 0 else false;
+        const joining = if (origin.join_statement) |binding| binding.view.join_targets.len > 0 else false;
         var standalone = false;
         if (!remote_only) {
             const local = origin.local_read_source orelse return null;
             standalone = local.standalone_statement_owner and !local.remote_statement_fences_safe;
             if (!local.remote_statement_fences_safe and (!standalone or
-                (span.group_ids.len < 2 and !req.hasDistributedFloor() and !statementRelations(req)))) return null;
+                (span.group_ids.len < 2 and !joining and !req.hasDistributedFloor() and !statementRelations(req)))) return null;
         }
         if (((req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit) and
-            (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
+            (req.order_by.len != 0 or req.field_projection_json.len != 0 or
+                (req.dense_queries.len != 0 and !@import("antfly_local_sources").storage_db_query_control_contract.pinnedVectorUnits(req)))) or
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or
             (req.field_projection_json.len != 0 and req.return_mode != .parent and req.return_mode != .member) or
             req.include_stored != (req.include_all_fields or req.fields.len != 0 or statementNeedsSource(req))) return null;
@@ -7077,7 +7098,6 @@ pub const ProvisionedTableReadSource = struct {
             if (indexes.len == 0) return error.InvalidQueryRequest;
             reservation = try distributed_reachable.reserveScope(alloc, &input);
         }
-        const joining = if (origin.join_statement) |binding| binding.view.join_targets.len > 0 else false;
         const projected = statementRetrievalInput(input);
         // A local owner can freeze primary rows without a replicated
         // timeline. The cohort still checks the actual lineage and floors.
@@ -7153,6 +7173,17 @@ pub const ProvisionedTableReadSource = struct {
         }
         // Ordinary field lists are already projected. Scalar dependencies
         // still need the full winner until the public encoder runs.
+        if (comptime Result == db_mod.types.SearchResult) {
+            if (!primary or !local_query_contract.primaryMembershipPage(req) or req.include_stored)
+                return error.UnsupportedQueryRequest;
+            var meta: query_api.QueryResponseMeta = .{};
+            defer meta.deinit(alloc);
+            var page_result = try executeRankedCohort(alloc, span.group_ids, req, &statement.pins, &meta);
+            errdefer page_result.deinit();
+            if (req.privacy_policy_version != null)
+                try requireLiveStatementPolicy(alloc, origin.catalog, table, req);
+            return page_result;
+        }
         return try finishRankedQuery(origin, alloc, table, req, span.group_ids, &statement, start_ns, delivery);
     }
 
@@ -7322,7 +7353,10 @@ pub const ProvisionedTableReadSource = struct {
             break :blk platform_time.monotonicNs() -| started;
         } else null;
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
-        const must_pin = req.hasDistributedFloor() or tables_api.liveDocumentStatement(prepared.statement_timeline != null, req);
+        // A single local left shard still shares one statement with the
+        // right-hand tables. The unpinned fast path cannot supply that cut.
+        const joining = if (routed.join_statement) |binding| binding.view.join_targets.len > 0 else false;
+        const must_pin = joining or req.hasDistributedFloor() or tables_api.liveDocumentStatement(prepared.statement_timeline != null, req);
         const routed_statement = must_pin or group_ids.len > 1 or (routed.local_read_source != null and routed.local_read_source.?.remote_statement_fences_safe);
         const pinned_reachable = routed_statement and try distributed_reachable.hasPredicate(alloc, req);
         timing.record(&req, identity_ns);
@@ -7498,7 +7532,7 @@ pub const ProvisionedTableReadSource = struct {
                     try routed.prepareResidentGroupsForReadRetry(alloc, table_name, group_ids);
                     return err;
                 },
-                else => return err,
+                else => return graphBaseScanError(req, err),
             };
             defer merged.deinit();
             try checkQueryDeadline(base_req);
@@ -7515,6 +7549,8 @@ pub const ProvisionedTableReadSource = struct {
                     .table_name = table_name,
                     .consistency = .stale,
                     .generations = match_anchor_generations,
+                    .span = &prepared,
+                    .ranges = routing_session.tableRanges(prepared.table_id),
                 };
                 match_anchor_source = .{ .paged = .{ .ctx = &match_anchor_pager, .fetch_fn = ProvisionedMatchAnchorPager.fetch } };
             }
@@ -9805,6 +9841,27 @@ pub const HostedProvisionedTableReadSource = struct {
         return self.lookupReplicatedGroup(alloc, group_id, table_name, key, scoped_opts, consistency);
     }
 
+    /// Every candidate must honor the original route and obtain a fresh read
+    /// proof. Only availability failures permit changing the endpoint. The
+    /// compiled storage owner can report ReadIndexTimeout as Timeout.
+    fn retryReadIndexLookup(opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency, err: anyerror) !void {
+        if (!opts.retry_remote_read_index or consistency != .read_index) return err;
+        switch (err) {
+            error.Timeout,
+            // The catalog already selected this group. A voter that has
+            // unmounted it cannot establish either a result or absence.
+            error.UnknownGroup,
+            error.ReadUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.NotLeader,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            error.ReadIndexTimeout,
+            => try checkLookupOptionsActive(opts),
+            else => return err,
+        }
+    }
+
     fn lookupReplicatedGroup(
         self: *HostedProvisionedTableReadSource,
         alloc: std.mem.Allocator,
@@ -9834,17 +9891,10 @@ pub const HostedProvisionedTableReadSource = struct {
         var first = scoped_opts;
         if (scoped_opts.route_captured_group and scoped_opts.retry_remote_read_index and consistency == .read_index)
             try boundVoterAttempt(&first, true);
-        const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, first, consistency) catch |err| switch (err) {
-            error.AuthoritativeLookupMissing => return null,
-            // The preferred replica can be local or remote during failover.
-            // Only opt-in idempotent reads can try another active replica.
-            // Keep the same catalog cut, proof, deadline and consistency.
-            error.Timeout, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                if (!scoped_opts.retry_remote_read_index or consistency != .read_index) return err;
-                try checkLookupOptionsActive(scoped_opts);
-                return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
-            },
-            else => return err,
+        const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, first, consistency) catch |err| {
+            if (err == error.AuthoritativeLookupMissing) return null;
+            try retryReadIndexLookup(scoped_opts, consistency, err);
+            return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
         };
         if (initial) |result| return result;
         // A successful native read-index lookup has already proved absence
@@ -10059,15 +10109,11 @@ pub const HostedProvisionedTableReadSource = struct {
                 // checking the remaining voter under the same fence.
                 var attempt = opts;
                 if (retryable) try boundVoterAttempt(&attempt, index < last_candidate);
-                const local = lookupViaRoute(self, alloc, .local, group_id, table_name, key, attempt, consistency) catch |err| switch (err) {
-                    // The compiled owner maps ReadIndexTimeout to Timeout.
-                    // Check the parent budget before starting another attempt.
-                    error.Timeout, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                        if (!retryable) return err;
-                        try checkLookupOptionsActive(opts);
-                        continue;
-                    },
-                    else => return err,
+                const local = lookupViaRoute(self, alloc, .local, group_id, table_name, key, attempt, consistency) catch |err| {
+                    // A short per-voter deadline may have expired. The next
+                    // attempt is governed by the original request budget.
+                    try retryReadIndexLookup(opts, consistency, err);
+                    continue;
                 };
                 if (local) |result| return result;
                 if (retryable and self.source().strict_read_index_absence) return null;
@@ -10086,12 +10132,7 @@ pub const HostedProvisionedTableReadSource = struct {
             } else |err| switch (err) {
                 error.AuthoritativeLookupMissing => return null,
                 error.UnexpectedHttpStatus => continue,
-                error.Timeout, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
-                    if (!retryable) return err;
-                    try checkLookupOptionsActive(opts);
-                    continue;
-                },
-                else => return err,
+                else => try retryReadIndexLookup(opts, consistency, err),
             }
         }
         try router.budget.check();
@@ -10548,7 +10589,8 @@ pub const HostedProvisionedTableReadSource = struct {
                     consistency,
                 ) catch |err| return normalizeDistributedQueryOperationalError(err)
             else
-                try queryHostedAcrossGroups(&graph_source, alloc, group_ids, deferGraphMetricForFusedRelation(base_req), table_name, consistency);
+                queryHostedAcrossGroups(&graph_source, alloc, group_ids, deferGraphMetricForFusedRelation(base_req), table_name, consistency) catch |err|
+                    return graphBaseScanError(req, err);
             defer merged.deinit();
             try checkQueryDeadline(base_req);
             var match_anchor_generations: []?u64 = &.{};
@@ -10564,6 +10606,8 @@ pub const HostedProvisionedTableReadSource = struct {
                     .table_name = table_name,
                     .consistency = consistency,
                     .generations = match_anchor_generations,
+                    .span = &route_snapshot,
+                    .ranges = routing_session.tableRanges(route_snapshot.table_id),
                 };
                 match_anchor_source = .{ .paged = .{ .ctx = &match_anchor_pager, .fetch_fn = HostedMatchAnchorPager.fetch } };
             }
@@ -11570,7 +11614,14 @@ fn needsProjectionOwner(req: db_mod.types.SearchRequest) bool {
 // catalog fence and proves quorum and projection visibility on every read.
 fn preferProjectionOwner(router: table_router.HostedGroupRouter, alloc: std.mem.Allocator, group: u64, consistency: raft_mod.ReadConsistency, route: *table_router.GroupRoute) !void {
     if (consistency == .stale or route.* != .local) return;
-    if (try router.projectionWorkRoute(alloc, group)) |owner| route.* = owner;
+    // During schema reconciliation there may be no discoverable worker.
+    // Keep the selected replica and its normal read and visibility barriers.
+    // This is a read preference only. Publication still requires an owner.
+    const hint = router.projectionWorkRoute(alloc, group) catch |err| switch (err) {
+        error.GroupLeaderUnavailable => return router.budget.check(),
+        else => return err,
+    };
+    if (hint) |owner| route.* = owner;
 }
 
 fn resolveHostedShardRoutes(
@@ -12056,6 +12107,17 @@ fn completeGraphMatchAnchorFilterAlloc(
     return try out.toOwnedSlice(alloc);
 }
 
+// A graph-only MATCH reads a shard identity snapshot before it asks for
+// the first anchor page. The owner may already reject the mandatory
+// authorization filter there. Keep the same coverage error at both stages,
+// without attributing unrelated retrieval failures to the anchor filter.
+fn graphBaseScanError(req: db_mod.types.SearchRequest, err: anyerror) anyerror {
+    const authorized_anchors = req.authorization_filter_query_json.len != 0 and
+        !graphRequestHasRetrievalLane(req) and distributed_graph.requiresCompleteMatchAnchors(req) and
+        std.mem.eql(u8, req.filter_query_json, req.authorization_filter_query_json);
+    return graphMatchAnchorScanError(authorized_anchors, err);
+}
+
 fn graphMatchAnchorScanError(has_filter: bool, err: anyerror) anyerror {
     if (has_filter and err == error.UnsupportedQueryRequest)
         return error.GraphAnchorFilterRequiresIndex;
@@ -12074,81 +12136,73 @@ fn installCompleteGraphMatchAnchorFilter(
     req.require_algebraic_filter_resolution = true;
 }
 
-const ProvisionedMatchAnchorPager = struct {
-    source: *ProvisionedTableReadSource,
-    group_ids: []const u64,
-    request: db_mod.types.SearchRequest,
-    table_name: []const u8,
-    consistency: raft_mod.ReadConsistency,
-    generations: []const ?u64,
+const ProvisionedMatchAnchorPager = MatchAnchorPager(ProvisionedTableReadSource, ProvisionedTableReadSource.PreparedSpanRead);
+const HostedMatchAnchorPager = MatchAnchorPager(HostedProvisionedTableReadSource, table_catalog.RoutedSpanSnapshot);
 
-    fn fetch(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        graph_query: db_mod.types.NamedGraphQuery,
-        search_after: []const std.json.Value,
-    ) !db_mod.types.SearchResult {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        var anchor_req = completeGraphMatchAnchorRequest(self.request, search_after);
-        const pattern = graph_query.query.match_pattern orelse return error.InvalidQueryRequest;
-        const anchor = graph_pattern_mod.selectConjunctiveAnchor(pattern) orelse return error.InvalidQueryRequest;
-        anchor_req.filter_prefix = anchor.filter.filter_prefix;
-        const anchor_filter = try completeGraphMatchAnchorFilterAlloc(alloc, self.request, graph_query);
-        defer if (anchor_filter) |value| alloc.free(value);
-        installCompleteGraphMatchAnchorFilter(&anchor_req, anchor_filter);
-        return queryProvisionedAcrossGroupsAtGenerations(
-            self.source,
-            alloc,
-            self.group_ids,
-            anchor_req,
-            self.table_name,
-            self.consistency,
-            self.generations,
-        ) catch |err| {
-            // The anchor scan is a controlled `_id` cursor query. When its
-            // combined MATCH/auth filter cannot be resolved by native storage
-            // filtering, exact enumeration must fail closed with graph-specific
-            // remediation instead of exposing an internal sort-planner error.
-            return graphMatchAnchorScanError(anchor_filter != null, err);
-        };
-    }
-};
+fn MatchAnchorPager(comptime Source: type, comptime Span: type) type {
+    return struct {
+        source: *Source,
+        group_ids: []const u64,
+        request: db_mod.types.SearchRequest,
+        table_name: []const u8,
+        consistency: raft_mod.ReadConsistency,
+        generations: []const ?u64,
+        span: *Span,
+        ranges: []const *const metadata_table_manager.RangeRecord,
 
-const HostedMatchAnchorPager = struct {
-    source: *HostedProvisionedTableReadSource,
-    group_ids: []const u64,
-    request: db_mod.types.SearchRequest,
-    table_name: []const u8,
-    consistency: raft_mod.ReadConsistency,
-    generations: []const ?u64,
+        fn fetch(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            graph_query: db_mod.types.NamedGraphQuery,
+            search_after: []const std.json.Value,
+        ) !db_mod.types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var anchor_req = completeGraphMatchAnchorRequest(self.request, search_after);
+            const pattern = graph_query.query.match_pattern orelse return error.InvalidQueryRequest;
+            const anchor = graph_pattern_mod.selectConjunctiveAnchor(pattern) orelse return error.InvalidQueryRequest;
+            anchor_req.filter_prefix = anchor.filter.filter_prefix;
+            const filter = try completeGraphMatchAnchorFilterAlloc(alloc, self.request, graph_query);
+            defer if (filter) |value| alloc.free(value);
+            installCompleteGraphMatchAnchorFilter(&anchor_req, filter);
+            if (self.span.statement_timeline != null)
+                return self.statementPage(alloc, anchor_req) catch |err| return graphMatchAnchorScanError(filter != null, err);
 
-    fn fetch(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        graph_query: db_mod.types.NamedGraphQuery,
-        search_after: []const std.json.Value,
-    ) !db_mod.types.SearchResult {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        var anchor_req = completeGraphMatchAnchorRequest(self.request, search_after);
-        const pattern = graph_query.query.match_pattern orelse return error.InvalidQueryRequest;
-        const anchor = graph_pattern_mod.selectConjunctiveAnchor(pattern) orelse return error.InvalidQueryRequest;
-        anchor_req.filter_prefix = anchor.filter.filter_prefix;
-        const anchor_filter = try completeGraphMatchAnchorFilterAlloc(alloc, self.request, graph_query);
-        defer if (anchor_filter) |value| alloc.free(value);
-        installCompleteGraphMatchAnchorFilter(&anchor_req, anchor_filter);
-        return queryHostedAcrossGroupsAtGenerations(
-            self.source,
-            alloc,
-            self.group_ids,
-            anchor_req,
-            self.table_name,
-            self.consistency,
-            self.generations,
-        ) catch |err| {
-            return graphMatchAnchorScanError(anchor_filter != null, err);
-        };
-    }
-};
+            const legacy = if (Source == HostedProvisionedTableReadSource) queryHostedAcrossGroupsAtGenerations else queryProvisionedAcrossGroupsAtGenerations;
+            return legacy(self.source, alloc, self.group_ids, anchor_req, self.table_name, self.consistency, self.generations) catch |err|
+                return graphMatchAnchorScanError(filter != null, err);
+        }
+
+        fn statementPage(self: *@This(), alloc: std.mem.Allocator, request: db_mod.types.SearchRequest) !db_mod.types.SearchResult {
+            // The anchor population is the full authorized set of documents.
+            // Text indexes selected for retrieval must not restrict it. Keep
+            // the original filter, deadline, catalog span and generation pins.
+            var rows = request;
+            rows.index_name = null;
+            rows.primary_text_index_name = null;
+            // The outer graph traversal applies edge TTL at its frozen time.
+            // The primary key scan has no edges or graph projections.
+            rows.graph_ttl_now_ns = 0;
+            try validateRequiredIdentityGenerations(self.group_ids.len, self.generations);
+            var result = (try ProvisionedTableReadSource.ownerRankedResult(
+                db_mod.types.SearchResult,
+                self.source,
+                alloc,
+                self.table_name,
+                self.span,
+                self.ranges,
+                rows,
+                self.consistency,
+                platform_time.monotonicNs(),
+                null,
+            )) orelse return error.UnsupportedQueryRequest;
+            errdefer result.deinit();
+            const observed = try distributedIdentityGenerationsForGroupsAlloc(alloc, self.group_ids, result);
+            defer alloc.free(observed);
+            if (!std.mem.eql(?u64, self.generations, observed)) return error.IdentityReadGenerationChanged;
+            return result;
+        }
+    };
+}
 
 fn canDeferDistributedDocuments(req: db_mod.types.SearchRequest) bool {
     return req.lake_read == null and req.remote_snapshot == null and req.native_query_cut == null and req.document_authority_mode == .none and req.include_stored and !req.count_only and req.limit != 0 and req.graph_queries.len == 0 and req.highlight == null and !req.hasHitEvaluation() and req.return_mode == .parent and req.hierarchy_children == null and req.hierarchy_group_level == .source and !req.hierarchy_grouped_matches and !req.hierarchy_include_source and !req.hierarchy_include_unit and req.aggregations_json.len == 0;
@@ -13599,15 +13653,17 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
     if ((!queryNeedsDistributedTextStats(req) and !statementVectorOnly(req) and !primaryReduction(req) and !temporal and !membership and !ordered) or
         req.native_query_cut != null or req.remote_snapshot != null or req.minimum_revision != null or req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or (!membership and (req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
-        (req.order_by.len != 0 and !membership and !ordered and !statement_fusion.supportsOrder(req)) or req.search_after.len != 0 or req.search_before.len != 0 or
+        (req.order_by.len != 0 and !membership and !ordered and !statement_fusion.supportsOrder(req)) or
+        (req.search_after.len != 0 and (!membership or !local_query_contract.primaryMembershipPage(req))) or req.search_before.len != 0 or
         (req.hierarchy_group_level == .unit and (req.limit == 0 or req.full_text_queries.len > 1 or req.highlight != null or
             (if (req.hierarchy_grouped_matches) req.return_mode != .unit_with_chunks else req.return_mode != .unit))) or
         (req.hierarchy_group_level == .source and req.hierarchy_grouped_matches and
-            (req.return_mode != .parent_with_chunks or req.full_text_queries.len > 1 or !req.include_stored or req.highlight != null)) or
+            (req.return_mode != .parent_with_chunks or req.full_text_queries.len > 1 or req.highlight != null)) or
         req.hierarchy_children != null or req.fusion_union or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
         req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense != null or
-        (req.dense_queries.len != 0 and !statement_fusion.enabled(req)))
+        (req.dense_queries.len != 0 and !statement_fusion.enabled(req) and
+            !@import("antfly_local_sources").storage_db_query_control_contract.pinnedVectorUnits(req)))
         return null;
     if (temporal) return req;
     if (req.full_text_queries.len > 1) {
@@ -25484,6 +25540,9 @@ fn consumerTests() type {
             try std.testing.expect(needsProjectionOwner(req));
             const Fixture = struct {
                 fn route(_: *anyopaque, alloc: std.mem.Allocator, group: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
+                    if (group == 9) return error.GroupLeaderUnavailable;
+                    if (group == 10) return error.Forbidden;
+                    if (group == 11) return error.Cancelled;
                     try std.testing.expectEqual(@as(u64, 7), group);
                     return .{ .remote = .{ .node_id = 2, .base_uri = try alloc.dupe(u8, "http://worker") } };
                 }
@@ -25496,6 +25555,15 @@ fn consumerTests() type {
             try preferProjectionOwner(router, alloc, 8, .stale, &route);
             try std.testing.expect(route == .local);
             try preferProjectionOwner(catalog.router(), alloc, 8, .read_index, &route);
+            try std.testing.expect(route == .local);
+            // A missing hint during owner re-enrollment does not invalidate
+            // the selected local replica. It must still prove visibility.
+            try preferProjectionOwner(router, alloc, 9, .read_index, &route);
+            try std.testing.expect(route == .local);
+            const expired = router.withBudget(.{ .clock = .init(0) });
+            try std.testing.expectError(error.Timeout, preferProjectionOwner(expired, alloc, 9, .read_index, &route));
+            try std.testing.expectError(error.Forbidden, preferProjectionOwner(router, alloc, 10, .read_index, &route));
+            try std.testing.expectError(error.Cancelled, preferProjectionOwner(router, alloc, 11, .read_index, &route));
             try std.testing.expect(route == .local);
             try preferProjectionOwner(router, alloc, 7, .read_index, &route);
             try preferProjectionOwner(router, alloc, 8, .read_index, &route);
@@ -26260,14 +26328,24 @@ fn consumerTests() type {
             bounded_vtable.resolve_group_routes = Fixture.resolveRoutes;
             fixture.route_unavailable = false;
             fixture.timeouts = 0;
-            fixture.failure = error.ReadIndexTimeout;
+            for ([_]anyerror{ error.ReadIndexTimeout, error.ReadUnavailable, error.UnknownGroup }) |failure| {
+                fixture.failure = failure;
+                fixture.absence = "1";
+                fixture.reads = 0;
+                try std.testing.expectError(failure, hosted.source().lookup(std.testing.allocator, "rows", "absent", .{}, .read_index));
+                try std.testing.expectEqual(@as(usize, 1), fixture.reads);
+                fixture.reads = 0;
+                try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
+                try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+                fixture.absence = "";
+                fixture.reads = 0;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+                try std.testing.expectEqual(@as(usize, 3), fixture.reads);
+            }
+            fixture.failure = error.TopologyChanged;
             fixture.reads = 0;
-            try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
-            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
-            fixture.absence = "";
-            fixture.reads = 0;
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
-            try std.testing.expectEqual(@as(usize, 3), fixture.reads);
+            try std.testing.expectError(error.TopologyChanged, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+            try std.testing.expectEqual(@as(usize, 1), fixture.reads);
             fixture.failure = null;
             fixture.absence = "1";
             hosted.router = router;
@@ -27527,7 +27605,7 @@ fn consumerTests() type {
                 step: u8 = 0,
                 bad_order: bool = false,
 
-                fn graph(raw: *anyopaque, _: std.mem.Allocator, _: []const []const u8) !Snapshot {
+                fn graph(raw: *anyopaque, _: std.mem.Allocator, _: db_mod.types.StatementIndexes) !Snapshot {
                     return .{ .ptr = raw, .vtable = &.{ .open = undefined, .release = releaseGraph } };
                 }
 
@@ -27578,7 +27656,7 @@ fn consumerTests() type {
                     .graph_indexes = &.{"links"},
                     .admission_deadline_ns = null,
                     .prepared_remote = .{ .client = client, .proof = undefined, .pinned = true },
-                    .held = .{ .ptr = &fixture, .vtable = &.{ .validate = undefined, .open = undefined, .capture_snapshot_with_graphs = Fixture.graph, .release = Fixture.releaseFence } },
+                    .held = .{ .ptr = &fixture, .vtable = &.{ .validate = undefined, .open = undefined, .capture_snapshot_with_indexes = Fixture.graph, .release = Fixture.releaseFence } },
                 };
                 const attempt = Group.pin(&group, a, .{ .ptr = &group, .validate_fn = undefined, .release_fn = Group.release });
                 Group.release(&group);
@@ -28313,6 +28391,20 @@ fn consumerTests() type {
                 .{ .name = "a", .query = .{ .query_type = .pattern, .index_name = "g", .start_nodes = .{ .keys = &.{} }, .match_pattern = .{ .anchor_alias = "selected", .nodes = &nodes_a, .edges = &.{} } } },
                 .{ .name = "b", .query = .{ .query_type = .pattern, .index_name = "g", .start_nodes = .{ .keys = &.{} }, .match_pattern = .{ .anchor_alias = "selected", .nodes = &nodes_b, .edges = &.{} } } },
             };
+            const grant = "{\"term\":{\"tenant\":\"one\"}}";
+            var base_request: db_mod.types.SearchRequest = .{
+                .graph_queries = &queries,
+                .authorization_filter_query_json = grant,
+                .filter_query_json = grant,
+            };
+            try std.testing.expectEqual(error.GraphAnchorFilterRequiresIndex, graphBaseScanError(base_request, error.UnsupportedQueryRequest));
+            try std.testing.expectEqual(error.ReadUnavailable, graphBaseScanError(base_request, error.ReadUnavailable));
+            base_request.filter_query_json = "{}";
+            try std.testing.expectEqual(error.UnsupportedQueryRequest, graphBaseScanError(base_request, error.UnsupportedQueryRequest));
+            base_request.filter_query_json = grant;
+            base_request.query = .{ .match_none = {} };
+            try std.testing.expectEqual(error.UnsupportedQueryRequest, graphBaseScanError(base_request, error.UnsupportedQueryRequest));
+
             const combined = (try completeGraphMatchAnchorFilterAlloc(std.testing.allocator, .{
                 .filter_query_json = "{\"term\":{\"retrieval\":\"ignored\"}}",
                 .authorization_filter_query_json = "{\"term\":{\"tenant\":\"one\"}}",

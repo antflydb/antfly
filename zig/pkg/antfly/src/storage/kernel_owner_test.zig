@@ -1696,6 +1696,8 @@ test "opaque hidden restore prepares without mutation and reopens exact canceled
     const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
     const restore = @import("../api/restore_owner_contract.zig");
     const Prepared = struct { response: restore.Response, batch_json: ?[]const u8 = null };
+    // Restore also creates sibling source images, generation locks and
+    // snapshots. Give the entire family of paths a per-test lifetime.
     // Hidden restore checks every path component without following links.
     // Use the physical directory even on systems where /tmp is a symlink.
     var tmp = std.testing.tmpDir(.{});
@@ -1796,7 +1798,8 @@ test "opaque hidden restore prepares without mutation and reopens exact canceled
     var snapshot_output: abi.OwnedBytes = .{};
     try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_hidden_restore_json(owner.handle, &.{ .operation = .capture_snapshot, .table_name = .fromSlice("docs"), .table_id = 71, .scope = scope.digest(), .snapshot_token = .fromSlice("canceled-owner"), .destination_root = .fromSlice(snapshot_path) }, &snapshot_output));
     abi.antfly_storage_owner_buffer_destroy(&snapshot_output);
-    _ = try tmp.dir.statFile(std.testing.io, "seed/store.bin", .{});
+    const captured = try tmp.dir.statFile(std.testing.io, "seed/store.bin", .{});
+    try std.testing.expect(captured.kind == .file and captured.size != 0);
     owner.deinit();
     owner_open = false;
     var cold_bootstrap = try Control.bootstrapAt(path, null, &storage_context, 71);
@@ -5853,7 +5856,7 @@ test "opaque metadata relation reconciliation work retains owned cuts across pro
 
 test "opaque metadata snapshot retries retain later committed prefix across reopen" {
     const a = std.testing.allocator;
-    const group: u64 = 41;
+    const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);

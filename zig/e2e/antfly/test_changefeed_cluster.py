@@ -82,13 +82,23 @@ def test_changefeed_reader_preserves_explicit_service_identity(
         assert reader.prepare_request(service).headers[header] == "explicit-service"
 
 
-def _restart_data_voters(cluster):
+def _restart_data_voters(cluster, *, elect_without=None):
+    previous = catalog = None
+    if elect_without is not None and cluster.data_backend == "raft":
+        report = cluster.wait_for_group_leader(elect_without)
+        previous = cluster.data_node_ids.index(int(report["leader_store_id"]))
+        catalog = cluster.wait_for_metadata_work_owner()
     for process in cluster.data_procs:
         process.kill()
     for process in cluster.data_procs:
         process.wait(timeout=10)
     for index in range(len(cluster.data_procs)):
-        cluster.restart_crashed_node(metadata=False, index=index)
+        if index != previous:
+            cluster.restart_crashed_node(metadata=False, index=index)
+    if previous is not None:
+        # Force the merge's original signer to return as a follower.
+        cluster.wait_for_group_leader(elect_without, catalog=catalog, excluded=previous)
+        cluster.restart_crashed_node(metadata=False, index=previous)
 
 
 @backups._replication_backends()
@@ -1120,9 +1130,11 @@ def test_changefeed_drains_donor_before_online_merge_publishes(
                     for record in snapshot["merge_transitions"]:
                         if int(record["donor_group_id"]) != donor:
                             continue
-                        state = record.get("online")
-                        if state and state["phase"] == "cutover":
-                            return state
+                        assert record.get("online") is None, record
+                        assert int(record["receiver_group_id"]) == receiver
+                        assert record.get("rollback_reason") is None, record
+                        if record["phase"] == "cutover_pending":
+                            return record
                 return None
 
             state = wait_until(cutover, timeout_s=90)
@@ -1132,13 +1144,16 @@ def test_changefeed_drains_donor_before_online_merge_publishes(
             assert {
                 event["key"]["value"]: event["after"] for event in page.json()["events"]
             } == pending
-            _restart_data_voters(owner)
+            _restart_data_voters(owner, elect_without=donor)
             replay = _feed_page(reader, feed, cursor)
             assert replay.content == page.content
             assert (
                 replay.headers["Antfly-Changefeed-Cursor"]
                 == page.headers["Antfly-Changefeed-Cursor"]
             )
+            # A replayable response alone is insufficient. The old range must
+            # remain installed after the cold restart until this cursor is acked.
+            assert wait_until(cutover, timeout_s=30), owner.debug_logs()
             cursor = page.headers["Antfly-Changefeed-Cursor"]
             _changefeed_call(reader, "POST", f"{feed}/ack", json={"cursor": cursor})
 
@@ -1148,10 +1163,10 @@ def test_changefeed_drains_donor_before_online_merge_publishes(
                 return owner.fully_replicated_topology(table, shard_count=2)
 
             assert wait_until(drained_cutover, timeout_s=90), owner.debug_logs()
-            return state
 
         table = backups._exercise_online_document_merge(
             cluster,
+            expect_statement=True,
             before_merge=create_feed,
             after_accept=drain_donor,
             request_auth=distributed_feed_principal,

@@ -37,6 +37,7 @@ const platform_time = @import("antfly_platform").time;
 
 // Bound diagnostics for repeatedly retried private lifecycle operations. Never
 // include request bodies, credentials, or user rows in this diagnostic.
+var txn_prepare_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 var next_unknown_transition_log_ns: std.atomic.Value(u64) = .init(0);
 var next_unknown_topology_read_log_ns: std.atomic.Value(u64) = .init(0);
 
@@ -96,6 +97,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     RaftBatchWriteOutcomeUnknown,
     IdentifiedBatchUnsupported,
     UnsupportedCommitRequirement,
+    CommitRequirementUnavailable,
     RequestConflict,
     VersionConflict,
     IntentConflict,
@@ -804,7 +806,10 @@ pub const Operations = struct {
         }
         if (request.batch_identity) |identity| {
             if (identity.group != group_id or identity.id == 0 or request.catalog_route_fence_json.len == 0 or
-                input.sync_level != .write or !input.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+                input.sync_level != .write or !input.hasOnlyIdentifiedDocumentEffects()) return error.IdentifiedBatchUnsupported;
+            if (input.commit_requires == .direct_enrichments and
+                (identity.windowed_incarnation != null or request.batch_submission == null or request.batch_submission.?.intent != .rows))
+                return error.IdentifiedBatchUnsupported;
         }
         if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) {
             if (!request.internal_dag_source_resolution or request.catalog_route_fence_json.len == 0 or
@@ -859,6 +864,13 @@ pub const Operations = struct {
                     return error.InvalidArgument;
                 if (txn == .resolve and txn.resolve.replication_source_permit == null and
                     (txn.resolve.statement_time != null) != (route.statement_timeline != null and txn.resolve.status == .committed))
+                    return error.InvalidArgument;
+            };
+            if (input.transaction) |txn| if (txn.retainedOwner() != null and txn == .resolve) {
+                const route = parsed_fence.?.value;
+                const ordered = route.statement_timeline != null;
+                if ((ordered and route.route.execution != .replicated) or
+                    (txn.resolve.statement_time != null) != (ordered and txn.resolve.status == .committed))
                     return error.InvalidArgument;
             };
             if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .replicated or
@@ -991,6 +1003,9 @@ pub const Operations = struct {
             // batch. Preserve the same validation response as local dispatch.
             error.InvalidBatchRequest, error.CommitRequirementFailed, error.CommitRequirementTooLarge => return error.InvalidArgument,
             error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
+            // The direct packet is frozen before submission. A generic storage
+            // observation failure carries no such guarantee.
+            error.CommitRequirementUnavailable => return if (input.commit_requires == .direct_enrichments) error.CommitRequirementUnavailable else error.RaftBatchWriteOutcomeUnknown,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
             // Only the backup begin preflight proves that the owner
@@ -1142,6 +1157,8 @@ pub const Operations = struct {
                     if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                     if (@import("source_transaction_errors.zig").classify(err)) |reason| return reason;
                     if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
+                    if (txn_prepare_diagnostic_gate.admit(platform_time.monotonicNs()))
+                        std.log.warn("transaction prepare failed phase=validation group_id={d} err={s}", .{ group_id, @errorName(err) });
                     return error.Internal;
                 },
             };
@@ -1191,6 +1208,8 @@ pub const Operations = struct {
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
+                if (txn_prepare_diagnostic_gate.admit(platform_time.monotonicNs()))
+                    std.log.warn("transaction prepare failed phase=participant group_id={d} err={s}", .{ group_id, @errorName(err) });
                 return error.Internal;
             },
         }) orelse return error.NotFound;
@@ -2660,7 +2679,7 @@ fn consumerTests() type {
                 state.visibility_error = failure;
                 try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
             }
-            for ([_]anyerror{ error.UnsupportedCommitRequirement, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+            for ([_]anyerror{ error.UnsupportedCommitRequirement, error.CommitRequirementUnavailable, error.RaftBatchWriteOutcomeUnknown }) |failure| {
                 state.visibility_error = failure;
                 try std.testing.expectError(failure, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
             }
@@ -2701,6 +2720,35 @@ fn consumerTests() type {
             authenticated.catalog_route_fence_json = request.catalog_route_fence_json;
             _ = try operations.routedBatch(std.testing.allocator, authenticated, 17, "documents", dag_resolution, forwarding);
             try std.testing.expectEqual(prior_calls + 1, state.calls);
+
+            // An owned worker can forward BEGIN after losing leadership.
+            // A decision fence may only resolve the transaction.
+            const a = std.testing.allocator;
+            var parsed = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, a, request.catalog_route_fence_json, .{});
+            defer parsed.deinit();
+            parsed.value.protocol = metadata_api.CatalogRouteFence.decision_protocol;
+            var decision = request;
+            decision.catalog_route_fence_json = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+            defer a.free(decision.catalog_route_fence_json);
+            const before = state.calls;
+            for ([_]db_mod.types.BatchRequest{
+                .{ .transaction = .{ .begin = .{
+                    .txn_id = txn_id,
+                    .ordinary_producer = true,
+                    .begin_timestamp = 10,
+                    .created_at_ns = 11,
+                    .topology_epoch = 4,
+                    .participants = &transaction_participants,
+                } } },
+                .{ .transaction = .{ .prepare = .{ .txn_id = txn_id, .topology_epoch = 4, .ordinary_producer = true } } },
+            }) |phase| {
+                try std.testing.expectError(error.InvalidArgument, operations.routedBatch(a, decision, 17, "documents", phase, forwarding));
+                _ = try operations.routedBatch(a, request, 17, "documents", phase, forwarding);
+            }
+            _ = try operations.routedBatch(a, decision, 17, "documents", .{
+                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = .aborted, .commit_version = 12 } },
+            }, forwarding);
+            try std.testing.expectEqual(before + 3, state.calls);
         }
 
         test "typed internal query workers preserve identity generation validation" {
