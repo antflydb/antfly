@@ -27,8 +27,9 @@
 //! are fused once, globally, with `graph_exec.fuseNamedSets`. Requests that
 //! fuse several lists without traversals take the same path.
 //!
-//! This only runs for `group_count > 1`; a single group keeps the
-//! shard-local fast path (`requiresCoordinatorFusion`).
+//! A single group can usually fuse locally. Statement readers that
+//! supply traversal seeds and requests that consume whole ranked lists
+//! also use the coordinator (see `requiresCoordinatorFusion`).
 
 const std = @import("std");
 const stable_sort = @import("antfly_local_sources").common_stable_sort;
@@ -113,8 +114,7 @@ const usesRetainedQueryCarrier = db_mod.types.SearchRequest.usesRetainedQueryCar
 /// Several groups fuse at the coordinator: every request with traversal
 /// retrievers, and every request that fuses more than one ranked list (each
 /// shard otherwise ranks lists over its own documents only, so per-shard
-/// fusion can rank a document differently than one node would). A single
-/// group keeps the shard-local path, which already fuses correctly.
+/// fusion can rank a document differently than one node would).
 ///
 /// `graph` operations and grouped hierarchy matches take their own
 /// coordinators, which fuse their base retrieval through this module
@@ -124,9 +124,9 @@ pub fn requiresCoordinatorFusion(statement_active: bool, group_count: usize, req
     // A retriever's whole list exists only inside fusion, on one group too.
     if (req.relationAggregationsNeedLists() and unionFusionSupported(req)) return true;
     if (group_count <= 1) {
-        // A published text statement cannot carry a traversal into its
+        // A published ranked statement cannot carry a traversal into its
         // storage reader, even when only one owner supplies the seed.
-        return group_count == 1 and statement_active and req.graph_retrievers.len != 0 and statementTextPage(req) != null;
+        return group_count == 1 and statement_active and req.graph_retrievers.len != 0 and statementRankedPage(req) != null;
     }
     if (req.graph_retrievers.len > 0) return true;
     return search_exec.composedListCount(req) > 1 and unionFusionSupported(req);
@@ -167,22 +167,28 @@ pub fn postFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchReq
     return copy;
 }
 
-/// Rank the text arms on a shared set of statement readers. Keep each
+/// Rank text and dense arms on the same pinned readers. Keep each
 /// arm's candidate window until traversal and global fusion. The page
 /// offset and graph weights apply only to the final list.
-pub fn statementTextPage(req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
-    if (!control_contract.hasStatementText(req)) return null;
-    const texts = @max(req.full_text_queries.len, 1);
-    if (search_exec.composedListCount(req) != texts) return null;
+pub fn statementRankedPage(req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    const texts = if (control_contract.hasStatementText(req)) @max(req.full_text_queries.len, 1) else 0;
+    const count = search_exec.composedListCount(req);
+    if (count == 0 or count != texts + req.dense_queries.len) return null;
     if (req.full_text != null and req.full_text.? == .match_all) return null;
     if (req.full_text_queries.len == 1 and req.full_text_queries[0].query == .match_all) return null;
     var rows = req;
     if (req.fusion_union) {
-        rows.limit = control_contract.pagingCandidateWindow(control_contract.componentPaging(req));
+        // A lone vector list returns raw scores and needs its full k.
+        // For several lists statement_fusion applies each k separately.
+        const paging = control_contract.componentPaging(req);
+        rows.limit = if (count == 1 and req.dense_queries.len == 1)
+            control_contract.scoreOrderCandidateWindowK(req.dense_queries[0].query.k, paging)
+        else
+            control_contract.pagingCandidateWindow(paging);
         rows.offset = 0;
         // With several arms the outer graph coordinator needs each
         // score, even if a document misses the intermediate fused page.
-        rows.fusion_union = texts > 1;
+        rows.fusion_union = count > 1;
         rows.merge_config = null;
     }
     return rows;

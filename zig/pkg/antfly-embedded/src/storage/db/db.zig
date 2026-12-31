@@ -71142,13 +71142,13 @@ pub const DB = struct {
                 const named = try statement.namedPredicates();
                 const list_reader: ?*TextStatement = if (reader.peers.len == 0 or hasBackgroundAnchor(request)) reader.primaryReader() else null;
                 const source = if (reader.mixed_members) null else if (named.count() == 0) reader.primaryReader() else list_reader;
-                // Posting lists need not index every stored field. Text lists
-                // on the same primary can resolve residual predicates against
-                // the exact transaction held by their statement. Keep bound
-                // graph scopes, grants and vector partners on their own paths.
+                // The primary and any parent-vector partners have a common
+                // ordinal domain at capture. An unindexed predicate must use
+                // that transaction, including for rows present only in a
+                // vector list. Never infer a parent mask from a member index.
                 const shared_primary = !background and !statement.scope_bound and
                     reader.asset == null and reader.member_source == null and reader.parent_source == null and
-                    !reader.mixed_members and statement.vectors.len == 0 and sharesPrimaryForTextFilters(request);
+                    !reader.mixed_members and reader.source.?.selected_field == null and sharesPrimaryForTextFilters(request);
                 const shared = resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, source, statement.owner_range, statement.scope_bound, named) catch |err| switch (err) {
                     // A field may be stored without exact postings (for
                     // example an analyzed string). Evaluate on the pinned

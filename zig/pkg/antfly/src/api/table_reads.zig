@@ -7225,7 +7225,7 @@ pub const ProvisionedTableReadSource = struct {
             const supported = if (primary)
                 local_query_contract.primaryMembershipPage(req)
             else
-                distributed_graph_retrievers.statementTextPage(req) != null;
+                distributed_graph_retrievers.statementRankedPage(req) != null;
             if (!supported or statementNeedsSource(req)) return error.UnsupportedQueryRequest;
             req.fusion_union = requested.fusion_union;
             var page_result = try executeRankedCohort(alloc, span.group_ids, req, &statement.pins, delivery);
@@ -12314,7 +12314,7 @@ fn executeGraphFusion(
 fn graphStatementRows(active: bool, req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
     if (tables_api.graphPrimaryPage(active, req)) |page| return page;
     if (!active or (!req.fusion_union and req.graph_queries.len == 0)) return null;
-    var rows = distributed_graph_retrievers.statementTextPage(req) orelse return null;
+    var rows = distributed_graph_retrievers.statementRankedPage(req) orelse return null;
     rows.clearGraphQueries();
     if (!tables_api.liveDocumentStatement(true, rows) or rows.aggregations_json.len != 0 or
         rows.relation_aggregations_json.len != 0 or statementNeedsSource(rows) or coordinatorScoresHits(rows)) return null;
@@ -37329,6 +37329,18 @@ fn consumerTests() type {
             try std.testing.expectEqual(0, seed.offset);
             try std.testing.expectEqual(7, seed.limit);
             try std.testing.expect(ranked.fusion_union and ranked.merge_config != null);
+            ranked.offset = 0;
+            ranked.dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 9 } }};
+            const hybrid = graphStatementRows(true, ranked).?;
+            try std.testing.expect(hybrid.fusion_union and hybrid.merge_config == null);
+            try std.testing.expectEqual(5, hybrid.limit);
+            try std.testing.expectEqual(9, hybrid.dense_queries[0].query.k);
+            ranked.full_text = null;
+            const vector = graphStatementRows(true, ranked).?;
+            try std.testing.expect(!vector.fusion_union and vector.merge_config == null);
+            try std.testing.expectEqual(9, vector.limit);
+            try std.testing.expectEqual(789, vector.execution_deadline_ns.?);
+            try std.testing.expectEqual(5, ranked.limit);
 
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();

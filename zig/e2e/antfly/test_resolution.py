@@ -1125,7 +1125,7 @@ def test_multinode_autograph_resolves_promotes_and_hydrates_entities(
 @replicated_resolution_backends
 @pytest.mark.parametrize("num_shards", [1, 3])
 def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_shards):
-    # The same text search is a complete page, the source for MATCH, and
+    # The same search is a complete page, the source for MATCH, and
     # the seed list for a traversal. Only the final fusion can page it.
     cluster = resolution_cluster
     api = _Api(cluster.data_api_urls[0], cluster)
@@ -1135,7 +1135,15 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
         api.create_table(
             "documents",
             num_shards=num_shards,
-            indexes={"links": {"type": "graph", "edge_types": [{"name": "cites"}]}},
+            indexes={
+                "links": {"type": "graph", "edge_types": [{"name": "cites"}]},
+                "vec": {
+                    "name": "vec",
+                    "type": "embeddings",
+                    "external": True,
+                    "dimension": 3,
+                },
+            },
             deadline=_new_e2e_deadline(),
         )
         for key in targets:
@@ -1151,6 +1159,7 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
             seed,
             {
                 "title": "alpha",
+                "_embeddings": {"vec": [1.0, 0.0, 0.0]},
                 "_edges": {"links": {"cites": [{"target": key} for key in targets]}},
             },
             sync_level="full_index",
@@ -1171,18 +1180,19 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
             "return": {"bindings": ["target"], "limit": 10},
         }
     }
+
+    def traversal(source):
+        return {
+            "traverse": {
+                "index": "links",
+                "start": {"result_ref": f"$retrievers.{source}", "limit": 1},
+                "edge_types": ["cites"],
+                "max_depth": 1,
+            }
+        }
+
     fusion = {
-        "retrievers": {
-            "text": {"text": {"query": text}},
-            "near": {
-                "traverse": {
-                    "index": "links",
-                    "start": {"result_ref": "$retrievers.text", "limit": 1},
-                    "edge_types": ["cites"],
-                    "max_depth": 1,
-                }
-            },
-        },
+        "retrievers": {"text": {"text": {"query": text}}, "near": traversal("text")},
         "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
     }
     # Both text lists use the same primary index. Its read cut is shared,
@@ -1192,6 +1202,17 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
     mixed = {
         "retrievers": {**fusion["retrievers"], "other": other},
         "fusion": {"method": "rrf", "weights": {"text": 4, "near": 1, "other": 1}},
+    }
+    # Only the seed has a vector. The text list in the hybrid request
+    # contains only leaves. Traversing the wrong list changes their ranks.
+    vector = {"semantic": {"index": "vec", "vector": [1.0, 0.0, 0.0], "k": 1}}
+    semantic = {
+        "retrievers": {"vector": vector, "near": traversal("vector")},
+        "fusion": {"method": "rrf", "weights": {"vector": 3, "near": 1}},
+    }
+    hybrid = {
+        "retrievers": {"text": other, **semantic["retrievers"]},
+        "fusion": {"method": "rrf", "weights": {"vector": 1, "text": 1, "near": 1}},
     }
     expected_groups = _table_group_ids(cluster, "documents")
     assert expected_groups is not None and len(expected_groups) == num_shards
@@ -1204,6 +1225,12 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
         "retrievers": {
             "text": fusion["retrievers"]["text"],
             "other": {**other, "filter": unblocked},
+        }
+    }
+    filtered_hybrid = {
+        "retrievers": {
+            "text": {**other, "filter": unblocked},
+            "vector": {**vector, "filter": {"ids": [seed]}},
         }
     }
     for base in cluster.data_api_urls:
@@ -1229,8 +1256,33 @@ def test_multinode_graph_ranks_sources_before_traversal(resolution_cluster, num_
                 # restore a document excluded by the global selector.
                 ({**filtered_lists, "query": {"ids": [seed, targets[1]]}}, [seed]),
                 ({**mixed, "query": unblocked}, [seed, targets[0]]),
+                (semantic, [seed, *targets]),
+                ({**semantic, "query": {"ids": targets}}, []),
+                (
+                    {**hybrid, "graph_queries": graph, "fields": ["title"]},
+                    [*targets, seed],
+                ),
+                ({**hybrid, "fields": [], "limit": 2}, targets),
+                ({**hybrid, "query": unblocked}, [targets[0], seed]),
+                # Each arm can return a document excluded by the other's
+                # predicate. A shared restriction applies to both arms.
+                (filtered_hybrid, visible),
+                ({**filtered_hybrid, "query": {"ids": [seed, targets[1]]}}, [seed]),
+                (
+                    {
+                        "retrievers": {
+                            "text": other,
+                            "vector": {**vector, "filter": {"ids": targets}},
+                        }
+                    },
+                    targets,
+                ),
             ):
-                result = node.query_table("documents", {"limit": 10, **request})
+                try:
+                    result = node.query_table("documents", {"limit": 10, **request})
+                except requests.RequestException as exc:
+                    exc.add_note(f"query at {base} failed for {request!r}")
+                    raise
                 response = result["responses"][0]
                 assert {
                     int(item["group_id"]) for item in response["shard_reads"]

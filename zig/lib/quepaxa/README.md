@@ -941,6 +941,16 @@ It returns a digest of the predicate it evaluated. This applies even on
 an empty shard. An owner with a lagging projection cannot report an empty
 match. Separate scans of the same snapshot get independent cursors.
 
+A [ranked graph query](../../pkg/antfly/src/api/distributed_graph_retrievers.zig)
+selects its traversal seeds from the global ranking of the requested list.
+Each shard returns the candidates and original scores for each text or
+dense list. The coordinator keeps the vector list's requested window even
+when the final page is smaller. Traversal, MATCH and document lookup check
+the shard owners and generations captured by the ranked read. If an owner
+changes, the coordinator must restart the read before combining results.
+A stored field missing from the postings can be checked in the pinned
+primary transaction. Each list filter narrows the shared document scope.
+
 For a [retained transaction](../../pkg/antfly/src/api/completion_admission.zig),
 every participant must agree on whether statement ordering applies. When
 it does, the coordinator collects the durable prepare votes in the frozen

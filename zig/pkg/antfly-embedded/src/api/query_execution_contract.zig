@@ -8061,13 +8061,13 @@ pub fn hasBackgroundAnchor(req: db_mod.types.SearchRequest) bool {
     return statementPrimaryComponent(req) != null;
 }
 
-/// Named text scorers can share one document predicate reader. The
-/// list names select scores, while the bound primary selects the population.
-/// Keep vector partners, mixed indexes and background reductions on their
-/// existing unique-primary admission path.
+/// Lists that score the same primary can share a document predicate
+/// reader. A dense list joins that population only after capture proves
+/// its revision and identity generation match the text reader's cut.
 pub fn sharesPrimaryForTextFilters(req: db_mod.types.SearchRequest) bool {
-    if (req.doc_filter_bindings.len != 0 or req.full_text_queries.len == 0 or
-        req.dense_queries.len != 0 or req.aggregations_json.len != 0) return false;
+    if (req.doc_filter_bindings.len != 0 or req.aggregations_json.len != 0) return false;
+    // One unnamed text partner is already the selected reader.
+    if (req.full_text_queries.len == 0) return req.full_text != null and req.dense_queries.len != 0;
     const primary = req.primary_text_index_name orelse return false;
     if (primary.len == 0) return false;
     if (req.index_name) |name| if (!std.mem.eql(u8, name, primary)) return false;
@@ -8088,6 +8088,13 @@ test "local query contract shares the predicate reader only for lists on the sam
     };
     try std.testing.expect(sharesPrimaryForTextFilters(req));
     try std.testing.expect(!hasUniqueHybridPrimary(req));
+    req.dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 1, 0 }, .k = 1 } }};
+    try std.testing.expect(sharesPrimaryForTextFilters(req));
+    var single = req;
+    single.full_text_queries = &.{};
+    try std.testing.expect(!sharesPrimaryForTextFilters(single));
+    single.full_text = .{ .match = .{ .field = "body", .text = "alpha" } };
+    try std.testing.expect(sharesPrimaryForTextFilters(single));
     req.aggregations_json = "{}";
     try std.testing.expect(!sharesPrimaryForTextFilters(req));
     req.aggregations_json = "";
