@@ -14744,7 +14744,19 @@ const SandwichTowerWeights = struct {
 
     fn load(store: *ProjectorWeights, allocator: std.mem.Allocator, cfg: Config, all_layers: bool) !SandwichTowerWeights {
         const cb = store.cb;
-        const unit_norm = try unitNormWeight(cb, allocator, cfg.vision_hidden / cfg.head_count);
+        // A CUDA store keeps the head norm's ones beside its weights (the
+        // key `unitNormWeight` uses is EmbeddingGemma 2's), so a replayed
+        // tower reads it as a model constant.
+        const unit_norm = unit: {
+            var key_buf: [256]u8 = undefined;
+            const dim = cfg.vision_hidden / cfg.head_count;
+            const key = store.cudaWeightKey(&key_buf, "ones", "v.head_unit_norm") orelse break :unit try unitNormWeight(cb, allocator, dim);
+            if (try cb.modelConstant(key, null)) |hit| break :unit hit;
+            const ones = try allocator.alloc(f32, dim);
+            defer allocator.free(ones);
+            @memset(ones, 1.0);
+            break :unit try store.publishCudaWeight(key, try deviceResidentFromFloat32(cb, ones, &.{@intCast(dim)}));
+        };
         errdefer cb.free(unit_norm);
         const layers = try allocator.alloc(vision_encoder.SandwichLayer, if (all_layers) cfg.block_count else 0);
         errdefer allocator.free(layers);
