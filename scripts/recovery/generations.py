@@ -210,17 +210,21 @@ class DirectoryListing:
 
     names: frozenset[str]
 
-    def matches(self, path):
+    def matches(self, path, *, check=None):
         try:
             if not stat.S_ISDIR(path.lstat().st_mode):
                 return False
             count = 0
             with os.scandir(path) as entries:
                 for entry in entries:
+                    if check is not None:
+                        check()
                     if entry.name not in self.names:
                         return False
                     count += 1
             return count == len(self.names)
+        except InterruptedError:
+            raise
         except OSError:
             return False
 
@@ -252,11 +256,15 @@ class ReservedDirectories:
             return False
 
 
-def current_generations(sources):
+def current_generations(sources, *, check=None):
     for path, observed in sources:
-        if isinstance(
-            observed,
-            (RootGeneration, ScratchIdentity, ReservedDirectories, DirectoryListing),
+        if check is not None:
+            check()
+        if isinstance(observed, DirectoryListing):
+            if not observed.matches(path, check=check):
+                return False
+        elif isinstance(
+            observed, (RootGeneration, ScratchIdentity, ReservedDirectories)
         ):
             if not observed.matches(path):
                 return False

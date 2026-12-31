@@ -16,15 +16,19 @@
 import hashlib
 import json
 import os
+import time
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 import verify_key_retirement_evidence as verifier
+from recovery import operation_control
 from recovery import retirement as evidence
 from recovery import retained_dependencies as retained_model
 from recovery import snapshots as snapshot_audit
-from recovery.evidence import canonical_json_sha256
+from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
 
 def manifest_trust():
@@ -13545,6 +13549,91 @@ def test_mounted_snapshot_bounds_directory_walk(tmp_path):
     with pytest.raises(ValueError, match="scan limit"):
         evidence.verify_mounted_files(*args, max_entries=1)
     assert evidence.verify_mounted_files(*args, max_entries=2)["checked_entries"] == 2
+
+
+@pytest.mark.parametrize("phase", ["discovery", "restat", "listing"])
+@pytest.mark.parametrize("stop", ["cancel", "deadline"])
+def test_mounted_metadata_walk_stops_and_retries(tmp_path, monkeypatch, phase, stop):
+    root = tmp_path.resolve() / "snapshots"
+    root.mkdir()
+    for i in range(12):
+        (root / f"member-{i}").touch()
+    args = ({root: "restored"}, {"restored"}, {})
+    pins = evidence.MountedGenerations()
+    evidence.verify_mounted_files(*args, generations=pins)
+    visits = 0
+    deadline = time.monotonic() + 60
+    limits = dict(memory_bytes=4 << 20, max_bytes=1 << 20, max_rows=1, concurrency=1)
+    scandir = os.scandir
+    generation = snapshot_audit.file_generation
+
+    def visited(entries):
+        nonlocal visits
+        for entry in entries:
+            visits += 1
+            yield entry
+
+    @contextmanager
+    def listing(directory):
+        with scandir(directory) as entries:
+            yield visited(entries)
+
+    def restat(info):
+        nonlocal visits
+        visits += 1
+        return generation(info)
+
+    def monotonic():
+        return deadline if visits >= 3 and stop == "deadline" else time.monotonic()
+
+    expected = InterruptedError if stop == "cancel" else RecoveryDeadlineExceeded
+    with monkeypatch.context() as patch:
+        patch.setattr("recovery.evidence.time", SimpleNamespace(monotonic=monotonic))
+        if phase == "restat":
+            patch.setattr(snapshot_audit, "file_generation", restat)
+        else:
+            patch.setattr(os, "scandir", listing)
+        with (
+            pytest.raises(expected),
+            operation_control.admitted(
+                deadline, limits, cancelled=lambda: visits >= 3 and stop == "cancel"
+            ),
+        ):
+            if phase == "discovery":
+                evidence.verify_mounted_files(*args)
+            else:
+                pins.check()
+    assert visits == 3
+    pins.check()
+    assert evidence.verify_mounted_files(*args)["checked_entries"] == 13
+
+
+@pytest.mark.parametrize("voter_siblings", [False, True])
+def test_mounted_metadata_budget_includes_unlisted_names(tmp_path, voter_siblings):
+    group = tmp_path.resolve() / "group-42"
+    group.mkdir()
+    for i in range(512):
+        (group / f"marker-{i}").touch()
+    root = group
+    envelopes = {}
+    if voter_siblings:
+        root = group / "node-1"
+        key = root / "wal/directory.key"
+        key.parent.mkdir(parents=True)
+        key.write_bytes(b"verified")
+        envelopes[key] = hashlib.sha256(key.read_bytes()).hexdigest()
+    args = ({root: "restored"}, {"restored"}, envelopes)
+    limits = dict(memory_bytes=4 << 20, max_bytes=1 << 20, max_rows=1, concurrency=1)
+    with (
+        operation_control.admitted(time.monotonic() + 60, limits),
+        pytest.raises(ValueError, match="mounted snapshot scan exceeds memory budget"),
+    ):
+        evidence.verify_mounted_files(*args)
+    with operation_control.admitted(
+        time.monotonic() + 60, dict(limits, memory_bytes=16 << 20)
+    ):
+        result = evidence.verify_mounted_files(*args)
+    assert result["checked_entries"] == (3 if voter_siblings else 513)
 
 
 @pytest.fixture
