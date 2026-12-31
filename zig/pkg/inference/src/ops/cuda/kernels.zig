@@ -2219,6 +2219,10 @@ pub const KernelModule = struct {
     attention_tiles_bf16_d64_head_major: driver_mod.CUfunction = null,
     attention_tiles_bf16_d72_token_major: driver_mod.CUfunction = null,
     attention_tiles_bf16_d72_head_major: driver_mod.CUfunction = null,
+    attention_tiles_long_f16_d64_token_major: driver_mod.CUfunction = null,
+    attention_tiles_long_bf16_d64_token_major: driver_mod.CUfunction = null,
+    attention_tiles_long_f16_d72_token_major: driver_mod.CUfunction = null,
+    attention_tiles_long_bf16_d72_token_major: driver_mod.CUfunction = null,
     attention_tiles_shared_ready: u16 = 0,
     /// Generated from `tile/attention_unmasked.zig` window and register tiles.
     attention_window_tiles_f16_d64: driver_mod.CUfunction = null,
@@ -8242,34 +8246,53 @@ pub const KernelModule = struct {
         try checkRawBytes(k, count * element);
         try checkRawBytes(v, count * element);
         if (mask.ptr != 0) try checkRawBytes(mask, try checkedTensorElements(batch, seq) * @sizeOf(i64));
+        // Long token-major sequences take the long schedule (one per shape).
+        if (!head_major and seq >= attention_unmasked.tile_long_min_keys) {
+            inline for (attention_unmasked.tile_long_widths) |width| {
+                if (dim == width) {
+                    const desc = comptime attention_unmasked.tilesLong(width, if (input == .bf16) .bf16 else .f32);
+                    if (@field(self, desc.name["antfly_".len..])) |function|
+                        return self.launchAttentionTilesKernel(desc, function, null, ctx, dst, q, k, v, mask, batch, seq, heads, dim, scale);
+                }
+            }
+        }
         const widths = if (input == .bf16) attention_unmasked.tile_bf16_widths else attention_unmasked.tile_widths;
         inline for (widths, 0..) |width, wi| inline for (attention_unmasked.tile_layouts, 0..) |layout, li| {
             if (dim == width and head_major == (layout == .head_major)) {
                 const desc = comptime if (input == .bf16) attention_unmasked.tilesBf16(width, layout) else attention_unmasked.tiles(width, layout);
                 const function = @field(self, desc.name["antfly_".len..]) orelse return false;
-                const row = try toU32(heads * dim);
-                var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .scale = scale };
-                const geometry = tile_attention.cudaLaunch(desc, p);
                 const bit: u16 = @as(u16, 1) << @intCast((if (input == .bf16) attention_unmasked.tile_widths.len * 2 else 0) + wi * 2 + li);
-                if (geometry.shared_bytes > 48 * 1024 and self.attention_tiles_shared_ready & bit == 0) {
-                    if (ctx.debug_graph_capture_active) return false;
-                    const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return false;
-                    if (set_attribute(function, 8, @intCast(geometry.shared_bytes)) != 0) return false;
-                    self.attention_tiles_shared_ready |= bit;
-                }
-                var q_ptr = q.ptr;
-                var k_ptr = k.ptr;
-                var v_ptr = v.ptr;
-                var dst_ptr = dst.ptr;
-                var mask_ptr = mask.ptr;
-                var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&mask_ptr), @ptrCast(&p) };
-                try ctx.makeCurrent();
-                try ctx.launchKernel(function, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
-                ctx.noteKernelLaunch();
-                return true;
+                return self.launchAttentionTilesKernel(desc, function, bit, ctx, dst, q, k, v, mask, batch, seq, heads, dim, scale);
             }
         };
         return false;
+    }
+
+    /// One tile kernel launch; `shared_bit` marks a dynamic shared-memory
+    /// opt-in done once (null: the tile's shared memory is static).
+    fn launchAttentionTilesKernel(self: *KernelModule, comptime desc: anytype, function: driver_mod.CUfunction, shared_bit: ?u16, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize, heads: usize, dim: usize, scale: f32) driver_mod.Error!bool {
+        const row = try toU32(heads * dim);
+        var p: tile_attention.Params = .{ .batch = try toU32(batch), .tq = try toU32(seq), .tk = try toU32(seq), .heads = try toU32(heads), .ld_q = row, .ld_k = row, .ld_v = row, .ld_o = row, .scale = scale };
+        const geometry = tile_attention.cudaLaunch(desc, p);
+        if (geometry.shared_bytes > 48 * 1024) {
+            const bit = shared_bit orelse return false;
+            if (self.attention_tiles_shared_ready & bit == 0) {
+                if (ctx.debug_graph_capture_active) return false;
+                const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return false;
+                if (set_attribute(function, 8, @intCast(geometry.shared_bytes)) != 0) return false;
+                self.attention_tiles_shared_ready |= bit;
+            }
+        }
+        var q_ptr = q.ptr;
+        var k_ptr = k.ptr;
+        var v_ptr = v.ptr;
+        var dst_ptr = dst.ptr;
+        var mask_ptr = mask.ptr;
+        var params = [_]?*anyopaque{ @ptrCast(&q_ptr), @ptrCast(&k_ptr), @ptrCast(&v_ptr), @ptrCast(&dst_ptr), @ptrCast(&mask_ptr), @ptrCast(&p) };
+        try ctx.makeCurrent();
+        try ctx.launchKernel(function, geometry.grid[0], geometry.grid[1], geometry.grid[2], geometry.threads, 1, 1, geometry.shared_bytes, ctx.stream, &params, null);
+        ctx.noteKernelLaunch();
+        return true;
     }
     pub fn launchSpatialRmsRopeF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, head_dim: usize, grid_x: usize, grid_y: usize, eps: f32, theta: f32, scale: f32) driver_mod.Error!void {
         if (rows == 0 or grid_x == 0 or grid_y == 0) return error.InvalidCudaState;
