@@ -20840,6 +20840,7 @@ pub const NativeFile = struct {
             if (cancel) |token| try token.check();
             const len: usize = @intCast(@min(buffer.len, end - offset));
             try readExactAt(self.file, io, buffer[0..len], offset);
+            if (cancel) |token| try token.check();
             try output.writePositionalAll(io, buffer[0..len], offset);
             offset += len;
         }
@@ -20944,7 +20945,11 @@ pub const NativeFile = struct {
 
         if (!replace and !dest_exists and pathExists(io, dest_path)) return error.PathAlreadyExists;
 
-        if (replace) try self.authenticateSnapshotDestination(io, dest_path, keys.existing_file_provider);
+        if (cancel) |token| try token.check();
+        if (replace) {
+            try self.authenticateSnapshotDestination(io, dest_path, keys.existing_file_provider);
+            if (cancel) |token| try token.check();
+        }
 
         if (self.redo_frontier_uncertain or self.checkpoint_publication_uncertain) return error.OutcomeUnknown;
         if (!self.read_only and self.durable_header != null) try self.sync();
@@ -20961,7 +20966,9 @@ pub const NativeFile = struct {
                 .rekey, .encrypt => try redo_log.FileCipher.createWithSuite(io, suite),
             };
             defer cipher.deinit();
+            if (cancel) |token| try token.check();
             rotated = try GenerationKey.wrap(self.allocator, io, &cipher, rotation.provider, self.header.page_size);
+            if (cancel) |token| try token.check();
             if (rotation.mode != .rewrap) {
                 const sequence = if (self.redo) |*redo| redo.syncedSequence() else checkpoint.commit_sequence;
                 return self.copyMaterializedSnapshot(dest_path, replace, sequence, source_size, limit, cancel, &rotated.?);
@@ -21050,6 +21057,7 @@ pub const NativeFile = struct {
                         break :verified redo_log.copyEncryptedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, published.frontier, folded, slot_sequence, cipher, &output, cancellation) catch |err| return output.err orelse err;
                     } else redo_log.copyVerifiedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, folded, sequence, slot_sequence, &output, cancellation) catch |err| return output.err orelse err;
                     if (scan.last_sequence != sequence or scan.generation == null) break :raw_copy false;
+                    if (cancel) |token| try token.check();
                     output.interface.flush() catch |err| return output.err orelse err;
                     exported_frontier = .{ .generation = scan.generation.?, .segment = self.activeRedoSegment(), .sequence = sequence, .end_offset = scan.valid_bytes };
                 }
@@ -21057,6 +21065,7 @@ pub const NativeFile = struct {
             } else if (clone == null) {
                 try self.copySnapshotRange(out_file, buffer, copy_start, snapshot_size, cancel);
             }
+            if (cancel) |token| try token.check();
             const target_cipher = if (rotated_key) |next| &next.cipher else self.page_cipher;
             const dependency = if (rotated_key) |next| try next.keyDependency() else try self.keyDependency();
             var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .page_cipher = target_cipher, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
@@ -21164,6 +21173,7 @@ pub const NativeFile = struct {
             return err;
         };
         defer image.deinit();
+        if (cancel) |token| try token.check();
         try image.prepared.bindPrivateEpochNamespace(dest_path);
         try image.prepared.verifySnapshotDependency(try image.prepared.keyDependency());
         try image.prepared.file.sync(io);

@@ -31,6 +31,7 @@ const db_types = db_mod.types;
 const batch_api = antfly.public_api.batch;
 const query_api = antfly.public_api.query;
 const backup_files = @import("../common/backup_files.zig");
+const maintenance = @import("../storage/maintenance.zig");
 const backup_encryption = @import("../storage/encrypted_backup.zig");
 const Keyring = @import("../common/secret_keyring.zig").Keyring;
 const backup_codec = antfly.backup_codec;
@@ -570,23 +571,31 @@ fn ensureOfflineRootOnlyOperationSupported(lite: *const LiteDb) !void {
 const SnapshotOptions = struct {
     out_path: []const u8,
     replace: bool = false,
+    deadline_ms: ?u64 = null,
 };
+
+fn parseLocalDeadline(args: *std.process.Args.Iterator, deadline_ms: *?u64) !void {
+    if (deadline_ms.* != null) return error.DuplicateArgument;
+    deadline_ms.* = try backup_files.LocalBudget.parseMillis(try nextRequiredArg(args));
+}
 
 fn snapshot(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
-    const opts = parseSnapshotOptions(args);
-    try snapshotStableAflite(file_key, allocator, io, path, opts.out_path, opts.replace);
+    try snapshotStableAflite(file_key, allocator, io, path, try parseSnapshotOptions(args));
 }
 
-fn parseSnapshotOptions(args: *std.process.Args.Iterator) SnapshotOptions {
+fn parseSnapshotOptions(args: *std.process.Args.Iterator) !SnapshotOptions {
     var out_path: ?[]const u8 = null;
     var replace = false;
+    var deadline_ms: ?u64 = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
             out_path = args.next();
         } else if (std.mem.eql(u8, arg, "--replace")) {
             replace = true;
+        } else if (std.mem.eql(u8, arg, "--deadline-ms")) {
+            try parseLocalDeadline(args, &deadline_ms);
         } else {
             cli.fatal("unknown snapshot argument: {s}", .{arg});
         }
@@ -594,11 +603,13 @@ fn parseSnapshotOptions(args: *std.process.Args.Iterator) SnapshotOptions {
     return .{
         .out_path = out_path orelse cli.fatal("--out is required", .{}),
         .replace = replace,
+        .deadline_ms = deadline_ms,
     };
 }
 
-fn snapshotStableAflite(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool) !void {
-    const report = try copyStableAfliteToPath(file_key, allocator, io, path, out_path, replace);
+fn snapshotStableAflite(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, path: []const u8, opts: SnapshotOptions) !void {
+    const budget = try backup_files.LocalBudget.init(io, opts.deadline_ms);
+    const report = try copyStableAfliteWithKeys(allocator, io, path, opts.out_path, opts.replace, .{ .existing_file_provider = file_key }, &budget);
     const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
     defer allocator.free(json);
     writeJsonLine(io, json);
@@ -612,7 +623,12 @@ fn rotateFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, a
     var out_path: ?[]const u8 = null;
     var keyring_path: ?[]const u8 = null;
     var cipher: ?antfly.lite.native.FileCipherSuite = null;
+    var deadline_ms: ?u64 = null;
     while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--deadline-ms")) {
+            try parseLocalDeadline(args, &deadline_ms);
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--cipher")) {
             if (mode == .rewrap) return error.InvalidArguments;
             if (cipher != null) return error.DuplicateArgument;
@@ -629,22 +645,20 @@ fn rotateFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, a
         field.* = try nextRequiredArg(args);
     }
     var ring = Keyring{ .alloc = allocator, .io = io, .path = keyring_path orelse return error.MissingArgument };
+    const budget = try backup_files.LocalBudget.init(io, deadline_ms);
     const report = try copyStableAfliteWithKeys(allocator, io, path, out_path orelse return error.MissingArgument, false, .{
         .existing_file_provider = file_key,
         .rotation = .{ .mode = mode, .provider = ring.provider(), .cipher = cipher },
-    });
+    }, &budget);
     const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
     defer allocator.free(json);
     writeJsonLine(io, json);
 }
 
-fn copyStableAfliteToPath(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool) !antfly.lite.backend.StableSnapshotReport {
-    return copyStableAfliteWithKeys(allocator, io, path, out_path, replace, .{ .existing_file_provider = file_key });
-}
-
-fn copyStableAfliteWithKeys(allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool, keys: antfly.lite.native.SnapshotKeyOptions) !antfly.lite.backend.StableSnapshotReport {
+fn copyStableAfliteWithKeys(allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool, keys: antfly.lite.native.SnapshotKeyOptions, budget: *const backup_files.LocalBudget) !antfly.lite.backend.StableSnapshotReport {
     try requireAflitePath(path);
     try requireAflitePath(out_path);
+    try budget.check();
     if (std.mem.eql(u8, path, out_path) or try pathsReferToSameExistingFile(allocator, io, path, out_path)) {
         std.debug.print("error: source and output snapshot paths must be different: {s}\n", .{path});
         return error.InvalidArguments;
@@ -654,9 +668,13 @@ fn copyStableAfliteWithKeys(allocator: Allocator, io: std.Io, path: []const u8, 
         cli.fatal("output snapshot already exists; pass --replace to overwrite: {s}", .{out_path});
     }
 
+    try budget.check();
     var backend = try antfly.lite.backend.Handle.open(allocator, path, .{ .read_only = true, .file_key_provider = keys.existing_file_provider });
     defer backend.deinit();
-    return backend.copyStableSnapshotWithKeys(out_path, replace, keys);
+    const cancel: maintenance.CancelToken = .{ .parent = budget.token() };
+    // The native copy makes the last check before its atomic publication.
+    // Never turn an already published snapshot into a retryable timeout.
+    return backend.copyStableSnapshotWithLimits(out_path, replace, keys, std.math.maxInt(u64), &cancel);
 }
 
 pub fn restore(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
@@ -666,14 +684,16 @@ pub fn restore(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterato
 fn restoreWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const source_path = args.next() orelse cli.fatal("backup path is required", .{});
     const options = try parseArchiveOptions(args, .restore);
-    try restoreFromSourceFile(.{ .file_key = file_key, .archive_keyring = options.keyring, .cipher = options.cipher, .source_sha256 = options.source_sha256 }, allocator, io, source_path, options.path, options.replace);
+    const protection = try options.restoreProtection(io, file_key, source_path);
+    try restoreFromSourceFile(protection, allocator, io, source_path, options.path, options.replace);
 }
 
 fn importBackup(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const options = try parseArchiveOptions(args, .import);
-    importFromSourceFile(.{ .file_key = file_key, .archive_keyring = options.keyring, .cipher = options.cipher, .source_sha256 = options.source_sha256 }, allocator, io, options.path, path, options.replace) catch |err| switch (err) {
+    const protection = try options.restoreProtection(io, file_key, options.path);
+    importFromSourceFile(protection, allocator, io, options.path, path, options.replace) catch |err| switch (err) {
         error.AfliteImportRequiresReplace => cli.fatal("importing a .aflite snapshot over an existing target requires --replace", .{}),
         error.LiteImportTargetNotEmpty => cli.fatal("target database is not empty; pass --replace to replace it: {s}", .{path}),
         else => return err,
@@ -685,6 +705,7 @@ const RestoreProtection = struct {
     file_key: ?FileKeyProvider = null,
     archive_keyring: ?[]const u8 = null,
     cipher: ?antfly.lite.native.FileCipherSuite = null,
+    budget: ?backup_files.LocalBudget = null,
 };
 
 fn importFromSourceFile(
@@ -778,18 +799,21 @@ fn publishRestoreFromSourceFileLocked(
     out_path: []const u8,
 ) !void {
     if (protection.cipher != null and protection.file_key == null) return error.LiteFileKeyRequired;
-    try io.checkCancel();
+    const budget = protection.budget orelse try backup_files.LocalBudget.init(io, null);
+    try budget.check();
     var target_key = try antfly.lite.native.replacementGenerationKey(allocator, io, out_path, protection.file_key);
     defer if (target_key) |*key| key.deinit(allocator);
     if (protection.archive_keyring == null and std.mem.endsWith(u8, source_path, ".aflite")) {
         if (protection.cipher != null or protection.source_sha256 != null) return error.InvalidArguments;
         const json = try restoreResultJsonAlloc(allocator, "snapshot", "aflite", out_path);
         defer allocator.free(json);
+        try budget.check();
         const staged = try lite_restore_staging.PrivateRestoreFile.create(allocator, io, out_path);
         defer staged.deinit(allocator, io);
-        const report = try copyStableAfliteToPath(protection.file_key, allocator, io, source_path, staged.path, false);
+        const report = try copyStableAfliteWithKeys(allocator, io, source_path, staged.path, false, .{ .existing_file_provider = protection.file_key }, &budget);
+        try budget.check();
         try verifyClosedRestore(allocator, io, staged.path, protection.file_key, report.checkpoint_sequence, null);
-        try io.checkCancel();
+        try budget.check();
         try renameFilePath(io, staged.path, out_path);
         try confirmRestorePublicationDurability(io, out_path);
 
@@ -1389,6 +1413,16 @@ const ArchiveOptions = struct {
     keyring: ?[]const u8,
     replace: bool,
     cipher: ?antfly.lite.native.FileCipherSuite = null,
+    deadline_ms: ?u64 = null,
+
+    fn restoreProtection(self: ArchiveOptions, io: std.Io, file_key: ?FileKeyProvider, source: []const u8) !RestoreProtection {
+        // Only a native snapshot currently propagates this deadline through
+        // every copy chunk. Never silently accept it for portable imports.
+        if (self.deadline_ms != null and (self.keyring != null or !std.mem.endsWith(u8, source, ".aflite"))) return error.InvalidArguments;
+        const budget = try backup_files.LocalBudget.init(io, self.deadline_ms);
+        try budget.check();
+        return .{ .file_key = file_key, .archive_keyring = self.keyring, .cipher = self.cipher, .source_sha256 = self.source_sha256, .budget = budget };
+    }
 };
 
 fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backup, restore, import }) !ArchiveOptions {
@@ -1399,7 +1433,12 @@ fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backu
     var replace = false;
     var cipher: ?antfly.lite.native.FileCipherSuite = null;
     var source_sha256: ?[32]u8 = null;
+    var deadline_ms: ?u64 = null;
     while (args.next()) |arg| {
+        if (operation != .backup and std.mem.eql(u8, arg, "--deadline-ms")) {
+            try parseLocalDeadline(args, &deadline_ms);
+            continue;
+        }
         if (operation != .backup and std.mem.eql(u8, arg, "--source-sha256")) {
             if (source_sha256 != null) return error.DuplicateArgument;
             source_sha256 = try backup_files.parseSourceSha256(try nextRequiredArg(args));
@@ -1427,7 +1466,7 @@ fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backu
         if (field.* != null) return error.DuplicateArgument;
         field.* = args.next() orelse return error.MissingArgument;
     }
-    return .{ .path = path orelse return error.MissingArgument, .keyring = keyring, .replace = replace, .cipher = cipher, .source_sha256 = source_sha256 };
+    return .{ .path = path orelse return error.MissingArgument, .keyring = keyring, .replace = replace, .cipher = cipher, .source_sha256 = source_sha256, .deadline_ms = deadline_ms };
 }
 
 fn parseNameFlag(args: *std.process.Args.Iterator, flag_name: []const u8) []const u8 {
@@ -1620,13 +1659,14 @@ fn printUsage(argv0: []const u8) void {
         \\  run-until-idle <db.aflite>
         \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE] [--cipher SUITE]
         \\  export <db.aflite> --out backup.afb
-        \\  snapshot <db.aflite> --out copy.aflite [--replace]
-        \\  encrypt <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm]
-        \\  rewrap <db.aflite> --out <new.aflite> --new-keyring FILE
-        \\  rekey <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm]
+        \\  snapshot <db.aflite> --out copy.aflite [--replace] [--deadline-ms N]
+        \\  encrypt <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm] [--deadline-ms N]
+        \\  rewrap <db.aflite> --out <new.aflite> --new-keyring FILE [--deadline-ms N]
+        \\  rekey <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm] [--deadline-ms N]
         \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--cipher SUITE] [--source-sha256 HEX] [--replace]
-        \\  restore <source.aflite> --out <db.aflite> [--replace] (stable snapshot copy)
-        \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--cipher SUITE] [--source-sha256 HEX] [--replace]
+        \\  restore <source.aflite> --out <db.aflite> [--replace] [--deadline-ms N]
+        \\  import <db.aflite> --from <backup.afb|backup.afe> [--keyring FILE] [--cipher SUITE] [--source-sha256 HEX] [--replace]
+        \\  import <db.aflite> --from <source.aflite> [--replace] [--deadline-ms N]
         \\  promote <db.aflite> --target <url> --table <name> --connection <reader> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--staging-dir DIR] [--no-wait] [--wait-timeout <seconds>]
         \\  check <db.aflite>
         \\  compact <db.aflite>
@@ -2272,19 +2312,48 @@ test "lite restore publishes staged aflite from aflite source" {
 
     const before = try std.Io.Dir.cwd().statFile(io, src_path, .{});
     const CancelBeforeRename = struct {
-        threadlocal var checkpoints: usize = 0;
+        threadlocal var root: std.Io.Dir = undefined;
+        fn ready() !bool {
+            const dir = try root.openDir(std.testing.io, ".", .{ .iterate = true });
+            defer dir.close(std.testing.io);
+            var entries = dir.iterate();
+            while (try entries.next(std.testing.io)) |entry| {
+                if (!std.mem.startsWith(u8, entry.name, ".antfly-lite-restore-")) continue;
+                const stage = try dir.openDir(std.testing.io, entry.name, .{});
+                defer stage.close(std.testing.io);
+                stage.access(std.testing.io, "restore.aflite", .{}) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                return true;
+            }
+            return false;
+        }
         fn stop(_: ?*anyopaque) std.Io.Cancelable!void {
-            checkpoints += 1;
-            if (checkpoints == 3) return error.Canceled;
+            if (ready() catch false) return error.Canceled;
+        }
+        fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .awake) return clock.now(std.testing.io);
+            return .{ .nanoseconds = if (ready() catch false) std.time.ns_per_ms else 0 };
         }
     };
-    CancelBeforeRename.checkpoints = 0;
+    CancelBeforeRename.root = tmp.dir;
     var vtable = io.vtable.*;
     vtable.checkCancel = CancelBeforeRename.stop;
     var cancelled = io;
     cancelled.vtable = &vtable;
     try std.testing.expectError(error.Canceled, restoreFromSourceFile(.{}, allocator, cancelled, src_path, dst_path, false));
     try std.testing.expect(!pathExists(io, dst_path));
+    try std.testing.expect(!try CancelBeforeRename.ready());
+    try backup_files.verifySourcePath(io, src_path, before);
+
+    vtable = io.vtable.*;
+    vtable.now = CancelBeforeRename.now;
+    const opts: ArchiveOptions = .{ .path = dst_path, .keyring = null, .replace = false, .deadline_ms = 1 };
+    const bounded = try opts.restoreProtection(cancelled, null, src_path);
+    try std.testing.expectError(error.DeadlineExceeded, restoreFromSourceFile(bounded, allocator, cancelled, src_path, dst_path, false));
+    try std.testing.expect(!pathExists(io, dst_path));
+    try std.testing.expect(!try CancelBeforeRename.ready());
     try backup_files.verifySourcePath(io, src_path, before);
 
     try restoreFromSourceFile(.{}, allocator, io, src_path, dst_path, false);
@@ -2699,7 +2768,7 @@ test "lite snapshot rejects same existing aflite through different path spelling
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.InvalidArguments, copyStableAfliteToPath(null, allocator, io, src_path, alias_path, true));
+    try std.testing.expectError(error.InvalidArguments, snapshotStableAflite(null, allocator, io, src_path, .{ .out_path = alias_path, .replace = true }));
 
     var reopened = try LiteDb.open(allocator, src_path, .query_readonly);
     defer reopened.close();
@@ -3080,6 +3149,83 @@ test "lite compact drains text merges before vacuuming aflite file" {
     }
 }
 
+test "lite snapshot deadline options reject duplicates and unsupported portable imports" {
+    const duplicate = [_][*:0]const u8{ "--out", "result.aflite", "--deadline-ms", "5", "--deadline-ms", "10" };
+    var args = std.process.Args.Iterator.init(.{ .vector = &duplicate });
+    try std.testing.expectError(error.DuplicateArgument, parseSnapshotOptions(&args));
+    const rotate = [_][*:0]const u8{ "missing.aflite", "--deadline-ms", "0" };
+    var rotate_args = std.process.Args.Iterator.init(.{ .vector = &rotate });
+    try std.testing.expectError(error.InvalidArguments, rotateFileKey(null, std.testing.allocator, std.testing.io, &rotate_args, .encrypt));
+    const portable = [_][*:0]const u8{ "--from", "source.afb", "--deadline-ms", "10" };
+    var import_args = std.process.Args.Iterator.init(.{ .vector = &portable });
+    const opts = try parseArchiveOptions(&import_args, .import);
+    try std.testing.expectError(error.InvalidArguments, opts.restoreProtection(std.testing.io, null, opts.path));
+}
+
+test "lite snapshot command stops a partial copy on cancellation or deadline before replacing the destination" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const source = try std.fmt.allocPrintSentinel(a, "{s}/source.aflite", .{root}, 0);
+    defer a.free(source);
+    const target = try std.fmt.allocPrintSentinel(a, "{s}/copy.aflite", .{root}, 0);
+    defer a.free(target);
+    {
+        var file = try antfly.lite.native.NativeFile.createWithIo(a, io, source, .{});
+        defer file.close();
+        const payload = try a.alloc(u8, 2 * 1024 * 1024);
+        defer a.free(payload);
+        @memset(payload, 'x');
+        try file.putDocument("large", payload);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "copy.aflite", .data = "existing destination" });
+    const original = try tmp.dir.statFile(io, "copy.aflite", .{});
+    const source_size = (try tmp.dir.statFile(io, "source.aflite", .{})).size;
+    const Probe = struct {
+        threadlocal var dir: std.Io.Dir = undefined;
+        threadlocal var copied: u64 = 0;
+        fn pendingSize() !?u64 {
+            const listing = try dir.openDir(std.testing.io, ".", .{ .iterate = true });
+            defer listing.close(std.testing.io);
+            var entries = listing.iterate();
+            while (try entries.next(std.testing.io)) |entry| {
+                if (std.mem.startsWith(u8, entry.name, "copy.aflite.tmp-aflite-snapshot-"))
+                    return (try listing.statFile(std.testing.io, entry.name, .{})).size;
+            }
+            return null;
+        }
+        fn inProgress() bool {
+            copied = (pendingSize() catch return false) orelse return false;
+            return copied != 0;
+        }
+        fn stop(_: ?*anyopaque) std.Io.Cancelable!void {
+            if (inProgress()) return error.Canceled;
+        }
+        fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .awake) return clock.now(std.testing.io);
+            return .{ .nanoseconds = if (inProgress()) std.time.ns_per_ms else 0 };
+        }
+    };
+    Probe.dir = tmp.dir;
+    for ([_]bool{ false, true }) |deadline| {
+        Probe.copied = 0;
+        var controlled = io;
+        var vtable = io.vtable.*;
+        if (deadline) vtable.now = Probe.now else vtable.checkCancel = Probe.stop;
+        controlled.vtable = &vtable;
+        const argv = [_][*:0]const u8{ source.ptr, "--out", target.ptr, "--replace", "--deadline-ms", "1" };
+        const count: usize = if (deadline) argv.len else 4;
+        var args = std.process.Args.Iterator.init(.{ .vector = argv[0..count] });
+        try std.testing.expectError(if (deadline) error.DeadlineExceeded else error.Canceled, snapshot(null, a, controlled, &args));
+        try std.testing.expect(Probe.copied > 0 and Probe.copied < source_size);
+        try std.testing.expect(try Probe.pendingSize() == null);
+        try backup_files.verifySourcePath(io, target, original);
+    }
+}
+
 test "lite snapshot copies stable aflite prefix without source tail" {
     const allocator = std.testing.allocator;
 
@@ -3124,7 +3270,7 @@ test "lite snapshot copies stable aflite prefix without source tail" {
     try std.testing.expect(!source_report.valid);
     try std.testing.expectEqualStrings("tail_bytes", source_report.issue.?);
 
-    try snapshotStableAflite(null, allocator, io, src_path, snapshot_path, false);
+    try snapshotStableAflite(null, allocator, io, src_path, .{ .out_path = snapshot_path });
 
     const snapshot_report = try antfly.lite.backend.checkFile(allocator, snapshot_path);
     try std.testing.expect(snapshot_report.valid);
