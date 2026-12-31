@@ -16801,6 +16801,7 @@ test "relational index publication native restart observation is read only and i
     const membership_key = try ApplyStore.reportMembershipKey(scratch, group, active);
     const fragment_key = try pending.key(scratch, group, "fragment", 0);
     var observed: standalone_native_owner.RestartObservation = undefined;
+    var original: index_publication.NativeSigningView = undefined;
     {
         var store = try ApplyStore.init(a, .{ .root_dir = path });
         defer store.deinit();
@@ -16830,6 +16831,15 @@ test "relational index publication native restart observation is read only and i
             try txn.put(fragment_key, "preserve-incomplete-upload");
             try txn.put("unrelated:user:row", "preserve-user-data");
             try txn.commit();
+        }
+        // The enrolled live reporter remains authoritative until restart
+        // commits. A read-only observation cannot admit its successor.
+        {
+            var read = try store.store.beginReadTxn();
+            defer read.abort();
+            original = (try store.nativeIndexSigningViewTxn(&read, group, request.identity.metadata_incarnation)) orelse return error.MissingOriginalNativeReporter;
+            try std.testing.expectEqualDeep(request.identity, original.identity);
+            try std.testing.expectEqual(request.expected_reporter_incarnation.?, original.reporter_incarnation);
         }
         const revision = try store.standaloneRevisionState();
         observed = try store.observeStandaloneNativeReporter(group, request);
@@ -16893,7 +16903,7 @@ test "relational index publication native restart observation is read only and i
     try std.testing.expectEqualStrings("not-a-report-directory", try read.get(membership_key));
     try std.testing.expectEqualStrings("preserve-incomplete-upload", try read.get(fragment_key));
     try std.testing.expectEqualStrings("preserve-user-data", try read.get("unrelated:user:row"));
-    try std.testing.expect(try reopened.nativeIndexSigningViewTxn(&read, group, request.identity.metadata_incarnation) == null);
+    try std.testing.expectEqualDeep(@as(?index_publication.NativeSigningView, original), try reopened.nativeIndexSigningViewTxn(&read, group, request.identity.metadata_incarnation));
 }
 
 test "native initial support finalization requires current bound root and durable owner progress" {
