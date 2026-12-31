@@ -7884,6 +7884,19 @@ fn kReadsGgufBlocks(storage: *const QuantizedStorage) bool {
         (storage.tensor_type.eql(.{ .known = .Q4_K }) or storage.tensor_type.eql(.{ .known = .Q5_K }) or storage.tensor_type.eql(.{ .known = .Q6_K }));
 }
 
+/// ARM Q8_0 builds no prepared copies either: its projections read the GGUF
+/// blocks (the raw routes of `linearQ8_0QuantizedInputRange` and its grouped
+/// forms), so the mapped checkpoint is the one copy, with nothing to prepare
+/// in a request.
+fn q8_0ReadsGgufBlocks(storage: *const QuantizedStorage) bool {
+    if (builtin.is_test and q4k_prepared_copies_for_test) return false;
+    return builtin.cpu.arch == .aarch64 and storage.packed_expert == null and storage.tensor_type.eql(.{ .known = .Q8_0 });
+}
+
+fn readsGgufBlocks(storage: *const QuantizedStorage) bool {
+    return kReadsGgufBlocks(storage) or q8_0ReadsGgufBlocks(storage);
+}
+
 /// Tests of the prepared Q4_K/Q5_K/Q6_K programs (still the x86 route) build and
 /// dispatch the prepared copies on ARM too.
 var q4k_prepared_copies_for_test = false;
@@ -7902,7 +7915,7 @@ fn preparedKBlockAdditionalBytes(storage: *const QuantizedStorage) usize {
         .known => |value| value,
         else => return 0,
     };
-    if (kReadsGgufBlocks(storage)) return 0;
+    if (readsGgufBlocks(storage)) return 0;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return 0;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return 0;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return 0;
@@ -14996,8 +15009,8 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
     }
     // Q4_0 builds no prepared copy: it reads the GGUF blocks (`Q4_0Raw`);
     // nor does
-    // ARM Q4_K, Q5_K and Q6_K (`kReadsGgufBlocks`).
-    if (kReadsGgufBlocks(storage)) return;
+    // ARM Q4_K, Q5_K, Q6_K and Q8_0 (`readsGgufBlocks`).
+    if (readsGgufBlocks(storage)) return;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return;
@@ -15065,7 +15078,7 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
 }
 
 fn nativePreparedStorageComplete(storage: *const QuantizedStorage, known: gguf_tensor_types.KnownTensorType) bool {
-    if (kReadsGgufBlocks(storage)) return true;
+    if (readsGgufBlocks(storage)) return true;
     if (known == .Q8_K) {
         if (storage.preparedBytes(.panel4) == null) return preparedKBlockAdditionalBytes(storage) == 0;
         if (q8KPanel8DirectEnabled() and storage.shape.len == 2 and storage.shape[0] > 0 and storage.shape[1] > 0 and @rem(storage.shape[1], 256) == 0) {
