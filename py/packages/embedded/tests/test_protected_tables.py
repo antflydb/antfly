@@ -21,6 +21,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -1426,6 +1427,61 @@ def test_document_decryption_redacts_independently_protected_siblings(require_na
                     assert table.get_versioned(token, "row", decrypt=True) == (wanted, version)
 
 
+def _protected_projection_cases(rows):
+    """Compare each composed plan with the same public and private values in SQLite."""
+    from contextlib import closing
+
+    base = "SELECT _id,visits,notes FROM reports"
+    sources = [
+        base,
+        base + " WHERE visits >= 2",
+        base + " WHERE visits >= 2 ORDER BY _id DESC LIMIT 2",
+        "SELECT DISTINCT _id,visits,notes FROM reports",
+        base + " UNION ALL " + base + " WHERE visits=1",
+        *(base + f" {op} " + base + " WHERE visits=2" for op in ("UNION", "INTERSECT", "EXCEPT")),
+        f"WITH s AS ({base}) SELECT _id,visits,notes FROM s WHERE visits>1",
+        "SELECT p._id,p.visits,p.notes FROM reports p JOIN reports q ON p._id=q._id WHERE q.visits>1",
+        "SELECT p._id,p.visits,p.notes FROM reports p JOIN reports q ON p.notes=q.notes WHERE p._id!=q._id",
+        base + " WHERE _id IN (SELECT _id FROM reports WHERE visits=2)",
+        base + " WHERE notes IN (SELECT notes FROM reports WHERE visits=2)",
+        base + " p WHERE EXISTS (SELECT 1 FROM reports q WHERE p.notes=q.notes AND p._id!=q._id)",
+        "SELECT _id,MAX(visits) AS visits,notes FROM reports GROUP BY _id,notes",
+        "SELECT _id,visits,notes FROM (SELECT _id,visits,notes,"
+        "ROW_NUMBER() OVER (PARTITION BY notes ORDER BY _id) AS n FROM reports) d WHERE n=1",
+    ]
+    consumers = [
+        "SELECT octet_length(d.notes) FROM ({}) d ORDER BY d._id",
+        "SELECT d._id FROM ({}) d WHERE octet_length(d.notes)=2 ORDER BY d._id",
+        "SELECT count(d.notes) FROM ({}) d",
+        "SELECT count(DISTINCT d.notes) FROM ({}) d",
+        "SELECT count(*) FROM (SELECT DISTINCT d.notes FROM ({}) d) p",
+        "SELECT count(*) FROM ({}) d GROUP BY d.notes ORDER BY count(*)",
+        "SELECT d._id,COUNT(*) OVER (PARTITION BY d.notes) FROM ({}) d ORDER BY d._id",
+        "SELECT d._id FROM ({}) d JOIN reports q ON d.notes=q.notes ORDER BY d._id",
+        "SELECT d._id FROM ({}) d WHERE d.notes IN (SELECT notes FROM reports WHERE visits=2) ORDER BY d._id",
+        "SELECT a._id FROM reports a WHERE a.notes IN (SELECT d.notes FROM ({}) d) ORDER BY a._id",
+        "SELECT a._id FROM reports a WHERE EXISTS (SELECT 1 FROM ({}) d WHERE a.notes=d.notes) ORDER BY a._id",
+        "SELECT d._id FROM ({}) d WHERE EXISTS (SELECT 1 FROM reports a WHERE a.notes=d.notes) ORDER BY d._id",
+        "SELECT d._id,(SELECT count(*) FROM reports a WHERE a.notes=d.notes) FROM ({}) d ORDER BY d._id",
+        "WITH x AS MATERIALIZED ({}) SELECT x._id FROM x JOIN reports a ON a.notes=x.notes ORDER BY x._id",
+        "SELECT _id FROM ({}) d WHERE CASE WHEN octet_length(notes)>2 THEN visits ELSE 0 END >0 ORDER BY _id",
+        "SELECT COUNT(*) FILTER (WHERE octet_length(d.notes)>2) FROM ({}) d",
+        "SELECT EXISTS(SELECT 1 FROM ({}) d GROUP BY d.notes HAVING COUNT(*)>1)",
+        "SELECT count(*) FROM ({}) d ORDER BY count(d.notes)",
+    ]
+    with closing(sqlite3.connect(":memory:")) as reference:
+        reference.create_function("octet_length", 1, len)
+        reference.execute("CREATE TABLE reports(_id TEXT PRIMARY KEY, visits INTEGER, notes BLOB)")
+        reference.executemany("INSERT INTO reports VALUES (?,?,?)", rows)
+        for source in sources:
+            for consumer in consumers:
+                sql = consumer.format(source)
+                # The protected-table wire format preserves booleans and
+                # returns integers as decimal strings. SQLite uses 0/1 for EXISTS.
+                convert = bool if consumer.startswith("SELECT EXISTS(") else str
+                yield sql, [[convert(value) for value in row] for row in reference.execute(sql)]
+
+
 def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
     """An ordered selection remains ordered through late, private projections."""
     from test_file_encryption import write_ring
@@ -1450,7 +1506,8 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
         write = _proof(secret, policy, [writer], "write", relational=True)
-        for key, visits, notes in (("a", 2, b"xx"), ("b", 3, b"xx"), ("c", 2, b"xxx"), ("d", 1, b"zz")):
+        rows = [("a", 2, b"xx"), ("b", 3, b"xx"), ("c", 2, b"xxx"), ("d", 1, b"zz")]
+        for key, visits, notes in rows:
             table.put(write, key, {"visits": visits}, private_bytes=notes)
 
         read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
@@ -1478,6 +1535,7 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
                 [],
             ),
         ]
+        cases.extend(_protected_projection_cases(rows))
         for sql, expected in cases:
             assert table.select(read, sql, decrypt=True)["rows"] == expected, sql
 
@@ -1490,6 +1548,8 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
                 table.select(read, sql, decrypt=True)
             with pytest.raises(af.errors.InvalidArgumentError):
                 table.select(public, sql)
+            with pytest.raises(af.errors.InvalidArgumentError, match="Forbidden"):
+                table.select(public, sql, decrypt=True)
 
 
 def test_protected_sql_sparse_and_public_ranking_across_native_batches(require_native, tmp_path):
