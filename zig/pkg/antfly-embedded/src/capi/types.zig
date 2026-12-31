@@ -467,6 +467,8 @@ fn classifyError(err: anyerror) ErrorCode {
         error.SqlWorkingMemoryLimitExceeded,
         error.RelationalRowResultTooLarge,
         error.SqlArraySubscriptError,
+        error.SqlCardinalityViolation,
+        error.SqlDivisionByZero,
         error.SqlInvalidTextRepresentation,
         error.RelationalExpressionOverflow,
         error.RelationalExpressionDivisionByZero,
@@ -674,8 +676,10 @@ test "run until idle no-progress error maps to a dedicated stalled ABI code, not
 }
 
 test "managed SQL parameter and capability errors keep their public ABI classes" {
-    inline for (.{ error.InvalidSqlSyntax, error.InvalidSqlParameters, error.SqlTypeMismatch }) |err|
+    inline for (.{ error.InvalidSqlSyntax, error.InvalidSqlParameters, error.SqlTypeMismatch, error.SqlCardinalityViolation, error.SqlDivisionByZero }) |err| {
         try std.testing.expectEqual(ErrorCode.invalid_argument, mapError(err));
+        try std.testing.expectEqualStrings(@errorName(err), std.mem.span(lastErrorDetail()));
+    }
     inline for (.{ error.UnsupportedSqlExecution, error.UnsupportedSqlShape }) |err|
         try std.testing.expectEqual(ErrorCode.unsupported, mapError(err));
 }
