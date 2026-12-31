@@ -72872,9 +72872,8 @@ pub const DB = struct {
         if (reader.revision > sequence or reader.target != sequence or (reader.revision < sequence and reader.publication == null)) return error.IndexRebuilding;
     }
 
-    /// A retained ANN reader can hydrate an explicit embedding from its
-    /// own primary cut. Wildcards, unrelated producers and artifact members
-    /// need additional authority and are not ordinary primary fields.
+    /// Check the complete field mask and the recorded grant before pinning.
+    /// A producer's name need not be its consuming index's name.
     fn namedVectorProjection(req: types.SearchRequest) !bool {
         if (!req.include_stored) return false;
         const special = db_query_projection.buildSearchFieldSelectionPlan(req).special;
@@ -72889,12 +72888,37 @@ pub const DB = struct {
                 const prefix = "_embeddings.";
                 if (name.len == 0 or !std.mem.startsWith(u8, field, prefix) or field.len != prefix.len + name.len)
                     return error.UnsupportedQueryRequest;
-                for (req.dense_queries) |list| {
-                    if (std.mem.eql(u8, list.index_name, name)) break;
-                } else return error.UnsupportedQueryRequest;
             } else if (!RelationalProjectionPlan.supports(&.{field}, false)) return error.UnsupportedQueryRequest;
         }
         return true;
+    }
+
+    /// Resolve only against the readers retained for this statement. The
+    /// index name is the producer for external vectors. A sources-based
+    /// posting instead carries the exact name of its document embedding.
+    fn requirePinnedEmbeddingProjection(req: types.SearchRequest, pins: []const VectorPin) !void {
+        for (pins) |*pin| {
+            const entry = pin.entry;
+            if (entry.memberBacked()) return error.UnsupportedQueryRequest;
+            if (entry.external) {
+                if (entry.embedding_names.len != 0 or !std.mem.eql(u8, entry.embedding_name orelse entry.config.name, entry.config.name))
+                    return error.UnsupportedQueryRequest;
+            } else if (entry.embedding_names.len != 1 or pins.len != 1 or req.dense_queries.len != 1 or
+                req.sparse_queries.len != 0 or req.sparse != null) return error.UnsupportedQueryRequest;
+        }
+        const special = db_query_projection.buildSearchFieldSelectionPlan(req).special;
+        for (req.fields) |field| {
+            const name = db_query_projection.projectedProducer(special, field) orelse continue;
+            var matched = false;
+            for (pins) |*pin| {
+                const entry = pin.entry;
+                const producer = if (entry.external) entry.config.name else entry.embedding_names[0];
+                if (!std.mem.eql(u8, name, producer)) continue;
+                if (matched) return error.UnsupportedQueryRequest;
+                matched = true;
+            }
+            if (!matched) return error.UnsupportedQueryRequest;
+        }
     }
 
     fn requireRankedProjection(req: types.SearchRequest, fields: []const []const u8) !void {
@@ -73254,8 +73278,7 @@ pub const DB = struct {
             }
             try self.requireRankedAudience(req, &input.reader, input.pins, if (sparse_pin != null) .sparse else .scored);
             if (named_vectors) {
-                for (input.pins) |*pin| if (!pin.entry.external or !supportsParentVectorPin(pin.entry))
-                    return error.UnsupportedQueryRequest;
+                try requirePinnedEmbeddingProjection(req, input.pins);
                 // An ordinary full primary row omits the selected sidecars.
                 // Project here while the authenticated transaction is alive.
                 input.reader.request.defer_stored_projection = false;
@@ -215525,7 +215548,26 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     var plain = req;
     plain.dense_queries = &.{.{ .name = "public_vectors", .index_name = "public_vectors", .query = .{ .vector = vector, .k = 5 } }};
     plain.recorded_context_audience = .{ .artifacts = &.{"public_dense"}, .allowed_source_ids = &.{"t:1"} };
-    var document = try Capture.open(&db, plain);
+    var projected = plain;
+    projected.fields = &.{ "body", "_embeddings.public_dense" };
+    projected.include_all_fields = false;
+    projected.defer_stored_projection = true;
+    var wrong_grant = projected;
+    wrong_grant.recorded_context_audience = audience;
+    try t.expectError(error.Forbidden, Capture.open(&db, wrong_grant));
+    var wrong_name = projected;
+    wrong_name.fields = &.{"_embeddings.public_vectors"};
+    wrong_name.recorded_context_audience = .{ .artifacts = &.{ "public_dense", "public_vectors" }, .allowed_source_ids = &.{"t:1"} };
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, wrong_name));
+    var chunk_projection = named;
+    chunk_projection.include_all_fields = false;
+    chunk_projection.fields = &.{"_embeddings.dense_chunks"};
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, chunk_projection));
+    var ambiguous_projection = projected;
+    ambiguous_projection.dense_queries = &.{ plain.dense_queries[0], named.dense_queries[0] };
+    ambiguous_projection.recorded_context_audience = .{ .artifacts = &.{ "dense_chunks", "public_dense" }, .allowed_source_ids = &.{"t:1"} };
+    try t.expectError(error.UnsupportedQueryRequest, Capture.open(&db, ambiguous_projection));
+    var document = try Capture.open(&db, projected);
     defer document.deinit();
     // A graph traversal can rank a filtered embedding list before it
     // expands the edge projection. The predicate is on the parent, while
@@ -215548,7 +215590,7 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     defer a.free(key);
     try db.core.store.delete(key);
     {
-        var fresh = try Capture.open(&db, plain);
+        var fresh = try Capture.open(&db, projected);
         defer fresh.deinit();
         var missing = try fresh.searchShard(a, &.{});
         defer missing.result.deinit();
@@ -215570,7 +215612,15 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     try t.expectEqual(1, page.result.hits.len);
     const hit = page.result.hits[0];
     try t.expectEqualStrings("parent", hit.id);
-    try t.expect(hit.stored_data != null);
+    const stored = try std.json.parseFromSlice(struct {
+        body: []const u8,
+        _embeddings: struct { public_dense: [3]f32 },
+    }, a, hit.stored_data orelse return error.MissingProjectedFields, .{});
+    defer stored.deinit();
+    try t.expectEqualStrings("topaz", stored.value.body);
+    const expected = try dense.interface().embedDense(a, "public_dense", "topaz", 3);
+    defer a.free(expected);
+    try t.expectEqualSlices(f32, expected, &stored.value._embeddings.public_dense);
     const ref = hit.artifact_ref orelse return error.MissingArtifactRef;
     try t.expect(ref.kind == .embedding);
     try t.expectEqualStrings("public_dense", ref.name);
@@ -215596,6 +215646,8 @@ test "storage.db snapshot admission binds dense members and aggregation inputs t
     try document.validateDelivery(a);
     try TestAudiencePublication.record(&db, "public_dense", "t:2");
     try t.expectError(error.Forbidden, document.validateDelivery(a));
+    try t.expectError(error.Forbidden, document.searchShard(a, &.{}));
+    try t.expectError(error.Forbidden, Capture.open(&db, projected));
     try t.expectError(error.Forbidden, granted.validateDelivery(a));
     try t.expectError(error.Forbidden, blocked.validateDelivery(a));
     try t.expectError(error.Forbidden, Capture.open(&db, seed));

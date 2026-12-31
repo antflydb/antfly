@@ -3770,6 +3770,12 @@ def test_artifact_vector_search_requires_source_access(
         "indexes": ["public_vectors", "lexical"],
         "limit": 5,
     }
+    public_projection = {
+        "embeddings": {"public_vectors": [1.0, 0.0, 0.0]},
+        "indexes": ["public_vectors"],
+        "fields": ["body", "_embeddings.public_dense"],
+        "limit": 5,
+    }
     # Parent buckets disclose membership in the protected chunk window,
     # including when a public vector also contributes to the ranking.
     facets = {"owners": {"type": "terms", "field": "_parent_doc_key", "size": 10}}
@@ -3907,10 +3913,11 @@ def test_artifact_vector_search_requires_source_access(
         assert combined["body"] == "public owner", combined
         assert combined["_embeddings"]["public_dense"], combined
         assert "public_dense" in combined["_artifacts"], combined
-        assert api.get(path + "_embeddings.public_dense") == {
+        expected = {
             "body": "public owner",
             "_embeddings": {"public_dense": combined["_embeddings"]["public_dense"]},
         }
+        assert api.get(path + "_embeddings.public_dense") == expected
         # Seed export includes the actual per-chunk vectors.
         seed = api.get(seed_path)
         if allowed:
@@ -3935,6 +3942,16 @@ def test_artifact_vector_search_requires_source_access(
                     assert "Protected vector input" in json.dumps(result[field]), result
             if not allowed:
                 assert named == {"body": "public owner"}, named
+        return expected
+
+    def assert_named_vector(expected):
+        # The index name and the selected producer differ. Only the named
+        # whole-document projection can accompany this ranked result.
+        response = api.request_raw("POST", query_path, json=public_projection)
+        assert response.status_code == 200, response.status_code
+        (hit,) = response.json()["responses"][0]["hits"]["hits"]
+        assert hit["_id"] == "generated"
+        assert hit["_source"] == expected
 
     def assert_search_denied(*, cold=False):
         # Registration and a point lookup can both precede distributed
@@ -3971,7 +3988,7 @@ def test_artifact_vector_search_requires_source_access(
             public_ready()
         assert inference_reranker_server.requests_received > before
         before = inference_reranker_server.requests_received
-        assert_projections(allowed=False)
+        assert_named_vector(assert_projections(allowed=False))
         similar = {
             "query": {
                 "bool": {
@@ -3998,6 +4015,7 @@ def test_artifact_vector_search_requires_source_access(
             hybrid,
             hybrid_count,
             similar,
+            {**public_projection, "fields": ["body", "_embeddings.dense"]},
             *nested,
             *aggregated,
             reranked,
@@ -4021,7 +4039,7 @@ def test_artifact_vector_search_requires_source_access(
         assert statement.startswith(generated_marker)
         if isinstance(api, _EncryptedArtifactApi):
             api.markers.add(generated_marker.encode())
-        assert_projections(allowed=True)
+        public_fields = assert_projections(allowed=True)
         assert vector_ready(semantic), api.post(query_path, semantic)
         for query in sparse_queries:
             ranked_sparse = _wait_until(lambda: vector_ready(query), timeout=20)
@@ -4040,6 +4058,7 @@ def test_artifact_vector_search_requires_source_access(
                 "hits"
             ]
             assert total["hits"] == [] and total["total"]["value"] > 0, total
+        assert_named_vector(public_fields)
         for query in aggregated:
             result = api.post(query_path, query)["responses"][0]
             buckets = result["aggregations"]["owners"].get("buckets", [])
