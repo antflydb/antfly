@@ -297,6 +297,60 @@ The optimized instrumentation build 07529a784b predates the pacing and
 Lite fixes. Run a separate series on their final tree. A build on which
 an injected failure never reaches the intended event cannot prove recovery.
 
+### Optimized native main comparison
+
+The skewed 120,000-row fixture ran on a 14-core host with Zig 0.17.0.
+The control was 7c57786b03. The private integration tree 94f42dbef5
+(commit 0aecf3228d) included the admission changes, corrected hourly
+sentinel, forced Lite maintenance publication and deadline accounting on
+the same baseline. It predates the SQL admission changes. Neither binary
+contains local inference or terminal tracing. From a clean checkout of
+the candidate with its own caches, use a separate clean checkout of main.
+
+```sh
+ulimit -Sn 2048
+python3 -Bu scripts/ci/zig-statement-compare.py "$main" "$output" \
+  --native-main --layout skewed --size release --reader-period-ms 100 --release-series
+```
+
+Each run confirmed all 1,200 alternating 24- and 120-row replacements
+across 16 shards. Four shards held data. Three paced readers requested
+materialized hourly histograms. One requested exact scans. Both final
+sentinels passed for every run. Every issued request passed the version
+and bucket checks. No host activity excluded a trial. Times below are
+p99 milliseconds. Missed dispatch slots did not issue a request and
+are counted separately.
+
+| Trial | Successful reads | Missed slots | Acquire | Materialized | Exact | Full index |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Main 1 | 7,786 | 2 | 56.64 | 78.86 | 106.32 | 326.79 |
+| Candidate 1 | 7,620 | 4 | 58.14 | 78.58 | 99.79 | 324.90 |
+| Candidate 2 | 7,667 | 1 | 50.32 | 76.12 | 95.83 | 305.20 |
+| Main 2 | 7,586 | 2 | 58.53 | 73.27 | 94.89 | 306.12 |
+| Candidate 3 | 7,600 | 4 | 48.21 | 71.10 | 97.03 | 297.88 |
+| Main 3 | 7,692 | 0 | 53.73 | 74.42 | 98.75 | 304.87 |
+
+The candidate passed all four release thresholds three times in a row.
+The median trial improved acquisition by 6.32 ms, exact execution by
+1.72 ms and confirmed writes by 0.92 ms. Materialized p99 increased by
+1.70 ms. The measured rate of about 40 correct reads per second on both
+arms reflects the offered rate. Peak sampled aggregate RSS was 2,265,552
+KiB for the candidate and 2,311,600 KiB for main. Peak disk was 872,860
+and 865,796 KiB respectively. These samples do not prove reclamation.
+
+**Sustained latency remains open.** Pooling the first and last 200 writes
+of each trial per arm, median confirmed latency rose from 136.77 to
+158.18 ms on the candidate and 138.87 to 163.32 ms on main. Candidate
+writes above 250 ms rose from 13 to 36 per 600. Main rose from 8 to 44.
+The longest observed commit was 504 ms on the candidate and 472 ms on
+main. For candidate admissions over 20 ms, alignment backoff accounted
+for 54.5% of cumulative materialized admission time and 52.6% for exact
+reads. Separate index and maintenance work from alignment in a traced
+control before assigning a cause. Repeat the balanced layout, unpaced
+throughput, read-only, drain and slow-reader controls on the final tree.
+The manifest SHA-256 is
+`db036eeaed810478eb9f43337ff2963ad698a6aadfbf7ecbe307659515e8a9ed`.
+
 ### Hourly sentinel and the six rejected trials
 
 `series180a` used `--native-main --release-series --size release
@@ -503,6 +557,14 @@ with `RetainedReadNotFound`. d4e150a4ea uses separate retained handles
 to require both revocation and cancellation. On c4b6e50ac0 the table
 and scope groups passed 318 checks, and the retained join and related
 groups passed 182. These are separate Debug suites, with no skips or leaks.
+
+On 78ba28d9bd the public schema-change, graph activation, lost reply,
+concurrent statement and racing retry scenarios each passed across
+standalone, hot standby, Raft and QuePaxa. Standby promotion after a lost
+reply, independent acknowledgement tracking and promotion with an
+unacknowledged tail also passed. These results span three invocations
+of the same binary. Earlier attempts included four startup refusals for
+insufficient free disk. Repeat together with enough space before release.
 
 ## Earlier public recovery and placement checks
 

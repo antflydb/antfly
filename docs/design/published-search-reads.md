@@ -57,8 +57,8 @@ Run balanced, read-only, saturation and slow-reader controls separately.
 
 ## Current evidence
 
-**Release remains blocked.** The [#2316 merge](published-search-reads-evidence.md#verification-after-2316)
-contains changes after the optimized control build. Each row records
+**Release remains blocked.** The optimized comparison covers a private
+integration on 7c57786b03 and predates the latest SQL changes. Each row records
 what a particular build proved. Run the [release checks](#required-on-one-candidate) together
 on the same candidate before promoting it.
 
@@ -73,7 +73,7 @@ on the same candidate before promoting it.
 | [Graph discovery](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection) | c05aa09e80 rejected a valid reparent after a cycle. Both backends reproduced the forced refusal. | Require one POST and the same catalog fence and read controls on the repeated evidence read. |
 | [Follower delivery](published-search-reads-evidence.md#resolving-a-decision-during-dag-installation) | On c05aa09e80 all 16 common adapter cases passed. The extended suite passed 77 of 79 cases. | Release the prepared follower after declaring a DAG, live and after restart. Preserve the original graph, retire the commit and reject the cycle without exposing keys. |
 | [Provider checks](published-search-reads-evidence.md#sources-and-viewer-checks) | All twelve native Sources tests passed on c05aa09e80. | Run the client and server from one build and verify live permissions independently. |
-| [Measurement](published-search-reads-evidence.md#main-runs-2124-and-2125) | The earlier full profile verified 6,438 reads and 1,200 writes but missed 258 offers and overlapped compilation. | Measure main and the candidate on an idle host and account for every offer. |
+| [Measurement](published-search-reads-evidence.md#optimized-native-main-comparison) | Three consecutive candidate trials met the release limits with 22,887 correct reads, nine missed slots and 3,600 confirmed replacements. Median commit latency rose on both arms. | Attribute the increase. Repeat on the final tree with the balanced, read-only, saturation, reclamation and slow-reader controls. |
 
 See [earlier public checks](published-search-reads-evidence.md#earlier-public-recovery-and-placement-checks)
 for failover and topology results. The earlier [medium 504 and ambiguous metadata outcomes](published-search-reads-evidence.md#main-run-2127k4)
