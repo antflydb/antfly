@@ -17,6 +17,18 @@ const Table = @import("runtime_tables.zig").Table;
 const regex = @import("regex/src/unicode_data.zig");
 const nfc = @import("tokenizer/src/unicode_nfc_data.zig");
 
+// Each 4 KiB index covers one- and two-byte UTF-8 scalars. Store row + 1
+// so zero means an identity mapping.
+fn shortIndex(comptime rows: anytype) [0x800]u16 {
+    @setEvalBranchQuota(5000);
+    var index: [0x800]u16 = @splat(0);
+    for (rows, 0..) |entry, row| {
+        if (entry.cp >= index.len) break;
+        index[entry.cp] = @intCast(row + 1);
+    }
+    return index;
+}
+
 comptime {
     Table.categories.provide(&@import("regex/src/unicode.zig").categories);
     Table.properties.provide(&regex.properties);
@@ -25,6 +37,8 @@ comptime {
     Table.combining.provide(&nfc.combining);
     Table.decompositions.provide(&nfc.decompositions);
     Table.compositions.provide(&nfc.compositions);
+    Table.lowercase_index.provide(&shortIndex(&nfc.lowercase));
+    Table.decomposition_index.provide(&shortIndex(&nfc.decompositions));
     Table.lowercase.provide(&nfc.lowercase);
     @export(&@import("audio/src/aac.zig").spectral_tables, .{ .name = "antfly_aac_spectral_v1", .visibility = .hidden });
 }

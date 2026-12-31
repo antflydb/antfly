@@ -31,6 +31,8 @@ pub const Table = enum {
     decompositions,
     compositions,
     lowercase,
+    lowercase_index,
+    decomposition_index,
 
     fn count(comptime self: Table) usize {
         return switch (self) {
@@ -41,6 +43,7 @@ pub const Table = enum {
             .decompositions => 2061,
             .compositions => 941,
             .lowercase => 1460,
+            .decomposition_index, .lowercase_index => 0x800,
         };
     }
 

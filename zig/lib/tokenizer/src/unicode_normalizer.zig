@@ -303,13 +303,8 @@ fn decompose(allocator: std.mem.Allocator, cp: u21, units: *std.ArrayListUnmanag
         if (index % 28 != 0) try decompose(allocator, 0x11a7 + index % 28, units);
         return;
     }
-    var lo: usize = 0;
     const decompositions_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.decompositions.get(data.Decomposition) else &data.decompositions;
-    var hi = decompositions_table.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (decompositions_table[mid].cp < cp) lo = mid + 1 else hi = mid;
-    }
+    const lo = mappingIndex(cp, decompositions_table, .decomposition_index);
     if (lo < decompositions_table.len and decompositions_table[lo].cp == cp) {
         const entry = decompositions_table[lo];
         try decompose(allocator, entry.first, units);
@@ -673,14 +668,27 @@ fn inRanges(cp: u21, ranges: []const data.Range) bool {
     return lo < ranges.len and ranges[lo].first <= cp;
 }
 
-fn lowercaseCodepoint(cp: u21) ?[]const u21 {
+inline fn mappingIndex(cp: u21, rows: anytype, comptime index_name: @TypeOf(.enum_literal)) usize {
+    if (shared_tables and !@inComptime()) {
+        const table: root.antfly_tables.?.Table = index_name;
+        const index = table.get(u16);
+        if (cp < index.len) {
+            const row = index[cp];
+            return if (row == 0) rows.len else row - 1;
+        }
+    }
     var lo: usize = 0;
-    const lowercase_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.lowercase.get(data.Lowercase) else &data.lowercase;
-    var hi = lowercase_table.len;
+    var hi = rows.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (lowercase_table[mid].cp < cp) lo = mid + 1 else hi = mid;
+        if (rows[mid].cp < cp) lo = mid + 1 else hi = mid;
     }
+    return lo;
+}
+
+fn lowercaseCodepoint(cp: u21) ?[]const u21 {
+    const lowercase_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.lowercase.get(data.Lowercase) else &data.lowercase;
+    const lo = mappingIndex(cp, lowercase_table, .lowercase_index);
     return if (lo < lowercase_table.len and lowercase_table[lo].cp == cp) lowercase_table[lo].values else null;
 }
 
