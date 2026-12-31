@@ -87,6 +87,108 @@ def fixture():
 
 
 class RetainedPressureTest(unittest.TestCase):
+    def test_backing_validates_provenance_and_teardown(self):
+        memory = [{"completed": i, "live": 50, "directory": 3} for i in (0, 20, 40)]
+        rows = [
+            {
+                "domain": "owner",
+                "phase": phase,
+                "completed": completed,
+                "anon": 100,
+                "live": live,
+                "slab_bytes": 8 if live else 0,
+                "directory": 3 if live else 0,
+            }
+            for phase, completed, live in [
+                ("opened", 0, 50),
+                ("searched", 20, 50),
+                ("searched", 40, 50),
+                ("db_closed", 40, 9),
+                ("cache_closed", 40, 1),
+                ("closed", 40, 0),
+            ]
+        ]
+        pressure.validate_backing("owner", rows, memory, 20, 2, True)
+        for invalid in [
+            rows[:-1],
+            rows[:1] + rows[2:],
+            rows[:-1] + [rows[-1] | {"private": "forbidden"}],
+            rows[:-1] + [rows[-1] | {"slab_bytes": 1}],
+            rows[:-1] + [rows[-1] | {"live": 1}],
+            rows[:-1] + [rows[-1] | {"directory": 1}],
+            [r | {"slab_bytes": 0} for r in rows],
+            [r | {"domain": "control"} for r in rows],
+            [r | {"completed": True} for r in rows],
+            [rows[0] | {"live": 12}] + rows[1:],
+        ]:
+            with self.assertRaises(ValueError):
+                pressure.validate_backing("owner", invalid, memory, 20, 2, True)
+        with self.assertRaisesRegex(ValueError, "inconsistent backing instrumentation"):
+            comparison([fixture(), fixture() | {"domain": "owner"}])
+
+    def test_pressure_bands_respect_passes_and_fold_short_tails(self):
+        def observation(phase, position):
+            return {
+                "domain": "control",
+                "phase": phase,
+                "completed": position,
+                "anon": 100,
+                "slab_bytes": 0,
+                "live": None,
+                "directory": 0,
+            }
+
+        def measurement(position):
+            return {
+                "completed": position,
+                "charged": position,
+                "lsm": None,
+                "maps": None,
+                "hbc": None,
+                "postings": 0,
+                "directory": 0,
+                "workspace": 0,
+                "live": None,
+                "small": None,
+                "medium": None,
+                "large": None,
+                "origins": None,
+                "unclassified": None,
+            }
+
+        for n, sizes in [(9, []), (55, [55]), (68, [48, 20])]:
+            row = fixture()
+            row.update(stride=6, domain="control")
+            row["samples"] = row["samples"][:3]
+            memory = row["memory"] = []
+            backing = row["backing"] = []
+
+            memory.append(measurement(0))
+            backing.append(observation("opened", 0))
+            for i, p in enumerate(row["passes"]):
+                p["requests"] = n
+                for start in range(0, n, 6):
+                    j = min(start + 6, n)
+                    mark = i * n + j
+                    memory.append(measurement(mark))
+                    event = copy.deepcopy(row["samples"][2])
+                    event.update(phase=f"pass{i + 1}", completed=j, db_anon=mark)
+                    event["memory_io"].update(
+                        rios=mark + 2, workingset_refault_file=mark + 2
+                    )
+                    row["samples"].append(event)
+                backing.append(observation("searched", (i + 1) * n))
+            for phase in ("db_closed", "cache_closed", "closed"):
+                backing.append(observation(phase, 2 * n))
+            result = comparison([row])[0]
+            for i, p in enumerate(result["passes"]):
+                bands = p["pressure_bands"]
+                for k in ("requests", "reads", "file_refaults"):
+                    self.assertEqual([b[k] for b in bands], sizes)
+                if sizes:
+                    for k in ("charged", "anonymous_bytes"):
+                        self.assertEqual(bands[-1][k], (i + 1) * n)
+
     def test_layout_assignment_must_match_across_arms(self):
         a = fixture()
         for p in a["passes"]:

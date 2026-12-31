@@ -163,6 +163,58 @@ def validate_memory(samples, count, passes, stride, tracked):
             raise ValueError("unexpected allocation tracking")
 
 
+def validate_backing(domain, rows, memory, count, passes, tracked):
+    """Verify allocator lifetime and teardown without exposing worker output."""
+    if domain is None and rows == []:
+        return
+    if (
+        domain not in ("control", "owner", "request", "request_pages", "cache")
+        or not isinstance(rows, list)
+        or not memory
+        or (tracked and domain not in ("owner", "control"))
+    ):
+        raise ValueError("invalid backing mode")
+    total = count * passes
+    boundaries = [
+        ("opened", 0),
+        *(("searched", count * i) for i in range(1, passes + 1)),
+        ("db_closed", total),
+        ("cache_closed", total),
+        ("closed", total),
+    ]
+    if len(rows) != len(boundaries):
+        raise ValueError("incomplete backing observations")
+    checkpoints = {s["completed"]: s for s in memory}
+    fields = {"domain", "phase", "completed", "anon", "live", "directory", "slab_bytes"}
+    for row, (phase, position) in zip(rows, boundaries, strict=True):
+        if (
+            not isinstance(row, dict)
+            or row.keys() != fields
+            or row["domain"] != domain
+            or row["phase"] != phase
+            or row["completed"] != position
+            or any(
+                type(row[k]) is not int or row[k] < 0
+                for k in ("completed", "anon", "slab_bytes", "directory")
+            )
+            or (domain == "control" and row["slab_bytes"])
+            or (tracked and (type(row["live"]) is not int or row["live"] < 0))
+            or (not tracked and row["live"] is not None)
+        ):
+            raise ValueError("invalid backing observation")
+        if phase in ("opened", "searched") and (
+            position not in checkpoints
+            or row["live"] != checkpoints[position]["live"]
+            or row["directory"] != checkpoints[position]["directory"]
+        ):
+            raise ValueError("inconsistent backing observation")
+    closed = rows[-1]
+    if closed["live"] or closed["directory"] or closed["slab_bytes"]:
+        raise ValueError("unreleased storage allocations")
+    if domain != "control" and not any(s["slab_bytes"] for s in rows):
+        raise ValueError("requested slabs were inactive")
+
+
 def validate_admission(samples, memory, cache_mib):
     if type(cache_mib) is not int or not 0 <= cache_mib <= 1024:
         raise ValueError("invalid cache budget")
@@ -640,8 +692,13 @@ def measure(args):
     navigation = None
     cache_mib = int(os.environ.get("ANTFLY_BENCH_RETAINED_CACHE_MIB", "0"))
     ledger = os.environ.get("ANTFLY_BENCH_RETAINED_ALLOCATIONS") == "1"
+    domain = os.environ.get("ANTFLY_BENCH_RETAINED_DOMAIN")
+    backing = []
     monitor = (
-        ledger or cache_mib > 0 or os.environ.get("ANTFLY_BENCH_RETAINED_MEMORY") == "1"
+        domain is not None
+        or ledger
+        or cache_mib > 0
+        or os.environ.get("ANTFLY_BENCH_RETAINED_MEMORY") == "1"
     )
     sample("start", 0)
     initial_kills = oom_kills()
@@ -685,6 +742,8 @@ def measure(args):
                     admission.append(
                         json.loads(line.split("retained_admission ", 1)[1])
                     )
+                elif "retained_backing " in line:
+                    backing.append(json.loads(line.split("retained_backing ", 1)[1]))
                 elif "retained_memory " in line:
                     memory.append(json.loads(line.split("retained_memory ", 1)[1]))
                 elif "retained_open " in line:
@@ -757,6 +816,7 @@ def measure(args):
         raise ValueError("changed snapshot")
     if monitor or memory:
         validate_memory(memory, args.queries, args.passes, args.stride, ledger)
+    validate_backing(domain, backing, memory, args.queries, args.passes, ledger)
     validate_admission(admission, memory, cache_mib)
     validate_navigation(navigation, cache_mib, admission)
     requested = os.environ.get("ANTFLY_EXPERIMENT_SST_NAVIGATION") == "1"
@@ -776,6 +836,8 @@ def measure(args):
         release_ns=release_ns,
         released_pages=released_pages,
         memory=memory,
+        backing=backing,
+        domain=domain,
         admission=admission,
         cache_mib=cache_mib,
         stamp=stamp,

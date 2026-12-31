@@ -38,10 +38,16 @@ pub const PhysicalStorageResources = struct {
     }
 
     pub fn initWithBudgets(alloc: std.mem.Allocator, budgets: memory_budget.SmartResourceBudgets) std.mem.Allocator.Error!PhysicalStorageResources {
+        return initWithCacheAllocator(alloc, alloc, budgets);
+    }
+
+    /// Cache values, shards and eviction state must use the same allocator.
+    /// Both allocator contexts must outlive deinit, including all cache pins.
+    pub fn initWithCacheAllocator(alloc: std.mem.Allocator, cache_alloc: std.mem.Allocator, budgets: memory_budget.SmartResourceBudgets) std.mem.Allocator.Error!PhysicalStorageResources {
         return .{
             .alloc = alloc,
             .resource_manager = resource_manager_mod.ResourceManager.init(budgets.options),
-            .lsm_cache = try lsm_backend.Cache.initFallible(alloc, budgets.lsm_cache_budget_bytes),
+            .lsm_cache = try lsm_backend.Cache.initFallible(cache_alloc, budgets.lsm_cache_budget_bytes),
             .hbc_cache = hbc_mod.Cache.init(alloc),
         };
     }

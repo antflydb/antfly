@@ -280,8 +280,9 @@ def run(args, dense):
     check_scope = dense and (args.verify_ordinal_scope or lifecycle)
     transition = dense and (args.serving_transition or args.paper_io or lifecycle)
     extra = []
-    if args.storage_slabs:
-        extra.extend(("-e", "ANTFLY_EXPERIMENT_STORAGE_SLABS=1"))
+    if args.storage_slabs or args.cache_slabs:
+        mode = "LSM_CACHE_SLABS" if args.cache_slabs else "STORAGE_SLABS"
+        extra.extend(("-e", f"ANTFLY_EXPERIMENT_{mode}=1"))
         if lifecycle:
             extra.extend(("-e", "ANTFLY_BENCH_OWNER_CLOSE=1"))
     if args.paper_io:
@@ -596,7 +597,9 @@ def run(args, dense):
                         container,
                         f"cycle {cycle}",
                         profile=True,
-                        owner_slabs=True if args.storage_slabs else None,
+                        owner_slabs=True
+                        if args.storage_slabs or args.cache_slabs
+                        else None,
                         storage=args.storage_slabs,
                     ),
                     args.timeout,
@@ -665,7 +668,12 @@ def run(args, dense):
             if check_scope:
                 docker("exec", container, "touch", "/tmp/control")
             check_owner = (
-                (args.owner_slabs or args.construction_slabs or args.storage_slabs)
+                (
+                    args.owner_slabs
+                    or args.construction_slabs
+                    or args.storage_slabs
+                    or args.cache_slabs
+                )
                 if args.paper_io and not args.legacy_close_trace
                 else None
             )
@@ -719,6 +727,7 @@ def main():
     slabs.add_argument("--owner-slabs", action="store_true")
     slabs.add_argument("--construction-slabs", action="store_true")
     slabs.add_argument("--storage-slabs", action="store_true")
+    slabs.add_argument("--cache-slabs", action="store_true")
     p.add_argument(
         "--legacy-close-trace",
         action="store_true",
@@ -774,6 +783,14 @@ def main():
     )
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
+    if args.cache_slabs and (
+        not args.unprofiled
+        or not (args.paper_io or args.tenant_lifecycle)
+        or args.legacy_close_trace
+    ):
+        p.error(
+            "--cache-slabs requires --unprofiled, current close tracing and either --paper-io or --tenant-lifecycle"
+        )
     if args.storage_slabs and (
         not (args.paper_io or args.tenant_lifecycle) or args.legacy_close_trace
     ):
@@ -847,6 +864,7 @@ def main():
                     "owner_slabs": args.owner_slabs,
                     "construction_slabs": args.construction_slabs,
                     "storage_slabs": args.storage_slabs,
+                    "cache_slabs": args.cache_slabs,
                     "serving_transition": args.serving_transition and dense,
                     **(
                         {

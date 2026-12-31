@@ -27,6 +27,7 @@ from passage_retained_pressure import (
     stage_layout,
     stage_totals,
     validate_admission,
+    validate_backing,
     validate_memory,
     validate_navigation,
 )
@@ -313,6 +314,36 @@ def summarize_probe(probe):
         for summary in passes:
             end = start + math.ceil(summary["requests"] / probe["stride"])
             observed = memory[start : end + 1]
+            # Only compare completed requests after teardown. Group the
+            # sampling intervals so the report never exports a per-query
+            # history. Include the last partial stride in the last band.
+            if probe.get("domain") is not None:
+                bands = []
+                lo = start
+                for hi in range(start + 1, end + 1):
+                    count = memory[hi]["completed"] - memory[lo]["completed"]
+                    remaining = memory[end]["completed"] - memory[hi]["completed"]
+                    if count < 10 or (hi != end and (count < 48 or remaining < 10)):
+                        continue
+                    # Two extra samples at process start and DB open precede
+                    # the idle sample paired with memory observation zero.
+                    delta = phase(lo + 2, hi + 2)
+                    posting = delta["pages"]["posting"]
+                    bands.append(
+                        {
+                            "requests": count,
+                            "anonymous_bytes": delta["db_anon_bytes"],
+                            "file_refaults": delta["workingset_refault_file"],
+                            "reads": delta["rios"],
+                            "posting_new": posting["new"],
+                            "posting_returned": posting["returned"],
+                            "posting_evicted": posting["evicted"],
+                            "charged": memory[hi]["charged"],
+                            "live": memory[hi]["live"],
+                        }
+                    )
+                    lo = hi
+                summary["pressure_bands"] = bands
             summary["allocation"] = dict(
                 before=memory[start],
                 after=memory[end],
@@ -349,7 +380,18 @@ def summarize_probe(probe):
             (p["stage_io"] for p in passes),
             (w for p in passes for w in p["posting_requests"]["windows"].values()),
         )
+    domain = probe.get("domain")
+    backing = probe.get("backing", [])
+    validate_backing(
+        domain,
+        backing,
+        memory,
+        passes[0]["requests"],
+        len(passes),
+        bool(memory and memory[0].get("live") is not None),
+    )
     return dict(
+        **({"backing": backing} if domain is not None else {}),
         posting_profile=profile,
         cache_mib=probe.get("cache_mib", 0),
         navigation=probe.get("navigation"),
@@ -370,6 +412,8 @@ def summarize_probe(probe):
 def comparison(probes):
     if not probes:
         raise ValueError("no probes")
+    if len({x.get("domain") is not None for x in probes}) != 1:
+        raise ValueError("inconsistent backing instrumentation")
     if any(x.get("passed") is not True for x in probes):
         raise ValueError("unverified worker")
     if (

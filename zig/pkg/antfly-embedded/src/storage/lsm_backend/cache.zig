@@ -2450,6 +2450,39 @@ test "lsm cache construction handoff cleans duplicate winners and allocation fai
     try std.testing.checkAllAllocationFailures(a, Fixture.run, .{});
 }
 
+test "lifetime pressure cache slabs preserve pinned blocks across invalidation and trimming" {
+    const a = std.testing.allocator;
+    var slabs: resource_manager_mod.OwnerSlabs = .{ .pages = std.heap.page_allocator, .fallback = a };
+    defer slabs.deinit();
+    {
+        var manager = resource_manager_mod.ResourceManager.init(.{ .identity_allocator = a });
+        defer manager.deinit(a);
+        var cache = try Cache.initFallible(slabs.allocator(), 16 * 1024 * 1024);
+        defer cache.deinit();
+        cache.attachResourceManager(&manager);
+        // Cross the small-object threshold. Pins must remain valid even
+        // after the run is retired and idle slabs have been returned.
+        for ([_]u32{ 4096, 65536 }) |len| {
+            const bytes = try cache.valueAllocator().alloc(u8, len);
+            @memset(bytes, 37);
+            var writer = try cache.putRunTablePhysicalBlock("run", 1, 1, 0, len, bytes);
+            defer writer.release();
+            try std.testing.expect(writer.isRetained());
+            var reader = cache.retainRunTablePhysicalBlock("run", 1, 1, 0, len).?;
+            defer reader.release();
+            cache.invalidatePath("run");
+            try std.testing.expect(cache.retainRunTablePhysicalBlock("run", 1, 1, 0, len) == null);
+            slabs.releaseSpares();
+            try std.testing.expect(slabs.committed.load(.acquire) > 0);
+            try std.testing.expectEqual(@as(u8, 37), reader.runTablePhysicalBlock()[len - 1]);
+            try std.testing.expect(manager.sliceStats(.lsm_block_table_cache).used_bytes >= len);
+        }
+        try std.testing.expectEqual(0, manager.sliceStats(.lsm_block_table_cache).used_bytes);
+    }
+    slabs.releaseSpares();
+    try std.testing.expectEqual(0, slabs.committed.load(.acquire));
+}
+
 test "lifetime pressure ingest guard protects demand blocks and admits repeated scan reads" {
     const a = std.testing.allocator;
     var manager = resource_manager_mod.ResourceManager.init(.{});
