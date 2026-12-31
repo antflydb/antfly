@@ -369,27 +369,37 @@ class Repo:
 
 
 def create_table(client: httpx.Client, table: str):
+    """Relational storage mode with indexes on the name columns.
+
+    Cypher serves property predicates such as `MATCH (n:Node {name: $name})`
+    from relational indexes. On a document-mode table the same predicate
+    scans every document and exhausts the query budget. A relational table
+    has a closed schema, so `_edges` is declared as a property.
+    """
     kw = {"type": "string", "x-antfly-field": {"type": "keyword"}}
     tx = {"type": "string", "x-antfly-field": {"type": "text"}}
+    num = {"type": "integer"}
+    properties = {
+        "repo": kw, "path": kw, "kind": kw, "lang": kw, "name": kw, "qual": kw,
+        "search_text": tx, "doc": tx, "signature": {"type": "string"},
+        "start_line": num, "end_line": num,
+        "_edges": {"type": "object", "additionalProperties": True},
+    }  # fmt: skip
     body = {
         "num_shards": 1,
         "schema": {
+            "storage_mode": "relational",
             "default_type": "node",
+            "relational_indexes": [
+                {"name": f"{table}_by_{c}", "keys": [{"column": c}]}
+                for c in ("name", "qual", "path")
+            ],
             "document_schemas": {
                 "node": {
                     "schema": {
                         "type": "object",
-                        "additionalProperties": True,
-                        "properties": {
-                            "repo": kw,
-                            "path": kw,
-                            "kind": kw,
-                            "lang": kw,
-                            "name": kw,
-                            "qual": kw,
-                            "search_text": tx,
-                            "doc": tx,
-                        },
+                        "additionalProperties": False,
+                        "properties": properties,
                     }
                 }
             },
@@ -415,11 +425,20 @@ def create_graph(client: httpx.Client, table: str):
         }
         for t in EDGE_TYPES
     ]
-    r = client.post(
-        f"/graphs/{table}",
-        json={"labels": [{"name": "Node", "table": table}], "relationships": rels},
-    )
-    if r.status_code >= 300 and r.status_code != 409 and "exist" not in r.text.lower():
+    definition = {"labels": [{"name": "Node", "table": table}], "relationships": rels}
+    r = client.post(f"/graphs/{table}", json=definition)
+    if r.status_code >= 300:
+        # The graph exists. Rebind it, in case the table was dropped and recreated.
+        current = client.get(f"/graphs/{table}")
+        if current.status_code < 300:
+            r = client.put(
+                f"/graphs/{table}",
+                json={
+                    "expected_revision": current.json()["revision"],
+                    "definition": definition,
+                },
+            )
+    if r.status_code >= 300:
         print(
             f"warning: named graph not created: {r.status_code} {r.text[:200]}",
             file=sys.stderr,
