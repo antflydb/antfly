@@ -165,6 +165,12 @@ test "distributed txn private control wire carries only an isolated DAG source f
         .authority_namespace = @splat(7),
         .producers = &.{.{ .name = "g", .generation = 1, .table_identity = @splat(8), .edge_types = &.{"R"} }},
     };
+    // The ledger can live on a sibling, never in another table.
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(alloc, release));
+    const Source = @import("../graph/dag_authority.zig").SourceIdentity;
+    const namespace = release.dag_source_fence.?.namespace;
+    release.dag_source_fence.?.bindings.?.authority_namespace = Source.key(namespace, 7);
+    release.dag_source_fence.?.bindings.?.source_group = 8;
     const release_wire = try encodeBatchRequest(alloc, release);
     defer alloc.free(release_wire);
     var release_parsed = try parseInternalBatchRequest(alloc, release_wire);

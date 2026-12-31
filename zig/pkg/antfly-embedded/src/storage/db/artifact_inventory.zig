@@ -446,6 +446,7 @@ pub fn activationCandidate(scratch: std.mem.Allocator, txn: anytype, request: @i
 }
 
 pub const DagActivation = struct {
+    source_group: ?u64 = null,
     index_name: []const u8,
     table_identity: [16]u8,
     proofs: []const @import("artifact_publication.zig").LocalDagBinding.Activation,
@@ -514,7 +515,7 @@ pub fn planDagActivationPublication(
                 .proof = .{ .scanned = .{ .snapshot = manifest.fence.snapshot, .after = try alloc.dupe(u8, &cursor) } },
             };
         }
-        activation.* = .{ .index_name = target.index_name, .table_identity = target.table_identity, .proofs = proofs };
+        activation.* = .{ .source_group = manifest.authority_group, .index_name = target.index_name, .table_identity = target.table_identity, .proofs = proofs };
     }
     if (remaining.count() != 0) return error.InvalidArtifactCatalogCommand;
     var result = command;
@@ -552,7 +553,8 @@ pub const Command = struct {
             if (self.binding.effect_protocol < 16 or activations.len == 0 or activations.len > 64)
                 return error.InvalidArtifactCatalogCommand;
             for (activations, 0..) |activation, i| {
-                if (activation.index_name.len == 0 or activation.proofs.len == 0 or activation.proofs.len > 64 or
+                @import("../../graph/dag_authority.zig").SourceIdentity.validate(self.namespace, activation.source_group) catch return error.InvalidArtifactCatalogCommand;
+                if (activation.source_group != activations[0].source_group or activation.index_name.len == 0 or activation.proofs.len == 0 or activation.proofs.len > 64 or
                     (i != 0 and std.mem.order(u8, activations[i - 1].index_name, activation.index_name) != .lt))
                     return error.InvalidArtifactCatalogCommand;
             }
@@ -579,7 +581,7 @@ pub const Ordered = struct { command: Command, applied_index: u64 };
 fn activationPlansEqual(a: []const DagActivation, b: []const DagActivation) bool {
     if (a.len != b.len) return false;
     for (a, b) |left, right| {
-        if (!std.mem.eql(u8, left.index_name, right.index_name) or
+        if (left.source_group != right.source_group or !std.mem.eql(u8, left.index_name, right.index_name) or
             !std.mem.eql(u8, &left.table_identity, &right.table_identity) or
             left.proofs.len != right.proofs.len) return false;
         for (left.proofs, right.proofs) |x, y| {
@@ -1126,7 +1128,7 @@ pub fn rebindDagAuthority(scratch: std.mem.Allocator, txn: anytype, catalog: Com
         if (index.kind != 3) continue;
         const bound = (try BindingRecord.readForProducer(scratch, txn, namespace, index.name, index.generation)) orelse continue;
         defer bound.deinit();
-        if (std.meta.eql(bound.value.authority_namespace orelse namespace, donor)) {
+        if (std.meta.eql(bound.value.authorityKey(namespace), donor)) {
             try bound.value.rebindAuthority(scratch, txn, namespace, index.name, index.generation, donor, receiver);
         }
     }
@@ -1202,11 +1204,20 @@ pub fn requireDagHandoffReceiverCut(scratch: std.mem.Allocator, txn: anytype, im
 
 pub const ActiveDagDomain = struct {
     id: [32]u8,
+    source_group: ?u64 = null,
     owner_epoch: u64,
     revision: u64,
 };
 
-pub const BoundDagDomain = struct { id: [32]u8, authority_namespace: [24]u8 };
+pub const BoundDagDomain = struct {
+    id: [32]u8,
+    authority_namespace: [24]u8,
+    source_group: ?u64 = null,
+
+    pub fn local(self: @This(), namespace: [24]u8) bool {
+        return std.meta.eql(self.authority_namespace, @import("../../graph/dag_authority.zig").SourceIdentity.key(namespace, self.source_group));
+    }
+};
 
 /// Resolve domains from the current producer generations and their durable
 /// bindings. Catalog refreshes need not repeat the activation certificates.
@@ -1226,11 +1237,12 @@ pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]
         if (index.kind != 3) continue;
         const producer = (try binding.readForProducer(scratch, txn, namespace, index.name, index.generation)) orelse continue;
         defer producer.deinit();
-        const authority_namespace = producer.value.authority_namespace orelse namespace;
+        if (result.items.len != 0 and producer.value.source_group != result.items[0].source_group) return error.GraphConstraintOwnerChanged;
+        const authority_namespace = producer.value.authorityKey(namespace);
         for (producer.value.edge_types) |edge_type| {
             if (result.items.len == 64) return error.GraphConstraintCapacity;
             const id = try dag.domain(producer.value.table_identity, index.generation, index.name, edge_type);
-            try result.append(scratch, .{ .id = id, .authority_namespace = authority_namespace });
+            try result.append(scratch, .{ .id = id, .authority_namespace = authority_namespace, .source_group = producer.value.source_group });
         }
     }
     stable_sort.sort(BoundDagDomain, result.items, {}, struct {
@@ -1299,6 +1311,18 @@ pub fn dagMergeEnrollment(alloc: std.mem.Allocator, txn: anytype, namespace: [24
 }
 
 pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, transition_id: u64, donor: [24]u8, receiver: [24]u8, check: DagMergeCatalogCheck) !?DagMergeEnrollment {
+    const source = try dagMergeSourceForTransition(alloc, txn, namespace, transition_id, donor, receiver, check) orelse return null;
+    // The older online copy contract has no physical producer identity.
+    if (!std.meta.eql(source.key, namespace)) return error.GraphConstraintOwnerChanged;
+    return source.enrollment;
+}
+
+pub const DagMergeSource = struct {
+    key: [24]u8,
+    enrollment: DagMergeEnrollment,
+};
+
+pub fn dagMergeSourceForTransition(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, transition_id: u64, donor: [24]u8, receiver: [24]u8, check: DagMergeCatalogCheck) !?DagMergeSource {
     if (!try @import("artifact_publication.zig").LocalDagBinding.hasBindings(txn)) return null;
     const dag = @import("../../graph/dag_authority.zig");
     if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn)) return error.GraphConstraintBusy;
@@ -1327,10 +1351,13 @@ pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, n
     var hash = beginDagEnrollment(transition_id, donor, receiver, owner, command.binding.semantic_digest);
     for (domains) |domain| {
         if (!std.meta.eql(domain.authority_namespace, owner)) return error.GraphConstraintOwnerChanged;
-        if (std.meta.eql(namespace, owner)) _ = try dag.Storage.requireActive(txn, domain.id);
+        if (domain.local(namespace)) _ = try dag.Storage.requireActive(txn, domain.id);
         hash.update(&domain.id);
     }
-    return .{ .authority_namespace = owner, .domain_count = @intCast(domains.len), .digest = hash.finalResult() };
+    return .{
+        .key = dag.SourceIdentity.key(namespace, domains[0].source_group),
+        .enrollment = .{ .authority_namespace = owner, .domain_count = @intCast(domains.len), .digest = hash.finalResult() },
+    };
 }
 
 fn beginDagEnrollment(transition_id: u64, donor: [24]u8, receiver: [24]u8, owner: [24]u8, semantics: [32]u8) std.crypto.hash.sha2.Sha256 {
@@ -1385,9 +1412,9 @@ pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24
     errdefer result.deinit(scratch);
     const dag = @import("../../graph/dag_authority.zig");
     for (bindings) |binding| {
-        if (!std.mem.eql(u8, &binding.authority_namespace, &namespace)) continue;
+        if (!binding.local(namespace)) continue;
         const state = try dag.Storage.requireActive(txn, binding.id);
-        try result.append(scratch, .{ .id = binding.id, .owner_epoch = state.owner_epoch, .revision = state.revision });
+        try result.append(scratch, .{ .id = binding.id, .source_group = binding.source_group, .owner_epoch = state.owner_epoch, .revision = state.revision });
     }
     return result.toOwnedSlice(scratch);
 }
@@ -1407,7 +1434,7 @@ fn checkDagCatalog(alloc: std.mem.Allocator, txn: anytype, command: Command, act
         } else return error.InvalidArtifactCatalogCommand;
         if (index.kind != .graph) return error.InvalidArtifactCatalogCommand;
         const producer = dagProducer(command, index.name, index.coverage_generation);
-        publication.LocalDagBinding.stageFromConfig(alloc, txn, producer, activation.table_identity, index.config_json, activation.proofs) catch |err| switch (err) {
+        publication.LocalDagBinding.stageForSource(alloc, txn, producer, activation.table_identity, index.config_json, activation.proofs, activation.source_group) catch |err| switch (err) {
             error.InvalidIndexConfig,
             error.InvalidDagDomain,
             error.InvalidDagMutation,

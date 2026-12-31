@@ -160,6 +160,13 @@ RECOVERY_ROLES = {
             "test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-donor-lost-ack-{engine}]",
         )
     },
+    **{
+        "test_online_merge_recovery.py::test_active_dag_merge_after_two_splits"
+        f"[{role}-snapshot-{{engine}}]": {
+            "data": (f"POST {_INDEX}", _BATCH, f"POST {_TABLE}/query"),
+        }
+        for role in ("donor", "receiver", "third-shard")
+    },
     "test_graph.py::test_identified_dag_reservation_rejects_after_index_removal"
     "[identified_graph_admission-{engine}]": {
         "data": (f"DELETE {_INDEX}", _READ_DOCUMENT),

@@ -4858,7 +4858,24 @@ def test_five_voter_merge_recovers_active_dag(
     _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority)
 
 
-def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority):
+@backups.both_replication_backends
+@pytest.mark.parametrize(
+    "owner_link_fault", [pytest.param("merge_page", id="snapshot")], indirect=True
+)
+@pytest.mark.parametrize("authority", ["donor", "receiver", "third-shard"])
+def test_active_dag_merge_after_two_splits(
+    faulted_merge_cluster, owner_link_fault, authority
+):
+    # All three physical ranges inherit one ordinal namespace. The two
+    # merge participants and the independent producer must stay distinct.
+    _exercise_active_graph_merge(
+        faulted_merge_cluster, owner_link_fault, authority, split_keys=("m", "3")
+    )
+
+
+def _exercise_active_graph_merge(
+    faulted_merge_cluster, owner_link_fault, authority, *, split_keys=()
+):
     dag = authority is not None
     cluster = faulted_merge_cluster
     # Activation selects the leftmost shard. Exercise the three placements
@@ -4907,9 +4924,14 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
             voters = range(len(cluster.data_api_urls))
         for voter in voters:
             base = cluster.data_api_urls[voter]
-            response = session.post(
-                f"{base}/tables/{table}/query", json=query, timeout=10
-            )
+            try:
+                response = session.post(
+                    f"{base}/tables/{table}/query", json=query, timeout=10
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                # Retry only this read within the caller's convergence wait.
+                cluster.assert_processes_alive()
+                return False
             if response.status_code in (404, 503, 504):
                 return False
             assert response.ok, (
@@ -5027,6 +5049,7 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
         cluster,
         documents=documents,
         indexes=None if dag else {"network": index},
+        split_keys=split_keys,
         reverse_merge=authority == "receiver",
         first_merge_range=1 if authority == "third-shard" else 0,
         before_merge=require_seeded_edge,
@@ -5075,6 +5098,23 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
             lambda: has_edge(cluster, session, table, target), timeout_s=45
         ), cluster.debug_logs()
 
+        if split_keys:
+            # One transaction has source effects on both surviving groups.
+            # Losing either contribution would admit the closing edge after
+            # restart even though both documents are durably visible.
+            backups._seed_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                {
+                    "0:chain-a": {"neighbors": ["z:chain-b"]},
+                    "z:chain-b": {"neighbors": ["0:chain-c"]},
+                    "0:chain-c": {"label": "terminal"},
+                },
+                sync_level="full_index",
+            )
+            require_cycle(session, 1, "0:chain-c", "neighbors", "0:chain-a")
+
         # Recover the receiver's graph or the surviving DAG authority
         # without the voter that owned it before the restart.
         assert surviving_group is not None
@@ -5094,6 +5134,10 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
         ), cluster.debug_logs()
         if dag:
             require_cycle(session, voters[0], target, "neighbors", source)
+            if split_keys:
+                require_cycle(
+                    session, voters[-1], "0:chain-c", "neighbors", "0:chain-a"
+                )
             if authority == "donor":
                 require_cycle(session, voters[0], target, "neighbors", "z:untouched")
                 require_cycle(
@@ -5334,10 +5378,10 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
         timings.mark("verify.post_cutover_cascade")
 
 
-@pytest.mark.parametrize("lost_reply", [False, True])
+@pytest.mark.parametrize("reply", ["unknown", "lost", "deadline"])
 @pytest.mark.parametrize("first_outcome", ["not-proposed-v1", "not-applied-v1"])
 def test_merge_admission_observes_uncertain_submission_without_replaying(
-    lost_reply, first_outcome
+    reply, first_outcome
 ):
     attempts, observations = [], []
     now = [0.0]
@@ -5345,9 +5389,13 @@ def test_merge_admission_observes_uncertain_submission_without_replaying(
     def submit(remaining):
         attempts.append(remaining)
         assert len(attempts) <= 2, "uncertain mutation was resubmitted"
-        if len(attempts) == 2 and lost_reply:
+        if len(attempts) == 2 and reply == "lost":
             raise requests.Timeout("reply lost")
         result = requests.Response()
+        if len(attempts) == 2 and reply == "deadline":
+            result.status_code = 504
+            result._content = b"request deadline exceeded"
+            return result
         result.status_code = 503
         result._content = b"metadata authority unavailable"
         result.headers["X-Antfly-Raft-Mutation-Outcome"] = (

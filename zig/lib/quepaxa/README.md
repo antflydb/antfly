@@ -1956,6 +1956,40 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 31 UTC split siblings and owner changes
+
+A split preserves document ordinals, so the document namespace alone cannot
+identify a merge participant. The ordered copy now binds each side to its
+physical group and freezes the donor's storage identity before copying a page.
+The receiver checks that identity again before applying a page on either engine.
+The [cold quorum cases](../../e2e/antfly/test_statement_merge.py) passed all
+eight combinations of Raft and QuePaxa with a left or right receiver, including
+split siblings and lost acknowledgments. The same stripped Debug binary
+`9e69d552175eec3883f5379eb3fc9e914ae090ab107c4e31dec354474362c131`
+passed four [identified writes](../../e2e/antfly/test_graph.py) with an
+active or retired index and eleven [graph handoff cases](../../e2e/antfly/test_online_merge_recovery.py),
+including three five-voter QuePaxa handoffs.
+
+Twelve [owner change](../../e2e/antfly/test_relational_integrity_recovery.py)
+and merge regressions passed with stripped Debug binary
+`a0d637f7628d8b0b3cd89b375d1e72657cd54affdeb409c2e1b5770814eacf30`.
+Both engines rejected a delayed TTL publication when ownership moved to
+another node and when it returned to the original node. The merge cases
+covered one-page and multi-page metadata failover, rollback of an ineligible
+page and cold recovery of a split receiver.
+
+
+The [DAG sibling tests](../../e2e/antfly/test_online_merge_recovery.py) split a
+single root twice before activating a DAG. They verify a cross-shard chain,
+interrupt a frozen copy and check cycle rejection after cold restart. The
+authority can be the donor, receiver or a third shard. Stripped Debug binary
+`2023e2bcd8ff4d7becc590b71cb67fa5dd47552a9cf0c77b72a7e65a3a46fb08`
+passed all three Raft roles and all three QuePaxa roles on a repeat run.
+The first QuePaxa run timed out waiting for a copy, reading an index and
+submitting a split. The fixture now observes the exact transition on an
+unmarked gateway timeout and retries read-only traversal within its existing
+convergence period. These passes do not establish a failover latency bound.
+
 ### December 31 UTC changefeed recovery
 
 The [PostgreSQL replication suite](../../e2e/antfly/test_pgwire_replication.py)

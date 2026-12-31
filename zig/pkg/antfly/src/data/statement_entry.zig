@@ -1750,6 +1750,7 @@ fn checkOwner(fence: *const Fence, rows: ?Request) !void {
     }
     if (req.group_source) |command| return checkGroupedOwner(fence, command);
     const ns = visibility.ArtifactEffect.namespace(req) orelse return;
+    try local.storage_db_dag_activation_contract.authority.SourceIdentity.requireGroup(req, fence.route.group_id);
     // Pruning covers the whole physical range. Its canonical payload
     // requires the reserved zero namespace, and the stamp binds the range.
     if (req.artifact_publication_transport) |upload| if (upload.action == .prune) return;

@@ -10388,7 +10388,7 @@ pub const DB = struct {
         return row_commit;
     }
 
-    fn timelineArtifactCohort(self: *DB, txn: *docstore_mod.DocStore.Txn, scope: TimelineMergeScope) !TimelineCohort {
+    fn timelineArtifactCohort(self: *DB, txn: *docstore_mod.DocStore.Txn, scope: TimelineMergeScope, side: TimelineMergeScope.Side) !TimelineCohort {
         const identity = self.core.identity_namespace;
         try scope.requireParticipant(identity);
         const inventory = @import("artifact_inventory.zig");
@@ -10399,26 +10399,28 @@ pub const DB = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const graphs = try TimelineGraph.capture(arena.allocator(), txn, bytes(identity));
-        const enrollment = try inventory.dagMergeEnrollmentForTransition(
+        const bound = try inventory.dagMergeSourceForTransition(
             self.alloc,
             txn,
             bytes(identity),
             scope.transition,
-            bytes(scope.donor),
-            bytes(scope.receiver),
+            bytes(scope.dagOwner(.donor)),
+            bytes(scope.dagOwner(.receiver)),
             .ordered,
         ) orelse return .{ .graph = graphs.digest };
+        if (!std.meta.eql(bound.key, bytes(scope.dagOwner(side)))) return error.GraphConstraintOwnerChanged;
+        const enrollment = bound.enrollment;
         // All producers are drained and sealed by this same statement cut.
         // Moving the authority itself additionally requires its ledger.
-        if (graphs.digest == null or !enrollment.matchesMerge(scope.donor, scope.receiver)) return error.UnsupportedTimelineEffect;
+        if (graphs.digest == null or !enrollment.matchesMerge(scope.dagOwner(.donor), scope.dagOwner(.receiver))) return error.UnsupportedTimelineEffect;
         return .{
             .graph = graphs.digest,
             .dag = enrollment.digest,
-            .moving_authority = enrollment.authority().eql(scope.donor),
+            .moving_authority = enrollment.authority().eql(scope.dagOwner(.donor)),
         };
     }
 
-    fn requireTimelineMergeRange(self: *DB, txn: *docstore_mod.DocStore.Txn, active: types.ByteRange, scope: TimelineMergeScope) !TimelineCohort {
+    fn requireTimelineMergeRange(self: *DB, txn: *docstore_mod.DocStore.Txn, active: types.ByteRange, scope: TimelineMergeScope, side: TimelineMergeScope.Side) !TimelineCohort {
         try self.core.shard_manager.requireUnsealedRange();
         try self.requireTransferableSchema();
         if (self.sql_persistence != null or self.core.table_catalog.storage_mode != .document)
@@ -10437,7 +10439,7 @@ pub const DB = struct {
         defer range_state_mod.freeRange(self.alloc, durable);
         if (!std.mem.eql(u8, active.start, durable.start) or !std.mem.eql(u8, active.end, durable.end))
             return error.InvalidTimelineOwner;
-        return self.timelineArtifactCohort(txn, scope);
+        return self.timelineArtifactCohort(txn, scope, side);
     }
 
     // Only replicated checkpoints move this fence. Pages use the ordinary
@@ -10485,7 +10487,7 @@ pub const DB = struct {
             }
         } else {
             if (checkpoint.kind == .bootstrap_complete and prior == null) return error.MergeCopyFenced;
-            const cohort = try self.requireTimelineMergeRange(&txn, active, next.scope(binding.namespace));
+            const cohort = try self.requireTimelineMergeRange(&txn, active, next.scope(binding.namespace), .receiver);
             _ = try visibility.drainedParent(&txn, .{
                 .lineage = lineage,
                 .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
@@ -33018,7 +33020,7 @@ pub const DB = struct {
         if (prior) |copy| {
             if (side != .receiver or !std.meta.eql(copy.scope(self.core.identity_namespace), scope)) return error.MergeCopyFenced;
         }
-        var cohort = try self.requireTimelineMergeRange(&txn, range, scope);
+        var cohort = try self.requireTimelineMergeRange(&txn, range, scope, side);
         if (checking) {
             const check = query.ledger.validate_page;
             const copy = prior orelse return error.MergeCopyFenced;
@@ -34062,7 +34064,7 @@ pub const DB = struct {
         defer arena.deinit();
         const domains = try @import("artifact_inventory.zig").boundDagDomains(arena.allocator(), read, namespace);
         for (domains) |domain| {
-            if (std.meta.eql(domain.authority_namespace, namespace)) _ = try dag.Storage.requireActive(read, domain.id);
+            if (domain.local(namespace)) _ = try dag.Storage.requireActive(read, domain.id);
         }
     }
 
@@ -44656,6 +44658,7 @@ pub const DB = struct {
                                 .edge_types = producer.edge_types,
                                 .fields = producer.fields,
                                 .authority_namespace = bindings.authority_namespace,
+                                .source_group = bindings.source_group,
                             };
                             try binding.stageRemoteSource(self.alloc, txn, command.namespace, producer.name, producer.generation, command.fence);
                         }
@@ -90662,7 +90665,7 @@ fn verifyTimelineMergeRows(alloc: Allocator, db: *DB, txn: *docstore_mod.DocStor
         if (after) |key| alloc.free(key);
         after = keys.pop().?;
     }
-    var cohort = try db.timelineArtifactCohort(txn, copy.scope(db.core.identity_namespace));
+    var cohort = try db.timelineArtifactCohort(txn, copy.scope(db.core.identity_namespace), .receiver);
     if (cohort.moving_authority) {
         cohort.ledger = try TimelineDag.verified(vectors.arena.allocator(), txn, copy, db.core.identity_namespace);
     }
@@ -90969,7 +90972,7 @@ const SourceRebase = struct {
             var staged = try TimelineCopy.load(db.alloc, &probe) orelse return error.MergeCopyFenced;
             errdefer staged.deinit(db.alloc);
             try staged.requireReceiver(binding);
-            _ = try db.requireTimelineMergeRange(&probe, active, staged.scope(binding.namespace));
+            _ = try db.requireTimelineMergeRange(&probe, active, staged.scope(binding.namespace), .receiver);
             try staged.verifyParents(active, self.bounds, self.parents, self.receiver.retained);
             if (checking) {
                 try db.core.index_manager.validateRangeTransition(staged.state.merged_range.?);
@@ -224138,6 +224141,7 @@ test "db DAG staged publication preview fences upload incarnations" {
 test "db DAG catalog activation on a fresh root enforces field edges after reopen" {
     try testDagFieldActivation(.empty);
     try testDagFieldActivation(.populated);
+    try testDagFieldActivation(.split_child);
     try testDagFieldActivation(.promotion);
 }
 
@@ -224149,7 +224153,7 @@ test "db DAG catalog activation retains the lagging canonical graph during succe
     try testDagFieldActivation(.canonical_rollback);
 }
 
-fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_rollback, repaired }) !void {
+fn testDagFieldActivation(origin: enum { empty, populated, split_child, promotion, canonical_rollback, repaired }) !void {
     const populated = origin != .empty;
     const promote = origin == .promotion or origin == .canonical_rollback or origin == .repaired;
     const alloc = std.testing.allocator;
@@ -224205,7 +224209,10 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
     }}, .timestamp_ns = 90 }, .{ .term = 1, .index = 1 }, false);
     const table_identity: [16]u8 = @splat(2);
     const domain = try dag.domain(table_identity, cfg.coverage_generation, cfg.name, "broader");
-    const manifest = try effects.ScanManifest.init(&.{.{ .id = domain, .roots = &.{.{ .namespace = ns, .index_name = cfg.name, .generation = cfg.coverage_generation, .field_name = "parents", .edge_type = "broader" }} }}, ns, @splat(3));
+    // A split child keeps its parent's document ordinals while hosting
+    // the ledger and field producers on its own physical group.
+    const child: ?u64 = if (origin == .split_child) 4 else null;
+    const manifest = try effects.ScanManifest.initForGroup(&.{.{ .id = domain, .roots = &.{.{ .namespace = ns, .source_group = child, .index_name = cfg.name, .generation = cfg.coverage_generation, .field_name = "parents", .edge_type = "broader" }} }}, ns, child, @splat(3));
     const command: dag.SourceFenceCommand = .{ .action = .acquire, .namespace = ns, .fence = manifest.fence };
     try db.applyOrderedCommittedMutation(.{ .dag_source_fence = command }, .{ .term = 1, .index = offset + 1 }, false);
     var scan = try manifest.beginScanCommand(domain, 1);
@@ -224213,7 +224220,7 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
     const page = blk: {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
-        break :blk try @import("dag_graph_effects.zig").scanAccepted(a, &read, .{ .namespace = ns, .fence = manifest.fence, .index_name = cfg.name, .generation = cfg.coverage_generation, .field_name = "parents", .edge_type = "broader" }, "", "");
+        break :blk try @import("dag_graph_effects.zig").scanAccepted(a, &read, .{ .namespace = ns, .source_group = child, .fence = manifest.fence, .index_name = cfg.name, .generation = cfg.coverage_generation, .field_name = "parents", .edge_type = "broader" }, "", "");
     };
     try std.testing.expect(page.exhausted);
     try std.testing.expectEqual(if (promote) @as(u64, 3) else offset, page.replacements.len);
@@ -224316,6 +224323,8 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
         try DB.requireDagRestoreCut(a, &read, .{ .identity_preserving = db.core.identity_namespace });
         try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, portable_backup.requireUncoordinatedIntegrityState(a, &read, null));
         try std.testing.expect(!try inventory.awaitingDagProjection(&read));
+        const binding = @import("artifact_publication.zig").LocalDagBinding;
+        try std.testing.expectEqual(dag.SourceIdentity.key(ns, child), try binding.localSourceKey(&read, ns));
         try std.testing.expect((try inventory.activationCandidate(a, &read, candidate)) == null);
     }
     var next_position = offset + 6;
@@ -224510,6 +224519,11 @@ test "db DAG catalog activation rejects uncertified native creation and replacem
 }
 
 test "db DAG catalog activation installs remote field capture before projection opens" {
+    try testDagRemoteFieldCapture(null);
+    try testDagRemoteFieldCapture(4);
+}
+
+fn testDagRemoteFieldCapture(child: ?u64) !void {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -224521,7 +224535,7 @@ test "db DAG catalog activation installs remote field capture before projection 
     const options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 }, .online_source_authority = .raft, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
     var db = try DB.open(alloc, dir.path(), options);
     defer db.close();
-    const remote_ns = ns(.{ .table_id = 1, .shard_id = 2, .range_id = 2 });
+    const remote_ns = if (child != null) ns(db.core.identity_namespace) else ns(.{ .table_id = 1, .shard_id = 2, .range_id = 2 });
     const local_ns = ns(db.core.identity_namespace);
     const table: [16]u8 = @splat(2);
     const config =
@@ -224530,7 +224544,7 @@ test "db DAG catalog activation installs remote field capture before projection 
     var control: dag.SourceFenceCommand = .{ .action = .acquire, .namespace = local_ns, .fence = .{ .activation = @splat(3), .snapshot = @splat(4) } };
     try db.applyOrderedCommittedMutation(.{ .dag_source_fence = control }, .{ .term = 1, .index = 1 }, false);
     control.action = .release;
-    control.bindings = .{ .authority_namespace = remote_ns, .producers = &.{.{
+    control.bindings = .{ .source_group = child, .authority_namespace = remote_ns, .producers = &.{.{
         .config_json = config,
         .name = "taxonomy",
         .generation = 41,
@@ -224548,6 +224562,12 @@ test "db DAG catalog activation installs remote field capture before projection 
         const domains = try @import("artifact_inventory.zig").boundDagDomains(a, &read, local_ns);
         try std.testing.expectEqual(@as(usize, 1), domains.len);
         try std.testing.expectEqual(remote_ns, domains[0].authority_namespace);
+        try std.testing.expectEqual(child, domains[0].source_group);
+        const key = try @import("artifact_publication.zig").LocalDagBinding.localSourceKey(&read, local_ns);
+        try std.testing.expect(!std.meta.eql(key, remote_ns));
+        try std.testing.expect(!domains[0].local(local_ns));
+        const active = try @import("artifact_inventory.zig").activeDagDomains(a, &read, local_ns);
+        try std.testing.expectEqual(0, active.len);
         try std.testing.expectEqual(try dag.domain(table, 41, "taxonomy", "broader"), domains[0].id);
     }
     try std.testing.expectError(error.GraphConstraintNotReady, db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "n", .value =

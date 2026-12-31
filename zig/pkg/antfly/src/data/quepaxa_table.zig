@@ -5074,6 +5074,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .shard_id = expected.shard_id,
                     .range_id = expected.range_id,
                 })) return error.IdentityNamespaceMismatch;
+                try local.storage_db_dag_activation_contract.authority.SourceIdentity.requireGroup(req, fence.route.group_id);
                 try validateOwnedControl(a, req);
             } else if (req.relational_index_owner_control) |command| {
                 if (work_token == null) return error.ShardWorkChanged;

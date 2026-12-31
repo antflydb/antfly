@@ -154,6 +154,7 @@ pub const CandidateRequest = struct {
 };
 
 pub const ScanRequest = struct {
+    source_group: ?u64 = null,
     field_name: ?[]const u8 = null,
     namespace: [24]u8,
     fence: authority.SourceFence,
@@ -170,6 +171,7 @@ pub const ScanPage = struct {
 };
 
 pub const ScanRoot = struct {
+    source_group: ?u64 = null,
     field_name: ?[]const u8 = null,
     namespace: [24]u8,
     index_name: []const u8,
@@ -183,6 +185,7 @@ pub const ScanDomain = struct {
 };
 
 pub const ScanManifest = struct {
+    authority_group: ?u64 = null,
     domains: []const ScanDomain,
     authority_namespace: [24]u8,
     fence: authority.SourceFence,
@@ -194,11 +197,25 @@ pub const ScanManifest = struct {
         authority_namespace: [24]u8,
         activation: authority.Digest,
     ) !ScanManifest {
+        return initForGroup(domains, authority_namespace, null, activation);
+    }
+
+    pub fn initForGroup(
+        domains: []const ScanDomain,
+        authority_namespace: [24]u8,
+        authority_group: ?u64,
+        activation: authority.Digest,
+    ) !ScanManifest {
         if (domains.len == 0) return error.InvalidDagMutation;
+        try authority.SourceIdentity.validate(authority_namespace, authority_group);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly/dag-activation/source-manifest/v1");
         hash.update(&activation);
         hash.update(&authority_namespace);
+        if (authority_group) |id| {
+            hash.update("antfly/dag-activation/authority-group/v1");
+            hashNumber(&hash, id);
+        }
         hashNumber(&hash, domains.len);
         for (domains, 0..) |domain, index| {
             if (index != 0 and std.mem.order(u8, &domains[index - 1].id, &domain.id) != .lt)
@@ -210,7 +227,12 @@ pub const ScanManifest = struct {
             for (domain.roots) |root| {
                 if (root.index_name.len == 0 or root.edge_type.len == 0 or root.generation == 0)
                     return error.InvalidDagMutation;
+                try authority.SourceIdentity.validate(root.namespace, root.source_group);
                 hash.update(&root.namespace);
+                if (root.source_group) |id| {
+                    hash.update("antfly/dag-activation/source-group/v1");
+                    hashNumber(&hash, id);
+                }
                 hashNumber(&hash, root.generation);
                 if (root.field_name) |field| {
                     hash.update("antfly/dag/field-source/v1");
@@ -226,6 +248,7 @@ pub const ScanManifest = struct {
         return .{
             .domains = domains,
             .authority_namespace = authority_namespace,
+            .authority_group = authority_group,
             .fence = .{ .activation = activation, .snapshot = hash.finalResult() },
         };
     }
@@ -340,6 +363,7 @@ pub fn advanceScan(
 
     const root = roots[root_index];
     const source: ScanRequest = .{
+        .source_group = root.source_group,
         .namespace = root.namespace,
         .fence = manifest.fence,
         .index_name = root.index_name,

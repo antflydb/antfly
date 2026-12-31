@@ -5905,10 +5905,12 @@ def _admit_metadata_transition(
                 ).lower()
                 == "true"
             )
-            if (
-                response.status_code == 503
-                and outcome == "unknown-v1"
-                and not not_admitted
+            # A gateway can expire after delivering the request. An
+            # unmarked deadline gives no proof about admission. As on
+            # disconnect, only the exact transition can resolve it.
+            if not not_admitted and (
+                (response.status_code == 503 and outcome == "unknown-v1")
+                or (response.status_code == 504 and outcome is None)
             ):
                 observation_only = True
                 continue
@@ -6098,6 +6100,7 @@ def _exercise_online_document_merge(
     cluster,
     *,
     restore_before_merge=False,
+    split_keys: tuple[str, ...] = (),
     after_accept=None,
     before_merge=None,
     before_submit=None,
@@ -6133,8 +6136,9 @@ def _exercise_online_document_merge(
     session.headers.update({"Content-Type": "application/json", "Connection": "close"})
     if request_auth is not None:
         session.auth = request_auth
+    assert len(split_keys) < 3 and not (restore_before_merge and split_keys)
     table_config = {
-        "num_shards": 3,
+        "num_shards": 3 - len(split_keys),
         "description": "online merge admission and receiver receipts",
     }
     if schema is not None:
@@ -6152,12 +6156,30 @@ def _exercise_online_document_merge(
         )
     if timings:
         timings.mark("parent.create")
-    topology = wait_until(
-        lambda: cluster.fully_replicated_topology(table_name) or None,
-        timeout_s=90.0,
-        interval_s=0.5,
-    )
-    assert topology, cluster.debug_logs()
+
+    def replicated(count):
+        current = wait_until(
+            lambda: cluster.fully_replicated_topology(table_name, shard_count=count),
+            timeout_s=90.0,
+            interval_s=0.5,
+        )
+        assert current, cluster.debug_logs()
+        return current
+
+    topology = replicated(table_config["num_shards"])
+    for key in split_keys:
+        table_id, groups = topology
+        _admit_table_split(
+            session,
+            cluster.metadata_admin_urls,
+            cluster.metadata_snapshot_response,
+            cluster.last_metadata_snapshots[0],
+            table_id,
+            key,
+            route=cluster.wait_for_metadata_work_owner(),
+        )
+        topology = replicated(len(groups) + 1)
+        assert topology[0] == table_id and groups < topology[1]
     if timings:
         timings.mark("parent.replicated_topology")
     if schema and (schema.get("unique_constraints") or schema.get("foreign_keys")):

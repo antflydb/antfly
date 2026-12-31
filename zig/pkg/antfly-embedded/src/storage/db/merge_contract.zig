@@ -393,6 +393,14 @@ pub const TimelineMergeScope = struct {
             return error.InvalidTimelineOwner;
     }
 
+    /// Ledger keys bind the physical group. The ordinal namespace used
+    /// to read documents and their graph projections remains unchanged.
+    pub fn dagOwner(self: @This(), which: Side) doc_identity.Namespace {
+        var identity = if (which == .donor) self.donor else self.receiver;
+        identity.shard_id = if (which == .donor) self.donor_group else self.receiver_group;
+        return identity;
+    }
+
     pub fn requireParticipant(self: @This(), local: doc_identity.Namespace) !void {
         try self.validate();
         if (!local.eql(self.donor) and !local.eql(self.receiver)) return error.InvalidTimelineOwner;
@@ -696,17 +704,20 @@ pub const TimelineCopy = struct {
         const participants = copy.scope(receiver);
         try participants.requireParticipant(receiver);
         if (copy.state.bootstrap_complete) return error.MergeCopyFenced;
-        const enrollment = try @import("artifact_inventory.zig").dagMergeEnrollmentForTransition(
+        const source = try @import("artifact_inventory.zig").dagMergeSourceForTransition(
             alloc,
             txn,
             bytes(receiver),
             participants.transition,
-            bytes(participants.donor),
-            bytes(receiver),
+            bytes(participants.dagOwner(.donor)),
+            bytes(participants.dagOwner(.receiver)),
             .ordered,
         ) orelse return null;
-        if (!enrollment.matchesMerge(participants.donor, receiver)) return error.GraphConstraintOwnerChanged;
-        if (enrollment.authority().eql(receiver)) return null;
+        const enrollment = source.enrollment;
+        const destination = participants.dagOwner(.receiver);
+        if (!std.meta.eql(source.key, bytes(destination)) or
+            !enrollment.matchesMerge(participants.dagOwner(.donor), destination)) return error.GraphConstraintOwnerChanged;
+        if (enrollment.authority().eql(destination)) return null;
         return .{
             .scope = participants,
             .pin = copy.donor_copy,

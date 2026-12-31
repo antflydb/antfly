@@ -52,8 +52,8 @@ const Pending = struct {
         const saved = try parse(Pending, a, raw);
         _ = try saved.publication.fence();
         const cut = saved.publication.manifests[0].cut;
-        if (cut.transition != scope.transition or !std.meta.eql(cut.donor, bytes(scope.donor)) or
-            !std.meta.eql(cut.receiver, bytes(scope.receiver))) return error.MergeCopyFenced;
+        if (cut.transition != scope.transition or !std.meta.eql(cut.donor, bytes(scope.dagOwner(.donor))) or
+            !std.meta.eql(cut.receiver, bytes(scope.dagOwner(.receiver)))) return error.MergeCopyFenced;
         return saved;
     }
 
@@ -103,14 +103,14 @@ fn parse(comptime T: type, scratch: A, raw: []const u8) !T {
 }
 
 fn cutFor(txn: anytype, query: contract.TimelineMergeQuery, domain: inventory.BoundDagDomain) !handoff.Cut {
-    const donor = bytes(query.scope.donor);
+    const donor = bytes(query.scope.dagOwner(.donor));
     if (!std.meta.eql(domain.authority_namespace, donor)) return error.GraphConstraintOwnerChanged;
     const state = try dag.Storage.requireActive(txn, domain.id);
     return .{
         .domain = domain.id,
         .transition = query.scope.transition,
         .donor = donor,
-        .receiver = bytes(query.scope.receiver),
+        .receiver = bytes(query.scope.dagOwner(.receiver)),
         .catalog_incarnation = query.incarnation,
         .owner_epoch = state.owner_epoch,
         .revision = state.revision,
@@ -203,7 +203,7 @@ pub fn stage(a: A, txn: anytype, copy: Copy, receiver: Namespace, raw: []const u
     const fence = try publication.fence();
     const cut = publication.manifests[0].cut;
     if (incarnation) |expected| if (!std.meta.eql(expected, cut.catalog_incarnation)) return error.InvalidMergeCheckpoint;
-    if (cut.transition != scope.transition or !std.meta.eql(cut.donor, bytes(scope.donor))) return error.InvalidMergeCheckpoint;
+    if (cut.transition != scope.transition or !std.meta.eql(cut.donor, bytes(scope.dagOwner(.donor)))) return error.InvalidMergeCheckpoint;
     const import = handoff.Import{
         .publication = publication,
         .final_cut_digest = copy.donor_copy,
@@ -212,7 +212,7 @@ pub fn stage(a: A, txn: anytype, copy: Copy, receiver: Namespace, raw: []const u
             .rows => |step| step,
         },
     };
-    try import.validate(bytes(receiver), fence);
+    try import.validate(bytes(scope.dagOwner(.receiver)), fence);
     const catalog = try inventory.load(scratch, txn) orelse return error.GraphConstraintNotReady;
     defer catalog.deinit();
     try inventory.requireDagHandoffCatalog(scratch, txn, catalog.value.command, bytes(receiver), publication, cut.donor);
@@ -230,7 +230,7 @@ pub fn verified(scratch: A, txn: anytype, copy: Copy, receiver: Namespace) !Dige
     if (try saved.remaining(scratch, txn) != null) return error.InvalidMergeCheckpoint;
     const catalog = try inventory.load(scratch, txn) orelse return error.GraphConstraintNotReady;
     defer catalog.deinit();
-    try inventory.requireDagHandoffCatalog(scratch, txn, catalog.value.command, bytes(receiver), saved.publication, bytes(copy.donor_namespace));
+    try inventory.requireDagHandoffCatalog(scratch, txn, catalog.value.command, bytes(receiver), saved.publication, bytes(copy.scope(receiver).dagOwner(.donor)));
     return (try saved.publication.fence()).snapshot;
 }
 
@@ -258,8 +258,8 @@ pub fn rollback(a: A, txn: anytype, copy: Copy, receiver: Namespace) !bool {
 /// installing the verified successor. No range accepts a new statement
 /// between its old seal and this write.
 pub fn install(a: A, txn: anytype, local: Namespace, scope: Scope, copy: ?Copy) !void {
-    const donor = bytes(scope.donor);
-    const receiver = bytes(scope.receiver);
+    const donor = bytes(scope.dagOwner(.donor));
+    const receiver = bytes(scope.dagOwner(.receiver));
     const here = bytes(local);
     try scope.validate();
     if (local.table_id != scope.donor.table_id) return error.InvalidTimelineOwner;
@@ -269,18 +269,16 @@ pub fn install(a: A, txn: anytype, local: Namespace, scope: Scope, copy: ?Copy) 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const enrollment = try inventory.dagMergeEnrollmentForTransition(scratch, txn, here, scope.transition, donor, receiver, .ordered);
-    // Only a real authority transfer needs distinct producer namespaces.
-    // A shared namespace cannot prove which physical root owns a DAG ledger.
-    if (enrollment) |e| {
-        if (!e.matchesMerge(scope.donor, scope.receiver)) return error.GraphConstraintOwnerChanged;
+    const bound = try inventory.dagMergeSourceForTransition(scratch, txn, here, scope.transition, donor, receiver, .ordered);
+    if (bound) |source| {
+        if (!source.enrollment.matchesMerge(scope.dagOwner(.donor), scope.dagOwner(.receiver))) return error.GraphConstraintOwnerChanged;
+        if (std.meta.eql(source.key, donor) or (std.meta.eql(source.key, receiver) != (copy != null)))
+            return error.InvalidTimelineOwner;
     }
-    if (enrollment == null or !enrollment.?.authority().eql(scope.donor)) {
+    if (bound == null or !std.meta.eql(bound.?.enrollment.authority_namespace, donor)) {
         if (txn.get(pending_key)) |_| return error.MergeCopyFenced else |err| if (err != error.NotFound) return err;
         return;
     }
-    if (local.shard_id == scope.donor.shard_id or (local.eql(scope.receiver) != (copy != null)))
-        return error.InvalidTimelineOwner;
     const catalog = try inventory.load(scratch, txn) orelse return error.GraphConstraintNotReady;
     defer catalog.deinit();
     if (copy) |held| {
