@@ -11414,11 +11414,12 @@ test "lite query snapshot seals deferred reclamation before opening its regionle
 test "lite redo log checkpoint publishes a maintenance slot when the deferred record cannot fit" {
     for ([_]bool{ false, true }) |mapped| {
         try checkForcedMaintenanceSlot(.reclaim, mapped);
+        try checkForcedMaintenanceSlot(.reclaim_deferred_fold, mapped);
         try checkForcedMaintenanceSlot(.fold, mapped);
     }
 }
 
-fn checkForcedMaintenanceSlot(operation: enum { reclaim, fold }, mapped: bool) !void {
+fn checkForcedMaintenanceSlot(operation: enum { reclaim, reclaim_deferred_fold, fold }, mapped: bool) !void {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11437,6 +11438,10 @@ fn checkForcedMaintenanceSlot(operation: enum { reclaim, fold }, mapped: bool) !
         try file.commitTransaction();
     }
     if (operation == .reclaim) try file.checkpointRedoLog();
+    if (operation == .reclaim_deferred_fold) {
+        try file.checkpointRedoLogWithDurability(false);
+        try std.testing.expect(file.durable_header != null);
+    }
     const before = file.durableSequence();
 
     // Leave no room for even a checkpoint-only record. The deferred
@@ -11444,7 +11449,7 @@ fn checkForcedMaintenanceSlot(operation: enum { reclaim, fold }, mapped: bool) !
     const capacity = file.redo.?.writer.capacity;
     file.redo.?.writer.capacity = file.redo.?.writer.tail + 1;
     switch (operation) {
-        .reclaim => _ = try file.reclaimPagesForMaintenanceWithCancel(4096, null, false),
+        .reclaim, .reclaim_deferred_fold => _ = try file.reclaimPagesForMaintenanceWithCancel(4096, null, false),
         .fold => try file.checkpointRedoLogWithDurability(false),
     }
     file.redo.?.writer.capacity = capacity;

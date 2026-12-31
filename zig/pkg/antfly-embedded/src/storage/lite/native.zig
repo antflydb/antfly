@@ -40728,6 +40728,64 @@ fn createSingleExtentRedoForTest(allocator: Allocator, io: std.Io, path: []const
     return file;
 }
 
+test "lite redo log checkpoint advances the durable frontier on a single extent" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |force_slot| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testPath(a, tmp, "single-extent-fold.aflite");
+        defer a.free(path);
+        var file = try createSingleExtentRedoForTest(a, std.testing.io, path, .{}, 64 * 1024);
+        defer file.close();
+        try file.beginTransaction();
+        try file.putDocument("alpha", "value");
+        try file.commitTransaction();
+
+        const before = file.durableSequence();
+        if (force_slot) file.redo.?.writer.capacity = file.redo.?.writer.tail + 1;
+        try file.checkpointRedoLogWithDurability(!force_slot);
+
+        // An older layout erases the folded log in place. A reader must
+        // already see the physical slot's sequence when that log is gone.
+        const checkpoint = file.activeCheckpoint();
+        try std.testing.expect(checkpoint.commit_sequence > before);
+        try std.testing.expectEqual(checkpoint.commit_sequence, checkpoint.redo_folded_through);
+        try std.testing.expectEqual(checkpoint.commit_sequence, file.durableSequence());
+        const region = (try file.regionForInode()).?;
+        const published = region.readLogStateChecked().?;
+        try std.testing.expectEqual(checkpoint.commit_sequence, published.checkpoint_sequence);
+        try std.testing.expectEqual(checkpoint.commit_sequence, published.durable_sequence);
+    }
+}
+
+test "lite redo log checkpoint erases an unprotected no_sync extent without a file barrier" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "no-sync-fold.aflite");
+    defer a.free(path);
+    const Counting = struct {
+        var syncs: std.atomic.Value(u64) = .init(0);
+        fn fileSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            _ = syncs.fetchAdd(1, .monotonic);
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileSync = Counting.fileSync;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var file = try NativeFile.createWithRedoLog(a, io, path, .{ .no_sync = true }, 64 * 1024);
+    defer file.close();
+    try file.beginTransaction();
+    try file.putDocument("alpha", "value");
+    try file.commitTransaction();
+    try std.testing.expect(!file.header.segmented_redo and file.redo.?.writer.tail != 0);
+    Counting.syncs.store(0, .monotonic);
+    try file.checkpointRedoLog();
+    try std.testing.expectEqual(0, file.redo.?.writer.tail);
+    try std.testing.expectEqual(0, Counting.syncs.load(.monotonic));
+}
+
 test "lite redo log cross-process: a forked child catches up across a deferred fold's skipped sequence" {
     if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
