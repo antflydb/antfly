@@ -23,6 +23,8 @@
 //! `--tower source` is the qualification arm of the tower being replaced.
 //! `--dump PATH` writes the last pass's audio rows there as little-endian
 //! F32, for comparing routes and backends row by row.
+//! `--request-reset` starts every pass with the backend's request reset, as
+//! the generation receiver starts every served request (`beginRequest`).
 
 const std = @import("std");
 const direct = @import("direct.zig");
@@ -39,6 +41,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     var batch: usize = 1;
     var max_tokens: ?usize = null;
     var sandwich = true;
+    var request_reset = false;
     var rest: std.ArrayListUnmanaged([]const u8) = .empty;
     defer rest.deinit(allocator);
     var i: usize = 0;
@@ -49,6 +52,10 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         for (valued) |flag| if (std.mem.eql(u8, arg, flag)) {
             matched = true;
         };
+        if (std.mem.eql(u8, arg, "--request-reset")) {
+            request_reset = true;
+            continue;
+        }
         if (!matched) {
             try rest.append(allocator, arg);
             continue;
@@ -87,6 +94,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     @memset(images[0..batch], bytes);
     std.debug.print("gpt gemma4-vision: backend={s} tower={s} batch={d} max_tokens={d}\n", .{ @tagName(model.session.backend()), if (sandwich) "sandwich" else "source", batch, store.max_image_tokens });
     if (audio_path != null) for (0..common.repeat) |pass| {
+        if (request_reset) try cb.beginRequest();
         const started = std.Io.Clock.awake.now(io);
         var projected = try projector.encodeProjectedAudioForPrompt(&cb, allocator, store, &.{.{ .encoded = bytes }});
         defer projected.deinit();
@@ -108,6 +116,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         std.debug.print("gpt gemma4-vision: pass={d} video_ms={d:.3} frames={d} tokens_per_frame={d} rows_sha256={s} batches={d}\n", .{ pass, ms, projected.images.tokens_per_image.len, projected.images.tokens_per_image[0], &digest, projected.images.batches_executed });
     };
     if (video_path == null and audio_path == null) for (0..common.repeat) |pass| {
+        if (request_reset) try cb.beginRequest();
         const started = std.Io.Clock.awake.now(io);
         var projected = try projector.encodeProjectedImages(&cb, allocator, store, images[0..batch]);
         defer projected.deinit();

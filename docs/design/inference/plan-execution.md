@@ -22309,3 +22309,142 @@ Same token ids in every row, same peak RSS, two interleaved rounds
 - `gpt generate --image` on Metal fails with ProcessIsolationRequired (base
   too); pages were checked through the reader test instead.
 - Maximum context depths (16k E2B, 32k+) not re-run this round.
+
+## Forward replay on the served path, 2026-12-31
+
+Branch `plan-2106-served-replay`, on plan-2106 09a0de0b2e (forward replay
+infrastructure, the long-sequence tiles and the tower kernel fixes).
+
+**What failed.** With a request reset before each request and alternating
+inputs of one shape (the released-checkpoint audio test: a WAV, then PCM),
+the planned Gemma 4 audio frame never verified, so it neither relaunched
+nor replayed. The addresses named before (graph nodes 0 and 12, and the
+attention's argument 6) were the frame's staged copies: they move once, at
+the first staging, and then hold. The fingerprint trace now covers every
+node kind, names each kernel (`cuFuncGetName`) and says what a moved word
+points into (arena, escaped slot, frame input, staged copy). It found the
+difference that persisted. One cuBLASLt BF16 GEMM per conformer layer
+(`cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_128x2_tn`) had one word
+of its packed launch parameters alternating between 0x000001007fc00000
+and 0x7fc00000, request by request.
+
+**Cause.** Ours. A cuBLASLt plan launches with the algorithm it copies from
+the heuristic results, and those arrays were `undefined` on the stack.
+cuBLASLt does not write every byte of an algorithm, so the unwritten bytes
+were whatever the previous host path had left on the stack, and two host
+paths (WAV decode against PCM) left different bytes. The back-to-back dev
+CLI ran one input, left the same bytes every time and verified.
+
+**Fix.** The heuristic results and plan algorithms start zeroed
+(`cublaslt.zig`: both heuristic arrays, the attention plan's heuristic and
+`TensorCorePlan.algo`; `dense_lt.zig`'s heuristic result, reviewed by
+a8fb). Test "cuBLASLt plans launch the same packed parameters whatever an
+earlier host path left on the stack": it builds the plan over a stack
+filled with 0xa5 and then 0x5a and captures the matmul at the E2B audio
+shapes; the packed bytes must be identical. A stack-zeroing workaround
+before captured submissions was tried first. It also verified, but it hid
+the cause and was dropped. The zeroing alone gives the same result (Debug,
+shared lane, no zeroing of the stack).
+
+**Served audio** (released test, E2B, 10 requests alternating two inputs):
+before, 0 replays and 0 relaunched frames; after, 4 replays and 5
+relaunched frames, rows equal to the eager layers on every request. The
+test now asserts both counters are above zero. The CUDA audio default is
+now planned (the held 30ccdde2f5), and the opt-in captured route is
+deleted (the held a9f92242d0, net -340 lines).
+
+**Audio timing** (glowworm GB10, ReleaseFast pruned dev CLI
+`gpt gemma4-vision --audio --request-reset`, exclusive priority lane,
+quiet GPU and idle gate before each arm, arms interleaved, two rounds,
+medians of passes 5 to 19, ms). Eager = the eager layers (non-plan,
+`--tower source`); captured = the opt-in captured route on the base tree
+(`ANTFLY_INFERENCE_CUDA_PROJECTOR_AUDIO_GRAPH=1`, non-plan); planned = the
+plan with forward replay. Rows identical across the three arms in every
+row.
+
+| Case | eager | captured | planned |
+|---|---|---|---|
+| E2B, 63 tokens | 17.86 / 17.01 | 18.28 / 16.59 | 19.01 / 15.78 |
+| E2B, 100 tokens | 22.02 / 21.74 | 21.46 / 22.11 | 20.86 / 20.48 |
+| E4B, 63 tokens | 17.77 / 19.12 | 17.34 / 18.36 | 16.76 / 16.59 |
+| E4B, 100 tokens | 23.23 / 21.47 | 21.39 / 22.51 | 20.23 / 19.73 |
+
+Planned is the fastest in seven of eight cells; the E2B 63-token first
+round is noise (15.78 in the second). Peak RSS of the whole run 3.5 GB.
+
+**Vision tower** (same host and method, `--image invoice.png --max-tokens
+280|1120 --request-reset`, medians of passes 5 to 11, two rounds, ms;
+source = the CUDA source tower, non-plan; planned = the plan with forward
+replay; rows identical between the arms in every row):
+
+| Case | source | planned |
+|---|---|---|
+| E2B, 270 tokens | 82.0 / 82.9 | 79.0 / 79.8 |
+| E2B, 1,098 tokens | 398.6 / 400.1 | 388.4 / 400.6 |
+| E4B, 270 tokens | 82.8 / 83.2 | 79.9 / 80.0 |
+| E4B, 1,098 tokens | 397.2 / 399.6 | 403.2 / 388.0 |
+| A4B, 270 tokens | 141.5 / 143.4 | 130.2 / 131.7 |
+| A4B, 1,098 tokens | 706.7 / 718.6 | 692.9 / 688.5 |
+
+At 1,098 tokens the tower had two reasons not to relaunch. The first was
+the generic rotary's position upload (`visionRope`,
+`CudaGraphCaptureUnsafeHostCopy`), which the fused norm-rope at every size
+on plan-2106 removed. The second was the arena: the projected rows (1,098
+x 1,536 F32, 6,746,112 bytes on E2B) are the forward's escaped result, and
+escape storage was capped at a flat 4 MiB per slot. A larger result stayed
+an ordinary allocation, which a relaunched frame cannot repeat ("not
+replayable: arena place missed ... of 6746112 bytes, in linearNoBias").
+Escape storage now follows the planned arena: per slot at least 4 MiB or
+a sixteenth of the arena, in total at least 64 MiB or a quarter
+(`plan_arena.zig` `maxEscapeBytes`/`maxEscapeTotal`, sized from the
+recorded layout because a first recording runs before the arena grows;
+test "CUDA plan arena escape bounds follow the planned arena"). With it,
+the 1,098-token E2B and A4B towers record a replay program by the fifth
+request (shared lane, stats). Escape storage costs two buffers per result
+for the backend's life: about 13.5 MB for an E2B 1,098-token tower and
+about 25 MB for A4B. The timings in the table were taken before the
+escape change, with the 1,098-token frame unframed; they are
+plan-against-source parity without replay at that size. E2B and E4B at
+1,120 went from about 720 to about 395 ms on both arms with the tower
+kernel fixes. The CUDA vision default is now planned
+(`sandwichTowerDefault`).
+
+**Against llama.cpp** (llama-mtmd-cli at
+`--image-min-tokens/--image-max-tokens 280|1120`, `--jinja -b 2048 -ub
+2048`, seven copies of the image in one process, "mtmd batch encoding
+done in" of copies 2 to 7, median, two rounds, same exclusive lane and
+checks; ours is the planned tower above):
+
+| Case | llama.cpp, ms | ours (planned), ms |
+|---|---|---|
+| E2B, 280 | 72 / 73 | 79.0 / 79.8 |
+| E2B, 1,120 | 574 / 576 | 388.4 / 400.6 |
+| E4B, 280 | 76 / 77 | 79.9 / 80.0 |
+| E4B, 1,120 | 571 / 573 | 403.2 / 388.0 |
+| A4B, 280 | 201 | 130.2 / 131.7 |
+| A4B, 1,120 | 1,584 | 692.9 / 688.5 |
+
+At 1,120 we are 30% under llama.cpp on E2B and E4B and 56% under on A4B.
+At 280, E2B and E4B are 5 to 10% behind it. That gap is in the tower's
+kernels (the vision encoder block owners' work), not the plan.
+
+**Verification.** Glowworm, Debug pruned test binary, shared lane, on the
+final tree: "CUDA released GGUF conformer audio E2B/E4B planned forward
+replays and gives the eager rows over changed prompt inputs" (E2B 4
+replays and 5 relaunched frames; E4B 13 and 14), "cuBLASLt plans launch
+the same packed parameters whatever an earlier host path left on the
+stack", the three "CUDA forward replay" tests, "CUDA plan frames relaunch
+with staged inputs at new addresses and record again for a new size", the
+two default tests, "CUDA plan arena escape bounds follow the planned
+arena": 13 selected, 13 passed (peak RSS 1.2 GB). `zig build check
+-Dstrip=true` with and without `-Dcuda=true` and
+`scripts/check_pruned_builds.sh --jobs 2` (68 builds, 0 failed) pass on
+stinkbug.
+
+**Not done.**
+- Timing the 1,098-token tower with replay (after the escape change).
+- The CUDA source tower is not deleted. Its loop
+  (`encodePositionedBatchResidentLed`) is shared with EmbeddingGemma 2 and
+  DiffusionGemma, and it is still the `--tower source` arm. Revisit once
+  those models move to the shared block.
+- The tower's 280-token gap to llama.cpp (kernels).

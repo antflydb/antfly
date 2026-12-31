@@ -94,6 +94,7 @@ pub const CUgraphKernelNodeGetParamsFn = *const fn (CUgraphNode, *CUDA_KERNEL_NO
 pub const CUgraphMemcpyNodeGetParamsFn = *const fn (CUgraphNode, *CUDA_MEMCPY3D) callconv(.c) CUresult;
 pub const CUgraphMemsetNodeGetParamsFn = *const fn (CUgraphNode, *CUDA_MEMSET_NODE_PARAMS) callconv(.c) CUresult;
 pub const CUfuncGetParamInfoFn = *const fn (CUfunction, usize, *usize, *usize) callconv(.c) CUresult;
+pub const CUfuncGetNameFn = *const fn (*?[*:0]const u8, CUfunction) callconv(.c) CUresult;
 
 pub const CUgraphExecUpdateResult = c_uint;
 pub const CUgraphInstantiateResult = c_uint;
@@ -258,6 +259,7 @@ pub const CudaDriver = struct {
         cuGraphMemcpyNodeGetParams: ?CUgraphMemcpyNodeGetParamsFn = null,
         cuGraphMemsetNodeGetParams: ?CUgraphMemsetNodeGetParamsFn = null,
         cuFuncGetParamInfo: ?CUfuncGetParamInfoFn = null,
+        cuFuncGetName: ?CUfuncGetNameFn = null,
         cuGraphInstantiate: *const fn (phGraphExec: *CUgraphExec, hGraph: CUgraph, flags: c_ulonglong) callconv(.c) CUresult,
         cuGraphInstantiateWithParams: ?*const fn (phGraphExec: *CUgraphExec, hGraph: CUgraph, instantiateParams: *CUDA_GRAPH_INSTANTIATE_PARAMS) callconv(.c) CUresult,
         cuGraphExecUpdate: ?CUgraphExecUpdateFn,
@@ -330,6 +332,7 @@ pub const CudaDriver = struct {
                 .cuGraphMemcpyNodeGetParams = lookupOptional(&lib, CUgraphMemcpyNodeGetParamsFn, "cuGraphMemcpyNodeGetParams"),
                 .cuGraphMemsetNodeGetParams = lookupOptional(&lib, CUgraphMemsetNodeGetParamsFn, "cuGraphMemsetNodeGetParams"),
                 .cuFuncGetParamInfo = lookupOptional(&lib, CUfuncGetParamInfoFn, "cuFuncGetParamInfo"),
+                .cuFuncGetName = lookupOptional(&lib, CUfuncGetNameFn, "cuFuncGetName"),
                 .cuGraphInstantiate = lookup(&lib, @TypeOf(@as(Table, undefined).cuGraphInstantiate), "cuGraphInstantiateWithFlags") catch return error.CudaSymbolMissing,
                 .cuGraphInstantiateWithParams = lookupOptional(&lib, *const fn (phGraphExec: *CUgraphExec, hGraph: CUgraph, instantiateParams: *CUDA_GRAPH_INSTANTIATE_PARAMS) callconv(.c) CUresult, "cuGraphInstantiateWithParams"),
                 .cuGraphExecUpdate = lookupGraphExecUpdate(&lib),

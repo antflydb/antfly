@@ -285,7 +285,8 @@ pub const DenseLt = struct {
         var max_workspace = self.workspace_bytes;
         if (fns.preferenceSetAttribute(pref, libraries_mod.CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, @sizeOf(usize)) != libraries_mod.CUBLAS_STATUS_SUCCESS) return error.CublasLtFallback;
 
-        var result: [1]libraries_mod.CublasLtMatmulHeuristicResult = undefined;
+        // Zeroed: the plan launches with the algorithm bytes cuBLASLt leaves unwritten.
+        var result: [1]libraries_mod.CublasLtMatmulHeuristicResult = .{std.mem.zeroes(libraries_mod.CublasLtMatmulHeuristicResult)};
         var count: c_int = 0;
         const status = fns.matmulAlgoGetHeuristic(handle, op_desc, a_desc, b_desc, c_desc, d_desc, pref, 1, &result, &count);
         if (status != libraries_mod.CUBLAS_STATUS_SUCCESS or count <= 0) return error.CublasLtFallback;

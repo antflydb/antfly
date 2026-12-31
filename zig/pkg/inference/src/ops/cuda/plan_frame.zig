@@ -346,6 +346,9 @@ pub const State = struct {
     /// construction (`resident_plan.Planner`): the first recording gets its
     /// executable, without waiting for a second that agrees.
     trust_first_recording: bool = false,
+    /// The open frame's inputs, for the fingerprint trace to name what a
+    /// moved kernel argument points into. Diagnostic only.
+    trace_inputs: []const CT = &.{},
 };
 
 /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why a second recording under one
@@ -463,6 +466,7 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
     self.plan_frame.frame_key = frame.key;
     self.plan_frame.step = step;
     if (relaunchable) startLog(self, frame, step != null, settled) catch dropLog(self);
+    self.plan_frame.trace_inputs = frame.inputs;
     // No CUDA step entry reads a batched step's other lanes' words: their
     // calls would bake their lanes' values in.
     if (step) |current| if (current.lane_count > 1) breakStepFor(self, "batched step lanes");
@@ -1266,6 +1270,7 @@ fn refuse(self: *CudaCompute, entry: *Relaunchable) void {
 pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
     const self = compute(ctx);
     if (!self.plan_frame.active) return;
+    defer self.plan_frame.trace_inputs = &.{};
     self.plan_frame.active = false;
     self.plan_frame.step = null;
     self.debug_cuda_graph_capture_active = false;
@@ -1325,6 +1330,7 @@ pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
 pub fn cancelFrame(ctx: *anyopaque) anyerror!void {
     const self = compute(ctx);
     dropLog(self);
+    self.plan_frame.trace_inputs = &.{};
     if (!self.plan_frame.active) return;
     self.plan_frame.active = false;
     self.plan_frame.step = null;
@@ -1351,11 +1357,28 @@ fn unreadable(why: []const u8, kind: c_uint) ?u64 {
     return null;
 }
 
-/// `ANTFLY_INFERENCE_PLAN_FINGERPRINT_TRACE=1`: each kernel node's function
-/// and argument bytes of the last fingerprinted graph, to name the first
-/// nodes where the next one differs (a recording that never agrees with the
-/// one before it). Diagnostic only.
-const TraceNode = struct { func: usize = 0, len: u16 = 0, bytes: [256]u8 = undefined };
+/// `ANTFLY_INFERENCE_PLAN_FINGERPRINT_TRACE=1`: each node's kind, kernel
+/// function and the bytes the fingerprint hashed for it (launch dimensions,
+/// each argument padded to 8 bytes, a library launch's packed arguments, a
+/// copy's or set's fields) of the last fingerprinted graph, to name the
+/// first nodes where the next one differs (a recording that never agrees
+/// with the one before it). Diagnostic only.
+const TraceNode = struct { kind: c_uint = 0, func: usize = 0, len: u16 = 0, bytes: [trace_node_bytes]u8 = undefined };
+const trace_node_bytes = 512;
+
+/// One node's hashed bytes as the trace keeps them.
+const TraceBuf = struct {
+    bytes: [trace_node_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn add(self: *TraceBuf, data: []const u8) void {
+        const padded = std.mem.alignForward(usize, data.len, 8);
+        if (self.len + padded > self.bytes.len) return;
+        @memcpy(self.bytes[self.len..][0..data.len], data);
+        @memset(self.bytes[self.len + data.len ..][0 .. padded - data.len], 0);
+        self.len += padded;
+    }
+};
 var trace_nodes: [4096]TraceNode = undefined;
 var trace_count: usize = 0;
 var trace_logged: u16 = 0;
@@ -1364,15 +1387,43 @@ fn traceEnabled() bool {
     return platform.env.getenvBool("ANTFLY_INFERENCE_PLAN_FINGERPRINT_TRACE");
 }
 
-fn traceKernel(at: usize, count: usize, func: usize, bytes: []const u8, grid: [3]c_uint) void {
+/// What `address` points into, for the trace: the planned arena, an
+/// escaped slot's storage, one of the open frame's inputs (by the address
+/// the recording reads, or a staged input's own storage), or none of them.
+fn describeAddress(self: *const CudaCompute, address: u64, out: []u8) []const u8 {
+    const arena = self.plan_arena.buffer;
+    if (address >= arena.ptr and address < arena.ptr + arena.len) return std.fmt.bufPrint(out, "arena +{d}", .{address - arena.ptr}) catch "arena";
+    for (self.plan_arena.escapes[0..self.plan_arena.escape_count], 0..) |escape, index| for (escape.buffers, 0..) |buffer, side| {
+        if (address >= buffer.ptr and address < buffer.ptr + buffer.len) return std.fmt.bufPrint(out, "escape {d} side {d} +{d}", .{ index, side, address - buffer.ptr }) catch "escape";
+    };
+    for (self.plan_frame.trace_inputs, 0..) |ct, index| {
+        const tensor = cuda_compute.tensorFromCt(ct);
+        if (address >= tensor.buffer.ptr and address < tensor.buffer.ptr + @max(tensor.buffer.len, 1)) return std.fmt.bufPrint(out, "input {d} +{d} ({d} bytes)", .{ index, address - tensor.buffer.ptr, tensor.buffer.len }) catch "input";
+    }
+    if (self.plan_frame.staging.getPtr(self.plan_frame.frame_key)) |staging| for (staging.buffers, 0..) |buffer, index| {
+        if (buffer.ptr != 0 and address >= buffer.ptr and address < buffer.ptr + buffer.len) return std.fmt.bufPrint(out, "staged copy of input {d} +{d}", .{ index, address - buffer.ptr }) catch "staged";
+    };
+    return "none of the arena, escapes or frame inputs";
+}
+
+fn kernelName(self: *const CudaCompute, func: driver_mod.CUfunction) []const u8 {
+    const get_name = self.ctx.driver.fns.cuFuncGetName orelse return "?";
+    var name: ?[*:0]const u8 = null;
+    if (get_name(&name, func) != driver_mod.CUDA_SUCCESS) return "?";
+    return std.mem.span(name orelse return "?");
+}
+
+fn traceNode(self: *const CudaCompute, at: usize, count: usize, kind: c_uint, func: driver_mod.CUfunction, buf: *const TraceBuf) void {
     if (at >= trace_nodes.len) return;
     const node = &trace_nodes[at];
-    const len: u16 = @intCast(@min(bytes.len, node.bytes.len));
-    if (at < trace_count and trace_logged < 24) {
-        if (node.func != func) {
+    const func_word = @intFromPtr(func);
+    const len: u16 = @intCast(buf.len);
+    const bytes = buf.bytes[0..len];
+    if (at < trace_count and trace_logged < 48) {
+        if (node.kind != kind or node.func != func_word) {
             trace_logged += 1;
-            std.log.info("cuda plan fingerprint: node {d} of {d}: another kernel ({x} was {x}), grid {any}", .{ at, count, func, node.func, grid });
-        } else if (!std.mem.eql(u8, node.bytes[0..node.len], bytes[0..len])) {
+            std.log.info("cuda plan fingerprint: node {d} of {d}: another node (kind {d} was {d}, {s})", .{ at, count, kind, node.kind, if (func != null) kernelName(self, func) else "-" });
+        } else if (!std.mem.eql(u8, node.bytes[0..node.len], bytes)) {
             trace_logged += 1;
             var word: usize = 0;
             while (word * 8 + 8 <= @min(len, node.len)) : (word += 1) {
@@ -1380,12 +1431,14 @@ fn traceKernel(at: usize, count: usize, func: usize, bytes: []const u8, grid: [3
             }
             const was = if (word * 8 + 8 <= node.len) std.mem.readInt(u64, node.bytes[word * 8 ..][0..8], .little) else 0;
             const now = if (word * 8 + 8 <= len) std.mem.readInt(u64, bytes[word * 8 ..][0..8], .little) else 0;
-            std.log.info("cuda plan fingerprint: node {d} of {d}: kernel {x} grid {any} argument word {d} was {x} now {x}", .{ at, count, func, grid, word, was, now });
+            var where: [96]u8 = undefined;
+            std.log.info("cuda plan fingerprint: node {d} of {d}: kind {d} {s} ({x}) word {d} of {d} was {x} now {x} ({s})", .{ at, count, kind, if (func != null) kernelName(self, func) else "-", func_word, word, len / 8, was, now, describeAddress(self, now, &where) });
         }
     }
-    node.func = func;
+    node.kind = kind;
+    node.func = func_word;
     node.len = len;
-    @memcpy(node.bytes[0..len], bytes[0..len]);
+    @memcpy(node.bytes[0..len], bytes);
 }
 
 fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
@@ -1404,7 +1457,6 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
     if (get_nodes(graph, nodes.ptr, &listed) != driver_mod.CUDA_SUCCESS or listed != count) return null;
     var hasher = std.hash.Wyhash.init(count);
     const tracing = traceEnabled();
-    var trace_bytes: [256]u8 = undefined;
     defer if (tracing) {
         trace_count = count;
     };
@@ -1412,6 +1464,9 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
         var kind: c_uint = 0;
         if (get_type(node, &kind) != driver_mod.CUDA_SUCCESS) return null;
         hasher.update(std.mem.asBytes(&kind));
+        var trace: TraceBuf = .{};
+        var trace_func: driver_mod.CUfunction = null;
+        defer if (tracing) traceNode(self, node_index, count, kind, trace_func, &trace);
         switch (kind) {
             driver_mod.CU_GRAPH_NODE_TYPE_KERNEL => {
                 var params: driver_mod.CUDA_KERNEL_NODE_PARAMS = .{};
@@ -1419,6 +1474,8 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
                 hasher.update(std.mem.asBytes(&@intFromPtr(params.func)));
                 const dims = [_]c_uint{ params.gridDimX, params.gridDimY, params.gridDimZ, params.blockDimX, params.blockDimY, params.blockDimZ, params.sharedMemBytes };
                 hasher.update(std.mem.sliceAsBytes(&dims));
+                trace_func = params.func;
+                if (tracing) trace.add(std.mem.sliceAsBytes(&dims));
                 // A library launch (cuBLASLt) packs its arguments into one
                 // buffer (`CU_LAUNCH_PARAM_BUFFER_POINTER` / `_SIZE` pairs):
                 // hash that buffer.
@@ -1440,10 +1497,10 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
                     const len = size orelse return unreadable("packed kernel arguments without a size", kind);
                     hasher.update(bytes[0..len]);
                     hasher.update(std.mem.asBytes(&len));
+                    if (tracing) trace.add(bytes[0..len]);
                     continue;
                 }
                 var index: usize = 0;
-                var traced: usize = 0;
                 while (index < 256) : (index += 1) {
                     var offset: usize = 0;
                     var size: usize = 0;
@@ -1452,19 +1509,12 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
                     const args = params.kernelParams orelse return unreadable("kernel without arguments", kind);
                     const arg: [*]const u8 = @ptrCast(args[index] orelse return unreadable("kernel argument missing", kind));
                     hasher.update(arg[0..size]);
-                    if (tracing) {
-                        // Each argument padded to 8 bytes, so a word index
-                        // is an argument index for pointer-sized arguments.
-                        var padded: [8]u8 = @splat(0);
-                        @memcpy(padded[0..@min(size, 8)], arg[0..@min(size, 8)]);
-                        if (traced + 8 <= trace_bytes.len) {
-                            @memcpy(trace_bytes[traced..][0..8], &padded);
-                            traced += 8;
-                        }
-                    }
+                    // Each argument padded to 8 bytes: after the four words
+                    // of launch dimensions, word 4 + n is argument n while
+                    // the arguments before it are at most 8 bytes each.
+                    if (tracing) trace.add(arg[0..size]);
                 }
                 hasher.update(std.mem.asBytes(&index));
-                if (tracing) traceKernel(node_index, count, @intFromPtr(params.func), trace_bytes[0..traced], .{ params.gridDimX, params.gridDimY, params.gridDimZ });
             },
             driver_mod.CU_GRAPH_NODE_TYPE_MEMCPY => {
                 var params: driver_mod.CUDA_MEMCPY3D = .{};
@@ -1479,12 +1529,14 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
                     params.Height,        params.Depth,
                 };
                 hasher.update(std.mem.sliceAsBytes(&fields));
+                if (tracing) trace.add(std.mem.sliceAsBytes(&fields));
             },
             driver_mod.CU_GRAPH_NODE_TYPE_MEMSET => {
                 var params: driver_mod.CUDA_MEMSET_NODE_PARAMS = .{};
                 if (memset_params(node, &params) != driver_mod.CUDA_SUCCESS) return null;
                 const fields = [_]u64{ params.dst, params.pitch, params.value, params.elementSize, params.width, params.height };
                 hasher.update(std.mem.sliceAsBytes(&fields));
+                if (tracing) trace.add(std.mem.sliceAsBytes(&fields));
             },
             driver_mod.CU_GRAPH_NODE_TYPE_EMPTY => {},
             else => return unreadable("node kind frames do not make", kind),

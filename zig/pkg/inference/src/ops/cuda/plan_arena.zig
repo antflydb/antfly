@@ -87,10 +87,23 @@ const Escape = struct {
 };
 const max_escapes = 1024;
 /// Escaped slots this large or larger stay ordinary allocations, and the
-/// escapes together stay under `max_escape_total`: they are kept for the
-/// backend's life.
-const max_escape_bytes = 4 << 20;
-const max_escape_total = 64 << 20;
+/// escapes together stay under the total: they are kept for the backend's
+/// life. Both follow the planned arena, at least 4 and 64 MiB: a forward
+/// whose result is large beside its arena (a vision tower's projected rows,
+/// 6.7 MB for 1,098 E2B tokens beside a 455 MB arena; Whisper small's 4.6 MB
+/// encoder output) gets escape storage, where a flat 4 MiB left it an
+/// ordinary allocation, which a relaunched frame cannot repeat ("arena place
+/// missed"), so the forward never relaunched.
+const min_escape_bytes: usize = 4 << 20;
+const min_escape_total: usize = 64 << 20;
+
+fn maxEscapeBytes(arena_bytes: usize) usize {
+    return @max(min_escape_bytes, arena_bytes / 16);
+}
+
+fn maxEscapeTotal(arena_bytes: usize) usize {
+    return @max(min_escape_total, arena_bytes / 4);
+}
 
 fn findEscape(state: *State, key: u64, index: usize) ?*Escape {
     const at = state.escape_slots.get(.{ key, index }) orelse return null;
@@ -108,12 +121,15 @@ fn provideEscapes(self: *CudaCompute, key: u64) void {
     const planner = &state.planner.?;
     var slots: [max_escapes]layout.Planner.EscapedSlot = undefined;
     const count = planner.escapedSlots(key, &slots);
+    // The arena this layout needs: a first recording runs before the
+    // arena has grown to it.
+    const arena_bytes = @max(state.buffer.len, if (planner.layouts.get(key)) |planned| planned.bytes else 0);
     for (slots[0..count]) |slot| {
-        if (slot.bytes >= max_escape_bytes) continue;
+        if (slot.bytes >= maxEscapeBytes(arena_bytes)) continue;
         if (findEscape(state, key, slot.index)) |escape| {
             if (escape.buffers[0].len >= slot.bytes) continue;
             if (escape.live[0] or escape.live[1]) continue;
-            if (state.escape_bytes - 2 * escape.buffers[0].len + 2 * slot.bytes > max_escape_total) continue;
+            if (state.escape_bytes - 2 * escape.buffers[0].len + 2 * slot.bytes > maxEscapeTotal(arena_bytes)) continue;
             var grown: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
             grown[0] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch continue;
             grown[1] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch {
@@ -131,7 +147,7 @@ fn provideEscapes(self: *CudaCompute, key: u64) void {
             continue;
         }
         if (state.escape_count == max_escapes) continue;
-        if (state.escape_bytes + 2 * slot.bytes > max_escape_total) continue;
+        if (state.escape_bytes + 2 * slot.bytes > maxEscapeTotal(arena_bytes)) continue;
         var buffers: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
         buffers[0] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch continue;
         buffers[1] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch {
@@ -642,4 +658,15 @@ test "a replay takes escape storage only when it holds the slot's size" {
     try std.testing.expectEqual(@as(?u64, 0x2000_0000), takeEscape(&state, &planner, 4096));
     try std.testing.expect(state.escapes[0].live[0]);
     planner.end(true);
+}
+
+test "CUDA plan arena escape bounds follow the planned arena" {
+    // Small forwards keep the flat floors.
+    try std.testing.expectEqual(min_escape_bytes, maxEscapeBytes(0));
+    try std.testing.expectEqual(min_escape_total, maxEscapeTotal(16 << 20));
+    // A 1,098-token E2B tower: 6,746,112 projected bytes beside a 455 MB
+    // arena get escape storage, both sides within the total.
+    const tower_arena: usize = 455_362_560;
+    try std.testing.expect(6_746_112 < maxEscapeBytes(tower_arena));
+    try std.testing.expect(2 * 6_746_112 <= maxEscapeTotal(tower_arena));
 }
