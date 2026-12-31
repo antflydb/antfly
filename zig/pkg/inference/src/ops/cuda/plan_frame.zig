@@ -240,7 +240,30 @@ const Staging = struct {
         owner.allocator.free(self.buffers);
         self.* = .{};
     }
+
+    /// Give the copies back without waiting for the device: launches that
+    /// read them may still be queued, so they go to the deferred frees.
+    fn release(self: *Staging, owner: *CudaCompute) void {
+        for (self.buffers) |*buffer| if (buffer.ptr != 0) cuda_compute.deferFreeWithoutWait(owner, buffer);
+        owner.allocator.free(self.buffers);
+        self.* = .{};
+    }
 };
+
+/// Free the staging copies of `frame_key` unless another relaunchable entry
+/// under that key (another arena state, `relaunchKey`) still holds an
+/// executable: its recording reads the copies at their addresses.
+fn releaseStagingUnlessShared(self: *CudaCompute, frame_key: u64) void {
+    const state = &self.plan_frame;
+    var others = state.relaunchable.valueIterator();
+    while (others.next()) |other| {
+        if (other.log.key == frame_key and other.exec != null) return;
+    }
+    if (state.staging.fetchRemove(frame_key)) |staged| {
+        var copies = staged.value;
+        copies.release(self);
+    }
+}
 
 /// A staged input whose header reads its staging copy while the open frame
 /// records, and the address it is put back to.
@@ -988,14 +1011,7 @@ fn evictOne(self: *CudaCompute) void {
         if (entry.exec != null) self.ctx.destroyGraphExec(entry.exec);
         const frame_key = entry.log.key;
         entry.log.deinit(self.allocator);
-        var others = state.relaunchable.valueIterator();
-        const shared = while (others.next()) |other| {
-            if (other.log.key == frame_key) break true;
-        } else false;
-        if (!shared) if (state.staging.fetchRemove(frame_key)) |staged| {
-            var copies = staged.value;
-            copies.deinit(self);
-        };
+        releaseStagingUnlessShared(self, frame_key);
     };
 }
 
@@ -1146,7 +1162,11 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
         }
         made += 1;
     }
-    // The recording reads the staged inputs from the frame's copies.
+    // The recording reads the staged inputs from the frame's copies. They
+    // are filled here, after every refusal above: a refusal after them would
+    // only lose the copies' work (the copies stay valid for the next
+    // recording, `releaseStagingUnlessShared`), but refusing first keeps a
+    // declined relaunch free of device work.
     if (staged_inputs != 0) for (frame.inputs, log.inputs, 0..) |tensor, address, index| {
         const source = cuda_compute.tensorFromCt(tensor);
         if (source.buffer.ptr == address) continue;
@@ -1199,11 +1219,9 @@ fn refuse(self: *CudaCompute, entry: *Relaunchable) void {
     self.ctx.destroyGraphExec(entry.exec);
     entry.exec = null;
     self.plan_frame.stats.refused += 1;
-    // The next recording stages afresh; the copies are not held meanwhile.
-    if (self.plan_frame.staging.fetchRemove(entry.log.key)) |staged| {
-        var copies = staged.value;
-        copies.deinit(self);
-    }
+    // The next recording stages afresh; the copies are not held meanwhile,
+    // unless a sibling entry's executable still reads them.
+    releaseStagingUnlessShared(self, entry.log.key);
 }
 
 /// End the recording and launch it. Nothing of the segment has run when
