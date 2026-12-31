@@ -8618,21 +8618,27 @@ fn plannedWhisperEncoder(self: *ArchSession, cb: *ops.ComputeBackend, allocator:
         allocator: std.mem.Allocator,
         config: whisper_arch.Config,
         features: ops.CT,
+        positions: ?ops.CT,
         shape: [3]i32,
 
         pub fn run(f: @This(), backend: *ops.ComputeBackend) !ops.CT {
+            if (f.positions) |ids| return whisper_arch.encoderForwardTensorPositioned(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]), ids);
             return whisper_arch.encoderForwardTensor(backend, f.allocator, f.config, f.features, @intCast(f.shape[0]), @intCast(f.shape[2]));
         }
     };
     const features = try cb.fromFloat32Shape(mel, &shape);
     defer cb.free(features);
+    // The position ids go up here too, so the forward holds no upload.
+    const positions = try whisper_arch.encoderPositionIds(cb, allocator, config, @intCast(shape[0]), @intCast(shape[2]));
+    defer if (positions) |ids| cb.free(ids);
     const key = plan_mod.key("whisper-encoder", &[_]usize{ @intCast(shape[0]), @intCast(shape[1]), @intCast(shape[2]) });
-    const forward = Forward{ .allocator = allocator, .config = config, .features = features, .shape = shape };
+    const forward = Forward{ .allocator = allocator, .config = config, .features = features, .positions = positions, .shape = shape };
+    const replay_inputs = [2]ops.CT{ features, positions orelse features };
     var options = plan_mod.optionsFor(cb);
     // The features are a new tensor each request: named by first use.
     options.adopt_foreign = true;
     options.foreign_by_order = true;
-    return plan_mod.runDetachedReplayable(cb.*, cache, key, options, Forward, forward, .{ .inputs = &.{features}, .host = 0 });
+    return plan_mod.runDetachedReplayable(cb.*, cache, key, options, Forward, forward, .{ .inputs = replay_inputs[0..if (positions != null) 2 else 1], .host = 0 });
 }
 
 /// A Decider decoder forward through a plan kept between requests
