@@ -281,7 +281,7 @@ pub const BackendTraits = struct {
 
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
-            .native => .{ .planned_decode = true },
+            .native => .{ .planned_decode = true, .planned_prefill = true },
             .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
             .cuda => .{ .attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
