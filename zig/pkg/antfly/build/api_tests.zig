@@ -749,6 +749,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "public table backup handler rejects an existing backup id",
             "public table backup handler exposes non-retryable fenced outcomes",
             "backup preparation preserves interruption errors",
+            "backup clients preserve remote WAL budget failures by code",
             "cold serving document batch acknowledges during startup preparation",
             "backup fence headers require a complete canonical fence",
             "fenced backup forwarding treats post-send transport failure as ambiguous",
