@@ -2870,6 +2870,17 @@ pub const RaftTableApplyStateMachine = struct {
                 return error.RaftApplyWriterUnavailable;
             }
         };
+        // A successor can replay older slots without owning the old route.
+        // Keep the failed check distinguishable without logging commands,
+        // placement identities, or signed statement contents.
+        var stage: enum { projection, replay, predecessor, route, placement, configuration, install, decode, apply } = .projection;
+        errdefer {
+            if (driver == .quepaxa) {
+                if (driver.quepaxa) |mounted| std.log.debug("QuePaxa statement apply interrupted group={} slot={}/{} mounted={} inherited={} stage={s} route_change={}", .{
+                    group_id, entry.term, entry.index, mounted.configuration, mounted.inherited != null, @tagName(stage), @import("statement_route.zig").changesRoute(entry.data),
+                });
+            }
+        }
         const projected_entry = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
         var record = projected_entry.route;
         defer record.deinit();
@@ -2877,13 +2888,16 @@ pub const RaftTableApplyStateMachine = struct {
             .raft => null,
             .quepaxa => |binding| binding orelse return error.InvalidTimelineOwner,
         };
+        stage = .replay;
         if (checkpoint) |mounted| try mounted.requireStatementReplay(group_id, entry, record.value.fence);
         if (projected_entry.predecessor) |prior| {
+            stage = .predecessor;
             try owner.verifyStatementPredecessor(self.alloc, &record.value, prior);
             return .covered;
         }
         const control = @import("statement_route.zig");
         if (control.changesRoute(entry.data)) {
+            stage = .route;
             const install = try control.decodeInstall(self.alloc, group_id, record.value.installed, entry.data);
             defer install.deinit();
             const expected = try install.record.encode(self.alloc, group_id);
@@ -2891,20 +2905,25 @@ pub const RaftTableApplyStateMachine = struct {
             const projected = try record.value.encode(self.alloc, group_id);
             defer self.alloc.free(projected);
             if (!std.mem.eql(u8, expected, projected)) return error.InvalidTimelineOwner;
+            stage = .placement;
             const member = if (checkpoint) |mounted|
                 try mounted.placementFor(group_id, mounted.configuration, record.value.fence)
             else
                 try (self.statement_server orelse return error.StorageKernelOwnerUnavailable).statementApplyPlacement(group_id);
+            stage = .configuration;
             const config = switch (driver) {
                 .raft => null,
                 .quepaxa => |binding| try binding.?.installationConfig(entry.term, install.intent),
             };
+            stage = .install;
             try owner.installStatementAtOrderedEntry(self.alloc, &install, member, config);
             return .exact;
         }
+        stage = .decode;
         const target = record.value.target();
         var decoded = try @import("statement_entry.zig").decode(self.alloc, target, entry.data);
         defer decoded.deinit(self.alloc);
+        stage = .apply;
         try self.applyInlineStatement(owner, group_id, entry, target, &decoded);
         return .exact;
     }
@@ -3793,6 +3812,23 @@ pub const RaftTableApplyStateMachine = struct {
                 if (binding) |b| if (b.group != group_id) return error.InvalidTimelineOwner;
                 const self: *RaftTableApplyStateMachine = if (binding) |b| b.owner else @ptrCast(@alignCast(ptr));
                 self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, own_projection, if (driver == .raft) .raft else .{ .quepaxa = binding }) catch |err| {
+                    if (err == error.InvalidTimelineOwner and binding != null and committed_entries.len == 1) {
+                        const entry = committed_entries[0];
+                        const control = @import("statement_route.zig");
+                        const family: enum { drain, route, statement, batch, other } = if (control.isDrain(entry.data))
+                            .drain
+                        else if (control.changesRoute(entry.data))
+                            .route
+                        else if (@import("statement_entry.zig").looksLikeEntry(entry.data))
+                            .statement
+                        else if (data_raft_batch.looksLikeEnvelope(entry.data))
+                            .batch
+                        else
+                            .other;
+                        std.log.warn("QuePaxa apply owner rejected group={} slot={}/{} mounted={} inherited={} family={s} own_projection={}", .{
+                            group_id, entry.term, entry.index, binding.?.configuration, binding.?.inherited != null, @tagName(family), own_projection,
+                        });
+                    }
                     if (!isRetryableDataApply(err) and err != error.Canceled)
                         std.log.warn("replicated apply failed driver={s} group={} first={} last={} snapshot={} err={s}", .{
                             @tagName(driver),
