@@ -260,8 +260,10 @@ pub const BackendTraits = struct {
     /// of several rows.
     planned_prefill: bool = false,
     /// Qwen 3.5 prompt chunks also run planned (`plannedPrefillChunk` with
-    /// the recurrent slot pair). Needs `planned_prefill`. Off until a
-    /// backend's planned chunks are measured no slower than its eager ones;
+    /// the recurrent slot pair). Needs `planned_prefill`. On where measured
+    /// no slower than eager chunks: Metal (LightOnOCR-3 0.8B and 4B pages
+    /// and 3k-token text, same text, 0 to 3% faster). Native stays eager
+    /// (a page prefilled 934-955 ms planned against 902-956 eager).
     /// `ANTFLY_GPT_PLAIN_KV=1` turns them on for a measurement arm.
     planned_recurrent_prefill: bool = false,
     /// A planned decode reserves paged KV ahead of the live length, to the
@@ -287,7 +289,7 @@ pub const BackendTraits = struct {
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true, .planned_prefill = true },
-            .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
+            .metal => .{ .prefers_resident_inputs = true, .cache_attention_visible_spans = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_prefill = true, .planned_recurrent_prefill = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
             .cuda => .{ .attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
