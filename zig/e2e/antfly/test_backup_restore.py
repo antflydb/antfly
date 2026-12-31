@@ -74,7 +74,11 @@ from encryption_qualification import (
     VOTER_TEXT_INDEX,
     indexed_body_schema as _indexed_body_schema,
 )
-from store_root_fixture import enroll_store_root_once as _enroll_store_root_once
+from store_root_fixture import (
+    enroll_internal_store_root as _enroll_internal_store_root,
+    enroll_store_root_once as _enroll_store_root_once,
+    volume_store_proof as _store_root_proof,
+)
 from encrypted_volumes import record_volume_evidence
 from helpers import (
     assert_created_index,
@@ -998,114 +1002,6 @@ def test_routed_document_reads_preserve_budget_on_every_gateway(
                 interval_s=0.1,
             )
             assert actual == expected, cluster.debug_logs()
-
-
-def _enroll_internal_store_root(proof, authorities, debug_logs):
-    # Keep the CLI representation intact. Internal identity and Ed25519
-    # fields are byte arrays, while the ML-DSA binding stays hexadecimal.
-    assert proof.get("replaces_root") is None
-    identity = dict(proof["identity"])
-    identity["root_incarnation"] = int(identity["root_incarnation"])
-    identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
-    if "pq_key_id" in identity:
-        identity["pq_key_id"] = list(bytes.fromhex(identity["pq_key_id"]))
-    proof = dict(
-        proof, identity=identity, signature=list(bytes.fromhex(proof["signature"]))
-    )
-    deadline = time.monotonic() + 45
-
-    def call(voter, query):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise requests.Timeout("store root enrollment deadline expired")
-        body = json.dumps(query).encode()
-        return requests.post(
-            f"{voter}/internal/v1/system-catalog",
-            data=body,
-            headers={
-                **internal_service_headers(),
-                **setting_authority_header(body, "admin"),
-                "Content-Type": "application/json",
-                "X-Antfly-Raft-Mutation-Remaining-Ms": str(
-                    max(1, min(5000, int(remaining * 1000)))
-                ),
-                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-            },
-            timeout=min(6, remaining),
-        )
-
-    def confirmed():
-        voters = authorities()
-        if not voters:
-            return False
-        for voter in voters:
-            try:
-                response = call(voter, {"store_root_enrollment_status": identity})
-            except (requests.ConnectionError, requests.Timeout):
-                return False
-            if response.status_code in (404, 503):
-                return False
-            assert _check_response(response) == identity
-        return True
-
-    # Only explicit non-application permits a new submission. After
-    # transport loss or an unknown outcome, observe the exact identity.
-    attempt = 0
-    while time.monotonic() < deadline:
-        voters = authorities()
-        if not voters:
-            time.sleep(0.2)
-            continue
-        voter = voters[attempt % len(voters)]
-        attempt += 1
-        try:
-            response = call(voter, {"store_root_enroll": proof})
-        except (requests.ConnectionError, requests.Timeout):
-            response = None
-        if response is not None:
-            outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-            if response.ok:
-                assert response.json() == identity
-            elif response.status_code == 503 and outcome == "not-applied-v1":
-                if wait_until(
-                    confirmed, timeout_s=max(0, min(2, deadline - time.monotonic()))
-                ):
-                    return
-                continue
-            elif response.status_code != 503 or outcome != "unknown-v1":
-                _check_response(response)
-        assert wait_until(confirmed, timeout_s=max(0, deadline - time.monotonic())), (
-            debug_logs()
-        )
-        return
-    pytest.fail(
-        f"store root enrollment {identity['store_id']} did not converge\n{debug_logs()}"
-    )
-
-
-def _store_root_proof(binary, volume, node_id, incarnation):
-    proof = subprocess.run(
-        [
-            binary,
-            "internal",
-            "store-root",
-            "proof",
-            "--replica-root-dir",
-            str(volume / f"data-{node_id}-replicas"),
-            "--metadata-incarnation",
-            incarnation,
-            "--node-id",
-            str(node_id),
-            "--store-id",
-            str(node_id),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-    )
-    return json.loads(proof.stdout)
 
 
 def _enroll_scaling_roots(cluster):
@@ -5785,9 +5681,11 @@ def test_setup_root_enrollment_recovers_exact_identity(monkeypatch, outcome, app
         return response
 
     monkeypatch.setattr(requests, "post", post)
-    monkeypatch.setitem(globals(), "internal_service_headers", dict)
-    monkeypatch.setitem(globals(), "setting_authority_header", lambda *_: {})
-    monkeypatch.setitem(globals(), "wait_until", lambda observation, **_: observation())
+    monkeypatch.setattr("store_root_fixture.internal_service_headers", dict)
+    monkeypatch.setattr("store_root_fixture.setting_authority_header", lambda *_: {})
+    monkeypatch.setattr(
+        "store_root_fixture.wait_until", lambda observation, **_: observation()
+    )
     cluster = SimpleNamespace(
         backend="quepaxa",
         metadata_admin_urls=["http://first", "http://second", "http://third"],

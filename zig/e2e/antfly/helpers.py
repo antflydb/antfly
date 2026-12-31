@@ -175,6 +175,31 @@ def create_index_payload(payload: dict, index_name: str) -> dict:
     return body
 
 
+def table_create_not_applied(response: requests.Response) -> bool:
+    """A 503 alone cannot distinguish a refused CREATE from a lost reply."""
+    if response.status_code != 503:
+        return False
+    outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+    if outcome in (None, "not-proposed-v1"):
+        return (
+            response.headers.get("X-Antfly-Metadata-Mutation-Not-Admitted", "")
+            .strip()
+            .lower()
+            == "true"
+        )
+    if outcome != "not-applied-v1":
+        return False
+    try:
+        detail = response.json()
+    except ValueError:
+        return False
+    return (
+        isinstance(detail, dict)
+        and detail.get("error") == "metadata_mutation_not_applied"
+        and detail.get("retryable") is True
+    )
+
+
 def create_index_with_retry(api, table_name: str, index_name: str, payload: dict):
     """Retry only the server's explicitly uncommitted table-definition CAS."""
     body = create_index_payload(payload, index_name)
