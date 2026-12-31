@@ -292,7 +292,7 @@ const CheckpointSyncBatch = struct {
         self.len = 0;
     }
 
-    fn finish(self: *@This(), store: *Store, staged: *std.ArrayListUnmanaged(StagedBlock), parent_pending: *bool, profile: bool, seal_ns: *u64, verify_ns: *u64) !void {
+    fn finish(self: *@This(), store: *Store, staged: *std.ArrayListUnmanaged(StagedBlock), parent_pending: *bool, profile: bool, seal_ns: *u64, verify_ns: *u64, cancellation: CancellationToken) !void {
         try staged.ensureUnusedCapacity(store.alloc, self.len);
         const entries = self.entries[0..self.len];
         self.len = 0;
@@ -302,7 +302,7 @@ const CheckpointSyncBatch = struct {
             const begin = if (profile) clock() else 0;
             if (try entry.sink.finishBeforeParentSync()) parent_pending.* = true;
             const durable = if (profile) clock() else 0;
-            staged.appendAssumeCapacity(try entry.sealed.verify(store, .none));
+            staged.appendAssumeCapacity(try entry.sealed.verify(store, cancellation));
             if (profile) {
                 seal_ns.* += durable -| begin;
                 verify_ns.* += clock() -| durable;
@@ -448,6 +448,26 @@ pub const WalPrefixBoundary = struct {
     generation: u64,
     committed_bytes: u64,
     covered_source_sequence: u64,
+    // In-memory identity of the immutable prefix before this append target.
+    manifest_generation: ?u64 = null,
+    sealed_count: u8 = 0,
+
+    fn stillPresent(self: WalPrefixBoundary, store: *const Store) bool {
+        const manifest = store.manifest orelse return self.manifest_generation == null and self.generation == store.wal_generation;
+        if (self.manifest_generation) |prior| {
+            if (prior != manifest.latest_generation) return false;
+        } else return self.generation == store.wal_generation;
+        const sealed = manifest.sealed_wals.slice();
+        if (self.generation == store.wal_generation) return self.sealed_count == sealed.len;
+        // A backup can rotate the active file while a merge is staging.
+        // Accept only the same append target sealed at its original position.
+        // A publication that consumed any prefix changed latest_generation.
+        if (self.sealed_count >= sealed.len or sealed[self.sealed_count].generation != self.generation) return false;
+        var before: u64 = 0;
+        for (sealed[0..self.sealed_count]) |extent| before += extent.committed_bytes;
+        return self.committed_bytes >= before and
+            self.committed_bytes - before <= sealed[self.sealed_count].committed_bytes;
+    }
 };
 
 const RecoveredWal = struct {
@@ -755,6 +775,8 @@ pub const Store = struct {
 
     pub fn walPrefixBoundary(self: *const Store) WalPrefixBoundary {
         return .{
+            .manifest_generation = if (self.manifest) |m| m.latest_generation else null,
+            .sealed_count = if (self.manifest) |m| m.sealed_wals.count else 0,
             .generation = self.wal_generation,
             .committed_bytes = self.wal_committed_bytes,
             .covered_source_sequence = self.covered_source_sequence,
@@ -773,7 +795,7 @@ pub const Store = struct {
     }
 
     pub fn shouldCheckpointWal(self: *const Store) bool {
-        return self.wal_has_mutations and self.wal_committed_bytes >= wal_checkpoint_bytes;
+        return self.walExtentPressure() or (self.wal_has_mutations and self.wal_committed_bytes >= wal_checkpoint_bytes);
     }
 
     /// Retain headroom for concurrent appends if maintenance falls behind.
@@ -1671,7 +1693,7 @@ pub const Store = struct {
             ((replace_base or mode == .replace_selected) and (!self.wal_has_mutations or reset_source_epoch));
         if (!authoritative_replacement and covered_source_sequence != self.covered_source_sequence) return error.InvalidVectorBlockPublicationBoundary;
         if (flattened_wal) |boundary| {
-            if (boundary.generation != self.wal_generation or
+            if (!boundary.stillPresent(self) or
                 boundary.covered_source_sequence > covered_source_sequence or
                 boundary.committed_bytes > self.wal_committed_bytes or
                 (covered_source_sequence > self.covered_source_sequence and
@@ -3703,6 +3725,11 @@ pub const Opened = struct {
     }
 
     pub fn stageWalCapturing(self: *Opened, force: bool, append_only: bool, capture: ?*CheckpointSharing) !?StagedWalCheckpoint {
+        return self.stageWalCancellable(force, append_only, capture, .none);
+    }
+
+    pub fn stageWalCancellable(self: *Opened, force: bool, append_only: bool, capture: ?*CheckpointSharing, cancellation: CancellationToken) !?StagedWalCheckpoint {
+        try cancellation.check();
         if (!self.store.wal_has_mutations) return null;
         var bounded = false;
         if (!append_only) if (self.store.manifest) |manifest| {
@@ -3719,14 +3746,14 @@ pub const Opened = struct {
             bounded = checkpointNeedsBound(delta_bytes, self.store.wal_committed_bytes, generations, limit);
         };
         const tiered = bounded or @import("dense_perf_experiments.zig").enabled("ANTFLY_SOURCE_VECTOR_TIERED_CHECKPOINT");
-        return self.stageWalWithTiersCapturing(force, append_only, tiered, capture);
+        return self.stageWalWithTiersCapturing(force, append_only, tiered, capture, cancellation);
     }
 
     fn stageWalToDeltaWithTiers(self: *Opened, force: bool, append_only: bool, tiered: bool) !?StagedWalCheckpoint {
-        return self.stageWalWithTiersCapturing(force, append_only, tiered, null);
+        return self.stageWalWithTiersCapturing(force, append_only, tiered, null, .none);
     }
 
-    fn stageWalWithTiersCapturing(self: *Opened, force: bool, append_only: bool, tiered: bool, capture: ?*CheckpointSharing) !?StagedWalCheckpoint {
+    fn stageWalWithTiersCapturing(self: *Opened, force: bool, append_only: bool, tiered: bool, capture: ?*CheckpointSharing, cancellation: CancellationToken) !?StagedWalCheckpoint {
         if (!self.store.wal_has_mutations) return null;
         if (!force and !self.store.shouldCheckpointWal()) return null;
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
@@ -3779,6 +3806,7 @@ pub const Opened = struct {
         var syncing: CheckpointSyncBatch = .{};
         defer syncing.abort();
         for (0..shard_count) |shard| {
+            try cancellation.check();
             const begin = if (profile) clock() else 0;
             var merge = try CompactionMerge.initSelected(self, shard, wal_by_shard[shard].items, generation, input_selection);
             defer merge.deinit();
@@ -3797,7 +3825,9 @@ pub const Opened = struct {
             );
             if (!compact_existing and warmVectorWritePolicy("wal")) output.sink.setCacheIntent(.normal);
             defer output.deinit();
-            while (try merge.next()) |latest| {
+            var records: usize = 0;
+            while (try merge.next()) |latest| : (records += 1) {
+                if (records % 1024 == 0) try cancellation.check();
                 // A partial merge must keep tombstones against the base and
                 // unselected runs. Compatible values keep their encoded bytes.
                 try latest.appendTo(&output.writer.page, self.store.alloc, &scratch);
@@ -3812,15 +3842,15 @@ pub const Opened = struct {
                 const receipt = try output.encodeReceipt();
                 syncing.append(try output.sink.startFileSync(), receipt);
                 if (profile) seal_ns += clock() -| encoded;
-                if (syncing.full()) try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
+                if (syncing.full()) try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns, cancellation);
             } else {
                 // A provider may choose a different sink per file. Preserve
                 // manifest shard order when switching back to serial output.
-                try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
+                try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns, cancellation);
                 try staged.ensureUnusedCapacity(self.store.alloc, 1);
                 const sealed = try output.sealForGeneration(if (self.store.storage.vtable.sync_parent_absolute != null) &parent_pending else null);
                 const durable = if (profile) clock() else 0;
-                staged.appendAssumeCapacity(try sealed.verify(&self.store, .none));
+                staged.appendAssumeCapacity(try sealed.verify(&self.store, cancellation));
                 if (profile) {
                     seal_ns += durable -| encoded;
                     verify_ns += clock() -| durable;
@@ -3828,7 +3858,7 @@ pub const Opened = struct {
             }
             if (compact_existing) self.discardShardResidentPages(shard, input_selection);
         }
-        try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
+        try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns, cancellation);
         // Every shard file is verified and data-synced. Persist all its names
         // in the common block directory before a caller can publish CURRENT.
         if (parent_pending) {
@@ -8639,6 +8669,17 @@ fn testNativeCompactionSuffix(sealed: bool) !void {
         .{ .kind = .upsert, .key = "a", .source_sequence = 2, .revision = 3, .vector = &.{4.0} },
         .{ .kind = .tombstone, .key = "b", .source_sequence = 2, .revision = 3 },
     }, 2, .{});
+    if (sealed) {
+        // Backup retained the new suffix, but the prefix still belongs to
+        // the staged build. A different layout or append target does not.
+        try std.testing.expect(try store.sealWal());
+        var stale = prefix;
+        stale.manifest_generation = 0;
+        try std.testing.expectError(error.InvalidVectorBlockPublicationBoundary, store.prepareStagedBaseBuild(&staged, .{ .flatten_prefix = stale }));
+        stale = prefix;
+        stale.sealed_count = 0;
+        try std.testing.expectError(error.InvalidVectorBlockPublicationBoundary, store.prepareStagedBaseBuild(&staged, .{ .flatten_prefix = stale }));
+    }
     // Reader allocation and suffix copying happen before the durable fence.
     // A source append in that interval must reject this prepared publication.
     var raced = try store.prepareStagedBaseBuild(&staged, .{ .flatten_prefix = prefix });
@@ -8653,7 +8694,8 @@ fn testNativeCompactionSuffix(sealed: bool) !void {
     if (sealed) {
         try std.testing.expectEqual(store.wal_generation, prepared.next.wal_generation);
         try std.testing.expectEqual(store.wal_committed_bytes - prefix.committed_bytes, prepared.next.wal_committed_bytes);
-        try std.testing.expectEqual(@as(u8, 0), prepared.next.manifest.?.sealed_wals.count);
+        try std.testing.expectEqual(@as(u8, 1), prepared.next.manifest.?.sealed_wals.count);
+        try std.testing.expectEqualDeep(store.manifest.?.sealed_wals.items[1], prepared.next.manifest.?.sealed_wals.items[0]);
     }
     var live_disk = try Store.openWithBlocks(alloc, memory.storage(), root);
     defer live_disk.deinit();
