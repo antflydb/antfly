@@ -10201,6 +10201,108 @@ test "CUDA prefill-only Q8_0 projections held as BF16 are one dequantized copy o
     };
 }
 
+test "CUDA BF16-projection gated FFN keeps BF16 gate, up and product, and its pre-norm form adds the norm and residual" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (!cudaTensorCoreQuantAvailable(&compute) or compute.cublaslt == null or compute.kernels.rms_norm_f32_bf16 == null) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const hidden = 256;
+    const inter = 512;
+    const rows = 24;
+    const names = [_][]const u8{ "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight", "model.layers.0.mlp.down_proj.weight" };
+    var dequantized: [3][]f32 = undefined;
+    compute.q8_packed_projections = true;
+    compute.q8_bf16_projections = true;
+    for (names, 0..) |name, which| {
+        const out_dim: usize = if (which == 2) hidden else inter;
+        const in_dim: usize = if (which == 2) inter else hidden;
+        const raw = try a.alloc(u8, out_dim * in_dim / 32 * 34);
+        defer a.free(raw);
+        for (0..out_dim * in_dim / 32) |block| {
+            const scale: f16 = @floatCast(0.004 + 0.0005 * @as(f32, @floatFromInt((block + which) % 5)));
+            std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
+            for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 29 + i * 13 + which * 7) % 255)) - 127)));
+        }
+        dequantized[which] = try a.alloc(f32, out_dim * in_dim);
+        try quant_codec.dequantizeToFloat32(.{ .known = .Q8_0 }, raw, dequantized[which]);
+        const loaded = weight_source_mod.LoadedWeight{
+            .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+            .quantized = true,
+            .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = raw, .shape = &.{ @intCast(out_dim), @intCast(in_dim) }, .allocator = a },
+        };
+        try compute.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
+    }
+    defer for (dequantized) |values| a.free(values);
+    compute.q8_packed_projections = false;
+    const gate = try cb.getWeight(names[0]);
+    defer cb.free(gate);
+    const up = try cb.getWeight(names[1]);
+    defer cb.free(up);
+    const down = try cb.getWeight(names[2]);
+    defer cb.free(down);
+    var x: [rows * hidden]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 41) % 97)) - 48)) / 32.0;
+    var norm_values: [hidden]f32 = undefined;
+    for (&norm_values, 0..) |*v, i| v.* = 0.75 + 0.002 * @as(f32, @floatFromInt(i % 50));
+    const input = try cb.fromFloat32Shape(&x, &.{ rows, hidden });
+    defer cb.free(input);
+    const norm = try cb.fromFloat32Shape(&norm_values, &.{hidden});
+    defer cb.free(norm);
+    const request: ops.GatedFfnNoBiasRequest = .{ .input = input, .gate_weight = gate, .up_weight = up, .down_weight = down, .rows = rows, .hidden_size = hidden, .intermediate_size = inter, .activation = .silu };
+    const plain = (try cb.gatedFfnNoBias(&request)).?;
+    defer cb.free(plain);
+    const got = try cb.toFloat32(plain, a);
+    defer a.free(got);
+    // F64 over the BF16 copies of the weights and the BF16 activation, the
+    // gate and up rows and their product rounded to BF16 as the kernels do.
+    const bf16 = struct {
+        fn round(value: f64) f64 {
+            return @as(f32, @bitCast(@as(u32, f32ToBf16BitsRoundNearestEven(@floatCast(value))) << 16));
+        }
+    }.round;
+    var product: [inter]f64 = undefined;
+    for (0..rows) |r| {
+        for (0..inter) |c| {
+            var g: f64 = 0;
+            var u: f64 = 0;
+            for (0..hidden) |k| {
+                const xv = bf16(x[r * hidden + k]);
+                g += xv * bf16(dequantized[0][c * hidden + k]);
+                u += xv * bf16(dequantized[1][c * hidden + k]);
+            }
+            g = bf16(g);
+            u = bf16(u);
+            product[c] = bf16(g / (1 + @exp(-g)) * u);
+        }
+        for (0..hidden) |c| {
+            var want: f64 = 0;
+            for (0..inter) |k| want += product[k] * bf16(dequantized[2][c * inter + k]);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), got[r * hidden + c], 0.02 * (1 + @abs(@as(f32, @floatCast(want)))));
+        }
+    }
+    // The pre-norm form is RMSNorm, the same FFN and the input added back.
+    var pre = request;
+    pre.setPreNormResidual(.{ .weight = norm, .eps = 1e-6 });
+    const fused = (try cb.gatedFfnNoBias(&pre)).?;
+    defer cb.free(fused);
+    const normed = try cb.rmsNorm(input, norm, hidden, 1e-6);
+    defer cb.free(normed);
+    var separate_request = request;
+    separate_request.input = normed;
+    const separate_ffn = (try cb.gatedFfnNoBias(&separate_request)).?;
+    defer cb.free(separate_ffn);
+    const separate = try cb.add(separate_ffn, input);
+    defer cb.free(separate);
+    const fused_values = try cb.toFloat32(fused, a);
+    defer a.free(fused_values);
+    const separate_values = try cb.toFloat32(separate, a);
+    defer a.free(separate_values);
+    for (fused_values, separate_values) |f, s| try std.testing.expectApproxEqAbs(s, f, 1e-3 * (1 + @abs(s)));
+    compute.q8_bf16_projections = false;
+}
+
 test "CUDA packed-only Q8_0 projections take tensor cores at one row and the int8 tiles bit for bit at several" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
