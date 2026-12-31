@@ -143,6 +143,15 @@ pub const Policy = struct {
     // Restore RPCs carry an explicit assignment. Other workers take it
     // from the internal request context and cannot create an assignment.
     assignment: enum { none, publication, restore } = .none,
+
+    /// The remote catalog carries an authenticated command, but never
+    /// delegates the local maintenance pass that captured metadata_work.
+    pub fn requiresLocalAssignment(self: Policy) bool {
+        return switch (self.assignment) {
+            .none, .restore => false,
+            .publication => true,
+        };
+    }
 };
 
 pub fn definition(tag: Tag) Policy {
@@ -320,11 +329,20 @@ pub fn definition(tag: Tag) Policy {
         .sql_type_bindings => .{ .access = .read, .grant = .admin },
         // These journaled DDL handlers observe submission at the proposal.
         // A failed decoder check or authority lookup can precede that point.
-        .sql_type_mutate, .sql_authorization_mutate, .sql_cast_mutate, .sql_routine_mutate => .{
+        .sql_catalog_mutate,
+        .sql_type_mutate,
+        .sql_authorization_mutate,
+        .sql_cast_mutate,
+        .sql_routine_mutate,
+        .sql_native_index_mutate,
+        .sql_extension_mutate,
+        .sql_sequence_mutate,
+        => .{
             .access = .mutation,
             .grant = .admin,
             .submission = .handler,
             .pre_admission = .not_applied,
+            .decoder = if (tag == .sql_catalog_mutate) .sql_catalog else .transition,
             .retry = .conditional,
         },
         .sql_type_outcome => .{ .access = .read, .grant = .admin },
@@ -336,20 +354,16 @@ pub fn definition(tag: Tag) Policy {
         .sql_publication_slot_control => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent, .authority = .publication },
         .sql_publication_collection_ack => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent, .assignment = .publication, .worker = .publication, .authority = .publication },
         .sql_catalog_prepare => .{ .access = .read, .grant = .admin, .retry = .conditional },
-        .sql_catalog_mutate => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .sql_catalog },
         .sql_catalog_outcome => .{ .access = .read, .grant = .admin, .consistency = .linearizable_receipt },
         .sql_native_index_prepare => .{ .access = .read, .grant = .admin },
-        .sql_native_index_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_native_index_outcome => .{ .access = .read, .grant = .admin },
         .sql_extension_snapshot => .{ .access = .read, .grant = .admin, .retry = .conditional },
-        .sql_extension_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_extension_outcome => .{ .access = .read, .grant = .admin },
         .sql_routine_outcome => .{ .access = .read, .grant = .admin },
         .sql_sequence_admission_head => .{ .access = .read, .grant = .admin },
         .sql_column_sequence_handoffs => .{ .access = .read, .grant = .admin },
         .sql_sequence_prepare => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_sequence_snapshot => .{ .access = .read, .grant = .admin, .authority = .sequence_retirement },
-        .sql_sequence_mutate => .{ .pre_admission = .not_applied, .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_sequence_outcome => .{ .access = .read, .grant = .admin },
         .sql_sequence_counter_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent },
         .sql_sequence_counter_outcome => .{ .access = .read, .grant = .admin },
@@ -616,6 +630,12 @@ test "every catalog operation declares its authority, execution and retry bounda
 }
 
 test "catalog delegation binds only the authority of the verified command" {
+    try std.testing.expect(definition(.sql_publication_advance).requiresLocalAssignment());
+    try std.testing.expect(definition(.sql_publication_collection_ack).requiresLocalAssignment());
+    try std.testing.expect(!definition(.sql_publication_capture_work).requiresLocalAssignment());
+    try std.testing.expect(!definition(.sql_publication_slot_control).requiresLocalAssignment());
+    try std.testing.expect(!definition(.restore_worker_apply).requiresLocalAssignment());
+
     const grant: Context = .{ .setting_admin = true };
     const fk: Call = .{ .fk_generation_table_locked = undefined };
     const index: Call = .{ .relational_index_owner_ack = undefined };
@@ -695,10 +715,6 @@ test "catalog delegation gates storage policy status before a replicated read" {
 }
 
 test "catalog routing preserves admission certainty and capability floors" {
-    const call: Call = .{ .sql_sequence_mutate = undefined };
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.NotLeader, false));
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.ConcurrencyUnavailable, false));
-    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, call.routedMutationError(error.MetadataMutationOutcomeUnknown, true));
     const enroll: Call = .{ .store_root_enroll = undefined };
     try std.testing.expect(enroll.tracksSQLSubmission());
     try std.testing.expectEqual(error.MetadataMutationNotApplied, enroll.routedMutationError(error.NotLeader, false));
@@ -711,13 +727,17 @@ test "catalog routing preserves admission certainty and capability floors" {
     const raw: Call = .{ .schema_validation_submit = "" };
     try std.testing.expectEqual(.schema_validation, raw.wire());
     const journaled = [_]Call{
+        .{ .sql_catalog_mutate = undefined },
+        .{ .sql_sequence_mutate = undefined },
+        .{ .sql_native_index_mutate = undefined },
+        .{ .sql_extension_mutate = undefined },
         .{ .sql_type_mutate = undefined },
         .{ .sql_authorization_mutate = undefined },
         .{ .sql_cast_mutate = undefined },
         .{ .sql_routine_mutate = undefined },
     };
     for (journaled) |mutation_call| try std.testing.expect(mutation_call.tracksSQLSubmission());
-    for ([_]Call{ raw, call, enroll } ++ journaled) |operation| {
+    for ([_]Call{ raw, enroll } ++ journaled) |operation| {
         for ([_]anyerror{ error.NotLeader, error.ConcurrencyUnavailable, error.DeadlineExceeded, error.Timeout }) |err| {
             try std.testing.expectEqual(error.MetadataMutationNotApplied, operation.routedMutationError(err, false));
             try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, operation.routedMutationError(err, true));

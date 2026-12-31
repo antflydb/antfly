@@ -1132,7 +1132,7 @@ fn executeNativeIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.A
     var receipt = try recovery.newReceipt(allocators.result, a, observation, prepared.revision);
     errdefer receipt.deinit(allocators.result);
     try context.ensureActive();
-    const bytes = server.source.systemCatalog(a, private, .{ .sql_native_index_mutate = request }) catch null;
+    const bytes = try @import("../recovery/catalog_recovery.zig").journaledReply(server.source.systemCatalog(a, private, .{ .sql_native_index_mutate = request }));
     var outcome = if (bytes) |value| recovery.decodeOutcome(a, value, observation, prepared.revision) else null;
     if (outcome == null) outcome = recovery.observe(server, identity, context, a, observation, prepared.revision);
     if (outcome) |known| {

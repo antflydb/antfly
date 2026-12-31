@@ -349,6 +349,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
             const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
             try request.ensureActive();
             try input.authorizeDelegation(request);
+            if (input.policy().requiresLocalAssignment()) return error.Forbidden;
             if (input.policy().read_strategy == .write_validation) return readWriteValidation(self, alloc, request, input.write_validation);
             if (!isSystemCatalogMutation(input)) return readSystemCatalog(self, alloc, request, input);
             // Even ambiguous definition writes may have committed new topology.

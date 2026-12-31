@@ -239,7 +239,7 @@ fn executePublication(root: *Adapter, allocators: catalog.DdlAllocators, ddl: as
     var receipt = try ordinary.newReceipt(allocators.result, a, observation);
     errdefer receipt.deinit(allocators.result);
     const response = root.server.source.systemCatalog(a, private, .{ .sql_catalog_mutate = command }) catch |err| switch (err) {
-        error.StoreRootEnrollmentChanged, error.CatalogPublicationProofPending => return err,
+        error.StoreRootEnrollmentChanged, error.CatalogPublicationProofPending, error.MetadataMutationNotApplied => return err,
         else => null,
     };
     const known = if (response) |value| ordinary.decodeOutcome(a, value, observation) else null;
