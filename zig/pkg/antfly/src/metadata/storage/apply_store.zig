@@ -19850,6 +19850,85 @@ test "metadata raft apply store statement frontier resumes a QuePaxa prefix cove
     try qualifyPagedActivation(.quepaxa, statement_evidence.per_page + 1);
 }
 
+test "metadata raft apply store statement frontier caches only an exact pinned preparation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = std.heap.ArenaAllocator.init(a);
+    defer paths.deinit();
+    const root = try statement_cover.protectedStore(paths.allocator(), tmp.dir, "confirmation");
+    const group = group_ids.main_metadata_group_id;
+    const incarnation = "0123456789abcdef0123456789abcdef".*;
+    const table = metadata.TableRecord{ .table_id = 9, .name = "rows", .schema_json = "{}", .requires_statement_timeline = true };
+    // Publish a run, then exercise further changes in the mutable overlay.
+    var seed = root;
+    seed.flush_threshold = 1;
+    _ = try seedStatementCover(a, seed, group, incarnation, table, null, statement_cover_issuers[0..1], &.{
+        .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" },
+        .{ .table_id = 9, .group_id = 302, .start_key = "m" },
+    });
+    var store = try statement_cover.reopen(root);
+    defer store.deinit();
+    const before = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(before);
+    var ranges: [2]statement_activation.Base.Range = undefined;
+    const base = try store.statementBase(group, incarnation, 9, &.{ 301, 302 }, &ranges, .{}) orelse return error.MissingStatementBase;
+    var owners: [2]statement_activation.Range = undefined;
+    for (&owners, ranges) |*owner, range| owner.* = .{
+        .group = range.group,
+        .shard = range.shard,
+        .range = range.range,
+        .bounds = range.bounds,
+        .primary_root = range.group + 100,
+        .placement = statement_cover_issuers[0].placement,
+    };
+    const intent = statement_activation.Intent{ .metadata_group = group, .table = 9, .incarnation = incarnation, .definition = base.definition, .generation = base.generation, .ranges = &owners, .baseline = 6 };
+    const bytes = try std.json.Stringify.valueAlloc(a, intent, .{});
+    defer a.free(bytes);
+    try store.applyStandaloneCommand(group, .{ .prepare_statement_timeline = bytes });
+    const check = apply_contract.StatementPreparationCheck{ .table = 9, .name = table.name, .incarnation = incarnation, .digest = try intent.digest(a) };
+    try t.expect(try store.statementPreparationMatches(group, check, .{}));
+    try t.expect(try store.statementPreparationMatches(group, check, .{}));
+    try t.expectEqual(1, store.preparation_confirmation.hits);
+    try t.expectError(error.CatalogRoutingSnapshotTimeout, store.statementPreparationMatches(group, check, .{ .deadline_ns = 0 }));
+    try t.expect(!try store.statementPreparationMatches(group + 1, check, .{}));
+    var changed = check;
+    changed.name = "Rows";
+    try t.expect(!try store.statementPreparationMatches(group, changed, .{}));
+    changed = check;
+    changed.table += 1;
+    try t.expect(!try store.statementPreparationMatches(group, changed, .{}));
+    changed = check;
+    changed.digest[0] ^= 1;
+    try t.expect(!try store.statementPreparationMatches(group, changed, .{}));
+    changed = check;
+    changed.incarnation[0] ^= 1;
+    try t.expect(!try store.statementPreparationMatches(group, changed, .{}));
+    {
+        // Contention bypasses the cache without blocking the RPC.
+        try t.expect(store.preparation_confirmation.mutex.tryLock());
+        defer store.preparation_confirmation.mutex.unlock();
+        try t.expect(try store.statementPreparationMatches(group, check, .{}));
+    }
+    // Change a late range without touching the command, table, membership
+    // fence or applied checkpoint. Reinstalling identical bytes also yields
+    // a different pinned view and must not resurrect the old result.
+    var buf: [192]u8 = undefined;
+    const key = try rangeKeyForGroup(&buf, group, 302);
+    const original = try store.store.get(a, key);
+    defer a.free(original);
+    try store.store.delete(key);
+    try t.expectError(error.InvalidTableTransitionFence, store.statementPreparationMatches(group, check, .{}));
+    try store.store.put(key, original);
+    try t.expect(try store.statementPreparationMatches(group, check, .{}));
+    try t.expectEqual(1, store.preparation_confirmation.hits);
+    try t.expect(try store.statementPreparationMatches(group, check, .{}));
+    try t.expectEqual(2, store.preparation_confirmation.hits);
+    try t.expect(try store.snapshotBuilder().installSnapshot(a, group, 1, before));
+    try t.expect(!try store.statementPreparationMatches(group, check, .{}));
+}
+
 test "statement hybrid scale authenticates 4096 placements across a cold checkpoint" {
     try qualifyPagedActivation(.raft, statement_evidence.max_ranges);
 }
@@ -26099,6 +26178,7 @@ fn verifyGraphPolicyCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.DocSt
 
 pub const ApplyStore = struct {
     frontier_admission: FrontierAdmission = .{},
+    preparation_confirmation: PreparationConfirmation = .{},
     // Counts visited index rows, including rows not ultimately deleted, so
     // regressions can assert that completion work is bounded by one range.
     restore_cleanup_rows_visited: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
@@ -49783,6 +49863,59 @@ pub const ApplyStore = struct {
         return bytes;
     }
 
+    // One positive result for an immutable, owner-local metadata read. The
+    // full LSM snapshot key covers the namespace, run version and all ordered
+    // memtables, including tombstones. A catalog revision or applied index
+    // alone cannot rule out a replaced snapshot or a direct row change.
+    const PreparationConfirmation = struct {
+        const View = [256]u8;
+        const Name = [1024]u8;
+        mutex: std.atomic.Mutex = .unlocked,
+        view: View = undefined,
+        view_len: usize = 0,
+        group: u64 = undefined,
+        table: u64 = undefined,
+        incarnation: [32]u8 = undefined,
+        digest: [32]u8 = undefined,
+        name: Name = undefined,
+        name_len: usize = undefined,
+        hits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+
+        fn pinnedView(owner: *ApplyStore, txn: *const docstore.DocStore.Txn, check: apply_contract.StatementPreparationCheck, buf: *View) ?[]const u8 {
+            // Only this store's own LSM contains the entire check as
+            // inline values. Borrowed, transient and unversioned reads
+            // take the authoritative path without retaining any handle.
+            if (owner.backend == null or txn.payload_session != null or check.name.len > @sizeOf(Name)) return null;
+            const read = if (txn.read) |*read| read else return null;
+            const key = read.snapshotCacheKey(buf) orelse return null;
+            if (key.len == 0 or key.len > buf.len) return null;
+            return key;
+        }
+
+        fn matches(self: *@This(), view: []const u8, group: u64, check: apply_contract.StatementPreparationCheck) bool {
+            if (!self.mutex.tryLock()) return false;
+            defer self.mutex.unlock();
+            if (self.view_len == 0 or !std.mem.eql(u8, self.view[0..self.view_len], view) or
+                self.group != group or self.table != check.table or !std.meta.eql(self.incarnation, check.incarnation) or
+                !std.meta.eql(self.digest, check.digest) or !std.mem.eql(u8, self.name[0..self.name_len], check.name)) return false;
+            if (builtin.is_test) self.hits += 1;
+            return true;
+        }
+
+        fn remember(self: *@This(), view: []const u8, group: u64, check: apply_contract.StatementPreparationCheck) void {
+            if (!self.mutex.tryLock()) return;
+            defer self.mutex.unlock();
+            self.view_len = view.len;
+            @memcpy(self.view[0..view.len], view);
+            self.group = group;
+            self.table = check.table;
+            self.incarnation = check.incarnation;
+            self.digest = check.digest;
+            self.name_len = check.name.len;
+            @memcpy(self.name[0..check.name.len], check.name);
+        }
+    };
+
     /// Confirmations keep the full vector inside the storage owner. Bind
     /// the name, incarnation, digest and placement cover to one transaction
     /// after the caller's new leadership barrier.
@@ -49790,10 +49923,18 @@ pub const ApplyStore = struct {
         try budget.checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
+        var storage: PreparationConfirmation.View = undefined;
+        const view = PreparationConfirmation.pinnedView(self, &txn, check, &storage);
+        if (view) |key| if (self.preparation_confirmation.matches(key, group, check)) {
+            try budget.checkpoint();
+            return true;
+        };
         var buf: [192]u8 = undefined;
         const value = try stagingGet(&txn, try statementActivationKey(&buf, group, check.table)) orelse return false;
         if (try StatementActivationReceipt.read(value) != null) return false;
-        return self.validateStatementPreparationTxn(&txn, group, check.table, value, check, budget);
+        if (!try self.validateStatementPreparationTxn(&txn, group, check.table, value, check, budget)) return false;
+        if (view) |key| self.preparation_confirmation.remember(key, group, check);
+        return true;
     }
 
     fn validateStatementPreparationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, table: u64, bytes: []const u8, expected: ?apply_contract.StatementPreparationCheck, budget: StatementBudget) !bool {
