@@ -22294,3 +22294,10 @@ the token ids).**
 - `zig build check -Dstrip=true` with and without `-Dcuda=true`: passed.
 - Debug CUDA `test-bin`: built.
 - `scripts/check_pruned_builds.sh --jobs 2`: 68 builds, 0 failed.
+
+**A4B image prompts on planned chunks** (measurement build 8af1ff79bd,
+served, medians of 5, plan / resident / llama.cpp with mmproj, ms): first
+token 280.3 / 278.2 / 385.6, 64 tokens 1,143 / 1,158 / 1,204. Same text in
+plan and resident. The image's visible spans reach the sliding layers
+through CUDA's new `cacheAppendAttentionSpans`. A4B media now takes planned
+chunks on CUDA too.

@@ -2321,8 +2321,8 @@ pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Co
 
 /// Whether a model's prompt chunks (`media`: its prepared media prompts)
 /// run as planned forwards over its paged KV views: where the backend
-/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B
-/// and E4B (text and media) and 26B-A4B text take them, the models whose
+/// offers them (`BackendTraits.planned_prefill`). On CUDA only Gemma 4 E2B,
+/// E4B and 26B-A4B (text and media) take them, the models whose
 /// planned chunks were measured at least as fast as their gated or resident
 /// prefill with the same tokens (GB10, served); other models keep their
 /// prefill there until they are measured.
@@ -2330,12 +2330,13 @@ pub fn plannedPrefillRequested(traits: ops.BackendTraits, backend: ops.BackendKi
     if (!traits.planned_prefill) return false;
     if (backend != .cuda) return true;
     if (config.family != .gemma) return false;
-    // 26B-A4B text: planned chunks are level with the resident prefill, same
-    // text (GB10, served, 400 to 130,902 tokens: 8,610 against 8,596 ms at
-    // 31,772; plan-execution.md, "Gemma 4 26B-A4B planned decode on CUDA").
-    // Its image prompts keep the resident prefill until measured with the
-    // first-chunk fix.
-    if (config.usesMoe()) return !media and gemma4_runtime.hasQualifiedA4bDecoder(config.*);
+    // 26B-A4B: planned chunks are level with the resident prefill, same text
+    // (GB10, served, 400 to 130,902 tokens: 8,610 against 8,596 ms at
+    // 31,772; an image prompt 280 against 278 ms to the first token, its
+    // visible spans through `cacheAppendAttentionSpans`; plan-execution.md,
+    // "Gemma 4 26B-A4B planned decode on CUDA").
+    _ = media;
+    if (config.usesMoe()) return gemma4_runtime.hasQualifiedA4bDecoder(config.*);
     // E2B and E4B media prompts: planned chunks give the gated prefill's text
     // at its speed or faster (GB10, served, image and 5 s audio: E2B 112.7
     // against 113.0 ms, E4B 133.2 against 142.3 ms to the first token).
