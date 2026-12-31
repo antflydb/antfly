@@ -3443,6 +3443,7 @@ class ThreeByThreeBackupCluster:
         node_ids: Iterable[int] | None = None,
         offline_data: tuple[int, ...] = (),
         physical_only: bool = False,
+        fixed_topology: tuple[int, set[int]] | None = None,
     ) -> tuple[int, set[int]] | None:
         # Cold-quorum recovery intentionally leaves a minority down.
         # Still require the complete voter roster on every metadata replica.
@@ -3464,10 +3465,16 @@ class ThreeByThreeBackupCluster:
             )
         else:
             snapshots = self.metadata_snapshots()
+        # After cutover the voter heartbeats can still be catching up. Keep
+        # the table, groups and exact roster fixed on every observation.
+        if fixed_topology is not None:
+            assert expected_count == len(expected_node_ids)
         if any(snapshot is None for snapshot in snapshots):
+            assert fixed_topology is None, table_name
             return None
 
         expected_table = self.table_ids.get(table_name)
+        ready = True
         topology = None
         placements = None
         for snapshot in snapshots:
@@ -3487,6 +3494,8 @@ class ThreeByThreeBackupCluster:
                 ),
                 None,
             )
+            if fixed_topology is not None:
+                assert table_id == fixed_topology[0], table_name
             if not table_id:
                 return None
             group_ids = {
@@ -3495,10 +3504,14 @@ class ThreeByThreeBackupCluster:
                 if isinstance(record, dict)
                 and int(record.get("table_id", 0)) == table_id
             }
+            placed_nodes_by_group = _placement_rosters(snapshot, group_ids)
+            if fixed_topology is not None:
+                assert group_ids == fixed_topology[1], table_name
+                assert placed_nodes_by_group == {
+                    group: expected_node_ids for group in group_ids
+                }, table_name
             if len(group_ids) != shard_count:
                 return None
-
-            placed_nodes_by_group = _placement_rosters(snapshot, group_ids)
             if any(
                 len(placed_nodes) != expected_count
                 or not placed_nodes.issubset(expected_node_ids)
@@ -3528,23 +3541,31 @@ class ThreeByThreeBackupCluster:
                     for group_id, nodes in placed_nodes_by_group.items()
                     for node_id in nodes
                 ):
+                    assert fixed_topology is None, table_name
                     return None
             elif set(statuses) != group_ids or any(
-                status.get("leader_known") is not (backend == "raft")
-                or (backend == "quepaxa" and not status.get("voter_set_known"))
-                or status.get("voter_count_known") is not True
+                status.get("voter_count_known") is not True
                 or int(status.get("voter_count", 0)) != expected_count
                 or int(status.get("healthy_voter_reports", 0)) < expected_count
                 for status in statuses.values()
             ):
+                assert fixed_topology is None, table_name
                 return None
+            elif any(
+                status.get("leader_known") is not (backend == "raft")
+                or (backend == "quepaxa" and not status.get("voter_set_known"))
+                for status in statuses.values()
+            ):
+                # A pending heartbeat on this catalog replica must not
+                # hide placement drift on another one.
+                ready = False
             observed = (table_id, group_ids)
             if topology is not None and topology != observed:
                 return None
             topology = observed
         # Return the exact identities whose placement/status we just checked.
         # A second HTTP probe can time out even after convergence succeeded.
-        return topology
+        return topology if ready else None
 
     def restore_progress_cleared(self, table_name: str) -> bool:
         self.assert_processes_alive()

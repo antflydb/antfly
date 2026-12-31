@@ -2163,15 +2163,25 @@ def test_tenant_partition_pool(tenant_cluster):
     rule = {"tenant_id": "t0", "consensus_groups": "partition", "node_ids": pool}
     endpoints = _activate_tenant_tables(c, tables, placement={"overrides": [rule]})
 
-    def converged():
-        return c.fully_replicated_topology(
-            "tenant_copy", shard_count=1, node_ids=pool
-        ) and all(
-            c.fully_replicated_topology(name, shard_count=1, node_ids=shared)
-            for name in ("tenant_grants", "tenant_docs")
-        )
+    def converged(fixed=None):
+        observations = {
+            name: c.fully_replicated_topology(
+                name,
+                shard_count=1,
+                node_ids=nodes,
+                physical_only=True,
+                fixed_topology=fixed[name] if fixed is not None else None,
+            )
+            for name, nodes in (
+                ("tenant_copy", pool),
+                ("tenant_grants", shared),
+                ("tenant_docs", shared),
+            )
+        }
+        return observations if all(observations.values()) else None
 
-    assert wait_until(converged, timeout_s=180, interval_s=0.5), [
+    initial = wait_until(converged, timeout_s=180, interval_s=0.5)
+    assert initial, [
         (intent["record"]["group_id"], intent["peer_node_ids"])
         for snapshot in c.last_metadata_snapshots[:1]
         if snapshot
@@ -2222,7 +2232,10 @@ def test_tenant_partition_pool(tenant_cluster):
         ["isolated", _native_key("t0", "a")],
     )
     assert sql("SELECT label FROM tenant_copy")["rows"] == [["isolated"]]
-    assert converged()
+    # A follower can report the new applied index before the leader.
+    # Wait for current evidence on every replica, holding placement fixed.
+    final = wait_until(lambda: converged(initial), timeout_s=10, interval_s=0.25)
+    assert final == initial
     c.assert_processes_alive()
 
 
