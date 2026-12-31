@@ -24,6 +24,7 @@ import shlex
 import tempfile
 import unittest
 from collections import Counter
+from functools import cached_property
 from pathlib import Path
 
 from check_zig_checksum_usage import SKIP_DIRS, Token, delimiter_pairs, tokens
@@ -180,6 +181,28 @@ REVIEWED = [
 ]
 
 
+class PolicySource:
+    """Share one Zig file within its I/O audit, never across files or runs."""
+
+    def __init__(self, text):
+        self.text = text
+
+    @cached_property
+    def raw(self):
+        ts = tokens(self.text)
+        return ts, delimiter_pairs(ts)
+
+    @cached_property
+    def selectors(self):
+        if "@field" not in self.text:
+            return self.raw
+        ts, pairs = self.raw
+        # Operations must still observe the literal @field form. Only the
+        # module alias scanner wants the equivalent dotted selector.
+        normalized = normalize_selectors(ts.copy(), pairs)
+        return normalized, delimiter_pairs(normalized)
+
+
 def operations(
     source,
     methods=WRITERS,
@@ -194,10 +217,10 @@ def operations(
     names = methods | set(bare)
     if check_binding:
         names.add("storage_binding")
-    if not any(name in source for name in names):
+    syntax = source if isinstance(source, PolicySource) else PolicySource(source)
+    if not any(name in syntax.text for name in names):
         return
-    ts = tokens(source)
-    pairs = delimiter_pairs(ts)
+    ts, pairs = syntax.raw
     skip_until = -1
     functions = []
     function = None
@@ -361,7 +384,10 @@ def policy_tokens(source):
     ts = tokens(source)
     if "@field" not in source:
         return ts
-    pairs = delimiter_pairs(ts)
+    return normalize_selectors(ts, delimiter_pairs(ts))
+
+
+def normalize_selectors(ts, pairs):
     skip = set()
     for i, token in enumerate(ts):
         if token.value != "@field" or i + 1 not in pairs:
@@ -381,10 +407,13 @@ def policy_tokens(source):
 
 def module_references(source, module, modules, methods):
     """Find uses of module operations through imports and simple Zig aliases."""
-    if module is not None and module not in source:
+    syntax = source if isinstance(source, PolicySource) else PolicySource(source)
+    if module is not None and module not in syntax.text:
         return
-    ts = policy_tokens(source)
-    pairs = delimiter_pairs(ts)
+    if not any(method in syntax.text for method in methods):
+        return
+    ts, pairs = syntax.selectors
+    modules = set(modules)
     imports = {
         pairs[i + 1]
         for i, t in enumerate(ts)
@@ -16065,7 +16094,7 @@ def storage_io_sites(pkg):
         methods = checked | {"rename"}
         if parts[0] != "lib":
             methods = methods | {"writer"}
-        source = path.read_text()
+        source = PolicySource(path.read_text())
         for function, method in operations(
             source, methods, bare=FILE_ACQUISITION, file_renames=True
         ):
@@ -16084,7 +16113,7 @@ def storage_io_sites(pkg):
             source, "seed_files", {"seed_files"}, {"atomic", "copy"}
         ):
             yield relative, function, "seed_files." + ts[i].value
-        if "Publication" in source:
+        if "Publication" in source.text:
             for function, ts, _, i in module_references(
                 source, None, {"Publication"}, {"stage", "writeIfAbsent", "commit"}
             ):
@@ -16092,7 +16121,7 @@ def storage_io_sites(pkg):
         # Native open and write also have common non-file names. Follow
         # namespace aliases without treating every HTTP writer as libc.
         if any(
-            name in source
+            name in source.text
             for name in (
                 ".c.",
                 ".c;",
@@ -16464,6 +16493,55 @@ class DatabaseFilePolicy(unittest.TestCase):
             finished.index("tryunchanged(stamp,named)"),
             finished.index(".sealed_manifest=self.sealed"),
         )
+
+    def test_storage_audit_reuses_only_the_current_file_and_preserves_literals(self):
+        from unittest.mock import patch
+
+        source = """
+            const snap = @import("snapshot_files.zig");
+            const seed = @import("seed_files.zig");
+            fn freeze() !void {
+                try @field(dir, "createFile")(io, path, .{});
+                try @field(snap, "retain")(src, dst);
+                try @field(seed, "atomic")(io, path, data);
+                try Publication.commit(state);
+                try std.posix.write(fd, data);
+            }
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "pkg"
+            path = "future/shard.zig"
+            file = root / path
+            file.parent.mkdir(parents=True)
+            file.write_text(source)
+            with patch(__name__ + ".tokens", wraps=tokens) as tokenize:
+                self.assertCountEqual(
+                    storage_io_sites(root),
+                    [
+                        (path, "freeze", name)
+                        for name in (
+                            "@field:createFile",
+                            "snapshot_files.retain",
+                            "seed_files.atomic",
+                            "Publication.commit",
+                            "native.write",
+                        )
+                    ],
+                )
+                tokenize.assert_called_once_with(source)
+                file.write_text(
+                    "fn next() !void { try dir.createFile(io, path, .{}); }"
+                )
+                self.assertEqual(
+                    [(path, "next", "createFile")], list(storage_io_sites(root))
+                )
+                self.assertEqual(tokenize.call_count, 2)
+
+        # Reversing the inspection order must leave the raw selectors intact.
+        syntax = PolicySource(source)
+        normalized, _ = syntax.selectors
+        self.assertNotIn("@field", [token.value for token in normalized])
+        self.assertEqual([("freeze", "@field:createFile")], list(operations(syntax)))
 
     def test_new_query_and_adapter_packages_cannot_create_files_implicitly(self):
         with tempfile.TemporaryDirectory() as temp:
