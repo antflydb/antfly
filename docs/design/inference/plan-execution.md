@@ -22626,3 +22626,183 @@ token 280.3 / 278.2 / 385.6, 64 tokens 1,143 / 1,158 / 1,204. Same text in
 plan and resident. The image's visible spans reach the sliding layers
 through CUDA's new `cacheAppendAttentionSpans`. A4B media now takes planned
 chunks on CUDA too.
+
+## Native CPU kernels, round 3, 2026-12-31
+
+wolfspider M4 Max CPU, ReleaseFast pruned dev CLI (`-Ddev-architectures=gpt`),
+interleaved arms under wolf-fifo and the timing slot, 64 generated tokens,
+second warm pass. llama.cpp is `llama-server -ngl 0 --device none -c 20000`
+in the same session. Every row of ours is the planned route.
+
+### One Q4_0 copy
+
+Q4_0 held three copies: the GGUF blocks (18 bytes per 32 weights) plus a
+row-major and a panel prepared copy (40 bytes each). The `quant_cpu.legacy_*`
+tiles now read weight blocks through a comptime `Blocks` layout; Q4_0 passes
+its GGUF blocks (`Q4_0RawLegacyBlocks`: F16 scale, nibbles widened to
+centered int8 at load, +0.0 minimum) and `prepareNativeQuantizedStorage`
+builds nothing for it. Q4_1/Q5_0/Q5_1 keep the prepared copy. Outputs are
+bit-identical to the prepared tiles at every row geometry, column split and
+grouped form (test "Q4_0 legacy tiles read from GGUF blocks match the
+prepared copy bit for bit").
+
+Widening at load cost prefill (each block widened once per row pair):
+~1k 2,037 -> 2,194 ms, ~3k 5,109 -> 6,248. `q4_0RawActivationRowsMatmul`
+recovers that on i8mm hosts: each four-column panel's nibbles widen once
+into column-pair operands, and every row pair reads them with SMMLA (2 x 8
+by 8 x 2 int8). The integer dots are exact, and each element keeps the
+prepared tiles' association and block order. Paired rows and tail columns
+take `(s_in * s_w) * dot`. An unpaired last row takes `s_in * (s_w * dot + 0 *
+sum)` on whole panels. Same bit-identity test. The one-row GGUF-block kernel
+also takes the 6,144-wide down projections now (16,384-wide stack row, same
+column split as the prepared program).
+
+Gemma 4 E2B Q4_0, base plan-2106 5c68b88de7 against add8d985cd, token ids
+identical in every row:
+
+| Prompt | Prefill ms base / head / llama.cpp | Decode tok/s base / head / llama.cpp | Peak RSS GiB base / head / llama.cpp |
+|---|---|---|---|
+| short (31) | 520-557 / 223-238 / 29 | 52.3-54.0 / 54.8-58.3 / 128 | 7.8 / 3.5 / 4.9 |
+| ~1k | 2,025-2,148 / 1,572-1,621 / 597 | 47.1-48.6 / 49.7-52.1 / 112 | 8.3-8.6 / 3.9-4.2 / 4.9 |
+| ~3k | 5,107-5,518 / 4,479-4,616 / 1,929 | 39.3-44.0 / 45.5-47.3 / 99 | 9.3-9.9 / 5.0-5.5 / 4.9 |
+
+### Q4_0 int8 activations at every shape (c644ee230e)
+
+A `sample` profile of E2B prefill put a fifth of the busy samples in
+`dotQ4_0Block` through `linearNoBiasQuantizedTyped`. That is the F32 typed
+dot that the 256-wide key, value and per-layer gate projections took, below
+`shouldUseQ8_0ActivationQuant`'s 512-column floor.
+`shouldUseLegacyActivationQuant` sends Q4_0 to the int8 route at every shape,
+as llama.cpp's q4_0 x q8_0 does. This changes outputs. First-token
+distributions (`gpt generate --raw --prefill-logits-f32le`) over six
+raw-text prompts (291 to 4,106 tokens), compared with llama.cpp's top 100:
+
+| | mean TVD to llama.cpp | range |
+|---|---|---|
+| old path (F32 typed dot for narrow projections) | 0.029 | 0.004-0.072 |
+| new path | 0.017 | 0.005-0.030 |
+
+Top-1 agrees with the old path on all six prompts. The new path gives the
+same token ids as the old one at ~1k.
+
+Q4_K stays on the F32-activation route except LightOnOCR-3's shapes in this
+round; round 4 below qualifies and lands the q4_K x q8_K route.
+
+## Native CPU kernels, round 4, 2026-12-31
+
+wolfspider M4 Max CPU, ReleaseFast pruned dev CLI (`-Ddev-architectures=gpt`),
+interleaved arms under wolf-fifo and the timing slot, 64 generated tokens,
+second warm pass, two rounds. llama.cpp is `llama-server -ngl 0 --device none
+-c 20000` in the same session. Every row of ours is the planned route.
+
+### Q8_K activation rows as llama.cpp quantizes them
+
+Round 3 held the q4_K x q8_K route because it seemed to quantize differently
+from llama.cpp (127 levels against a `-128 / max` scale). That was wrong.
+llama.cpp's `quantize_row_q8_K_ref`, and `ggml_quantize_mat_q8_K_4x8` in the
+ARM repack path its CPU build actually runs (`CPU_REPACK` buffers, one graph
+split, no BLAS), both use `iscale = -127 / max` over the signed extreme.
+That is 127 levels, as ours was. `quantizeQ8_KActivationBlock` now
+reproduces llama.cpp's operations exactly: the first value of largest
+magnitude, `nearest_int` rounding (half to even), the cap at 127 and
+`d = 1 / iscale`. Native Q8_K activation rows are byte-identical to
+llama.cpp's (test "q8_k activation block matches llama.cpp
+quantize_row_q8_K_ref"). Every ARM Q4_K route computes llama.cpp's q4_K x
+q8_K product to within 1e-5 relative at Qwen3's shapes and 1-130 rows (test
+"ARM Q4_K Q8_K activation routes compute llama.cpp's q4_K x q8_K product").
+
+### One copy: Q4_K and Q6_K read the GGUF blocks
+
+On aarch64, Q4_K and Q6_K no longer build prepared copies (row-major,
+panel4, panel8, panel16; Q4_K's prepared blocks were 320 bytes against 144
+raw). `KRawQ8K` (`Q4KRawFormat`, `Q6KRawFormat`) multiplies Q8_K activation
+rows straight from the GGUF blocks:
+
+- each element takes llama.cpp's per-block program: exact sub-block integer
+  dots and integer `sumi` / `summ`, folded in block order as
+  `acc = fma(-(dx * dmin), summ, acc); acc = fma(dx * d, sumi, acc)` (Q6_K:
+  the second fma only);
+- one row uses dotprod;
+- row pairs use SMMLA on eight-column panels, with the weights widened once
+  per panel and block group;
+- an unpaired row and tail columns take the one-row form, so a row gives
+  the same bits whatever the row count or column split (test "K-quant
+  GGUF-block q8_K rows match their one-row form and llama.cpp's product");
+- workers claim eight-column panels from a shared counter, so P- and
+  E-cores finish together.
+
+Single, pair and triple projections share one quantized activation. Packed
+experts and the strict F32 policy keep their old routes. The authored native
+decoder program declines ARM Q4_K/Q6_K weights and falls back to the planned
+route; its tests, and the prepared-program tests (still the x86 route), build
+the prepared copies on ARM through `preparedQ4KCopiesForTest`.
+
+### Qualification against an independent reference
+
+First-token distributions over 30 raw-text prompts (6 from round 3 plus 24
+llama.cpp and whisper.cpp docs excerpts, 250 to 5,121 tokens). TVD is
+computed over the union of each side's top 100 with the remainder mass,
+the same method for every pair. The reference is an independent PyTorch F32
+forward of Qwen3 0.6B over weights dequantized from the same Q4_K_M GGUF by
+llama.cpp's gguf-py (wolfspider `~/n4ref.py`). Our F32-activation arm
+(`gpt generate --f32-activations`, new) matches it to 0.0000. Arms:
+`--cache-dtype` (new) selects F16 KV like llama.cpp's default.
+
+| Arm (head f26f032b32 + fix) | mean TVD to reference | median |
+|---|---|---|
+| ours, q8_K activations, F32 KV | 0.101 | 0.091 |
+| ours, q8_K activations, F16 KV | 0.097 | |
+| llama.cpp CPU (q8_K, F16 KV) | 0.094 | 0.080 |
+
+Paired, ours minus llama.cpp distance to the reference: 0.007 ± 0.010
+(standard error); ours is closer on 14 of 30 prompts. The two are
+statistically indistinguishable. Directly, ours against llama.cpp averages
+0.115; switching ours to F16 KV brings that to 0.106. A first-token
+distribution moves 0.1-0.13 TVD under any perturbation of this size (F16
+against F32 KV alone: 0.126), so the gap between the two quantized paths is
+noise at this metric. The prepared-copy arm with the same quantizer (h1)
+gives 0.099 against the reference.
+
+### Timings and memory
+
+Qwen3 0.6B Q4_K_M. h1 = Q4_K q8_K at every shape on the prepared copies
+(round 3's held route with the llama.cpp quantizer). h4 = GGUF-block Q4_K
+and Q6_K (this round). Token ids differ between arms (the accumulation order
+changed); outputs are qualified above.
+
+| Prompt | Prefill ms h1 / h4 / llama.cpp | Decode tok/s h1 / h4 / llama.cpp | Peak RSS GiB h1 / h4 / llama-server |
+|---|---|---|---|
+| short (23) | 216-218 / 25 / 17-20 | 149 / 256 / 339-341 | 6.1-6.4 / 3.4 / 3.1 |
+| ~1k | 1,454-1,455 / 925-929 / 793-800 | 81.3-81.4 / 103.1-103.2 / 140-143 | 6.6-7.0 / 4.3 |
+| ~3k | 4,596-4,607 / 3,442-3,452 / 3,166-3,172 | 36.6-36.8 / 40.3-40.7 / 59-60 | 9.2 / 4.9-5.7 |
+
+Gemma 4 E2B Q4_0 (two Q6_K tensors, among them the tied 262,144-row head),
+h1 against h4, token ids identical in every row:
+
+| Prompt | Prefill ms h1 / h4 | Decode tok/s h1 / h4 | Peak RSS GiB h1 / h4 |
+|---|---|---|---|
+| short (31) | 198-199 / 98-99 | 86.8-87.8 / 92.8 | 3.4-3.5 / 1.6 |
+| ~1k | 1,126-1,136 / 1,031-1,037 | 73.7-74.0 / 77.7-77.8 | 3.9 / 2.1-2.4 |
+
+Round 3's F32-activation Q4_K route measured 3,198 ms (~1k prefill) and 32.7
+tok/s (~1k decode). llama-server's 3.1 GiB includes a 20k-token F16 KV cache.
+An intermediate arm with only Q4_K on GGUF blocks (Q6_K still prepared) gave
+1,066-1,083 ms / 95-96 tok/s at ~1k and 4.3-5.3 GiB. Dropping the Q6_K copies
+also removed most of the short-prompt prefill time (104 -> 25 ms), which was
+spent in the 151,936-row tied head.
+
+### Not done
+
+- Decode is 1.4x behind llama.cpp at ~1k and 1.5x at 3k (40 against 60
+  tok/s). The depth falloff is in attention, not the projections: not
+  profiled this round.
+- Peak RSS still rises with depth (4.3 -> 5.7 GiB at 3k) against llama.cpp's
+  flat 3.1 GiB.
+- E2B prefill load balance: the Q4_0 legacy tiles still split columns
+  evenly. The GGUF-block K-quant family claims panels dynamically, but the
+  Q4_0 raw tiles are tied to the prepared program's column split for bit
+  identity.
+- Whisper F16/BF16 native weights, the Gemma 4 vision tower and Qwen3
+  reranker planned defaults: not started.
+- The prepared Q4_K/Q6_K programs are now x86-only; the x86 route was not
+  re-measured.
