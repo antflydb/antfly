@@ -3751,3 +3751,127 @@ The same-budget refined route preserved every ordered result across
 both masks and both spreads. The other policies are approximate. Keep
 the serving path and public effort unchanged. Time the full query on a
 retained generation before interpreting fewer probes as saved device I/O.
+
+### Separating posting refaults from allocator retention
+
+Use the retained worker with a fixed cache size. Set
+`ANTFLY_BENCH_RETAINED_DOMAIN` to select the allocator under observation.
+This setting affects only the embedded fixture. It does not change the
+server allocator. Use a fresh process on the same disposable database
+for each arm. Record the executable hash and retain the receipts privately.
+
+| Domain | Small allocations served from slabs | Large allocations |
+|---|---|---|
+| `control` | None | Process allocator |
+| `owner` | Database, LSM cache and requests | Process allocator |
+| `cache` | LSM cache only | Process allocator |
+| `request` | Request only | Process allocator |
+| `request_pages` | Request only | Page allocator for request overflow |
+
+The cache domain requires a positive cache budget. Slabs cover eligible
+allocations through 32 KiB. The allocator outlives the database and cache,
+including for requests that leave retained state. Small unused slabs can
+stay available between queries. Closing the owner must release them all.
+
+For a first comparison, export the device and fixture settings from the
+retained probe above and run the following inside the isolated worker.
+Use a different private output for each arm.
+
+```sh
+ANTFLY_BENCH_RETAINED_CACHE_MIB=512 \
+ANTFLY_BENCH_RETAINED_DOMAIN=control \
+ANTFLY_BENCH_RETAINED_ALLOCATIONS=1 \
+ANTFLY_BENCH_RETAINED_STAGE_IO=1 \
+ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES=1 \
+ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES=0 \
+ANTFLY_EXPERIMENT_IO_PRESSURE=1 \
+ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION=0 \
+python3 scripts/bench/passage_retained_pressure.py \
+  --binary "$BENCH" --root "$SHARD" --plan "$PLAN" --disposable --cold \
+  --queries 408 --stride 12 --passes 2 --idle 8 --iops 6000 > "$PRIVATE_RECEIPT"
+```
+
+Only `control` and `owner` support the allocation ledger. Switch tracking
+off for timing and for the split allocator cases. Compare within each
+instrumentation mode using `passage_retained_report.comparison`. The
+68-query screen uses a stride of six. Do not compare it with all 408
+queries as if they had the same distribution.
+
+The `backing` series samples process anonymous memory after open, after
+each pass, after database close, after cache teardown and after owner
+release. The final sample precedes release of the fixture inputs and
+process exit. A zero live count applies only to the tracked allocator.
+The directory charge covers leased pages separately. Slab capacity,
+requested bytes and resident memory overlap and cannot be summed.
+`pressure_bands` groups observations within each pass into about 48
+requests, folding a short final tail into its preceding group. A posting
+page counted as returned had been observed resident, then absent, then
+resident again. Further transitions between samples are invisible.
+Compare these counts with the cgroup counters and request stages.
+A device read can bring in many pages and concurrent reads can be
+charged to the same interval.
+
+#### Testing the cache allocation policy in the Linux storage owner
+
+`ANTFLY_EXPERIMENT_LSM_CACHE_SLABS=1` gives the shared LSM cache its own
+small-object allocator. The built-in owner retains the existing allocator
+for construction, HBC metadata and query results. The cache budget and
+eviction policy remain unchanged. A caller-provided allocator takes
+precedence. With the built-in allocator, enabling this mode together
+with another slab mode or the whole-owner allocation probe is an error.
+A single allocation ledger would omit one of the two allocators.
+
+Use a linked Linux server for this separate check. Repeat each command
+without `--cache-slabs` as a control. Require a clean owner shutdown and
+ordered results after every restart. The second command also exercises
+tenant isolation, mutation visibility and shutdown with in-flight reads.
+
+```sh
+python3 scripts/bench/passage_linked_owner.py "$SERVER" --context "$CONTEXT" \
+  --paper-io --unprofiled --cache-slabs --rows 65536 --verify-restart --restarts 3
+python3 scripts/bench/passage_linked_owner.py "$SERVER" --context "$CONTEXT" \
+  --tenant-lifecycle --unprofiled --cache-slabs --rows 16384 --verify-restart --restarts 3
+```
+
+The retained worker's `cache` domain uses the same allocator boundary
+directly. It does not exercise the linked server's startup or shutdown.
+
+### Cache allocation and posting I/O on a fixed tree
+
+The embedded v0.3.x ReleaseFast worker opened the same four-bit tree in
+a new process per setting. Each run had four CPUs, 2 GiB of memory,
+no swap, 6,000 read IOPS and a 512 MiB LSM budget. The observer checked
+cold file residency, paused for eight seconds after open and sampled
+every twelve requests. The ledger remained off for the timing comparison.
+Each row shows all 408 requests and the repeat in the same process.
+Prefixes were enabled throughout. The column adds the optional compact
+reference lookup. Rows appear in execution order.
+
+| Reference lookup and allocator | Anonymous MiB | Posting pages returning | Traversal reads | Request reads | p95 ms | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Column, ordinary | 927 / 955 | 412,050 / 464,459 | 345,923 / 225,696 | 698,988 / 381,462 | 667 / 273 | 3,592 / 2,730 |
+| Column, cache slabs | 751 / 753 | 325,298 / 353,120 | 241,944 / 156,990 | 569,386 / 288,898 | 403 / 217 | 3,722 / 373 |
+| Prefixes, cache slabs | 697 / 699 | 296,346 / 319,733 | 235,615 / 152,415 | 600,634 / 279,196 | 442 / 265 | 3,598 / 455 |
+| Prefixes, ordinary | 889 / 914 | 375,252 / 431,121 | 285,384 / 219,653 | 669,518 / 370,453 | 681 / 695 | 3,872 / 3,294 |
+
+Each combination ran once. Cache slabs reduced observed posting returns,
+traversal reads and anonymous memory in both pairs, including the pair
+run in reverse order. With the column, first-pass p95 fell 40% while
+p99 increased 3.6%. Even the fastest arm had requests above four seconds.
+Fewer reads during traversal do not establish which file issued each
+device request. With cache slabs the column saved 33,508 first-pass
+lookup reads at the cost of 57.7 MiB of directory space. Repeat lookup
+reads were already in single digits.
+
+Two additional runs toggled the column with the ordinary allocator and
+allocation tracking enabled. Requested live bytes were identical after
+each pass (595,515,914 then 595,516,403), reaching zero on teardown.
+The directory charge is separate. The 32 MiB difference in anonymous
+memory after the repeat did not reproduce the earlier roughly 160 MiB
+gap between executables.
+
+All 5,848 responses across the 68-query screen and 408-query comparisons
+matched their respective archived ordered digests. The fixture exercises
+filtering and projections at effort 0.50. It cannot establish post-ingestion
+HTTP latency, ingestion throughput, independent recall or restart safety.
+Keep the cache allocator opt-in pending those checks.

@@ -27,6 +27,27 @@ const Cache = @import("../lsm_backend/mod.zig").Cache;
 const Manager = @import("../resource_manager.zig").ResourceManager;
 const Event = @import("../lifetime_memory.zig").Event;
 const hbc = @import("../hbc_adapter.zig");
+const Slabs = @import("../owner_slabs.zig");
+
+// The database, shared cache and request allocator can retain different
+// allocations. Keep backing ownership stable until the final DB lease,
+// result and cache entry have all been released.
+const Domain = enum { control, owner, cache, request, request_pages };
+const Boundary = enum { opened, searched, db_closed, cache_closed, closed };
+
+fn sampleBacking(domain: Domain, slabs: *Slabs, ledger: ?*Probe, boundary: Boundary, completed: usize) void {
+    const mem = platform.process_memory.snapshot();
+    const stats = if (ledger) |l| l.snapshot() else null;
+    std.debug.print("retained_backing {f}\n", .{std.json.fmt(.{
+        .domain = @tagName(domain),
+        .phase = @tagName(boundary),
+        .completed = completed,
+        .anon = if (mem.available and @import("builtin").os.tag == .linux) mem.anonymous_bytes else null,
+        .slab_bytes = slabs.committed.load(.monotonic),
+        .live = if (stats) |s| s.live else null,
+        .directory = @import("../vector_block_store.zig").retainedMetadataBytes(),
+    }, .{})});
+}
 
 // Keep the allocator ledger out of the default timing arm. Sample only
 // after request teardown. These domains overlap and must not be summed.
@@ -129,8 +150,8 @@ fn fence() !void {
     if (std.os.linux.read(0, &b, 1) != 1 or b[0] != '+') return error.ObserverGone;
 }
 
-fn probe(db: anytype, text: []const u8, q: Query) !bool {
-    var arena = std.heap.ArenaAllocator.init(db.alloc);
+fn probe(db: anytype, text: []const u8, q: Query, request_alloc: Allocator) !bool {
+    var arena = std.heap.ArenaAllocator.init(request_alloc);
     defer arena.deinit();
     const a = arena.allocator();
     if (q.expected.len != 20 or q.eligible.len == 0 or q.filter.len == 0) return error.InvalidQuery;
@@ -152,7 +173,7 @@ fn probe(db: anytype, text: []const u8, q: Query) !bool {
     if (trace) try meter.attach();
     defer if (trace) meter.detach();
     const start = now();
-    var result = try db.searchWithDenseProfile(db.alloc, request);
+    var result = try db.searchWithDenseProfile(request_alloc, request);
     const duration = now() -| start;
     defer result.result.deinit();
     const after = try Device.sample() orelse return error.MissingBenchmarkDevice;
@@ -220,11 +241,23 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     const stride = platform.env.getenvUsize("ANTFLY_BENCH_RETAINED_MEMORY_STRIDE") orelse 0;
     const tracking = platform.env.getenvBool("ANTFLY_BENCH_RETAINED_ALLOCATIONS");
     if (stride > count or (tracking and stride == 0)) return error.InvalidSample;
-    var probe_alloc = Probe{ .backing = a };
+    const requested = platform.env.getenv("ANTFLY_BENCH_RETAINED_DOMAIN");
+    const domain = std.meta.stringToEnum(Domain, requested orelse "control") orelse return error.InvalidMemoryDomain;
+    if (requested != null and stride == 0) return error.InvalidMemoryDomain;
+    // Keeping the observer above a single allocator is required to count
+    // all requests with their original sizes in the allocation comparison.
+    if (tracking and domain != .owner and domain != .control) return error.InvalidMemoryDomain;
+    var slabs: Slabs = .{ .pages = std.heap.page_allocator, .fallback = if (domain == .request_pages) std.heap.page_allocator else a };
+    var probe_alloc = Probe{ .backing = if (domain == .owner) slabs.allocator() else a };
     const ledger = if (tracking) &probe_alloc else null;
+    var completed: usize = 0;
+    defer {
+        slabs.deinit();
+        if (requested != null) sampleBacking(domain, &slabs, ledger, .closed, completed);
+    }
     if (ledger) |l| try l.enableOrigins(a);
     defer if (ledger) |l| l.releaseOrigins(a);
-    const storage_alloc = if (ledger) |l| l.allocator() else a;
+    const storage_alloc = if (ledger) |l| l.allocator() else probe_alloc.backing;
     // The read-only fixture normally has no shared cache or maintenance
     // worker. Bind both sides of a cache comparison to the same envelope.
     const mib = platform.env.getenvUsize("ANTFLY_BENCH_RETAINED_CACHE_MIB") orelse 0;
@@ -233,7 +266,10 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     defer if (manager) |m| a.destroy(m);
     if (manager) |m| m.* = Manager.init(@import("db.zig").standaloneResourceManagerOptions(storage_alloc));
     defer if (manager) |m| m.deinit(storage_alloc);
-    var cache = if (mib == 0) null else try Cache.initFallible(storage_alloc, mib * 1024 * 1024);
+    if (mib == 0 and domain == .cache) return error.InvalidCacheProfile;
+    const cache_alloc = if (domain == .cache) slabs.allocator() else storage_alloc;
+    var cache = if (mib == 0) null else try Cache.initFallible(cache_alloc, mib * 1024 * 1024);
+    defer if (requested != null) sampleBacking(domain, &slabs, ledger, .cache_closed, completed);
     defer if (cache) |*c| c.deinit();
     if (cache) |*c| c.attachResourceManager(manager.?);
     if (cache) |*c| {
@@ -256,7 +292,9 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         .prefer_existing_identity_namespace = true,
         .ttl_cleanup = .{ .enabled = false },
     });
+    defer if (requested != null) sampleBacking(domain, &slabs, ledger, .db_closed, completed);
     defer db.closeOwned();
+    const request_alloc = if (domain == .request or domain == .request_pages) slabs.allocator() else db.alloc;
     const configs = try db.listIndexes(a);
     defer types.freeIndexConfigs(a, configs);
     var text: ?[]const u8 = null;
@@ -268,6 +306,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     const text_name = text orelse return error.MissingTextIndex;
     const open_ns = now() -| start;
     if (stride != 0) observe(db, ledger, 0);
+    if (requested != null) sampleBacking(domain, &slabs, ledger, .opened, 0);
     std.debug.print("retained_open {d}\n", .{open_ns});
     try fence();
     var changed: usize = 0;
@@ -278,7 +317,9 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             if (manager) |m| _ = m.trimDuringQueries();
             const scope = if (tracking) Probe.enter(.query) else null;
             defer if (scope) |s| s.leave();
-            if (!try probe(db, text_name, all[i * all.len / count])) changed += 1;
+            if (!try probe(db, text_name, all[i * all.len / count], request_alloc)) changed += 1;
+            completed += 1;
+            if (requested != null and i + 1 == count) sampleBacking(domain, &slabs, ledger, .searched, completed);
             if (stride != 0 and ((i + 1) % stride == 0 or i + 1 == count))
                 observe(db, ledger, pass * count + i + 1);
             try fence();

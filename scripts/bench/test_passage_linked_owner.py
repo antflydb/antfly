@@ -53,6 +53,41 @@ def metrics():
 
 
 class LinkedOwnerTest(unittest.TestCase):
+    def test_cache_slabs_require_independent_unprofiled_restart(self):
+        import io
+        import tempfile
+        from unittest.mock import patch
+
+        import passage_linked_owner as linked
+
+        with tempfile.NamedTemporaryFile() as binary:
+            common = ["bench", binary.name, "--cache-slabs", "--verify-restart"]
+            for invalid in [
+                ["--unprofiled"],
+                ["--tenant-lifecycle"],
+                ["--unprofiled", "--paper-io", "--legacy-close-trace"],
+                ["--unprofiled", "--paper-io", "--owner-slabs"],
+            ]:
+                with (
+                    patch("sys.argv", common + invalid),
+                    patch("sys.stderr", new_callable=io.StringIO),
+                    self.assertRaises(SystemExit),
+                ):
+                    linked.main()
+            for mode in ("--paper-io", "--tenant-lifecycle"):
+                with (
+                    patch("sys.argv", common + ["--unprofiled", mode]),
+                    patch.object(linked, "run", return_value={}) as execute,
+                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                ):
+                    linked.main()
+                    execute.assert_called_once()
+                    result = json.loads(output.getvalue())
+                    self.assertTrue(result["cache_slabs"])
+                    self.assertFalse(
+                        result["owner_slabs"] or result["allocation_probe"]
+                    )
+
     def test_legacy_receipt_cannot_certify_shared_owner_teardown(self):
         import io
         import tempfile

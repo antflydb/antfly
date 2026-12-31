@@ -962,6 +962,8 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         .resources = undefined,
         .backend_runtime = undefined,
     };
+    const profile_allocations = builtin.os.tag == .linux and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_ALLOCATIONS");
+    var cache_only = false;
     // Only the built-in Linux owner opts in. A caller-supplied allocator
     // remains authoritative for every byte and for fault injection.
     if (builtin.os.tag == .linux and bridge == null) {
@@ -969,8 +971,11 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         const all_scopes = env.getenvBool("ANTFLY_EXPERIMENT_OWNER_SLABS");
         const construction = env.getenvBool("ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS");
         const storage = env.getenvBool("ANTFLY_EXPERIMENT_STORAGE_SLABS");
+        cache_only = env.getenvBool("ANTFLY_EXPERIMENT_LSM_CACHE_SLABS");
         if ((all_scopes and construction) or (storage and (all_scopes or construction))) return error.InvalidArgument;
-        if (all_scopes or construction or storage) {
+        // A single allocator probe cannot report split ownership accurately.
+        if (cache_only and (all_scopes or construction or storage or profile_allocations)) return error.InvalidArgument;
+        if (all_scopes or construction or storage or cache_only) {
             const slabs = try std.heap.page_allocator.create(OwnerSlabs);
             errdefer std.heap.page_allocator.destroy(slabs);
             slabs.* = .{ .pages = std.heap.page_allocator, .fallback = std.heap.c_allocator };
@@ -983,8 +988,13 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         slabs.deinit();
         std.heap.page_allocator.destroy(slabs);
     };
-    const backing = if (context.allocator_bridge) |*value| value.asStd() else if (context.owner_slabs) |slabs| slabs.allocator() else std.heap.c_allocator;
-    if (builtin.os.tag == .linux and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_ALLOCATIONS")) {
+    const backing = if (context.allocator_bridge) |*value|
+        value.asStd()
+    else if (!cache_only and context.owner_slabs != null)
+        context.owner_slabs.?.allocator()
+    else
+        std.heap.c_allocator;
+    if (profile_allocations) {
         const probe = try std.heap.page_allocator.create(AllocationProbe);
         probe.* = .{ .backing = backing, .physical_origin = db_mod.DB.physicalAllocationScope() };
         probe.enableOrigins(std.heap.page_allocator) catch |err| {
@@ -1005,7 +1015,10 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         memory_budget.smartResourceBudgetsResolved(memory_limit, if (memory_limit == 0) .unavailable else .explicit)
     else
         memory_budget.smartResourceBudgets(memory_limit);
-    context.resources = try .initWithBudgets(alloc, budgets);
+    // The owner releases these slabs only after workers, stores, all cache
+    // handles and the resource manager are gone. Leave query scratch alone.
+    const cache_alloc = if (cache_only) context.owner_slabs.?.allocator() else alloc;
+    context.resources = try .initWithCacheAllocator(alloc, cache_alloc, budgets);
     errdefer context.resources.deinit();
     var runtime_config = db_mod.background_runtime.Config{};
     if (context.io_receiver) |*io| runtime_config = .{
