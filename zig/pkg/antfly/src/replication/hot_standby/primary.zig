@@ -109,7 +109,7 @@ pub const Primary = struct {
 
         var log = try replication_log.ReplicationLog.open(log_path, options.replication_log_options);
         errdefer log.close();
-        if (handoff) |bound| try validatePromotedLog(alloc, &log, bound);
+        if (handoff) |bound| try validatePromotedLog(alloc, &log, bound, .initial);
         const slots = try slot_store.SlotStore.open(alloc, slot_store_path, options.slot_store_options);
         return .{
             .alloc = alloc,
@@ -136,7 +136,7 @@ pub const Primary = struct {
 
     /// Converts the promoted standby's live receive-log owner into the primary
     /// log owner. The slot store is opened and the handoff is fully validated
-    /// before consuming `standby`, so every error leaves the standby usable.
+    /// before durably sealing the standby. An uncertain seal requires a cold reopen.
     pub fn adoptPromotedStandby(
         alloc: Allocator,
         standby: *standby_mod.Standby,
@@ -149,13 +149,22 @@ pub const Primary = struct {
         defer standby.unlockExclusive();
         const snapshot = standby.snapshotLocked();
         if (!std.meta.eql(snapshot.identity, handoff.identity)) return error.InvalidPromotionHandoff;
-        try validatePromotedLog(alloc, &standby.receive_log, handoff);
+        const recovering = standby.adoptedLocked();
+        try validatePromotedLog(alloc, &standby.receive_log, handoff, if (recovering) .reopen else .initial);
         if (snapshot.progress.applied_lsn != handoff.switch_lsn or snapshot.progress.safe_read_lsn != handoff.switch_lsn or
             snapshot.progress.received_lsn != handoff.switch_lsn) return error.PromotionNotApplied;
         if ((handoff.receive_store_id != null) != (options.slot_store_options.wal_options.directory_keyring != null))
             return error.LsmDirectoryKeyRequired;
-        const slots = try slot_store.SlotStore.open(alloc, slot_store_path, options.slot_store_options);
+        var slot_options = options.slot_store_options;
+        if (recovering) {
+            if (slot_options.wal_options.directory_keyring) |*ring| ring.create_if_missing = false;
+        }
+        var slots = try slot_store.SlotStore.open(alloc, slot_store_path, slot_options);
+        errdefer slots.close();
 
+        // No fallible work can separate sealing the old receiver from
+        // taking ownership of its log. A crash here repeats the same transfer.
+        try standby.sealAdoptionLocked(handoff, slots.directory_store_id);
         const log = standby.consumePromotedReceiveLogLocked();
         return .{
             .alloc = alloc,
@@ -808,14 +817,15 @@ fn validatePromotedLog(
     alloc: Allocator,
     log: *replication_log.ReplicationLog,
     handoff: standby_mod.PromotionHandoff,
+    mode: enum { initial, reopen },
 ) !void {
     try handoff.requireLog(log);
-    if (log.lastLsn() != handoff.switch_lsn) return error.PromotedLogMismatch;
+    if (mode == .initial and log.lastLsn() != handoff.switch_lsn) return error.PromotedLogMismatch;
     var switch_entry = (try log.entryAt(alloc, handoff.switch_lsn)) orelse return error.MissingPromotionSwitch;
     defer switch_entry.deinit(alloc);
     if (switch_entry.record.kind != .timeline_switch) return error.MissingPromotionSwitch;
     try validateRecordIdentity(handoff.identity, switch_entry.record);
-    if (log.nextLsn() != handoff.next_lsn) return error.PromotedLogMismatch;
+    if (mode == .initial and log.nextLsn() != handoff.next_lsn) return error.PromotedLogMismatch;
 }
 
 fn backupStartPayload(
@@ -954,6 +964,10 @@ fn testIdentity() Identity {
 }
 
 fn noOpApply(_: *anyopaque, _: replication_record.RecordView) anyerror!void {}
+
+test {
+    _ = @import("promoted_restart_test.zig");
+}
 
 test "storage.hot_standby primary rejects invalid open identity" {
     const alloc = std.testing.allocator;

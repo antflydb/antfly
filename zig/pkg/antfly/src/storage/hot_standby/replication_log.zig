@@ -97,6 +97,22 @@ pub const ReplicationLog = struct {
         return wal_mod.appendAt(&self.wal, record.lsn, encoded);
     }
 
+    /// Traverse validated records without owning the whole retained history.
+    /// Slices in a record are borrowed only for the duration of its callback.
+    pub fn visitRecords(
+        self: *ReplicationLog,
+        context: anytype,
+        comptime visit: fn (@TypeOf(context), replication_record.RecordView) anyerror!void,
+    ) !void {
+        const Adapter = struct {
+            fn step(state: @TypeOf(context), entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
+                try visit(state, try decodeAt(entry.lsn, entry.data));
+                return .@"continue";
+            }
+        };
+        try self.wal.iterateFromStreamingWithContext(1, context, Adapter.step);
+    }
+
     pub fn iterateFrom(self: *ReplicationLog, alloc: Allocator, from_lsn: u64) ![]Entry {
         const wal_entries = try self.wal.iterateFrom(alloc, from_lsn);
         defer alloc.free(wal_entries);
