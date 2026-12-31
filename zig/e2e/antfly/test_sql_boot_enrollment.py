@@ -1225,13 +1225,19 @@ def test_raft_sql_boot_resumes_private_fk_with_replicated_parent(
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        pytest.param({"backend": "raft", "auth_enabled": True}, id="raft"),
-        _quepaxa_backend(auth_enabled=True),
+        # This test observes the transition from registration to enrollment.
+        # The shared cluster otherwise enrolls every store before yielding.
+        pytest.param(
+            {"backend": "raft", "auth_enabled": True, "snapshot_enrollment_nodes": ()},
+            id="raft",
+        ),
+        _quepaxa_backend(auth_enabled=True, snapshot_enrollment_nodes=()),
         pytest.param(
             {
                 "backend": "raft",
                 "auth_enabled": True,
                 "owner_volume": True,
+                "snapshot_enrollment_nodes": (),
                 "protect_raft_wal": True,
                 "protect_primary": True,
                 "protect_raft_transfer": True,
@@ -1243,6 +1249,7 @@ def test_raft_sql_boot_resumes_private_fk_with_replicated_parent(
             auth_enabled=True,
             owner_volume=True,
             protect_quepaxa_replica=True,
+            snapshot_enrollment_nodes=(),
         ),
     ],
     indirect=True,
@@ -1253,7 +1260,10 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     cluster = three_by_three_backup_cluster
     if cluster.backend == "quepaxa":
         baseline = cluster.metadata_snapshot(0)["status"]
-        assert baseline.get("store_registration_protocol_version", 0) == 0
+        # The initial split decoder already supports signed registrations.
+        # Root enrollment must advance the independent native FK lifetime
+        # capability without advancing the ordinary table command ceiling.
+        assert baseline["store_registration_protocol_version"] == 391
     node = cluster.data_node_ids[0]
     writer = cluster.data_api_urls[0]
     protected = (
@@ -1263,7 +1273,7 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     if cluster.backend == "quepaxa":
         for index in range(len(cluster.metadata_procs)):
             status = cluster.metadata_snapshot(index)["status"]
-            assert status["store_registration_protocol_version"] >= 342
+            assert status["store_registration_protocol_version"] >= 401
             assert (
                 status["table_topology_protocol_version"]
                 == baseline["table_topology_protocol_version"]
