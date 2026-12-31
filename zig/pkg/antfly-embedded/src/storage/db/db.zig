@@ -177828,6 +177828,73 @@ fn seedTextMergeAdmission(db: *DB) !void {
     }
 }
 
+test "text merge pause cancels a borrowed build and resume can publish the same inputs" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("merge-cancel");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
+    try seedTextMergeAdmission(&db);
+
+    const resources = db.core.batchExecutionResources();
+    const Runtime = text_merge_runtime_mod.TextMergeRuntime;
+    var runtime = try Runtime.init(a, resources.index_manager, resources.apply_mutex, db.backend_runtime, .{ .enabled = true });
+    defer runtime.deinit();
+    const index = db.core.textIndex("ft_v1").?;
+    const original = index.acquireSnapshot();
+    defer original.release();
+
+    const Turn = struct {
+        result: anyerror!bool = undefined,
+
+        fn run(turn: *@This(), rt: *Runtime) void {
+            turn.result = rt.runOnce();
+        }
+
+        fn pause(rt: *Runtime) void {
+            _ = rt.pause();
+        }
+    };
+    var turn: Turn = .{};
+    {
+        // The manual lane has no scheduler future to cancel. It must
+        // relinquish its snapshot through the same lifecycle signal.
+        text_merge_runtime_mod.test_task_begin_entered.store(false, .release);
+        text_merge_runtime_mod.test_release_after_task_begin.store(false, .release);
+        text_merge_runtime_mod.test_block_after_task_begin.store(true, .release);
+        defer text_merge_runtime_mod.test_block_after_task_begin.store(false, .release);
+        const worker = try std.Thread.spawn(.{}, Turn.run, .{ &turn, &runtime });
+        defer worker.join();
+        var pausing: ?std.Thread = null;
+        defer if (pausing) |thread| thread.join();
+        defer text_merge_runtime_mod.test_release_after_task_begin.store(true, .release);
+        for (0..5000) |_| {
+            if (text_merge_runtime_mod.test_task_begin_entered.load(.acquire)) break;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.MergeDidNotStart;
+        pausing = try std.Thread.spawn(.{}, Turn.pause, .{&runtime});
+        for (0..5000) |_| {
+            if (runtime.shutdown.load(.acquire)) break;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.MergeDidNotStop;
+    }
+    try std.testing.expectError(error.Canceled, turn.result);
+    try std.testing.expectEqual(@as(u64, 0), runtime.stats().in_flight_merges);
+    try std.testing.expectEqual(@as(u64, 0), runtime.stats().completed_merges);
+    const unchanged = index.acquireSnapshot();
+    defer unchanged.release();
+    try std.testing.expect(unchanged == original);
+
+    try runtime.resumeAfterPause();
+    try std.testing.expect(try runtime.runOnce());
+    const merged = index.acquireSnapshot();
+    defer merged.release();
+    try std.testing.expect(merged != original);
+    try std.testing.expectEqual(original.liveDocCount(), merged.liveDocCount());
+}
+
 test "text merge publication handoff releases index lease before global contention and admits a primary write at commit" {
     const a = std.testing.allocator;
     var dir = try TestDirectory.init("merge-commit-admission");
