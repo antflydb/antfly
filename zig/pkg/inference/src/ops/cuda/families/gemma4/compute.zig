@@ -2594,6 +2594,47 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
     }
 }
 
+test "CUDA RMS norm rows up to 1024 wide match an F64 reference, one warp a row" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Head norms (64, 72), an odd width without four-wide loads (70), the
+    // encoder widths (768, 1024) and the vision v norm's row count.
+    for ([_][2]usize{ .{ 3, 64 }, .{ 118_584, 64 }, .{ 9, 72 }, .{ 5, 70 }, .{ 9_882, 768 }, .{ 2, 1024 } }) |shape| {
+        const rows = shape[0];
+        const dim = shape[1];
+        const input = try a.alloc(f32, rows * dim);
+        defer a.free(input);
+        for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 197)) - 98)) / 37;
+        const weights = try a.alloc(f32, dim);
+        defer a.free(weights);
+        for (weights, 0..) |*value, i| value.* = 0.25 + @as(f32, @floatFromInt(i % 29)) / 16;
+        const x = try cb.fromFloat32Shape(input, &.{ @intCast(rows), @intCast(dim) });
+        defer cb.free(x);
+        const w = try cb.fromFloat32Shape(weights, &.{@intCast(dim)});
+        defer cb.free(w);
+        const y = try cb.rmsNorm(x, w, dim, 1e-6);
+        defer cb.free(y);
+        const actual = try cb.toFloat32(y, a);
+        defer a.free(actual);
+        var worst: f64 = 0;
+        for (0..rows) |row| {
+            var squares: f64 = 0;
+            for (input[row * dim ..][0..dim]) |value| squares += @as(f64, value) * value;
+            const inverse = 1 / @sqrt(squares / @as(f64, @floatFromInt(dim)) + 1e-6);
+            for (0..dim) |i| {
+                const expected = @as(f64, input[row * dim + i]) * inverse * weights[i];
+                worst = @max(worst, @abs(actual[row * dim + i] - expected) / @max(@abs(expected), 1e-3));
+            }
+        }
+        std.debug.print("cuda_rms_norm rows={d} dim={d} worst_relative={e}\n", .{ rows, dim, worst });
+        // A few F32 roundings of the sum, the inverse and two products.
+        try std.testing.expect(worst < 4e-6);
+    }
+}
+
 test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request ownership" {
     try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;

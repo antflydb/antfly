@@ -2098,6 +2098,7 @@ pub const KernelModule = struct {
     linear_pair_bias_f32_tile4_r2: driver_mod.CUfunction = null,
     linear_triple_bias_f32_tile4_r2: driver_mod.CUfunction = null,
     rms_norm_f32_register_2816: driver_mod.CUfunction = null,
+    rms_norm_f32_warp_rows: driver_mod.CUfunction = null,
     rms_norm_f32: driver_mod.CUfunction = null,
     rms_q8_1_2560: driver_mod.CUfunction = null,
     rms_add_q8_1_2560: driver_mod.CUfunction = null,
@@ -2641,6 +2642,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816") or std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "rms_norm_f32_register_2816") or std.mem.eql(u8, field, "rms_norm_add_f32_register_2816") or
+            std.mem.eql(u8, field, "rms_norm_f32_warp_rows") or
             std.mem.eql(u8, field, "rms_norm_triple_f32_register_2816") or
             std.mem.eql(u8, field, "parallel_ffn_post_residual_f32_register_2816") or
             std.mem.eql(u8, field, "top8_f32_warp_128")) return "antfly_" ++ field;
@@ -6343,6 +6345,15 @@ pub const KernelModule = struct {
         var arguments = try normArguments("RMS_NORM", .{ .dst = dst.ptr, .input = input.ptr, .weight = weight.ptr }, total_rows, dim, eps);
         var params = launch_abi.fieldsFor("RMS_NORM", &arguments);
         const single_row = if (total_rows == 1 and dim == 2816 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) self.rms_norm_f32_register_2816 else null;
+        // Rows of up to 1,024 values take a warp each, eight rows a block.
+        if (single_row == null and dim <= 1024 and total_rows > 1) {
+            if (self.rms_norm_f32_warp_rows) |warp_rows| {
+                try ctx.makeCurrent();
+                try ctx.launchKernel(warp_rows, try toU32((total_rows + 7) / 8), 1, 1, 256, 1, 1, 0, ctx.stream, &params, null);
+                ctx.noteKernelLaunch();
+                return;
+            }
+        }
         try launchRows(single_row orelse self.rms_norm_f32, ctx, total_rows, &params);
     }
 
