@@ -21664,3 +21664,192 @@ ceiling, which is the lane's contract.
 - Resident derived relative tables (Metal's optimized policy) on native:
   each request still projects its relative buckets (24 small GEMMs at 16
   words).
+
+## Forward replay: a verified forward relaunches its frames without its calls, 2026-12-31
+
+Branch `plan-2106-g4-forward-replay`, on the staging commit b444c56439
+(relaunchable frames stage their per-request inputs). Reviewed by the CUDA
+plan memory/replay owner (a2e9) before and during implementation.
+
+**The gap.** On CUDA a planned Gemma 4 audio encoder or vision tower
+relaunched its recorded graph frames, but every request still ran the
+forward's op calls on the host (the guided forward: about 630 calls
+recorded, signed and checked against the guide) before the relaunch. That
+host time is what made the planned routes slower than the non-plan CUDA
+routes.
+
+**What changed.**
+- `PlanCompute.replay` and `plan.runDetachedReplayable`. A guided, complete
+  forward in which every segment relaunched records a replay program: per
+  frame its key, dying and staged flags, and where each input comes from
+  (a replay input the caller names, an earlier frame's result, or a model
+  constant the backend holds); and every free of a frame result at its
+  place in the sequence. The next request with the same key and host data
+  (`Replay.host`, the caller's hash of every host value the forward reads)
+  relaunches the frames over its own inputs without running `Forward.run`.
+- Refused at record time: a frame with a node that writes outside its own
+  places (`mutatesOperands`: in-place, cache and copy entries, writes,
+  state-dependent entries), any eager call, borrowed call, upload inside the
+  forward or segment that did not relaunch, a decode step's frame, a frame
+  input that is none of the three bindings, and a forward whose result is
+  not a frame result or that leaves another result alive.
+- Model constants are held by the backend, not the plan
+  (`ops/cuda/plan_pins.zig`, `regions.plan_segment.pin_input`): plans live in
+  process-wide caches that outlive `CudaCompute` instances, so a plan holding
+  backend tensors would free them on a dead backend. Tokens come from one
+  process-wide counter, so another instance never answers an old one. Only a
+  whole-buffer view of a `model_constant` root whose storage no cache can
+  retire pins. A program also records `constant_generation` and drops itself
+  when the backend cleared its constants.
+- The arena (`plan_arena.beginSequence` / `endSequence`, a2e9's file,
+  reviewed): a replay saves the planner's whole position and the escapes'
+  liveness apart from each relaunch's own checkpoint. A frame that refuses
+  after earlier ones launched frees the headers they made, restores the
+  position, ends the forward without keeping a fewer-allocations divergence,
+  drops the program, counts `replay_misses` and runs the forward guided. No
+  device wait: the launched frames run before whatever reuses their places,
+  on the one stream. A restore that cannot be trusted (an escape made during
+  the sequence) forgets the forward's layout. A replay that ends at another
+  arena state than its recording is treated as a refusal.
+- `ANTFLY_INFERENCE_PLAN_STATS=1` prints `plan replay: programs, replays,
+  misses, refused (last: reason)`, the inputs that could not be bound, and
+  `cuda plan pins` lines naming why a tensor did not pin.
+
+**What failed first, and the fixes.**
+- Gemma 4 audio: one frame input never pinned (`cuda plan pins: 20480 bytes
+  ... not a model constant`): the depthwise convolution weight of a GGUF
+  store was read from the GGUF on the host and uploaded on every request.
+  It is now a CUDA model constant under the projector identity, as the
+  linear weights are. The audio layer inputs (relative table, ones, query
+  scales) were also computed and uploaded every request unless the opt-in
+  captured route had opened its scope; they are now constants whenever the
+  projector weights are.
+- Gemma 4 vision tower: the planned tower never relaunched whole on CUDA.
+  Its spatial pool took the host-index `takeRows` fallback (CUDA's fused
+  F32 pool is EmbeddingGemma 2's only), which a CUDA graph cannot record
+  (`CudaGraphCaptureUnsafeHostCopy`), so the second segment ran unframed
+  every request; a `tensorShape` query split the forward in two; and the
+  standardization bias and scale and the unit-norm ones were uploaded inside
+  the forward. The planned tower now makes the merge taps' device index
+  tables, the standardization constants and the ones before its forward
+  (`TowerPool`, model constants on CUDA) and pools with `primGather` over
+  them: the same copies, sums, scale and standardization, bit-identical.
+- The unit test "declined optional entry" first expected no program. A
+  guided forward answers optional entries, state-dependent ones included,
+  from its guide, so a declined entry is no node and the replay is that
+  forward's frames; the test now checks that every request, replayed or not,
+  gives the guided rows.
+
+**Tests** (glowworm GB10, Debug, filtered, shared lane): "CUDA forward replay
+relaunches a verified forward's frames bit for bit and falls back at a new
+shape", "CUDA forward replay keeps no program for a forward with an eager
+call, and a declined optional entry falls back to the same rows", "CUDA
+forward replay whose second frame refuses after the first launched leaves
+the output right and the arena undiverged" (replay_misses 1, divergence
+count unchanged, then re-records and replays), "CUDA plan frames relaunch
+with staged inputs at new addresses and record again for a new size".
+
+**CUDA audio** (glowworm GB10, ReleaseFast pruned dev CLI `gpt gemma4-vision
+--audio`, exclusive priority lane, quiet GPU and idle gate before every arm,
+arms interleaved in one binary, medians of passes 6 to 19 pooled over four
+rounds (two builds with identical audio code), n = 56 a cell). Rows are
+identical in every arm (E2B 63 tokens 3da8a2a6, E4B 63 0c0baa51, E2B 100
+6d099187, E4B 100 3a59d5ad). Source = the CUDA default before this branch
+(the eager layers, non-plan); captured = the opt-in captured projector-audio
+route (`ANTFLY_INFERENCE_CUDA_PROJECTOR_AUDIO_GRAPH=1`, non-plan); planned =
+the plan with forward replay.
+
+| Case | source, ms | captured, ms | planned, ms |
+|---|---|---|---|
+| E2B, 63 tokens | 17.93 | 16.67 | 16.25 |
+| E2B, 100 tokens | 22.05 | 20.05 | 20.07 |
+| E4B, 63 tokens | 18.97 | 16.52 | 16.86 |
+| E4B, 100 tokens | 22.32 | 19.82 | 20.64 |
+
+Interquartile ranges overlap between captured and planned in every row; the
+same arm moves up to 10% between rounds on this shared host. A focused
+100-token run (captured against planned, four rounds of 34 passes): E2B
+19.29 against 20.02, E4B 19.99 against 20.09. Peak RSS: planned +17 MiB
+(E2B 3,088 against 3,070 MiB, E4B 3,459 against 3,441). Per-process GPU
+memory within 15 MiB of source (E2B 2,174 MiB, E4B 3,559 MiB).
+
+Before this branch the planned audio relaunched its frame but ran its calls
+every request: E2B 63 tokens planned 33 ms against 27 ms source (brief).
+These timings are the dev CLI's, which runs requests back to back. **With a
+request reset before each request** (`beginRequest`, as the generation
+receiver does; the released-checkpoint test), the frame never verifies, so
+it neither relaunches nor replays: two kernel pointer arguments alternate
+between two addresses every request (`ANTFLY_INFERENCE_PLAN_FINGERPRINT_TRACE=1`
+on the E2B released test: graph nodes 0 and 12, argument 1, 0x32feb4000 and
+0x32ff9f800; one kernel in every layer, argument 6, 0x32f9afe00 and
+0x32ffa9800). The frame's staged inputs (the rows, input 0, and the valid
+mask, input 12) keep their copies, and no moved input is read in place, so
+the alternating addresses are something else the frame reads: by their
+places, the per-request mask bank's other views (the starts or tags planes
+`bindMasks` slices from one upload) or a temporary the CUDA ops take outside
+the planned arena after the reset retires the cached ones. The CUDA audio
+default flip and the deletion of the captured route (net 340 lines) are
+held on this branch, above the replay work, until the served path replays
+and is timed no slower.
+
+**CUDA vision tower** (same host and method; medians of passes 5 to 11, two
+rounds; `--tower source` against the planned tower, identical rows: E2B 280
+45fae12d, 1120 7afe98fe; E4B 280 706aeed2, 1120 06d65212; A4B 280 168373b5,
+1120 9fa8bd93). Before the staging bound change:
+
+| Case | source, ms | planned (replay), ms |
+|---|---|---|
+| E2B, 270 tokens | 83.7 / 83.3 | 80.6 / 81.2 |
+| E4B, 270 tokens | 83.2 / 83.2 | 79.0 / 80.1 |
+| A4B, 270 tokens | 160.9 / 164.9 | 155.5 / 155.9 |
+| E2B, 1,098 tokens | 718.9 / 720.6 | 728.9 / 734.7 |
+| E4B, 1,098 tokens | 715.1 / 711.3 | 728.5 / 738.6 |
+| A4B, 1,098 tokens | 1,249.9 / 1,241.3 | 1,261.1 / 1,253.5 |
+
+At 1,098 tokens the planned tower never relaunched: its positioned rows
+(10,080 x 768 F32, 31 MB) were over the frame's flat 16 MiB staging bound, so
+every request re-recorded the frame (stats: "a segment that did not relaunch"
+on every pass; framed 733 ms, frames off 733 ms, source 723 ms on E2B). The
+bound is now a quarter of the planned arena, at least 16 MiB
+(`plan_frame.stagingBound`), and a refused or evicted entry frees its
+staging only when no sibling entry under its frame key still holds an
+executable that reads it, through the deferred frees (reviewed by the
+Gemma 4 CUDA plan owner). The tower still does not relaunch at 1,098 tokens
+after that change (stats: "a segment that did not relaunch" on every pass);
+a re-run measured planned 722.5 / 722.5 against source 741.1 / 723.7 ms
+(E2B), 713.5 / 735.3 against 713.5 / 733.9 (E4B), 1,243.7 / 1,251.2 against
+1,259.5 / 1,237.8 (A4B): noise around parity, not a fix. CUDA keeps the
+source tower (`sandwichTowerDefault`); the fingerprint trace is the tool for
+finding what moves at that size.
+
+**Against llama.cpp at the max budget** (1,120 requested, 1,200 image tokens
+in llama.cpp, 1,098 ours; llama-server's image prompt time minus an
+equal-length text prompt's, rechecked alternating models twice): llama.cpp
+590 ms for both E2B and E4B (an earlier 1,084 ms E2B figure was a cold first
+server run: 1,161 to 1,258 ms in round one, 571 to 659 ms in round two). Ours
+715 to 740 ms, about 20% behind on both. Per-op profile of the planned E4B
+tower at 1,120 (frames off, each op synchronized, about 700 ms): attention
+300 ms (16 calls), RMS norm 104 ms (113 calls, about 4 times off bandwidth),
+clamps 101 ms (224 calls), projections 87 ms, transposes 55 ms (64 calls),
+gated activation 25 ms, other elementwise 28 ms. The kernel work (F16 tiles
+for the tower attention, fused clipped projections, the norm with rotary in
+place of the transposes, a bandwidth-bound row norm) went to the shared
+vision encoder block and the tower move (plan-2106-gemmavision2).
+
+**Metal** (stinkbug, Debug, base b444c56439 against this branch): identical
+rows for E2B audio (8eaba0fa) and tower (0ff92c54) at the same times; the
+filtered plan tests pass (68 passed, 3 CUDA-only skipped). Metal has no
+relaunch, so it never records a replay program.
+
+**Not done.**
+- The served path's replay (above): find the two alternating arguments'
+  owners, keep them at stable addresses or stage them, then time served
+  requests and flip the audio default.
+- CUDA vision default: the 1,098-token frame does not relaunch (above).
+- The source vision tower is not deleted: its loop is shared with
+  EmbeddingGemma 2 and DiffusionGemma, which move to the shared block on
+  plan-2106-gemmavision2.
+- The tower's elementwise traffic and attention against llama.cpp
+  (above), on the shared block.
+- Replay programs are per forward key and host hash; a forward whose host
+  data changes every request (variable span tables) records none.
