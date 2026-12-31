@@ -62,7 +62,10 @@ class FederationTests(unittest.TestCase):
                 assert self.headers["Authorization"] == "Bearer search-only"
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                if retry_after is not None:
+                if isinstance(retry_after, tuple):
+                    for value in retry_after:
+                        self.send_header("Retry-After", value)
+                elif retry_after is not None:
                     self.send_header("Retry-After", retry_after)
                 self.end_headers()
                 self.wfile.write(json.dumps(payload).encode())
@@ -248,6 +251,11 @@ class FederationTests(unittest.TestCase):
             ("throttled", 7, True),
             ("unavailable", 8, True),
             ("unavailable", 86401, False),
+            ("unavailable", -1, False),
+            ("throttled", 1 << 40, False),
+            ("throttled", "12", False),
+            ("unavailable", 0.5, False),
+            ("unavailable", None, False),
             ("needs_consent", 9, False),
         ):
             with self.subTest(status=status, delay=delay):
@@ -275,6 +283,9 @@ class FederationTests(unittest.TestCase):
             (503, "7", "Retry in 7s"),
             (429, "86400", "Retry in 86400s"),
             (503, formatdate(time.time() + 3600, usegmt=True), "Retry in "),
+            (503, formatdate(time.time() + 3600, usegmt=True).replace(":", "-"), None),
+            (429, ("1", "60"), None),
+            (503, ("7", "7"), None),
             (503, "Sun, 06 Nov 1994 08:49:37 GMT", None),
             (503, None, None),
             (503, "0", None),
