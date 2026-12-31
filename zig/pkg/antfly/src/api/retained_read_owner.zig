@@ -237,6 +237,20 @@ pub const Owner = struct {
         return lease;
     }
 
+    // Keep the original borrow through serialization. Reopening a token here
+    // could race another page, a scoped disconnect or the expiry sweep.
+    // Only independent bytes cross this boundary. Transport owns them on
+    // success and never runs while the registry mutex is held.
+    fn admitPayload(alloc: std.mem.Allocator, lease: *const registry_mod.Registry.Borrow, encoded: []u8, ranked: ?Native.RankedRead) ![]u8 {
+        errdefer alloc.free(encoded);
+        if (ranked) |read| {
+            try lease.validate(time.monotonicNs());
+            try read.validate();
+        }
+        try lease.validate(time.monotonicNs());
+        return encoded;
+    }
+
     /// Parse before freezing any owner. Neither the HTTP body nor the
     /// short capture's controls are borrowed by the delayed query.
     pub fn prepareRanked(self: Owner, scope: registry_mod.Scope, connection: u128, table: []const u8, body: []const u8, deadline_ns: u64, mode: RankedMode) !registry_mod.Token {
@@ -394,7 +408,7 @@ pub const Owner = struct {
         }
     }
 
-    pub fn authorizeRankedGraphKeys(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, connection: u128, a: std.mem.Allocator, keys: []const []const u8) ![]bool {
+    pub fn authorizeRankedGraphKeys(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, connection: u128, a: std.mem.Allocator, keys: []const []const u8) ![]u8 {
         try validateGraphKeys(keys);
         var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
@@ -407,12 +421,16 @@ pub const Owner = struct {
         errdefer value.executing = true;
         const read = value.read.?;
         try read.validate();
-        const allowed = try read.authorizeGraphKeys(a, keys);
-        errdefer a.free(allowed);
-        if (allowed.len != keys.len) return error.InvalidRetainedReadResponse;
-        try read.validate();
-        try lease.validate(time.monotonicNs());
-        return allowed;
+        const encoded = blk: {
+            const allowed = try read.authorizeGraphKeys(a, keys);
+            defer a.free(allowed);
+            if (allowed.len != keys.len) return error.InvalidRetainedReadResponse;
+            try read.validate();
+            try lease.validate(time.monotonicNs());
+            const decisions = @import("retained_read_rpc.zig").GraphDecisions{ .token = token, .allowed = allowed };
+            break :blk try std.json.Stringify.valueAlloc(a, decisions, .{});
+        };
+        return admitPayload(a, &lease, encoded, read);
     }
 
     pub fn bindRankedScope(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, resolved: RankedScope) !void {
@@ -445,10 +463,7 @@ pub const Owner = struct {
         const stats = try read.componentStats(a, component);
         defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, stats);
         const encoded = try std.json.Stringify.valueAlloc(a, .{ .field = field, .stats = stats }, .{});
-        errdefer a.free(encoded);
-        try lease.validate(time.monotonicNs());
-        try read.validate();
-        return encoded;
+        return admitPayload(a, &lease, encoded, read);
     }
 
     pub fn rankedTemporal(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, shards: ?[]const u8) ![]u8 {
@@ -457,10 +472,7 @@ pub const Owner = struct {
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = try value.start();
         const encoded = try read.temporalReduceTraced(a, shards, .{ .statement_id = self.telemetry_statement_id, .shard = scope.group_id });
-        errdefer a.free(encoded);
-        try lease.validate(time.monotonicNs());
-        try read.validate();
-        return encoded;
+        return admitPayload(a, &lease, encoded, read);
     }
 
     pub fn rankedBackground(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, candidates: ?[]const u8) ![]u8 {
@@ -469,10 +481,7 @@ pub const Owner = struct {
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         const read = try value.start();
         const encoded = try read.backgroundCounts(a, candidates);
-        errdefer a.free(encoded);
-        try lease.validate(time.monotonicNs());
-        try read.validate();
-        return encoded;
+        return admitPayload(a, &lease, encoded, read);
     }
 
     fn reductionFields(a: std.mem.Allocator, fields: *std.StringArrayHashMapUnmanaged(void), requests: anytype) error{OutOfMemory}!void {
@@ -494,6 +503,7 @@ pub const Owner = struct {
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (connection == 0 or connection != value.connection) return error.RetainedReadScopeChanged;
         const req = value.query.req;
+        if (lists.len != @intFromBool(req.dense_queries.len == 0)) return error.InvalidRetainedReadQuery;
         if (value.unit_offset != batch.offset or req.hierarchy_group_level != .unit) return error.RetainedReadSequenceMismatch;
         const page = @min(req.limit, types.max_canonical_hierarchy_total_matches);
         const domain: usize = if (req.aggregations_json.len == 0) 0 else types.max_canonical_hierarchy_total_matches;
@@ -514,12 +524,10 @@ pub const Owner = struct {
             .batch = batch,
             .rows = rows,
         }, .{});
-        errdefer a.free(result);
-        try read.validate();
-        try lease.validate(time.monotonicNs());
+        const payload = try admitPayload(a, &lease, result, read);
         value.unit_offset = batch.offset + batch.keys.len;
         if (batch.expand) value.units_expanded += batch.keys.len;
-        return result;
+        return payload;
     }
 
     pub fn rankedSearch(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, a: std.mem.Allocator, lists: []const Native.RankedRead.Stats) ![]u8 {
@@ -558,12 +566,10 @@ pub const Owner = struct {
             wire.include_all_fields = false;
             wire.include_stored = true;
         }
-        var encoded = try Query.encodeQueryResponses(a, value.table, wire, .{}, page);
-        errdefer encoded.deinit(a);
-        try lease.validate(time.monotonicNs());
-        try read.validate();
+        const encoded = try Query.encodeQueryResponses(a, value.table, wire, .{}, page);
+        const payload = try admitPayload(a, &lease, encoded.json, read);
         if (req.hierarchy_group_level == .unit) value.unit_offset = 0;
-        return encoded.json;
+        return payload;
     }
 
     const GraphSnapshot = struct {
@@ -645,10 +651,10 @@ pub const Owner = struct {
     /// owner cut. The coordinator captures every owner while all fences are
     /// held, validates the cohort, then releases the fences before row work.
     pub fn captureSnapshot(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, deadline_ns: u64) !registry_mod.Token {
-        return self.captureSnapshotWithGraphs(scope, capture_token, connection, deadline_ns, &.{});
+        return self.captureSnapshotWithIndexes(scope, capture_token, connection, deadline_ns, .{});
     }
-    pub fn captureSnapshotWithGraphs(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, deadline_ns: u64, indexes: []const []const u8) !registry_mod.Token {
-        if (indexes.len > 64) return error.InvalidRetainedReadQuery;
+    pub fn captureSnapshotWithIndexes(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, deadline_ns: u64, indexes: types.StatementIndexes) !registry_mod.Token {
+        if (indexes.graphs.len > 64) return error.InvalidRetainedReadQuery;
         var borrow = try self.borrowIssued(capture_token, scope, .capture);
         defer borrow.deinit();
         const capture_value: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
@@ -657,7 +663,7 @@ pub const Owner = struct {
         var admission = try Admission(.snapshot).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .snapshot = undefined });
         defer admission.deinit();
         const owned = admission.value;
-        owned.snapshot = try capture_value.fence.captureSnapshotWithGraphs(alloc, indexes);
+        owned.snapshot = try capture_value.fence.captureSnapshotWithIndexes(alloc, indexes);
         errdefer owned.snapshot.deinit();
         try capture_value.fence.validate();
         try borrow.validate(time.monotonicNs());
@@ -685,10 +691,15 @@ pub const Owner = struct {
         defer borrow.deinit();
         const graph: *GraphSnapshot = @ptrCast(@alignCast(borrow.resource.ptr));
         try borrow.validate(time.monotonicNs());
-        const result = try graph.read.invoke(alloc, body);
-        errdefer alloc.free(result);
-        try borrow.validate(time.monotonicNs());
-        return result;
+        // The short acquisition fence may already have been released. Only
+        // the independently leased graph can signal this in-flight call.
+        const payload = graph.read.invokeWithCancellation(alloc, body, .fromAtomic(&graph.cancelled)) catch |err| {
+            // Preserve the registry's expiry result for a scoped disconnect
+            // without masking a decisive policy rejection from the owner.
+            if (!@import("antfly_local_sources").api_query_response.permissionFailure(err)) try borrow.validate(time.monotonicNs());
+            return err;
+        };
+        return admitPayload(alloc, &borrow, payload, null);
     }
 
     /// Snapshot gets a separate owned cancellation capsule: releasing the
@@ -726,8 +737,7 @@ pub const Owner = struct {
         // Repeating quorum rounds per alias would inflate the apply-lock hold.
         try borrow.validate(time.monotonicNs());
         if (query.text_filter) |text| {
-            var expected: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(text.query, &expected, .{});
+            const expected = text.digest();
             if (owned.view.text_filter_digest == null or !std.mem.eql(u8, &expected, &owned.view.text_filter_digest.?)) return error.UnsupportedSqlExecution;
         } else if (query.tenant_vector) |vector| {
             if (!std.meta.eql(owned.view.text_filter_digest, @as(?[32]u8, vector.digest()))) return error.UnsupportedSqlExecution;
@@ -737,16 +747,19 @@ pub const Owner = struct {
         return .{ .token = token, .text_filter_digest = owned.view.text_filter_digest, .required_indexes_digest = owned.view.required_indexes_digest };
     }
 
-    pub fn graphPage(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, request: @import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Request) !@import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Page {
+    pub fn graphPage(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, request: Native.RetainedGraphRead.Request) ![]u8 {
         var borrow = try self.borrowIssued(token, scope, .snapshot);
         defer borrow.deinit();
         const retained: *Snapshot = @ptrCast(@alignCast(borrow.resource.ptr));
         var input = request;
         input.cancellation = CancellationToken.fromAtomic(&retained.cancelled);
-        var page = try retained.snapshot.graphPage(alloc, input);
-        errdefer page.deinit(alloc);
-        try borrow.validate(time.monotonicNs());
-        return page;
+        const encoded = blk: {
+            var page = try retained.snapshot.graphPage(alloc, input);
+            defer page.deinit(alloc);
+            try borrow.validate(time.monotonicNs());
+            break :blk try @import("retained_read_rpc.zig").encode(alloc, .{ .graph_page = page });
+        };
+        return admitPayload(alloc, &borrow, encoded, null);
     }
 
     pub fn openFrozen(self: Owner, scope: registry_mod.Scope, connection: u128, table: []const u8, binding: reads.FrozenBinding, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !registry_mod.Token {
@@ -774,6 +787,10 @@ pub const Owner = struct {
     }
 
     pub fn openSnapshot(self: Owner, scope: registry_mod.Scope, snapshot_token: registry_mod.Token, connection: u128, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !registry_mod.Token {
+        return (try self.openSnapshotQualified(scope, snapshot_token, connection, from, to, input, deadline_ns)).token;
+    }
+
+    pub fn openSnapshotQualified(self: Owner, scope: registry_mod.Scope, snapshot_token: registry_mod.Token, connection: u128, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !Opened {
         var borrow = try self.borrowIssued(snapshot_token, scope, .snapshot);
         defer borrow.deinit();
         const retained: *Snapshot = @ptrCast(@alignCast(borrow.resource.ptr));
@@ -788,7 +805,8 @@ pub const Owner = struct {
             parsed = try record_reader.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
             break :blk parsed.?.value;
         };
-        if (query.text_filter != null or query.tenant_vector != null) return error.UnsupportedSqlExecution;
+        if (query.tenant_vector != null) return error.UnsupportedSqlExecution;
+        if (query.text_filter) |text| if (text.format != .statement_pattern) return error.UnsupportedSqlExecution;
         if (query.schema_version) |version| if (version != scope.schema_version) return error.RetainedReadScopeChanged;
         if (query.index != null or query.auto_index) return error.SqlStatementSnapshotRequired;
         query.schema_version = scope.schema_version;
@@ -798,8 +816,11 @@ pub const Owner = struct {
         opts.execution_deadline_ns = deadline_ns;
         owned.view = try retained.snapshot.open(alloc, from, to, opts);
         errdefer owned.view.deinit();
+        if (query.text_filter) |text| {
+            if (!std.meta.eql(owned.view.text_filter_digest, @as(?[32]u8, text.digest()))) return error.UnsupportedSqlExecution;
+        }
         try borrow.validate(time.monotonicNs());
-        return try admission.publish();
+        return .{ .token = try admission.publish(), .text_filter_digest = owned.view.text_filter_digest, .required_indexes_digest = owned.view.required_indexes_digest };
     }
 
     pub fn openGraph(self: Owner, scope: registry_mod.Scope, snapshot_token: registry_mod.Token, connection: u128, table: []const u8, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !registry_mod.Token {
@@ -833,55 +854,243 @@ pub const Owner = struct {
     /// Sequence fencing prevents a retransmitted request from silently skipping
     /// a page. Response loss currently requires restarting the statement, not
     /// blindly replaying this stateful RPC against an advanced native cursor.
-    pub fn next(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, sequence: u64, limit: u32) !reads.RelationalReadView.Page {
+    pub fn next(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, sequence: u64, limit: u32) ![]u8 {
         if (limit == 0 or limit > 4096) return error.InvalidRetainedReadPageLimit;
         var borrow = try self.borrowIssued(token, scope, .cursor);
         defer borrow.deinit();
         const cursor: *Cursor = @ptrCast(@alignCast(borrow.resource.ptr));
         if (sequence != cursor.next_sequence) return error.RetainedReadSequenceMismatch;
+        // A failed read or encoding may have advanced the native cursor.
+        // Keep the physical borrow until its page and decoder are finished.
         errdefer self.registry.close(token, scope) catch {};
-        var page = try cursor.view.next(alloc, limit);
-        errdefer page.deinit();
-        try borrow.validate(time.monotonicNs());
-        // Native snapshots preserve the captured schema, never silently switch
-        // decoder identity if publication raced the original capture.
-        for (page.rows) |row| if (row.schema_version != scope.schema_version) return error.RetainedReadScopeChanged;
-        cursor.next_sequence = std.math.add(u64, cursor.next_sequence, 1) catch return error.RetainedReadSequenceExhausted;
-        return page;
-    }
-
-    pub fn rangeProofs(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token) ![]@import("antfly_local_sources").storage_range_protection.Proof {
-        var borrow = try self.borrowIssued(token, scope, .cursor);
-        defer borrow.deinit();
-        const cursor: *Cursor = @ptrCast(@alignCast(borrow.resource.ptr));
-        const result = try cursor.view.rangeProofs(alloc);
-        errdefer alloc.free(result);
-        try borrow.validate(time.monotonicNs());
+        const next_sequence = std.math.add(u64, cursor.next_sequence, 1) catch return error.RetainedReadSequenceExhausted;
+        const encoded = blk: {
+            var page = try cursor.view.next(alloc, limit);
+            defer page.deinit();
+            try borrow.validate(time.monotonicNs());
+            // Native snapshots preserve the captured schema, never silently switch
+            // decoder identity if publication raced the original capture.
+            for (page.rows) |row| if (row.schema_version != scope.schema_version) return error.RetainedReadScopeChanged;
+            break :blk try @import("retained_read_page.zig").encode(alloc, sequence, page.rows, page.after);
+        };
+        const result = try admitPayload(alloc, &borrow, encoded, null);
+        cursor.next_sequence = next_sequence;
         return result;
     }
 
-    pub fn normalize(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, writes: []const types.BatchWrite) ![]types.BatchWrite {
+    pub fn rangeProofs(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token) ![]u8 {
+        var borrow = try self.borrowIssued(token, scope, .cursor);
+        defer borrow.deinit();
+        const cursor: *Cursor = @ptrCast(@alignCast(borrow.resource.ptr));
+        const encoded = blk: {
+            const proofs = try cursor.view.rangeProofs(alloc);
+            defer alloc.free(proofs);
+            try borrow.validate(time.monotonicNs());
+            break :blk try @import("retained_read_rpc.zig").encode(alloc, .{ .range_proofs = proofs });
+        };
+        return admitPayload(alloc, &borrow, encoded, null);
+    }
+
+    pub fn normalize(self: Owner, alloc: std.mem.Allocator, scope: registry_mod.Scope, token: registry_mod.Token, writes: []const types.BatchWrite) ![]u8 {
         if (writes.len > 4096) return error.InvalidRetainedReadQuery;
         var borrow = try self.borrowIssued(token, scope, .cursor);
         defer borrow.deinit();
         const cursor: *Cursor = @ptrCast(@alignCast(borrow.resource.ptr));
-        const result = try cursor.view.normalize(alloc, writes);
-        errdefer {
-            for (result) |row| {
-                alloc.free(row.key);
-                alloc.free(row.value);
-                for (row.json_null_fields) |field| alloc.free(field);
-                if (row.json_null_fields.len != 0) alloc.free(row.json_null_fields);
-            }
-            alloc.free(result);
-        }
-        try borrow.validate(time.monotonicNs());
-        return result;
+        const encoded = blk: {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const normalized = try cursor.view.normalize(arena.allocator(), writes);
+            try borrow.validate(time.monotonicNs());
+            break :blk try @import("retained_read_rpc.zig").encode(alloc, .{ .writes = normalized });
+        };
+        return admitPayload(alloc, &borrow, encoded, null);
     }
 };
 
+const DeliveryProbe = struct {
+    const t = std.testing;
+    const a = t.allocator;
+    const Stage = enum { materialize, encode, authorized, change_policy };
+
+    scope: registry_mod.Scope,
+    registry: *registry_mod.Registry,
+    connection: u128,
+    readers: ?*std.atomic.Value(usize) = null,
+    stage: Stage,
+    policy_changed: ?*bool = null,
+    view: ?reads.RelationalReadView = null,
+    materialized: bool = false,
+    encoding: bool = false,
+    held_on_cancel: usize = 0,
+    closes: usize = 0,
+    closed_during_cancel: bool = false,
+
+    fn disconnect(self: *@This()) void {
+        self.registry.disconnectScoped(self.scope, self.connection);
+        self.closed_during_cancel = self.closes != 0;
+        if (self.readers) |readers| self.held_on_cancel = readers.load(.acquire);
+    }
+
+    fn next(raw: *anyopaque, alloc: std.mem.Allocator, limit: u32) !reads.RelationalReadView.Page {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        var page = try self.view.?.next(alloc, limit);
+        errdefer page.deinit();
+        try t.expectEqual(1, page.rows.len);
+        try t.expectEqualStrings("before", (try page.rows[0].cell("body")).value.string);
+        self.materialized = true;
+        if (self.stage == .materialize) self.disconnect();
+        return page;
+    }
+
+    fn proofs(raw: *anyopaque, alloc: std.mem.Allocator) ![]@import("antfly_local_sources").storage_range_protection.Proof {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const result = try alloc.alloc(@import("antfly_local_sources").storage_range_protection.Proof, 0);
+        self.materialized = true;
+        return result;
+    }
+
+    fn normalize(raw: *anyopaque, alloc: std.mem.Allocator, writes: []const types.BatchWrite) ![]types.BatchWrite {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const result = try alloc.dupe(types.BatchWrite, writes);
+        self.materialized = true;
+        return result;
+    }
+
+    fn graphPage(raw: *anyopaque, _: std.mem.Allocator, request: Owner.Native.RetainedGraphRead.Request) !Owner.Native.RetainedGraphRead.Page {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try request.check();
+        self.materialized = true;
+        return .{
+            .proof = .{ .source_sequence = 1, .source_graph_sequence = 1, .applied_sequence = 1, .config_hash = 1, .graph_generation = 1, .reverse_generation = 1, .owner_generation = 1, .ownership_fingerprint = 1, .ttl_read_at_ns = 1 },
+            .page = .{ .edges = &.{} },
+        };
+    }
+
+    fn noOpen(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: types.ScanOptions) !reads.RelationalReadView {
+        return error.UnexpectedOpen;
+    }
+
+    fn graphInvoke(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, cancellation: CancellationToken) ![]u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try cancellation.check();
+        self.materialized = true;
+        if (self.stage != .authorized) {
+            self.disconnect();
+            try t.expectError(error.Canceled, cancellation.check());
+            if (self.stage == .change_policy) return error.RowPolicyDenied;
+        }
+        return alloc.dupe(u8, "{}");
+    }
+
+    fn close(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.closes += 1;
+        if (self.view) |view| view.deinit();
+    }
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocate, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    // The first allocation after the native result returns belongs
+    // to the real codec. Race a scoped disconnect at that boundary.
+    fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.materialized and !self.encoding) {
+            self.encoding = true;
+            if (self.stage == .encode) self.disconnect();
+            if (self.stage == .change_policy) self.policy_changed.?.* = true;
+        }
+        return a.rawAlloc(len, alignment, ra);
+    }
+
+    fn free(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        a.rawFree(bytes, alignment, ra);
+    }
+};
+
+pub const implementation_tests = implementationTests();
+fn implementationTests() type {
+    if (!@import("builtin").is_test or @import("storage_source_options").control_only) return struct {};
+    return struct {
+        test "protected owner-local statement pins reject retained read owner disconnect during page encoding" {
+            const t = std.testing;
+            const a = t.allocator;
+            const local = @import("antfly_local_sources");
+            const sources = @import("antfly_source_root").antfly_sources;
+            const rpc = @import("retained_read_rpc.zig");
+            const Mode = @import("../storage/retained_grant_fixture.zig").Mode;
+            const scope = registry_mod.Scope{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 1 };
+            const Probe = DeliveryProbe;
+            const Stage = Probe.Stage;
+
+            for ([_]Mode{ .document, .relational }) |mode| {
+                var dir = try local.common_test_directory.TestDirectory.init("protected-retained-page");
+                defer dir.cleanup();
+                var key = local.storage_lsm_backend_mod.WalProtection.initForDirectory(t.io, &@splat(11), @splat(41));
+                defer key.deinit();
+                var db = try sources.selected_db.DB.open(a, dir.path(), .{
+                    .primary_backend = .{ .lsm = .{ .wal_protection = &key } },
+                    .start_optional_runtimes = false,
+                    .start_index_workers = false,
+                });
+                defer db.close();
+                try db.setSchemaJson(a, mode.schema());
+                try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"before\"}" }} });
+                const readers = db.core.primary_store_owner.lsmBackend().?.statementReadStats().?.readers;
+                var source = sources.table_reads.BoundTableReadSource.init("docs", scope.group_id, &db, @import("../raft/read_gate.zig").alreadyReadSafeBarrier());
+                const stages = [_]Stage{ .materialize, .encode, .authorized };
+                var probes: [stages.len]Probe = undefined;
+                var tokens: [stages.len]registry_mod.Token = undefined;
+                var registry = try registry_mod.Registry.init(a, t.io, 1, stages.len, stages.len, 60 * std.time.ns_per_s);
+                defer registry.deinit();
+                const owner = Owner{ .registry = &registry, .source = source.source() };
+                for (&probes, &tokens, stages, 1..) |*probe, *token, stage, connection| {
+                    var admission = try Owner.Admission(.cursor).begin(owner, scope, connection, time.monotonicNs() + 30 * std.time.ns_per_s, .{ .alloc = a, .view = undefined });
+                    defer admission.deinit();
+                    const view = (try owner.source.openRelationalRead(a, "docs", "", "", .{
+                        .relational_query = .{ .fields = &.{"body"}, .schema_version = scope.schema_version },
+                        .limit = 1,
+                        .cancellation = CancellationToken.fromAtomic(&admission.value.cancelled),
+                    }, .stale)) orelse return error.TableNotFound;
+                    errdefer view.deinit();
+                    probe.* = .{ .scope = scope, .registry = &registry, .connection = connection, .readers = readers, .stage = stage, .view = view };
+                    admission.value.view = .{ .ptr = probe, .vtable = &.{ .next = Probe.next, .close = Probe.close } };
+                    token.* = try admission.publish();
+                }
+                try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"after\"}" }} });
+                for (&probes, tokens, 0..) |*probe, token, i| {
+                    const count = stages.len - i;
+                    try t.expectEqual(count, readers.load(.acquire));
+                    const alloc = probe.allocator();
+                    const request = rpc.Request{ .operation = .next, .schema_version = scope.schema_version, .token = token, .limit = 1 };
+                    if (probe.stage == .authorized) {
+                        const bytes = try rpc.execute(alloc, owner, scope, "docs", request);
+                        defer alloc.free(bytes);
+                        var page = try rpc.decodePage(a, bytes, 0, scope.schema_version, 1);
+                        defer page.deinit();
+                        try t.expectEqual(1, page.rows.len);
+                        try t.expectEqualStrings("before", (try page.rows[0].cell("body")).value.string);
+                        try registry.close(token, scope);
+                    } else {
+                        try t.expectError(error.RetainedReadExpired, rpc.execute(alloc, owner, scope, "docs", request));
+                        try t.expectEqual(count, probe.held_on_cancel);
+                    }
+                    try t.expect(probe.materialized);
+                    try t.expect(!probe.closed_during_cancel);
+                    try t.expectEqual(probe.stage != .materialize, probe.encoding);
+                    try t.expectEqual(1, probe.closes);
+                    try t.expectEqual(count - 1, readers.load(.acquire));
+                    try t.expectError(error.RetainedReadNotFound, owner.next(a, scope, token, 0, 1));
+                }
+            }
+        }
+    };
+}
+
 pub const consumer_tests = consumerTests();
 comptime {
+    if (@import("builtin").is_test) _ = implementation_tests;
     if (@import("builtin").is_test) _ = consumer_tests;
 }
 fn consumerTests() type {
@@ -889,6 +1098,79 @@ fn consumerTests() type {
     const root = @import("antfly_source_root");
     if (@hasDecl(root, "implementation_tests_only") and root.implementation_tests_only) return struct {};
     return struct {
+        test "retained read owner graph invocation borrows the graph signal through disconnect" {
+            const t = std.testing;
+            const a = t.allocator;
+            const rpc = @import("retained_read_rpc.zig");
+            const scope: registry_mod.Scope = .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 5 };
+            for ([_]DeliveryProbe.Stage{ .authorized, .materialize, .change_policy }) |stage| {
+                var registry = try registry_mod.Registry.init(a, t.io, 1, 1, 1, 30 * std.time.ns_per_s);
+                var probe: DeliveryProbe = .{ .stage = stage, .registry = &registry, .connection = 1, .scope = scope };
+                defer registry.deinit();
+                const owner: Owner = .{ .registry = &registry, .source = undefined };
+                const token = token: {
+                    var admission = try Owner.Admission(.graph_snapshot).begin(owner, scope, 1, time.monotonicNs() + 10 * std.time.ns_per_s, .{ .alloc = a, .read = .{
+                        .ptr = &probe,
+                        .vtable = &.{ .invoke = undefined, .invoke_with_cancellation = DeliveryProbe.graphInvoke, .release = DeliveryProbe.close },
+                    } });
+                    defer admission.deinit();
+                    break :token try admission.publish();
+                };
+                const request: rpc.Request = .{ .operation = .graph_invoke, .schema_version = scope.schema_version, .token = token, .graph_body = "{}" };
+                const result = rpc.execute(a, owner, scope, "docs", request);
+                switch (stage) {
+                    .authorized => {
+                        const payload = try result;
+                        defer a.free(payload);
+                        try t.expectEqualStrings("{}", payload);
+                        try registry.close(token, scope);
+                    },
+                    .materialize => try t.expectError(error.RetainedReadExpired, result),
+                    .change_policy => try t.expectError(error.RowPolicyDenied, result),
+                    .encode => unreachable,
+                }
+                try t.expect(probe.materialized and !probe.closed_during_cancel);
+                try t.expectEqual(1, probe.closes);
+                try t.expectError(error.RetainedReadNotFound, rpc.execute(a, owner, scope, "docs", request));
+            }
+        }
+
+        test "retained read owner checks lease through graph and cursor reply encoding" {
+            const t = std.testing;
+            const a = t.allocator;
+            const rpc = @import("retained_read_rpc.zig");
+            const scope: registry_mod.Scope = .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 5 };
+            for ([_]@FieldType(rpc.Request, "operation"){ .normalize, .range_proofs, .graph_page }) |op| {
+                var registry = try registry_mod.Registry.init(a, t.io, 1, 1, 1, 30 * std.time.ns_per_s);
+                var probe: DeliveryProbe = .{ .stage = .encode, .registry = &registry, .connection = 1, .scope = scope };
+                defer registry.deinit();
+                const owner: Owner = .{ .registry = &registry, .source = undefined };
+                const deadline = time.monotonicNs() + 10 * std.time.ns_per_s;
+                var request: rpc.Request = .{ .operation = op, .schema_version = scope.schema_version, .connection = 1 };
+                if (op == .graph_page) {
+                    var admission = try Owner.Admission(.snapshot).begin(owner, scope, 1, deadline, .{ .alloc = a, .snapshot = .{
+                        .ptr = &probe,
+                        .vtable = &.{ .graph_page = DeliveryProbe.graphPage, .open = DeliveryProbe.noOpen, .release = DeliveryProbe.close },
+                    } });
+                    defer admission.deinit();
+                    request.token = try admission.publish();
+                    request.graph_page_request = .{ .index = "related", .key = "doc:a" };
+                } else {
+                    var admission = try Owner.Admission(.cursor).begin(owner, scope, 1, deadline, .{ .alloc = a, .view = .{
+                        .ptr = &probe,
+                        .vtable = &.{ .range_proofs = DeliveryProbe.proofs, .normalize = DeliveryProbe.normalize, .next = DeliveryProbe.next, .close = DeliveryProbe.close },
+                    } });
+                    defer admission.deinit();
+                    request.token = try admission.publish();
+                    if (op == .normalize) request.writes = &.{.{ .key = "doc:a", .value = "{}" }};
+                }
+                try t.expectError(error.RetainedReadExpired, rpc.execute(probe.allocator(), owner, scope, "docs", request));
+                try t.expect(probe.encoding and !probe.closed_during_cancel);
+                try t.expectEqual(1, probe.closes);
+                try t.expectError(error.RetainedReadNotFound, rpc.execute(a, owner, scope, "docs", request));
+            }
+        }
+
         test "retained read owner cancellation and expiry during capture or fork release unfinished resources" {
             const Fixture = struct {
                 registry: *registry_mod.Registry,
@@ -1084,6 +1366,7 @@ fn consumerTests() type {
                 ranked_closed: usize = 0,
                 binds: usize = 0,
                 policy_changed: bool = false,
+                delivery: ?*DeliveryProbe = null,
                 revoke: ?struct { registry: *registry_mod.Registry, scope: registry_mod.Scope } = null,
                 snapshots_closed: usize = 0,
                 cursors_closed: usize = 0,
@@ -1132,6 +1415,8 @@ fn consumerTests() type {
                     try validateRankedFixture(ptr);
                     const allowed = try a.alloc(bool, keys.len);
                     for (keys, allowed) |key, *decision| decision.* = std.mem.eql(u8, key, "allowed");
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.delivery) |probe| probe.materialized = true;
                     return allowed;
                 }
                 fn bindScope(ptr: *anyopaque, req: types.SearchRequest) !void {
@@ -1304,10 +1589,8 @@ fn consumerTests() type {
             const delayed = try owner.openSnapshot(scope, snapshot, 1, "", "", .{ .relational_query = .{ .fields = &.{} } }, deadline);
             try registry.close(snapshot, scope);
             try std.testing.expectEqual(1, fixture.snapshots_closed);
-            var delayed_page = try owner.next(std.testing.allocator, scope, delayed, 0, 10);
-            delayed_page.deinit();
-            var page = try owner.next(std.testing.allocator, scope, cursor, 0, 10);
-            page.deinit();
+            a.free(try owner.next(a, scope, delayed, 0, 10));
+            a.free(try owner.next(a, scope, cursor, 0, 10));
             try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.next(std.testing.allocator, scope, cursor, 0, 10));
             try std.testing.expectEqual(0, fixture.cursors_closed);
             registry.expire(deadline, 8);
@@ -1610,6 +1893,36 @@ fn consumerTests() type {
             try std.testing.expectEqual(before_fences + 3, fixture.fence_validations);
             try std.testing.expectEqual(before_captures + 7, fixture.captures_closed);
             try std.testing.expectEqual(before_readers + 6, fixture.ranked_closed);
+
+            // The policy can change after native decisions have been read.
+            // A failed delivery consumes the attempt before any subsequent bind.
+            var graph_fixture: Fixture = .{};
+            var graph_registry = try registry_mod.Registry.init(a, std.testing.io, 2, 2, 2, 10 * std.time.ns_per_s);
+            defer graph_registry.deinit();
+            var graph_owner = owner;
+            graph_owner.registry = &graph_registry;
+            graph_owner.source.ptr = &graph_fixture;
+            var delivery: DeliveryProbe = .{
+                .scope = scope,
+                .connection = 2,
+                .registry = &graph_registry,
+                .stage = .change_policy,
+                .policy_changed = &graph_fixture.policy_changed,
+            };
+            graph_fixture.delivery = &delivery;
+            const until = time.monotonicNs() + 5 * std.time.ns_per_s;
+            const graph_cursor = try graph_owner.prepareRanked(scope, 2, "rows", payload, until, .scoped);
+            {
+                const fence = (try graph_owner.capture(scope, 1, route, "rows", until)).?;
+                defer graph_registry.close(fence, scope) catch unreachable;
+                _ = try graph_owner.pinRanked(scope, graph_cursor, fence, .scoped);
+            }
+            try std.testing.expectError(error.RowPolicyCatalogChanged, graph_owner.authorizeRankedGraphKeys(scope, graph_cursor, 2, delivery.allocator(), &.{"allowed"}));
+            try std.testing.expect(delivery.encoding and graph_fixture.policy_changed);
+            graph_fixture.policy_changed = false;
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, graph_owner.bindRankedScope(scope, graph_cursor, resolved));
+            try graph_registry.close(graph_cursor, scope);
+            try std.testing.expectEqual(1, graph_fixture.ranked_closed);
         }
 
         test "retained read owner expiry runtime joins maintenance before freeing registry" {

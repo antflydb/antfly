@@ -2592,7 +2592,7 @@ pub const Store = struct {
             self.setPoisoned(true);
         };
         if (!try self.opened.compactDeltasToBaseWithShardCount(target_shards, 1024 * 1024)) return true;
-        var next = try native.Store.openWithBlocksReusing(self.alloc, self.opened.store.storage, self.opened.store.root_dir, &self.opened);
+        var next = try native.Store.openWithBlocksReusing(self.alloc, &self.opened);
         self.installOpened(&next) catch |err| {
             next.deinit();
             return err;
@@ -2629,7 +2629,7 @@ pub const Store = struct {
         const input_bytes = self.opened.store.wal_committed_bytes;
         if (!try self.opened.checkpointWalToDeltaWithPolicy(true, self.append_only)) return;
         self.stats.checkpoint_bytes_read += input_bytes;
-        var next = try native.Store.openWithBlocksReusing(self.alloc, self.opened.store.storage, self.opened.store.root_dir, &self.opened);
+        var next = try native.Store.openWithBlocksReusing(self.alloc, &self.opened);
         self.installOpened(&next) catch |err| {
             next.deinit();
             return err;
@@ -4710,7 +4710,7 @@ fn testAnnReferenceLeases(published: bool) !void {
         // The shared hint must rebind after relocation, while an old query
         // can still resolve through its pinned source files independently.
         try std.testing.expect(try source.opened.compactDeltasToBaseWithShardCount(64, 4096));
-        const relocated = try native.Store.openWithBlocksReusing(alloc, memory.storage(), "/shared-source", &source.opened);
+        const relocated = try native.Store.openWithBlocksReusing(alloc, &source.opened);
         source.opened.deinit();
         source.opened = relocated;
         source.publishReadView(try source.prepareReadPublication(&source.opened));

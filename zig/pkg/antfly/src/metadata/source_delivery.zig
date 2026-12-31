@@ -30,6 +30,7 @@ pub const Input = struct {
     expected_checkpoint: ?[]const u8 = null,
     payload_digest: control.Digest,
     accepted_at_ns: u64,
+    source_commit_at_ms: ?u64 = null,
 };
 pub const Plan = struct {
     digest: control.Digest,

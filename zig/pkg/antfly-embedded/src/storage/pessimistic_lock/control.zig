@@ -184,6 +184,16 @@ pub const Command = struct {
             else => {},
         }
     }
+    /// Refresh the admission clock at the final leader or prefix check.
+    /// Replicas validate this frozen instant instead of using replay time.
+    pub fn admitOrdered(self: *Command, realtime_ns: u64) !void {
+        if (self.checked) |*cut| {
+            cut.admitted_at_ms = @max(1, realtime_ns / std.time.ns_per_ms);
+            try cut.validate(self.admission);
+            if (self.operation != .close) try cut.requireExecuting(self.admission);
+        }
+    }
+
     /// Native admission has no ordered replay clock. Recheck the authenticated
     /// execution lease before waiting and again under the actual writer. Cleanup
     /// intentionally accepts expired sources through its separate fence authority.
@@ -487,6 +497,29 @@ pub fn validateBatch(input: @import("../db/types.zig").BatchRequest) !void {
             } else if (!@import("../control_field_defaults.zig").isolatedFieldMatchesDefault(name, @field(input, name), @field(empty, name))) return error.InvalidBatchRequest;
         }
     }
+}
+
+/// Shared synthetic participant for the wire and cold storage tests.
+pub fn testStatementLock(table: []const u8, route: @import("../../metadata/catalog_route_contract.zig").CatalogRouteFence, schema_version: ?u32) Command {
+    const realm: [16]u8 = @splat(0xaa);
+    const claim: @FieldType(Command, "admission") = .{
+        .purpose = .execution,
+        .binding = .{ .namespace = .{ .home = .data, .group = 2, .incarnation = realm }, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+        .source = .{ .group = 1, .lease = .{ .backend = .{ .incarnation = realm, .id = @splat(2), .fence = 1 }, .database = 4, .node = 5, .principal = @splat(6), .expires_at_ms = 5000 }, .connection = @splat('a'), .nonce = @splat(8), .standalone = false },
+        .transaction = @splat(9),
+        .generation = 1,
+        .parent_command = .{ .sequence = 1, .nonce = @splat(10), .executor = @splat(11) },
+        .serial = 1,
+    };
+    var slots: [64]u64 = @splat(0);
+    slots[0] = claim.generation;
+    var lock: Command = .{ .admission = claim, .operation = .begin };
+    lock.checked = .{
+        .source = .{ .registration = claim.source, .data = .{ .next_generation = 2, .slots = slots, .open = 1 }, .command = claim.parent_command, .transaction = .{ .id = claim.transaction } },
+        .participant = .{ .spec = .{ .table_name = table, .route = route, .schema_version = schema_version }, .admission = claim },
+        .admitted_at_ms = 1,
+    };
+    return lock;
 }
 
 test "SQL relation lifetime frozen native lock controls bind decision route and reject executing effects" {

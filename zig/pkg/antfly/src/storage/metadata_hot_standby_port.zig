@@ -17,7 +17,14 @@
 //! allocator, file, or Io implementation is dereferenced across this boundary.
 const callback = @import("antfly_local_sources").runtime_callback_abi;
 
-pub const Identity = struct { next_lsn: u64, timeline_id: u64, epoch: u64 };
+const outbox = @import("antfly_local_sources").storage_db_durable_outbox;
+
+/// Keep the policy and physical store pins by value. The owner never borrows
+/// publisher-owned slot names or an allocator across this callback.
+pub const Identity = struct {
+    next_lsn: u64,
+    recovery: [outbox.RecoveryBinding.wire_len]u8,
+};
 pub const VTable = struct {
     lock: *const fn (*anyopaque) anyerror!void,
     unlock: *const fn (*anyopaque) void,

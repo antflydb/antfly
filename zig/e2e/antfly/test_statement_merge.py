@@ -160,11 +160,19 @@ def _merge_event(cluster, pattern, event, table_id, group, index=None, suffix=()
 
 
 @backups.both_replication_backends
-@pytest.mark.parametrize("donor_left", [True, False], ids=["left", "right-lost-ack"])
+@pytest.mark.parametrize(
+    ("donor_left", "split_first"),
+    [
+        pytest.param(True, False, id="left"),
+        pytest.param(False, False, id="right-lost-ack"),
+        pytest.param(True, True, id="split-receiver"),
+        pytest.param(False, True, id="split-donor-lost-ack"),
+    ],
+)
 def test_statement_merge_survives_cold_quorums(
-    three_by_three_backup_cluster, donor_left
+    three_by_three_backup_cluster, donor_left, split_first
 ):
-    _exercise_merge(three_by_three_backup_cluster, donor_left)
+    _exercise_merge(three_by_three_backup_cluster, donor_left, split_first=split_first)
 
 
 @pytest.mark.skipif(
@@ -207,21 +215,24 @@ def test_statement_merge_recovers_split_receiver_before_publication(
     _exercise_merge(
         three_by_three_backup_cluster,
         donor_left=True,
+        split_first=True,
         receipt=merge_page_faults["receipt"],
     )
 
 
-def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None, receipt=None):
+def _exercise_merge(
+    cluster, donor_left, *, split_first=False, hold=None, ineligible=None, receipt=None
+):
     fault = hold or ineligible
     lost_ack = fault is None and not donor_left
     table = f"timeline_merge_{time.time_ns()}"
     with requests.Session() as session:
         backups._create_cluster_table_when_admitted(
-            cluster, session, table, {"num_shards": 3 if receipt is None else 2}
+            cluster, session, table, {"num_shards": 2 if split_first else 3}
         )
-        if receipt is not None:
-            # The middle range must reopen with a split reservation and
-            # the old catalog bounds after installing the expanded interval.
+        if split_first:
+            # Both siblings retain the original ordinal namespace. Exercise
+            # the new physical root as donor and as receiver.
             initial_pair = wait_until(
                 lambda: cluster.fully_replicated_topology(table, shard_count=2),
                 timeout_s=90,
@@ -247,15 +258,16 @@ def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None, receipt=
         left, right, third = sorted(groups, key=lambda group: before[group][0])
         donor, receiver = (left, right) if donor_left else (right, left)
         assert before[left][1] == before[right][0]
-        if receipt is not None:
-            assert receiver not in initial_pair[1] and before[receiver][0] == "3"
+        if split_first:
+            assert left in initial_pair[1] and third in initial_pair[1]
+            assert right not in initial_pair[1] and before[right][0] == "3"
         after = {
             receiver: (before[left][0], before[right][1]),
             third: before[third],
         }
         # Put live rows in each parent and a nonparticipant. A missing or
         # duplicated text projection must also be visible after recovery.
-        right_prefix = "8" if receipt is None else "4"
+        right_prefix = "4" if split_first else "8"
         rows = {
             "0:left": {"title": "bridge left"},
             "0:remove": {"title": "bridge remove left"},

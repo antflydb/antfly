@@ -44,6 +44,7 @@ const run_reads = @import("lsm_backend/run_reads.zig");
 pub const checkpoint_format = @import("lsm_backend/wal_checkpoint.zig");
 pub const WalProtection = wal_mod.Protection;
 const directory_key = @import("../common/directory_key.zig");
+const DirectoryDependency = @import("../common/secret_record.zig").KeyDependency;
 pub const DirectoryKey = directory_key.Managed;
 const managed_directory = @import("lsm_backend/managed_directory.zig");
 const wal_trace = @import("write_amplification_trace.zig");
@@ -200,6 +201,94 @@ const RunSnapshotRefRegistry = struct {
     mutex: std.atomic.Mutex = .unlocked,
     refs: std.StringHashMapUnmanaged(u64) = .empty,
     directories: std.AutoHashMapUnmanaged(Key, Usage) = .empty,
+    envelopes: std.AutoHashMapUnmanaged([32]u8, *Envelope) = .empty,
+
+    // The same retention authority that guards SSTs owns a checkpoint's
+    // immutable envelope. Even an empty checkpoint needs a wrapping key.
+    const Envelope = struct {
+        bytes: []u8,
+        store_id: [16]u8,
+        dependency: DirectoryDependency,
+        digest: [32]u8,
+        pins: usize,
+    };
+
+    fn retainEnvelope(
+        self: *RunSnapshotRefRegistry,
+        encoded: []const u8,
+        store_id: [16]u8,
+        wrapping: @import("../common/secret_record.zig").KeyProvider.Wrapping,
+        mounted: DirectoryDependency,
+    ) !*Envelope {
+        const a = std.heap.page_allocator;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+        lockWorkerMutex(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.envelopes.get(digest)) |pin| {
+            if (!std.mem.eql(u8, encoded, pin.bytes) or !std.mem.eql(u8, &store_id, &pin.store_id) or
+                !pin.dependency.eql(mounted)) return error.LsmDirectoryKeyChanged;
+            pin.pins = try std.math.add(usize, pin.pins, 1);
+            return pin;
+        }
+        const pin = try a.create(Envelope);
+        errdefer a.destroy(pin);
+        const owned = try a.dupe(u8, encoded);
+        errdefer a.free(owned);
+        pin.* = .{
+            .bytes = owned,
+            .store_id = store_id,
+            .dependency = try DirectoryDependency.fromAuthenticated(owned, wrapping),
+            .digest = digest,
+            .pins = 1,
+        };
+        if (!pin.dependency.eql(mounted)) return error.LsmDirectoryKeyChanged;
+        try self.envelopes.put(a, digest, pin);
+        return pin;
+    }
+
+    fn releaseEnvelope(self: *RunSnapshotRefRegistry, pin: *Envelope) void {
+        lockWorkerMutex(&self.mutex);
+        defer self.mutex.unlock();
+        pin.pins -= 1;
+        if (pin.pins != 0) return;
+        const a = std.heap.page_allocator;
+        const removed = self.envelopes.remove(pin.digest);
+        std.debug.assert(removed);
+        a.free(pin.bytes);
+        a.destroy(pin);
+        if (self.envelopes.count() == 0) {
+            self.envelopes.deinit(a);
+            self.envelopes = .empty;
+        }
+    }
+
+    fn inventory(self: *RunSnapshotRefRegistry, a: Allocator, store_id: [16]u8) ![]directory_key.Inventory.Retained {
+        const Entry = directory_key.Inventory.Retained;
+        var copies: std.ArrayList(Entry) = .empty;
+        errdefer {
+            for (copies.items) |*copy| copy.registration.deinit();
+            copies.deinit(a);
+        }
+        {
+            lockWorkerMutex(&self.mutex);
+            defer self.mutex.unlock();
+            var pins = self.envelopes.valueIterator();
+            while (pins.next()) |value| {
+                const pin = value.*;
+                if (!std.mem.eql(u8, &store_id, &pin.store_id)) continue;
+                try copies.ensureUnusedCapacity(a, 1);
+                copies.appendAssumeCapacity(.{
+                    .registration = try pin.dependency.register(a),
+                    .digest = pin.digest,
+                    .size_bytes = pin.bytes.len,
+                    .pins = pin.pins,
+                });
+            }
+        }
+        std.mem.sortUnstable(Entry, copies.items, {}, Entry.lessThan);
+        return copies.toOwnedSlice(a);
+    }
 
     fn retain(self: *RunSnapshotRefRegistry, path: []const u8) !void {
         return self.retainDirectory(path, null);
@@ -395,12 +484,14 @@ fn copyCheckpointStorageFile(
     storage: storage_io.Storage,
     io: std.Io,
     source: []const u8,
+    manifest_size: u64,
     destination: []const u8,
     cancellation: CancellationToken,
     sink: ?native_artifact_sink.Sink,
 ) !u64 {
     if (std.fs.path.dirname(destination)) |parent| try fs_paths.createDirPathPortable(io, parent);
     const size = try storage.fileSize(source);
+    try repository_mod.validateManifestRunPhysicalSize(manifest_size, size);
     var file = try fs_paths.createFilePortable(io, destination, .{ .truncate = true });
     defer file.close(io);
     var buffer: [256 * 1024]u8 = undefined;
@@ -635,6 +726,8 @@ pub const Options = struct {
     io_runtime: storage_io.RuntimeKind = .threaded,
     read_runtime: ?storage_io.ReadRuntime = null,
     native_storage_pool: ?*storage_io.NativeStoragePool = null,
+    /// Supplied caller_bound devices must outlive every checkpoint made
+    /// from them, including off-fence materialization.
     storage: ?storage_io.Storage = null,
     cache: ?*cache_mod.Cache = null,
     local_block_cache_enabled: bool = true,
@@ -1833,6 +1926,7 @@ pub const Backend = struct {
     protected_run_reads: ?*run_reads.View = null,
     owned_directory_protection: ?*WalProtection = null,
     directory_key_envelope: ?[]u8 = null,
+    directory_key_dependency: ?DirectoryDependency = null,
     current_directory_key: ?DirectoryKey = null,
     directory_key_rotation_mu: std.atomic.Mutex = .unlocked,
     read_only_standalone: bool = false,
@@ -1899,6 +1993,9 @@ pub const Backend = struct {
     obsolete_reclaim_visits: u64 = 0,
     current_manifest_bytes: u64 = 0,
     next_run_id: u64 = 1,
+    // A retained snapshot may keep a backend live without holding an LSM
+    // version. Count these references only in teardown, never compaction.
+    snapshot_readers: @import("snapshot_retention.zig").Readers = .init(0),
     active_readers: usize = 0,
     active_readers_by_kind: [reader_pin_kind_count]usize = @as([reader_pin_kind_count]usize, @splat(0)),
     manifest_dirty: bool = false,
@@ -2281,8 +2378,8 @@ pub const Backend = struct {
         try storage.readFileRangeInto(allocator, marker_path, 0, &marker);
         var next = current;
         next.provider = replacement;
-        const encoded = try managed_directory.replaceEnvelope(allocator, storage, root, current, next, null, marker, active_id);
-        allocator.free(encoded);
+        const replacement_envelope = try managed_directory.replaceEnvelope(allocator, storage, root, current, next, null, marker, active_id);
+        allocator.free(replacement_envelope.encoded);
     }
 
     pub fn openInto(self: *Backend, allocator: Allocator, root_dir: []const u8, options: Options) !void {
@@ -2356,10 +2453,29 @@ pub const Backend = struct {
         recovery_mod.abandon(Backend, self);
     }
 
+    const SnapshotRetention = @import("snapshot_retention.zig");
+
+    pub fn retainSnapshot(self: *Backend) SnapshotRetention {
+        if (self.options.wal_protection == null) return .{};
+        return SnapshotRetention.acquire(&self.snapshot_readers);
+    }
+
+    /// Observability only, local to the current storage owner. Rewrapping
+    /// the DEK preserves the store ID and does not replace this backend.
+    pub fn statementReadStats(self: *Backend) ?SnapshotRetention.Stats {
+        const protection = self.options.wal_protection orelse return null;
+        return .{ .store_id = protection.scope_id, .readers = &self.snapshot_readers };
+    }
+
+    fn generationReadersDrained(self: *const Backend) bool {
+        return self.active_readers == 0 and self.immutable_flush_users == 0 and
+            self.snapshot_readers.load(.acquire) == 0;
+    }
+
     fn waitForGenerationReadersToDrain(self: *Backend) void {
         while (true) {
             const locked = runtime_mod.lockBackend(Backend, self);
-            const drained = self.active_readers == 0 and self.immutable_flush_users == 0;
+            const drained = self.generationReadersDrained();
             runtime_mod.unlockBackend(Backend, self, locked);
             if (drained) return;
             platform.time.yieldBriefly();
@@ -2496,11 +2612,15 @@ pub const Backend = struct {
         defer runtime_mod.unlockBackend(Backend, self, locked);
         const encoded = self.directory_key_envelope orelse return error.LsmDirectoryKeyRequired;
         const protection = self.owned_directory_protection orelse return error.LsmDirectoryKeyRequired;
-        const view = try @import("../common/secret_record.zig").decode(encoded);
-        return directory_key.Inventory.capture(a, .{ .identity = view.identity, .key_id = view.key_id, .cipher = view.cipher }, encoded, protection);
+        const dependency = self.directory_key_dependency orelse return error.LsmDirectoryKeyRequired;
+        var result = try directory_key.Inventory.capture(a, dependency, encoded, protection);
+        errdefer result.deinit(a);
+        result.pinned_checkpoints = try run_snapshot_refs.inventory(a, result.store_id);
+        return result;
     }
 
     pub fn releaseDirectoryKey(self: *Backend) void {
+        self.directory_key_dependency = null;
         if (self.directory_key_envelope) |bytes| self.allocator.free(bytes);
         if (self.owned_directory_protection) |scope| {
             scope.deinit();
@@ -2722,11 +2842,20 @@ pub const Backend = struct {
     pub const NativeCheckpoint = struct {
         allocator: Allocator,
         storage: storage_io.Storage,
+        storage_lease: ?storage_io.Storage.Lease,
         manifest_bytes: []u8,
         run_ids: []u64,
         run_paths: [][]u8,
         run_sizes: []u64,
-        directory_key_envelope: ?[]u8,
+        directory_key_envelope: ?[]const u8,
+        retained_envelope: ?*RunSnapshotRefRegistry.Envelope,
+
+        /// Borrowed from the immutable checkpoint until deinit, even after
+        /// rewrap or closure of the originating backend.
+        pub fn keyDependency(self: *const NativeCheckpoint) ?DirectoryDependency {
+            const pin = self.retained_envelope orelse return null;
+            return pin.dependency;
+        }
 
         pub fn artifactVersion(self: *const NativeCheckpoint) u32 {
             return @import("lsm_backend/wal_checkpoint.zig").version(self.manifest_bytes);
@@ -2783,15 +2912,17 @@ pub const Backend = struct {
             const runs = try std.fmt.allocPrint(self.allocator, "{s}/runs", .{destination_root});
             defer self.allocator.free(runs);
             try fs_paths.createDirPathPortable(io, runs);
-            for (self.run_paths, self.run_ids) |source, id| {
+            for (self.run_paths, self.run_ids, self.run_sizes) |source, id, size| {
                 try cancellation.check();
                 const target = try std.fmt.allocPrint(self.allocator, "{s}/{d}.tbl", .{ runs, id });
                 defer self.allocator.free(target);
                 try std.Io.Dir.hardLink(.cwd(), source, .cwd(), target, io, .{});
-                var file = try std.Io.Dir.cwd().openFile(io, target, .{});
+                errdefer std.Io.Dir.cwd().deleteFile(io, target) catch {};
+                var file = try std.Io.Dir.cwd().openFile(io, target, .{ .follow_symlinks = false, .allow_directory = false });
                 defer file.close(io);
                 const stat = try file.stat(io);
                 if (stat.kind != .file) return error.UnsupportedFileType;
+                try repository_mod.validateManifestRunPhysicalSize(size, stat.size);
                 total = std.math.add(u64, total, stat.size) catch return error.FileTooBig;
             }
             try fs_paths.syncDirPortable(io, runs);
@@ -2806,9 +2937,10 @@ pub const Backend = struct {
             }
             self.allocator.free(self.run_paths);
             self.allocator.free(self.run_ids);
-            if (self.directory_key_envelope) |envelope| self.allocator.free(envelope);
+            if (self.retained_envelope) |pin| run_snapshot_refs.releaseEnvelope(pin);
             self.allocator.free(self.run_sizes);
             self.allocator.free(self.manifest_bytes);
+            if (self.storage_lease) |*lease| lease.deinit();
             self.* = undefined;
         }
 
@@ -2831,7 +2963,7 @@ pub const Backend = struct {
             try cancellation.check();
             try fs_paths.createDirPathPortable(io, destination_root);
             var total = try self.writeControlFiles(io, destination_root, sink);
-            for (self.run_paths, self.run_ids) |source, run_id| {
+            for (self.run_paths, self.run_ids, self.run_sizes) |source, run_id, size| {
                 try cancellation.check();
                 const destination = try std.fmt.allocPrint(self.allocator, "{s}/runs/{d}.tbl", .{ destination_root, run_id });
                 defer self.allocator.free(destination);
@@ -2843,6 +2975,7 @@ pub const Backend = struct {
                         self.storage,
                         io,
                         source,
+                        size,
                         destination,
                         cancellation,
                         sink,
@@ -2865,6 +2998,15 @@ pub const Backend = struct {
     pub fn pinNativeCheckpoint(self: *Backend) !NativeCheckpoint {
         const root_dir = self.root_dir orelse return error.Unsupported;
         const storage = self.storage orelse return error.Unsupported;
+        // The run registry protects files from reclamation. A delayed read
+        // also needs a live I/O provider after the originating owner closes.
+        // Retain before flushing and propagate a failed acquisition.
+        var lease: ?storage_io.Storage.Lease = if (self.storage_owner == null and
+            storage.vtable.acquire_lease == null and storage.vtable.checkpoint_lifetime == .caller_bound)
+            null
+        else
+            try storage.acquireLease();
+        errdefer if (lease) |*held| held.deinit();
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
 
@@ -2914,11 +3056,24 @@ pub const Backend = struct {
             run_paths[index] = owned;
             initialized += 1;
         }
+        const retained = if (self.owned_directory_protection) |scope|
+            try run_snapshot_refs.retainEnvelope(
+                self.directory_key_envelope orelse return error.LsmDirectoryKeyRequired,
+                scope.scope_id,
+                (self.current_directory_key orelse return error.LsmDirectoryKeyRequired).provider.wrapping,
+                self.directory_key_dependency orelse return error.LsmDirectoryKeyRequired,
+            )
+        else if (self.directory_key_envelope != null or self.directory_key_dependency != null or self.current_directory_key != null)
+            return error.LsmDirectoryKeyRequired
+        else
+            null;
         return .{
             .allocator = self.allocator,
-            .storage = storage,
+            .storage = if (lease) |held| held.view else storage,
+            .storage_lease = lease,
             .manifest_bytes = manifest_bytes,
-            .directory_key_envelope = if (self.directory_key_envelope) |envelope| try self.allocator.dupe(u8, envelope) else null,
+            .directory_key_envelope = if (retained) |pin| pin.bytes else null,
+            .retained_envelope = retained,
             .run_ids = run_ids,
             .run_paths = run_paths,
             .run_sizes = run_sizes,
@@ -15457,25 +15612,81 @@ fn implementationTests() type {
                 try std.testing.expectError(error.LsmRootWriterAlreadyOpen, Backend.rewrapClosedDirectoryKey(a, root, opts.directory_key.?, new.provider()));
                 var previous = try db.directoryKeyInventory(a);
                 defer previous.deinit(a);
-                try db.rewrapDirectoryKey(new.provider());
-                var updated = try db.directoryKeyInventory(a);
-                defer updated.deinit(a);
-                try std.testing.expectEqualStrings("a", previous.dependency.key_id);
-                try std.testing.expectEqualStrings("b", updated.dependency.key_id);
-                try std.testing.expectEqualStrings("table-784", updated.dependency.identity.key);
-                try std.testing.expectEqual(previous.store_id, updated.store_id);
-                try std.testing.expectEqual(previous.marker_digest, updated.marker_digest);
-                try std.testing.expect(!std.mem.eql(u8, &previous.digest, &updated.digest));
-                const source = try directory_key.verifyRetainedEnvelopeJson(a, opts.directory_key.?, before);
-                defer a.free(source);
-                const captured = try std.json.Stringify.valueAlloc(a, previous, .{});
-                defer a.free(captured);
-                try std.testing.expectEqualStrings(source, captured);
-                try std.testing.expectEqualSlices(u8, &id, &db.options.wal_protection.?.scope_id);
-                try std.testing.expect(!std.mem.eql(u8, before, db.directory_key_envelope.?));
-                const after = try db.storage.?.readFileAlloc(a, run, 1024 * 1024);
-                defer a.free(after);
-                try std.testing.expectEqualSlices(u8, raw, after);
+                const generation = db.statementReadStats().?;
+                try std.testing.expectEqual(previous.store_id, generation.store_id);
+                try std.testing.expectEqual(0, previous.pinned_checkpoints.len);
+                {
+                    const original = db.storage.?;
+                    var unavailable = original.vtable.*;
+                    unavailable.acquire_lease = struct {
+                        fn fail(_: *anyopaque) !storage_io.Storage.Lease {
+                            return error.StorageClosed;
+                        }
+                    }.fail;
+                    db.storage.?.vtable = &unavailable;
+                    defer db.storage = original;
+                    try std.testing.expectError(error.StorageClosed, db.pinNativeCheckpoint());
+                }
+                {
+                    var checkpoint = try db.pinNativeCheckpoint();
+                    defer checkpoint.deinit();
+                    {
+                        var another = try db.pinNativeCheckpoint();
+                        defer another.deinit();
+                        var pin = db.retainSnapshot();
+                        defer pin.deinit();
+                        try std.testing.expect(!db.generationReadersDrained());
+                        try std.testing.expect(!db.hasVersionReaderPins());
+                        try db.rewrapDirectoryKey(new.provider());
+                        const current = db.statementReadStats().?;
+                        try std.testing.expectEqual(generation.store_id, current.store_id);
+                        try std.testing.expectEqual(generation.readers, current.readers);
+                        try std.testing.expect(!db.generationReadersDrained());
+                        pin.deinit();
+                        try std.testing.expect(db.generationReadersDrained());
+                        var updated = try db.directoryKeyInventory(a);
+                        defer updated.deinit(a);
+                        try std.testing.expectEqualStrings("a", previous.dependency.key_id);
+                        try std.testing.expectEqualStrings("b", updated.dependency.key_id);
+                        try std.testing.expectEqualStrings("table-784", updated.dependency.identity.key);
+                        try std.testing.expectEqualStrings("a", checkpoint.keyDependency().?.key_id);
+                        try std.testing.expectEqualStrings("a", another.keyDependency().?.key_id);
+                        try std.testing.expectEqual(1, updated.pinned_checkpoints.len);
+                        const retained = updated.pinned_checkpoints[0];
+                        try std.testing.expectEqual(2, retained.pins);
+                        try std.testing.expectEqual(previous.digest, retained.digest);
+                        try std.testing.expectEqualStrings("a", retained.registration.value.key_id);
+                        const json = try std.json.Stringify.valueAlloc(a, updated, .{});
+                        defer a.free(json);
+                        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+                        defer parsed.deinit();
+                        const receipt = parsed.value.object.get("pinned_checkpoints").?.array.items[0].object;
+                        try std.testing.expectEqual(2, receipt.get("pins").?.integer);
+                        try std.testing.expectEqualStrings("a", receipt.get("wrapping_key_id").?.string);
+                        try std.testing.expect(receipt.contains("key_dependency"));
+                        try std.testing.expectEqual(previous.store_id, updated.store_id);
+                        try std.testing.expectEqual(previous.marker_digest, updated.marker_digest);
+                        try std.testing.expect(!std.mem.eql(u8, &previous.digest, &updated.digest));
+                        const source = try directory_key.verifyRetainedEnvelopeJson(a, opts.directory_key.?, before);
+                        defer a.free(source);
+                        const captured = try std.json.Stringify.valueAlloc(a, previous, .{});
+                        defer a.free(captured);
+                        try std.testing.expectEqualStrings(source, captured);
+                        try std.testing.expectEqualSlices(u8, &id, &db.options.wal_protection.?.scope_id);
+                        try std.testing.expect(!std.mem.eql(u8, before, db.directory_key_envelope.?));
+                        const after = try db.storage.?.readFileAlloc(a, run, 1024 * 1024);
+                        defer a.free(after);
+                        try std.testing.expectEqualSlices(u8, raw, after);
+                    }
+                    var single = try db.directoryKeyInventory(a);
+                    defer single.deinit(a);
+                    try std.testing.expectEqual(1, single.pinned_checkpoints.len);
+                    try std.testing.expectEqual(1, single.pinned_checkpoints[0].pins);
+                }
+                var released = try db.directoryKeyInventory(a);
+                defer released.deinit(a);
+                try std.testing.expectEqual(0, released.pinned_checkpoints.len);
+                try std.testing.expectEqualStrings("b", released.dependency.key_id);
             }
             try std.testing.expectError(error.Unavailable, Backend.open(a, root, opts));
             var ro = opts;
@@ -15493,6 +15704,14 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings("row in an encrypted run", try txn.get(.{}, "first"));
                 try std.testing.expectEqualStrings("row in an encrypted journal", try txn.get(.{}, "second"));
             }
+            var detached = blk: {
+                var active = opts;
+                active.directory_key.?.provider = new.provider();
+                var db = try Backend.open(a, root, active);
+                defer db.close();
+                break :blk try db.pinNativeCheckpoint();
+            };
+            defer detached.deinit();
             const current = try tmp.dir.readFileAlloc(io, "primary/wal/index", a, .limited(1024));
             defer a.free(current);
             try Backend.rewrapClosedDirectoryKey(a, root, ro.directory_key.?, old.provider());
@@ -15503,9 +15722,29 @@ fn implementationTests() type {
             {
                 var db = try Backend.open(a, root, opts);
                 defer db.close();
+                var inventory = try db.directoryKeyInventory(a);
+                defer inventory.deinit(a);
+                try std.testing.expectEqualStrings("a", inventory.dependency.key_id);
+                try std.testing.expectEqual(1, inventory.pinned_checkpoints.len);
+                try std.testing.expectEqualStrings("b", inventory.pinned_checkpoints[0].registration.value.key_id);
                 var txn = try db.beginRead();
                 defer txn.abort();
                 try std.testing.expectEqualStrings("row in an encrypted journal", try txn.get(.{}, "second"));
+            }
+            {
+                // The old provider closed before rewrap. Restore its pinned
+                // image from the original runs and envelope using key b.
+                const copy = try std.fmt.allocPrint(a, "{s}-retained", .{root});
+                defer a.free(copy);
+                try std.testing.expect(detached.storage_lease != null);
+                try std.testing.expectEqualStrings("b", detached.keyDependency().?.key_id);
+                _ = try detached.materialize(io, copy, .none);
+                var restored = try Backend.open(a, copy, ro);
+                defer restored.close();
+                var read = try restored.beginRead();
+                defer read.abort();
+                try std.testing.expectEqualStrings("row in an encrypted run", try read.get(.{}, "first"));
+                try std.testing.expectEqualStrings("row in an encrypted journal", try read.get(.{}, "second"));
             }
             // Exercise the atomic rename followed by a failed parent fsync,
             // then discard the mounted owner as a crashed writer would.
@@ -30115,6 +30354,47 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 0), backend.immutable_flush_users);
             try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
             try std.testing.expectEqual(@as(usize, 1), backend.mutable.entryCount());
+        }
+
+        test "lsm native checkpoint waits for provider admission before flushing and uses the retained view" {
+            const alloc = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(alloc);
+            defer storage.deinit();
+            var supplied = storage.storage();
+            var methods = supplied.vtable.*;
+            methods.checkpoint_lifetime = .leased;
+            supplied.vtable = &methods;
+            var backend = try Backend.open(alloc, "/checkpoint-owned-storage", .{ .storage = supplied });
+            defer backend.close();
+            {
+                var write = try backend.beginWrite();
+                errdefer write.abort();
+                try write.put(.{}, "pending", "value");
+                try write.commit();
+            }
+            try std.testing.expectError(error.UnsupportedStorageLease, backend.pinNativeCheckpoint());
+            try std.testing.expectEqual(1, backend.mutable.entryCount());
+
+            const Provider = struct {
+                var references: usize = 0;
+                fn acquire(ptr: *anyopaque) !storage_io.Storage.Lease {
+                    const device: *storage_io.MemoryStorage = @ptrCast(@alignCast(ptr));
+                    references += 1;
+                    return .{ .view = device.storage(), .release = release };
+                }
+                fn release(_: *anyopaque) void {
+                    references -= 1;
+                }
+            };
+            methods.acquire_lease = Provider.acquire;
+            {
+                var held = try backend.pinNativeCheckpoint();
+                defer held.deinit();
+                try std.testing.expectEqual(1, Provider.references);
+                try std.testing.expectEqual(1, held.run_ids.len);
+                try std.testing.expect(held.storage.vtable == storage.storage().vtable);
+            }
+            try std.testing.expectEqual(0, Provider.references);
         }
 
         test "lsm native checkpoint waits for in-flight immutable publication and includes the mutable tail" {

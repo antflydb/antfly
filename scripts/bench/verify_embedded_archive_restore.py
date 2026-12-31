@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Recheck independently pinned encrypted-source and profiled cold restore JSON.
+
+The producer must use --source-sha256, --min-archive-bytes and the three RSS
+limits. Recompute the recorded limits without loading any SDK, key or archive.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+
+import embedded_archive_restore as bench
+from recovery.authority import PinnedInventory
+from recovery.evidence import canonical_json_sha256, unique_fields
+from recovery.generations import current_generations
+from recovery.key_dependency import valid_nonempty_pin
+
+
+def _number(value):
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError("nonfinite report measurement")
+    return value
+
+
+def _decode(raw):
+    report = json.loads(
+        raw,
+        object_pairs_hook=unique_fields,
+        parse_float=_number,
+        parse_constant=_number,
+    )
+    if type(report) is not dict:
+        raise ValueError("expected a single benchmark report")
+    return report
+
+
+def _counter(report, key, minimum=0):
+    value = report.get(key)
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"invalid {key} measurement")
+    return value
+
+
+def _match(report, expected):
+    # Do not let True or 1.0 stand in for a measured integer in nested receipts.
+    for name, value in expected.items():
+        if name not in report or canonical_json_sha256(
+            report[name]
+        ) != canonical_json_sha256(value):
+            raise ValueError(f"inconsistent or missing {name}")
+
+
+def _workload(source, restored):
+    # Reconstruct the exact fixture.json written by prepare, independently
+    # of the order in which the report fields were saved.
+    flags = ("term_only", "graph", "primary_dense", "primary_sparse")
+    fields = (
+        "rows",
+        "value_bytes",
+        "without_text",
+        *flags,
+        "vector_dimensions",
+        "index_searches",
+        "source_dense_recall",
+    )
+    info = {key: source[key] for key in fields if key in source}
+    for key in ("rows", "value_bytes", "index_searches", "vector_dimensions"):
+        if key in info:
+            _counter(info, key, 1)
+    if type(info.get("without_text")) is not bool or any(
+        info[key] is not True for key in flags if key in info
+    ):
+        raise ValueError("invalid workload flags")
+    bench.validate_preparation(info)
+    dense_graph = bool(info.get("graph") and info.get("vector_dimensions"))
+    if ("source_dense_recall" in info) != dense_graph:
+        raise ValueError("inconsistent source recall evidence")
+    if "source_dense_recall" in info:
+        recall = info["source_dense_recall"]
+        info["source_dense_recall"] = {
+            key: recall[key] for key in ("probes", "self_hits", "miss_examples")
+        }
+        _match(source, {"source_dense_recall": info["source_dense_recall"]})
+    digest = hashlib.sha256(json.dumps(info).encode()).hexdigest()
+    if (
+        source.get("fixture_sha256") != digest
+        or restored.get("fixture_sha256") != digest
+    ):
+        raise ValueError("inconsistent fixture digest")
+    restored_info = {key: restored[key] for key in fields if key in restored}
+    if canonical_json_sha256(restored_info) != canonical_json_sha256(info):
+        raise ValueError("unexpected restore workload")
+    return info
+
+
+def _profile(report):
+    phases = report.get("restore_phases")
+    if not isinstance(phases, list) or report.get("native_errors") != []:
+        raise ValueError("missing or failed native restore profile")
+    peak = _counter(report, "peak_before_restore_bytes", 1)
+    for phase in phases:
+        if not isinstance(phase, dict) or not isinstance(phase.get("phase"), str):
+            raise ValueError("invalid restore phase")
+        _counter(phase, "ns")
+        _counter(phase, "rss_bytes", 1)
+        peak = _counter(phase, "peak_rss_bytes", peak)
+        if "file_bytes" in phase:
+            _counter(phase, "file_bytes")
+        if "failed_merges" in phase and _counter(phase, "failed_merges"):
+            raise ValueError("failed text merge")
+    _match(report, bench.profile_metrics(bench.validate_profile(phases)))
+
+
+def _limits(report):
+    # Use the benchmark's candidate checks with the limits in the pinned report.
+    def bound(name, key="limit_bytes"):
+        row = report.get(name)
+        if not isinstance(row, dict) or row.get("passed") is not True:
+            raise ValueError(f"missing or failed {name}")
+        return _counter(row, key, 1)
+
+    checks = bench.measurement_checks(
+        report,
+        bound("memory_check"),
+        minimum=bound("archive_size_check", "minimum_bytes"),
+        verification_limit=bound("verification_memory_check"),
+        cold_limit=bound("cold_reopen_memory_check"),
+        merge_limit=bound("merge_memory_check")
+        if "merge_memory_check" in report
+        else None,
+    )
+    _match(report, checks)
+
+
+def _cold_copy(info, report, cold):
+    generation = report["restored_generation"]
+    if (
+        not isinstance(generation, list)
+        or len(generation) != 5
+        or any(type(v) is not int for v in generation)
+        or generation[2] != _counter(report, "restored_file_bytes", 1)
+    ):
+        raise ValueError("invalid cold copy generation")
+    segments = report["segments"]
+    if (
+        not isinstance(segments, list)
+        or len(segments) != len(report["verified_table_rows"])
+        or any(type(n) is not int or n < 0 for n in segments)
+        or (info["without_text"] and any(segments))
+    ):
+        raise ValueError("invalid restored text segment inventory")
+    _match(cold, {"segments": segments})
+
+
+def _measurements(source, report, library_sha256):
+    cold = report.get("cold_reopen")
+    if not isinstance(cold, dict):
+        raise ValueError("missing cold reader")
+    for row in (source, report, cold):
+        if row.keys() & {"status", "error", "failed", "trials", "passed"} or row.get(
+            "native_errors", []
+        ):
+            raise ValueError("unexpected or failed benchmark report")
+    archive = source.get("archive_sha256")
+    if not valid_nonempty_pin(archive) or not valid_nonempty_pin(library_sha256):
+        raise ValueError("invalid archive or library digest")
+    _match(source, {"library_sha256": library_sha256})
+    _match(
+        report,
+        {
+            "library_sha256": library_sha256,
+            "archive_sha256": archive,
+            "verified_source_sha256": archive,
+        },
+    )
+    info = _workload(source, report)
+    size = _counter(source, "archive_bytes", 1)
+    _counter(source, "peak_rss_bytes", 1)
+    _counter(source, "seed_input_ns")
+    _counter(source, "seed_batch_json_ns")
+    if info.get("vector_dimensions") or info.get("graph"):
+        _counter(source, "seed_run_until_idle_ns")
+    elif source["seed_run_until_idle_ns"] is not None:
+        raise ValueError("unexpected seed drain")
+    seconds = source.get("export_seconds")
+    if type(seconds) not in (int, float) or seconds <= 0:
+        raise ValueError("invalid export timing")
+    _match(
+        source,
+        {
+            **bench.input_rates(info, seconds, "export"),
+            "archive_export_bytes_per_second": size / seconds,
+        },
+    )
+    bench.check_restore_measurements(info, report, size, cold_reopen=True)
+    _cold_copy(info, report, cold)
+    _profile(report)
+    _match(report, bench.restore_trial_metrics(info, report, cold_reopen=True))
+    timing = [
+        report[key] for key in ("create_seconds", "import_seconds", "close_seconds")
+    ]
+    if any(type(t) not in (float, int) or t < 0 for t in timing) or not math.isclose(
+        math.fsum(timing), report["restore_seconds"]
+    ):
+        raise ValueError("inconsistent restore phase timing")
+    _limits(report)
+    cold_retries = _counter(cold, "worker_retry_warnings")
+    retries = _counter(report, "worker_retry_warnings", cold_retries)
+    return {
+        "archive_sha256": archive,
+        "fixture_sha256": source["fixture_sha256"],
+        "library_sha256": library_sha256,
+        "archive_bytes": size,
+        "verified_table_rows": report["verified_table_rows"],
+        "restore_worker_retries": retries - cold_retries,
+        "cold_worker_retries": cold_retries,
+    }
+
+
+def verify(
+    prepare_report, restore_report, *, prepare_sha256, restore_sha256, library_sha256
+):
+    source = PinnedInventory.load(prepare_report, _decode)
+    restored = PinnedInventory.load(restore_report, _decode)
+    if source.sha256 != prepare_sha256 or restored.sha256 != restore_sha256:
+        raise ValueError("benchmark report differs from approved digest")
+    try:
+        metrics = _measurements(source.document, restored.document, library_sha256)
+    except (TypeError, AttributeError, KeyError, OverflowError, IndexError) as exc:
+        raise ValueError("malformed benchmark measurement") from exc
+    if not current_generations((*source.pins, *restored.pins)):
+        raise ValueError("benchmark report changed during verification")
+    return {
+        "status": "consistent",
+        "prepare_sha256": source.sha256,
+        "restore_sha256": restored.sha256,
+        **metrics,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for phase in ("prepare", "restore"):
+        parser.add_argument(f"--{phase}-report", type=Path, required=True)
+        parser.add_argument(f"--{phase}-sha256", required=True)
+    parser.add_argument("--library-sha256", required=True)
+    try:
+        result = verify(**vars(parser.parse_args()))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

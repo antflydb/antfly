@@ -343,11 +343,50 @@ pub const Coordinator = struct {
         return self.commitPreparedMode(a, prepared, commit_version, sync_level, original, .snapshot_page);
     }
 
+    fn collectStatementVotes(self: Coordinator, a: A, prepared: *const Prepared, version: u64, context: Context) ![]const [16]u8 {
+        const ops = @import("history_resolution_operations.zig");
+        const plan = &prepared.plan;
+        const digest = (try plan.admission.manifest(version)).digest();
+        const votes = try a.alloc([16]u8, prepared.routes.len);
+        errdefer a.free(votes);
+        // The native coordinator records itself first, then the other
+        // participants in frozen admission order, regardless of group ID.
+        var next: usize = 1;
+        for (prepared.routes, plan.participants, 0..) |route, participant, i| {
+            try context.ensureActive();
+            if (!std.meta.eql(route.owner, participant.owner)) return error.InvalidParticipant;
+            const request: ops.Request = .{
+                .version = ops.wire.vote_version,
+                .authority = .raft,
+                .namespace = route.owner.namespace,
+                .owner_fence = route.owner.digest(),
+                .transaction_id = plan.admission.transaction_id,
+                .manifest_digest = digest,
+                .commit_version = version,
+                .minimum_applied_index = 1,
+            };
+            const result = try self.recovery.resolutions.read(a, route.fence, route.table_name, request, context);
+            try result.validate(request.binding());
+            const vote = result.statement_vote orelse return error.IncompletePrepare;
+            if (i == prepared.coordinator_index) {
+                votes[0] = vote;
+            } else {
+                votes[next] = vote;
+                next += 1;
+            }
+        }
+        return votes;
+    }
+
     fn commitPreparedMode(self: Coordinator, a: A, prepared: *const Prepared, commit_version: u64, sync_level: types.SyncLevel, original: Context, mode: enum { ordinary, source, snapshot_page }) !Result {
         const plan = &prepared.plan;
         if (commit_version <= plan.begin_timestamp or prepared.routes.len != plan.participants.len or prepared.routes.len == 0 or prepared.coordinator_index >= prepared.routes.len) return error.InvalidTxnRecord;
         const captured = prepared.routes;
         const coordinator = captured[prepared.coordinator_index];
+        const ordered = coordinator.fence.statement_timeline != null;
+        for (captured) |route| {
+            if (ordered != (route.fence.statement_timeline != null)) return error.IncompatibleTimeline;
+        }
         const transaction_id = plan.admission.transaction_id;
         var context = try original.platformDeadline();
         context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s);
@@ -392,7 +431,25 @@ pub const Coordinator = struct {
                 std.log.debug("retained transaction prepare failed group={d} err={s}", .{ item.owner.group_id, @errorName(err) });
                 return error.CommitDecisionUnknown;
             };
-            self.recovery.participants.submit(a, plan, prepared.coordinator_index, coordinator.fence, .{ .resolve = .{ .status = .committed, .commit_version = commit_version } }, context) catch |err| {
+            // Only an applied reservation authorizes a vote. Collect it from
+            // the original participant under the frozen owner and manifest.
+            // The source commit version is fixed before dispatch and cannot
+            // substitute for the common statement visibility time.
+            const votes = if (ordered) self.collectStatementVotes(a, prepared, commit_version, context) catch |err| {
+                std.log.debug("retained transaction votes unavailable group={d} err={s}", .{ coordinator.owner.group_id, @errorName(err) });
+                return error.CommitDecisionUnknown;
+            } else &.{};
+            defer if (ordered) a.free(votes);
+            var at: ?[16]u8 = null;
+            for (votes) |vote| {
+                if (at == null or std.mem.order(u8, &vote, &at.?) == .gt) at = vote;
+            }
+            self.recovery.participants.submit(a, plan, prepared.coordinator_index, coordinator.fence, .{ .resolve = .{
+                .status = .committed,
+                .commit_version = commit_version,
+                .statement_time = at,
+                .completion_votes = votes,
+            } }, context) catch |err| {
                 std.log.debug("retained transaction decision failed group={d} err={s}", .{ coordinator.owner.group_id, @errorName(err) });
                 return error.CommitDecisionUnknown;
             };

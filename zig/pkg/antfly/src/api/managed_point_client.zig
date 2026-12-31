@@ -36,31 +36,7 @@ pub const OwnedRow = struct {
     }
 };
 
-/// Only a starting ordinal in the current metadata cut. A collision or
-/// leadership change costs an extra probe. Never retain grants or URLs.
-pub const VoterHints = struct {
-    const Slot = std.atomic.Value(u64);
-    slots: [64]Slot = @splat(.init(0)),
-
-    fn tag(route: birth.PointRoute) u64 {
-        const cluster = std.hash.Wyhash.hash(route.range.group_id, &route.range.metadata_incarnation);
-        return std.hash.Wyhash.hash(cluster, &route.cohort_digest) << 8;
-    }
-
-    fn slot(self: *VoterHints, route: birth.PointRoute) *Slot {
-        return &self.slots[@intCast(route.range.group_id % self.slots.len)];
-    }
-
-    fn first(self: *VoterHints, route: birth.PointRoute) usize {
-        const value = self.slot(route).load(.monotonic);
-        const ordinal = value & 0xff;
-        return if (value == (tag(route) | ordinal) and ordinal < route.data_urls.len) @intCast(ordinal) else 0;
-    }
-
-    fn remember(self: *VoterHints, route: birth.PointRoute, index: usize) void {
-        if (index <= 0xff) self.slot(route).store(tag(route) | index, .monotonic);
-    }
-};
+pub const VoterHints = @import("managed_voter_hints.zig").VoterHints;
 
 pub const Client = struct {
     voters: ?*VoterHints = null,
@@ -222,7 +198,7 @@ pub const Client = struct {
             const budget = if (is_write)
                 try ops.WriteBudget.init(remaining, try caller.remainingTimeoutMs())
             else
-                ops.ReadBudget.init(remaining, !attempted and request.operation != null) catch break;
+                ops.ReadBudget.init(remaining, request.operation != null) catch break;
             attempted = true;
             var delivery: http.RequestDeliveryTracker = .{};
             var ms_buffer: [10]u8 = undefined;
@@ -320,11 +296,10 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
                 const budget = try ops.readIngressBudget(request.header(ops.read_remaining_ms_header));
                 try std.testing.expect(budget < self.timeout_ms);
-                if (self.calls == 1) {
-                    try std.testing.expect(budget > ops.read_timeout_ms and self.timeout_ms <= ops.max_receipt_read_ms);
-                    return .{ .status = 504 };
-                }
-                try std.testing.expect(budget <= ops.read_timeout_ms);
+                // A follower rejects the stale hint immediately. The next
+                // owner still needs a catalog check and a read barrier.
+                try std.testing.expect(budget > ops.read_timeout_ms and self.timeout_ms <= ops.max_receipt_read_ms);
+                if (self.calls == 1) return .{ .status = 503 };
                 const Observation = @import("antfly_local_sources").storage_managed_operation.QualifiedObservation;
                 const result: Observation = .{ .observation = .unknown, .applied_index = 77 };
                 const body = try alloc.alloc(u8, Observation.wire_len);

@@ -98,11 +98,13 @@ pub const Constraints = struct {
 pub const Rejection = enum(u8) {
     intent_conflict = 3,
     version_conflict = 4,
+    topology_busy = 5,
 
     pub fn failure(self: Rejection) anyerror {
         return switch (self) {
             .intent_conflict => error.IntentConflict,
             .version_conflict => error.TimelineVersionConflict,
+            .topology_busy => error.IntegrityTopologyBusy,
         };
     }
 };
@@ -132,7 +134,7 @@ pub const History = union(enum) {
         return switch (bytes[0]) {
             0, 1 => if (!std.mem.allEqual(u8, &value, 0)) error.CorruptOutcomeMarker else if (bytes[0] == 1) .absent else .pending,
             2 => .{ .committed = value },
-            3, 4 => .{ .rejected = .{ .fingerprint = value, .reason = @fromBackingInt(@intCast(bytes[0])) } },
+            3, 4, 5 => .{ .rejected = .{ .fingerprint = value, .reason = @fromBackingInt(@intCast(bytes[0])) } },
             else => error.CorruptOutcomeMarker,
         };
     }
@@ -315,12 +317,12 @@ test "mutation admission preserves original outcomes across constraint and leade
         try expect(decide(id, .{ .committed = fingerprintOf("different") }, constraints) == .conflict);
     }
     try expect(decide(id, .{ .committed = graphReservation(id) }, .{}) == .resume_graph);
-    for ([_]Rejection{ .intent_conflict, .version_conflict }) |reason| {
+    for (std.enums.values(Rejection)) |reason| {
         const record: History = .{ .rejected = .{ .fingerprint = id, .reason = reason } };
         const durable = try History.decode(record.encode());
         try std.testing.expectEqualDeep(record, durable);
         try expect(decide(id, durable, .{ .graph = true }).rejected == reason);
-        try std.testing.expectError(if (reason == .version_conflict) error.VersionConflict else error.IntentConflict, recorded(decide(id, durable, .{})));
+        try std.testing.expectError(if (reason == .version_conflict) error.VersionConflict else reason.failure(), recorded(decide(id, durable, .{})));
         try expect(decide(fingerprintOf("other"), durable, .{}) == .conflict);
     }
     try expect(try History.decode(@splat(0)) == .pending);

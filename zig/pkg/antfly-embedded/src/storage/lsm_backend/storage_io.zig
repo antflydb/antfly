@@ -729,6 +729,10 @@ pub const Storage = struct {
         /// descriptor/runtime ownership. Persistent readers use this capability.
         open_leased_immutable_source: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").Source = null,
         acquire_lease: ?*const fn (*anyopaque) anyerror!Lease = null,
+        /// Delayed checkpoint copies require a retained provider by default.
+        /// Only caller-supplied devices whose lifetime encloses all of their
+        /// checkpoints can opt in to borrowing that enclosing scope.
+        checkpoint_lifetime: enum { leased, caller_bound } = .leased,
         create_dir_path: *const fn (*anyopaque, []const u8) anyerror!void,
         /// Directories are inferred from child files and have no independent
         /// entry to publish. Creating one needs no parent durability barrier.
@@ -1283,6 +1287,7 @@ pub const IoStorage = struct {
 
     const vtable: Storage.VTable = .{
         .allow_scratch_fallback = true,
+        .checkpoint_lifetime = .caller_bound,
         .create_dir_path = createDirPath,
         .read_file_alloc = readFileAlloc,
         .read_file_range_alloc = readFileRangeAlloc,
@@ -4897,6 +4902,7 @@ fn lockAtomic(mutex: *std.atomic.Mutex) bool {
 }
 
 const memory_vtable: Storage.VTable = .{
+    .checkpoint_lifetime = .caller_bound,
     .create_dir_path = memoryCreateDirPath,
     .read_file_alloc = memoryReadFileAlloc,
     .read_file_range_alloc = memoryReadFileRangeAlloc,

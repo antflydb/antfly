@@ -300,6 +300,19 @@ pub fn searchRequestRequiresComposedSearch(req: types.SearchRequest) bool {
     return base_result_sets > 1;
 }
 
+/// Group a single dense member list at its pinned storage owner. A fused
+/// ranking needs a separate, global unit reduction and cannot use this path.
+pub fn pinnedVectorUnits(req: types.SearchRequest) bool {
+    return req.hierarchy_group_level == .unit and
+        (if (req.hierarchy_grouped_matches) req.return_mode == .unit_with_chunks else req.return_mode == .unit) and
+        req.limit > 0 and !req.count_only and req.dense_queries.len == 1 and
+        req.aggregations_json.len == 0 and req.order_by.len == 0 and req.highlight == null and
+        !hasStatementText(req) and isDefaultMatchAll(req.query) and req.field_projection_json.len == 0 and
+        req.list_filters.len == 0 and req.doc_filter_bindings.len == 0 and
+        !req.hierarchy_include_unit and !req.hierarchy_include_source and
+        types.canonicalHierarchyExecutionWithinBudget(req) and directSingleVectorRequest(req) != null;
+}
+
 /// Canonical single-vector execution shape, shared by admission and execution.
 /// A match-all text sentinel contributes no retrieval lane in this shape.
 pub fn directSingleVectorRequest(req: types.SearchRequest) ?types.SearchRequest {
@@ -369,6 +382,17 @@ pub fn singleSparseStatement(req: types.SearchRequest) bool {
         req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and
         req.graph_retrievers.len == 0 and req.graph_metric_rerank == null and
         req.graph_query_transport == null;
+}
+
+/// A primary ranked text lane consumes postings independently of any
+/// filter text lookup. Use the normalized request for this decision.
+/// Match-all can be the sentinel for a direct or composed vector query.
+pub fn readsRankedRootText(req: types.SearchRequest) bool {
+    if (req.full_text_queries.len != 0) return false;
+    if (req.full_text != null) return true;
+    if (!isTextQuery(req.query)) return false;
+    if (searchRequestRequiresComposedSearch(req)) return !isDefaultMatchAll(req.query);
+    return req.dense == null and req.sparse == null;
 }
 
 pub fn requestBindsRootTextIndex(req: types.SearchRequest) bool {

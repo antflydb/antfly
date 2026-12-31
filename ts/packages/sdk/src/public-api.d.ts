@@ -13269,6 +13269,8 @@ export interface components {
              *     paths resolve beneath the connection root.
              */
             connection: string;
+            /** @description SHA-256 of the exact independent table manifest. Excludes cohorts and native restores. */
+            table_manifest_sha256?: string;
         };
         /**
          * @description Native cluster backups pin a common transaction cut across a dependency-complete
@@ -13525,6 +13527,8 @@ export interface components {
             manifest_mldsa_key_sha256?: string;
             /** @description SHA-256 of the pinned SLH-DSA-SHA2-256s public key. */
             manifest_slhdsa_key_sha256?: string;
+            /** @description SHA-256 of the independent table manifest pinned at restore admission. */
+            table_manifest_sha256?: string;
         };
         RestoreJobList: {
             jobs: components["schemas"]["RestoreJob"][];
@@ -39375,6 +39379,19 @@ export interface operations {
                  *     Ordinary document tables reject true.
                  */
                 decrypt?: boolean;
+                /**
+                 * @description Optional URL-encoded JSON filter for a managed document key.
+                 *     Use an exact term such as `{"term":{"visits":7}}` or
+                 *     `{"term":{"path":"patient.ward","value":14}}`.
+                 *     Combine up to 16 terms on distinct public paths with `conjuncts`.
+                 *     Values must be strings, booleans or signed 64-bit integers.
+                 *     The decoded JSON may contain at most 2048 bytes.
+                 *     The owner checks all paths before lookup and evaluates the filter
+                 *     before decryption. Protected paths and overlapping paths return
+                 *     403 even for missing keys. A nonmatch returns 404. Unsupported
+                 *     filters and lookups on other table types return 400.
+                 */
+                filter_query?: string;
             };
             header?: never;
             path: {
@@ -42245,6 +42262,19 @@ export interface operations {
                  *     Ordinary document tables reject true.
                  */
                 decrypt?: boolean;
+                /**
+                 * @description Optional URL-encoded JSON filter for a managed document key.
+                 *     Use an exact term such as `{"term":{"visits":7}}` or
+                 *     `{"term":{"path":"patient.ward","value":14}}`.
+                 *     Combine up to 16 terms on distinct public paths with `conjuncts`.
+                 *     Values must be strings, booleans or signed 64-bit integers.
+                 *     The decoded JSON may contain at most 2048 bytes.
+                 *     The owner checks all paths before lookup and evaluates the filter
+                 *     before decryption. Protected paths and overlapping paths return
+                 *     403 even for missing keys. A nonmatch returns 404. Unsupported
+                 *     filters and lookups on other table types return 400.
+                 */
+                filter_query?: string;
             };
             header?: never;
             path: {

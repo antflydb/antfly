@@ -71,13 +71,27 @@ def voter(tmp_path, monkeypatch, request):
             path.chmod(0o600)
             command.append(str(path))
 
-    def verify(binary, path, owner, current, ids):
+    def verify(binary, path, owner, current, ids, *, deadline=None, memory_bytes=None):
+        assert deadline is None
         return dict(
             store_id=owner,
             sha256=hashlib.sha256((path / "directory.key").read_bytes()).hexdigest(),
         )
 
-    def manifest(binary, source, envelope, owner, ring, kind, digest, envelope_digest):
+    def manifest(
+        binary,
+        source,
+        envelope,
+        owner,
+        ring,
+        kind,
+        digest,
+        envelope_digest,
+        *,
+        deadline=None,
+        memory_bytes=None,
+    ):
+        assert deadline is None
         assert ring.name == envelope.read_text() + "-0"
         assert kind in ("wal_protection", "wal_current", "wal_checkpoint", "wal_replay")
         assert digest == hashlib.sha256(source.read_bytes()).hexdigest()
@@ -585,10 +599,10 @@ def test_both_metadata_controls_required_before_any_write(
 
         original = envelope_rotation.verify_directory_control
 
-        def reject(binary, source, *args):
+        def reject(binary, source, *args, **options):
             if source == path:
                 raise ValueError("unauthenticated control")
-            original(binary, source, *args)
+            original(binary, source, *args, **options)
 
         monkeypatch.setattr(envelope_rotation, "verify_directory_control", reject)
     with pytest.raises((ValueError, FileNotFoundError)):
@@ -645,7 +659,7 @@ def test_strict_metadata_inventory_replays_control_coverage_without_rotation(
     raw = json.dumps(dict(version=1, copies=copies)).encode()
     entry = dict(
         audit=evidence.LOCAL,
-        scope={},
+        scope=dict(directory_envelope_roots=[str(root)], repository_roots=[]),
         inventory=root.parent / "inventory",
         inventory_sha256=hashlib.sha256(raw).hexdigest(),
         key_dependency_version=1,
@@ -933,7 +947,8 @@ def auth_voter(voter, monkeypatch, request):
     writes = []
     audits = []
 
-    def verify(binary, path, owner, ring, allowed):
+    def verify(binary, path, owner, ring, allowed, *, deadline=None, memory_bytes=None):
+        assert deadline is None
         active = (path / "directory.key").read_text()
         key = active if active.endswith("-1") else active + "-0"
         assert ring.name == key and key in allowed
@@ -977,7 +992,20 @@ def auth_voter(voter, monkeypatch, request):
         staged.write_text(successor.name)
         staged.replace(path / "directory.key")
 
-    def manifest(binary, source, envelope, owner, ring, kind, digest, envelope_digest):
+    def manifest(
+        binary,
+        source,
+        envelope,
+        owner,
+        ring,
+        kind,
+        digest,
+        envelope_digest,
+        *,
+        deadline=None,
+        memory_bytes=None,
+    ):
+        assert deadline is None
         active = envelope.read_text()
         assert ring.name == (active if active.endswith("-1") else active + "-0")
         assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
@@ -985,6 +1013,11 @@ def auth_voter(voter, monkeypatch, request):
 
     monkeypatch.setattr(envelopes, "verify", verify)
     monkeypatch.setattr(envelopes, "verify_directory_control", manifest)
+    # Verification reports use the same bounded reader as the shared controller.
+    monkeypatch.setattr(
+        "recovery.native._bounded_report",
+        lambda command, **options: subprocess.run(command, **options),
+    )
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(rotate, "rewrap", write)
     plan = rotate.run(args)
@@ -1402,3 +1435,10 @@ def test_auth_inventory_finds_default_unreported_roots(auth_voter, capsys):
         == 2
     )
     assert "--auth-root" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_stopped_catalog_rejects_budget_before_the_first_writer(voter):
+    _, _, approved = voter
+    with pytest.raises(ValueError, match="rotation exceeds byte limit"):
+        rotate.run([*approved, "--advance", "--max-bytes", "1"])

@@ -579,6 +579,13 @@ pub const Command = union(enum) {
     collect: struct { namespace: Namespace, authority: Digest, max_frames: u8 = 1 },
     configure_policy: history.Policy,
     inspect_policy: PolicyScope,
+    pub fn permitsMergeDrain(self: Command) bool {
+        return switch (self) {
+            .acknowledge, .retire, .release_bootstrap, .reclaim, .collect, .inspect, .inspect_policy => true,
+            .renew, .enroll, .capture_bootstrap, .configure_policy => false,
+        };
+    }
+
     pub fn namespace(self: Command) Namespace {
         return switch (self) {
             .configure_policy => |value| value.namespace,

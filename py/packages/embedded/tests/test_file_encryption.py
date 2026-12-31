@@ -26,6 +26,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 import pytest
 
@@ -34,7 +35,14 @@ from antfly_embedded import dbapi
 from antfly_embedded._sql import SQLStateError
 
 
-def write_ring(path):
+class DirectoryOptions(TypedDict):
+    storage: af.Storage
+    profile: NotRequired[af.Profile]
+    directory_owner: NotRequired[str]
+    directory_keyring: NotRequired[Path]
+
+
+def write_ring(path: Path) -> Path:
     with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
         stream.write(json.dumps({"active": "key", "keys": [{"id": "key", "key": secrets.token_hex(32)}]}))
     return path
@@ -44,7 +52,7 @@ def test_hosted_directory_exports_without_background_scheduler(require_native, t
     source = tmp_path / "source"
     archive = tmp_path / "snapshot.afe"
     transfer = write_ring(tmp_path / "transfer.json")
-    options = dict(
+    options = DirectoryOptions(
         storage=af.Storage.DIRECTORY,
         profile=af.Profile.HOSTED,
         directory_owner="hosted",
@@ -193,11 +201,14 @@ def test_keyring_requires_synchronous_lite_storage(require_native, tmp_path):
     with af.create(path):
         with pytest.raises(af.errors.InvalidArgumentError, match="UnexpectedFileKeyring"):
             af.open(path, file_keyring=ring)
-    for name, options in (("nosync.aflite", {"no_sync": True}), ("directory", {"storage": af.Storage.DIRECTORY})):
-        dest = tmp_path / name
-        with pytest.raises(af.errors.InvalidArgumentError):
-            af.create(dest, file_keyring=ring, **options)
-        assert not dest.exists()
+    nosync = tmp_path / "nosync.aflite"
+    with pytest.raises(af.errors.InvalidArgumentError):
+        af.create(nosync, file_keyring=ring, no_sync=True)
+    assert not nosync.exists()
+    directory = tmp_path / "directory"
+    with pytest.raises(af.errors.InvalidArgumentError):
+        af.create(directory, file_keyring=ring, storage=af.Storage.DIRECTORY)
+    assert not directory.exists()
 
 
 @pytest.mark.parametrize("key_bytes", [4010, 3900], ids=["primary", "full-text"])
@@ -709,11 +720,12 @@ def _external_vector(kind, index):
     return {"indices": [7 + index], "values": [1]}
 
 
-def _restore_partial_vectors(root, kind):
+def _restore_partial_vectors(root, kind, with_text):
     # A missing artifact counter used to park the replay worker indefinitely.
     # Keep the wait in a child so a regression has a hard deadline.
     def check(db, expected):
         indexes = {index["name"]: index for index in db.status()["stats"]["indexes"]}
+        assert ("full_text_index_v0" in indexes) == with_text
         for name, count in (("profiles", expected), ("empty", 0)):
             assert indexes[name]["doc_count"] == count, (name, indexes[name], count)
             assert not indexes[name]["repair_degraded"], indexes[name]
@@ -735,6 +747,9 @@ def _restore_partial_vectors(root, kind):
                 "inserts": {"later": {"term": "additional", "_embeddings": {"profiles": _external_vector(kind, 1)}}},
             }
         )
+        # The full-index receipt must cover the replacement catalog before
+        # an idle drain or reopen can register missing consumers.
+        check(db, 2)
         db.run_until_idle()
         deadline = time.monotonic() + 5
         while any(i["replay_catch_up_required"] for i in db.status()["stats"]["indexes"]):
@@ -747,10 +762,15 @@ def _restore_partial_vectors(root, kind):
 
 
 @pytest.mark.parametrize("kind", ["dense_vector", "sparse_vector"])
-def test_encrypted_restore_recounts_partial_and_empty_external_vectors(require_native, tmp_path, kind):
+@pytest.mark.parametrize("with_text", [True, False], ids=["default-text", "vectors-only"])
+def test_encrypted_restore_recounts_partial_and_empty_external_vectors(require_native, tmp_path, kind, with_text):
     writer, transfer, _ = (write_ring(tmp_path / name) for name in ("writer", "transfer", "reader"))
     source = tmp_path / "source.aflite"
     with af.create(source, file_keyring=writer) as db:
+        if not with_text:
+            # The target still starts with its default worker. Activation
+            # must retire that registration when this catalog replaces it.
+            assert db.delete_index("full_text_index_v0")
         for name in ("profiles", "empty"):
             config = {"field": name, "external": True}
             if kind == "dense_vector":
@@ -769,7 +789,9 @@ def test_encrypted_restore_recounts_partial_and_empty_external_vectors(require_n
         db.backup_to_file(tmp_path / "backup.afe", keyring=transfer)
     writer.unlink()
     source.unlink()
-    child = multiprocessing.get_context("spawn").Process(target=_restore_partial_vectors, args=(tmp_path, kind))
+    child = multiprocessing.get_context("spawn").Process(
+        target=_restore_partial_vectors, args=(tmp_path, kind, with_text)
+    )
     child.start()
     try:
         child.join(60)
@@ -786,7 +808,7 @@ def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_pat
     ring = write_ring(tmp_path / "directory.json")
     wrong = write_ring(tmp_path / "wrong.json")
     owner = "fixture-cluster-831"
-    options = dict(storage=af.Storage.DIRECTORY, directory_owner=owner, directory_keyring=ring)
+    options = DirectoryOptions(storage=af.Storage.DIRECTORY, directory_owner=owner, directory_keyring=ring)
     marker = secrets.token_hex(32)
     with af.open(root, **options) as db:
         db.batch_json({"inserts": {"root": {"note": marker}}})
@@ -812,12 +834,12 @@ def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_pat
         for run in (envelope.parent / "runs").glob("*.tbl"):
             assert marker.encode() not in run.read_bytes()
     for credentials in (
-        {},
-        {"directory_keyring": wrong, "directory_owner": owner},
-        {"directory_keyring": ring, "directory_owner": "different-owner"},
+        DirectoryOptions(storage=af.Storage.DIRECTORY),
+        DirectoryOptions(storage=af.Storage.DIRECTORY, directory_keyring=wrong, directory_owner=owner),
+        DirectoryOptions(storage=af.Storage.DIRECTORY, directory_keyring=ring, directory_owner="different-owner"),
     ):
         with pytest.raises(af.errors.AntflyError):
-            af.open(root, storage=af.Storage.DIRECTORY, **credentials)
+            af.open(root, **credentials)
     with af.open(root, **options) as db:
         assert db.lookup("root")["note"] == marker
         with db.open_table("notes") as table:
@@ -828,11 +850,13 @@ def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_pat
 @pytest.mark.parametrize("mode", ["unprotected-control", "directory-keyring", "plaintext-migration"])
 def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp_path, mode):
     root = tmp_path / "db"
-    options = {"storage": af.Storage.DIRECTORY}
+    options = DirectoryOptions(storage=af.Storage.DIRECTORY)
     if mode == "directory-keyring":
         options.update(directory_owner="directory-index-test", directory_keyring=write_ring(tmp_path / "keyring"))
     code = "code" + secrets.token_hex(25)
     summary = "summary" + secrets.token_hex(25)
+    archive = tmp_path / "backup.afe"
+    archive_key = tmp_path / "archive.json"
     with af.open(root, **options) as db:
         db.sql("CREATE TABLE entries (id BIGINT PRIMARY KEY, code TEXT, summary TEXT)")
         db.sql(f"INSERT INTO entries (_id,id,code,summary) VALUES ('first',1,'{code}','{summary}')")
@@ -840,9 +864,7 @@ def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp
         db.sql("CREATE UNIQUE INDEX unique_code ON entries(code)")
         assert db.sql(f"SELECT summary FROM entries WHERE code='{code}'")["rows"] == [[summary]]
         if mode == "plaintext-migration":
-            archive = tmp_path / "backup.afe"
-            archive_key = write_ring(tmp_path / "archive.json")
-            db.backup_to_file(archive, keyring=archive_key)
+            db.backup_to_file(archive, keyring=write_ring(archive_key))
     if mode == "plaintext-migration":
         assert any(summary.encode() in path.read_bytes() for path in root.rglob("*.seg"))
         root = tmp_path / "encrypted"
@@ -928,11 +950,20 @@ def test_packaged_encrypted_directory_restore_publishes_only_verified_generation
     success = restore(archive, archive_key, recovery_key)
     assert success.returncode == 0, success.stderr
     assert json.loads(success.stdout) == {"format": "directory", "path": str(target)}
-    options = dict(storage=af.Storage.DIRECTORY, mode=af.OpenMode.READONLY, directory_owner=owner)
+
+    def open_target(keyring: Path) -> af.Database:
+        return af.open(
+            target,
+            storage=af.Storage.DIRECTORY,
+            mode=af.OpenMode.READONLY,
+            directory_owner=owner,
+            directory_keyring=keyring,
+        )
+
     with pytest.raises(af.errors.AntflyError):
-        af.open(target, directory_keyring=archive_key, **options)
+        open_target(archive_key)
     archive_key.unlink()
-    with af.open(target, directory_keyring=recovery_key, **options) as db:
+    with open_target(recovery_key) as db:
         assert db.lookup("root-entry")["code"] == marker
         assert db.sql(f"SELECT code FROM entries WHERE code='{marker}'")["rows"] == [[marker]]
     assert all(marker.encode() not in path.read_bytes() for path in target.rglob("*") if path.is_file())
@@ -940,7 +971,7 @@ def test_packaged_encrypted_directory_restore_publishes_only_verified_generation
 
 def test_encrypted_directory_sql_search_reopens_at_published_terms(require_native, tmp_path):
     root = tmp_path / "published"
-    options = dict(
+    options = DirectoryOptions(
         storage=af.Storage.DIRECTORY,
         directory_owner="published-search",
         directory_keyring=write_ring(tmp_path / "directory.json"),
@@ -964,9 +995,73 @@ def test_encrypted_directory_sql_search_reopens_at_published_terms(require_nativ
         assert db.sql(query, ["body:afterterm"])["rows"] == [["n1", "afterterm"]]
 
 
+@pytest.mark.parametrize(
+    ("profile", "sync_level"),
+    [
+        pytest.param(af.Profile.HOSTED, None, id="default"),
+        pytest.param(af.Profile.HOSTED, "write", id="write"),
+        pytest.param(af.Profile.HOSTED, "query", id="query"),
+        pytest.param(af.Profile.HOSTED, "full_index", id="full-index"),
+        pytest.param(af.Profile.NATIVE, "full_index", id="threaded-full-index"),
+    ],
+)
+def test_encrypted_directory_text_replacement_immediate_close(require_native, tmp_path, profile, sync_level):
+    root = tmp_path / "text"
+    options = DirectoryOptions(
+        storage=af.Storage.DIRECTORY,
+        profile=profile,
+        directory_owner="text",
+        directory_keyring=write_ring(tmp_path / "ring"),
+    )
+    name = "full_text_index_v0"
+
+    def matches(db, term):
+        result = db.search({"full_text_search": {"match": term, "field": "term"}, "limit": 2})
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    def text_status(db):
+        return next(i for i in db.status()["stats"]["indexes"] if i["name"] == name)
+
+    def verify_published(db, target):
+        index = text_status(db)
+        assert not index["replay_catch_up_required"], index
+        assert index["replay_applied_sequence"] >= target, index
+        assert matches(db, "beforeterm") == []
+        assert matches(db, "afterterm") == ["row"]
+
+    with af.open(root, **options) as db:
+        db.add_index({"name": name, "type": "full_text", "config_json": {"field": "term"}})
+        db.batch_json({"inserts": {"row": {"term": "beforeterm"}}, "sync_level": "full_index"})
+
+    with af.open(root, **options) as db:
+        assert matches(db, "beforeterm") == ["row"]
+        replacement: dict[str, object] = {"inserts": {"row": {"term": "afterterm"}}}
+        if sync_level is not None:
+            replacement["sync_level"] = sync_level
+        db.batch_json(replacement)
+        # Close directly after acknowledgement, without polling, searching or draining.
+
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
+        assert db.lookup("row")["term"] == "afterterm"
+        index = text_status(db)
+        target = index["replay_target_sequence"]
+        if sync_level in ("query", "full_index"):
+            verify_published(db, target)
+            return
+        # The hosted executor has no background thread. An ordinary write
+        # leaves work for the next writer, and a read-only mount cannot repair it.
+        assert index["replay_catch_up_required"], index
+        assert index["replay_applied_sequence"] < target, index
+
+    with af.open(root, **options) as db:
+        verify_published(db, target)
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
+        verify_published(db, target)
+
+
 def test_directory_full_text_survives_background_merge_and_cold_reopen(require_native, tmp_path):
     root = tmp_path / "merged"
-    options = dict(
+    options = DirectoryOptions(
         storage=af.Storage.DIRECTORY,
         directory_owner="merge",
         directory_keyring=write_ring(tmp_path / "ring"),

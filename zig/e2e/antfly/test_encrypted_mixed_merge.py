@@ -548,14 +548,14 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
             },
         )
 
-    def check(topology, winner, floor=None, previous=None):
+    def check(topology, winner, floor=None, previous=None, *, cold=False):
         ranges = _ranges(cluster, topology)
         for api in cluster.data_api_urls:
             coverage(api, ranges)
         backups._check_vector_probes(
             cluster, session, table, [("generated", query, winner)]
         )
-        _check_local_postings(
+        postings = _check_local_postings(
             cluster,
             session,
             topology,
@@ -567,6 +567,15 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
             phase="merge",
         )
         backups._assert_group_local_rows(cluster, topology, rows, voters=voters)
+        if cold:
+            cluster.mixed_index_recovery = {
+                "groups": list(ranges),
+                "restarts": 1,
+                "stopped": sorted(audited),
+                "rotated": [],
+                "quorums": [],
+                "cold": postings,
+            }
         return backups._restored_split_statement(
             session,
             cluster.data_api_urls[0],
@@ -629,6 +638,8 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
     provider.arm_transient_embedding_failures(model)
     cut = len(provider.received_model_identities)
 
+    audited = []
+
     def audit():
         stopped()
         default_ring = Path(
@@ -645,13 +656,14 @@ def _merge_generated_sparse(cluster, session, provider, atomic, fault):
                 backups.verify_index_lsm(
                     cluster.cli_binary, primary, owner, ring, "generated", "sparse"
                 )
+                audited.append([group, node])
 
     cluster.restart_cold_majority(metadata=False, voters=voters, inspect_stopped=audit)
     restored = wait_until(
         lambda: cluster.fully_replicated_topology(table, shard_count=2), timeout_s=90
     )
     assert restored == merged, cluster.debug_logs()
-    check(restored, "8:base", floor)
+    check(restored, "8:base", floor, cold=True)
     quiet()
     return cut
 

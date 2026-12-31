@@ -62,21 +62,22 @@ pub const Location = struct {
     lock_key: []const u8,
     path: []const u8,
     storage: ?storage_io.Storage = null,
-    parent: ?*const Protection = null,
+    /// Required even for a plaintext checkpoint. It must be chosen at
+    /// acquisition, before a missing checkpoint can be created.
+    parent: ?*const Protection,
     /// Native checkpoint operations borrow their caller's runtime. The
     /// process-wide debug runtime is retained only for compatibility callers
     /// that do not yet have an owning runtime to pass.
     io: std.Io = std.Options.debug_io,
 
-    pub fn native(path: []const u8) Location {
-        return .{
-            .lock_key = path,
-            .path = path,
-        };
+    fn native(path: []const u8) Location {
+        if (!builtin.is_test) @compileError("use the mounted repair checkpoint location");
+        return nativeWithIo(path, std.testing.io, null);
     }
 
-    pub fn nativeWithIo(path: []const u8, io: std.Io) Location {
+    pub fn nativeWithIo(path: []const u8, io: std.Io, parent: ?*const Protection) Location {
         return .{
+            .parent = parent,
             .lock_key = path,
             .path = path,
             .io = io,
@@ -1274,6 +1275,7 @@ test "index repair state persists through backend storage" {
         .lock_key = "memory-replica:index-repair",
         .path = "/replica/index_repair.checkpoint",
         .storage = memory.storage(),
+        .parent = null,
     };
 
     var initial = try loadOrCreateAt(alloc, location, 8);

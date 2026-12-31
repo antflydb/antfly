@@ -407,6 +407,7 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ),
     ("antfly_db_protected_key_dependencies", [_VOID_P, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_protected_retired_key_dependencies", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_retired_file", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_protected_inventory_files", [_VOID_P, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_protected_verify_retired_file", [_VOID_P, AntflySlice, AntflySlice, AntflySlice], _ERR),
     (
@@ -418,6 +419,16 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     (
         "antfly_db_protected_stage_plaintext",
         [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
+        _ERR,
+    ),
+    (
+        "antfly_db_protected_finish_plaintext",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
+        _ERR,
+    ),
+    (
+        "antfly_db_protected_stage_plaintext_page",
+        [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P],
         _ERR,
     ),
     (
@@ -513,12 +524,15 @@ _OPTIONAL_FUNCTIONS = frozenset(
         "antfly_db_protected_get",
         "antfly_db_protected_key_dependencies",
         "antfly_db_protected_retired_key_dependencies",
+        "antfly_db_protected_retired_file",
         "antfly_db_protected_inventory_files",
         "antfly_db_protected_verify_retired_file",
         "antfly_db_protected_reclaim_retired_file",
         "antfly_db_protected_rewrap_key",
         "antfly_db_protected_migrate_plaintext",
         "antfly_db_protected_stage_plaintext",
+        "antfly_db_protected_stage_plaintext_page",
+        "antfly_db_protected_finish_plaintext",
         "antfly_db_protected_cancel_plaintext_copy",
         "antfly_db_protected_pending_migrations",
         "antfly_db_protected_rekey_field",
@@ -604,8 +618,8 @@ def validate_abi() -> None:
         )
 
 
-def borrow_slice(data: bytes) -> AntflySlice:
-    """Pin immutable input for a synchronous, read-only antfly_slice call."""
+def borrow_slice(data: bytes | bytearray | memoryview) -> AntflySlice:
+    """Pin immutable bytes or copy other buffers for a synchronous read-only call."""
     if type(data) is not bytes:
         data = memoryview(data).tobytes()
     if not data:
@@ -618,7 +632,7 @@ def borrow_slice(data: bytes) -> AntflySlice:
     return AntflySlice(ptr=ptr, len=len(data))
 
 
-def make_slice(data: bytes) -> tuple[AntflySlice, object]:
+def make_slice(data: bytes) -> tuple[AntflySlice, ctypes.Array[ctypes.c_uint8] | None]:
     """Copy `data` into a writable buffer for an antfly_slice.
 
     Returns the slice and a keep-alive object; the caller must keep the

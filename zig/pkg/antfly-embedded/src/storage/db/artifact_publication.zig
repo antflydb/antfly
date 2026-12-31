@@ -2084,6 +2084,17 @@ pub const LocalDagBinding = struct {
     table_identity: [16]u8,
     edge_types: []const []const u8,
     authority_namespace: ?[24]u8 = null,
+    source_group: ?u64 = null,
+
+    const SourceIdentity = @import("../../graph/dag_authority.zig").SourceIdentity;
+
+    pub fn sourceKey(self: LocalDagBinding, namespace: [24]u8) [24]u8 {
+        return SourceIdentity.key(namespace, self.source_group);
+    }
+
+    pub fn authorityKey(self: LocalDagBinding, namespace: [24]u8) [24]u8 {
+        return self.authority_namespace orelse self.sourceKey(namespace);
+    }
 
     const present_key = "\x00\x00__metadata__:dag-publication-owner-present";
 
@@ -2092,8 +2103,31 @@ pub const LocalDagBinding = struct {
         return hasMarker(txn, fields_key);
     }
 
+    // Every producer in one physical root shares one source identity.
+    // Keep it in the existing presence marker so local writers can check
+    // even a field-only change without scanning the artifact catalog.
+    const SourceMarker = struct { group: ?u64 = null };
+
+    fn readSource(txn: anytype) !?SourceMarker {
+        const raw = txn.get(present_key) catch |err| {
+            if (err == error.NotFound) return null;
+            return err;
+        };
+        if (std.mem.eql(u8, raw, "1")) return .{};
+        if (raw.len != 9 or raw[0] != '2') return error.InvalidDagAuthority;
+        const id = std.mem.readInt(u64, raw[1..9], .big);
+        if (id == 0) return error.InvalidDagAuthority;
+        return .{ .group = id };
+    }
+
     pub fn hasBindings(txn: anytype) !bool {
-        return hasMarker(txn, present_key);
+        return try readSource(txn) != null;
+    }
+
+    pub fn localSourceKey(txn: anytype, namespace: [24]u8) ![24]u8 {
+        const source = (try readSource(txn)) orelse return namespace;
+        try SourceIdentity.validate(namespace, source.group);
+        return SourceIdentity.key(namespace, source.group);
     }
 
     fn hasMarker(txn: anytype, key: []const u8) !bool {
@@ -2121,6 +2155,9 @@ pub const LocalDagBinding = struct {
         };
         errdefer parsed.deinit();
         try parsed.value.validate();
+        try SourceIdentity.validate(namespace, parsed.value.source_group);
+        const source = (try readSource(txn)) orelse return error.InvalidDagAuthority;
+        if (source.group != parsed.value.source_group) return error.GraphConstraintOwnerChanged;
         return parsed;
     }
 
@@ -2170,7 +2207,7 @@ pub const LocalDagBinding = struct {
         defer config.deinit(alloc);
         const remote = parsed.value.authority_namespace;
         if (remote) |namespace| {
-            if (std.mem.eql(u8, &namespace, &source_namespace) or
+            if (std.meta.eql(namespace, parsed.value.sourceKey(source_namespace)) or
                 !std.mem.eql(u8, namespace[0..8], source_namespace[0..8]))
                 return error.InvalidDagDomain;
         }
@@ -2178,15 +2215,7 @@ pub const LocalDagBinding = struct {
         var sealed = false;
         for (config.edge_type_configs) |edge| {
             if (edge.topology != .dag) continue;
-            const found = for (parsed.value.edge_types) |name| {
-                if (std.mem.eql(u8, name, edge.name)) break true;
-            } else false;
-            if (!found) return error.InvalidDagDomain;
-            const certified_field = for (parsed.value.fields orelse &.{}) |field| {
-                if (std.mem.eql(u8, field.edge_type, edge.name)) break field.field_name;
-            } else null;
-            if ((certified_field == null) != (edge.field_name == null) or
-                (certified_field != null and !std.mem.eql(u8, certified_field.?, edge.field_name.?))) return error.InvalidDagDomain;
+            try parsed.value.requireDeclaredEdge(edge);
             const id = try dag.domain(parsed.value.table_identity, generation, producer_name, edge.name);
             // A remote source binding was installed under the activation
             // fence. Catalog refresh preserves that binding while mutations
@@ -2204,21 +2233,37 @@ pub const LocalDagBinding = struct {
         return sealed;
     }
 
+    fn requireDeclaredEdge(self: LocalDagBinding, edge: anytype) !void {
+        const found = for (self.edge_types) |name| {
+            if (std.mem.eql(u8, name, edge.name)) break true;
+        } else false;
+        if (!found) return error.InvalidDagDomain;
+        const certified_field = for (self.fields orelse &.{}) |field| {
+            if (std.mem.eql(u8, field.edge_type, edge.name)) break field.field_name;
+        } else null;
+        if ((certified_field == null) != (edge.field_name == null) or
+            (certified_field != null and !std.mem.eql(u8, certified_field.?, edge.field_name.?))) return error.InvalidDagDomain;
+    }
+
+    /// The catalog definition and the physical binding travel separately.
+    /// Reject a different edge or field before agreeing to a checkpoint
+    /// that cannot be activated at the destination.
+    pub fn requireSplitProducerConfig(alloc: std.mem.Allocator, producer: @import("../../graph/dag_authority.zig").SourceFenceCommand.Producer) !void {
+        const binding: LocalDagBinding = .{ .table_identity = producer.table_identity, .edge_types = producer.edge_types, .fields = producer.fields };
+        try binding.validate();
+        var config = try @import("catalog/index_manager.zig").parseGraphActivationConfig(alloc, producer.config_json orelse return error.InvalidDagDomain);
+        defer config.deinit(alloc);
+        var count: usize = 0;
+        for (config.edge_type_configs) |edge| {
+            if (edge.topology != .dag) continue;
+            try binding.requireDeclaredEdge(edge);
+            count += 1;
+        }
+        if (count != binding.edge_types.len) return error.InvalidDagDomain;
+    }
+
     fn validate(self: LocalDagBinding) !void {
-        if (self.edge_types.len == 0 or self.edge_types.len > 64) return error.InvalidDagAuthority;
-        if (self.fields) |fields| {
-            if (fields.len == 0 or fields.len > self.edge_types.len) return error.InvalidDagAuthority;
-            for (fields, 0..) |field, i| {
-                if (i != 0 and !Field.before({}, fields[i - 1], field)) return error.InvalidDagAuthority;
-                for (self.edge_types) |name| {
-                    if (std.mem.eql(u8, name, field.edge_type)) break;
-                } else return error.InvalidDagAuthority;
-            }
-        }
-        for (self.edge_types, 0..) |edge_type, i| {
-            if (edge_type.len == 0) return error.InvalidDagAuthority;
-            if (i != 0 and std.mem.order(u8, self.edge_types[i - 1], edge_type) != .lt) return error.InvalidDagAuthority;
-        }
+        try @import("../../graph/dag_authority.zig").SourceFenceCommand.Producer.requireDomains(self.edge_types, self.fields);
     }
 
     pub const Activation = struct {
@@ -2234,6 +2279,10 @@ pub const LocalDagBinding = struct {
     /// install their publication binding in the same writer. The catalog must
     /// already fence source writes and prove empty input or scan completion.
     pub fn stageFromConfig(alloc: std.mem.Allocator, txn: anytype, command: Command, table_identity: [16]u8, config_json: []const u8, activations: []const Activation) !void {
+        return stageForSource(alloc, txn, command, table_identity, config_json, activations, null);
+    }
+
+    pub fn stageForSource(alloc: std.mem.Allocator, txn: anytype, command: Command, table_identity: [16]u8, config_json: []const u8, activations: []const Activation, source_group: ?u64) !void {
         var config = try @import("catalog/index_manager.zig").parseGraphActivationConfig(alloc, config_json);
         defer config.deinit(alloc);
         var edge_types: std.ArrayList([]const u8) = .empty;
@@ -2263,11 +2312,12 @@ pub const LocalDagBinding = struct {
             if (edge.field_name) |field| try fields.append(alloc, .{ .edge_type = edge.name, .field_name = field });
         }
         stable_sort.sort(Field, fields.items, {}, Field.before);
-        try (LocalDagBinding{ .table_identity = table_identity, .edge_types = edge_types.items, .fields = if (fields.items.len != 0) fields.items else null }).stage(alloc, txn, command);
+        try (LocalDagBinding{ .table_identity = table_identity, .source_group = source_group, .edge_types = edge_types.items, .fields = if (fields.items.len != 0) fields.items else null }).stage(alloc, txn, command);
     }
 
     pub fn stage(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, command: Command) !void {
         if (self.authority_namespace != null) return error.InvalidDagAuthority;
+        try SourceIdentity.validate(command.namespace, self.source_group);
         if (command.producer_kind != .graph or command.producer_generation == 0) return error.InvalidDagDomain;
         try self.validate();
         const dag = @import("../../graph/dag_authority.zig");
@@ -2283,23 +2333,38 @@ pub const LocalDagBinding = struct {
     /// authority namespace after certifying that exact generation.
     pub fn stageRemoteSource(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64, fence: @import("../../graph/dag_authority.zig").SourceFence) !void {
         const dag = @import("../../graph/dag_authority.zig");
+        const current = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+        if (!std.meta.eql(current, fence)) return error.GraphConstraintAttemptConflict;
+        try self.saveRemote(alloc, txn, namespace, name, generation);
+    }
+
+    /// A hidden child has no previous producer to fence. Require the
+    /// completed copy receipt in this transaction before first publication.
+    pub fn stageSplitSource(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64, expected: @import("range_state.zig").SplitBootstrapMarker) !void {
+        const ranges = @import("range_state.zig");
+        const actual = try ranges.readSplitBootstrapMarker(txn) orelse return error.SplitBootstrapIncomplete;
+        if (!actual.bootstrap_complete or !std.meta.eql(actual, expected) or
+            self.source_group != SourceIdentity.override(namespace, actual.destination_group_id)) return error.ConflictingSplitTransition;
+        try self.saveRemote(alloc, txn, namespace, name, generation);
+    }
+
+    fn saveRemote(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64) !void {
         const remote = self.authority_namespace orelse return error.InvalidDagAuthority;
-        if (name.len == 0 or generation == 0 or std.mem.eql(u8, &namespace, &remote) or !std.mem.eql(u8, namespace[0..8], remote[0..8]))
+        try SourceIdentity.validate(namespace, self.source_group);
+        if (name.len == 0 or generation == 0 or std.meta.eql(self.sourceKey(namespace), remote) or !std.mem.eql(u8, namespace[0..8], remote[0..8]))
             return error.InvalidDagDomain;
         const actual = try txn.get(&@import("../internal_keys.zig").identity_namespace_key);
         if (!std.mem.eql(u8, actual, &namespace)) return error.GraphConstraintOwnerChanged;
         try self.validate();
-        const current = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
-        if (!std.meta.eql(current, fence)) return error.GraphConstraintAttemptConflict;
         try self.save(alloc, txn, localDagBindingKeyFor(namespace, name, generation));
     }
 
     /// The ordered handoff publisher has checked the exact producer roster
     /// and holds its source fence. Keep the existing generation and fields.
     pub fn rebindAuthority(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64, donor: [24]u8, receiver: [24]u8) !void {
-        if (!std.meta.eql(self.authority_namespace orelse namespace, donor)) return error.GraphConstraintOwnerChanged;
+        if (!std.meta.eql(self.authorityKey(namespace), donor)) return error.GraphConstraintOwnerChanged;
         var updated = self;
-        updated.authority_namespace = if (std.meta.eql(namespace, receiver)) null else receiver;
+        updated.authority_namespace = if (std.meta.eql(self.sourceKey(namespace), receiver)) null else receiver;
         const raw = try updated.encode(alloc);
         defer alloc.free(raw);
         try txn.put(&localDagBindingKeyFor(namespace, name, generation), raw);
@@ -2321,7 +2386,14 @@ pub const LocalDagBinding = struct {
             if (err != error.NotFound) return err;
             try txn.put(&key, raw);
         }
-        if (!try hasBindings(txn)) try txn.put(present_key, "1");
+        if (try readSource(txn)) |source| {
+            if (source.group != self.source_group) return error.GraphConstraintOwnerChanged;
+        } else if (self.source_group) |id| {
+            var marker: [9]u8 = undefined;
+            marker[0] = '2';
+            std.mem.writeInt(u64, marker[1..9], id, .big);
+            try txn.put(present_key, &marker);
+        } else try txn.put(present_key, "1");
         if (self.fields != null and !try hasFieldBindings(txn)) try txn.put(fields_key, "1");
     }
 };

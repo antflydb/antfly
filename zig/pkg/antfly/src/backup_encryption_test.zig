@@ -82,11 +82,13 @@ test "encrypted backup stream authenticates every chunk and its end before publi
             var input: std.Io.Reader = .fixed(plain);
             var encrypted: std.Io.Writer.Allocating = .init(alloc);
             defer encrypted.deinit();
-            try codec.sealWithCipher(alloc, io, keyring.provider(), cipher, "", &input, &encrypted.writer);
+            var issued = try codec.sealWithCipher(alloc, io, keyring.provider(), cipher, "", &input, &encrypted.writer);
+            defer issued.deinit();
             const bytes = encrypted.written();
             var source: std.Io.Reader = .fixed(bytes);
             const checked = try codec.verify(alloc, keyring.provider(), &source, plain.len);
             defer checked.deinit(alloc);
+            try std.testing.expect(issued.value.eql(try checked.verifiedFor(issued.value.identity)));
             try std.testing.expectEqualStrings("offline", checked.wrapping_key_id);
             try std.testing.expectEqual(cipher, checked.cipher);
             try std.testing.expectEqual(plain.len, checked.payload_bytes);
@@ -414,7 +416,8 @@ test "encrypted backup stream reuses a cleared scan frame within a single frame 
     var bytes: std.Io.Writer.Allocating = .init(a);
     defer bytes.deinit();
     var input = std.Io.Reader.fixed(payload);
-    try codec.seal(a, io, ring.provider(), "", &input, &bytes.writer);
+    var issued = try codec.seal(a, io, ring.provider(), "", &input, &bytes.writer);
+    defer issued.deinit();
     const wire = bytes.written();
     const file = try tmp.dir.createFile(io, "archive", .{ .read = true });
     defer file.close(io);
@@ -489,7 +492,8 @@ test "encrypted backup stream rekeys bounded short and full frames without a sec
             .damaged_tag, .trailing => try std.testing.expectError(error.InvalidEncryptedBackup, result),
             .failed_write => try std.testing.expectError(error.WriteFailed, result),
             .valid => {
-                try result;
+                var issued = try result;
+                defer issued.deinit();
                 var rotated = std.Io.Reader.fixed(out.written());
                 var recovered: std.Io.Writer.Allocating = .init(a);
                 defer recovered.deinit();
@@ -522,14 +526,17 @@ test "encrypted backup stream rekeys a large private companion within its input 
     var input = std.Io.Reader.fixed(body);
     var original: std.Io.Writer.Allocating = .init(a);
     defer original.deinit();
-    try codec.seal(a, io, ring.provider(), companion, &input, &original.writer);
+    var issued = try codec.seal(a, io, ring.provider(), companion, &input, &original.writer);
+    defer issued.deinit();
     const workspace = try a.alloc(u8, companion.len + 320 * 1024);
     defer a.free(workspace);
     var budget = std.heap.FixedBufferAllocator.init(workspace);
     var source = std.Io.Reader.fixed(original.written());
     var destination: std.Io.Writer.Allocating = .init(a);
     defer destination.deinit();
-    try codec.rekey(budget.allocator(), io, ring.provider(), ring.provider(), &source, &destination.writer, limit);
+    var replaced = try codec.rekey(budget.allocator(), io, ring.provider(), ring.provider(), &source, &destination.writer, limit);
+    defer replaced.deinit();
+    try std.testing.expect(!issued.value.identity.eql(replaced.value.identity));
     var rotated = std.Io.Reader.fixed(destination.written());
     var restored: [body.len]u8 = undefined;
     var output = std.Io.Writer.fixed(&restored);

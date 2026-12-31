@@ -93,13 +93,24 @@ pub const Primary = struct {
         identity: Identity,
         options: OpenOptions,
     ) !Primary {
+        return openOwned(alloc, log_path, slot_store_path, identity, options, null);
+    }
+
+    fn openOwned(
+        alloc: Allocator,
+        log_path: [*:0]const u8,
+        slot_store_path: [*:0]const u8,
+        identity: Identity,
+        options: OpenOptions,
+        handoff: ?standby_mod.PromotionHandoff,
+    ) !Primary {
         try standby_mod.validateIdentity(identity);
+        try options.replication_log_options.requireCompanion(options.slot_store_options.wal_options);
 
         var log = try replication_log.ReplicationLog.open(log_path, options.replication_log_options);
-        const slots = slot_store.SlotStore.open(alloc, slot_store_path, options.slot_store_options) catch |err| {
-            log.close();
-            return err;
-        };
+        errdefer log.close();
+        if (handoff) |bound| try validatePromotedLog(alloc, &log, bound);
+        const slots = try slot_store.SlotStore.open(alloc, slot_store_path, options.slot_store_options);
         return .{
             .alloc = alloc,
             .identity = identity,
@@ -115,12 +126,12 @@ pub const Primary = struct {
         handoff: standby_mod.PromotionHandoff,
         options: OpenOptions,
     ) !Primary {
-        var primary = try Primary.open(alloc, log_path, slot_store_path, handoff.identity, options);
-        errdefer primary.close();
-
-        try validatePromotedLog(alloc, &primary.log, handoff);
-
-        return primary;
+        try handoff.validate();
+        if ((handoff.receive_store_id != null) != (options.replication_log_options.wal_options.directory_keyring != null))
+            return error.PromotedLogMismatch;
+        var reopen = options;
+        if (reopen.replication_log_options.wal_options.directory_keyring) |*ring| ring.create_if_missing = false;
+        return openOwned(alloc, log_path, slot_store_path, handoff.identity, reopen, handoff);
     }
 
     /// Converts the promoted standby's live receive-log owner into the primary
@@ -133,15 +144,17 @@ pub const Primary = struct {
         handoff: standby_mod.PromotionHandoff,
         options: OpenOptions,
     ) !Primary {
-        if (handoff.switch_lsn == 0) return error.InvalidPromotionHandoff;
-        if (handoff.next_lsn != handoff.switch_lsn + 1) return error.InvalidPromotionHandoff;
-
-        var slots = try slot_store.SlotStore.open(alloc, slot_store_path, options.slot_store_options);
-        errdefer slots.close();
+        try handoff.validate();
         try standby.lockExclusive();
         defer standby.unlockExclusive();
-        if (!std.meta.eql(standby.snapshotLocked().identity, handoff.identity)) return error.InvalidPromotionHandoff;
+        const snapshot = standby.snapshotLocked();
+        if (!std.meta.eql(snapshot.identity, handoff.identity)) return error.InvalidPromotionHandoff;
         try validatePromotedLog(alloc, &standby.receive_log, handoff);
+        if (snapshot.progress.applied_lsn != handoff.switch_lsn or snapshot.progress.safe_read_lsn != handoff.switch_lsn or
+            snapshot.progress.received_lsn != handoff.switch_lsn) return error.PromotionNotApplied;
+        if ((handoff.receive_store_id != null) != (options.slot_store_options.wal_options.directory_keyring != null))
+            return error.LsmDirectoryKeyRequired;
+        const slots = try slot_store.SlotStore.open(alloc, slot_store_path, options.slot_store_options);
 
         const log = standby.consumePromotedReceiveLogLocked();
         return .{
@@ -211,6 +224,10 @@ pub const Primary = struct {
         while (true) {
             var entry = (try self.log.entryAt(self.alloc, lsn)) orelse return error.WalNoLongerRetained;
             defer entry.deinit(self.alloc);
+            // A previous publisher can have the same payload at the same
+            // LSN. Never append or acknowledge across a foreign WAL prefix.
+            if (entry.record.cluster_id != self.identity.cluster_id or entry.record.timeline_id != self.identity.timeline_id or
+                entry.record.epoch != self.identity.epoch) return error.PrimaryFenced;
             if (entry.record.kind == kind and (codec == null or entry.record.payload_codec == codec.?) and
                 entry.record.shard_id == shard_id and
                 entry.record.table_id == table_id and
@@ -792,8 +809,7 @@ fn validatePromotedLog(
     log: *replication_log.ReplicationLog,
     handoff: standby_mod.PromotionHandoff,
 ) !void {
-    if (handoff.switch_lsn == 0) return error.InvalidPromotionHandoff;
-    if (handoff.next_lsn != handoff.switch_lsn + 1) return error.InvalidPromotionHandoff;
+    try handoff.requireLog(log);
     if (log.lastLsn() != handoff.switch_lsn) return error.PromotedLogMismatch;
     var switch_entry = (try log.entryAt(alloc, handoff.switch_lsn)) orelse return error.MissingPromotionSwitch;
     defer switch_entry.deinit(alloc);
@@ -1070,6 +1086,61 @@ test "storage.hot_standby primary opens from promoted standby handoff and contin
         try std.testing.expectEqual(@as(u64, 3), reopened.lastLsn());
         try std.testing.expect(reopened.slot("replacement-a") != null);
     }
+}
+
+test "storage.hot_standby encrypted promotion preserves the receive store across restart and adoption" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", scratch);
+    const log = try std.fmt.allocPrintSentinel(scratch, "{s}/log", .{root}, 0);
+    const progress = try std.fmt.allocPrintSentinel(scratch, "{s}/progress", .{root}, 0);
+    const slots = try std.fmt.allocPrintSentinel(scratch, "{s}/slots", .{root}, 0);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "keys", .data =
+        \\{"active":"replica","keys":[{"id":"replica","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const ring = try tmp.dir.realPathFileAlloc(t.io, "keys", scratch);
+    var receiver: standby_mod.OpenOptions = .{
+        .receive_log_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = ring, .owner = "log" } } },
+        .progress_wal_options = .{ .directory_keyring = .{ .keyring_path = ring, .owner = "progress" } },
+    };
+    const options: OpenOptions = .{
+        .replication_log_options = receiver.receive_log_options,
+        .slot_store_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = ring, .owner = "slots" } } },
+    };
+    const identity = testIdentity();
+    try t.expectError(error.LsmDirectoryKeyRequired, standby_mod.Standby.open(a, log.ptr, progress.ptr, identity, .{ .receive_log_options = receiver.receive_log_options }));
+    try t.expectError(error.LsmDirectoryKeyRequired, Primary.open(a, log.ptr, slots.ptr, identity, .{ .slot_store_options = options.slot_store_options }));
+    const handoff = blk: {
+        var standby = try standby_mod.Standby.open(a, log.ptr, progress.ptr, identity, receiver);
+        defer standby.close();
+        _ = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .fencing_confirmed = true });
+        break :blk try standby.promotedPrimaryHandoff();
+    };
+    try t.expect(handoff.receive_store_id != null);
+    var unrelated = handoff;
+    unrelated.receive_store_id.?[0] ^= 1;
+    try t.expectError(error.PromotedLogMismatch, Primary.openPromotedFromStandby(a, log.ptr, slots.ptr, unrelated, options));
+    try t.expectError(error.PromotedLogMismatch, Primary.openPromotedFromStandby(a, log.ptr, slots.ptr, handoff, .{}));
+    receiver.receive_log_options.wal_options.directory_keyring.?.create_if_missing = false;
+    receiver.progress_wal_options.directory_keyring.?.create_if_missing = false;
+    var standby = try standby_mod.Standby.open(a, log.ptr, progress.ptr, identity, receiver);
+    defer standby.close();
+    try t.expectEqualDeep(handoff, try standby.promotedPrimaryHandoff());
+    try t.expectError(error.PromotedLogMismatch, Primary.adoptPromotedStandby(a, &standby, slots.ptr, unrelated, options));
+    try t.expectError(error.LsmDirectoryKeyRequired, Primary.adoptPromotedStandby(a, &standby, slots.ptr, handoff, .{}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "slots", .{}));
+    var primary = try Primary.adoptPromotedStandby(a, &standby, slots.ptr, handoff, options);
+    defer primary.close();
+    try t.expectEqualDeep(handoff.receive_store_id, primary.log.directory_store_id);
+    try t.expect(primary.slots.directory_store_id != null);
+    try t.expectEqual(handoff.next_lsn, try primary.append(.{ .payload = "promoted" }));
+    try handoff.requireLog(&primary.log);
+    try t.expectError(error.PromotedLogMismatch, unrelated.requireLog(&primary.log));
 }
 
 test "storage.hot_standby primary adoption serializes standby ownership transfer" {

@@ -2334,6 +2334,37 @@ pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
     return liveDocumentStatement(active, req) and primaryRowPopulation(req);
 }
 
+pub fn graphRequestHasRetrievalLane(req: db_mod.types.SearchRequest) bool {
+    if (req.full_text != null or
+        req.filter_text != null or
+        req.dense != null or
+        req.sparse != null or
+        req.full_text_queries.len > 0 or
+        req.dense_queries.len > 0 or
+        req.sparse_queries.len > 0)
+        return true;
+    return switch (req.query) {
+        .match_all => false,
+        else => true,
+    };
+}
+
+// A traversal owns its graph callbacks and edge clock. Its explicit
+// match-all retrieval still reads primary rows, exactly like a document
+// query. A graph-only request instead uses match-none for a generation
+// stamp and must never grow an implicit document scan.
+pub fn graphPrimaryPage(active: bool, req: db_mod.types.SearchRequest) ?db_mod.types.SearchRequest {
+    if (!active or req.graph_queries.len == 0 or !graphRequestHasRetrievalLane(req)) return null;
+    var rows = req;
+    rows.clearGraphQueries();
+    if (!liveDocumentStatement(active, rows) or !@import("antfly_local_sources").api_local_query_contract.primaryMembershipPage(rows))
+        return null;
+    rows.graph_ttl_now_ns = 0;
+    rows.graph_query_diagnostic_sink = null;
+    rows.graph_table_read_authorizer = null;
+    return rows;
+}
+
 /// A reduction over an ID-ordered page does not introduce a text index.
 /// Choose the same population before binding defaults and computing stats.
 /// Only the coordinator strips reductions from the owner request.
@@ -2386,7 +2417,10 @@ pub fn routeQueryRequestToActiveReadIndex(
     // The default text index is incidental for exact row reductions.
     // Binding it here changes owner admission and can force independent
     // shard reads. Explicit index selections still follow normal routing.
-    const primary = timelinePrimaryRows(table, req.*);
+    // Choose the base reader before assigning an incidental text index.
+    // The graph coordinator must make the same choice after admission.
+    const primary = timelinePrimaryRows(table, req.*) or
+        graphPrimaryPage(table.statement_timeline != null and table.storage.engine == .local, req.*) != null;
     if (!primary and (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*))) return;
     const hybrid_background = !primary and try needsHybridBackground(alloc, req.*);
     if (!hybrid_background and !queryNeedsPrimaryTextIndex(req.*)) return;

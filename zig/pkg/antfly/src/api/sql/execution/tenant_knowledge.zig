@@ -184,9 +184,9 @@ pub const Fence = struct {
             const writer = server.table_writes orelse return error.Forbidden;
             const control = try grants.controlTable(tmp, server, ctx, server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
             var checks: std.ArrayList(local.api_local_transaction_contract.TableCommitRequest) = .empty;
-            try checks.append(tmp, .{ .table_name = control, .predicates = &.{.{ .key = before.grant_key, .expected_version = before.version, .expected_content_digest = before.grant_digest orelse return error.Forbidden }} });
-            if (self.record_guards.items.len > 0) try checks.append(tmp, .{ .table_name = current.source, .predicates = self.record_guards.items });
-            if (self.source_guards.items.len > 0) try checks.append(tmp, .{ .table_name = current.catalog, .predicates = self.source_guards.items });
+            try checks.append(tmp, .{ .source_producer = .ordinary, .table_name = control, .predicates = &.{.{ .key = before.grant_key, .expected_version = before.version, .expected_content_digest = before.grant_digest orelse return error.Forbidden }} });
+            if (self.record_guards.items.len > 0) try checks.append(tmp, .{ .source_producer = .ordinary, .table_name = current.source, .predicates = self.record_guards.items });
+            if (self.source_guards.items.len > 0) try checks.append(tmp, .{ .source_producer = .ordinary, .table_name = current.catalog, .predicates = self.source_guards.items });
             try ctx.ensureActive();
             const result = (writer.commitTransactionWithCancellation(tmp, checks.items, .write, ctx.cancellation) catch {
                 try ctx.ensureActive();

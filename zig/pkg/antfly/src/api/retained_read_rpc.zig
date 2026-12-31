@@ -157,6 +157,7 @@ pub const Request = struct {
     schema_version: u32,
     frozen: ?reads.FrozenBinding = null,
     graph_indexes: []const []const u8 = &.{},
+    text_index: bool = false,
     graph_page_request: ?GraphRequest = null,
     graph: ?@import("antfly_local_sources").storage_statement_read_fence.GraphInput = null,
     graph_body: []const u8 = "",
@@ -210,6 +211,7 @@ pub const Request = struct {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
             const omit = (comptime std.mem.startsWith(u8, field, "ranked_")) and @field(self, field) == null or ((comptime std.mem.eql(u8, field, "frozen")) and self.frozen == null) or (comptime std.mem.eql(u8, field, "graph_indexes")) and self.graph_indexes.len == 0 or
+                (comptime std.mem.eql(u8, field, "text_index")) and !self.text_index or
                 (comptime std.mem.eql(u8, field, "graph")) and self.graph == null or
                 (comptime std.mem.eql(u8, field, "graph_page_request")) and self.graph_page_request == null or
                 (comptime std.mem.eql(u8, field, "required_sql_indexes")) and self.required_sql_indexes.len == 0;
@@ -444,13 +446,13 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             return encode(alloc, .{});
         },
         .snapshot => {
-            const token = try owner.captureSnapshotWithGraphs(scope, input.token orelse return error.InvalidRetainedReadToken, input.connection, deadline, input.graph_indexes);
+            const token = try owner.captureSnapshotWithIndexes(scope, input.token orelse return error.InvalidRetainedReadToken, input.connection, deadline, .{ .graphs = input.graph_indexes, .text = input.text_index, .deadline_ns = deadline });
             errdefer owner.registry.close(token, scope) catch {};
             return encode(alloc, .{ .token = token });
         },
         .graph_page => {
             const graph = input.graph_page_request orelse return error.InvalidRetainedReadQuery;
-            var page = try owner.graphPage(alloc, scope, input.token orelse return error.InvalidRetainedReadToken, .{
+            return owner.graphPage(alloc, scope, input.token orelse return error.InvalidRetainedReadToken, .{
                 .index = graph.index,
                 .key = graph.key,
                 .edge_types = graph.edge_types,
@@ -459,8 +461,6 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
                 .limits = graph.limits,
                 .execution_deadline_ns = deadline,
             });
-            defer page.deinit(alloc);
-            return encode(alloc, .{ .graph_page = page });
         },
         .renew_snapshot => {
             // Build the acknowledgement before mutation: allocation failure
@@ -488,12 +488,7 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             errdefer owner.registry.close(token, scope) catch {};
             return encode(alloc, .{ .token = token, .ranked_v1 = mode });
         },
-        .ranked_graph_keys => {
-            const token = input.token orelse return error.InvalidRetainedReadToken;
-            const allowed = try owner.authorizeRankedGraphKeys(scope, token, input.connection, alloc, input.ranked_graph_keys.?);
-            defer alloc.free(allowed);
-            return std.json.Stringify.valueAlloc(alloc, GraphDecisions{ .token = token, .allowed = allowed }, .{});
-        },
+        .ranked_graph_keys => return owner.authorizeRankedGraphKeys(scope, input.token orelse return error.InvalidRetainedReadToken, input.connection, alloc, input.ranked_graph_keys.?),
         .ranked_bind_scope => {
             try owner.bindRankedScope(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_scope.?);
             return encode(alloc, .{ .ranked_v1 = .scoped });
@@ -570,7 +565,7 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             return encode(alloc, .{ .token = token });
         },
         .open_snapshot => {
-            const token = try owner.openSnapshot(scope, input.token orelse return error.InvalidRetainedReadToken, input.connection, input.from, input.to, .{
+            const opened = try owner.openSnapshotQualified(scope, input.token orelse return error.InvalidRetainedReadToken, input.connection, input.from, input.to, .{
                 .privacy_policy_version = input.privacy_policy_version,
                 .relational_query = input.query orelse return error.InvalidRetainedReadQuery,
                 .filter_query_json = input.filter_query_json,
@@ -582,8 +577,9 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
                 .row_policy_principal_proof = input.row_policy_principal_proof,
                 .row_policy_database = input.row_policy_database,
             }, deadline);
-            errdefer owner.registry.close(token, scope) catch {};
-            return encode(alloc, .{ .token = token });
+            errdefer owner.registry.close(opened.token, scope) catch {};
+            if (opened.text_filter_digest) |digest| return encode(alloc, .{ .token = opened.token, .text_filter_digest = digest });
+            return encode(alloc, .{ .token = opened.token });
         },
         .graph_open => {
             if (!std.mem.eql(u8, input.graph_table, table)) return error.Forbidden;
@@ -601,26 +597,9 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             errdefer owner.registry.close(token, scope) catch {};
             return encode(alloc, .{ .token = token });
         },
-        .next => {
-            const token = input.token orelse return error.InvalidRetainedReadToken;
-            var page = try owner.next(alloc, scope, token, input.sequence, input.limit);
-            defer page.deinit();
-            // Cursor has advanced. Encoding failure poisons it instead of
-            // allowing a retry to omit a page without an explicit failure.
-            errdefer owner.registry.close(token, scope) catch {};
-            return native_page.encode(alloc, input.sequence, page.rows, page.after);
-        },
-        .range_proofs => {
-            const proofs = try owner.rangeProofs(alloc, scope, input.token orelse return error.InvalidRetainedReadToken);
-            defer alloc.free(proofs);
-            return encode(alloc, .{ .range_proofs = proofs });
-        },
-        .normalize => {
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            const writes = try owner.normalize(arena.allocator(), scope, input.token orelse return error.InvalidRetainedReadToken, input.writes);
-            return encode(alloc, .{ .writes = writes });
-        },
+        .next => return owner.next(alloc, scope, input.token orelse return error.InvalidRetainedReadToken, input.sequence, input.limit),
+        .range_proofs => return owner.rangeProofs(alloc, scope, input.token orelse return error.InvalidRetainedReadToken),
+        .normalize => return owner.normalize(alloc, scope, input.token orelse return error.InvalidRetainedReadToken, input.writes),
         .close => {
             try owner.registry.close(input.token orelse return error.InvalidRetainedReadToken, scope);
             return encode(alloc, .{});
@@ -779,12 +758,15 @@ test "retained graph request keeps ordinary wire unchanged and explicitly select
     try std.testing.expect(std.mem.indexOf(u8, ordinary, "graph_indexes") == null);
     try std.testing.expect(std.mem.indexOf(u8, ordinary, "\"graph\"") == null);
     var selected = request;
+    try std.testing.expect(std.mem.indexOf(u8, ordinary, "text_index") == null);
     selected.graph_indexes = &.{"g"};
+    selected.text_index = true;
     const bytes = try std.json.Stringify.valueAlloc(a, selected, .{});
     defer a.free(bytes);
     var decoded = try std.json.parseFromSlice(Request, a, bytes, .{});
     defer decoded.deinit();
     try std.testing.expectEqualStrings("g", decoded.value.graph_indexes[0]);
+    try std.testing.expect(decoded.value.text_index);
     const ordinary_response = try encode(a, .{});
     defer a.free(ordinary_response);
     try std.testing.expect(std.mem.indexOf(u8, ordinary_response, "graph_page") == null);

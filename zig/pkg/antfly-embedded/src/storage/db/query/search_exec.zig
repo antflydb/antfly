@@ -13966,17 +13966,18 @@ pub fn pinnedParentOrdinals(alloc: Allocator, req: types.SearchRequest, parent: 
 pub fn pinnedTextPredicate(alloc: Allocator, req: types.SearchRequest, source: *const PinnedTextSource, json: []const u8) !IndexedTextPredicate {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const filter = (try exactTextFilter(arena.allocator(), req, source.snapshot, source.text_analysis, source.runtime_schema, json)) orelse return error.UnsupportedQueryRequest;
+    const filter = (try exactTextFilter(arena.allocator(), req, source.snapshot, source.text_analysis, source.runtime_schema, json, .require_postings)) orelse return error.UnsupportedQueryRequest;
     return .{ .bitmap = try source.snapshot.executeFilterBitmap(alloc, filter) };
 }
 
-fn exactTextFilter(
+pub fn exactTextFilter(
     arena_alloc: Allocator,
     req: types.SearchRequest,
     snapshot: *const index_mod.IndexSnapshot,
     analysis: introducer_mod.TextAnalysisConfig,
     schema: ?runtime_schema_mod.TableSchema,
     filter_query_json: []const u8,
+    coverage: enum { require_postings, complete_projection },
 ) !?query_mod.Filter {
     const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
     const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
@@ -13991,13 +13992,14 @@ fn exactTextFilter(
 
     if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
 
-    if (!(try searchQueryCanUseSnapshotWithControl(
+    if (!(try searchQueryCanUseSnapshotWithCoverage(
         snapshot,
         search_query,
         analysis,
         schema,
         false,
         .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+        coverage == .complete_projection,
     ))) return null;
 
     const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch |err| switch (err) {
@@ -14016,7 +14018,7 @@ fn collectStructuredFilterTextDocNumsAlloc(
 ) !?TextDocNumSet {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const filter = (try exactTextFilter(arena.allocator(), req, snapshot, text_entry.text_analysis, text_entry.runtime_schema, filter_query_json)) orelse return null;
+    const filter = (try exactTextFilter(arena.allocator(), req, snapshot, text_entry.text_analysis, text_entry.runtime_schema, filter_query_json, .require_postings)) orelse return null;
     const doc_nums = try snapshot.executeFilter(alloc, filter);
     if (doc_nums.len == 0) {
         alloc.free(doc_nums);

@@ -193,8 +193,11 @@ pub fn mergeCaptured(a: Allocator, req: types.SearchRequest, parts: []const type
     var ranking = req;
     // Keep list windows unchanged. Page the fused union only after
     // converting scores to the precision returned over the wire.
-    if (req.order_by.len != 0) {
-        if (!supportsOrder(req)) return error.UnsupportedQueryRequest;
+    if (req.fusion_union or req.order_by.len != 0) {
+        if (req.order_by.len != 0 and !supportsOrder(req)) return error.UnsupportedQueryRequest;
+        // Each set is already bounded by its own global window. A graph
+        // retriever can start from any set, including one whose best hit
+        // would be absent from a preliminary fused top-k.
         ranking.offset = 0;
         ranking.limit = std.math.maxInt(u32);
     }
@@ -249,6 +252,41 @@ test "retained read client search cohort merges global component ranks before pa
     try std.testing.expect(page.hits[0].doc_ordinal == null);
     best[0].index_name = "unknown";
     try std.testing.expectError(error.InvalidRemoteResponse, merge(a, req, &parts, null));
+}
+
+test "retained read client search cohort preserves named graph seeds outside the fused page" {
+    const a = std.testing.allocator;
+    const Score = std.meta.Elem(@FieldType(types.SearchHit, "index_scores"));
+    var first = [_]Score{.{ .index_name = "first", .score = 3 }};
+    var second = [_]Score{.{ .index_name = "second", .score = 2 }};
+    var left = [_]types.SearchHit{.{ .id = @constCast("a"), .index_scores = &first }};
+    var right = [_]types.SearchHit{.{ .id = @constCast("b"), .index_scores = &second }};
+    const parts = [_]types.SearchResult{
+        .{ .alloc = a, .hits = &left, .total_hits = 1 },
+        .{ .alloc = a, .hits = &right, .total_hits = 1 },
+    };
+    var req: types.SearchRequest = .{
+        .full_text_queries = &.{
+            .{ .name = "first", .index_name = "text", .query = .{ .match = .{ .field = "title", .text = "alpha" } } },
+            .{ .name = "second", .index_name = "text", .query = .{ .match = .{ .field = "title", .text = "beta" } } },
+        },
+        .limit = 1,
+        .include_stored = false,
+        .include_all_fields = false,
+    };
+    var page = try merge(a, req, &parts, null);
+    defer page.deinit();
+    try std.testing.expectEqual(1, page.hits.len);
+    req.fusion_union = true;
+    var seeds = try merge(a, req, &parts, null);
+    defer seeds.deinit();
+    try std.testing.expectEqual(2, seeds.hits.len);
+    for (seeds.hits) |hit| {
+        const score = if (std.mem.eql(u8, hit.id, "a")) first[0] else second[0];
+        try std.testing.expectEqual(1, hit.index_scores.len);
+        try std.testing.expectEqualStrings(score.index_name, hit.index_scores[0].index_name);
+        try std.testing.expectEqual(score.score, hit.index_scores[0].score);
+    }
 }
 
 test "retained read client search cohort orders rounded global scores before pagination" {

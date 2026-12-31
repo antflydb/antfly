@@ -21,6 +21,21 @@ After each directory open, install the trusted authority with
 issuer secret separate from requests. Call `set_protected_table_revisions`
 when the principal revision or SQL catalog epoch advances.
 
+The trusted authority can set [`sql_limits`](../../../zig/CAPI.md#database-sql)
+for named relational queries. The default is 128 result rows with disk
+spill disabled. Only the host can supply an encrypted spill directory
+and byte quota. Scans in one query share their page and record limits.
+
+The first cell returned by `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF)`
+contains a JSON plan. Compare `records_examined` with `decrypted_cells`
+under `managed_work` to check how much data a public filter skips.
+The statement runs with the caller's signed grant and the same limits.
+
+For [document point reads](../../../zig/CAPI.md#database-sql), set
+`document_limits.memory_bytes` to bound allocation and
+`document_limits.decryption_bytes` to bound the selected plaintext and the
+largest decoded envelope. A zero decryption budget permits public output.
+
 ```rust,no_run
 use antfly_embedded::{Database, Result};
 
@@ -46,16 +61,91 @@ Erase any plaintext copies you retain.
 
 The trusted host can stage and publish verified plaintext copies, rewrap
 keys, resume field rekeying and reclaim verified retired files.
-`pending_protected_migrations_json` returns the private directory identifier
-`stage_id` and the candidate `file_id`. Use `file_id` with `cancel_plaintext_copy`
-for a copying or cancelling job.
+
+### Plaintext migration
+
+For bounded copies, use `stage_plaintext_page_json` with a final JSON argument
+such as `{"operation_id":"1234567890abcdef1234567890abcdef","after_rows":0,"max_rows":128}`.
+Generate a fresh nonzero 16-byte ID per import and encode it as lowercase hex.
+Use the same ID for every page, with `max_rows` from 1 to 256. Advance
+`after_rows` to the last acknowledged `rows`. Retry the same window after a
+lost reply. Keep the source mounted until `verified` is true. To abandon an
+incomplete copy, pass its `file_id` to `cancel_plaintext_copy`.
+
+For an existing verified reservation, use `finish_plaintext_json` with the
+original schema. Check the matching `pending_protected_migrations_json` entry
+against the approved operation. Pass its exact `table_id`, `stage_id`, `file_id`,
+`operation_id`, `source_sha256`, `file_sha256` and `rows`. Include an explicit
+JSON `null` operation ID for an unpaged import. Add `"publish":false` to
+verify the sealed copy, then `"publish":true` to publish the same reservation.
+Neither step opens a plaintext source or starts a new copy. An optional
+positive `u32` `timeout_ms` bounds checks before atomic publication.
+`migrate_plaintext_json` remains available for a direct import with the
+original schema, path and trusted source digest.
+
+### Key replacement and per-call budgets
+
+For retryable `rekey_field_json` staging, keep the operation and source file
+IDs stable. Set `stage_only` to true and start with `after_rows` at zero.
+Advance `after_rows` to the last acknowledged `rows_copied`. After a lost
+reply, resend the same `after_rows` and `max_rows`, even after reopening
+the database. Once `staged_file_id` appears, omit `after_rows`.
+Pass that ID as `verified_successor.file_id` and the same receipt's
+`rows_copied` as `verified_successor.rows_copied`. Keep `stage_only` true
+to recheck the candidate or omit it to publish.
+
+Both `stage_plaintext_page_json` and `rekey_field_json` accept an optional
+`copy_limits` object such as `{"timeout_ms":60000,"max_batch_bytes":1048576}`.
+Supply either or both fields. A timeout is 1–4,294,967,295 milliseconds,
+checked at safe boundaries. The byte limit is 1–2,097,152 pending key and
+ciphertext bytes per batch. If the next row does not fit, repeat the same
+window with a larger budget. When cancelling a rekey, `copy_limits` accepts
+only `timeout_ms`. If cleanup returns `deferred`, retry cancellation with
+the same operation ID, source and wrapping keys.
+
+Use `rewrap_key_json` to replace a file or field wrapping key. For a staged
+file rewrap, generate a fresh operation ID and retain it through all steps.
+An example preparation request follows.
+
+```json
+{
+  "scope": "file",
+  "key_id": "next",
+  "operation_id": "5d365d9d64984059a793027bda20df67",
+  "stage_only": true,
+  "max_file_bytes": 67108864,
+  "timeout_ms": 60000
+}
+```
+
+Decode the response from `policy_json` and match `file_rewrap.operation_id`
+to the requested ID. Encode `file_rewrap.successor.version` and
+`file_rewrap.verified_envelope_sha256` as lowercase hex in
+`verified_successor.version` and
+`verified_successor.file_envelope_sha256`. Add that object to the same
+request to verify the staged file. Keep the object and omit `stage_only`
+to publish. A completed publication retry returns JSON `false`. The
+optional positive `u64` `max_file_bytes` bounds the whole file during
+staging, verification and publication. To cancel before publication, pass
+`"cancel":true` with the same scope and IDs, omitting `stage_only`,
+`verified_successor` and `max_file_bytes`.
+
+### Retained generations
 
 Use `key_dependencies_json` for the active generation. For each retained file
 listed by `file_inventory_json`, pass its version to
 `retired_key_dependencies_json` with the operator secret. Use an empty
 string for the original file's null version. The report authenticates
-the historical file and field keys before returning their descriptors. See
-[the integration tests](tests/protected.rs) for the request formats.
+the historical file and field keys before returning their descriptors.
+
+For a bounded operation use `retired_file_json`, for example with
+`{"action":"dependencies","version":null,"timeout_ms":60000}`. Use
+the inventory version (32 lowercase hex digits) for a suffixed file.
+`verify` returns JSON `true` on successful authentication. Only `reclaim`
+accepts the approved 64-digit lowercase hex `envelope_sha256`. Omit it
+only for a cancelled rewrap. Reclaim returns whether the file was removed.
+Confirm recovery and retention requirements separately before retiring keys.
+See [the integration tests](tests/protected.rs) for complete examples.
 
 ## Example
 

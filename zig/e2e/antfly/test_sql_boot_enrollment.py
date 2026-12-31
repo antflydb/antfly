@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 import requests
+from blake3 import blake3
 from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
@@ -39,7 +40,7 @@ from conftest import (
     resolve_binary_path,
     setting_authority_header,
 )
-from helpers import wait_until
+from helpers import ddl_publication_pending, ddl_topology_pending, wait_until
 from store_root_fixture import registered_local_incarnation
 from test_backup_restore import _quepaxa_backend
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
@@ -74,11 +75,16 @@ def _metadata_runs(server):
 
 
 def _single_range_enforced(api, table):
-    response = requests.get(
-        f"{api}/tables/{table}/constraints/status",
-        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-        timeout=5,
-    )
+    # The caller owns the bounded convergence wait. A single slow
+    # status read supplies no evidence that the range is ready.
+    try:
+        response = requests.get(
+            f"{api}/tables/{table}/constraints/status",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=5,
+        )
+    except requests.Timeout:
+        return False
     if not response.ok:
         return False
     status = response.json()
@@ -88,6 +94,39 @@ def _single_range_enforced(api, table):
         and len(ranges) == 1
         and ranges[0]["state"] == "enforced"
     )
+
+
+def test_enforcement_poll_needs_positive_evidence_after_timeout(monkeypatch):
+    class Status:
+        ok = True
+
+        def __init__(self, state):
+            self.state = state
+
+        def json(self):
+            return {"state": "enforced", "ranges": [{"state": self.state}]}
+
+    replies = iter(
+        [
+            requests.ReadTimeout(),
+            Status("installing"),
+            Status("enforced"),
+            requests.ConnectionError(),
+        ]
+    )
+
+    def read(*args, **kwargs):
+        result = next(replies)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(requests, "get", read)
+    assert not _single_range_enforced("http://unused.invalid", "child")
+    assert not _single_range_enforced("http://unused.invalid", "child")
+    assert _single_range_enforced("http://unused.invalid", "child")
+    with pytest.raises(requests.ConnectionError):
+        _single_range_enforced("http://unused.invalid", "child")
 
 
 def _sql(server, statement, *, api_url=None, recovery_probe=False):
@@ -128,31 +167,9 @@ def _sql(server, statement, *, api_url=None, recovery_probe=False):
         }
         # A new reporter can precede catalog publication. Require explicit
         # non-admission before repeating DDL and never replay writes.
-        rejected = (
-            statement.startswith("CREATE UNLOGGED TABLE ")
-            and result.get("code") == "53300"
-            and result.get("retryable") is True
-            and result.get("transaction_status") == "idle"
-            and all(
-                result.get(key) is None
-                for key in (
-                    "transaction_id",
-                    "ddl_receipt",
-                    "catalog_receipt",
-                    "mutation_outcome",
-                    "admission_outcome",
-                    "status",
-                )
-            )
-            and result.get("message", "").startswith(
-                (
-                    "The relation catalog publication is not ready to authorize "
-                    "this DDL. No schema change was admitted.",
-                    "The metadata cluster is not yet ready for coordinated catalog "
-                    "publication. No schema change was admitted.",
-                )
-            )
-        )
+        rejected = statement.startswith(
+            ("CREATE TABLE ", "CREATE UNLOGGED TABLE ", "ALTER TABLE ", "DROP TABLE ")
+        ) and (ddl_publication_pending(result) or ddl_topology_pending(result))
         if (
             response.status_code == 503
             and (read or rejected)
@@ -160,12 +177,109 @@ def _sql(server, statement, *, api_url=None, recovery_probe=False):
         ):
             time.sleep(0.1)
             continue
-        assert response.status_code in (200, 202), (
-            statement,
-            result,
-            server.debug_logs(),
-        )
+        if response.status_code not in (200, 202):
+            # Catalog and DDL receipts can contain recovery tokens.
+            receipt = result.get("catalog_receipt") or result.get("ddl_receipt") or {}
+            diagnostic = receipt.get("diagnostic") or {}
+            raise AssertionError(
+                f"{statement} HTTP {response.status_code}, code={result.get('code')}, "
+                f"receipt={receipt.get('state')}, diagnostic={diagnostic.get('code')}, "
+                f"transaction={result.get('transaction_status')}\n{server.debug_logs()}"
+            )
         return result
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "catalog_receipt",
+        "ddl_receipt",
+        "mutation_outcome",
+        "admission_outcome",
+        "transaction_id",
+        "status",
+        "rows",
+        "rows_affected",
+        pytest.param(None, id="ambiguous-read-without-receipt"),
+    ],
+)
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE UNLOGGED TABLE t (id BIGINT PRIMARY KEY)",
+        "ALTER TABLE t DROP CONSTRAINT fk",
+        "DROP TABLE t",
+    ],
+)
+def test_owner_setup_never_replays_a_ddl_receipt(monkeypatch, field, statement):
+    class Server:
+        api_url = "http://unused.invalid"
+
+        def debug_logs(self):
+            return ""
+
+    class Refused:
+        status_code = 503
+
+        def json(self):
+            result = {
+                "code": "53300",
+                "transaction_status": "idle",
+                "retryable": True,
+            }
+            if field is None:
+                # A read failure alone does not prove non-admission of CREATE.
+                result["message"] = (
+                    "A consistent SQL statement read is temporarily unavailable. "
+                    "Retry the complete statement after a bounded delay."
+                )
+            else:
+                result["message"] = (
+                    "The relation catalog publication is not ready to authorize "
+                    "this DDL. No schema change was admitted. Wait for catalog publication, "
+                    "then retry the complete DDL."
+                )
+                result[field] = {"recovery_token": "private-token"}
+            return result
+
+    calls = []
+
+    def send(*args, **kwargs):
+        assert not calls
+        calls.append(1)
+        return Refused()
+
+    monkeypatch.setattr(requests, "post", send)
+    with pytest.raises(AssertionError, match="HTTP 503") as failure:
+        _sql(Server(), statement)
+    assert "private-token" not in str(failure.value)
+    assert calls == [1]
+
+
+def test_owner_setup_binds_upgrade_refusal_to_the_exact_idle_diagnostic():
+    message = (
+        "The metadata cluster is not yet ready for coordinated catalog publication. "
+        "No schema change was admitted. Upgrade all metadata voters and learners, "
+        "then retry the complete DDL."
+    )
+    diagnostic = {
+        "message": message,
+        "code": "53300",
+        "retryable": True,
+        "transaction_status": "idle",
+    }
+    assert ddl_topology_pending(diagnostic)
+    for change in (
+        {"message": message + " Outcome unknown."},
+        {"transaction_status": "active"},
+        {"transaction_id": "present"},
+        {"admission_outcome": "pending"},
+        {"mutation_outcome": {}},
+        {"ddl_receipt": {}},
+        {"catalog_receipt": {}},
+        {"retryable": False},
+    ):
+        assert not ddl_topology_pending(diagnostic | change)
 
 
 def _proof(server, incarnation, node, action):
@@ -498,6 +612,194 @@ def _committed_private_retirement(root, job, *, wait=False):
     return path
 
 
+def _enroll_raft_boot_owner(server):
+    incarnation = registered_local_incarnation(server)
+    proof = _proof(server, incarnation, 2, "proof")
+    enrolled = requests.post(
+        server.api_url + "/store-roots/enroll",
+        json=proof,
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        timeout=15,
+    )
+    enrolled.raise_for_status()
+    assert enrolled.json() == proof["identity"]
+    key_id = proof["identity"]["pq_key_id"]
+
+    def ready():
+        observed = _boot_observation(server.metadata_admin_url)
+        if not observed or not observed["registration_current"]:
+            return None
+        record = observed["record"]
+        if record["phase"] != "ready":
+            return None
+        assert bytes(observed["sql_binding_pq_key_id"]).hex() == key_id
+        assert bytes(observed["fk_generation_pq_key_id"]).hex() == key_id
+        return record
+
+    first = wait_until(ready, timeout_s=30, interval_s=0.2)
+    assert first, server.debug_logs()
+    return ready, first
+
+
+def _private_fk_checkpoint(server, child_id, phase, *, replicated_parent=False):
+    work = _catalog_read(server.metadata_admin_url, {"fk_initial_create_work": 0})
+    assert work and work["phase"] == phase and work["child_table_id"] == child_id
+    if phase != "publishing_child":
+        assert work["native_owner"]
+    job = _catalog_read(
+        server.metadata_admin_url, {"fk_initial_create_status": child_id}
+    )
+    assert job["phase"] == phase and job["revision"] == work["revision"]
+    assert len(job["child_provisioned"]) == 1
+    # One range on each side. The exact prefix must be committed when we kill
+    # the owner, even if its next physical effect has already happened.
+    completed = (
+        "staging_parents",
+        "activating_parents",
+        "acknowledging_parents",
+        "published_hidden",
+        "publishing_child",
+    ).index(phase)
+    for index, key in enumerate(
+        ("parent_staged", "parent_activated", "parent_acknowledged", "child_released")
+    ):
+        assert len(job[key]) == int(index < completed), (phase, key)
+    image = job["native_child_binding" if replicated_parent else "native_initialized"]
+    assert image["kind"] == "initialized" and image["version"] == 2
+    assert image["binding"]["table_id"] == child_id
+    assert image["creation_scope"]["plan_id"] == job["plan"]["id"]
+    plan_id = bytes(job["plan"]["id"])
+    plan_digest = bytes(job["plan_digest"])
+    assert len(plan_id) == 16 and len(plan_digest) == 32
+    # Match each authority exactly. The replicated parent's generation
+    # publication signs the sealed plan. A tracked native lifetime uses
+    # initial_child.scopeFor to distinguish that plan from a restore.
+    if replicated_parent:
+        assert not job["plan"].get("track_native_lifetime", False)
+        expected = plan_digest
+    else:
+        assert job["plan"]["track_native_lifetime"]
+        expected = blake3(
+            b"antfly/sql-relation-initial-fk-child/v1\x00" + plan_id + plan_digest
+        ).digest()
+    assert bytes(image["creation_scope"]["plan_digest"]) == expected
+    response = requests.get(
+        server.api_url + "/tables/raft_child",
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        timeout=5,
+    )
+    assert response.status_code == 404, response.status_code
+    return job
+
+
+@pytest.fixture
+def standalone_initial_fk_gate(creation, monkeypatch):
+    """Hold only the next FK catalog proposal at one exact private checkpoint."""
+    if not creation.startswith("inline_hidden"):
+        yield None
+        return
+
+    import http.client
+    import threading
+    from contextlib import closing
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    import conftest
+
+    phase, action = {
+        "inline_hidden": ("staging_parents", "parent_staged"),
+        "inline_hidden_crash": ("staging_parents", "parent_staged"),
+        "inline_hidden_replay_crash": ("staging_parents", "parent_staged"),
+        "inline_hidden_staged_crash": ("activating_parents", "parent_activated"),
+        "inline_hidden_activated_crash": (
+            "acknowledging_parents",
+            "parent_acknowledged",
+        ),
+        "inline_hidden_acknowledged_crash": ("published_hidden", "child_released"),
+        "inline_hidden_released_crash": ("publishing_child", "publish_child"),
+    }[creation]
+    blocked = threading.Event()
+    release_gate = threading.Event()
+    target = None
+
+    class Gate(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def handle(self):
+            self.connection.settimeout(15)
+            with closing(
+                http.client.HTTPConnection(target.hostname, target.port, timeout=15)
+            ) as self.upstream:
+                try:
+                    super().handle()
+                except (OSError, http.client.HTTPException):
+                    # A killed data owner may leave a reply in flight. Never retry it.
+                    self.close_connection = True
+
+        def forward(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if (
+                self.command == "POST"
+                and self.path == "/internal/v1/system-catalog"
+                and b'"fk_initial_create_mutate"' in body
+                and not release_gate.is_set()
+                and json.loads(body).get("fk_initial_create_mutate", {}).get("action")
+                == action
+            ):
+                blocked.set()
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            headers = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower() not in {"host", "connection"}
+            }
+            self.upstream.request(self.command, self.path, body=body, headers=headers)
+            with self.upstream.getresponse() as response:
+                payload = response.read()
+                self.send_response(response.status)
+                for k, v in response.getheaders():
+                    if k.lower() not in {
+                        "connection",
+                        "content-length",
+                        "transfer-encoding",
+                    }:
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
+
+    original = conftest._data_command
+    with ThreadingHTTPServer(("127.0.0.1", 0), Gate) as proxy:
+
+        def command(*args, **kwargs):
+            nonlocal target
+            if not release_gate.is_set():
+                target = urlsplit(kwargs["metadata_admin_base_uri"])
+                assert target.scheme == "http" and target.hostname == "127.0.0.1"
+                kwargs["metadata_admin_base_uri"] = (
+                    f"http://127.0.0.1:{proxy.server_port}"
+                )
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(conftest, "_data_command", command)
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield phase, blocked, release_gate
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
     "creation",
@@ -517,7 +819,7 @@ def _committed_private_retirement(root, job, *, wait=False):
     ],
 )
 def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
-    creation, monkeypatch
+    creation, monkeypatch, standalone_initial_fk_gate
 ):
     # The native lock and preparation receivers require an authority distinct
     # from transport authentication. Keep it stable across this fixture's boots.
@@ -528,31 +830,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
         binary, "127.0.0.1", 0, auth_enabled=True, enroll_store_root=False
     )
     try:
-        incarnation = registered_local_incarnation(server)
-        proof = _proof(server, incarnation, 2, "proof")
-        enrolled = requests.post(
-            server.api_url + "/store-roots/enroll",
-            json=proof,
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=15,
-        )
-        enrolled.raise_for_status()
-        assert enrolled.json() == proof["identity"]
-        key_id = proof["identity"]["pq_key_id"]
-
-        def ready():
-            observed = _boot_observation(server.metadata_admin_url)
-            if not observed or not observed["registration_current"]:
-                return None
-            record = observed["record"]
-            if record["phase"] != "ready":
-                return None
-            assert bytes(observed["sql_binding_pq_key_id"]).hex() == key_id
-            assert bytes(observed["fk_generation_pq_key_id"]).hex() == key_id
-            return record
-
-        first = wait_until(ready, timeout_s=30, interval_s=0.2)
-        assert first, server.debug_logs()
+        ready, first = _enroll_raft_boot_owner(server)
         created = _sql(
             server, "CREATE UNLOGGED TABLE raft_image (id BIGINT PRIMARY KEY)"
         )
@@ -577,7 +855,9 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             "parent_id BIGINT, CONSTRAINT fk_raft_parent FOREIGN KEY (parent_id) "
             "REFERENCES raft_image(id))"
         )
-        if creation.startswith("inline"):
+        inline = creation.startswith("inline")
+        if inline:
+            # Initial creation has a recoverable reservation on both images.
             added = _sql(server, inline_sql)
         else:
             _sql(
@@ -585,12 +865,14 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, parent_id BIGINT)",
             )
             if creation.startswith("populated"):
-                inserted = _sql(server, "INSERT INTO raft_child VALUES (1, 7)")
+                inserted = _sql(server, "INSERT INTO raft_child VALUES (7, 7)")
                 assert inserted["rows_affected"] == 1
+            # ALTER can cancel a lost native publication only within one
+            # physical root. Cover that path on empty and populated data.
             added = _sql(
                 server,
                 "ALTER TABLE raft_child ADD CONSTRAINT fk_raft_parent "
-                "FOREIGN KEY (parent_id) REFERENCES raft_image(id)",
+                "FOREIGN KEY (parent_id) REFERENCES raft_child(id)",
             )
 
         def published():
@@ -608,42 +890,15 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
 
         hidden = creation.startswith("inline_hidden")
         if hidden:
-            # Each parent step needs its own supervisor round. Stop after
-            # provisioning and verify metadata still holds the private image
-            # once the data process exits.
-            private_phases = {
-                "staging_parents",
-                "activating_parents",
-                "acknowledging_parents",
-            }
-
-            stop_phase = {
-                "inline_hidden_crash": "staging_parents",
-                "inline_hidden_replay_crash": "staging_parents",
-                "inline_hidden_staged_crash": "activating_parents",
-                "inline_hidden_activated_crash": "acknowledging_parents",
-                "inline_hidden_acknowledged_crash": "published_hidden",
-                "inline_hidden_released_crash": "publishing_child",
-            }.get(creation)
-
-            def provisioned():
-                work = _catalog_read(
-                    server.metadata_admin_url, {"fk_initial_create_work": 0}
-                )
-                if work and work["phase"] in (
-                    {stop_phase} if stop_phase else private_phases
-                ):
-                    if stop_phase != "publishing_child":
-                        assert work["native_owner"]
-                    return work["child_table_id"]
-                return None
-
-            child_id = wait_until(provisioned, timeout_s=15, interval_s=0.03)
-            assert child_id, (added, server.debug_logs())
-            job = _catalog_read(
-                server.metadata_admin_url, {"fk_initial_create_status": child_id}
-            )
-            child_before = job["native_initialized"]
+            stop_phase, blocked, release_gate = standalone_initial_fk_gate
+            assert blocked.wait(15), (stop_phase, server.debug_logs())
+            child_id = int(added["ddl_receipt"]["table_id"])
+            query = {"fk_initial_create_status": child_id}
+            prior_job = _private_fk_checkpoint(server, child_id, stop_phase)
+            assert prior_job["plan"]["parents"][0]["table"]["table_id"] == table_id
+            child_before = prior_job["native_initialized"]
+            assert child_before["identity"] == first["identity"]
+            assert child_before["binding"]["native_instance"] == first["instance"]
         else:
             child_id = wait_until(published, timeout_s=30)
             assert child_id, (added, server.debug_logs())
@@ -681,17 +936,12 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             and closed["generation"] == first["generation"]
         )
         if hidden:
-            job = _catalog_read(
-                server.metadata_admin_url, {"fk_initial_create_status": child_id}
-            )
-            assert job["phase"] in (
-                {stop_phase} if crash else private_phases | {"published_hidden"}
-            )
-            assert job["native_initialized"] == child_before
-            prior_job = job
-            group = job["plan"]["child_ranges"][0]["group_id"]
+            assert _catalog_read(server.metadata_admin_url, query) == prior_job
+            group = prior_job["plan"]["child_ranges"][0]["group_id"]
             old_group = server.replica_root / f"group-{group}"
             assert (old_group / "table-db").is_dir(), old_group
+            if not crash:
+                release_gate.set()
         replay = creation == "inline_hidden_replay_crash"
         if replay:
             trash = _block_retirement_rename(server.replica_root)
@@ -714,6 +964,8 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 )
                 assert job["phase"] == "canceled", job
                 assert job.get("native_initialized") is None
+                assert job["plan_digest"] == prior_job["plan_digest"]
+                assert job["plan"]["id"] == prior_job["plan"]["id"]
                 loss = job["lost_native_boot"]
                 assert loss["phase"] == stop_phase
                 for receipts in (
@@ -738,6 +990,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 )
                 assert response.status_code == 404, response.text
                 # A fresh DDL request must reclaim the name and parent locks.
+                release_gate.set()
                 _sql(server, inline_sql)
                 assert wait_until(published, timeout_s=30), server.debug_logs()
             for name in ("raft_image", "raft_child", "raft_retire"):
@@ -768,13 +1021,21 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             assert (
                 _sql(server, "INSERT INTO raft_image VALUES (17)")["rows_affected"] == 1
             )
+            if not inline:
+                assert (
+                    _sql(server, "INSERT INTO raft_child VALUES (17, NULL)")[
+                        "rows_affected"
+                    ]
+                    == 1
+                )
             assert (
                 _sql(server, "INSERT INTO raft_child VALUES (2, 17)")["rows_affected"]
                 == 1
             )
+            parent = "raft_image" if inline else "raft_child"
             for stmt in (
                 "INSERT INTO raft_child VALUES (3, 7)",
-                "DELETE FROM raft_image WHERE id = 17",
+                f"DELETE FROM {parent} WHERE id = 17",
             ):
                 rejected = requests.post(
                     server.api_url + "/sql",
@@ -788,7 +1049,12 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                     server.debug_logs(),
                 )
             assert _sql(server, "SELECT id FROM raft_image")["rows"] == [["17"]]
-            assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == [["17"]]
+            child_rows = _sql(
+                server, "SELECT id, parent_id FROM raft_child ORDER BY id"
+            )["rows"]
+            assert child_rows == (
+                [["2", "17"]] if inline else [["2", "17"], ["17", None]]
+            )
             if replay:
                 pending = _committed_private_retirement(server.replica_root, prior_job)
                 assert (old_group / "table-db").is_dir()
@@ -822,6 +1088,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
         ]
         assert child_after["kind"] == "adopted" and child_after["version"] == 2
         assert child_after["boot_generation"] == second["generation"]
+        assert child_after["binding"]["native_instance"] == second["instance"]
         assert (
             child_after["binding"]["physical_root_incarnation"]
             == child_before["binding"]["physical_root_incarnation"]
@@ -842,12 +1109,16 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 response.status_code == 400 and response.json().get("code") == "42P01"
             )
 
+        # Exercise the durable retirement ledger for adopted images. A
+        # standalone FK generation plan cannot settle a lost native DROP.
         for name in ("raft_child", "raft_retire"):
-            dropped = _sql(server, f"DROP TABLE {name}")
+            dropped = _sql(server, f"DROP TABLE {name} CASCADE")
             assert wait_until(lambda name=name: retired(name), timeout_s=35), (
                 dropped,
                 server.debug_logs(),
             )
+        # Removing the child must leave the separately adopted parent live.
+        assert _sql(server, "SELECT id FROM raft_image")["rows"] == [["7"]]
         assert (
             adopted["binding"]["physical_root_incarnation"]
             == original["binding"]["physical_root_incarnation"]
@@ -856,16 +1127,155 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
         server.stop()
 
 
+def _publish_adopted_fk(server, previous, boot, publish):
+    # Do not let a previously released child publish against the old reporter
+    # before the replacement boot has signed its own adoption.
+    query = {"fk_initial_create_status": previous["plan"]["child"]["table_id"]}
+
+    def adopted():
+        job = _catalog_read(server.metadata_admin_url, query)
+        if job:
+            assert job["phase"] not in {"published", "canceled", "canceling"}
+            if job.get("native_child_adoption"):
+                return job
+        return None
+
+    pending = wait_until(adopted, timeout_s=30)
+    assert pending, server.debug_logs()
+    before = previous["native_child_binding"]
+    image = pending["native_child_adoption"]
+    assert image["version"] == 2 and image["kind"] == "adopted"
+    assert image["boot_generation"] == boot["generation"]
+    assert image["reporter_incarnation"] == boot["reporter_incarnation"]
+    assert image["identity"] == before["identity"] == boot["identity"]
+    assert image["creation_scope"] == before["creation_scope"]
+    assert image["binding"] == dict(before["binding"], native_instance=boot["instance"])
+    publish.set()
+
+    def published():
+        job = _catalog_read(server.metadata_admin_url, query)
+        return job if job and job["phase"] == "published" else None
+
+    job = wait_until(published, timeout_s=30)
+    assert job, server.debug_logs()
+    assert job["revision"] > pending["revision"] > previous["revision"]
+    assert job["plan_digest"] == previous["plan_digest"]
+    assert job["native_child_binding"] == before
+    assert job["native_child_adoption"] == image
+    assert job["native_child_resumed"]
+    assert not job.get("native_child_replaced") and not job.get(
+        "native_child_store_replaced"
+    )
+    assert not job.get("lost_native_boot")
+    assert not job["child_canceled"] and not job["parent_canceled"]
+    assert job["child_provisioned"] == previous["child_provisioned"]
+    for key in ("parent_staged", "parent_activated", "parent_acknowledged"):
+        assert len(job[key]) == 1
+        if previous[key]:
+            assert job[key] == previous[key]
+    assert len(job["child_released"]) == 1
+    assert job["child_released"] != previous["child_released"]
+    assert (
+        _boot_observation(server.metadata_admin_url, image["binding"]["table_id"])[
+            "initialized"
+        ]
+        == image
+    )
+    group = job["plan"]["child_ranges"][0]["group_id"]
+    marker = server.replica_root / "native-initial-fk" / f"{group:016x}.json"
+    assert wait_until(
+        lambda: not marker.exists() and not marker.with_suffix(".binding").exists(),
+        timeout_s=25,
+    ), server.debug_logs()
+    assert (server.replica_root / f"group-{group}" / "table-db").is_dir()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("creation", ["inline_hidden_released_crash"])
+def test_raft_sql_boot_resumes_private_fk_with_replicated_parent(
+    monkeypatch, standalone_initial_fk_gate
+):
+    """Replicated parent effects survive. Resume the original child and plan."""
+    monkeypatch.setenv("ANTFLY_SQL_PREPARATION_SECRET", os.urandom(32).hex())
+    monkeypatch.setenv("ANTFLY_SQL_PREPARATION_ISSUER", "boot-enrollment-test")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
+    try:
+        ready, first = _enroll_raft_boot_owner(server)
+        parent = _sql(server, "CREATE TABLE raft_parent (id BIGINT PRIMARY KEY)")
+        parent_id = int(parent["ddl_receipt"]["table_id"])
+        assert _sql(server, "SELECT id FROM raft_parent")["rows"] == []
+        assert _sql(server, "INSERT INTO raft_parent VALUES (7)")["rows_affected"] == 1
+        created = _sql(
+            server,
+            "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, "
+            "parent_id BIGINT, CONSTRAINT fk_raft_parent FOREIGN KEY (parent_id) "
+            "REFERENCES raft_parent(id))",
+        )
+        child_id = int(created["ddl_receipt"]["table_id"])
+        phase, blocked, publish = standalone_initial_fk_gate
+        assert blocked.wait(15), (phase, server.debug_logs())
+        job = _private_fk_checkpoint(server, child_id, phase, replicated_parent=True)
+        assert job["plan"]["parents"][0]["table"]["table_id"] == parent_id
+        original = job["native_child_binding"]
+        assert original["boot_generation"] == first["generation"]
+        assert original["binding"]["native_instance"] == first["instance"]
+        server.data_proc.kill()
+        assert server.data_proc.wait(timeout=30) == -signal.SIGKILL
+        assert (
+            _catalog_read(
+                server.metadata_admin_url, {"fk_initial_create_status": child_id}
+            )
+            == job
+        )
+        server.pause()
+        server.resume()
+        second = wait_until(ready, timeout_s=30, interval_s=0.2)
+        assert second and second["unclean_restart"], server.debug_logs()
+        assert second["generation"] == first["generation"] + 1
+        assert second["instance"] != first["instance"]
+        _publish_adopted_fk(server, job, second, publish)
+        assert wait_until(
+            lambda: _single_range_enforced(server.api_url, "raft_child"), timeout_s=30
+        ), server.debug_logs()
+        assert _sql(server, "SELECT id FROM raft_parent")["rows"] == [["7"]]
+        assert _sql(server, "SELECT id FROM raft_child")["rows"] == []
+        assert (
+            _sql(server, "INSERT INTO raft_child VALUES (1, 7)")["rows_affected"] == 1
+        )
+        for stmt in (
+            "INSERT INTO raft_child VALUES (2, 8)",
+            "DELETE FROM raft_parent WHERE id = 7",
+        ):
+            response = requests.post(
+                server.api_url + "/sql",
+                json={"statement": stmt},
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=30,
+            )
+            assert not response.ok and response.json()["code"] == "23503", stmt
+        assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == [["7"]]
+        assert _sql(server, "SELECT id FROM raft_parent")["rows"] == [["7"]]
+    finally:
+        server.stop()
+
+
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        pytest.param({"backend": "raft", "auth_enabled": True}, id="raft"),
-        _quepaxa_backend(auth_enabled=True),
+        # This test observes the transition from registration to enrollment.
+        # The shared cluster otherwise enrolls every store before yielding.
+        pytest.param(
+            {"backend": "raft", "auth_enabled": True, "snapshot_enrollment_nodes": ()},
+            id="raft",
+        ),
+        _quepaxa_backend(auth_enabled=True, snapshot_enrollment_nodes=()),
         pytest.param(
             {
                 "backend": "raft",
                 "auth_enabled": True,
                 "owner_volume": True,
+                "snapshot_enrollment_nodes": (),
                 "protect_raft_wal": True,
                 "protect_primary": True,
                 "protect_raft_transfer": True,
@@ -877,6 +1287,7 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             auth_enabled=True,
             owner_volume=True,
             protect_quepaxa_replica=True,
+            snapshot_enrollment_nodes=(),
         ),
     ],
     indirect=True,
@@ -887,7 +1298,10 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     cluster = three_by_three_backup_cluster
     if cluster.backend == "quepaxa":
         baseline = cluster.metadata_snapshot(0)["status"]
-        assert baseline.get("store_registration_protocol_version", 0) == 0
+        # The initial split decoder already supports signed registrations.
+        # Root enrollment must advance the independent native FK lifetime
+        # capability without advancing the ordinary table command ceiling.
+        assert baseline["store_registration_protocol_version"] == 391
     node = cluster.data_node_ids[0]
     writer = cluster.data_api_urls[0]
     protected = (
@@ -897,7 +1311,7 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
     if cluster.backend == "quepaxa":
         for index in range(len(cluster.metadata_procs)):
             status = cluster.metadata_snapshot(index)["status"]
-            assert status["store_registration_protocol_version"] >= 342
+            assert status["store_registration_protocol_version"] >= 401
             assert (
                 status["table_topology_protocol_version"]
                 == baseline["table_topology_protocol_version"]
@@ -1267,6 +1681,31 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     assert sql("SELECT parent_id FROM remote_child")["rows"] == [["43"]]
 
 
+_PARENT_STOPS = {
+    "replicated-stage": ("initial_fk_parent_receipt", "staging_parents"),
+    "replicated-activated": ("initial_fk_activated", "acknowledging_parents"),
+    "replicated-released": ("initial_fk_released", "publishing_child"),
+    "parent-only-stage": ("initial_fk_parent_receipt", "staging_parents"),
+    "parent-only-activated": ("initial_fk_activated", "acknowledging_parents"),
+    "parent-only-released": ("initial_fk_released", "publishing_child"),
+}
+
+
+@pytest.fixture
+def private_child_gate(request, monkeypatch):
+    """Hold the requested transition until the private child owner stops."""
+    if request.node.callspec.params["scenario"] == "before-stamp":
+        yield None
+        return
+    from test_online_merge_recovery import inject_owner_link_fault
+
+    gate, _ = _PARENT_STOPS.get(
+        request.node.callspec.params["scenario"],
+        _PARENT_STOPS["replicated-stage"],
+    )
+    yield from inject_owner_link_fault(gate, request.node.callspec.params, monkeypatch)
+
+
 @_encrypted_fk_clusters
 @pytest.mark.parametrize(
     "scenario",
@@ -1276,6 +1715,7 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
         "both-lost",
         "three-lost",
         "mixed-parents",
+        *_PARENT_STOPS,
         pytest.param(
             "before-stamp",
             marks=pytest.mark.skipif(
@@ -1286,12 +1726,30 @@ def test_encrypted_fk_distinct_owners(three_by_three_backup_cluster):
     ],
 )
 @pytest.mark.usefixtures("_preparation_authority")
-def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario):
+def test_encrypted_private_fk_owner_loss(
+    private_child_gate, three_by_three_backup_cluster, scenario
+):
     from test_backup_restore import _table_directory_stores, _verify_directory_key
 
     cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        ceiling = cluster.metadata_snapshot(0)["status"][
+            "table_topology_protocol_version"
+        ]
     cluster._enroll_store_roots()
-    remote = scenario != "local-parent"
+    if cluster.backend == "quepaxa":
+        # The registration decoder is independent of the ordinary table
+        # command ceiling. Check both before taking any data owner offline.
+        for index in range(len(cluster.metadata_procs)):
+            status = cluster.metadata_snapshot(index)["status"]
+            assert status["store_registration_protocol_version"] >= 396
+            assert status["table_topology_protocol_version"] == ceiling
+    replicated = scenario.startswith("replicated-")
+    parent_only = scenario.startswith("parent-only-")
+    stop_phase = (
+        _PARENT_STOPS[scenario][1] if scenario in _PARENT_STOPS else "staging_parents"
+    )
+    remote = not replicated and scenario != "local-parent"
     multiple_parents = scenario in {"three-lost", "mixed-parents"}
     before_stamp = scenario == "before-stamp"
     parent_index = int(remote)
@@ -1326,6 +1784,25 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
                 return observed
         return None
 
+    def placement(node):
+        # UNLOGGED placement uses the first eligible owner. A direct lookup
+        # alone does not show which ready boot a CREATE would actually use.
+        observed = ready(node=node)
+        if (
+            not observed
+            or observed.get("fk_generation_pq_key_id")
+            != observed["sql_binding_pq_key_id"]
+        ):
+            return None
+        pin = observed["sql_binding_pq_key_id"]
+        assert len(pin) == 32 and any(pin)
+        selection = _catalog_read(
+            metadata, {"sql_relation_boot_read": {}}, grant="admin"
+        )
+        if not selection or not selection["registration_current"]:
+            return None
+        return observed if selection.get("record") == observed["record"] else None
+
     parent_api = cluster.data_api_urls[parent_index]
     parent_node = cluster.data_node_ids[parent_index]
     # Place the second parent on the third data node while both lower IDs are offline.
@@ -1343,7 +1820,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
             other.send_signal(signal.SIGTERM)
             assert other.wait(timeout=30) == 0, cluster.debug_logs()
             cluster.restart_crashed_node(metadata=False, index=2)
-        other_boot = wait_until(lambda: ready(node=other_node), timeout_s=60)
+        other_boot = wait_until(lambda: placement(other_node), timeout_s=60)
         assert other_boot, cluster.debug_logs()
         result = _sql(
             cluster,
@@ -1358,10 +1835,11 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
         assert (
             other_image["version"] == 2
             and other_image["identity"]["node_id"] == other_node
+            and other_image["boot_generation"] == other_boot["record"]["generation"]
         )
         parent_owners[other_id] = (2, other_boot, other_image, "other_parent", 31)
         cluster.restart_crashed_node(metadata=False, index=parent_index)
-    parent_boot = wait_until(lambda: ready(node=parent_node), timeout_s=60)
+    parent_boot = wait_until(lambda: placement(parent_node), timeout_s=60)
     assert parent_boot, cluster.debug_logs()
     created = _sql(
         cluster,
@@ -1375,6 +1853,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
     ]
     assert parent_image["version"] == 2
     assert parent_image["identity"]["node_id"] == parent_node
+    assert parent_image["boot_generation"] == parent_boot["record"]["generation"]
     parent_owners[parent_id] = (
         parent_index,
         parent_boot,
@@ -1390,12 +1869,33 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
             cluster.restart_crashed_node(metadata=False, index=0)
         finally:
             cluster.process_env.pop("ANTFLY_TEST_HOLD_FK_BEFORE_STAMP", None)
-    before = wait_until(ready, timeout_s=60)
+    before = wait_until(lambda: placement(node), timeout_s=60)
     assert before, cluster.debug_logs()
-    extra_column = "other_id BIGINT, " if multiple_parents else ""
+    if replicated:
+        # The native parent shares the child's lost boot. The other parent
+        # survives on a consensus group and must acknowledge retirement.
+        other_api = writer
+        other = _sql(
+            cluster,
+            "CREATE TABLE other_parent (id BIGINT PRIMARY KEY)",
+            api_url=other_api,
+        )
+        other_id = int(other["ddl_receipt"]["table_id"])
+        # Replicated placement can outlive the DDL receipt. Wait for a
+        # consistent read through the writer before the single seed INSERT.
+        assert (
+            _sql(cluster, "SELECT id FROM other_parent", api_url=writer)["rows"] == []
+        )
+        assert (
+            _sql(cluster, "INSERT INTO other_parent VALUES (31)", api_url=other_api)[
+                "rows_affected"
+            ]
+            == 1
+        )
+    extra_column = "other_id BIGINT, " if multiple_parents or replicated else ""
     extra_fk = (
         ", CONSTRAINT other_fk FOREIGN KEY (other_id) REFERENCES other_parent(id)"
-        if multiple_parents
+        if multiple_parents or replicated
         else ""
     )
     statement = (
@@ -1403,6 +1903,14 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
         f"parent_id BIGINT, {extra_column}CONSTRAINT lost_fk FOREIGN KEY (parent_id) REFERENCES lost_parent(id){extra_fk})"
     )
     _sql(cluster, statement, api_url=writer)
+
+    # A fast worker can publish the child between the work read and SIGKILL.
+    # Wait for an actual rejected receipt, then verify that the signed image
+    # stays private across the crash. Never replay the CREATE to catch a race.
+    if private_child_gate is not None:
+        assert wait_until(private_child_gate.observed, timeout_s=30), (
+            cluster.debug_logs()
+        )
 
     def private_child():
         work = _catalog_read(metadata, {"fk_initial_create_work": 0})
@@ -1416,23 +1924,47 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
                 if state and state.get("native_initialized")
                 else None
             )
-        if work and work["phase"] in {
-            "staging_parents",
-            "activating_parents",
-            "acknowledging_parents",
-        }:
+        if work and work["phase"] == stop_phase:
             return work["child_table_id"]
         return None
 
     child = wait_until(private_child, timeout_s=30, interval_s=0.03)
     assert child, cluster.debug_logs()
-    owner = cluster.data_procs[0]
+    owner = cluster.data_procs[parent_index if parent_only else 0]
     owner.kill()
     assert owner.wait(timeout=15) == -signal.SIGKILL
     query = {"fk_initial_create_status": child}
     job = _catalog_read(metadata, query)
+    if private_child_gate is not None:
+        assert job["phase"] == stop_phase
+        assert job["native_initialized"] and job["plan"]["track_native_lifetime"]
+        if stop_phase == "staging_parents":
+            assert not job["parent_staged"]
+        else:
+            count = sum(len(p["ranges"]) for p in job["plan"]["parents"])
+            assert len(job["parent_staged"]) == len(job["parent_activated"]) == count
+            if stop_phase == "publishing_child":
+                assert (
+                    len(job["parent_acknowledged"]) == count and job["child_released"]
+                )
+            else:
+                assert not job["parent_acknowledged"]
+        if parent_only:
+            _recover_private_parent(
+                cluster,
+                job,
+                metadata,
+                parent_boot,
+                before,
+                private_child_gate,
+                statement,
+            )
+            return
+        private_child_gate.heal()
     pending_tables = [parent["table"]["table_id"] for parent in job["plan"]["parents"]]
-    assert set(pending_tables) == set(parent_owners)
+    assert set(pending_tables) == set(parent_owners) | (
+        {other_id} if replicated else set()
+    )
     lost_count = {"both-lost": 1, "three-lost": 2, "mixed-parents": 1}.get(scenario, 0)
     lost_tables = pending_tables[:lost_count]
     for table_id in lost_tables:
@@ -1554,6 +2086,18 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
             if parent["table"]["table_id"] not in lost_tables
             for owner_range in parent["ranges"]
         }
+    elif replicated:
+        assert terminal["lost_native_boot"]["phase"] == stop_phase
+        (survivor,) = (
+            p for p in job["plan"]["parents"] if p["table"]["table_id"] == other_id
+        )
+        assert not survivor["table"].get("sql_persistence")
+        expected = {r["group_id"] for r in survivor["ranges"]}
+        assert (
+            expected
+            and {r["group_id"] for r in terminal["parent_canceled"]} == expected
+        )
+        assert all(any(r["digest"]) for r in terminal["parent_canceled"])
     else:
         assert not terminal["parent_canceled"]
     assert (
@@ -1561,7 +2105,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
         == image["binding"]["physical_root_incarnation"]
     )
     pending = crash_child()
-    if remote:
+    if remote or replicated:
         # Lose the entire warm catalog while the canceled group and its
         # committed retirement journal still await the next child boot.
         cluster.restart_cold_majority(metadata=True, voters=(0, 1))
@@ -1624,6 +2168,11 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
                 f"INSERT INTO {name} VALUES ({row})",
                 api_url=cluster.data_api_urls[index],
             )
+    if replicated:
+        assert _sql(cluster, "SELECT id FROM other_parent", api_url=writer)["rows"] == [
+            ["31"]
+        ]
+        _sql(cluster, "INSERT INTO lost_parent VALUES (21)", api_url=writer)
     _sql(cluster, statement, api_url=writer)
 
     def published():
@@ -1639,11 +2188,11 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
         )
 
     assert wait_until(published, timeout_s=45), cluster.debug_logs()
-    if remote:
+    if remote or replicated:
         assert wait_until(
             lambda: _single_range_enforced(writer, "lost_child"), timeout_s=30
         ), cluster.debug_logs()
-        suffix = ", 31" if multiple_parents else ""
+        suffix = ", 31" if multiple_parents or replicated else ""
         assert (
             _sql(
                 cluster,
@@ -1659,7 +2208,7 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
             f"INSERT INTO lost_child VALUES (2, 22{suffix})",
             "DELETE FROM lost_parent WHERE id = 21",
         )
-        if multiple_parents:
+        if multiple_parents or replicated:
             _reject_fk_mutations(
                 cluster,
                 writer,
@@ -1670,6 +2219,142 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
         assert _sql(cluster, "SELECT parent_id FROM lost_child", api_url=writer)[
             "rows"
         ] == [["21"]]
+
+
+def _recover_private_parent(cluster, job, metadata, old_boot, healthy, gate, statement):
+    """A current child must never claim a boot loss to free its parent."""
+    from test_backup_restore import _table_directory_stores, _verify_directory_key
+
+    survivor, parent_node = cluster.data_node_ids[:2]
+    writer, parent_api = cluster.data_api_urls[:2]
+    pid = cluster.data_procs[0].pid
+    child_id = job["plan"]["child"]["table_id"]
+    query = {"fk_initial_create_status": child_id}
+    (parent,) = job["plan"]["parents"]
+    parent_id = parent["table"]["table_id"]
+    assert parent["table"]["sql_persistence"]["owner_node_id"] == parent_node
+    assert job["native_initialized"]["identity"]["node_id"] == survivor
+    root = cluster.data_volumes[1] / f"data-{parent_node}-replicas"
+    identity = (root / "root_identity.checkpoint").read_bytes()
+    ring = cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    for span in parent["ranges"]:
+        primary, binding = _table_directory_stores(
+            root, span["group_id"], identity, cluster.backend
+        )[0]
+        _verify_directory_key(
+            cluster.cli_binary,
+            primary,
+            binding,
+            ring,
+            json.loads(Path(ring).read_text())["active"],
+        )
+
+    cluster.restart_crashed_node(metadata=False, index=1)
+
+    def replacement(*, require_fk=False):
+        current = _boot_observation(metadata, node=parent_node)
+        if not current or not current["registration_current"]:
+            return None
+        boot = current.get("record")
+        if not boot or boot["generation"] <= old_boot["record"]["generation"]:
+            return None
+        assert current["sql_binding_pq_key_id"] == old_boot["sql_binding_pq_key_id"]
+        if require_fk:
+            pin = current.get("fk_generation_pq_key_id")
+            if not pin:
+                return None
+            assert pin == old_boot["fk_generation_pq_key_id"]
+        assert (
+            boot["unclean_restart"]
+            and boot["instance"] != old_boot["record"]["instance"]
+        )
+        return boot
+
+    after = wait_until(replacement, timeout_s=60)
+    assert after, cluster.debug_logs()
+    gate.heal()
+    published = job["phase"] == "publishing_child"
+
+    def terminal():
+        state = _catalog_read(metadata, query)
+        if not state:
+            return None
+        assert state["plan_digest"] == job["plan_digest"]
+        assert not state.get("lost_native_boot")
+        if state["phase"] in {"published", "canceled"}:
+            return state
+        return None
+
+    settled = wait_until(terminal, timeout_s=90)
+    assert settled, cluster.debug_logs()
+    assert settled["phase"] == ("published" if published else "canceled")
+    assert not settled.get("native_initialized")
+    assert not settled.get("lost_native_boot")
+    if published:
+        assert not settled.get("parent_retirement")
+        assert not settled.get("lost_parent_boots") and settled["child_released"]
+    else:
+        assert settled["parent_retirement"] == {
+            "phase": job["phase"],
+            "physical_root_incarnation": job["native_initialized"]["binding"][
+                "physical_root_incarnation"
+            ],
+        }
+        (loss,) = settled["lost_parent_boots"]
+        assert loss["table_id"] == parent_id
+        assert loss["claim_digest"] == after["claim_digest"]
+        assert loss["generation"] == after["generation"] and any(loss["image_digest"])
+        assert not settled["parent_canceled"]
+        assert len(settled["child_canceled"]) == 1
+        assert not settled["child_released"]
+
+    def parent_ready():
+        state = replacement(require_fk=not published)
+        if not state or state["phase"] != "ready":
+            return False
+        assert state["generation"] == after["generation"]
+        if published:
+            return True
+        # A ready boot alone does not establish that the surviving gateway
+        # can reach the replacement's signed binding and enforced primary key.
+        return _single_range_enforced(writer, "lost_parent")
+
+    assert wait_until(parent_ready, timeout_s=90), cluster.debug_logs()
+    assert cluster.data_procs[0].pid == pid and cluster.data_procs[0].poll() is None
+    checked = _boot_observation(metadata, node=survivor)
+    assert checked["record"] == healthy["record"]
+    assert checked["sql_binding_pq_key_id"] == healthy["sql_binding_pq_key_id"]
+    assert _sql(cluster, "SELECT id FROM lost_parent", api_url=parent_api)["rows"] == []
+    if not published:
+        # Collect the remote read through the same gateway as the new FK plan.
+        assert _sql(cluster, "SELECT id FROM lost_parent", api_url=writer)["rows"] == []
+        result = _sql(cluster, statement, api_url=writer)
+        assert int(result["ddl_receipt"]["table_id"]) != child_id
+    assert wait_until(
+        lambda: _single_range_enforced(writer, "lost_child"), timeout_s=60
+    ), cluster.debug_logs()
+    assert (
+        _sql(cluster, "INSERT INTO lost_parent VALUES (22)", api_url=parent_api)[
+            "rows_affected"
+        ]
+        == 1
+    )
+    assert (
+        _sql(cluster, "INSERT INTO lost_child VALUES (1, 22)", api_url=writer)[
+            "rows_affected"
+        ]
+        == 1
+    )
+    _reject_fk_mutations(
+        cluster,
+        writer,
+        parent_api,
+        "INSERT INTO lost_child VALUES (2, 21)",
+        "DELETE FROM lost_parent WHERE id = 22",
+    )
+    assert _sql(cluster, "SELECT parent_id FROM lost_child", api_url=writer)[
+        "rows"
+    ] == [["22"]]
 
 
 def _rewrap_replacement_primaries(cluster, node, groups):
@@ -1825,7 +2510,6 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
 
         original = roster(cluster.last_metadata_snapshots[0])
         (incoming,) = set(cluster.data_node_ids) - original
-        outgoing = max(original)
         index = cluster.data_node_ids.index(incoming)
         writer = cluster.data_api_urls[index]
         docs = {"before": {"body": os.urandom(32).hex()}}
@@ -1902,6 +2586,14 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
                 timeout_s=60,
             ), cluster.debug_logs()
 
+        # Drain the incumbent leader. Only a retained voter can grant
+        # the encrypted snapshot to the learner, even before promotion.
+        outgoing = (
+            max(original)
+            if cluster.backend == "quepaxa"
+            else int(cluster.wait_for_group_leader(group)["leader_store_id"])
+        )
+        assert outgoing in original
         response = requests.put(
             f"{cluster.metadata_admin_urls[leader - 1]}/internal/v1/nodes/{outgoing}/shutdown",
             headers=internal_service_headers(),
@@ -1944,7 +2636,20 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
             status.raise_for_status()
             return status.json()["safe_to_terminate"]
 
-        assert wait_until(replaced, timeout_s=90), cluster.debug_logs()
+        assert wait_until(replaced, timeout_s=90), (
+            outgoing,
+            incoming,
+            [
+                [
+                    (i["record"]["local_node_id"], i["serving_state"])
+                    for i in snapshot["placement_intents"]
+                    if int(i["record"]["group_id"]) == group
+                ]
+                for snapshot in cluster.last_metadata_snapshots
+                if snapshot
+            ],
+            cluster.debug_logs(),
+        )
         snapshot = cluster.last_metadata_snapshots[0]
         _assert_local_rows_at(
             cluster, snapshot, [cluster.data_urls[index]], topology, docs
@@ -1952,7 +2657,7 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
         assert observe(cache_id)["initialized"] == receipt
         close_owner()
         observe(phase="clean")
-        survivor = min(original)
+        survivor = min(original - {outgoing})
         for i, proc in enumerate(cluster.data_procs):
             if i != index:
                 proc.kill()
@@ -1995,9 +2700,9 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
             topology,
             docs | fresh,
         )
-        from test_backup_restore import _verify_rotated_recovery
+        from test_backup_restore import _verify_rotated_voters
 
-        _verify_rotated_recovery(cluster, cold_plan, Path(new), {incoming})
+        _verify_rotated_voters(cluster, cold_plan, Path(new), {incoming})
         close_owner()
         markers = [item["body"].encode() for item in (docs | fresh).values()]
         markers += [base64.b64encode(item) for item in markers]

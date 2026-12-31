@@ -24,6 +24,34 @@ const public = @import("../../api/public_query_string.zig");
 const search = @import("query/search_exec.zig");
 const types = @import("types.zig");
 const A = std.mem.Allocator;
+/// Pin postings and deletions during the primary capture. A later scan can
+/// borrow the original analyzer only if its generation still matches.
+pub const Projection = struct {
+    snapshot: *@import("../../index.zig").IndexSnapshot,
+    instance_id: u64,
+    revision: u64,
+    config_hash: u64,
+
+    pub fn capture(entry: *index_manager.IndexManager.TextIndex, indexes: types.StatementIndexes) !Projection {
+        entry.lockAnalysisShared();
+        defer entry.unlockAnalysisShared();
+        if (!entry.coversPrimaryDocuments()) return error.UnsupportedQueryRequest;
+        return .{
+            .instance_id = entry.instance_id,
+            .revision = entry.projection_revision,
+            .config_hash = types.indexConfigHash(entry.config),
+            .snapshot = try entry.persistent.writer.acquireStatementSnapshotControlled(.{
+                .deadline_ns = indexes.deadline_ns,
+                .cancellation = indexes.cancellation,
+            }),
+        };
+    }
+
+    pub fn deinit(self: Projection) void {
+        self.snapshot.release();
+    }
+};
+
 pub const Owner = struct {
     backing: A,
     budget: Budget,
@@ -53,7 +81,8 @@ pub const Owner = struct {
     pub fn prepare(self: *Owner, entry: *index_manager.IndexManager.TextIndex, input: types.RelationalRowQuery.TextFilter) !void {
         if (!entry.coversPrimaryDocuments()) return error.UnsupportedSqlExecution;
         const a = self.arena.allocator();
-        std.crypto.hash.sha2.Sha256.hash(input.query, &self.query_digest, .{});
+        if (input.format != .query_string) return error.SqlStatementSnapshotRequired;
+        self.query_digest = input.digest();
         self.index_name = try a.dupe(u8, entry.config.name);
         self.config_hash = types.indexConfigHash(entry.config);
         self.instance_id = entry.instance_id;
@@ -64,12 +93,34 @@ pub const Owner = struct {
         const lowered = try @import("../../search/search.zig").searchQueryToFilterArena(a, normalized);
         self.filter = try public.cloneFilterAlloc(a, lowered);
     }
+    pub fn prepareStatement(self: *Owner, entry: *index_manager.IndexManager.TextIndex, pin: Projection, input: types.RelationalRowQuery.TextFilter, opts: types.ScanOptions) !void {
+        if (input.format != .statement_pattern or input.index != null or input.config_hash != null)
+            return error.InvalidRelationalRowsRequest;
+        const a = self.arena.allocator();
+        self.query_digest = input.digest();
+        {
+            entry.lockAnalysisShared();
+            defer entry.unlockAnalysisShared();
+            if (entry.instance_id != pin.instance_id or entry.projection_revision != pin.revision or
+                types.indexConfigHash(entry.config) != pin.config_hash) return error.PreparedGenerationChanged;
+            const req = types.SearchRequest{ .execution_deadline_ns = opts.execution_deadline_ns, .cancellation = opts.cancellation };
+            // Capture checked both primary coverage and the derived watermark.
+            // No postings on this owner can be an exact empty match.
+            const filter = (try search.exactTextFilter(a, req, pin.snapshot, entry.text_analysis, entry.runtime_schema, input.query, .complete_projection)) orelse
+                return error.UnsupportedQueryRequest;
+            self.filter = try public.cloneFilterAlloc(a, filter);
+        }
+        self.cursor = try Cursor.openStatement(self.budget.allocator(), pin.snapshot, self.filter, .{
+            .cancellation = opts.cancellation,
+            .deadline_ns = opts.execution_deadline_ns,
+        }, .{ .memory_bytes = input.memory_bytes });
+    }
+
     pub fn matches(self: *const Owner, input: types.RelationalRowQuery.TextFilter) bool {
         if (self.cursor == null or self.budget.limit != input.memory_bytes) return false;
         if (input.index) |name| if (!std.mem.eql(u8, name, self.index_name)) return false;
         if (input.config_hash) |hash| if (hash != self.config_hash) return false;
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(input.query, &digest, .{});
+        const digest = input.digest();
         return std.mem.eql(u8, &digest, &self.query_digest);
     }
     pub fn allocationError(self: *Owner, err: anyerror) anyerror {

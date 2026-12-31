@@ -127,7 +127,7 @@ fn schemaReaderReadinessCall(comptime Service: type) *const fn (*anyopaque, oper
         fn call(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.StoreDecoderReadiness {
             const svc: *Service = @ptrCast(@alignCast(ptr));
             try svc.ensureSchemaReaderDecoderReadyWithContext(request);
-            return storeDecoderReadinessCall(Service, @import("topology_protocol.zig").schema_reader_capability_version)(ptr, request);
+            return storeDecoderReadinessCall(Service, @import("topology_protocol.zig").schema_reader_admission_version)(ptr, request);
         }
     }.call;
 }
@@ -256,7 +256,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
         }
         pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), _: operation.RequestContext, required: u16) !service.TableTopologyProtocolReadiness {
             try std.testing.expect(self.prepared);
-            try std.testing.expectEqual(protocol.schema_reader_capability_version, required);
+            try std.testing.expectEqual(protocol.schema_reader_admission_version, required);
             return self.proof;
         }
         pub fn projectedStore(self: *@This()) ?*@This() {
@@ -272,7 +272,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
     };
     const proof: service.TableTopologyProtocolReadiness = .{
         .term = 7,
-        .required_version = protocol.schema_reader_capability_version,
+        .required_version = protocol.schema_reader_admission_version,
         .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
         .protected_member_count = 2,
         .protected_membership_fingerprint = @splat(3),
@@ -281,8 +281,8 @@ test "system catalog schema reader readiness binds exact durable membership afte
     const call = comptime schemaReaderReadinessCall(Fake);
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
     try std.testing.expect(!fake.validated);
-    fake.activation = .{ .version = protocol.schema_reader_capability_version, .incarnation = proof.metadata_incarnation.?, .member_count = 2, .membership_fingerprint = @splat(3) };
-    try std.testing.expectEqual(protocol.schema_reader_capability_version, (try call(&fake, .{})).activated_version);
+    fake.activation = .{ .version = protocol.schema_reader_admission_version, .incarnation = proof.metadata_incarnation.?, .member_count = 2, .membership_fingerprint = @splat(3) };
+    try std.testing.expectEqual(protocol.schema_reader_admission_version, (try call(&fake, .{})).activated_version);
     fake.validated = false;
     fake.activation.?.membership_fingerprint[0] ^= 1;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
@@ -290,7 +290,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
     fake.activation.?.membership_fingerprint = @splat(3);
     fake.activation.?.version -= 1;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
-    fake.activation.?.version = protocol.schema_reader_capability_version;
+    fake.activation.?.version = protocol.schema_reader_admission_version;
     fake.fail_validation = true;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
     try std.testing.expect(!fake.validated);
@@ -320,7 +320,7 @@ pub const AdminSource = struct {
         statement_source: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSourceGrant = null,
         statement_parent: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementParentReply = null,
         statement_split_delivery: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSplitReply = null,
-        statement_preparation: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!@import("storage/statement_activation.zig").Intent = null,
+        statement_preparation: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementPreparationReply = null,
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
         runtime_topology: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataRuntimeTopology = null,
         status: *const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataStatus,
@@ -1026,8 +1026,7 @@ pub const AdminSource = struct {
         const action = input.parent orelse return error.InvalidTableTransitionFence;
         const term = try svc.statementLeaderTerm(request);
         const grant = try service.MetadataHttpService.statementParentGrant(svc, alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
-        var reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
-        reply.donor = grant.donor;
+        const reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement, grant.donor);
         if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
         try request.ensureActive();
         return reply;
@@ -1050,7 +1049,7 @@ pub const AdminSource = struct {
         return reply;
     }
 
-    fn metadataHttpServiceStatementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+    fn metadataHttpServiceStatementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementPreparationReply {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try request.ensureActive();
         const term = try svc.statementLeaderTerm(request);
@@ -1062,22 +1061,39 @@ pub const AdminSource = struct {
         return plan;
     }
 
-    pub fn readStatementPreparation(store: anytype, group: u64, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+    pub fn readStatementPreparation(store: anytype, group: u64, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementPreparationReply {
         const activation = @import("storage/statement_activation.zig");
         const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{
             .deadline_ns = request.deadline_ns orelse return error.InvalidArgument,
             .io = request.deadline_io,
             .cancellation = request.cancellation,
         };
-        const bytes = try store.getStatementPreparationWithBudget(alloc, group, input.table, budget) orelse return error.MissingStatementPreparation;
+        if (input.confirm) |cached| {
+            if (cached.metadata_group != group or !try store.statementPreparationMatches(group, .{
+                .table = input.table,
+                .name = input.name,
+                .incarnation = cached.incarnation,
+                .digest = input.digest,
+            }, budget)) return error.InvalidTableTransitionFence;
+            try request.ensureActive();
+            return .{ .confirmed = .{
+                .metadata_group = group,
+                .incarnation = cached.incarnation,
+                .table = input.table,
+                .prepared_digest = input.digest,
+            } };
+        }
+        const bytes = try store.getStatementPreparationForInstall(alloc, group, .{
+            .table = input.table,
+            .name = input.name,
+            .digest = input.digest,
+        }, budget) orelse return error.MissingStatementPreparation;
+        defer alloc.free(bytes);
         const plan = try activation.decode(alloc, activation.Intent, bytes);
         if (plan.metadata_group != group or plan.table != input.table or !std.meta.eql(try plan.digest(alloc), input.digest))
             return error.InvalidTableTransitionFence;
-        const record = try store.getTable(alloc, group, input.table) orelse return error.MissingStatementPreparation;
-        if (record.table_id != input.table or record.statement_timeline != null or !std.mem.eql(u8, record.name, input.name))
-            return error.InvalidTableTransitionFence;
         try request.ensureActive();
-        return plan;
+        return .{ .plan = plan };
     }
 
     fn metadataHttpServiceRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
@@ -2360,7 +2376,15 @@ pub const MetadataHttpServer = struct {
         };
         try ctx.setHeader("Cache-Control", "no-store");
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
-        return ctx.json(plan);
+        // All preparation captures pass through readStatementPreparation,
+        // including a fresh leadership barrier and the full digest, name
+        // and table check. Never answer a confirmation from a routing hint.
+        if (parsed.value.confirm != null) {
+            if (plan != .confirmed) return ctx.status(409).text("statement preparation changed");
+            return ctx.json(plan.confirmed);
+        }
+        if (plan != .plan) return ctx.status(409).text("statement preparation changed");
+        return ctx.json(plan.plan);
     }
 
     fn metadataOwnerReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -3859,10 +3883,23 @@ pub const MetadataHttpServer = struct {
 
     fn metadataRestoreTable(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
-        var parsed = record_reader.parseFromSlice(table_operations.RestoreRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
+        // The catalog listener can run without the public deadline middleware.
+        // Start charging the forwarded timeout before reading the manifest and
+        // never replace an earlier ingress deadline with a fresh budget.
+        const limits = @import("antfly_public_limits").Execution;
+        if (ctx.application_deadline_invalid) return ctx.status(400).text("invalid restore deadline");
+        if (ctx.header(limits.timeout_header)) |raw| {
+            const timeout_ms = limits.positive(raw, limits.max_timeout_ms) catch return ctx.status(400).text("invalid restore deadline");
+            @import("../request_deadline.zig").tighten(ctx, timeout_ms);
+        }
+        const request = requestContext(ctx);
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        const body = (try ctx.body()) orelse "";
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        var parsed = record_reader.parseFromSlice(table_operations.RestoreRequest, ctx.allocator, body, .{ .allocate = .alloc_always }) catch
             return ctx.status(400).text("invalid restore request");
         defer parsed.deinit();
-        self.tableOperations().restore(ctx.allocator, requestContext(ctx), table_name, parsed.value) catch |err| {
+        self.tableOperations().restore(ctx.allocator, request, table_name, parsed.value) catch |err| {
             if (backups_api.backupLocationErrorMessage(err)) |msg| return ctx.status(400).text(msg);
             return switch (err) {
                 error.TableAlreadyExists => blk: {
@@ -5092,7 +5129,8 @@ pub fn prepareSplitIntent(
     const table = findTableByName(snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
     try group_ids.requireDataGroupId(source_group_id);
-    try validateSplitDocIdentityCompatibility(snapshot, source_group_id);
+    DocIdentityView.init(table.table_id, snapshot).validateSplit(source_group_id) catch |err|
+        return metadata_authority.beforeTopologyIntent(err);
     const active_split = findActiveSplitForSource(snapshot.split_transitions, source_group_id);
     const destination_group_id = req.destination_group_id orelse deriveGroupId(
         table_name,
@@ -5238,31 +5276,18 @@ pub const RequestedMerge = struct {
     }
 };
 
-fn validateMergeDocIdentityCompatibility(
-    snapshot: *const metadata_api.AdminSnapshot,
-    donor_group_id: u64,
-    receiver_group_id: u64,
-    allow_doc_identity_reassignment: bool,
-) !void {
-    const donor = findMergedGroupStatus(snapshot.merged_group_statuses, donor_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    const receiver = findMergedGroupStatus(snapshot.merged_group_statuses, receiver_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity_reassignment_active or receiver.doc_identity_reassignment_active) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity_namespace_conflict or receiver.doc_identity_namespace_conflict) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity.rebuild_required or receiver.doc_identity.rebuild_required) return error.DocIdentityNamespaceMismatch;
-    if (donor.doc_identity.ordinal_capacity_exhausted or receiver.doc_identity.ordinal_capacity_exhausted) return error.DocIdentityNamespaceMismatch;
-    if (!runtimeDocIdentityHasOrdinalRows(donor.doc_identity) or !runtimeDocIdentityHasOrdinalRows(receiver.doc_identity)) return;
-    if (allow_doc_identity_reassignment) return;
-    if (!runtimeDocIdentitySameNamespace(donor.doc_identity, receiver.doc_identity)) return error.DocIdentityNamespaceMismatch;
-}
+const DocIdentityView = metadata_table_workflow.DocIdentityView;
 
 // This read runs before the first call to the mutation backend. Losing
 // authority here proves non-submission. The same failure after dispatch
 // carries no such guarantee, including while confirming a durable intent.
 fn topologyValidationSnapshot(source: AdminSource) !metadata_api.AdminSnapshot {
-    return source.adminSnapshot() catch |err| {
-        if (metadata_authority.isRetryableError(err)) return error.MetadataTopologyNotSubmitted;
-        return err;
-    };
+    return source.adminSnapshot() catch |err| return topologyValidationError(err);
+}
+
+fn topologyValidationError(err: anyerror) anyerror {
+    if (metadata_authority.isRetryableError(err)) return error.MetadataTopologyNotSubmitted;
+    return err;
 }
 
 fn validateMergeRequestDocIdentity(source: AdminSource, table_name: []const u8, req: MergeRequest) !void {
@@ -5273,18 +5298,11 @@ fn validateMergeRequestDocIdentity(source: AdminSource, table_name: []const u8, 
     // The backend still verifies the durable row before returning success.
     const merge = try RequestedMerge.init(table, req);
     if (try merge.observed(&snapshot)) return;
-    try validateMergeDocIdentityCompatibility(&snapshot, req.donor_group_id, req.receiver_group_id, req.allow_doc_identity_reassignment);
-}
-
-fn validateSplitDocIdentityCompatibility(
-    snapshot: *const metadata_api.AdminSnapshot,
-    source_group_id: u64,
-) !void {
-    const source = findMergedGroupStatus(snapshot.merged_group_statuses, source_group_id) orelse return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity_reassignment_active) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity_namespace_conflict) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity.rebuild_required) return error.DocIdentityNamespaceMismatch;
-    if (source.doc_identity.ordinal_capacity_exhausted) return error.DocIdentityNamespaceMismatch;
+    DocIdentityView.init(table.table_id, &snapshot).validateMerge(
+        req.donor_group_id,
+        req.receiver_group_id,
+        req.allow_doc_identity_reassignment,
+    ) catch |err| return topologyValidationError(err);
 }
 
 fn validateSplitRequestDocIdentity(source: AdminSource, table_name: []const u8, req: SplitRequest) !void {
@@ -5292,31 +5310,8 @@ fn validateSplitRequestDocIdentity(source: AdminSource, table_name: []const u8, 
     defer source.freeAdminSnapshot(&snapshot);
     const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
-    try validateSplitDocIdentityCompatibility(&snapshot, source_group_id);
-}
-
-fn findMergedGroupStatus(statuses: []const metadata_reconciler.MergedGroupStatus, group_id: u64) ?metadata_reconciler.MergedGroupStatus {
-    for (statuses) |status| {
-        if (status.group_id == group_id) return status;
-    }
-    return null;
-}
-
-fn runtimeDocIdentityHasOrdinalRows(stats: metadata_table_manager.RuntimeDocIdentityStatusReport) bool {
-    return stats.next_ordinal != 1 or
-        stats.allocated_ordinals != 0 or
-        stats.state_rows != 0 or
-        stats.live_ordinals != 0 or
-        stats.tombstone_ordinals != 0;
-}
-
-fn runtimeDocIdentitySameNamespace(
-    left: metadata_table_manager.RuntimeDocIdentityStatusReport,
-    right: metadata_table_manager.RuntimeDocIdentityStatusReport,
-) bool {
-    return left.namespace_table_id == right.namespace_table_id and
-        left.namespace_shard_id == right.namespace_shard_id and
-        left.namespace_range_id == right.namespace_range_id;
+    DocIdentityView.init(table.table_id, &snapshot).validateSplit(source_group_id) catch |err|
+        return topologyValidationError(err);
 }
 
 pub fn defaultMergeTransitionId(table_name: []const u8) u64 {
@@ -8694,6 +8689,7 @@ test "metadata http server accepts internal reallocate and split merge routes" {
 
 test "metadata http server rejects split and merge during active doc identity reassignment before source mutation" {
     const FakeSource = struct {
+        reports_pending: bool = false,
         split_count: usize = 0,
         merge_count: usize = 0,
 
@@ -8719,7 +8715,8 @@ test "metadata http server rejects split and merge during active doc identity re
             return .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} };
         }
 
-        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{
                 .status = .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} },
                 .tables = @constCast((&[_]metadata_table_manager.TableRecord{.{
@@ -8746,7 +8743,7 @@ test "metadata http server rejects split and merge during active doc identity re
                 .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
                 .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
                 .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
-                .merged_group_statuses = @constCast((&[_]metadata_reconciler.MergedGroupStatus{
+                .merged_group_statuses = if (self.reports_pending) &.{} else @constCast((&[_]metadata_reconciler.MergedGroupStatus{
                     .{ .group_id = 9, .doc_identity_reassignment_active = true },
                     .{ .group_id = 10, .doc_identity_reassignment_active = true },
                 })[0..]),
@@ -8781,6 +8778,20 @@ test "metadata http server rejects split and merge during active doc identity re
     defer merge.deinit();
     try std.testing.expectEqual(@as(u16, 409), merge.status.code);
     try std.testing.expectEqualStrings("doc identity namespace mismatch", merge.body.?);
+
+    // The same ranges may be published before the first store report.
+    // Missing health is retryable only before the mutation is dispatched.
+    source.reports_pending = true;
+    var pending_split = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/split", &table_params, "{\"split_key\":\"doc:m\"}", MetadataHttpServer.metadataRequestTableSplit);
+    defer pending_split.deinit();
+    try std.testing.expectEqual(@as(u16, 503), pending_split.status.code);
+    try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, pending_split.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqualStrings(http_common.metadata_mutation_not_admitted_value, pending_split.headers.get(http_common.metadata_mutation_not_admitted_header).?);
+    var pending_merge = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/merge", &table_params, "{\"donor_group_id\":10,\"receiver_group_id\":9,\"allow_doc_identity_reassignment\":true}", MetadataHttpServer.metadataRequestTableMerge);
+    defer pending_merge.deinit();
+    try std.testing.expectEqual(@as(u16, 503), pending_merge.status.code);
+    try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, pending_merge.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqualStrings(http_common.metadata_mutation_not_admitted_value, pending_merge.headers.get(http_common.metadata_mutation_not_admitted_header).?);
 
     try std.testing.expectEqual(@as(usize, 0), source.split_count);
     try std.testing.expectEqual(@as(usize, 0), source.merge_count);
@@ -8982,41 +8993,41 @@ test "metadata merge request validation rejects incompatible doc identity namesp
 
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, false),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, false),
     );
-    try validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true);
+    try DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true);
 
     statuses[0].doc_identity.rebuild_required = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true),
     );
     statuses[0].doc_identity.rebuild_required = false;
     statuses[1].doc_identity_namespace_conflict = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true),
     );
     statuses[1].doc_identity_namespace_conflict = false;
     statuses[0].doc_identity_reassignment_active = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true),
     );
     statuses[0].doc_identity_reassignment_active = false;
     statuses[0].doc_identity.ordinal_capacity_exhausted = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 92, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 92, true),
     );
     statuses[0].doc_identity.ordinal_capacity_exhausted = false;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 93, false),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 93, false),
     );
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 91, 93, true),
+        DocIdentityView.init(9, &snapshot).validateMerge(91, 93, true),
     );
 }
 
@@ -9050,12 +9061,12 @@ test "metadata merge validation handles rolling mixed-version doc identity statu
         .merged_group_statuses = @constCast(statuses[0..]),
     };
 
-    try validateMergeDocIdentityCompatibility(&snapshot, 101, 102, false);
+    try DocIdentityView.init(10, &snapshot).validateMerge(101, 102, false);
 
     statuses[0].doc_identity_reassignment_active = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 101, 102, true),
+        DocIdentityView.init(10, &snapshot).validateMerge(101, 102, true),
     );
     statuses[0].doc_identity_reassignment_active = false;
 
@@ -9068,9 +9079,9 @@ test "metadata merge validation handles rolling mixed-version doc identity statu
     };
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateMergeDocIdentityCompatibility(&snapshot, 101, 102, false),
+        DocIdentityView.init(10, &snapshot).validateMerge(101, 102, false),
     );
-    try validateMergeDocIdentityCompatibility(&snapshot, 101, 102, true);
+    try DocIdentityView.init(10, &snapshot).validateMerge(101, 102, true);
 }
 
 test "metadata merge admission acknowledges only the exact durable nomination after donor retirement" {
@@ -9312,34 +9323,34 @@ test "metadata split request validation rejects stale doc identity namespace" {
         .merged_group_statuses = @constCast(statuses[0..]),
     };
 
-    try validateSplitDocIdentityCompatibility(&snapshot, 91);
+    try DocIdentityView.init(9, &snapshot).validateSplit(91);
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 92),
+        DocIdentityView.init(9, &snapshot).validateSplit(92),
     );
 
     statuses[0].doc_identity.rebuild_required = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 91),
+        DocIdentityView.init(9, &snapshot).validateSplit(91),
     );
     statuses[0].doc_identity.rebuild_required = false;
     statuses[0].doc_identity_namespace_conflict = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 91),
+        DocIdentityView.init(9, &snapshot).validateSplit(91),
     );
     statuses[0].doc_identity_namespace_conflict = false;
     statuses[0].doc_identity_reassignment_active = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 91),
+        DocIdentityView.init(9, &snapshot).validateSplit(91),
     );
     statuses[0].doc_identity_reassignment_active = false;
     statuses[0].doc_identity.ordinal_capacity_exhausted = true;
     try std.testing.expectError(
         error.DocIdentityNamespaceMismatch,
-        validateSplitDocIdentityCompatibility(&snapshot, 91),
+        DocIdentityView.init(9, &snapshot).validateSplit(91),
     );
 }
 
@@ -9754,6 +9765,115 @@ test "metadata node protocol readiness is unavailable without whole-request retr
     try std.testing.expect(response.headers.get(http_common.metadata_mutation_not_admitted_header) == null);
 }
 
+test "public execution routing budgets bound metadata table restore admission only" {
+    const Source = struct {
+        stopped: std.atomic.Value(bool) = .init(false),
+        calls: usize = 0,
+        checks: usize = 0,
+        observed: ?u64 = null,
+        ambiguous: bool = false,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnexpectedStatus;
+        }
+
+        fn snapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.UnexpectedSnapshot;
+        }
+
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+
+        fn restore(
+            ptr: *anyopaque,
+            _: std.mem.Allocator,
+            request: operation.RequestContext,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: *const backups_api.TableBackupManifest,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try request.ensureActive();
+            try std.testing.expect(request.deadline_io != null);
+            self.observed = request.deadline_ns;
+            // Losing the caller after submission changes neither a known
+            // commit nor an ambiguous outcome into proof of non-admission.
+            self.stopped.store(true, .release);
+            try std.testing.expectError(error.Canceled, request.ensureActive());
+            if (self.ambiguous) return error.MetadataMutationOutcomeUnknown;
+        }
+
+        fn expireAfterValidation(ptr: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.checks += 1;
+            if (self.checks > 1) return error.DeadlineExceeded;
+        }
+    };
+    const a = std.testing.allocator;
+    const body = try testInternalTableRestoreRequestBodyAlloc(a, "snap1", "docs", "file:///tmp/out", "test-backups");
+    defer a.free(body);
+    const start = 7 * std.time.ns_per_s;
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = start });
+    defer clock.deinit();
+    var source: Source = .{};
+    var server = MetadataHttpServer.init(a, .{}, .{ .ptr = &source, .vtable = &.{
+        .status = Source.status,
+        .admin_snapshot = Source.snapshot,
+        .free_admin_snapshot = Source.free,
+        .restore_table_with_context = Source.restore,
+    } });
+    defer server.deinit();
+    const Case = struct {
+        header: ?[]const u8 = "250",
+        ingress_ms: ?u64 = null,
+        status: u16 = 202,
+        expected_ms: ?u64 = null,
+        ambiguous: bool = false,
+    };
+    for ([_]Case{
+        .{ .expected_ms = 250 },
+        .{ .ingress_ms = 100, .expected_ms = 100 },
+        .{ .header = null, .ingress_ms = 100, .expected_ms = 100 },
+        .{ .header = "0", .status = 400 },
+        .{ .header = "invalid", .status = 400 },
+        .{ .ingress_ms = 0, .status = 504 },
+        .{ .status = 408 },
+        .{ .expected_ms = 250, .ambiguous = true },
+    }) |scenario| {
+        var request = try httpx.Request.init(a, .POST, "/internal/v1/tables/docs/restore");
+        defer request.deinit();
+        if (scenario.header) |value| try request.setHeader(@import("antfly_public_limits").Execution.timeout_header, value);
+        // Expired and disconnected requests are rejected before JSON parsing.
+        try request.setBody(if (scenario.status == 408 or scenario.status == 504) "{" else body);
+        var ctx = httpx.Context.init(a, clock.io(), &request);
+        defer ctx.deinit();
+        ctx.params = &.{.{ .name = "table_name", .value = "docs" }};
+        if (scenario.ingress_ms) |ms| @import("../request_deadline.zig").tighten(&ctx, ms);
+        source.stopped.store(scenario.status == 408, .release);
+        ctx.cancellation = &source.stopped;
+        source.ambiguous = scenario.ambiguous;
+        const before = source.calls;
+        if (scenario.ambiguous) {
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, server.metadataRestoreTable(&ctx));
+        } else {
+            var response = try server.metadataRestoreTable(&ctx);
+            defer response.deinit();
+            try std.testing.expectEqual(scenario.status, response.status.code);
+        }
+        try std.testing.expectEqual(before + @as(usize, @intFromBool(scenario.expected_ms != null)), source.calls);
+        if (scenario.expected_ms) |ms| try std.testing.expectEqual(@as(?u64, start + ms * std.time.ns_per_ms), source.observed);
+    }
+    var parsed = try record_reader.parseFromSlice(table_operations.RestoreRequest, a, body, .{});
+    defer parsed.deinit();
+    const before = source.calls;
+    try std.testing.expectError(error.DeadlineExceeded, server.tableOperations().restore(a, .{
+        .cancellation = .{ .ptr = &source, .check_fn = Source.expireAfterValidation },
+    }, "docs", parsed.value));
+    try std.testing.expectEqual(before, source.calls);
+}
+
 test "public execution routing budgets translate the ingress executor clock" {
     var clock = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 7 * std.time.ns_per_s });
     defer clock.deinit();
@@ -9762,14 +9882,21 @@ test "public execution routing budgets translate the ingress executor clock" {
     var ctx = httpx.Context.init(std.testing.allocator, clock.io(), &request);
     defer ctx.deinit();
     @import("../request_deadline.zig").tighten(&ctx, 100);
+    const admitted = MetadataHttpServer.requestContext(&ctx);
+    try std.testing.expect(admitted.deadline_io != null);
+    try admitted.ensureActive();
     const before = platform_time.monotonicNs();
     try MetadataHttpServer.applyPlatformRoutingBudget(&ctx);
+    const translated = MetadataHttpServer.requestContext(&ctx);
+    try std.testing.expect(translated.deadline_io == null);
     const after = platform_time.monotonicNs();
     try std.testing.expect(ctx.application_deadline_io == null);
     try std.testing.expect(ctx.application_deadline_ns.? >= before + 100 * std.time.ns_per_ms);
     try std.testing.expect(ctx.application_deadline_ns.? <= after + 100 * std.time.ns_per_ms);
     @import("../request_deadline.zig").tighten(&ctx, 50);
+    const tighter = MetadataHttpServer.requestContext(&ctx);
     try clock.advance(50 * std.time.ns_per_ms);
+    try std.testing.expectError(error.DeadlineExceeded, tighter.ensureActive());
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, MetadataHttpServer.applyPlatformRoutingBudget(&ctx));
 
     ctx.application_deadline_ns = null;

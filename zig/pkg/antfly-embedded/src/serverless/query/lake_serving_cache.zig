@@ -51,9 +51,8 @@ pub const Cache = struct {
     max_entries: usize = 4096,
     stats: Stats = .{},
     tick: u64 = 0,
+    /// Encrypted owners borrow the node's keyring path until startup drains.
     persistence: Persistence = .memory_only,
-    /// Borrowed from the node until the cache has drained and closed.
-    keyring_path: ?[]const u8 = null,
     persistent: ?parquet.PersistentObjectRangeCache = null,
     persistent_mutex: std.Io.Mutex = .init,
     persistent_retry_after_ns: i96 = 0,
@@ -61,7 +60,7 @@ pub const Cache = struct {
     persistent_startup: std.Io.Group = .init,
     persistent_startup_io: ?std.Io = null,
 
-    pub const Persistence = enum { memory_only, plaintext, encrypted };
+    pub const Persistence = parquet.PersistentObjectRangeCache.Persistence;
 
     const Mapping = struct {
         cache: *Cache,
@@ -140,14 +139,9 @@ pub const Cache = struct {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         self.stats.disk_init_attempts +|= 1;
         self.mutex.unlock();
-        if (resources.keyring_path != null or self.persistence == .memory_only or (self.persistence == .encrypted) != (self.keyring_path != null)) {
-            self.recordDiskUnavailable(error.LakeCacheEncryptionRequired);
-            return;
-        }
         var coordinated = resources;
-        coordinated.keyring_path = self.keyring_path;
         coordinated.reclaim_idle = .{ .ptr = self, .reclaim_one = reclaimIdleMapping };
-        const disk = parquet.PersistentObjectRangeCache.initWithPolicyAndResources(io, root, policy, coordinated) catch |err| {
+        const disk = parquet.PersistentObjectRangeCache.initWithPolicyAndResources(io, root, self.persistence, policy, coordinated) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             // Local cache availability is never source/readiness authority.
             // Retry transient ownership, worker, or filesystem failures without
@@ -320,12 +314,10 @@ pub const Cache = struct {
     /// authorizes plaintext persistence for an unconfigured or protected node.
     pub fn initForNode(alloc: Allocator, node: anytype) Cache {
         const persistence: Persistence = if (node) |config|
-            if (config.lake_cache.keyring_path != null) .encrypted else if (config.allowsPlaintextQueryCache()) .plaintext else .memory_only
+            if (config.lake_cache.keyring_path) |path| .{ .encrypted = path } else if (config.allowsPlaintextQueryCache()) .plaintext else .memory_only
         else
             .memory_only;
-        var cache = Cache.initWithPersistence(alloc, if (node) |config| config.lake_cache.max_memory_bytes else null, persistence);
-        if (node) |config| cache.keyring_path = config.lake_cache.keyring_path;
-        return cache;
+        return Cache.initWithPersistence(alloc, if (node) |config| config.lake_cache.max_memory_bytes else null, persistence);
     }
 
     pub fn initWithPersistence(alloc: Allocator, maximum: ?usize, persistence: Persistence) Cache {
@@ -1931,7 +1923,7 @@ test "external lake background inventory does not block reads and retains restar
     const authenticated_key = try Cache.immutableKey(a, @splat(1), "segment", 4, digest);
     defer a.free(authenticated_key);
     {
-        var disk = try parquet.PersistentObjectRangeCache.initWithPolicy(base, root, policy);
+        var disk = try parquet.PersistentObjectRangeCache.initWithPolicy(base, root, .plaintext, policy);
         defer disk.deinit();
         try std.testing.expectEqual(.enqueued, disk.enqueueWrite(authenticated_key, "data"));
         disk.flush();

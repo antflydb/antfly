@@ -84,8 +84,8 @@ pub const BatchMutationPayload = struct {
     /// apply entry; a standby must replay the same term/index.
     graph_retirement_raft_entry: ?db_types.OrderedApplyReceipt = null,
     dag_source_fence_raft_entry: ?db_types.OrderedApplyReceipt = null,
-    /// Imported FK proof becomes target admission only at this exact primary
-    /// Raft entry. A standby may not invent a local term/index for its receipt.
+    /// Ordered FK installs replay their exact primary entry. Native installs
+    /// use native_topology_position and a distinct reader version.
     restore_generation_admission_raft_entry: ?db_types.OrderedApplyReceipt = null,
     /// Original source cut identity, assigned by native apply, never by a caller.
     online_source_applied_index: ?u64 = null,
@@ -156,9 +156,16 @@ pub const committed_context_statement_audience_version: u32 = ordered_repair_rea
 pub const context_statement_audience_intent_version: u32 = committed_context_statement_audience_version + 1;
 pub const statement_audience_page_reader: u32 = context_statement_audience_intent_version + 1;
 pub const client_receipt_reader: u32 = statement_audience_page_reader + 1;
-pub const artifact_journal_format = client_receipt_reader;
+/// Older readers ignore unknown topology fields. Require explicit support
+/// before a standby can replay an activated, private FK generation retirement.
+pub const replicated_parent_loss_reader: u32 = client_receipt_reader + 1;
+// Native FK admission consumes imported proof and advances the destination
+// clock in one transaction. Older standbys must stop before this record.
+pub const native_restore_generation_version: u32 = replicated_parent_loss_reader + 1;
+pub const artifact_journal_format = native_restore_generation_version;
 
 fn artifactReader(request: db_types.BatchRequest) ?u32 {
+    if (request.relational_topology) |command| if (command.replicated_parent_loss) return replicated_parent_loss_reader;
     if (db_types.carriesStatementAudiencePage(request)) return statement_audience_page_reader;
     if (db_types.requiresOrderedRepairReader(request)) return ordered_repair_reader;
     if (db_types.requiresModelRotationReader(request)) return model_rotation_reader;
@@ -444,7 +451,8 @@ fn unwrapSchemaVersion(version: *u32, inner: *?u32) !void {
 }
 
 fn unwrapArtifactReader(version: *u32, inner: *?u32) !void {
-    if (version.* != model_rotation_reader and version.* != ordered_repair_reader and version.* != statement_audience_page_reader) return;
+    if (version.* != model_rotation_reader and version.* != ordered_repair_reader and version.* != statement_audience_page_reader and
+        version.* != replicated_parent_loss_reader) return;
     const apply = inner.* orelse return error.UnsupportedBatchMutationPayloadVersion;
     if (apply == 0 or apply >= model_rotation_reader or apply == 20 or apply == graph_apply_envelope_version)
         return error.UnsupportedBatchMutationPayloadVersion;
@@ -571,6 +579,65 @@ test "storage.hot_standby graph retirement begin and seal require versioned stan
     }
 }
 
+test "storage.hot_standby replicated initial parent loss retains the ordered decision and reader floor" {
+    const t = std.testing;
+    const a = t.allocator;
+    const transition: @import("relational/integrity/generation_admission.zig").Transition = .{
+        .child_table_id = 7,
+        .child_table_name = "private",
+        .constraint_name = "fk",
+        .expected_generation = null,
+        .next_generation = @splat(2),
+        .plan_id = @splat(1),
+        .decision_digest = @splat(3),
+    };
+    const request: db_types.BatchRequest = .{ .relational_topology = .{
+        .action = .cancel,
+        .fence = .{
+            .role = .child_generation_parent,
+            .transition_id = std.mem.readInt(u64, transition.plan_id[0..8], .little),
+            .attempt = std.mem.readInt(u64, transition.plan_id[8..16], .little),
+            .owner_group_id = 11,
+            .peer_group_id = 11,
+            .namespace = .{ .table_id = 13, .shard_id = 14, .range_id = 15 },
+            .catalog_digest = @splat(4),
+        },
+        .child_generations = &.{transition},
+        .replicated_parent_loss = true,
+    } };
+    const entry: db_types.OrderedApplyReceipt = .{ .term = 2, .index = 31 };
+    try t.expectError(error.InvalidBatchRequest, encodeBatchMutationRequestAlloc(a, request));
+    const encoded = try encodeRaftBatchMutationRequestAlloc(a, request, entry);
+    defer a.free(encoded);
+    try t.expectEqual(@as(u32, 66), client_receipt_reader);
+    try t.expectEqual(@as(u32, 67), replicated_parent_loss_reader);
+    try t.expectEqual(replicated_parent_loss_reader, try batchMutationEnvelopeVersion(a, encoded));
+    var record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = encoded };
+    var decoded = try decodeBatchMutationRequest(a, record);
+    defer decoded.deinit();
+    try t.expectEqual(@as(u32, 15), decoded.value.schema_version);
+    try t.expectEqual(entry, decoded.value.ordinary_raft_entry.?);
+    try t.expect(decoded.value.request.relational_topology.?.replicated_parent_loss);
+    try t.expect((try decodeRestoreFinishForReplay(a, record)) == null);
+    const downgraded = try std.json.Stringify.valueAlloc(a, decoded.value, .{});
+    defer a.free(downgraded);
+    record.payload = downgraded;
+    try t.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(a, record));
+    try t.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(a, record));
+    // A standby that only enrolled the receipt reader cannot replay a
+    // private generation retirement under that older envelope.
+    const receipt_only = try std.json.Stringify.valueAlloc(a, BatchMutationPayload{ .schema_version = client_receipt_reader, .apply_schema_version = 15, .ordinary_raft_entry = entry, .request = request }, .{});
+    defer a.free(receipt_only);
+    record.payload = receipt_only;
+    try t.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(a, record));
+    try t.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(a, record));
+    const missing = try std.json.Stringify.valueAlloc(a, BatchMutationPayload{ .schema_version = replicated_parent_loss_reader, .apply_schema_version = 15, .request = request }, .{});
+    defer a.free(missing);
+    record.payload = missing;
+    try t.expectError(error.InvalidBatchRequest, decodeBatchMutationRequest(a, record));
+    try t.expectError(error.InvalidBatchRequest, decodeRestoreFinishForReplay(a, record));
+}
+
 test "storage.hot_standby mapped restore admissions require original Raft receipt identity" {
     const alloc = std.testing.allocator;
     const contract = @import("restore_staging_contract.zig");
@@ -597,6 +664,27 @@ test "storage.hot_standby mapped restore admissions require original Raft receip
     defer decoded.deinit();
     try std.testing.expectEqual(@as(u32, 10), decoded.value.schema_version);
     try std.testing.expectEqual(@as(u64, 6), decoded.value.restore_generation_admission_raft_entry.?.term);
+    const stamp: @import("receipt_position.zig").Native = .{ .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .sequence = 4 };
+    const native_bytes = try encodeNativeRestoreAdmissionAlloc(alloc, request, stamp);
+    defer alloc.free(native_bytes);
+    record.payload = native_bytes;
+    var local = try decodeBatchMutationRequest(alloc, record);
+    defer local.deinit();
+    try std.testing.expectEqual(native_restore_generation_version, try batchMutationEnvelopeVersion(alloc, native_bytes));
+    try std.testing.expect(native_restore_generation_version > client_receipt_reader);
+    try std.testing.expectEqualDeep(stamp, local.value.native_topology_position.?);
+    try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
+    try std.testing.expect(local.value.restore_generation_admission_raft_entry == null);
+    var mixed = local.value;
+    mixed.restore_generation_admission_raft_entry = decoded.value.restore_generation_admission_raft_entry;
+    const invalid = try std.json.Stringify.valueAlloc(alloc, mixed, .{});
+    defer alloc.free(invalid);
+    record.payload = invalid;
+    try std.testing.expectError(error.InvalidRestoreStagingCommand, decodeBatchMutationRequest(alloc, record));
+    try std.testing.expectError(error.InvalidRestoreStagingCommand, decodeRestoreFinishForReplay(alloc, record));
+    var unrelated = request;
+    unrelated.deletes = &.{"other"};
+    try std.testing.expectError(error.InvalidRestoreStagingCommand, encodeNativeRestoreAdmissionAlloc(alloc, unrelated, stamp));
     const missing = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{ .schema_version = 10, .request = request }, .{});
     defer alloc.free(missing);
     record.payload = missing;
@@ -1055,7 +1143,10 @@ pub fn encodeBatchMutationRequestWithClientReceiptAlloc(
     if (request.artifact_publication != null or request.artifact_publication_transport != null or request.merge_proof_adoption != null) return error.InvalidBatchRequest;
     if (batchMutationVersion(request) == 8) return error.InvalidInitialChildPublication;
     if (batchMutationVersion(request) == 10) return error.InvalidRestoreStagingCommand;
-    if (request.relational_topology) |command| if (command.action == .seal_graph_retirement) return error.InvalidGraphRetirementSeal;
+    if (request.relational_topology) |command| {
+        if (command.action == .seal_graph_retirement) return error.InvalidGraphRetirementSeal;
+        if (command.replicated_parent_loss) return error.InvalidBatchRequest;
+    }
     if (request.online_source != null) return error.MissingOnlineSourceAppliedIndex;
     try validatePageFields(request);
     return try encodeBatchPayloadAlloc(alloc, BatchMutationPayload{
@@ -1079,6 +1170,42 @@ pub fn encodeGraphRetirementSealMutationRequestAlloc(
         .request = request,
         .graph_retirement_raft_entry = entry,
     });
+}
+
+pub fn encodeNativeRestoreAdmissionAlloc(
+    alloc: Allocator,
+    request: db_types.BatchRequest,
+    position: @import("receipt_position.zig").Native,
+) ![]u8 {
+    const payload: BatchMutationPayload = .{
+        .schema_version = native_restore_generation_version,
+        .request = request,
+        .native_topology_position = position,
+    };
+    try validateNativeRestoreAdmission(&payload);
+    return encodeBatchPayloadAlloc(alloc, payload);
+}
+
+fn validateNativeRestoreAdmission(payload: *const BatchMutationPayload) !void {
+    const position = payload.native_topology_position orelse return error.InvalidControlReceiptPosition;
+    try position.validate();
+    inline for (comptime std.meta.fieldNames(BatchMutationPayload)) |name| {
+        if (comptime std.mem.eql(u8, name, "schema_version") or std.mem.eql(u8, name, "request") or std.mem.eql(u8, name, "native_topology_position")) continue;
+        if (@field(payload, name) != null) return error.InvalidRestoreStagingCommand;
+    }
+    const request = payload.request;
+    const command = request.restore_staging orelse return error.InvalidRestoreStagingCommand;
+    if (command != .install_generation_admissions) return error.InvalidRestoreStagingCommand;
+    const install = command.install_generation_admissions;
+    try install.validate();
+    if (request.restore_staging_scope) |scope| if (!std.mem.eql(u8, &scope, &install.scope)) return error.RestoreStagingScopeChanged;
+    const expected: db_types.BatchRequest = .{
+        .restore_staging = command,
+        .restore_staging_scope = request.restore_staging_scope,
+        .restore_staging_plan_id = request.restore_staging_plan_id,
+        .sync_level = request.sync_level,
+    };
+    if (!std.mem.eql(u8, &try canonicalRequestHash(request), &try canonicalRequestHash(expected))) return error.InvalidRestoreStagingCommand;
 }
 
 pub fn encodeRestoreGenerationAdmissionMutationRequestAlloc(
@@ -1791,6 +1918,8 @@ test "storage.hot_standby ordered artifact inventory standby transport marker ca
 
 fn validateOrdinaryRaftPayload(payload: BatchMutationPayload) !void {
     const entry = payload.ordinary_raft_entry orelse return error.InvalidBatchRequest;
+    if (payload.request.relational_topology) |command| if (command.replicated_parent_loss)
+        try @import("relational/integrity/topology_contract.zig").validateReplicatedParentLossBatch(payload.request);
     if ((payload.schema_version != 15 and payload.schema_version != 19 and payload.schema_version != 23 and payload.schema_version != 25 and
         payload.schema_version != ordered_restore_artifact_page_version and payload.schema_version != ordered_restore_query_lineage_version) or entry.term == 0 or entry.index == 0 or
         payload.native_topology_position != null or payload.artifact_publication_raft_entry != null or payload.artifact_publication_transport_raft_entry != null or payload.merge_proof_adoption_raft_entry != null or payload.artifact_catalog_raft_entry != null or
@@ -1845,15 +1974,19 @@ pub fn decodeBatchMutationRequest(
 // a separate result for each validation branch can exhaust the standby stack
 // before the JSON parser has finished decoding even a small merge page.
 fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView, parsed: *std.json.Parsed(BatchMutationPayload)) !void {
+    if (parsed.value.schema_version == native_restore_generation_version)
+        return validateNativeRestoreAdmission(&parsed.value);
     try unwrapClientReceipt(&parsed.value);
     const outer_version = parsed.value.schema_version;
     const reader: ?u32 = switch (outer_version) {
-        model_rotation_reader, ordered_repair_reader, statement_audience_page_reader => outer_version,
+        model_rotation_reader, ordered_repair_reader, statement_audience_page_reader, replicated_parent_loss_reader => outer_version,
         else => null,
     };
     if (reader != artifactReader(parsed.value.request))
         return error.UnsupportedBatchMutationPayloadVersion;
     try unwrapArtifactReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
+    if (reader == replicated_parent_loss_reader and parsed.value.schema_version != 15)
+        return error.UnsupportedBatchMutationPayloadVersion;
     if (parsed.value.schema_version == dag_receipt_release_journal_version or parsed.value.dag_receipt_release != null) {
         if (parsed.value.schema_version != dag_receipt_release_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
         const strict = record_reader.parseFromSlice(DagReceiptReleaseEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
@@ -2133,6 +2266,7 @@ pub fn decodeRestoreFinishForReplay(
         request: struct {
             graph_endpoint_cleanup: bool = false,
             transaction: ?struct {} = null,
+            relational_topology: ?struct { replicated_parent_loss: bool = false } = null,
             dag_source_fence: ?struct {} = null,
             artifact_publication: ?struct {} = null,
             artifact_publication_transport: ?struct { standby_journal: bool = false, graph_journal: bool = false } = null,
@@ -2155,10 +2289,14 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try record_reader.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    if (parsed.value.schema_version == replicated_parent_loss_reader or
+        (if (parsed.value.request.relational_topology) |command| command.replicated_parent_loss else false))
+        return validateReplayControl(alloc, record);
     // The full decoder has already authorized the original apply. Preserve
     // the projection for duplicate publications, including large assets.
     try unwrapClientReceipt(&parsed.value);
     try unwrapArtifactReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
+    if (parsed.value.schema_version == native_restore_generation_version) return validateReplayControl(alloc, record);
     if (parsed.value.schema_version == dag_receipt_release_journal_version or parsed.value.dag_receipt_release != null or
         parsed.value.schema_version == dag_authority_terminal_journal_version or parsed.value.dag_authority_terminal != null or
         parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null or

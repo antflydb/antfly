@@ -269,8 +269,25 @@ test "restore materialization resumes a remote archive and rejects changed bytes
 
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/good", .{tmp.sub_path});
     defer alloc.free(root);
-    for ([_]usize{ budget, body.len }) |durable| {
-        try std.testing.expect(!try stepPortableWithBudget(alloc, io, &location, source, scope, range, root, null, .none, budget));
+    // This deadline has no transport probe. Even if the object store already
+    // fetched the second range, it must not reach the durable consumer.
+    {
+        const Deadline = struct {
+            fn check(ptr: *const anyopaque) anyerror!void {
+                const file: *const spool_mod.Spool = @ptrCast(@alignCast(ptr));
+                if ((try file.file.stat(file.io)).size != 0) return error.DeadlineExceeded;
+            }
+        };
+        try fs.createDirPathPortable(io, root);
+        var partial = try spool_mod.Spool.open(alloc, io, root, body.len, null);
+        defer partial.deinit();
+        try std.testing.expectError(error.DeadlineExceeded, stepPortableDownload(alloc, io, &location, source, scope, root, &partial, .{ .ptr = &partial, .check_fn = Deadline.check }, budget));
+        try std.testing.expectEqual(@as(u64, range_bytes), (try partial.file.stat(io)).size);
+    }
+    // Reopen the cursor and finish the original budget with just its suffix.
+    for ([_]usize{ budget, body.len }, 0..) |durable, index| {
+        const remaining: usize = if (index == 0) budget - range_bytes else budget;
+        try std.testing.expect(!try stepPortableWithBudget(alloc, io, &location, source, scope, range, root, null, .none, remaining));
         const copied = try tmp.dir.readFileAlloc(io, "good/source.afb", alloc, .unlimited);
         defer alloc.free(copied);
         try std.testing.expectEqualSlices(u8, body[0..durable], copied);
@@ -596,6 +613,14 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
             checkpoint = try parseTransferCheckpoint(alloc, bytes[0 .. bytes.len - 32]);
         }
         if (!std.mem.eql(u8, &checkpoint.scope, &scope_digest) or checkpoint.file > loaded.value().artifacts.len) return error.InvalidRestoreSourceCheckpoint;
+    } else if (protect_primary) {
+        // Commit the discard of any untrusted plaintext prefix before recording
+        // an empty protected cursor. The first part may durably accept ranges
+        // and then stop before stepPart returns. A retry must preserve its
+        // authenticated progress instead of deleting the whole decoder tree.
+        try fs.syncDirPortable(io, root);
+        try cancellation.check();
+        try save(alloc, io, checkpoint_path, checkpoint, cipher.?);
     }
     _ = try checkpoint.hash();
     if (checkpoint.file == loaded.value().artifacts.len and checkpoint.offset != 0) return error.InvalidRestoreSourceCheckpoint;
@@ -630,7 +655,10 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
             const progress = try vector_spool.stepPart(alloc, io, location, source.snapshot_path, tree, artifact, scope, &vector_cipher.?, cancellation, plan.remaining);
             plan.remaining -= progress.bytes_read;
             if (progress.status == .pending) {
-                try save(alloc, io, checkpoint_path, checkpoint, cipher);
+                // A pending part advances only its own range cursor. Save the
+                // outer cursor if we skipped files or have no durable one yet.
+                if (checkpoint.file != first_file or (encoded == null and !protect_primary))
+                    try save(alloc, io, checkpoint_path, checkpoint, cipher);
                 return null;
             }
             checkpoint.file += 1;

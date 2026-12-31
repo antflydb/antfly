@@ -22,6 +22,17 @@ import check_lake_execution_cache as cache
 
 
 class LakeCacheBuilds(unittest.TestCase):
+    def test_memory_overrides_reach_the_recorded_cache_command(self):
+        overrides = "antfly-runtime-api_kernel=11GiB,antfly-storage-engine=11GiB"
+        argv = ["--report", "cache.json", "--no-local-inference"]
+        args = cache.parse_args([*argv, "--memory-overrides", overrides])
+        with patch.object(cache.subprocess, "check_output", return_value="fixture"):
+            command = cache.initial_report(args)["command"]
+        flag = f"-Dmemory-overrides={overrides}"
+        self.assertGreater(command.index(flag), command.index("--"))
+        command.remove(flag)
+        self.assertEqual(command, cache.build_command(cache.parse_args(argv)))
+
     def test_no_local_inference_preserves_both_stripped_owners(self):
         argv = ["--report", "cache.json", "--timeout", "45"]
         enabled = cache.parse_args(argv)

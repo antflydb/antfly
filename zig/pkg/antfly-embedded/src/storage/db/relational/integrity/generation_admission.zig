@@ -318,8 +318,8 @@ pub fn activateTransition(alloc: std.mem.Allocator, txn: anytype, transition: Tr
     try txn.put(&key, encoded);
 }
 
-/// Only the native owner acting on a committed private-child loss may
-/// retire an already active scope. The child was never publicly writable.
+/// Only the owner acting on a committed private-child loss may retire
+/// an already active scope. The child was never publicly writable.
 /// Generic aborts still cannot reverse activation.
 pub fn retireLostInitialParent(alloc: std.mem.Allocator, txn: anytype, fence: @import("topology_contract.zig").Fence, transitions: []const Transition) !void {
     if (fence.role != .child_generation_parent) return error.InvalidGenerationAdmission;
@@ -350,6 +350,8 @@ fn retireLostInitialChild(alloc: std.mem.Allocator, txn: anytype, transition: Tr
     if (transition.expected_generation != null or transition.next_generation == null) return error.GenerationAdmissionChanged;
     if (try @import("../../empty_generation_handoff.zig").active(txn)) return error.IntegrityTopologyChanged;
     var before = (try load(txn, transition.child_table_name, transition.constraint_name)) orelse return;
+    if (before.phase == .staged and before.staged_child_table_id != transition.child_table_id)
+        return error.GenerationAdmissionChanged;
     if (before.phase == .staged or before.active_generation == null) return cancelTransition(alloc, txn, transition);
     if (before.child_table_id != transition.child_table_id or
         !std.mem.eql(u8, &before.plan_id, &transition.plan_id) or
@@ -754,6 +756,9 @@ test "parent generation publication stages then activates exact successor and re
     var scope = (try load(&txn, create.child_table_name, create.constraint_name)).?;
     try std.testing.expectEqual(Phase.staged, scope.phase);
     try std.testing.expect(scope.active_generation == null);
+    var wrong_child = create;
+    wrong_child.child_table_id += 1;
+    try std.testing.expectError(error.GenerationAdmissionChanged, retireLostInitialChild(alloc, &txn, wrong_child));
     try activateTransition(alloc, &txn, create);
     try activateTransition(alloc, &txn, create);
     scope = (try load(&txn, create.child_table_name, create.constraint_name)).?;

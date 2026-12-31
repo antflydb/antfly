@@ -127,6 +127,8 @@ def load(item):
         "node-2-learner-" + "cd" * 32 + ".snapshot",
         "node-1-quepaxa-epoch-8/" + SNAPSHOT_NAME,
         "node-2/wal/directory.key",
+        "archive",
+        "current/quepaxa-voter-snapshot.partial",
         "current/quepaxa-wal-" + "aa" * 16 + "/" + SNAPSHOT_NAME,
         "current/quepaxa-wal-" + "bb" * 16 + "/wal/directory.key",
     ],
@@ -172,16 +174,34 @@ def test_restart_pins_quepaxa_group_transfers(compacted, tmp_path, name, compact
     voter = selector.parent if compacted_wal else group / "node-1"
     (voter / "quepaxa-results.v2").write_bytes(b"advancing cursor")
     (voter / "quepaxa-wal-operator-file").touch()
+    (voter / "quepaxa-voter-snapshot.partial.progress").write_bytes(bytes(120))
     assert current_generations(pins)
-    extra = (
-        voter / name.removeprefix("current/")
-        if name.startswith("current/")
-        else group / name
-    )
+    if name == "archive":
+        # Publication of the first archive and reclamation two epochs
+        # later can both leave packages outside the group directory.
+        _, catalog, _, _, epoch, _ = item["owner"].split("/")
+        history = base / "quepaxa-history-archives" / catalog
+        if compacted_wal:
+            extra = (
+                history
+                / f".reclaimed-42-{int(epoch) - 2}"
+                / "quepaxa-handoff-archive.v1"
+            )
+        else:
+            extra = history / ".pending-42-1" / "quepaxa-handoff-archive.v1.partial"
+    elif name.startswith("current/"):
+        extra = voter / name.removeprefix("current/")
+    else:
+        extra = group / name
     extra.parent.mkdir(parents=True, exist_ok=True)
     extra.write_bytes(b"transfer")
     assert not current_generations(pins)
-    with pytest.raises(ValueError, match="unlisted.*QuePaxa restart"):
+    failure = (
+        "unexpected restart selector or snapshot"
+        if name == "current/quepaxa-voter-snapshot.partial"
+        else "unlisted.*QuePaxa restart"
+    )
+    with pytest.raises(ValueError, match=failure):
         files.check("cluster", ["1"], index)
 
 
@@ -225,6 +245,13 @@ def test_restart_index_includes_selected_snapshot(compacted, retained, inherited
                 package_sha256=item["quepaxa_package_sha256"],
             )
         ]
+
+
+def test_quepaxa_sibling_claim_cannot_appear_on_a_copy(compacted):
+    item, _, _, _ = compacted
+    item["quepaxa_siblings_sha256"] = "ad" * 32
+    with pytest.raises(ValueError, match="sibling evidence"):
+        load(item)
 
 
 def test_compacted_dependencies(compacted):
@@ -510,7 +537,13 @@ def test_successor_base_without_local_selector(compacted, tmp_path, fault):
 
 
 @pytest.mark.parametrize(
-    "extra", [SELECTOR_NAME, SNAPSHOT_NAME, "quepaxa-snapshot-download.v1.partial"]
+    "extra",
+    [
+        SELECTOR_NAME,
+        SNAPSHOT_NAME,
+        "quepaxa-snapshot-download.v1.partial",
+        "quepaxa-voter-snapshot.partial",
+    ],
 )
 def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
     from verify_retained_backup_keys import (
@@ -524,6 +557,223 @@ def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
         {root: directory_envelope_members(root)}, [], [], root
     )
     assert report[0]["reason"] == "incomplete_quepaxa_inventory"
+
+
+def test_detached_selected_generation_needs_transfer_root(compacted, tmp_path):
+    from recovery.envelope_rotation import require_voter_roots
+
+    item, _, _, _ = compacted
+    item["path"] = item["path"].replace("group-42/", "retained/")
+    # A retained voter can keep its native generation and lose the group
+    # prefix. Its selector and in-flight transfers remain above that generation.
+    copies = load(item)
+    selected = (tmp_path / item["path"]).parents[1]
+    with pytest.raises(ValueError, match="covering directory root"):
+        require_voter_roots(copies, tmp_path, [selected])
+    require_voter_roots(copies, tmp_path, [selected.parent])
+
+
+@pytest.mark.parametrize("kind", ["catalog", "agent", "detached"])
+def test_quepaxa_wal_walk_covers_pending_voter_transfer(tmp_path, kind):
+    from recovery.envelope_rotation import require_voter_roots
+    from recovery.quepaxa import catalog_targets
+    from recovery.snapshots import check_mounts
+    from verify_retained_backup_keys import (
+        directory_envelope_members,
+        reconcile_directory_envelopes,
+    )
+
+    base = tmp_path.resolve()
+    disk = base / "retained"
+    if kind == "detached":
+        disk /= "node-1"
+        owner = f"quepaxa-wal/{'61' * 32}/7/17/1/1"
+    else:
+        group = 42 if kind == "agent" else None
+        owner = catalog_targets(1, "61" * 32, agent_group=group)[0].owner
+    wal = disk / "wal"
+    wal.mkdir(parents=True)
+    envelope = wal / "directory.key"
+    envelope.write_bytes(b"wal envelope")
+    item = dict(
+        ref="wal",
+        format="directory_key",
+        path=str(envelope.relative_to(base)),
+        sha256=digest(envelope.read_bytes()),
+        owner=owner,
+    )
+    audit = dict(ref=item["ref"], status="verified_other_key")
+
+    def walk(root):
+        scans = {root: directory_envelope_members(root)}
+        require_voter_roots([item], base, scans)
+        return reconcile_directory_envelopes(scans, [item], [audit], base)[0]
+
+    # The progress record holds no wrapped key. A partial image can carry
+    # its own key even before the voter has selected a generation.
+    (disk / "quepaxa-voter-snapshot.partial.progress").write_bytes(bytes(120))
+    assert walk(disk)["status"] == "verified"
+    paths = SnapshotPaths()
+    paths.register(base, item, audit)
+    policy = dict(directory_envelope_roots=[str(disk)], repository_roots=[])
+    owners = check_mounts([("disk", policy, paths.paths)], {"disk"})
+    args = (owners, {"disk"}, paths.envelopes)
+    verify_mounted_files(*args, inventory=paths)
+    (disk / "quepaxa-voter-snapshot.partial").write_bytes(b"transfer")
+    assert walk(disk)["reason"] == "incomplete_quepaxa_inventory"
+    with pytest.raises(ValueError, match="unlisted mounted QuePaxa"):
+        verify_mounted_files(*args, inventory=paths)
+    with pytest.raises(ValueError, match="covering directory root"):
+        walk(wal)
+
+
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        "node-1-quepaxa-epoch-6/" + SNAPSHOT_NAME,
+        "node-1-quepaxa-epoch-7/quepaxa-voter-snapshot.partial",
+        "node-1-quepaxa-epoch-8/" + SNAPSHOT_NAME,
+        "node-1-learner.partial",
+    ],
+)
+def test_voter_walk_covers_overlapping_quepaxa_epochs(compacted, tmp_path, transfer):
+    from recovery import quepaxa_siblings
+    from recovery.envelope_rotation import require_voter_roots
+    from verify_retained_backup_keys import (
+        directory_envelope_members,
+        reconcile_directory_envelopes,
+    )
+
+    item, audit, selector, _ = compacted
+    base = tmp_path.resolve()
+    group = selector.parent.parent
+    prior = group / "node-1-quepaxa-epoch-6"
+    wal = prior / "wal"
+    wal.mkdir(parents=True)
+    envelope = wal / "directory.key"
+    envelope.write_bytes(b"previous WAL")
+    old = dict(
+        ref="old",
+        format="directory_key",
+        path=str(envelope.relative_to(base)),
+        sha256=digest(envelope.read_bytes()),
+        owner=item["owner"].replace("/42/7/1", "/42/6/1"),
+    )
+    copies = [old, item]
+    # A WAL walk misses inherited packages. A selected-generation walk
+    # also misses the voter-level selector and pending transfers.
+    for copy, root in (
+        (old, wal),
+        (item, (base / item["path"]).parents[1]),
+        (dict(old, owner="opaque"), wal),
+    ):
+        with pytest.raises(ValueError, match="covering directory root"):
+            require_voter_roots([copy], base, [root])
+    require_voter_roots(copies, base, [prior, selector.parent])
+
+    receipts = [dict(ref="old", status="verified_other_key"), audit]
+    roots = [prior, selector.parent]
+
+    def walk(roots, pins=None, copies=copies, receipts=receipts):
+        scans = {path: directory_envelope_members(path) for path in roots}
+        require_voter_roots(copies, base, scans)
+        if pins is None:
+            pins = quepaxa_siblings.capture(base, copies, scans)
+        return reconcile_directory_envelopes(
+            scans, copies, receipts, base, siblings=pins
+        )
+
+    assert walk([group])[0]["status"] == "verified"
+    # The predecessor is still present and must have its own envelope receipt.
+    assert walk(roots[1:], copies=[item], receipts=[audit])[0]["status"] == "unverified"
+    pins = quepaxa_siblings.capture(base, copies, roots)
+    narrow = walk(roots, pins)
+    assert all(row["status"] == "verified" for row in narrow)
+    assert narrow[0]["quepaxa_siblings_sha256"] == narrow[1]["quepaxa_siblings_sha256"]
+    incoming = group / transfer
+    incoming.parent.mkdir(exist_ok=True)
+    incoming.write_bytes(b"unverified transfer")
+    assert walk([group])[0]["reason"] == "incomplete_quepaxa_inventory"
+    assert any(row["status"] == "unverified" for row in walk(roots, pins))
+    assert any(row["status"] == "unverified" for row in walk(roots))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "node-1-learner.partial",
+        "node-1-learner-" + "ad" * 32 + ".snapshot",
+        "node-1-quepaxa-epoch-2/" + SNAPSHOT_NAME,
+        "node-1-quepaxa-epoch-2/quepaxa-wal-" + "02" * 16 + "/wal/directory.key",
+    ],
+)
+def test_mounted_voter_tracks_sibling_transfer_after_scan(tmp_path, name):
+    from recovery.snapshots import MountedGenerations
+
+    group = tmp_path.resolve() / "group-42"
+    voter = group / "node-1"
+    key = voter / "wal/directory.key"
+    key.parent.mkdir(parents=True)
+    key.write_bytes(b"verified")
+    # A sibling table has its own scope. Reclaimed epoch markers have no key.
+    (group / "table-db").mkdir()
+    (group / "table-db/directory.key").write_bytes(b"separate")
+    other = group / "node-1-quepaxa-epoch-2"
+    other.mkdir()
+    (other / "quepaxa-applied.v1").touch()
+    args = ({voter: "restored"}, {"restored"}, {key: digest(key.read_bytes())})
+    pins = MountedGenerations()
+    verify_mounted_files(*args, generations=pins)
+    pins.check()
+    incoming = group / name
+    incoming.parent.mkdir(parents=True, exist_ok=True)
+    incoming.write_bytes(b"unlisted")
+    with pytest.raises(ValueError, match="changed"):
+        pins.check()
+    with pytest.raises(ValueError, match="unlisted QuePaxa"):
+        verify_mounted_files(*args)
+
+
+@pytest.mark.parametrize("location", ["voter", "generation", "group", "archive"])
+def test_interrupted_mounted_transfer_rechecked_on_coarse_filesystem(
+    compacted, tmp_path, monkeypatch, location
+):
+    from recovery import snapshots
+
+    item, audit, selector, image = compacted
+    disk = tmp_path.resolve()
+    voter = selector.parent
+    archive = disk / "quepaxa-history-archives" / ("ce" * 32) / ".pending-42-6"
+    incoming = {
+        "voter": voter / "quepaxa-voter-snapshot.partial",
+        "generation": image.parent / (SNAPSHOT_NAME + ".partial"),
+        "group": voter.parent / "node-2-learner.partial",
+        "archive": archive / "quepaxa-handoff-archive.v1.partial",
+    }[location]
+    incoming.parent.mkdir(parents=True, exist_ok=True)
+    inventory = SnapshotPaths()
+    inventory.register(disk, item, audit)
+    root = voter if location in ("voter", "generation") else disk
+    args = ({root: "restored"}, {"restored"}, inventory.envelopes)
+    pins = snapshots.MountedGenerations()
+    verify_mounted_files(*args, inventory=inventory, generations=pins)
+    pins.check()
+
+    # Model creation in the same clock tick without a directory size change.
+    original = snapshots.file_generation
+    parent = pins.observed[incoming.parent]
+
+    def coarse(info):
+        observed = original(info)
+        return parent if parent[:2] == observed[:2] else observed
+
+    monkeypatch.setattr(snapshots, "file_generation", coarse)
+    monkeypatch.setattr("recovery.generations.file_generation", coarse)
+    incoming.write_bytes(b"interrupted image")
+    with pytest.raises(ValueError, match="mounted snapshot changed"):
+        pins.check()
+    with pytest.raises(ValueError, match="unlisted mounted QuePaxa"):
+        verify_mounted_files(*args, inventory=inventory)
 
 
 @pytest.mark.parametrize("magic", [b"QWG1", b"QWG2", b"QWG3"])

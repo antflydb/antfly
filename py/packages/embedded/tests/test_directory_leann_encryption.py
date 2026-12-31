@@ -19,7 +19,7 @@ import secrets
 import struct
 
 import pytest
-from test_file_encryption import write_ring
+from test_file_encryption import DirectoryOptions, write_ring
 
 import antfly_embedded as af
 
@@ -40,10 +40,11 @@ def test_directory_leann_store_restore_and_cold_search(
 ):
     marker = "predicate-" + secrets.token_hex(24)
     archive = tmp_path / "backup.afe"
+    image = None
     archive_ring = write_ring(tmp_path / "archive.json")
 
     def mount(owner, protected):
-        opts = {"storage": af.Storage.DIRECTORY, "profile": profile}
+        opts: DirectoryOptions = {"storage": af.Storage.DIRECTORY, "profile": profile}
         if protected:
             opts.update(directory_owner=owner, directory_keyring=write_ring(tmp_path / f"{owner}.json"))
         return opts
@@ -109,6 +110,7 @@ def test_directory_leann_store_restore_and_cold_search(
             archive.unlink()
             archive_ring.unlink()
         else:
+            assert image is not None
             db.import_backup(image)
             del image
     if source_protected:

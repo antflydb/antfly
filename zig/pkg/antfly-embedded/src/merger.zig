@@ -20,6 +20,7 @@
 //! section bytes copied verbatim, only renumbering doc IDs in bitmaps.
 
 const std = @import("std");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const stable_sort = @import("common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const index_mod = @import("index.zig");
@@ -180,6 +181,7 @@ pub const SegmentInfo = struct {
 };
 
 pub const MergeOutputOptions = struct {
+    cancellation: CancellationToken = .none,
     source_map: ?*segment_mod.MergeSourceMap = null,
     // A policy threshold, not an allocation length. Keep the policy's width:
     // the default 5 GiB policy must also work with small inputs on wasm32.
@@ -281,6 +283,7 @@ pub fn mergeSegmentsBounded(
         segments[0] = try segment_mod.mergeSegmentInputsWithOptions(alloc, inputs, .{
             .index_sort = effective_index_sort,
             .source_map = options.source_map,
+            .cancellation = options.cancellation,
         });
         errdefer alloc.free(segments[0]);
         if (options.source_map) |map| try map.finishOutput(live_docs);
@@ -312,10 +315,11 @@ pub fn mergeSegmentsBounded(
                 try segment_mod.mergeSegmentInputsWithOptions(alloc, inputs, .{
                     .index_sort = effective_index_sort,
                     .source_map = options.source_map,
+                    .cancellation = options.cancellation,
                     .initial_output_bytes = fullMergeReservation(inputs, total_input_bytes),
                 })
             else
-                try mergeLiveDocWindow(alloc, inputs, window_start, window_end, effective_index_sort, options.source_map);
+                try mergeLiveDocWindow(alloc, inputs, window_start, window_end, effective_index_sort, options);
             if (candidate.len <= target_bytes or window_len == 1) break candidate;
             alloc.free(candidate);
             window_len = @max(@as(u32, 1), window_len / 2);
@@ -431,7 +435,7 @@ fn mergeLiveDocWindow(
     window_start: u32,
     window_end: u32,
     index_sort: []const segment_mod.SegmentIndexSortField,
-    source_map: ?*segment_mod.MergeSourceMap,
+    options: MergeOutputOptions,
 ) ![]u8 {
     const window_inputs = try alloc.alloc(segment_mod.MergeInput, inputs.len);
     defer alloc.free(window_inputs);
@@ -467,7 +471,8 @@ fn mergeLiveDocWindow(
 
     return try segment_mod.mergeSegmentInputsWithOptions(alloc, window_inputs, .{
         .index_sort = index_sort,
-        .source_map = source_map,
+        .source_map = options.source_map,
+        .cancellation = options.cancellation,
     });
 }
 
@@ -650,6 +655,21 @@ test "bounded merge splits output and preserves live documents" {
 
     var source_map = try segment_mod.MergeSourceMap.init(alloc, &.{ 1, 1, 1 });
     defer source_map.deinit();
+    // Cancel after one output has already been staged. The caller still
+    // owns the map, but the merge must free every unpublished window.
+    const StopAfterWindow = struct {
+        fn canceled(raw: *const anyopaque) bool {
+            const map: *const segment_mod.MergeSourceMap = @ptrCast(@alignCast(raw));
+            return map.output_ends.items.len != 0;
+        }
+    };
+    try std.testing.expectError(error.Canceled, mergeSegmentsBounded(alloc, writer.snapshot(), &.{ 0, 1, 2 }, .{
+        .target_segment_bytes = 1,
+        .source_map = &source_map,
+        .cancellation = .{ .ptr = &source_map, .is_cancelled_fn = StopAfterWindow.canceled },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), source_map.output_ends.items.len);
+    source_map.reset();
     const merged = try mergeSegmentsBounded(alloc, writer.snapshot(), &.{ 0, 1, 2 }, .{ .target_segment_bytes = 1, .source_map = &source_map });
     defer freeMergedSegments(alloc, merged);
 

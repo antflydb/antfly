@@ -22,13 +22,17 @@ subprocess and verifying stdout JSON and exit codes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -425,8 +429,52 @@ def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
         assert "succeeded" not in result.stdout
 
 
-@pytest.mark.parametrize("wait", ["expired", "sleep", "late-response"])
-def test_restore_cli_reconciles_admitted_job_after_wait_timeout(wait):
+@pytest.fixture
+def restore_wait_server(cli_reply_server):
+    return cli_reply_server
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["default", "namespace"])
+def test_managed_lookup_cli_routes_public_filter_once(cli_reply_server, scoped):
+    server = cli_reply_server
+    scope = ["--database", "clinic", "--namespace", "care"] if scoped else []
+    fields = "visits,patient.*,-patient.ward"
+    predicate = json.dumps(
+        {"conjuncts": [{"term": {"visits": 7}}, {"term": {"ward": "A+B & C/50% #1"}}]}
+    )
+    args = [*scope, "--table", "docs", "--key", "a", "--decrypt", "--fields", fields]
+    doc = {"visits": 7, "patient": {"diagnosis": "stable"}}
+    route = "/db/v1" + ("/databases/clinic/namespaces/care" if scoped else "")
+    for options in ([], ["--filter-query", predicate]):
+        server.replies.append((200, doc))
+        result = server.invoke(*args, *options, command="lookup")
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == doc
+        (method, path, _) = server.calls.pop()
+        uri = urlsplit(path)
+        assert method == "GET"
+        assert uri.path == route + "/tables/docs/documents/a"
+        query = {"fields": [fields], "decrypt": ["true"]}
+        if options:
+            query["filter_query"] = [predicate]
+        assert parse_qs(uri.query, keep_blank_values=True, strict_parsing=True) == query
+    for invalid in (
+        [],
+        [""],
+        ["{}"],
+        ['{"term":{"visits":7,"visits":6}}'],
+        ['{"term":{"visits":7.1}}'],
+        [predicate, "--filter-query", predicate],
+        [predicate.ljust(2049)],
+    ):
+        result = server.invoke(*args, "--filter-query", *invalid, command="lookup")
+        assert result.returncode != 0
+        assert "--filter-query" in result.stderr
+        assert not server.calls
+
+
+@pytest.fixture
+def cli_reply_server():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     job_id = "9007199254740993"
     request_key = "encrypted-drill-1"
@@ -445,11 +493,17 @@ def test_restore_cli_reconciles_admitted_job_after_wait_timeout(wait):
         "updated_at_ms": 1,
     }
     calls = []
+    replies = []
+    admissions = []
+    submissions = []
     late_response = threading.Event()
     exceeded_request_budget = threading.Event()
+    delay = False
 
     class Handler(BaseHTTPRequestHandler):
         def send_job(self, status, response=None):
+            if callable(response):
+                response = response()
             body = json.dumps(response if response is not None else job).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -458,13 +512,23 @@ def test_restore_cli_reconciles_admitted_job_after_wait_timeout(wait):
             self.wfile.write(body)
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            submissions.append(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.command, self.path, self.headers.get("Idempotency-Key")))
-            self.send_job(202)
+            if admissions:
+                self.send_job(*admissions.pop(0))
+            else:
+                self.send_job(202)
 
         def do_GET(self):
             calls.append((self.command, self.path, None))
-            if wait == "late-response" and len(calls) == 2:
+            if replies:
+                status, body = replies.pop(0)
+                if status is None:
+                    self.close_connection = True
+                    return
+                self.send_job(status, body)
+                return
+            if delay and len(calls) == 2:
                 # Hold a successful terminal response until after the CLI
                 # has returned. The HTTP request must use the poll budget.
                 if not late_response.wait(6):
@@ -481,14 +545,16 @@ def test_restore_cli_reconciles_admitted_job_after_wait_timeout(wait):
         worker.start()
         url = f"http://127.0.0.1:{server.server_address[1]}"
 
-        def restore(*args):
+        def invoke(*args, late=False, agent=False, command="restore"):
+            nonlocal delay
+            delay = late
             return subprocess.run(
                 [
                     binary,
-                    "--no-agent",
+                    "--agent" if agent else "--no-agent",
                     "--output",
                     "json",
-                    "restore",
+                    command,
                     "--url",
                     url,
                     *args,
@@ -500,54 +566,455 @@ def test_restore_cli_reconciles_admitted_job_after_wait_timeout(wait):
             )
 
         try:
-            submission = restore(
-                "--backup-id",
-                "retained-copy",
-                "--connection",
-                "recovery",
-                "--location",
-                "file:///backups",
-                "--idempotency-key",
-                request_key,
-                "--wait-timeout",
-                "0" if wait == "expired" else "1",
+            yield SimpleNamespace(
+                binary=binary,
+                url=url,
+                invoke=invoke,
+                restore=invoke,
+                job=job,
+                calls=calls,
+                replies=replies,
+                admissions=admissions,
+                submissions=submissions,
+                late_response=late_response,
+                exceeded_request_budget=exceeded_request_budget,
             )
-            late_response.set()
-            assert not exceeded_request_budget.is_set()
-            assert submission.returncode != 0
-            assert "RestoreWaitTimeout" in submission.stderr
-            assert parse_json(submission.stdout)["job_id"] == job_id
-            assert parse_json(submission.stdout)["idempotency_key"] == request_key
-            assert parse_json(submission.stdout)["phase"] == "running"
-            lookup = ("GET", f"/db/v1/restore/jobs/{job_id}", None)
-            expected = [("POST", "/db/v1/restore", request_key)]
-            if wait != "expired":
-                expected.append(lookup)
-            assert calls == expected
-
-            expired = restore("--job-id", job_id, "--wait-timeout", "0")
-            assert expired.returncode != 0
-            assert "RestoreWaitTimeout" in expired.stderr
-            assert calls == expected
-
-            invalid = restore("--job-id", job_id, "--backup-id", "another-copy")
-            assert invalid.returncode != 0
-            assert "cannot be combined" in invalid.stderr
-
-            job.update(
-                phase="succeeded", published_table_count=1, completed_table_count=1
-            )
-            resumed = restore("--job-id", job_id, "--wait")
-            assert resumed.returncode == 0, resumed.stderr
-            result = parse_json(resumed.stdout)
-            assert result["phase"] == "succeeded"
-            assert result["completed_table_count"] == 1
-            assert result["job_id"] == job_id
-            assert calls == [*expected, lookup]
         finally:
             late_response.set()
             server.shutdown()
             worker.join(timeout=5)
+
+
+@pytest.mark.parametrize("wait", ["expired", "sleep", "late-response"])
+def test_restore_cli_reconciles_admitted_job_after_wait_timeout(
+    wait, restore_wait_server
+):
+    server = restore_wait_server
+    restore, job, calls = server.restore, server.job, server.calls
+    job_id = job["job_id"]
+    request_key = job["idempotency_key"]
+    submission = restore(
+        "--backup-id",
+        "retained-copy",
+        "--connection",
+        "recovery",
+        "--location",
+        "file:///backups",
+        "--idempotency-key",
+        request_key,
+        "--wait-timeout",
+        "0" if wait == "expired" else "1",
+        late=wait == "late-response",
+    )
+    server.late_response.set()
+    assert not server.exceeded_request_budget.is_set()
+    assert submission.returncode != 0
+    assert "RestoreWaitTimeout" in submission.stderr
+    assert parse_json(submission.stdout)["job_id"] == job_id
+    assert parse_json(submission.stdout)["idempotency_key"] == request_key
+    assert parse_json(submission.stdout)["phase"] == "running"
+    lookup = ("GET", f"/db/v1/restore/jobs/{job_id}", None)
+    expected = [("POST", "/db/v1/restore", request_key)]
+    if wait != "expired":
+        expected.append(lookup)
+    assert calls == expected
+
+    expired = restore("--job-id", job_id, "--wait-timeout", "0")
+    assert expired.returncode != 0
+    assert "RestoreWaitTimeout" in expired.stderr
+    assert calls == expected
+
+    invalid = restore("--job-id", job_id, "--backup-id", "another-copy")
+    assert invalid.returncode != 0
+    assert "cannot be combined" in invalid.stderr
+
+    job.update(phase="succeeded", published_table_count=1, completed_table_count=1)
+    resumed = restore("--job-id", job_id, "--wait")
+    assert resumed.returncode == 0, resumed.stderr
+    result = parse_json(resumed.stdout)
+    assert result["phase"] == "succeeded"
+    assert result["completed_table_count"] == 1
+    assert result["job_id"] == job_id
+    assert calls == [*expected, lookup]
+
+
+@pytest.mark.parametrize(
+    "case", ["resume", "changed", "reused", "single", "deadline", "missing", "denied"]
+)
+def test_restore_cli_detached_wait_keeps_one_job_through_handoff(
+    case, restore_wait_server
+):
+    server = restore_wait_server
+    restore, job, calls, replies = (
+        server.restore,
+        server.job,
+        server.calls,
+        server.replies,
+    )
+    lookup = ("GET", f"/db/v1/restore/jobs/{job['job_id']}", None)
+    unavailable = (503, {"error": "leader unavailable"})
+    missing = (404, {"error": "not visible"})
+    args = ["--job-id", job["job_id"]]
+    if case == "single":
+        replies.append(unavailable)
+    elif case == "denied":
+        replies.append((403, {"error": "permission denied"}))
+        args.append("--wait")
+    elif case == "deadline":
+        replies.append(missing)
+        args.extend(["--wait-timeout", "1"])
+    elif case == "missing":
+        # The sixth consecutive ambiguous response exhausts the grace polls.
+        replies.extend([missing] * 6)
+        args.append("--wait")
+    else:
+        completed = dict(
+            job,
+            attempt_id=2,
+            phase="succeeded",
+            completed_table_count=1,
+            updated_at_ms=3,
+        )
+        if case == "changed":
+            completed["backup_id"] = "different-copy"
+        elif case == "reused":
+            # The same idempotency key can yield the same ID after retention.
+            completed["created_at_ms"] = 2
+        if case == "resume":
+            replies.extend([unavailable, missing])
+        replies.extend([(200, job), (200, completed)])
+        args.append("--wait")
+    expected = [lookup] * len(replies)
+    result = restore(*args)
+    assert calls == expected, result.stderr
+    assert not replies
+    if case == "resume":
+        assert result.returncode == 0, result.stderr
+        result_job = parse_json(result.stdout)
+        for key in ("job_id", "attempt_id", "phase", "backup_id", "idempotency_key"):
+            assert result_job[key] == completed[key]
+    else:
+        assert result.returncode != 0
+        if case == "deadline":
+            assert "RestoreWaitTimeout" in result.stderr
+        elif case in ("changed", "reused"):
+            assert "InvalidRestoreResponse" in result.stderr
+            receipt = parse_json(result.stdout)
+            assert receipt["backup_id"] == job["backup_id"]
+            assert receipt["created_at_ms"] == job["created_at_ms"]
+        else:
+            assert "RestoreWaitTimeout" not in result.stderr
+
+
+@pytest.mark.parametrize("scope", ["table", "cluster"])
+@pytest.mark.parametrize("case", ["different", "missing", "null"])
+def test_restore_cli_requires_requested_admission_key(scope, case, restore_wait_server):
+    server = restore_wait_server
+    server.job["scope"] = scope
+    if case == "missing":
+        del server.job["idempotency_key"]
+    else:
+        server.job["idempotency_key"] = "different" if case == "different" else None
+    table_args = []
+    endpoint = "/db/v1/restore"
+    if scope == "table":
+        server.job["table_name"] = "docs"
+        table_args = ["--table", "docs"]
+        endpoint = "/db/v1/tables/docs/restore"
+    result = server.restore(
+        *table_args,
+        "--backup-id",
+        server.job["backup_id"],
+        "--connection",
+        "recovery",
+        "--location",
+        "file:///backups",
+        "--idempotency-key",
+        "original-submission",
+    )
+    assert result.returncode != 0
+    # The OpenAPI decoder rejects an explicit null before admission checks.
+    error = "InvalidApiResponse" if case == "null" else "InvalidRestoreResponse"
+    assert error in result.stderr
+    assert not result.stdout
+    assert server.calls == [("POST", endpoint, "original-submission")]
+
+
+def test_restore_cli_binds_admission_to_requested_table(restore_wait_server):
+    server = restore_wait_server
+    server.job.update(scope="table", table_name="other", phase="succeeded")
+    result = server.restore(
+        "--table",
+        "docs",
+        "--backup-id",
+        server.job["backup_id"],
+        "--connection",
+        "recovery",
+        "--location",
+        "file:///backups",
+        "--wait",
+    )
+    assert result.returncode != 0
+    assert "InvalidRestoreResponse" in result.stderr
+    assert server.calls == [("POST", "/db/v1/tables/docs/restore", None)]
+
+
+@pytest.mark.parametrize(
+    "step,phase",
+    [
+        ("admission", "failed"),
+        ("admission", "cancelled"),
+        ("poll", "failed"),
+        ("poll", "cancelled"),
+        ("disconnect", "running"),
+    ],
+)
+def test_restore_cli_reconciles_delivery_failure(step, phase, restore_wait_server):
+    server = restore_wait_server
+    job = server.job
+    key = job["idempotency_key"]
+    terminal = dict(job, phase=phase, updated_at_ms=2)
+    expected = [("POST", "/db/v1/restore", key)]
+    args = []
+    if step == "admission":
+        server.admissions.append((202, terminal))
+    else:
+        server.replies.append((None, None) if step == "disconnect" else (200, terminal))
+        args.append("--wait")
+        expected.append(("GET", f"/db/v1/restore/jobs/{job['job_id']}", None))
+    result = server.restore(
+        "--backup-id",
+        job["backup_id"],
+        "--connection",
+        "recovery",
+        "--location",
+        "file:///backups",
+        "--idempotency-key",
+        key,
+        *args,
+    )
+    assert result.returncode != 0
+    assert server.calls == expected
+    receipt = parse_json(result.stdout)
+    assert receipt["job_id"] == job["job_id"]
+    assert receipt["idempotency_key"] == key
+    assert receipt["phase"] == phase
+    assert receipt["updated_at_ms"] == (1 if step == "disconnect" else 2)
+    if step != "disconnect":
+        assert f"RestoreJob{phase.title()}" in result.stderr
+
+
+@pytest.mark.parametrize("case", ["invalid-id", "bad-phase", "unexpected-status"])
+def test_restore_cli_rejects_malformed_job(case, restore_wait_server):
+    server = restore_wait_server
+    job = server.job
+    if case == "invalid-id":
+        server.admissions.append((202, dict(job, job_id="01")))
+        result = server.restore(
+            "--backup-id",
+            job["backup_id"],
+            "--connection",
+            "recovery",
+            "--location",
+            "file:///backups",
+        )
+        assert server.calls == [("POST", "/db/v1/restore", None)]
+    else:
+        server.replies.append(
+            (200, dict(job, phase="unknown")) if case == "bad-phase" else (202, job)
+        )
+        result = server.restore("--job-id", job["job_id"], "--wait")
+        assert server.calls == [("GET", f"/db/v1/restore/jobs/{job['job_id']}", None)]
+    assert result.returncode != 0
+    assert not result.stdout
+    assert "InvalidRestoreResponse" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "case", ["cluster", "table", "backup", "denied", "invalid-job", "invalid-artifact"]
+)
+def test_cli_preserves_unconfirmed_receipts(case, restore_wait_server):
+    server = restore_wait_server
+    backup_id = server.job["backup_id"]
+    secret = "https://example.invalid/archive?signature=private-token"
+    args = [
+        "--backup-id",
+        backup_id,
+        "--connection",
+        "recovery",
+        "--location",
+        "file:///backups",
+    ]
+    if case != "cluster":
+        args.extend(["--table", "docs"])
+    if case in ("backup", "invalid-artifact"):
+        command = "backup"
+        endpoint = "/db/v1/tables/docs/backup"
+        key = None
+        status = 409
+        expected = {
+            "code": "backup_outcome_ambiguous",
+            "backup_id": backup_id,
+            "retryable": False,
+        }
+        if case == "backup":
+            expected["artifact_backup_id"] = "retained-copy.123"
+        response = dict(expected)
+        if case == "invalid-artifact":
+            response["artifact_backup_id"] = secret
+    else:
+        command = "restore"
+        endpoint = (
+            "/db/v1/restore" if case == "cluster" else "/db/v1/tables/docs/restore"
+        )
+        key = server.job["idempotency_key"]
+        args.extend(["--idempotency-key", key, "--wait"])
+        status = 403 if case == "denied" else 503
+        response = {
+            "admission_outcome": "unknown",
+            "job_id": secret if case == "invalid-job" else server.job["job_id"],
+            "idempotency_key": key,
+        }
+        expected = (
+            response if case in ("table", "cluster") else {"idempotency_key": key}
+        )
+    server.admissions.append((status, dict(response, error=secret, message=secret)))
+    result = server.restore(*args, agent=True, command=command)
+    assert server.calls == [("POST", endpoint, key)], result.stderr
+    assert result.returncode != 0
+    assert not result.stdout
+    assert "private-token" not in result.stderr
+    report = json.loads(result.stderr)
+    assert report["agent_contract"] == 1
+    error = report["error"]
+    assert error["http_status"] == status
+    assert error["execution"] == "unconfirmed"
+    assert error["diagnostic"] == expected
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "timeout",
+        "changed",
+        "handoff",
+        "no-wait",
+        "terminal",
+        "missing-pin",
+        "changed-pin",
+        "pending",
+        "incomplete",
+    ],
+)
+def test_restore_cli_tracks_encrypted_lite_promotion(
+    mode, restore_wait_server, tmp_path
+):
+    server = restore_wait_server
+    job = server.job
+    job.update(scope="table", table_name="docs")
+    command = [server.binary, "lite"]
+    keyring = tmp_path / "file-keys.json"
+    keyring.write_text(
+        json.dumps(
+            {"active": "disk", "keys": [{"id": "disk", "key": secrets.token_hex(32)}]}
+        )
+    )
+    keyring.chmod(0o600)
+    command += ["--file-keyring", str(keyring)]
+    source = str(tmp_path / "promote.aflite")
+    created = subprocess.run(
+        [*command, "init", source, "--cipher", "aes256-gcm"],
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert created.returncode == 0, created.stderr
+    target = tmp_path / "promotion"
+    target.mkdir(mode=0o700)
+    args = [
+        "promote",
+        source,
+        "--table",
+        "docs",
+        "--target",
+        server.url,
+        "--connection",
+        "reader",
+        "--location",
+        target.as_uri(),
+        "--backup-id",
+        job["backup_id"],
+        "--idempotency-key",
+        job["idempotency_key"],
+    ]
+
+    def staged_pin():
+        manifest = target / f"{job['backup_id']}-metadata.json"
+        return hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+    # Compute the expected pin from the staged bytes, independently of the
+    # request. Staging happens inside the command before the first POST.
+    def admission():
+        if mode == "missing-pin":
+            return job
+        return dict(job, table_manifest_sha256=staged_pin())
+
+    server.admissions.append((202, admission))
+    expected = [("POST", "/db/v1/tables/docs/restore", job["idempotency_key"])]
+    if mode == "timeout":
+        args.extend(["--wait-timeout", "0"])
+    elif mode in {"no-wait", "missing-pin"}:
+        args.append("--no-wait")
+    elif mode in {"terminal", "incomplete"}:
+        job.update(
+            phase="succeeded",
+            published_table_count=1,
+            completed_table_count=int(mode != "incomplete"),
+        )
+    else:
+        attempt = dict(
+            job,
+            attempt_id=2,
+            phase="succeeded",
+            published_table_count=1,
+            completed_table_count=1,
+        )
+        if mode == "changed":
+            attempt["idempotency_key"] = "other-admission"
+        if mode == "pending":
+            attempt["durability_pending_table_count"] = 1
+
+        def completion():
+            pin = "0" * 64 if mode == "changed-pin" else staged_pin()
+            return dict(attempt, table_manifest_sha256=pin)
+
+        server.replies.append((200, completion))
+        expected.append(("GET", f"/db/v1/restore/jobs/{job['job_id']}", None))
+
+    result = subprocess.run(
+        [*command, *args], text=True, capture_output=True, timeout=10
+    )
+    assert server.calls == expected, result.stderr
+    assert not server.replies and not server.admissions
+    assert json.loads(server.submissions[0])["table_manifest_sha256"] == staged_pin()
+    if mode in {"missing-pin", "incomplete"}:
+        assert result.returncode != 0
+        assert "InvalidRestoreResponse" in result.stderr
+        assert not result.stdout
+        return
+    if mode in {"changed", "changed-pin", "pending", "timeout"}:
+        assert result.returncode != 0
+        error = "RestoreWaitTimeout" if mode == "timeout" else "InvalidRestoreResponse"
+        assert error in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+    receipt = parse_json(result.stdout)
+    assert receipt["job_id"] == job["job_id"]
+    assert receipt["idempotency_key"] == job["idempotency_key"]
+    assert receipt["table_manifest_sha256"] == staged_pin()
+    assert receipt["phase"] == (
+        "succeeded" if mode in {"handoff", "terminal"} else "running"
+    )
 
 
 def assert_no_unexpected_semantic_warning(

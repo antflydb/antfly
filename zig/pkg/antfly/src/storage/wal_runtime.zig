@@ -92,6 +92,12 @@ pub const BatchAppendResult = native.BatchAppendResult;
 pub const CommitBackend = provider.CommitBackend;
 pub const StorageBackend = provider.StorageBackend;
 
+/// A single replica entry or folded checkpoint can span several MiB.
+/// Recompressing those blocks during a foreground LSM flush stalls votes
+/// and maintenance probes across replicas at once. Existing blocks still
+/// select their own codec when read.
+pub const replica_options: WalOptions = .{ .backend = .lsm, .disable_compression = true };
+
 pub fn appendAt(wal: *WAL, expected_lsn: u64, data: []const u8) !u64 {
     return wal.appendAt(expected_lsn, data);
 }

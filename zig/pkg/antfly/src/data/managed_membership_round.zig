@@ -22,7 +22,6 @@ const raft = @import("raft_engine").core;
 const Host = @import("../raft/host.zig").Host;
 const Wal = @import("../raft/storage/wal_replica_state.zig").WalReplicaState;
 const activation = @import("../raft/transport/managed_checkpoint_activation.zig");
-const signer = @import("../raft/transport/managed_checkpoint_signer.zig");
 const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
 const successor = @import("../metadata/managed_checkpoint_successor.zig");
 const Phase = @import("../metadata/managed_membership_intent.zig").Phase;
@@ -58,13 +57,7 @@ pub const Request = struct {
         if (!std.meta.eql(message, try voter.message(self.barrier))) return error.CheckpointActivationChanged;
         var identity = try keys.load(a, io, root);
         defer std.crypto.secureZero(u8, &identity.seed);
-        if (identity.root_incarnation != voter.physical_root or
-            !std.meta.eql(identity.public_key, voter.classical_key)) return error.StoreRootEnrollmentChanged;
-        const local: signer.Owner = .{ .incarnation = voter.physical_root, .classical_public_key = voter.classical_key };
-        return .{
-            .classical = try identity.sign(&message),
-            .pq = try local.sign(a, io, root, voter.pq_key_id, &message, .raft_checkpoint_policy_activation),
-        };
+        return activation.Approval.issue(a, io, root, voter, self.barrier, &identity);
     }
 };
 

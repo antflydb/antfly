@@ -42,8 +42,8 @@ pub const max_reply_reserve_ms: u32 = 100;
 pub const read_timeout_ms: u32 = 1000;
 
 /// A ticket lookup validates the catalog cut and crosses the cohort read
-/// barrier. Give its first voter both phases while preserving time for
-/// failover within the same three-second exchange.
+/// barrier. A fast follower refusal spends very little of this budget.
+/// Reserve one ordinary read for failover within the original exchange.
 pub const read_remaining_ms_header = "X-Antfly-Managed-Read-Remaining-Ms";
 pub const max_receipt_read_ms: u32 = exchange_timeout_ms - read_timeout_ms;
 
@@ -51,10 +51,15 @@ pub const ReadBudget = struct {
     voter_ms: u32,
     response_ms: u32,
 
-    pub fn init(remaining: u32, first_receipt: bool) !ReadBudget {
-        const response = @min(remaining, if (first_receipt) max_receipt_read_ms else read_timeout_ms + max_reply_reserve_ms);
+    pub fn init(remaining: u32, receipt: bool) !ReadBudget {
+        const ordinary = read_timeout_ms + max_reply_reserve_ms;
+        const limit = if (receipt)
+            std.math.clamp(remaining -| read_timeout_ms, ordinary, max_receipt_read_ms)
+        else
+            ordinary;
+        const response = @min(remaining, limit);
         const work = try voterBudget(response);
-        return .{ .voter_ms = if (first_receipt) work else @min(read_timeout_ms, work), .response_ms = response };
+        return .{ .voter_ms = if (limit > ordinary) work else @min(read_timeout_ms, work), .response_ms = response };
     }
 };
 
@@ -160,6 +165,9 @@ test "managed point write budget is shared from gateway through admission and qu
     try std.testing.expectEqual(later, split.observation.deadline_ns.?);
     try std.testing.expectEqual(exchange_timeout_ms, try writeIngressBudget(null));
     try std.testing.expectEqual(ReadBudget{ .voter_ms = 1900, .response_ms = 2000 }, try ReadBudget.init(3000, true));
+    try std.testing.expectEqual(ReadBudget{ .voter_ms = 1805, .response_ms = 1900 }, try ReadBudget.init(2900, true));
+    try std.testing.expectEqual(ReadBudget{ .voter_ms = 1000, .response_ms = 1100 }, try ReadBudget.init(2000, true));
+    try std.testing.expectEqual(ReadBudget{ .voter_ms = 950, .response_ms = 1000 }, try ReadBudget.init(1000, true));
     try std.testing.expectEqual(ReadBudget{ .voter_ms = 1000, .response_ms = 1100 }, try ReadBudget.init(3000, false));
     try std.testing.expectEqual(ReadBudget{ .voter_ms = 713, .response_ms = 750 }, try ReadBudget.init(750, true));
     try std.testing.expectError(error.DeadlineExceeded, ReadBudget.init(1, true));

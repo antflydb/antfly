@@ -33,6 +33,9 @@ pub const SourceTable = struct {
     catalog_binding: ?@import("antfly_local_sources").system_catalog_domain.Resource = null,
     existing_name: ?[]const u8 = null,
     destination_name: ?[]const u8 = null,
+    /// In-memory admission from the durable cluster request, never a
+    /// property of the backup or its destination spelling.
+    schema_only_overwrite: bool = false,
     /// Exact primary identities from the authenticated cohort, in manifest
     /// shard order. They are not inferred from potentially historical group IDs.
     repository_schema_digest: ?[32]u8 = null,
@@ -385,12 +388,18 @@ pub fn buildPlan(arena: std.mem.Allocator, id: staging.Id, cohort_digest: stagin
         } else if (source.native_descriptor != null) return error.InvalidRestoreStaging;
         if (manifest.content_policy == .schema_only) {
             if (manifest.format_version != 3 or manifest.persistence_kind != .unlogged or manifest.shards.len != 1 or source.namespaces.len != 0 or source.seals.len != 0 or source.repository_schema_digest != null) return error.InvalidRestoreStaging;
-            const descriptor = source.native_descriptor orelse return error.SqlRelationOwnerUnavailable;
-            try descriptor.validate();
-            if (descriptor.kind != .unlogged) return error.InvalidSqlRelationPersistence;
-            target.table.sql_persistence = descriptor;
-            target.table.desired_replica_count = 1;
-            target.table.min_ranges = 1;
+            if (existing) |before| {
+                if (!source.schema_only_overwrite or !std.mem.eql(u8, mode, "overwrite")) return error.TableAlreadyExists;
+                const binding = source.catalog_binding orelse return error.InvalidRestoreStaging;
+                const oid = source.destination_relation_oid orelse return error.InvalidRestoreStaging;
+                if (binding.kind != .table or binding.id != before.table_id or !std.mem.eql(u8, binding.storage_name, before.name) or
+                    oid == binding.effectiveLogicalRelationId()) return error.InvalidRestoreStaging;
+            }
+            // Keep the selected ready boot. Only the destination's actual
+            // predecessor advances the data generation, never an archived ID.
+            const descriptor = target.table.sql_persistence orelse return error.InvalidRestoreStaging;
+            if (descriptor.data_generation != 1) return error.InvalidRestoreStaging;
+            target.table.sql_persistence.?.data_generation = try staging.schemaOnlyDestinationGeneration(existing);
             target.empty_generation = true;
             const canonical = try std.json.Stringify.valueAlloc(arena, manifest.*, .{});
             var manifest_digest: [32]u8 = undefined;
@@ -766,7 +775,7 @@ fn sourceSchemaDigest(json: []const u8) [32]u8 {
     return digest;
 }
 
-test "UNLOGGED schema only restore uses a fresh native descriptor with no artifact source and keeps actual destination overwrite separate" {
+test "restore staging driver shares stable identities and existing destination modes for UNLOGGED schema only restore" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -788,16 +797,62 @@ test "UNLOGGED schema only restore uses a fresh native descriptor with no artifa
     try std.testing.expect(scope.native_empty_origin.? == .schema_only_snapshot);
     const old: metadata.TableRecord = .{ .table_id = 19, .name = "scratch", .schema_json = "{}", .indexes_json = "{\"links\":{\"type\":\"graph\",\"_index_incarnation\":17,\"edge_types\":[{\"name\":\"knows\"}]}}" };
     const old_ranges = [_]metadata.RangeRecord{.{ .table_id = 19, .group_id = 401, .range_id = 401, .start_key = "", .end_key = null }};
-    var replacement = (try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{old}, &old_ranges, "overwrite", .distributed)).plan.?;
+    var before: metadata.TableRecord = .{ .table_id = old.table_id, .name = old.name, .schema_json = "{}", .desired_replica_count = 1, .sql_persistence = descriptor };
+    before.sql_persistence.?.data_generation = 6;
+    before.sql_persistence.?.generation_instance = @splat(7);
+    source.catalog_binding.?.id = before.table_id;
+    source.catalog_binding.?.sql_relation_id = 21;
+    source.catalog_binding.?.sql_owner = .bootstrap;
+    source.destination_relation_oid = 22;
+    // The single-table adapter's internal mode is not a cluster grant.
+    try std.testing.expectError(error.TableAlreadyExists, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "overwrite", .distributed));
+    source.schema_only_overwrite = true;
+    try std.testing.expectError(error.TableAlreadyExists, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "fail_if_exists", .distributed));
+    const skipped = try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "skip_if_exists", .distributed);
+    try std.testing.expect(skipped.plan == null and skipped.skipped.len == 1);
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{old}, &old_ranges, "overwrite", .distributed));
+    var temporary = before;
+    temporary.sql_persistence.?.kind = .temporary;
+    temporary.sql_persistence.?.owner = .{ .connection_id = @splat(8), .wire_epoch = @splat(1), .execution_instance = @splat(9), .connection_generation = 1, .principal_digest = @splat(2) };
+    try temporary.sql_persistence.?.validate();
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{temporary}, &old_ranges, "overwrite", .distributed));
+    var exhausted = before;
+    exhausted.sql_persistence.?.data_generation = std.math.maxInt(u64);
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{source}, &.{exhausted}, &old_ranges, "overwrite", .distributed));
+    var stale = source;
+    stale.catalog_binding.?.id += 1;
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{stale}, &.{before}, &old_ranges, "overwrite", .distributed));
+    stale = source;
+    stale.destination_relation_oid = source.catalog_binding.?.sql_relation_id;
+    try std.testing.expectError(error.InvalidRestoreStaging, buildPlan(a, @splat(1), @splat(2), &.{stale}, &.{before}, &old_ranges, "overwrite", .distributed));
+    var replacement = (try buildPlan(a, @splat(1), @splat(2), &.{source}, &.{before}, &old_ranges, "overwrite", .distributed)).plan.?;
     var targets = try a.dupe(staging.Target, replacement.targets);
-    const actual_old = targets[0].replace.?;
     const fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence = .{ .transition_id = std.mem.readInt(u64, (@as([16]u8, @splat(1)))[0..8], .little), .attempt = std.mem.readInt(u64, (@as([16]u8, @splat(1)))[8..16], .little), .admission_epoch = 1, .owner_group_id = 401, .peer_group_id = 401, .role = .rewrite_source, .namespace = .{ .table_id = 19, .shard_id = 401, .range_id = 401 }, .catalog_digest = @splat(4) };
-    targets[0].replace = actual_old;
     targets[0].replace.?.fences = &.{fence};
     replacement.targets = targets;
     try replacement.validate(a);
     try std.testing.expectEqual(@as(u64, 9), targets[0].source_table_id);
     try std.testing.expectEqual(@as(u64, 19), targets[0].replace.?.table.table_id);
+    var expected = descriptor;
+    expected.data_generation = 7;
+    try std.testing.expect(expected.eql(targets[0].table.sql_persistence.?));
+    try std.testing.expectEqual(@as(u64, 22), targets[0].catalog_binding.?.effectiveLogicalRelationId());
+    try std.testing.expectEqualDeep(source.catalog_binding.?.sql_owner, targets[0].catalog_binding.?.sql_owner);
+    try std.testing.expect(!staging.preservesLogicalRelationId(replacement, targets[0]));
+    const command: staging.Command = .{ .id = replacement.id, .action = .reserve, .plan = replacement };
+    var submitted = try staging.parseSubmission(a, try std.json.Stringify.valueAlloc(a, command, .{}));
+    defer submitted.deinit();
+    targets[0].table.sql_persistence.?.data_generation = 1;
+    try std.testing.expectError(error.InvalidRestoreStaging, staging.parseSubmission(a, try std.json.Stringify.valueAlloc(a, command, .{})));
+
+    // Ordered decoding can still recover a pre-existing graph retirement
+    // fence, even though a new cross-kind overwrite is inadmissible.
+    targets[0].replace.?.table = old;
+    targets[0].graph_retirement_digest = try staging.graphRetirementDigest(a, old.table_id, targets[0].table.table_id, old.indexes_json);
+    const prior = try std.json.Stringify.valueAlloc(a, command, .{});
+    var decoded = try staging.parseCommand(a, prior);
+    defer decoded.deinit();
+    try std.testing.expectError(error.InvalidRestoreStaging, staging.parseSubmission(a, prior));
     try std.testing.expect((try staging.graphSealScopeForOldRange(a, replacement, try replacement.digest(a), targets[0], old_ranges[0])) != null);
     const replacement_scope = try staging.ownerScope(a, replacement, try replacement.digest(a), targets[0], targets[0].ranges[0]);
     try std.testing.expectEqual(@as(u64, 0), replacement_scope.source_namespace.table_id);

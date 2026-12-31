@@ -331,6 +331,10 @@ pub const HttpHandler = struct {
         const request_context = guard.context;
         try guard.context.ensureActive();
         const route = http_routes.match(req.method, req.path) orelse return try textResponse(self.alloc, 404, "not found");
+        if (req.query_admission) |scope| {
+            if (route != .table_query_request or !std.mem.eql(u8, route.table_query_request.table_name, scope.table))
+                return textResponse(self.alloc, 403, "query admission does not cover this route");
+        }
         const admission: ?*RequestAdmission = switch (http_routes.admissionClass(route)) {
             .none => null,
             .query => &self.query_admission,
@@ -386,7 +390,7 @@ pub const HttpHandler = struct {
             .publish_head => |value| try self.handlePublishHead(value.namespace, req.body),
             .query => |value| try self.handleQuery(value.namespace, req.cancellation),
             .table_query => |value| try self.handleTableQuery(value.table_name, req.cancellation),
-            .table_query_request => |value| try self.handleTableQueryRequest(value.table_name, req.body, request_context),
+            .table_query_request => |value| try self.handleTableQueryRequest(value.table_name, req.body, request_context, if (req.query_admission) |scope| scope.row_filter_json else null),
             .table_query_published => |value| try self.handleTableQueryPublished(value.table_name, req.cancellation),
             .table_query_latest => |value| try self.handleTableQueryLatest(value.table_name, req.cancellation),
             .query_search => |value| try self.handleQuerySearch(value.namespace, req.body, req.cancellation),
@@ -410,6 +414,16 @@ pub const HttpHandler = struct {
         // Batch responses carry durable WAL acceptance, including pending
         // publication. Never replace them with a pre-commit timeout response.
         if (route != .table_batch) try guard.context.ensureActive();
+        // Adapting a public result re-encodes it after the table API's own
+        // handoff. Check the original capability again at this outer handoff.
+        if (req.query_admission) |scope| {
+            if (!scope.authority.allows(scope.authority.ptr, scope.table)) {
+                const denied = try textResponse(self.alloc, 403, "query admission withdrawn");
+                response.deinit(self.alloc);
+                return denied;
+            }
+            try guard.context.ensureActive();
+        }
         query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .hosted, response.status, response.body);
         return response;
     }
@@ -1541,12 +1555,14 @@ pub const HttpHandler = struct {
         body: []const u8,
         cancellation: CancellationToken,
         diagnostics: ?*api_operation.RequestDiagnostics,
+        admission: ?*query_mod.SearchPlan.Admission,
     ) !SearchExecution {
         try cancellation.check();
         var session = try self.query.openHeadSessionWithCancellation(namespace, cancellation);
         errdefer session.deinit();
         var plan = try query_mod.parseSearchPlanAlloc(self.alloc, body, session.manifest.stats.published_search_sources);
         errdefer plan.deinit(self.alloc);
+        try plan.admit(admission);
         const requested_offset = plan.request.offset;
         const requested_limit = plan.request.limit;
         if (plan.request.count_only) {
@@ -1581,13 +1597,22 @@ pub const HttpHandler = struct {
         };
     }
 
-    fn executePublicTableQueryJsonAlloc(self: *HttpHandler, table_name: []const u8, body: []const u8, cancellation: CancellationToken, diagnostics: ?*api_operation.RequestDiagnostics) anyerror![]u8 {
+    fn executePublicTableQueryJsonAlloc(self: *HttpHandler, table_name: []const u8, body: []const u8, cancellation: CancellationToken, diagnostics: ?*api_operation.RequestDiagnostics, admission: ?*query_mod.SearchPlan.Admission) anyerror![]u8 {
         try cancellation.check();
         var raw_request = ant_json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch
             return error.InvalidQueryRequest;
         defer raw_request.deinit();
         if (raw_request.value != .object) return error.InvalidQueryRequest;
         try query_contract.validatePublicQueryEnvelopeValueAlloc(self.alloc, raw_request.value);
+        if (admission) |scope| {
+            // These routes can visit a different table, aggregate against
+            // unfiltered background rows, or follow edges before evaluating
+            // vertex permissions. Refuse them before contacting any owner.
+            for ([_][]const u8{ "foreign_sources", "join", "graph_queries", "graph_searches", "graph_metric", "graph_metric_rerank" }) |key| {
+                if (public_search_request.hasNonNullField(raw_request.value.object, key)) return error.RowPolicyUnsupported;
+            }
+            if (scope.rows != null and public_search_request.hasNonNullField(raw_request.value.object, "aggregations")) return error.RowPolicyUnsupported;
+        }
         // Published search does not expose the managed coordinator's named
         // relation windows. Refuse them before probing a foreign or native
         // source, since either branch could otherwise drop the lowered field.
@@ -1632,7 +1657,7 @@ pub const HttpHandler = struct {
             return try self.executeSupportedJoinedPublicTableQueryRequest(table_name, body, parsed_join.join, parsed_join.foreign_sources, cancellation, diagnostics);
         }
 
-        return try self.executePlainPublicTableQueryJsonValueAlloc(table_name, body, raw_request.value, cancellation, diagnostics);
+        return try self.executePlainPublicTableQueryJsonValueAlloc(table_name, body, raw_request.value, cancellation, diagnostics, admission);
     }
 
     fn executeForeignPublicTableQueryJsonValueAlloc(
@@ -1977,6 +2002,7 @@ pub const HttpHandler = struct {
             raw_request.value,
             cancellation,
             diagnostics,
+            null,
         );
     }
 
@@ -1987,6 +2013,7 @@ pub const HttpHandler = struct {
         raw_request: std.json.Value,
         cancellation: CancellationToken,
         diagnostics: ?*api_operation.RequestDiagnostics,
+        admission: ?*query_mod.SearchPlan.Admission,
     ) anyerror![]u8 {
         const started_ns = if (diagnostics) |value| value.query_started_ns orelse platform_time.monotonicNs() else platform_time.monotonicNs();
         try cancellation.check();
@@ -2018,8 +2045,11 @@ pub const HttpHandler = struct {
         };
         defer if (aggregations_json) |json| self.alloc.free(json);
 
-        var execution = self.executePublishedSearch(namespace, table_name, body, cancellation, diagnostics) catch |err| {
+        var execution = self.executePublishedSearch(namespace, table_name, body, cancellation, diagnostics, admission) catch |err| {
             switch (err) {
+                error.RowPolicyAuthenticationRequired,
+                error.RowPolicyUnsupported,
+                error.QueryCandidateBudgetExceeded,
                 error.QueryEmbeddingInputTooLarge,
                 error.QueryEmbeddingOverloaded,
                 error.EmbedRateLimited,
@@ -3146,7 +3176,7 @@ pub const HttpHandler = struct {
         return try self.encodeTableQuerySessionResponseJsonAlloc(table_name, &session, .published, &.{});
     }
 
-    fn handleTableQueryRequest(self: *HttpHandler, table_name: []const u8, body: []const u8, request: api_operation.RequestContext) !HttpResponse {
+    fn handleTableQueryRequest(self: *HttpHandler, table_name: []const u8, body: []const u8, request: api_operation.RequestContext, row_filter_json: ?[]const u8) !HttpResponse {
         try request.ensureActive();
         var diagnostics = api_operation.RequestDiagnostics{};
         var api = self.tableApiWithDiagnostics(request.cancellation, &diagnostics);
@@ -3156,7 +3186,7 @@ pub const HttpHandler = struct {
             self.alloc,
             table_name,
             body,
-            null,
+            row_filter_json,
             api,
         );
         defer resp.deinit(self.alloc);
@@ -3325,7 +3355,7 @@ pub const HttpHandler = struct {
             const search_body = try std.json.Stringify.valueAlloc(self.alloc, search_request, .{});
             defer self.alloc.free(search_body);
 
-            var execution = self.executePublishedSearch(namespace, table_name, search_body, cancellation, diagnostics) catch |err| switch (err) {
+            var execution = self.executePublishedSearch(namespace, table_name, search_body, cancellation, diagnostics, null) catch |err| switch (err) {
                 error.InvalidQueryRequest,
                 error.EmbeddingIndexNotFound,
                 error.InvalidEmbeddingDimensions,
@@ -4238,7 +4268,7 @@ pub const HttpHandler = struct {
         };
         defer if (aggregations_json) |json| self.alloc.free(json);
 
-        var execution = self.executePublishedSearch(namespace, null, body, cancellation, null) catch |err| {
+        var execution = self.executePublishedSearch(namespace, null, body, cancellation, null, null) catch |err| {
             switch (err) {
                 error.Timeout, error.DeadlineExceeded, error.Canceled, error.Cancelled => return (try queryOperationalFailureResponse(self.alloc, err)).?,
 
@@ -4336,7 +4366,7 @@ pub const HttpHandler = struct {
 
         const namespace = self.catalog.resolveTableNamespaceAlloc(table_name) catch return try textResponse(self.alloc, 404, "not found");
         defer self.alloc.free(namespace);
-        var execution = self.executePublishedSearch(namespace, table_name, body, cancellation, null) catch |err| switch (err) {
+        var execution = self.executePublishedSearch(namespace, table_name, body, cancellation, null, null) catch |err| switch (err) {
             error.Timeout, error.DeadlineExceeded, error.Canceled, error.Cancelled => return (try queryOperationalFailureResponse(self.alloc, err)).?,
 
             error.InvalidQueryRequest,
@@ -4470,7 +4500,14 @@ pub const HttpHandler = struct {
 
         const index_name = (plan.vectorSource() orelse return error.InvalidQueryRequest).index_name;
         const principal = if (diagnostics) |value| value.query_principal else null;
+        var source = internal_query_operations.QueryAdmission{
+            .release = if (plan.admission) |scope| scope.release() else null,
+            .deadline_ns = if (diagnostics) |value| value.query_deadline_ns else null,
+            .cancellation = cancellation,
+        };
+        try source.revalidate();
         const options: internal_query_operations.QueryEmbeddingOptions = .{
+            .admission = if (source.release != null) &source else null,
             .storage = self.embedding_cache,
             .retry_not_before_ns = if (diagnostics) |value| &value.query_embedding_retry_not_before_ns else null,
             .domain = if (principal != null) .principal else .anonymous,
@@ -4492,6 +4529,7 @@ pub const HttpHandler = struct {
             null;
         if (indexes_json) |indexes| {
             var runtime = try managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(self.alloc, indexes, .{
+                .admission_guard = if (options.admission) |grant| .{ .ptr = grant, .check = internal_query_operations.QueryAdmission.check } else null,
                 .io = self.io,
                 .remote_content = self.remote_content,
                 .provider_runtime = self.embedding_provider_runtime,
@@ -6594,17 +6632,36 @@ pub const HttpHandler = struct {
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteQueryError![]u8 {
         _ = alloc;
-        _ = row_filter_json;
         const self: *HttpHandler = @ptrCast(@alignCast(ptr));
         const context = request.platformDeadline() catch |err| return if (err == error.DeadlineExceeded) error.DeadlineExceeded else if (err == error.Canceled) error.Canceled else error.InternalFailure;
         const guard = http_types.RequestGuard{ .context = context };
+        const Admission = query_mod.SearchPlan.Admission;
+        var scope = Admission{ .table = table_name, .authority = context.table_read_authorization, .rows = null };
+        try scope.check();
+        var filter: ?Admission.Predicate = if (row_filter_json) |json|
+            Admission.Predicate.init(self.alloc, json) catch |err| switch (err) {
+                error.OutOfMemory => return error.InternalFailure,
+                else => return error.RowPolicyUnsupported,
+            }
+        else
+            null;
+        defer if (filter) |*predicate| predicate.deinit();
+        if (filter) |*predicate| scope.rows = predicate;
+        const admission = if (scope.authority != null or scope.rows != null) &scope else null;
         var local_diagnostics: api_operation.RequestDiagnostics = .{};
         const diagnostics = request.diagnostics orelse &local_diagnostics;
         diagnostics.query_started_ns = context.query_started_ns orelse platform_time.monotonicNs();
         diagnostics.request_id = context.request_id;
         diagnostics.query_deadline_ns = context.deadline_ns;
         diagnostics.query_principal = context.principal;
-        return self.executePublicTableQueryJsonAlloc(table_name, body, guard.token(), diagnostics) catch |err| switch (normalizePublicAggregationError(err)) {
+        const outcome = self.executePublicTableQueryJsonAlloc(table_name, body, guard.token(), diagnostics, admission);
+        scope.check() catch |denied| {
+            if (outcome) |bytes| self.alloc.free(bytes) else |_| {}
+            return denied;
+        };
+        return outcome catch |err| switch (normalizePublicAggregationError(err)) {
+            error.RowPolicyAuthenticationRequired => return error.RowPolicyAuthenticationRequired,
+            error.RowPolicyUnsupported => return error.RowPolicyUnsupported,
             error.ManifestReadLeaseContended, error.ManifestVersionRetired, error.StorageBusy => return error.StorageReadTemporarilyUnavailable,
             error.ManifestReadLeaseExpired, error.DeadlineExceeded => return error.DeadlineExceeded,
             error.InvalidQueryRequest => return error.InvalidQueryRequest,
@@ -12006,11 +12063,19 @@ test "serverless fallback semantic query reuses embeddings for the same principa
     const alloc = std.testing.allocator;
     const Provider = struct {
         calls: usize = 0,
+        revoke: bool = false,
+        denied: bool = false,
+
+        fn allows(raw: *const anyopaque, table: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return !self.denied and std.mem.eql(u8, table, "live-catalog");
+        }
 
         fn embedDense(raw: *anyopaque, a: Allocator, _: []const u8, texts: []const []const u8) ![][]f32 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqual(@as(usize, 1), texts.len);
             self.calls += 1;
+            if (self.revoke) self.denied = true;
             const rows = try a.alloc([]f32, 1);
             errdefer a.free(rows);
             rows[0] = try a.dupe(f32, &.{ 1, 0 });
@@ -12058,6 +12123,30 @@ test "serverless fallback semantic query reuses embeddings for the same principa
         try std.testing.expectEqualSlices(f32, &.{ 1, 0 }, plan.request.vector.?);
     }
     try std.testing.expectEqual(@as(usize, 2), provider.calls);
+
+    // The shared provider has no caller-specific policy. The plan lends it
+    // one for discovery, retries and publication, including cache hits.
+    var scope = query_mod.SearchPlan.Admission{ .table = "live-catalog", .authority = .{ .ptr = &provider, .allows = Provider.allows }, .rows = null };
+    for ([_]bool{ true, false }) |withdraw| {
+        provider.denied = false;
+        provider.revoke = withdraw;
+        var plan = try query_mod.parseSearchPlanAlloc(
+            alloc,
+            "{\"semantic_search\":\"guarded question\"}",
+            search_sources.publishedSearchSourcesForNames(name, search_sources.default_sparse_embedding_index_name),
+        );
+        defer plan.deinit(alloc);
+        try plan.admit(&scope);
+        const outcome = handler.resolveSemanticQueryRequest("live-catalog", "{}", &plan, .none, &diagnostics);
+        if (withdraw) {
+            try std.testing.expectError(error.RowPolicyAuthenticationRequired, outcome);
+            try std.testing.expect(plan.request.vector == null);
+        } else {
+            try outcome;
+            try std.testing.expectEqualSlices(f32, &.{ 1, 0 }, plan.request.vector.?);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), provider.calls);
 }
 
 test "serverless local table query routes a foreign right join before plain search" {
@@ -13940,6 +14029,86 @@ test "serverless http handler serves the table public lifecycle and consistency 
     try std.testing.expectEqual(@as(i64, 4), parsed_transformed_document.value.priority);
     try std.testing.expectEqual(@as(i64, 3), parsed_transformed_document.value.version);
     try std.testing.expectEqualStrings("updated", parsed_transformed_document.value.status);
+    try exercisePublishedRowAdmission(&handler);
+}
+
+fn exercisePublishedRowAdmission(handler: *HttpHandler) !void {
+    const t = std.testing;
+    const a = handler.alloc;
+    var seed = try handler.handle(.{ .method = .put, .path = "/tables/docs/ingest-batch", .body =
+        \\{"timestamp_ns":1000,"mutations":[
+        \\{"kind":"upsert","doc_id":"row-a","document":{"body":"quartz","tenant":"private","embedding":[1,0,0]}},
+        \\{"kind":"upsert","doc_id":"row-b","document":{"body":"quartz","tenant":"visible","embedding":[0.9,0.1,0]}},
+        \\{"kind":"upsert","doc_id":"row-c","document":{"body":"quartz","tenant":"visible","embedding":[0,1,0]}}]}
+    });
+    defer seed.deinit(a);
+    try t.expectEqual(@as(u16, 202), seed.status);
+    var publish = try handler.handle(.{ .method = .post, .path = "/internal/v1/tables/docs/build" });
+    defer publish.deinit(a);
+    try t.expectEqual(@as(u16, 202), publish.status);
+
+    const Grant = struct {
+        calls: usize = 0,
+        deny_at: ?usize = null,
+
+        fn allows(raw: *const anyopaque, table: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            return std.mem.eql(u8, table, "docs") and self.deny_at != self.calls;
+        }
+    };
+    var grant = Grant{};
+    var request = HttpRequest{
+        .method = .post,
+        .path = "/tables/docs/query",
+        .query_admission = .{
+            .table = "docs",
+            .authority = .{ .ptr = &grant, .allows = Grant.allows },
+            .row_filter_json = "{\"term\":{\"tenant\":\"visible\"}}",
+        },
+    };
+    const Case = struct { body: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .body = "{\"full_text_search\":{\"query\":\"body:quartz\"},\"limit\":1}", .expected = "row-b" },
+        .{ .body = "{\"full_text_search\":{\"query\":\"body:quartz\"},\"limit\":1,\"offset\":1}", .expected = "row-c" },
+        .{ .body = "{\"embeddings\":{\"semantic_idx\":[1,0,0]},\"indexes\":[\"semantic_idx\"],\"limit\":1}", .expected = "row-b" },
+    }) |case| {
+        request.body = case.body;
+        grant = .{};
+        var page = try handler.handle(request);
+        defer page.deinit(a);
+        try t.expectEqual(@as(u16, 200), page.status);
+        var parsed = try parseJsonTestBody(metadata_openapi.QueryResponses, a, page.body);
+        defer parsed.deinit();
+        const hits = parsed.value.responses.?[0].hits.?.hits.?;
+        try t.expectEqual(1, hits.len);
+        try t.expectEqualStrings(case.expected, hits[0]._id);
+        try t.expect(std.mem.indexOf(u8, page.body, "row-a") == null);
+
+        // Withdraw only at the final handoff after serialization.
+        try t.expect(grant.calls > 1);
+        grant = .{ .deny_at = grant.calls };
+        var rejected = try handler.handle(request);
+        defer rejected.deinit(a);
+        try t.expectEqual(@as(u16, 403), rejected.status);
+        try t.expect(std.mem.indexOf(u8, rejected.body, "row-") == null);
+    }
+    grant = .{};
+    request.body = "{\"full_text_search\":{\"query\":\"body:quartz\"},\"count\":true}";
+    var count = try handler.handle(request);
+    defer count.deinit(a);
+    try t.expectEqual(@as(u16, 200), count.status);
+    var parsed = try parseJsonTestBody(metadata_openapi.QueryResponses, a, count.body);
+    defer parsed.deinit();
+    try t.expectEqual(@as(u64, 2), parsed.value.responses.?[0].hits.?.total.?.value);
+    request.body = "{\"graph_queries\":{\"walk\":{\"index\":\"g\",\"traverse\":{\"start\":{\"keys\":[\"row-a\"]},\"max_depth\":1}}}}";
+    var unsupported = try handler.handle(request);
+    defer unsupported.deinit(a);
+    try t.expectEqual(@as(u16, 409), unsupported.status);
+    request.path = "/tables/docs/query/search";
+    var wrong_route = try handler.handle(request);
+    defer wrong_route.deinit(a);
+    try t.expectEqual(@as(u16, 403), wrong_route.status);
 }
 
 test "http handler accepts structured table updates for metadata-only republish planning" {

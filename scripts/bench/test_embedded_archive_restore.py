@@ -116,6 +116,7 @@ def test_publication_profile_splits_file_handoff_and_activation(monkeypatch, tmp
             lambda *args, **kw: subprocess.CompletedProcess([], 0, "{}", trace),
         )
         result = bench.profiled_restore(tmp_path)
+        assert result["worker_retry_warnings"] == 0
         assert result["publication_ns"] == elapsed
         assert result["publication_rss_change_bytes"] == 9
         assert result["publication_new_peak_bytes"] == 5
@@ -215,6 +216,9 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
                 | {
                     "verified_source_sha256": pins[-1],
                     "destination_denials": DESTINATION_DENIALS,
+                    "verified_table_rows": {"default": 4, "named": 4},
+                    "peak_before_restore_bytes": 1,
+                    "restore_new_peak_bytes": len(order) - 1,
                     "archive_bytes": 4,
                     "archive_restore_bytes_per_second": 4 / len(order),
                     "integrity_verified": True,
@@ -308,6 +312,8 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         str(p.resolve()) for p in (baseline, candidate, candidate, baseline)
     ]
     assert result["median"]["baseline"]["peak_rss_bytes"] == 2.5
+    assert result["median"]["baseline"]["restore_new_peak_bytes"] == 1.5
+    assert result["trials"]["baseline"][0]["restore_new_peak_bytes"] == 0
     assert result["fixture_sha256"] == hashlib.sha256(fixture.read_bytes()).hexdigest()
     assert result["archive_bytes"] == 4
     assert result["rows"] == 8 and result["raw_value_bytes_per_row"] == 4096
@@ -376,6 +382,125 @@ def test_seed_batches_bound_encoded_payload(size, indexed, count):
     entries = [(str(i), {}) for i in range(count + 1)]
     seed_table(Table(), entries, size, indexed=indexed)
     assert batches == [[str(i) for i in range(count)], [str(count)]]
+
+
+@pytest.mark.parametrize(
+    "graph, drift",
+    [
+        (False, None),
+        (True, None),
+        (False, "writer"),
+        (True, "exporter"),
+        (False, "library"),
+        (True, "source"),
+        (False, "source_key"),
+        (True, "archive_key"),
+    ],
+)
+def test_export_identifies_its_writer_and_separates_seed_work(
+    tmp_path, monkeypatch, capsys, graph, drift
+):
+    import hashlib
+    import json
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import embedded_archive_restore as bench
+
+    root = tmp_path / "prepare"
+    library, other = tmp_path / "library", tmp_path / "other"
+    library.write_bytes(b"library")
+    other.write_bytes(b"other")
+    loaded = SimpleNamespace(_name=other if drift == "writer" else library)
+    clock = 0
+
+    def tick(delta):
+        nonlocal clock
+        clock += delta
+
+    def backup(archive, *, keyring):
+        tick(2_000_000_000)
+        archive.write_bytes(b"export")
+
+    def create(source, **kw):
+        source.write_bytes(b"fixture")
+        return nullcontext(table)
+
+    table = SimpleNamespace(
+        add_index=lambda config: tick(800),
+        create_table=lambda *a: tick(600),
+        open_table=lambda name: nullcontext(table),
+        batch_json=lambda request: tick(100),
+        run_until_idle=lambda: tick(300),
+        backup_to_file=backup,
+    )
+    sdk = SimpleNamespace(
+        _ffi=SimpleNamespace(get_lib=lambda: loaded),
+        create=create,
+        open_readonly=lambda *a, **kw: nullcontext(table),
+    )
+    monkeypatch.setitem(sys.modules, "antfly_embedded", sdk)
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded._library",
+        SimpleNamespace(find_library=lambda: library),
+    )
+    monkeypatch.setattr(
+        bench,
+        "time",
+        SimpleNamespace(monotonic_ns=lambda: clock, monotonic=lambda: clock / 1e9),
+    )
+    monkeypatch.setattr(bench, "verify_graph", lambda *a: tick(200))
+    monkeypatch.setattr(bench, "document", lambda *a: tick(10))
+    monkeypatch.setattr(
+        bench,
+        "indexed_rows",
+        lambda n, *a, **kw: ((str(i), tick(10)) for i in range(n)),
+    )
+
+    def submit(fn, source, source_key, archive, archive_key, lib):
+        if drift == "exporter":
+            loaded._name = other
+        report = fn(source, source_key, archive, archive_key, lib)
+        paths = {
+            "library": lib,
+            "source": source,
+            "source_key": source_key,
+            "archive_key": archive_key,
+        }
+        if drift in paths:
+            target = paths[drift]
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+        return SimpleNamespace(result=lambda: report)
+
+    monkeypatch.setattr(
+        bench,
+        "ProcessPoolExecutor",
+        lambda **kw: nullcontext(SimpleNamespace(submit=submit)),
+    )
+    args = dict(encrypted_source=True, index_searches=2 if graph else 0, graph=graph)
+    if drift:
+        with pytest.raises(ValueError, match="pinned library|changed during"):
+            bench.prepare(root, 66, 8, **args)
+        assert not capsys.readouterr().out
+        return
+    bench.prepare(root, 66, 8, **args)
+    report = json.loads(capsys.readouterr().out)
+    assert report["library_sha256"] == hashlib.sha256(b"library").hexdigest()
+    assert (
+        report["fixture_sha256"]
+        == hashlib.sha256((root / "fixture.json").read_bytes()).hexdigest()
+    )
+    assert report["archive_sha256"] == hashlib.sha256(b"export").hexdigest()
+    assert report["seed_input_ns"] == 660
+    assert report["seed_batch_json_ns"] == (200 if graph else 400)
+    assert report["seed_run_until_idle_ns"] == (300 if graph else None)
+    assert report["export_rows_per_second"] == 33
+    assert report["raw_value_export_bytes_per_second"] == 264
+    assert report["archive_export_bytes_per_second"] == 3
+    assert "library_sha256" not in json.loads((root / "fixture.json").read_text())
 
 
 def test_distinct_searches_replay_without_materializing_all_probes():
@@ -673,6 +798,7 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
     import embedded_archive_restore as bench
 
     key = tmp_path / "recovery.json"
+    retry = "warning: derived worker retrying recoverable failure\n"
     calls = []
 
     def worker(command, *, env, timeout, **kwargs):
@@ -697,7 +823,7 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
                 command,
                 0,
                 json.dumps(dict(peak_rss_bytes=12, restored_generation=generation)),
-                profile(),
+                retry + profile(),
             )
         copy = Path(command[3])
         assert list(copy.parent.iterdir()) == [copy]
@@ -709,7 +835,7 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
             copy.write_bytes(b"encrypted")
             return subprocess.CompletedProcess(command, 0, "{}", "")
         return subprocess.CompletedProcess(
-            command, int(failure), json.dumps({"peak_rss_bytes": 21}), ""
+            command, int(failure), json.dumps({"peak_rss_bytes": 21}), retry * 2
         )
 
     monkeypatch.setattr(subprocess, "run", worker)
@@ -736,6 +862,9 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
         result = run()
         assert result["peak_rss_bytes"] == 12
         assert result["cold_reopen"]["peak_rss_bytes"] == 21
+        assert result["worker_retry_warnings"] == 3
+        assert result["cold_reopen"]["worker_retry_warnings"] == 2
+        assert not result["native_errors"]
     assert calls == (
         ["restore"]
         if failure in ("before", "duplicate_restore")
@@ -847,13 +976,103 @@ def test_invalid_allocator_sample(phase, mode):
         )
 
 
-def test_restore_counts_page_faults_and_cpu_through_close_only(tmp_path, monkeypatch):
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "fault", [None, "extra_table", "extra_row", "omitted", "repeat", "wrong_key"]
+)
+def test_verify_restored_checks_actual_table_and_key_inventory(
+    monkeypatch, indexed, fault
+):
+    import base64
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import embedded_archive_restore as bench
+
+    rows = 1025
+    info = dict(rows=rows, value_bytes=2, without_text=not indexed)
+    if indexed:
+        info["index_searches"] = 1
+    values = (
+        dict(bench.indexed_rows(rows, 2))
+        if indexed
+        else {str(i): bench.document(i, 2) for i in range(rows)}
+    )
+    keys = {"default": sorted(values)}
+    if not indexed:
+        keys = {
+            name: sorted(str(i) for i in range(parity, rows, 2))
+            for parity, name in enumerate(("default", "named"))
+        }
+    if fault == "extra_table":
+        keys["extra"] = []
+    if fault == "extra_row":
+        keys["default"].append("unexpected")
+    if fault == "omitted":
+        keys["default"].pop()
+    if fault == "wrong_key":
+        keys["default"][0] = "00" if indexed else "1"
+    pages = []
+
+    class Table:
+        def __init__(self, name):
+            self.name = name
+
+        def list_tables(self):
+            return list(keys)
+
+        def open_table(self, name):
+            return nullcontext(Table(name))
+
+        def scan(self, request):
+            assert request["include_documents"] is False
+            start = base64.b64decode(request["from_key_b64"]).decode()
+            limit = request["limit"]
+            assert 0 < limit <= 512
+            pages.append((self.name, start))
+            page = [key for key in keys[self.name] if key > start][:limit]
+            if start and fault == "repeat":
+                page = [start]
+            return {
+                "hashes": [
+                    {"id_b64": base64.b64encode(k.encode()).decode()} for k in page
+                ]
+            }
+
+        def lookup(self, key):
+            return values[key]
+
+        def check(self):
+            return {"valid": True}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded",
+        SimpleNamespace(open_readonly=lambda *a, **kw: nullcontext(Table("default"))),
+    )
+    monkeypatch.setattr(bench, "measure_index_reads", lambda *args: {})
+    monkeypatch.setattr(bench, "verify_index", lambda *args: 0)
+    if fault is not None:
+        with pytest.raises(ValueError, match="inventory"):
+            bench.verify_restored(None, None, info)
+        return
+    report = bench.verify_restored(None, None, info)
+    assert report["verified_table_rows"] == {
+        name: len(ids) for name, ids in keys.items()
+    }
+    assert any(start for _, start in pages)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_restore_counts_page_faults_and_cpu_through_close_only(
+    tmp_path, monkeypatch, replace
+):
     import sys
     from types import SimpleNamespace
 
     import embedded_archive_restore as bench
 
-    (tmp_path / "fixture.json").write_text("{}")
+    (tmp_path / "fixture.json").write_text('{"rows": 2, "value_bytes": 3}')
     (tmp_path / "backup.afe").write_bytes(b"fixture")
     usage = SimpleNamespace(ru_utime=100, ru_stime=200, ru_minflt=300, ru_majflt=400)
 
@@ -877,6 +1096,10 @@ def test_restore_counts_page_faults_and_cpu_through_close_only(tmp_path, monkeyp
     def verify(*args):
         usage.ru_minflt += 1000
         usage.ru_majflt += 1000
+        if replace:
+            replacement = tmp_path / "other.afe"
+            replacement.write_bytes(b"fixture")
+            replacement.replace(tmp_path / "backup.afe")
         return {}
 
     def denials(path, keyring):
@@ -887,11 +1110,30 @@ def test_restore_counts_page_faults_and_cpu_through_close_only(tmp_path, monkeyp
     monkeypatch.setitem(sys.modules, "antfly_embedded", SimpleNamespace(create=create))
     monkeypatch.setattr(bench, "verify_restored", verify)
     monkeypatch.setattr(bench, "verify_destination_keys", denials)
-    monkeypatch.setattr(bench, "peak_rss_bytes", lambda: 1)
+    monkeypatch.setattr(bench, "peak_rss_bytes", iter([100, 150, 190]).__next__)
+    monkeypatch.setattr(
+        bench,
+        "time",
+        SimpleNamespace(
+            monotonic=iter([10, 10.25, 11, 12]).__next__,
+            process_time=bench.time.process_time,
+        ),
+    )
     monkeypatch.setattr(
         bench.resource, "getrusage", lambda who: SimpleNamespace(**vars(usage))
     )
+    if replace:
+        with pytest.raises(ValueError, match="archive changed"):
+            bench.restore(tmp_path)
+        return
     result = bench.restore(tmp_path)
+    assert result["restore_rows_per_second"] == 1
+    assert result["raw_value_restore_bytes_per_second"] == 3
+    assert result["archive_restore_bytes_per_second"] == 3.5
+    assert result["peak_before_restore_bytes"] == 100
+    assert result["peak_through_import_bytes"] == 150
+    assert result["peak_rss_bytes"] == 190
+    assert result["restore_new_peak_bytes"] == 90
     assert result["destination_denials"] == DESTINATION_DENIALS
     assert result["restore_user_seconds"] == 2
     assert result["restore_system_seconds"] == 1
@@ -1248,6 +1490,8 @@ def test_mixed_measurement_requires_complete_independent_readers(cold, path, val
         ("restore_seconds", float("inf")),
         ("archive_restore_bytes_per_second", float("nan")),
         ("archive_restore_bytes_per_second", 4095),
+        ("restore_rows_per_second", True),
+        ("raw_value_restore_bytes_per_second", 4096),
         ("peak_through_import_bytes", 13),
         ("restore_phases", parse_profile(profile(peak=11))),
         ("peak_through_verification_bytes", None),
@@ -1429,9 +1673,12 @@ def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
             info,
             **mixed_reader(),
             destination_denials=DESTINATION_DENIALS,
+            verified_table_rows={"default": 33},
+            peak_before_restore_bytes=1,
+            restore_new_peak_bytes=19,
             archive_bytes=len("backup.afe"),
             archive_restore_bytes_per_second=len("backup.afe"),
-            cold_reopen=mixed_reader(),
+            cold_reopen=dict(mixed_reader(), verified_table_rows={"default": 33}),
         )
         report["peak_through_verification_bytes"] += 3 * value
         report["cold_reopen"].update(
@@ -1578,6 +1825,7 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
             "peak_rss_bytes": 128,
             "peak_through_verification_bytes": 128,
             "integrity_verified": True,
+            "verified_table_rows": {"default": 1, "named": 1},
         }
         if command[2] == "restore":
             assert command[command.index("--source-sha256") + 1] == digest
@@ -1590,6 +1838,8 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
                 value_bytes=4,
                 restore_seconds=0.5,
                 archive_restore_bytes_per_second=archive.stat().st_size / 0.5,
+                peak_before_restore_bytes=4,
+                restore_new_peak_bytes=124,
                 peak_through_import_bytes=64,
                 archive_bytes=archive.stat().st_size,
                 restored_generation=bench.file_generation(output.lstat()),
@@ -1613,6 +1863,10 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
     assert report["raw_value_restore_bytes_per_second"] == 16
     assert report["cold_peak_rss_bytes"] == 128
     assert report["archive_sha256"] == digest
+    assert (
+        report["fixture_sha256"]
+        == hashlib.sha256((tmp_path / "fixture.json").read_bytes()).hexdigest()
+    )
     assert report["library_sha256"] == hashlib.sha256(b"libantfly").hexdigest()
     assert report["archive_size_check"] == {
         "min_archive_bytes": len("backup.afe"),
@@ -1635,6 +1889,10 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
         "reopen",
         "denials_missing",
         "denials_changed",
+        "missing_table",
+        "wrong_reader_count",
+        "wrong_growth",
+        "wrong_order",
     ],
 )
 def test_profile_rejects_stale_or_incomplete_worker_results(
@@ -1649,11 +1907,23 @@ def test_profile_rejects_stale_or_incomplete_worker_results(
             replacement.replace(tmp_path / drift)
         report = {
             "peak_rss_bytes": 80,
+            "peak_before_restore_bytes": 55 if drift == "wrong_order" else 20,
+            "peak_through_import_bytes": 40,
+            "restore_new_peak_bytes": 81 if drift == "wrong_growth" else 60,
             "archive_bytes": len("backup.afe") + (drift == "archive_bytes"),
             "restored_file_bytes": 1,
             "integrity_verified": drift != "restore",
-            "cold_reopen": {"integrity_verified": drift != "reopen"},
+            "verified_table_rows": {"default": 1, "named": 1},
+            "cold_reopen": {
+                "integrity_verified": drift != "reopen",
+                "verified_table_rows": {
+                    "default": 1,
+                    "named": True if drift == "wrong_reader_count" else 1,
+                },
+            },
         }
+        if drift == "missing_table":
+            del report["verified_table_rows"]["named"]
         if drift != "denials_missing":
             report["destination_denials"] = DESTINATION_DENIALS.copy()
             if drift == "denials_changed":
@@ -1662,7 +1932,8 @@ def test_profile_rejects_stale_or_incomplete_worker_results(
 
     monkeypatch.setattr(bench, "profiled_restore", changed)
     with pytest.raises(
-        ValueError, match="changed|archive size|integrity|destination key denials"
+        ValueError,
+        match="changed|archive size|integrity|destination key denials|inventory|peak growth|high-water",
     ):
         bench.main()
 

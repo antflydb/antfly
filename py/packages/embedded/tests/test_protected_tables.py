@@ -21,15 +21,190 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
+from typing import TypedDict
+from unittest.mock import Mock
 
 import pytest
 
 import antfly_embedded as af
+from antfly_embedded import _database, _protected
+from antfly_embedded._protected import decode_protected_response
 from antfly_embedded._sql import SQLStateError
+
+
+class _MigrationRequest(TypedDict):
+    source: str
+    source_sha256: str
+    operator_secret: bytes
+
+
+class _RekeyPage(TypedDict):
+    operation_id: str
+    expected_file_id: str
+    file_key_id: str
+    field_key_id: str
+    max_rows: int
+
+
+class _RekeyRequest(_RekeyPage):
+    operator_secret: bytes
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_required_protected_response_distinguishes_absence_from_json_null(raw):
+    for missing in (None, b""):
+        with pytest.raises(RuntimeError, match="empty protected JSON response"):
+            decode_protected_response(missing, raw)
+    assert decode_protected_response(b"null", raw) == (b"null" if raw else None)
+
+
+@pytest.mark.parametrize("operation_id", [None, "aa" * 16])
+def test_finish_plaintext_requires_exact_verified_reservation(monkeypatch, operation_id):
+    job = dict(
+        table="reports",
+        state="verified",
+        operation_id=operation_id,
+        table_id=2,
+        rows=0,
+        file_id="bb" * 16,
+        stage_id="cc" * 16,
+        source_sha256="dd" * 32,
+        file_sha256="ee" * 32,
+    )
+    calls = []
+
+    def echo(db, operation, table, secret, schema, request, outputs):
+        assert operation == "protected_finish_plaintext" and table == b"reports" and outputs == 1
+        calls.append(json.loads(request))
+        return [request]
+
+    monkeypatch.setattr(_database, "protected_call", echo)
+    finish = partial(
+        af.Database.finish_plaintext_migration, Mock(spec=af.Database), "reports", {}, operator_secret=b"op"
+    )
+    expected = {k: v for k, v in job.items() if k not in {"table", "state"}}
+    assert finish(reservation=job, publish=False) == {**expected, "publish": False}
+    assert finish(reservation=job, publish=True, timeout_ms=1) == {**expected, "publish": True, "timeout_ms": 1}
+    for change in (
+        {"state": "copying"},
+        {"table": "other"},
+        {"rows": False},
+        {"rows": 2**64},
+        {"table_id": 0},
+        {"file_sha256": "ff" * 31},
+        {"source_sha256": "FF" * 32},
+        {"stage_id": ""},
+        {"operation_id": False},
+    ):
+        with pytest.raises(ValueError):
+            finish(reservation={**job, **change}, publish=True)
+    for key in job:
+        with pytest.raises(ValueError):
+            finish(reservation={k: v for k, v in job.items() if k != key}, publish=True)
+    with pytest.raises(TypeError):
+        finish(reservation=job, publish=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        finish(reservation=job, publish=True, timeout_ms=0)
+    assert len(calls) == 2
+
+
+@pytest.fixture
+def copy_requests(monkeypatch):
+    """Return the exact serialized window without loading the native library."""
+
+    def echo(db, operation, *inputs, outputs):
+        assert outputs == 1
+        assert operation in {"protected_stage_plaintext_page", "protected_rekey_field"}
+        return [inputs[-1]]
+
+    monkeypatch.setattr(_database, "protected_call", echo)
+    monkeypatch.setattr(_protected, "protected_call", echo)
+    db = Mock(spec=af.Database)
+    migrate = partial(
+        af.Database.migrate_plaintext_table,
+        db,
+        "reports",
+        {},
+        source="source.aflite",
+        source_sha256="ab" * 32,
+        operator_secret=b"operator",
+        stage_only=True,
+    )
+    rekey = partial(
+        af.Database.protected_table(db, "reports").rekey_field,
+        "ab" * 16,
+        "cd" * 16,
+        operator_secret=b"operator",
+        file_key_id="next",
+        field_key_id="next",
+    )
+    return migrate, rekey
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"timeout_ms": 1},
+        {"max_batch_bytes": 1},
+        {"timeout_ms": 2**32 - 1, "max_batch_bytes": 2**21},
+        {"timeout_ms": None, "max_batch_bytes": None},
+    ],
+)
+def test_copy_limits_are_optional_and_nested(copy_requests, options):
+    migrate, rekey = copy_requests
+    limits = {key: value for key, value in options.items() if value is not None}
+    page = migrate(max_rows=1, operation_id="ab" * 16, **options)
+    assert page == {
+        "operation_id": "ab" * 16,
+        "max_rows": 1,
+        "after_rows": 0,
+        **({"copy_limits": limits} if limits else {}),
+    }
+    request = rekey(stage_only=True, after_rows=0, **options)
+    assert "timeout_ms" not in request and "max_batch_bytes" not in request
+    assert request.get("copy_limits") == (limits or None)
+    assert ("copy_limits" in request) == bool(limits)
+
+
+@pytest.mark.parametrize("field", ["timeout_ms", "max_batch_bytes"])
+@pytest.mark.parametrize("value", [False, True, 0, -1, 0.5, "1", 2**32])
+def test_copy_limits_reject_invalid_values(copy_requests, field, value):
+    migrate, rekey = copy_requests
+    with pytest.raises(ValueError, match=field):
+        migrate(max_rows=1, operation_id="ab" * 16, **{field: value})
+    with pytest.raises(ValueError, match=field):
+        rekey(**{field: value})
+
+
+def test_copy_limits_require_bounded_migration_and_timeout_only_cancellation(copy_requests):
+    migrate, rekey = copy_requests
+    for limits in (dict(timeout_ms=1), dict(max_batch_bytes=1)):
+        with pytest.raises(ValueError, match="max_rows"):
+            migrate(**limits)
+        with pytest.raises(ValueError, match="max_rows"):
+            migrate(stage_only=False, **limits)
+    assert rekey(cancel=True, timeout_ms=1)["copy_limits"] == {"timeout_ms": 1}
+    for options in (
+        {"max_batch_bytes": 1},
+        {"max_batch_bytes": 1, "timeout_ms": 1},
+        {"stage_only": True, "timeout_ms": 1},
+    ):
+        with pytest.raises(ValueError):
+            rekey(cancel=True, **options)
+    with pytest.raises(ValueError, match="max_batch_bytes"):
+        migrate(max_rows=1, operation_id="ab" * 16, max_batch_bytes=2**21 + 1)
+    with pytest.raises(ValueError, match="max_batch_bytes"):
+        rekey(max_batch_bytes=2**21 + 1)
+    with pytest.raises(ValueError, match="max_rows"):
+        rekey(max_rows=True)
+    assert "copy_limits" not in rekey(cancel=True)
 
 
 def _policy_hex(value: str | list[int]) -> str:
@@ -54,7 +229,7 @@ def _proof(
     principal="test-user",
     sql_projection=None,
     document_projection=None,
-):
+) -> bytes:
     payload = {
         "principal": principal,
         "roles": ["$antfly.sql.role:" + role if relational else role for role in grants],
@@ -149,7 +324,7 @@ def test_resume_verified_field_migration(require_native, tmp_path, phase):
     with af.create(source, storage=af.Storage.LITE) as writer:
         writer.batch_json({"inserts": {"entry": row}})
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    request = _MigrationRequest(source=str(source), source_sha256=digest, operator_secret=secret)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         assert db.pending_plaintext_migrations(operator_secret=secret) == []
@@ -204,8 +379,9 @@ def test_resume_verified_field_migration(require_native, tmp_path, phase):
         db.configure_protected_tables(options, signing_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             db.create_table("reports", schema)
+        wrong_digest: _MigrationRequest = {**request, "source_sha256": "0" * 64}
         with pytest.raises(af.errors.AntflyError):
-            db.migrate_plaintext_table("reports", schema, **dict(request, source_sha256="0" * 64))
+            db.migrate_plaintext_table("reports", schema, **wrong_digest)
         for changed in (
             dict(grants, fields=list(reversed(grants["fields"]))),
             dict(grants, decrypt_roles=list(reversed(grants["decrypt_roles"]))),
@@ -236,7 +412,7 @@ def test_pending_migration_inventory_survives_independent_publication(require_na
     with af.create(source, storage=af.Storage.LITE) as writer:
         writer.batch_json({"inserts": {"entry": {"notes": "private-value"}}})
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    request = _MigrationRequest(source=str(source), source_sha256=digest, operator_secret=secret)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         first = db.migrate_plaintext_table("first", schema, stage_only=True, **request)
@@ -326,6 +502,7 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
         },
     )
     try:
+        assert child.stdin is not None
         child.stdin.write(json.dumps([str(path), str(source), digest, options, schema, secret.hex()]).encode())
         child.stdin.close()
         tables = path / "embedded" / "tables"
@@ -372,7 +549,7 @@ def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     _interrupt_copy(path, source, digest, options, schema, secret)
 
-    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    request = _MigrationRequest(source=str(source), source_sha256=digest, operator_secret=secret)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         (job,) = db.pending_plaintext_migrations(operator_secret=secret)
@@ -382,8 +559,9 @@ def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
         pending = db.protected_table("reports")
         assert pending.key_dependencies(operator_secret=secret)["file_id"] == job["file_id"]
         assert "reports" not in db.list_tables()
+        wrong_digest: _MigrationRequest = {**request, "source_sha256": "0" * 64}
         with pytest.raises(af.errors.AntflyError):
-            db.migrate_plaintext_table("reports", schema, **dict(request, source_sha256="0" * 64))
+            db.migrate_plaintext_table("reports", schema, **wrong_digest)
         offline = source.rename(tmp_path / "offline.aflite")
         with pytest.raises(af.errors.AntflyError):
             db.migrate_plaintext_table("reports", schema, **request)
@@ -421,7 +599,7 @@ def test_resume_interrupted_field_copy(require_native, tmp_path, cancel):
         assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
 
 
-def _cancel_interrupted_copy(db, path, job, secret, options, schema, request):
+def _cancel_interrupted_copy(db, path, job, secret, options, schema, request: _MigrationRequest):
     file_id = job["file_id"]
     source = Path(request["source"])
     with pytest.raises(af.errors.AntflyError):
@@ -517,7 +695,7 @@ def test_verified_migration_preserves_foreign_sidecars(require_native, tmp_path,
     shutil.copyfile(fixture, source)
     path = tmp_path / "recovered"
     secret, options, schema = _migration_config(tmp_path)
-    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    request = _MigrationRequest(source=str(source), source_sha256=digest, operator_secret=secret)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         receipt = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
@@ -640,7 +818,7 @@ def test_released_portable_column_interruption(require_native, tmp_path, phase):
     secret, options, _ = _migration_config(tmp_path)
     _, roles, schema = _column_schemas()
     path = tmp_path / "main"
-    request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+    request = _MigrationRequest(source=str(source), source_sha256=digest, operator_secret=secret)
     if phase == "copy":
         _interrupt_copy(path, source, digest, options, schema, secret)
     else:
@@ -694,14 +872,14 @@ def test_released_portable_column_interruption(require_native, tmp_path, phase):
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
-        for i in range(1025):
-            if i % 256 == 0:
-                read = _proof(secret, policy, roles[:1], "read", relational=True)
-                decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
-            key = f"row-{i:05d}"
-            value = marker + b"\x00\xff" + i.to_bytes(4, "little") + b"x" * 1024
-            assert table.get(read, key) == ({"visits": i}, None)
-            assert table.get(decrypt, key, decrypt=True) == ({"visits": i}, value)
+        for start in range(0, 1025, 256):
+            read = _proof(secret, policy, roles[:1], "read", relational=True)
+            decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
+            for i in range(start, min(start + 256, 1025)):
+                key = f"row-{i:05d}"
+                value = marker + b"\x00\xff" + i.to_bytes(4, "little") + b"x" * 1024
+                assert table.get(read, key) == ({"visits": i}, None)
+                assert table.get(decrypt, key, decrypt=True) == ({"visits": i}, value)
 
 
 def test_plaintext_column_migration(require_native, tmp_path):
@@ -725,7 +903,7 @@ def test_plaintext_column_migration(require_native, tmp_path):
                 operator_secret=secret,
             )
         assert "reports" not in db.list_tables()
-        request = dict(source=str(source), source_sha256=digest, operator_secret=secret)
+        request = _MigrationRequest(source=str(source), source_sha256=digest, operator_secret=secret)
         staged = db.migrate_plaintext_table("reports", schema, stage_only=True, **request)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -744,6 +922,114 @@ def test_plaintext_column_migration(require_native, tmp_path):
         decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=True)
         assert table.get(read, "first") == ({"visits": 5}, None)
         assert table.get(decrypt, "first", decrypt=True) == ({"visits": 5}, value)
+
+
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
+def test_protected_copy_limits_resume(require_native, tmp_path, relational):
+    source = tmp_path / "input.aflite"
+    root = tmp_path / "managed"
+    secret, options, schema = _migration_config(tmp_path)
+    for field in ("file_keyring", "field_keyring"):
+        path = Path(options[field])
+        ring = json.loads(path.read_bytes())
+        ring["keys"].append({"id": "next", "key": secrets.token_hex(32)})
+        path.write_text(json.dumps(ring))
+
+    roles = ["reader", "writer", "decryptor"]
+    private = b"private-note-\x00\xff"
+    with af.create(source, storage=af.Storage.LITE) as writer:
+        if relational:
+            plain, roles, schema = _column_schemas()
+            writer.set_schema(plain)
+        notes = base64.b64encode(private).decode() if relational else "only this row"
+        writer.batch_json({"inserts": {"entry": {"visits": 5, "notes": notes}}})
+
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    request = _MigrationRequest(source=str(source), source_sha256=digest, operator_secret=secret)
+    migration_id = secrets.token_hex(16)
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            db.migrate_plaintext_table(
+                "reports", schema, **request, stage_only=True, max_rows=8, operation_id=migration_id, max_batch_bytes=1
+            )
+        assert "reports" not in db.list_tables()
+
+    # Only the per-call resource limits change after each rejected page.
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        stage = db.migrate_plaintext_table(
+            "reports",
+            schema,
+            **request,
+            stage_only=True,
+            max_rows=8,
+            operation_id=migration_id,
+            max_batch_bytes=2 << 20,
+            timeout_ms=60_000,
+        )
+        assert stage["rows"] == 1 and stage["verified"]
+        (job,) = db.pending_plaintext_migrations(operator_secret=secret)
+        assert job["operation_id"] == migration_id
+        # Only the sealed reservation remains mounted during verification
+        # and publication. No retry may reopen or recreate the source.
+        detached = source.rename(tmp_path / "detached-source.aflite")
+
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        finish = partial(db.finish_plaintext_migration, "reports", schema, operator_secret=secret, timeout_ms=60_000)
+        for field, value in (
+            ("table_id", job["table_id"] + 1),
+            ("rows", job["rows"] + 1),
+            ("operation_id", None),
+            ("file_id", secrets.token_hex(16)),
+            ("stage_id", secrets.token_hex(16)),
+            ("file_sha256", secrets.token_hex(32)),
+            ("source_sha256", secrets.token_hex(32)),
+        ):
+            with pytest.raises(af.errors.AntflyError):
+                finish(reservation={**job, field: value}, publish=True)
+        assert db.pending_plaintext_migrations(operator_secret=secret) == [job]
+        assert "reports" not in db.list_tables()
+        verified = finish(reservation=job, publish=False)
+        assert finish(reservation=job, publish=False) == verified
+        assert "reports" not in db.list_tables()
+        published = finish(reservation=job, publish=True)
+        assert published == verified and published["file_id"] == stage["file_id"]
+        assert not source.exists()
+        detached.rename(source)
+        table = db.protected_table("reports")
+        rekey = _RekeyRequest(
+            operation_id=secrets.token_hex(16),
+            expected_file_id=published["file_id"],
+            file_key_id="next",
+            field_key_id="next",
+            max_rows=8,
+            operator_secret=secret,
+        )
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.rekey_field(**rekey, stage_only=True, after_rows=0, max_batch_bytes=1)
+        assert table.key_dependencies(operator_secret=secret)["file_id"] == published["file_id"]
+
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        staged = table.rekey_field(**rekey, stage_only=True, after_rows=0, max_batch_bytes=1 << 20, timeout_ms=60_000)
+        assert staged["rows_copied"] == 1 and not staged["complete"]
+        claim = dict(file_id=staged["staged_file_id"], rows_copied=1)
+        assert table.rekey_field(**rekey, stage_only=True, verified_successor=claim, timeout_ms=60_000) == staged
+        installed = table.rekey_field(**rekey, verified_successor=claim, timeout_ms=60_000, max_batch_bytes=2 << 20)
+        assert installed["complete"] and installed["file_id"] == claim["file_id"]
+        assert table.rekey_field(**rekey) == installed
+
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        proof = _proof(secret, policy, [roles[0], roles[2]], "read", relational=relational)
+        expected = ({"visits": 5}, private) if relational else ({"visits": 5, "notes": notes}, None)
+        assert table.get(proof, "entry", decrypt=True) == expected
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
 
 
 def test_plaintext_table_migration(require_native, tmp_path):
@@ -832,6 +1118,7 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             assert unavailable.value.sqlstate == "0A000"
             assert "reports" not in db.list_tables()
         db.configure_protected_tables(options, signing_secret=secret)
+        receipt = None
         if sql_ddl:
             result = db.sql(statement)
             assert result["command_tag"] == "CREATE TABLE"
@@ -866,6 +1153,7 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         with pytest.raises(af.errors.AntflyError):
             table.key_dependencies(operator_secret=secrets.token_bytes(32))
         if sql_ddl:
+            assert receipt is not None
             assert int(receipt["table_id"]) == policy["table_id"]
             assert receipt["enrolled_file_id"] == _policy_hex(enrollment["enrolled_file_id"])
             assert receipt["schema_version"] == (1 if relational else 0)
@@ -885,13 +1173,13 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         read = _proof(secret, policy, roles[:1], "read", relational=relational)
         decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=relational)
         public = {"visits": 2}
-        value = b"private-sdk-marker\x00\xff" if relational else "private-sdk-marker"
+        binary = b"private-sdk-marker\x00\xff"
+        document_note = "private-sdk-marker"
         if relational:
-            table.put(author, "key", public, private_bytes=value)
+            table.put(author, "key", public, private_bytes=binary)
         else:
-            table.put(author, "key", {**public, "notes": value})
-        if not relational:
-            payload = {**public, "notes": value}
+            table.put(author, "key", {**public, "notes": document_note})
+            payload = {**public, "notes": document_note}
             table.batch(author, [("another", payload), ("third", payload)])
             with pytest.raises(af.errors.InvalidArgumentError):
                 table.batch(author, [af.WriteIntent("another", delete=True), ("invalid", public)])
@@ -919,7 +1207,7 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         assert table.get(read, "key") == (public, None)
         with pytest.raises(af.errors.InvalidArgumentError):
             table.get(read, "key", decrypt=True)
-        expected = (public, value) if relational else ({**public, "notes": value}, None)
+        expected = (public, binary) if relational else ({**public, "notes": document_note}, None)
         assert table.get(decrypt, "key", decrypt=True) == expected
         if relational:
             assert table.select(read, "SELECT visits FROM reports WHERE visits = $1", [2])["rows"] == [["2"]]
@@ -939,9 +1227,9 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             catalog_epoch=5 if relational else policy["catalog_epoch"],
         )
         if relational:
-            table.put(renewed, "after-revision", public, private_bytes=value)
+            table.put(renewed, "after-revision", public, private_bytes=binary)
         else:
-            table.put(renewed, "after-revision", {**public, "notes": value})
+            table.put(renewed, "after-revision", {**public, "notes": document_note})
 
 
 @pytest.mark.parametrize("independent_roles", [False, True], ids=["shared-role", "separate-roles"])
@@ -1120,6 +1408,533 @@ def test_document_decryption_redacts_independently_protected_siblings(require_na
         diagnosis = _proof(secret, policy, ["diagnosis", "reader"], "read", relational=False, auth_revision=8)
         assert table.get(diagnosis, "row", decrypt=True) == ({"patient": {"diagnosis": "condition", "visits": 2}}, None)
 
+    # Two 9-byte secrets need 18 plaintext bytes and a single 49-byte
+    # envelope (24-byte salt, 16-byte tag, 9-byte ciphertext) for decode.
+    for limit in (0, 57, 58, 67):
+        with af.open(tmp_path / "source", storage=af.Storage.DIRECTORY) as db:
+            current = {**options, "auth_revision": 8}
+            for invalid in ({"memory_bytes": 0}, {"decryption_bytes": 268435457}):
+                with pytest.raises(af.errors.InvalidArgumentError):
+                    db.configure_protected_tables({**current, "document_limits": invalid}, signing_secret=secret)
+            db.configure_protected_tables(
+                {**current, "document_limits": {"decryption_bytes": limit}}, signing_secret=secret
+            )
+            table = db.protected_table("reports")
+            single = _proof(secret, policy, ["notes", "reader"], "read", relational=False, auth_revision=8)
+            full = _proof(secret, policy, ["diagnosis", "notes", "reader"], "read", relational=False, auth_revision=8)
+            assert table.get(single, "row") == ({"patient": {"visits": 2}}, None)
+            with pytest.raises(af.errors.InvalidArgumentError, match="Forbidden"):
+                table.get_versioned(projected, "row", decrypt=True)
+            for token, need, wanted in ((single, 58, expected), (full, 67, row)):
+                if limit < need:
+                    with pytest.raises(af.errors.InvalidArgumentError, match="ProtectedReadLimitExceeded"):
+                        table.get_versioned(token, "row", decrypt=True)
+                else:
+                    assert table.get_versioned(token, "row", decrypt=True) == (wanted, version)
+
+
+def _protected_projection_cases(rows):
+    """Compare each composed plan with the same public and private values in SQLite."""
+    from contextlib import closing
+
+    base = "SELECT _id,visits,notes FROM reports"
+    sources = [
+        base,
+        base + " WHERE visits >= 2",
+        base + " WHERE visits >= 2 ORDER BY _id DESC LIMIT 2",
+        "SELECT DISTINCT _id,visits,notes FROM reports",
+        base + " UNION ALL " + base + " WHERE visits=1",
+        *(base + f" {op} " + base + " WHERE visits=2" for op in ("UNION", "INTERSECT", "EXCEPT")),
+        f"WITH s AS ({base}) SELECT _id,visits,notes FROM s WHERE visits>1",
+        "SELECT p._id,p.visits,p.notes FROM reports p JOIN reports q ON p._id=q._id WHERE q.visits>1",
+        "SELECT p._id,p.visits,p.notes FROM reports p JOIN reports q ON p.notes=q.notes WHERE p._id!=q._id",
+        base + " WHERE _id IN (SELECT _id FROM reports WHERE visits=2)",
+        base + " WHERE notes IN (SELECT notes FROM reports WHERE visits=2)",
+        base + " p WHERE EXISTS (SELECT 1 FROM reports q WHERE p.notes=q.notes AND p._id!=q._id)",
+        "SELECT _id,MAX(visits) AS visits,notes FROM reports GROUP BY _id,notes",
+        "SELECT _id,visits,notes FROM (SELECT _id,visits,notes,"
+        "ROW_NUMBER() OVER (PARTITION BY notes ORDER BY _id) AS n FROM reports) d WHERE n=1",
+    ]
+    consumers = [
+        "SELECT octet_length(d.notes) FROM ({}) d ORDER BY d._id",
+        "SELECT d._id FROM ({}) d WHERE octet_length(d.notes)=2 ORDER BY d._id",
+        "SELECT count(d.notes) FROM ({}) d",
+        "SELECT count(DISTINCT d.notes) FROM ({}) d",
+        "SELECT count(*) FROM (SELECT DISTINCT d.notes FROM ({}) d) p",
+        "SELECT count(*) FROM ({}) d GROUP BY d.notes ORDER BY count(*)",
+        "SELECT d._id,COUNT(*) OVER (PARTITION BY d.notes) FROM ({}) d ORDER BY d._id",
+        "SELECT d._id FROM ({}) d JOIN reports q ON d.notes=q.notes ORDER BY d._id",
+        "SELECT d._id FROM ({}) d WHERE d.notes IN (SELECT notes FROM reports WHERE visits=2) ORDER BY d._id",
+        "SELECT a._id FROM reports a WHERE a.notes IN (SELECT d.notes FROM ({}) d) ORDER BY a._id",
+        "SELECT a._id FROM reports a WHERE EXISTS (SELECT 1 FROM ({}) d WHERE a.notes=d.notes) ORDER BY a._id",
+        "SELECT d._id FROM ({}) d WHERE EXISTS (SELECT 1 FROM reports a WHERE a.notes=d.notes) ORDER BY d._id",
+        "SELECT d._id,(SELECT count(*) FROM reports a WHERE a.notes=d.notes) FROM ({}) d ORDER BY d._id",
+        "WITH x AS MATERIALIZED ({}) SELECT x._id FROM x JOIN reports a ON a.notes=x.notes ORDER BY x._id",
+        "SELECT _id FROM ({}) d WHERE CASE WHEN octet_length(notes)>2 THEN visits ELSE 0 END >0 ORDER BY _id",
+        "SELECT COUNT(*) FILTER (WHERE octet_length(d.notes)>2) FROM ({}) d",
+        "SELECT EXISTS(SELECT 1 FROM ({}) d GROUP BY d.notes HAVING COUNT(*)>1)",
+        "SELECT count(*) FROM ({}) d ORDER BY count(d.notes)",
+        "SELECT a._id FROM reports a WHERE a.notes IN (SELECT DISTINCT d.notes FROM ({}) d "
+        "WHERE d.visits=a.visits) ORDER BY 1",
+        "SELECT a._id FROM reports a WHERE (a.visits,a.notes) IN (SELECT DISTINCT "
+        "d.visits,d.notes FROM ({}) d) ORDER BY 1",
+        "SELECT a._id FROM reports a WHERE (a.visits,a.notes) IN (SELECT DISTINCT "
+        "d.visits,d.notes FROM ({}) d WHERE d._id=a._id) ORDER BY 1",
+        "SELECT a._id,coalesce((SELECT DISTINCT octet_length(d.notes) FROM ({}) d WHERE "
+        "d.notes=a.notes),0) FROM reports a ORDER BY 1",
+        "SELECT a._id,coalesce((SELECT DISTINCT octet_length(d.notes) AS width FROM ({}) d "
+        "WHERE d.visits=a.visits ORDER BY width DESC LIMIT 1),0) FROM reports a ORDER BY 1",
+        "SELECT a._id,(SELECT count(*) FROM (SELECT DISTINCT d.notes FROM ({}) d) t WHERE "
+        "t.notes=a.notes) FROM reports a ORDER BY 1",
+        "SELECT a._id FROM reports a WHERE NOT EXISTS (SELECT DISTINCT d.notes FROM ({}) d "
+        "WHERE a.notes=d.notes) ORDER BY 1",
+        "SELECT sum(counted) FROM (SELECT count(d.notes) FILTER(WHERE d.visits=2) AS counted FROM ({}) d) t",
+        "SELECT a._id,(SELECT COUNT(DISTINCT d.notes) FROM ({}) d WHERE d.visits=a.visits) FROM reports a ORDER BY 1",
+    ]
+    with closing(sqlite3.connect(":memory:")) as reference:
+        reference.create_function("octet_length", 1, len)
+        reference.execute("CREATE TABLE reports(_id TEXT PRIMARY KEY, visits INTEGER, notes BLOB)")
+        reference.executemany("INSERT INTO reports VALUES (?,?,?)", rows)
+        for source in sources:
+            for consumer in consumers:
+                sql = consumer.format(source)
+                # The protected-table wire format preserves booleans and
+                # returns integers as decimal strings. SQLite uses 0/1 for EXISTS.
+                convert = bool if consumer.startswith("SELECT EXISTS(") else str
+                yield sql, [[convert(value) for value in row] for row in reference.execute(sql)]
+
+            # SQLite can discard DISTINCT in an EXISTS even when OFFSET
+            # consumes a row. Count the distinct non-null values independently.
+            paged = (
+                "SELECT a._id FROM reports a WHERE EXISTS (SELECT DISTINCT d.notes "
+                f"FROM ({source}) d WHERE d.visits=a.visits ORDER BY d.notes LIMIT 1 OFFSET 1) ORDER BY 1"
+            )
+            counts = (
+                "SELECT a._id FROM reports a WHERE "
+                f"(SELECT count(DISTINCT d.notes) FROM ({source}) d WHERE d.visits=a.visits)>1 ORDER BY 1"
+            )
+            yield paged, [list(row) for row in reference.execute(counts)]
+
+
+def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
+    """An ordered selection remains ordered through late, private projections."""
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor = (digit * 32 for digit in "123")
+    grants = json.dumps({"field": "notes", "read_role": reader, "write_role": writer, "decrypt_role": decryptor})
+    with af.open(tmp_path / "source", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.sql(
+            "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        write = _proof(secret, policy, [writer], "write", relational=True)
+        rows = [("a", 2, b"xx"), ("b", 3, b"xx"), ("c", 2, b"xxx"), ("d", 1, b"zz")]
+        for key, visits, notes in rows:
+            table.put(write, key, {"visits": visits}, private_bytes=notes)
+
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        projection = "SELECT a._id, (SELECT count(*) FROM reports b WHERE a.notes=b.notes) AS n FROM reports a "
+        ordered = [["a", "2"], ["b", "2"], ["c", "1"], ["d", "1"]]
+        cases = [
+            (projection + "ORDER BY a._id", ordered),
+            (projection + "ORDER BY a._id DESC", ordered[::-1]),
+            (projection + "ORDER BY 1 DESC LIMIT 2 OFFSET 1", ordered[::-1][1:3]),
+            (projection + "ORDER BY n, a._id", ordered[2:] + ordered[:2]),
+            # The compiler adds a projection for OFFSET, even for OFFSET 0.
+            # Preserve explicit private expressions, aliases and ordinals.
+            (projection + "WHERE a._id='b' OFFSET 0", [["b", "2"]]),
+            (projection + "ORDER BY a._id OFFSET 2", ordered[2:]),
+            (
+                "SELECT (SELECT count(*) FROM reports b WHERE b.notes=a.notes) AS n,"
+                "a._id,octet_length(a.notes) FROM reports a ORDER BY a._id DESC LIMIT 2 OFFSET 1",
+                [["1", "c", "3"], ["2", "b", "2"]],
+            ),
+            (
+                "SELECT a._id,(SELECT count(*) FROM reports b WHERE a.notes=b.notes),"
+                "(SELECT count(*) FROM reports c WHERE c.notes=a.notes) "
+                "FROM reports a ORDER BY a._id DESC LIMIT 2 OFFSET 1",
+                [["c", "1", "1"], ["b", "2", "2"]],
+            ),
+            (
+                "(SELECT _id,octet_length(notes) AS n FROM reports) ORDER BY _id LIMIT 1 OFFSET 1",
+                [["b", "2"]],
+            ),
+            ("(" + projection + ") ORDER BY _id LIMIT 2 OFFSET 1", ordered[1:3]),
+            (
+                # The outer user-written wildcard still omits private columns.
+                "SELECT * FROM (" + projection + "ORDER BY a._id LIMIT 2 OFFSET 1) AS d ORDER BY _id",
+                [["b"], ["c"]],
+            ),
+            ("WITH d AS (SELECT DISTINCT notes FROM reports) SELECT count(*) FROM d", [["3"]]),
+            (
+                "SELECT a._id FROM reports a WHERE EXISTS "
+                "(SELECT 1 FROM reports b WHERE a.notes=b.notes AND b._id<>a._id) ORDER BY a._id",
+                [["a"], ["b"]],
+            ),
+            (
+                "SELECT a._id FROM reports a WHERE a.notes IN (SELECT notes FROM reports WHERE visits=2 "
+                "EXCEPT SELECT notes FROM reports WHERE visits=3) ORDER BY a._id",
+                [["c"]],
+            ),
+            (
+                "SELECT _id FROM reports WHERE EXISTS "
+                "(SELECT 1 FROM reports GROUP BY notes HAVING count(*) > 2) ORDER BY _id",
+                [],
+            ),
+        ]
+        percentile = (
+            "SELECT a._id,(SELECT percentile_disc(CASE WHEN {} THEN 0.0 ELSE 1.0 END) "
+            "WITHIN GROUP (ORDER BY b._id) FROM reports b) AS picked FROM reports a ORDER BY 1"
+        )
+        public_percentile = percentile.format("a.visits=2")
+        public_cases = [
+            (public_percentile, [["a", "a"], ["b", "d"], ["c", "a"], ["d", "d"]]),
+            (
+                "SELECT _id,(SELECT DISTINCT d.visits FROM reports d WHERE d.visits=2) AS n FROM reports ORDER BY _id",
+                [[key, "2"] for key, _, _ in rows],
+            ),
+            (
+                "SELECT a._id,(SELECT DISTINCT d.visits FROM reports d WHERE d.visits=a.visits) AS n "
+                "FROM reports a ORDER BY 1",
+                [[key, str(visits)] for key, visits, _ in rows],
+            ),
+            # The projection cannot change existence. Evaluating it would divide by zero.
+            (
+                "SELECT a._id FROM reports a WHERE EXISTS "
+                "(SELECT DISTINCT 1/(d.visits-a.visits) FROM reports d WHERE d.visits=a.visits) ORDER BY 1",
+                [[key] for key, _, _ in rows],
+            ),
+        ]
+        for sql, expected in public_cases:
+            assert table.select(read, sql, decrypt=True)["rows"] == expected, sql
+        cases.extend(
+            [
+                (percentile.format("a.notes IS NULL"), [[key, "d"] for key in "abcd"]),
+                (
+                    percentile.format("octet_length(a.notes)=2"),
+                    [["a", "a"], ["b", "a"], ["c", "d"], ["d", "a"]],
+                ),
+            ]
+        )
+        # A scalar checks cardinality after DISTINCT. A discarded column or
+        # a hidden DISTINCT ON key still needs its original access grants.
+        cases.extend(
+            [
+                (
+                    "SELECT a._id,octet_length((SELECT DISTINCT d.notes FROM reports d "
+                    "WHERE d._id IN ('a','b'))) AS n FROM reports a ORDER BY 1",
+                    [[key, "2"] for key, _, _ in rows],
+                ),
+                (
+                    "SELECT a._id,(SELECT DISTINCT ON (d.notes) d.visits FROM reports d "
+                    "WHERE d._id IN ('a','b') ORDER BY d.notes,d.visits DESC) AS n FROM reports a ORDER BY 1",
+                    [[key, "3"] for key, _, _ in rows],
+                ),
+                (
+                    "SELECT a._id FROM reports a WHERE EXISTS "
+                    "(SELECT DISTINCT d.notes FROM reports d WHERE d.visits=a.visits) ORDER BY 1",
+                    [[key] for key, _, _ in rows],
+                ),
+                (
+                    "SELECT a._id FROM reports a WHERE a.visits IN "
+                    "(SELECT DISTINCT ON (a.notes) d.visits FROM reports d WHERE d.visits=2) ORDER BY 1",
+                    [["a"], ["c"]],
+                ),
+                (
+                    "SELECT a._id FROM reports a WHERE (a.visits,a.visits) IN "
+                    "(SELECT DISTINCT ON (a.notes) d.visits,d.visits FROM reports d WHERE d.visits=2) ORDER BY 1",
+                    [["a"], ["c"]],
+                ),
+            ]
+        )
+        cases.extend(_protected_projection_cases(rows))
+        for sql, expected in cases:
+            assert table.select(read, sql, decrypt=True)["rows"] == expected, sql
+
+        multiple = "SELECT (SELECT DISTINCT d.notes FROM reports d) AS bad FROM reports LIMIT 1"
+        with pytest.raises(af.errors.InvalidArgumentError, match="SqlCardinalityViolation"):
+            table.select(read, multiple, decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError, match="SqlDivisionByZero"):
+            table.select(read, "SELECT 1/(visits-2) FROM reports WHERE visits=2", decrypt=True)
+
+        # Even a no-match or cardinality-only plan needs its private inputs.
+        db.set_protected_table_revisions(8, 4)
+        public = _proof(secret, policy, [reader], "read", relational=True, auth_revision=8)
+        assert table.select(public, "SELECT count(*) FROM reports")["rows"] == [["4"]]
+        for sql, expected in public_cases:
+            assert table.select(public, sql)["rows"] == expected, sql
+        # Revocation takes precedence even over a real scalar cardinality error.
+        for sql, _ in [*cases, (multiple, None)]:
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(read, sql, decrypt=True)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(public, sql)
+            with pytest.raises(af.errors.InvalidArgumentError, match="Forbidden"):
+                table.select(public, sql, decrypt=True)
+
+
+def test_protected_sql_sparse_and_public_ranking_across_native_batches(require_native, tmp_path):
+    """Compare the embedded physical plans with a statement-independent reference."""
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor = (digit * 32 for digit in "123")
+    grants = json.dumps({"field": "notes", "read_role": reader, "write_role": writer, "decrypt_role": decryptor})
+    # More than two 64-key batches. Even the first full batch must stop
+    # short of 64 values at the native page byte target.
+    notes = [secrets.token_bytes(4608 + i) for i in range(5)]
+    rows = [(f"r{i:03d}", i % 9, notes[i % len(notes)]) for i in range(139)]
+    with af.open(tmp_path / "source", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.sql(
+            "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for start in range(0, len(rows), 16):
+            write = _proof(secret, policy, [writer], "write", relational=True)
+            for key, visits, value in rows[start : start + 16]:
+                table.put(write, key, {"visits": visits}, private_bytes=value)
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        keys = [key for key, _, _ in rows if key not in {"r002", "r069", "r138"}]
+        alternatives = ", ".join(f"'{k}'" for k in ["absent", *reversed(keys), "r003", "zz"])
+        expected = [[key, str(len(value))] for key, _, value in rows if key in keys][8:136]
+        sparse = f"SELECT r._id, octet_length(r.notes) FROM reports AS r WHERE r._id IN ({alternatives}) ORDER BY r._id LIMIT 128 OFFSET 8"
+        assert table.select(read, sparse, decrypt=True)["rows"] == expected
+
+        query = (
+            "SELECT r._id, octet_length(r.notes) FROM reports AS r "
+            "WHERE r.visits >= $1 ORDER BY r.visits DESC, r._id LIMIT 60 OFFSET 4"
+        )
+        for minimum in (2, 9, 0):
+            permitted = (row for row in rows if row[1] >= minimum)
+            window = sorted(permitted, key=lambda row: (-row[1], row[0]))[4:64]
+            assert table.select(read, query, [minimum], decrypt=True)["rows"] == [
+                [key, str(len(value))] for key, _, value in window
+            ]
+
+        def measured(sql, parameters=()):
+            response = table.select(read, "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + sql, parameters, decrypt=True)
+            (raw,) = response["rows"][0]
+            assert all(value.hex() not in raw for value in notes)
+            runtime = json.loads(raw)["runtime"]
+            return runtime["result_rows"], [node for node in runtime["nodes"] if node.get("managed_access")]
+
+        # Public conditions precede private materialization, including
+        # across scan pages with no matches. Each bind gets a fresh cut.
+        by_status = "SELECT notes FROM reports WHERE visits = $1"
+        for status in (3, 99, 3):
+            hits, (scan,) = measured(by_status, [status])
+            assert hits == sum(visits == status for _, visits, _ in rows)
+            assert scan["managed_access"]["public_conditions"] == 1
+            assert scan["managed_work"]["records_examined"] == len(rows)
+            assert scan["managed_work"]["decrypted_cells"] == hits
+        # The response is a single plan row. Execution can drain more
+        # than 128 rows but cannot widen the statement's work budget.
+        hits, (scan,) = measured("SELECT notes FROM reports")
+        assert hits == len(rows) == scan["managed_work"]["decrypted_cells"]
+        hits, (scan,) = measured(query, [0])
+        assert hits == 60
+        assert scan["managed_work"]["public_scores"] == len(rows)
+        assert scan["managed_work"]["decrypted_cells"] == 64
+        for prefix in ("EXPLAIN ", "EXPLAIN ANALYZE "):
+            for sql in ("DELETE FROM reports", "SELECT visits FROM reports FOR UPDATE"):
+                with pytest.raises(af.errors.AntflyError):
+                    table.select(read, prefix + sql, decrypt=True)
+            with pytest.raises(af.errors.AntflyError):
+                table.select(read, prefix + "SELECT notes FROM reports")
+        grouped = "SELECT octet_length(notes), count(*) FROM reports GROUP BY notes"
+        actual = sorted(table.select(read, grouped, decrypt=True)["rows"])
+        assert actual == [[str(len(note)), str(sum(value == note for _, _, value in rows))] for note in notes]
+        joined = (
+            "SELECT a._id, b._id FROM reports AS a JOIN reports AS b ON a.notes = b.notes "
+            "WHERE a._id IN ('r000','r001') AND b._id IN ('r005','r006','r007') ORDER BY a._id"
+        )
+        assert table.select(read, joined, decrypt=True)["rows"] == [["r000", "r005"], ["r001", "r006"]]
+        # The equality key is public. Many rows have no partner and
+        # two build rows share a key. Keep the multiplicity of both
+        # matches, then apply the private residual.
+        partners = [rows[i] for i in (0, 9, 10)]
+        join = (
+            "SELECT a._id,b._id,octet_length(a.notes) FROM reports a JOIN reports b "
+            "ON a.visits=b.visits WHERE b._id IN ('r000','r009','r010') "
+            "AND octet_length(a.notes)>$1 ORDER BY a._id,b._id"
+        )
+        for size in (4608, 4611, 4608):
+            expected = [
+                [key, bkey, str(len(value))]
+                for key, visits, value in rows
+                for bkey, build_visits, _ in partners
+                if visits == build_visits and len(value) > size
+            ]
+            assert table.select(read, join, [size], decrypt=True)["rows"] == expected
+        hits, scans = measured(join, [0])
+        visits = {row[1] for row in partners}
+        assert hits == sum(left[1] == right[1] for left in rows for right in partners)
+        (probe,) = [scan for scan in scans if scan["managed_access"]["private_cells_per_row"]]
+        work = probe["managed_work"]
+        # A wide projection examines the next record before it knows
+        # that it won't fit. Charge one retry per byte-limited page.
+        assert work["owner_pages"] > 1
+        assert work["records_examined"] == len(rows) + work["owner_pages"] - 1
+        assert work["decrypted_cells"] == sum(row[1] in visits for row in rows)
+        (build,) = [scan for scan in scans if scan is not probe]
+        assert build["managed_work"]["primary_lookups"] == len(partners)
+        assert build["managed_work"]["decrypted_cells"] == 0
+        outer = (
+            "SELECT a._id,b._id,octet_length(a.notes) FROM reports a LEFT JOIN reports b "
+            "ON a.visits=b.visits AND b._id='r000' ORDER BY a._id"
+        )
+        preserved = []
+        for offset in range(0, len(rows), 64):
+            preserved.extend(table.select(read, f"{outer} LIMIT 64 OFFSET {offset}", decrypt=True)["rows"])
+        assert preserved == [[key, "r000" if visits == 0 else None, str(len(value))] for key, visits, value in rows]
+        db.set_protected_table_revisions(8, 4)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(read, query, [9], decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            measured(by_status, [99])
+        public = _proof(secret, policy, [reader], "read", relational=True, auth_revision=8)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(public, joined, decrypt=True)
+
+
+def test_protected_sql_owner_limits_and_encrypted_spill(require_native, tmp_path):
+    """An owner can raise the output cap without unbounding scans or decryption."""
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor = (digit * 32 for digit in "123")
+    grants = json.dumps({"field": "notes", "read_role": reader, "write_role": writer, "decrypt_role": decryptor})
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    path = tmp_path / "protected"
+    statement = "SELECT a._id,b._id FROM reports a JOIN reports b ON a.notes=b.notes ORDER BY a._id,b._id"
+    count = 176
+    width = 32 * 1024
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        for bad in (
+            {"memory_bytes": 0},
+            {"records": 0},
+            {"owner_pages": 0},
+            {"result_rows": 0},
+            {"result_rows": 4097},
+            {"encrypted_spill": {"directory": "relative", "max_bytes": 1024}},
+            {"encrypted_spill": {"directory": str(scratch), "max_bytes": 0}},
+        ):
+            with pytest.raises(af.errors.InvalidArgumentError):
+                db.configure_protected_tables({**options, "sql_limits": bad}, signing_secret=secret)
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.sql(
+            "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for start in range(0, count, 16):
+            write = _proof(secret, policy, [writer], "write", relational=True)
+            for i in range(start, min(start + 16, count)):
+                value = i.to_bytes(4, "big") + secrets.token_bytes(width - 4)
+                table.put(write, f"r{i:03d}", {"visits": i}, private_bytes=value)
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        with pytest.raises(af.errors.InvalidArgumentError, match="SqlResultTooLarge"):
+            table.select(read, "SELECT _id FROM reports")
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        # Both aliases draw from this one budget, even on a miss.
+        db.configure_protected_tables(
+            {**options, "sql_limits": {"records": 1, "result_rows": 4096}}, signing_secret=secret
+        )
+        table = db.protected_table("reports")
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        probe = "SELECT a._id FROM reports a JOIN reports b ON a.visits=b.visits WHERE a._id='r000' AND b._id='r000'"
+        with pytest.raises(af.errors.AntflyError, match="SqlProgramLimitExceeded"):
+            table.select(read, probe, decrypt=True)
+        assert table.select(read, "SELECT _id FROM reports WHERE _id='r000'")["rows"] == [["r000"]]
+        singleton = "SELECT COUNT(*) FROM reports WHERE _id >= 'r175'"
+        assert table.select(read, singleton)["rows"] == [["1"]]
+        with pytest.raises(af.errors.AntflyError, match="SqlProgramLimitExceeded"):
+            table.select(read, "SELECT COUNT(*) FROM reports WHERE _id >= 'r174'")
+    # A primary batch can issue all 16 lookups before the 256 KiB
+    # delivery target cuts it short. The remaining prefix needs another
+    # physical lookup even though the logical row count did not change.
+    keys = ", ".join(f"'r{i:03d}'" for i in range(16))
+    output = "SELECT r._id, octet_length(r.notes) FROM reports AS r"
+    sparse = f"{output} WHERE r._id IN ({keys}) ORDER BY r._id"
+    ranked = f"{output} ORDER BY r.visits DESC, r._id LIMIT 16"
+    for sql, scans, order in ((sparse, 0, range(16)), (ranked, count, range(count - 1, count - 17, -1))):
+        for allowance in (16, 32):
+            with af.open(path, storage=af.Storage.DIRECTORY) as db:
+                limits = {"records": scans + allowance}
+                db.configure_protected_tables({**options, "sql_limits": limits}, signing_secret=secret)
+                table = db.protected_table("reports")
+                read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+                if allowance == 16:
+                    with pytest.raises(af.errors.AntflyError, match="SqlProgramLimitExceeded"):
+                        table.select(read, sql, decrypt=True)
+                else:
+                    assert table.select(read, sql, decrypt=True)["rows"] == [[f"r{i:03d}", str(width)] for i in order]
+    # The complete private hash build exceeds the managed in-memory
+    # build allowance. A tiny scratch quota must fail rather than falling
+    # back to a plaintext run or silently truncating the result.
+    for limit in (1, 128 * 1024 * 1024):
+        with af.open(path, storage=af.Storage.DIRECTORY) as db:
+            limits = {
+                "memory_bytes": 32 * 1024 * 1024,
+                "result_rows": count,
+                "encrypted_spill": {"directory": str(scratch), "max_bytes": limit},
+            }
+            db.configure_protected_tables({**options, "sql_limits": limits}, signing_secret=secret)
+            table = db.protected_table("reports")
+            read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+            if limit == 1:
+                with pytest.raises(af.errors.AntflyError, match="SqlProgramLimitExceeded"):
+                    table.select(read, statement, decrypt=True)
+            else:
+                assert table.select(read, statement, decrypt=True)["rows"] == [
+                    [f"r{i:03d}", f"r{i:03d}"] for i in range(count)
+                ]
+            assert list(scratch.iterdir()) == []
+            db.set_protected_table_revisions(8, 4)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(read, statement, decrypt=True)
+
+
+def _indexed_report_schema():
+    roles, schema = _signed_table_schema(True)
+    index_reader = "4" * 32
+    schema["managed_encryption"]["index_read_roles"] = [{"index": "by_visits", "role": index_reader}]
+    schema["relational_indexes"] = [{"name": "by_visits", "keys": [{"column": "visits"}]}]
+    return (*roles, index_reader), schema
+
 
 def test_named_relational_index_roles_survive_archive_and_restore(require_native, tmp_path):
     from test_file_encryption import write_ring
@@ -1135,31 +1950,8 @@ def test_named_relational_index_roles_survive_archive_and_restore(require_native
         "file_keyring": str(write_ring(tmp_path / "file.keys")),
         "field_keyring": str(write_ring(tmp_path / "field.keys")),
     }
-    reader, writer, decryptor, index_reader = (digit * 32 for digit in "1234")
+    (reader, writer, decryptor, index_reader), schema = _indexed_report_schema()
     index_grants = [{"index": "by_visits", "role": index_reader}]
-    schema = {
-        "storage_mode": "protected_relational",
-        "version": 1,
-        "default_type": "row",
-        "managed_encryption": {
-            "field": "notes",
-            "read_role": reader,
-            "write_role": writer,
-            "decrypt_role": decryptor,
-            "index_read_roles": index_grants,
-        },
-        "relational_indexes": [{"name": "by_visits", "keys": [{"column": "visits"}]}],
-        "document_schemas": {
-            "row": {
-                "schema": {
-                    "type": "object",
-                    "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
-                    "required": ["visits", "notes"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-    }
     source = tmp_path / "source"
     with af.open(source, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -1171,6 +1963,8 @@ def test_named_relational_index_roles_survive_archive_and_restore(require_native
         indexed_read = _proof(secret, policy, [reader, index_reader], "read", relational=True)
         write = _proof(secret, policy, [writer], "write", relational=True)
         table.put(write, "one", {"visits": 3}, private_bytes=b"private")
+        for i in range(16):
+            table.put(write, f"a{i:03d}", {"visits": 4 if i % 2 == 0 else 2}, private_bytes=b"private")
         query = "SELECT visits FROM reports WHERE visits = $1"
         for proof in (read, indexed_read):
             assert table.select(proof, query, [3])["rows"] == [["3"]]
@@ -1184,6 +1978,29 @@ def test_named_relational_index_roles_survive_archive_and_restore(require_native
         assert table.policy()["policy"]["index_read_roles"] == index_grants
         for proof in (read, indexed_read):
             assert table.select(proof, query, [3])["rows"] == [["3"]]
+        # Both roles can decrypt the output. Only the indexed role can
+        # sample by_visits or use its postings inside the requested span.
+        base = (
+            "SELECT r._id, octet_length(r.notes) FROM reports r "
+            "WHERE r._id >= 'a002' AND r._id < 'a014' AND r.visits = $1 "
+        )
+        expected = [[f"a{i:03d}", "7"] for i in range(2, 14, 2)]
+        for allowed in (False, True, False):
+            access = [reader, decryptor] + ([index_reader] if allowed else [])
+            token = _proof(secret, policy, access, "read", relational=True)
+            for ranked in (False, True):
+                sql = base + ("ORDER BY r.visits DESC, r._id LIMIT 2" if ranked else "ORDER BY r._id")
+                assert table.select(token, sql, [4], decrypt=True)["rows"] == (expected[:2] if ranked else expected)
+                (raw,) = table.select(token, "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + sql, [4], decrypt=True)[
+                    "rows"
+                ][0]
+                (scan,) = [node for node in json.loads(raw)["runtime"]["nodes"] if node.get("managed_access")]
+                assert scan["managed_access"]["path"] == ("public_index" if allowed else "range")
+                work = scan["managed_work"]
+                assert work["records_examined"] == (6 if allowed else 12) + (2 if ranked else 0)
+                assert work["decrypted_cells"] == (2 if ranked else 6)
+                assert work["public_scores"] == (6 if ranked else 0)
+                assert "by_visits" not in raw and b"private".hex() not in raw
 
 
 def test_named_enrollment_resumes_reserved_ids_after_cold_interruption(require_native, tmp_path):
@@ -1335,9 +2152,7 @@ def test_named_nested_document_rejects_aliases_and_parent_overwrites(require_nat
             ("$set", "$.$.patient.notes", "alias"),
             ("$set", "public", {"patient.notes": "alias"}),
         ):
-            change = {"op": op, "path": field}
-            if op != "$unset":
-                change["value"] = value
+            change = {"op": op, "path": field} if op == "$unset" else {"op": op, "path": field, "value": value}
             with pytest.raises(af.errors.AntflyError):
                 table.patch(write, "one", [change], expected_version=version)
         assert table.get_versioned(read, "one") == (public, version)
@@ -1368,6 +2183,115 @@ def test_named_nested_document_rejects_aliases_and_parent_overwrites(require_nat
             {"patient": {"visits": 3, "notes": "replacement"}, "public": {"notes": "updated"}},
             None,
         )
+
+
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
+def test_staged_file_rewrap_binds_operation_and_verified_successor(require_native, tmp_path, relational):
+    path = tmp_path / "main"
+    secret, options, _ = _migration_config(tmp_path)
+    roles, schema = _signed_table_schema(relational)
+    ring = Path(options["file_keyring"])
+    keys = json.loads(ring.read_text())
+    keys["keys"].append({"id": "next", "key": secrets.token_hex(32)})
+    ring.write_text(json.dumps(keys))
+    cancelled, operation = "a1" * 16, "b2" * 16
+    limit = 64 << 20
+
+    def rewrap(table, operation_id=operation, **kwargs):
+        return table.rewrap_key(
+            "file", "next", operator_secret=secret, operation_id=operation_id, timeout_ms=60_000, **kwargs
+        )
+
+    def successor(table, operation_id):
+        stage = table.policy()["file_rewrap"]
+        assert _policy_hex(stage["operation_id"]) == operation_id
+        return {
+            "version": _policy_hex(stage["successor"]["version"]),
+            "file_envelope_sha256": _policy_hex(stage["verified_envelope_sha256"]),
+        }
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        author = _proof(secret, policy, roles[1:2], "write", relational=relational)
+        public, private = ({"visits": 2}, b"secret\x00") if relational else ({"visits": 2, "notes": "secret"}, None)
+        table.put(author, "one", public, private_bytes=private or b"")
+        assert rewrap(table, cancelled, stage_only=True, max_file_bytes=limit)
+        abandoned = successor(table, cancelled)
+        with pytest.raises(af.errors.AntflyError):
+            rewrap(table, cancel=True)
+        assert rewrap(table, cancelled, cancel=True)
+        assert not rewrap(table, cancelled, cancel=True)
+        (retired,) = table.policy()["retired_generations"]["files"]
+        assert retired["cancelled_rewrap"] and _policy_hex(retired["rewrap_operation_id"]) == cancelled
+        assert _policy_hex(retired["version"]) == abandoned["version"]
+        with pytest.raises(af.errors.AntflyError):
+            rewrap(table, stage_only=True, max_file_bytes=1)
+        assert rewrap(table, stage_only=True, max_file_bytes=limit)
+        claim = successor(table, operation)
+        assert claim["version"] != abandoned["version"]
+
+    source = path / "embedded" / "tables" / f"{policy['table_id']}.aflite"
+
+    def generation(file):
+        stat = file.stat()
+        return (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+            hashlib.sha256(file.read_bytes()).digest(),
+        )
+
+    original = generation(source)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert rewrap(table, stage_only=True)
+        assert successor(table, operation) == claim
+        for cancel in (True, False):
+            with pytest.raises(af.errors.AntflyError):
+                table.rewrap_key("file", "next", operator_secret=secret, cancel=cancel)
+        for stage_only in (True, False):
+            with pytest.raises(af.errors.AntflyError):
+                rewrap(table, "c3" * 16, stage_only=stage_only, verified_successor=claim)
+            for key in claim:
+                with pytest.raises(af.errors.AntflyError):
+                    rewrap(table, stage_only=stage_only, verified_successor={**claim, key: "c" * len(claim[key])})
+            with pytest.raises(af.errors.AntflyError):
+                rewrap(table, stage_only=stage_only, verified_successor=claim, max_file_bytes=1)
+        # A verification request must never rebuild a missing candidate.
+        candidate = path / "embedded" / "tables" / f"{policy['table_id']}-{claim['version']}.aflite"
+        moved = candidate.rename(candidate.with_suffix(".held"))
+        try:
+            with pytest.raises(af.errors.AntflyError):
+                rewrap(table, stage_only=True, verified_successor=claim)
+            assert not candidate.exists()
+        finally:
+            moved.rename(candidate)
+        sealed = generation(candidate)
+        assert rewrap(table, stage_only=True, verified_successor=claim, max_file_bytes=limit)
+        assert successor(table, operation) == claim
+        assert generation(source) == original
+        assert generation(candidate) == sealed
+        assert rewrap(table, verified_successor=claim, max_file_bytes=limit)
+    assert generation(source) == original
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert not rewrap(table, verified_successor=claim)
+        with pytest.raises(af.errors.AntflyError):
+            rewrap(table, verified_successor=abandoned)
+        with pytest.raises(af.errors.AntflyError):
+            rewrap(table, "c3" * 16, verified_successor=claim)
+        assert _policy_hex(table.policy()["file_rotation"]["version"]) == claim["version"]
+        assert table.key_dependencies(operator_secret=secret)["file_wrapping_key_id"] == "next"
+        read = _proof(secret, policy, [roles[0], roles[2]], "read", relational=relational)
+        assert table.get(read, "one", decrypt=True) == (public, private)
 
 
 @pytest.mark.parametrize("file_cipher", [None, "aes256-gcm"])
@@ -1419,6 +2343,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         assert before["field_envelope_cipher"] == "aes256-gcm"
         assert before["field_value_cipher"] == "aes256-gcm"
         expected = dict(before)
+        first_report = None
         for scope in keys:
             # The keys used for the preceding write are cached. The custody
             # check still has to obtain both historical keys from the providers.
@@ -1453,6 +2378,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         assert _policy_hex(predecessor["keys"]["file_id"]) == before["file_id"]
         assert predecessor["keys"]["file_wrapping_key_id"] == "old"
         assert predecessor["keys"]["field_wrapping_key_id"] == "new"
+        assert first_report is not None
         first_pair = first_report["key_dependencies"]
         assert first_pair["file_envelope_sha256"] == _policy_hex(predecessor["keys"]["file_envelope_sha256"])
         prefix = str(policy["table_id"])
@@ -1482,7 +2408,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         second_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
-        assert table.rewrap_key("file", "old", operator_secret=secret)
+        assert table.rewrap_key("file", "old", operator_secret=secret, timeout_ms=60_000)
+        assert not table.rewrap_key("file", "old", operator_secret=secret, timeout_ms=60_000)
         assert table.key_dependencies(operator_secret=secret) == {
             **expected,
             "file_wrapping_key_id": "old",
@@ -1508,6 +2435,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         previous = _policy_hex(second["version"])
         table.verify_retired_file(None, operator_secret=secret)
         assert table.retired_key_dependencies(None, operator_secret=secret) == first_report
+        assert table.retired_key_dependencies(None, operator_secret=secret, timeout_ms=60_000) == first_report
         for version in (previous, active):
             with pytest.raises(af.errors.AntflyError):
                 table.retired_key_dependencies(version, operator_secret=secret)
@@ -1519,9 +2447,13 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             table.verify_retired_file(active, operator_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             table.verify_retired_file(None, operator_secret=secrets.token_bytes(32))
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(previous, operator_secret=secret, timeout_ms=60_000)
         deploy("file", "old", ["old", "new"])
         table.verify_retired_file(previous, operator_secret=secret)
+        table.verify_retired_file(previous, operator_secret=secret, timeout_ms=60_000)
         assert table.retired_key_dependencies(previous, operator_secret=secret) == second_report
+        assert table.retired_key_dependencies(previous, operator_secret=secret, timeout_ms=60_000) == second_report
         deploy("field", "old", ["old"])
         with pytest.raises(af.errors.AntflyError):
             table.retired_key_dependencies(None, operator_secret=secret)
@@ -1574,6 +2506,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             table.reclaim_retired_file(active, envelope_sha256=digest, operator_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             table.reclaim_retired_file(None, envelope_sha256=bytes(32), operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.reclaim_retired_file(None, envelope_sha256=bytes(32), operator_secret=secret, timeout_ms=60_000)
         assert first_path.exists()
         if os.name != "nt":
             import fcntl
@@ -1583,8 +2517,9 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
                 with pytest.raises(af.errors.AntflyError):
                     table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
                 assert first_path.exists()
-        assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret, timeout_ms=60_000)
         assert not first_path.exists()
+        assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret, timeout_ms=60_000)
         with pytest.raises(af.errors.AntflyError):
             table.retired_key_dependencies(None, operator_secret=secret)
         assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
@@ -1724,16 +2659,18 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
                     str(i),
                     {"patient": {"notes": str(i), "visits": i}},
                 )
+        versions = None
         if not relational:
             versions = [table.get_versioned(token("read", roles[:1]), str(i))[1] for i in range(3)]
             assert versions[0] > versions[1] > versions[2]
             public, version = table.get_versioned(token("read", roles[:1]), "1")
+            assert version == versions[1]
             assert public == {"patient": {"visits": 1}}
         db.backup_to_file(prior_archive, keyring=archive_key, tables=["reports"])
         original = table.key_dependencies(operator_secret=secret)
         original_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
         assert original["file_cipher"] == (file_cipher or "aes256-gcm")
-        request = dict(
+        request = _RekeyRequest(
             operation_id=secrets.token_hex(16),
             expected_file_id=original["file_id"],
             file_key_id="new",
@@ -1755,8 +2692,9 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         assert table.rekey_field(**request, cancel=True)["cancelled"]
         request["operation_id"] = secrets.token_hex(16)
         deploy("old", ["old", "new"])
+        wrong_operator: _RekeyRequest = {**request, "operator_secret": secrets.token_bytes(32)}
         with pytest.raises(af.errors.AntflyError):
-            table.rekey_field(**{**request, "operator_secret": secrets.token_bytes(32)})
+            table.rekey_field(**wrong_operator)
         assert table.rekey_field(**request) == dict(
             rows_copied=1, complete=False, cancelled=False, file_id=original["file_id"]
         )
@@ -1768,7 +2706,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         abandoned_version = inventory[1]["version"]
         abandoned_path = child.parent / f"{policy['table_id']}-{abandoned_version}.aflite"
         deploy("old", ["old"])
-        assert table.rekey_field(**request, cancel=True)["cleanup"] == "deferred"
+        assert table.rekey_field(**request, cancel=True, timeout_ms=60_000)["cleanup"] == "deferred"
         assert abandoned_path.is_file()
         assert table.file_inventory(operator_secret=secret)["file_generations"][1] == {
             "version": abandoned_version,
@@ -1783,9 +2721,10 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         deploy("old", ["old", "new"])
         with pytest.raises(af.errors.AntflyError):
             table.rekey_field(**request)
+        wrong_field_key: _RekeyRequest = {**request, "field_key_id": "old"}
         with pytest.raises(af.errors.AntflyError):
-            table.rekey_field(**{**request, "field_key_id": "old"}, cancel=True)
-        assert table.rekey_field(**request, cancel=True)["cleanup"] == "removed"
+            table.rekey_field(**wrong_field_key, cancel=True)
+        assert table.rekey_field(**request, cancel=True, timeout_ms=60_000)["cleanup"] == "removed"
         assert not abandoned_path.exists()
         assert table.rekey_field(**request, cancel=True)["cleanup"] == "absent"
         cancelled_request = request.copy()
@@ -1807,11 +2746,13 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         table = db.protected_table("reports")
         assert table.key_dependencies(operator_secret=secret) == original
         assert table.get(token("read", roles[:1]), "1")[1] is None
+        wrong_operation: _RekeyRequest = {**request, "operation_id": secrets.token_hex(16)}
+        wrong_file: _RekeyRequest = {**request, "expected_file_id": secrets.token_hex(16)}
         for action in (
             lambda: table.delete(token("write", roles[1:2]), "1"),
             lambda: table.rewrap_key("field", "new", operator_secret=secret),
-            lambda: table.rekey_field(**{**request, "operation_id": secrets.token_hex(16)}),
-            lambda: table.rekey_field(**{**request, "expected_file_id": secrets.token_hex(16)}),
+            lambda: table.rekey_field(**wrong_operation),
+            lambda: table.rekey_field(**wrong_file),
             lambda: db.backup_to_file(archive, keyring=archive_key, tables=["reports"]),
         ):
             with pytest.raises(af.errors.AntflyError):
@@ -1819,13 +2760,27 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         assert not archive.exists()
         assert table.rekey_field(**request)["rows_copied"] == 2
         copied = 2
+        bulk: _RekeyRequest = {**request, "max_rows": 128}
         while True:
-            result = table.rekey_field(**{**request, "max_rows": 128})
+            result = table.rekey_field(**bulk, stage_only=True)
             assert copied <= result["rows_copied"] <= min(copied + 128, row_count)
-            if result["complete"]:
+            assert result["file_id"] == original["file_id"] and not result["complete"]
+            if "staged_file_id" in result:
                 break
             assert result["rows_copied"] > copied
             copied = result["rows_copied"]
+        assert result["rows_copied"] == row_count
+        claim = dict(file_id=result["staged_file_id"], rows_copied=row_count)
+        assert claim["file_id"] != original["file_id"]
+        with pytest.raises(ValueError):
+            table.rekey_field(**request, stage_only=True, cancel=True)
+        for wrong in (dict(claim, file_id=original["file_id"]), dict(claim, rows_copied=row_count + 1)):
+            with pytest.raises(af.errors.AntflyError):
+                table.rekey_field(**request, verified_successor=wrong)
+        assert table.rekey_field(**bulk, stage_only=True, verified_successor=claim) == result
+        result = table.rekey_field(**request, verified_successor=claim)
+        assert result["complete"] and result["file_id"] == claim["file_id"]
+        assert table.rekey_field(**request, verified_successor=claim) == result
         assert result["rows_copied"] == row_count and result["file_id"] != original["file_id"]
         assert table.rekey_field(**request) == result
         cleanup_retry = table.rekey_field(**cancelled_request, cancel=True)
@@ -1891,9 +2846,10 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
                 b"private\x00\x01",
             )
         else:
+            assert versions is not None
             assert table.get_versioned(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
                 {"patient": {"visits": 1, "notes": "1"}},
-                version,
+                versions[1],
             )
             assert [table.get_versioned(token("read", roles[:1]), str(i))[1] for i in range(3)] == versions
         for i in range(row_count):
@@ -1987,7 +2943,7 @@ def test_document_rekey_with_independent_grants_and_retained_archives(require_na
 
     # Commit a page in a separate process. Only the request and the on-disk
     # cursor are available when the operator resumes the same rotation.
-    request = dict(
+    request = _RekeyPage(
         operation_id=secrets.token_hex(16),
         expected_file_id=before["file_id"],
         file_key_id="file-new",
@@ -2054,7 +3010,8 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
         with pytest.raises(af.errors.AntflyError):
             table.rewrap_key("field", "field-final", operator_secret=secret)
         # Neither failed retry may reset the cursor or consume a row.
-        progress = table.rekey_field(**dict(request, max_rows=1), operator_secret=secret)
+        single_row: _RekeyPage = {**request, "max_rows": 1}
+        progress = table.rekey_field(**single_row, operator_secret=secret)
         assert progress["rows_copied"] == 129
         while not progress["complete"]:
             copied = progress["rows_copied"]

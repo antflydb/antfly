@@ -787,11 +787,23 @@ pub const LocalRotationRequest = struct {
     sequence: u64,
     file_key_id: []const u8,
     field_key_id: []const u8,
+    inspect_only: bool = false,
+    expected_binding: ?[32]u8 = null,
+    nonce: ?[32]u8 = null,
 
     pub const max_bytes = 16 * 1024;
 
     pub fn validate(self: LocalRotationRequest) !void {
         if (self.store_id == 0 or self.sequence == 0) return error.InvalidArgument;
+        // The controller must pin the inspected intent before admission. An
+        // ordinary local admin request carries none of the challenge fields.
+        if (self.nonce) |nonce| {
+            if (std.mem.allEqual(u8, &nonce, 0) or (!self.inspect_only and self.expected_binding == null))
+                return error.InvalidArgument;
+        } else if (self.inspect_only or self.expected_binding != null) return error.InvalidArgument;
+        if (self.expected_binding) |binding| {
+            if (std.mem.allEqual(u8, &binding, 0)) return error.InvalidArgument;
+        }
         try local.common_secret_contract.validateName(self.file_key_id);
         try local.common_secret_contract.validateName(self.field_key_id);
     }
@@ -1014,7 +1026,32 @@ pub const Command = union(enum) {
 };
 
 pub const Control = union(enum) { preflight: Command, observe: Command };
-pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed, rotation_authorized, rotation_cancelled, rotation_cancel_recovered, rotation_committed, rotation_selected } };
+/// Fresh observation from the admitted replica's verified bootstrap ticket.
+/// The nonce correlates a response to the caller's challenge. Authentication
+/// still depends on the enrolled native proofs and secure transport.
+pub const RotationObservation = struct {
+    nonce: [32]u8,
+    binding: [32]u8,
+    cohort: [32]u8,
+    reporter: u64,
+    cut_term: u64,
+    cut_index: u64,
+    manifest_sha256: [32]u8,
+};
+
+pub const Status = struct {
+    file_id: [16]u8,
+    phase: enum { reserved, installed, rotation_authorized, rotation_cancelled, rotation_cancel_recovered, rotation_committed, rotation_selected },
+    rotation: ?RotationObservation = null,
+
+    pub fn nativeJsonSkipField(self: Status, comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "rotation") and self.rotation == null;
+    }
+
+    pub fn jsonStringify(self: Status, stream: anytype) @TypeOf(stream.*).Error!void {
+        try enrollment.writeFields(self, stream);
+    }
+};
 
 pub const max_command_bytes = 16 * 1024;
 const max_record_bytes = 56 * 1024;
@@ -1181,6 +1218,45 @@ pub const Entry = struct {
             .local_capture = true,
             .wrapping_key_refs = refs,
         };
+    }
+
+    /// Resolve both inspection and conditional publication from one ticket.
+    /// Commit the immutable input, including the enrolled placement and the
+    /// exact predecessor. A later capture fills the cut without changing it.
+    pub fn localRotationAdmission(self: Entry, a: std.mem.Allocator, request: LocalRotationRequest, reporter: u64) !struct { intent: Rotation, status: Status } {
+        const intent = try self.localCaptureIntent(a, request, reporter);
+        var status: Status = .{
+            .file_id = self.plan.expected.file_id,
+            .phase = if (intent.cut_index == 0) .installed else if (self.rotation.?.completion == .selected) .rotation_selected else if (self.rotation.?.cutover != null) .rotation_committed else .rotation_authorized,
+        };
+        if (request.nonce) |nonce| {
+            const cohort = self.plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
+            const encoded = try std.json.Stringify.valueAlloc(a, .{
+                .plan = self.plan,
+                .sequence = intent.sequence,
+                .predecessor_sha256 = intent.predecessor_sha256,
+                .wrapping_sha256 = intent.wrapping_sha256,
+            }, .{});
+            defer a.free(encoded);
+            var digest = std.crypto.hash.sha2.Sha256.init(.{});
+            digest.update("antfly/managed-replica-rotation/binding/v1\x00");
+            digest.update(encoded);
+            const binding = digest.finalResult();
+            if (request.expected_binding) |expected| {
+                if (!std.crypto.timing_safe.eql([32]u8, expected, binding))
+                    return error.StoreRootEnrollmentChanged;
+            }
+            status.rotation = .{
+                .nonce = nonce,
+                .binding = binding,
+                .cohort = cohort,
+                .reporter = reporter,
+                .cut_term = intent.cut_term,
+                .cut_index = intent.cut_index,
+                .manifest_sha256 = intent.manifest_sha256,
+            };
+        }
+        return .{ .intent = intent, .status = status };
     }
 
     pub fn hasLiveRotation(self: Entry) bool {
@@ -1642,13 +1718,50 @@ test "managed table file acknowledgment authenticates the physical owner and cur
             var wrong_store = local_request;
             wrong_store.store_id = if (local_request.store_id == 1) 2 else 1;
             try std.testing.expectError(error.StoreRootEnrollmentChanged, fresh.localCaptureIntent(a, wrong_store, reopened));
-            var captured = try fresh.localCaptureIntent(a, local_request, reporter);
+            var inspect = local_request;
+            inspect.inspect_only = true;
+            try std.testing.expectError(error.InvalidArgument, inspect.validate());
+            inspect.nonce = @splat(0);
+            try std.testing.expectError(error.InvalidArgument, inspect.validate());
+            inspect.nonce = @splat(8);
+            const preview = try fresh.localRotationAdmission(a, inspect, reporter);
+            try std.testing.expectEqual(.installed, preview.status.phase);
+            const observed_cut = preview.status.rotation.?;
+            try std.testing.expectEqual(0, observed_cut.cut_index);
+            try std.testing.expectEqualDeep(cohort_plan.cohort_digest.?, observed_cut.cohort);
+            try std.testing.expectEqualDeep(inspect.nonce.?, observed_cut.nonce);
+            try std.testing.expect(fresh.rotation == null);
+            var publish = inspect;
+            publish.inspect_only = false;
+            try std.testing.expectError(error.InvalidArgument, publish.validate());
+            publish.expected_binding = @splat(9);
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, fresh.localRotationAdmission(a, publish, reporter));
+            publish.expected_binding = observed_cut.binding;
+            var different_wrap = publish;
+            different_wrap.file_key_id = "disk-changed";
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, fresh.localRotationAdmission(a, different_wrap, reporter));
+            var different_cohort = fresh;
+            different_cohort.plan.cohort_digest.?[0] ^= 1;
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, different_cohort.localRotationAdmission(a, publish, reporter));
+            var captured = (try fresh.localRotationAdmission(a, publish, reporter)).intent;
+            try std.testing.expectEqualDeep(preview.intent, captured);
             try std.testing.expectEqual(0, captured.cut_index);
             captured.cut_index = 3;
             captured.cut_term = 2;
             captured.manifest_sha256 = @splat(4);
             fresh.rotation = .{ .request = captured };
             try std.testing.expectEqualDeep(captured, try fresh.localCaptureIntent(a, local_request, reopened));
+            inspect.nonce = @splat(6);
+            inspect.expected_binding = observed_cut.binding;
+            const retry = try fresh.localRotationAdmission(a, inspect, reopened);
+            try std.testing.expectEqual(.rotation_authorized, retry.status.phase);
+            const recovered_cut = retry.status.rotation.?;
+            try std.testing.expectEqualDeep(inspect.nonce.?, recovered_cut.nonce);
+            try std.testing.expectEqualDeep(observed_cut.binding, recovered_cut.binding);
+            try std.testing.expectEqual(reopened, recovered_cut.reporter);
+            try std.testing.expectEqual(captured.cut_index, recovered_cut.cut_index);
+            try std.testing.expectEqual(captured.cut_term, recovered_cut.cut_term);
+            try std.testing.expectEqualDeep(captured.manifest_sha256, recovered_cut.manifest_sha256);
         }
         {
             const installation = hybrid;

@@ -28,11 +28,25 @@ const successor = @import("../metadata/managed_checkpoint_successor.zig");
 const cohort = @import("../metadata/managed_replica_cohort.zig");
 const Source = @import("managed_checkpoint_http.zig").Source;
 const A = std.mem.Allocator;
+const LocalBudget = local.common_backup_files.LocalBudget;
+const default_deadline_ms: u64 = 30_000;
+
+// Both the journal and HTTP transport borrow this turn's original clock.
+// Reading input, loading keys and a retry all consume the same budget.
+fn commandContext(budget: *const LocalBudget) !Context {
+    const end = budget.deadline_ns orelse return error.InvalidArguments;
+    return .{
+        .cancellation = budget.token(),
+        .deadline_ns = std.math.cast(u64, end) orelse return error.InvalidArguments,
+        .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&budget.io),
+    };
+}
 
 const usage =
     \\Usage: antfly storage managed-checkpoint <action> --input <json-file>
-    \\  --journal <directory> --keyring <file> --owner <stable-owner> [--url https://host[:port]]
-    \\Or: antfly storage managed-checkpoint owner --input <json-file> --url https://host[:port]
+    \\  --journal <directory> --keyring <file> --owner <stable-owner> [--url https://host[:port]] [--deadline-ms N]
+    \\Or: antfly storage managed-checkpoint owner --input <json-file> --url https://host[:port] [--deadline-ms N]
+    \\The deadline covers one invocation including input, journal and HTTP work. Default 30000 ms.
     \\Owner sends one local action with ANTFLY_API_KEY. Verify state before retrying.
     \\
     \\Local actions are enroll, preview, pause, resume and refresh.
@@ -94,6 +108,7 @@ const Options = struct {
     keyring: []const u8 = "",
     owner: []const u8 = "",
     origin: ?[]const u8 = null,
+    deadline_ms: ?u64 = null,
 
     fn parse(name: []const u8, args: anytype) !Options {
         var opts: Options = .{ .action = std.meta.stringToEnum(Action, name) orelse return error.InvalidArguments };
@@ -110,6 +125,8 @@ const Options = struct {
                 opts.owner = value
             else if (std.mem.eql(u8, flag, "--url") and opts.origin == null)
                 opts.origin = value
+            else if (std.mem.eql(u8, flag, "--deadline-ms") and opts.deadline_ms == null)
+                opts.deadline_ms = try LocalBudget.parseMillis(value)
             else
                 return error.InvalidArguments;
         }
@@ -179,6 +196,7 @@ const Report = struct {
 const OwnerOptions = struct {
     input: []const u8 = "",
     origin: []const u8 = "",
+    deadline_ms: ?u64 = null,
 
     fn parse(args: anytype) !OwnerOptions {
         var opts: OwnerOptions = .{};
@@ -189,6 +207,8 @@ const OwnerOptions = struct {
                 opts.input = value
             else if (std.mem.eql(u8, flag, "--url") and opts.origin.len == 0)
                 opts.origin = value
+            else if (std.mem.eql(u8, flag, "--deadline-ms") and opts.deadline_ms == null)
+                opts.deadline_ms = try LocalBudget.parseMillis(value)
             else
                 return error.InvalidArguments;
         }
@@ -199,11 +219,14 @@ const OwnerOptions = struct {
 
 fn runOwner(init: std.process.Init, args: *std.process.Args.Iterator) !void {
     const opts = try OwnerOptions.parse(args);
+    const budget = try LocalBudget.init(init.io, opts.deadline_ms orelse default_deadline_ms);
+    const context = try commandContext(&budget);
     const rpc = @import("managed_checkpoint_http.zig");
     const a = init.gpa;
+    try budget.check();
     const raw = try local.cmd_cli_io.readFileAlloc(init.io, a, opts.input, rpc.owner_limit + 1);
     defer a.free(raw);
-    const reply = try rpc.owner(a, init.io, opts.origin, init.environ_map.get("ANTFLY_API_KEY"), raw);
+    const reply = try rpc.owner(a, init.io, context, opts.origin, init.environ_map.get("ANTFLY_API_KEY"), raw);
     defer a.free(reply);
     var buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writer(init.io, &buffer);
@@ -222,6 +245,7 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !void {
         runOwner(init, args) catch |err| {
             const message = switch (@as(anyerror, err)) {
                 error.InvalidArguments, error.InvalidCheckpointOwnerRequest => "invalid checkpoint owner input",
+                error.CheckpointOwnerRequestNotSent => "checkpoint owner request stopped before dispatch",
                 error.Forbidden => "checkpoint owner access denied",
                 error.InvalidCheckpointOrigin, error.InvalidAntflyTlsKeyExchange => "checkpoint owner requires a hybrid HTTPS origin",
                 error.InvalidApiKey, error.MissingApiKey => "checkpoint owner requires ANTFLY_API_KEY",
@@ -246,28 +270,32 @@ pub fn run(init: std.process.Init, args: *std.process.Args.Iterator) !void {
 
 fn execute(init: std.process.Init, name: []const u8, args: *std.process.Args.Iterator, report: *Report) !void {
     const options = try Options.parse(name, args);
+    const budget = try LocalBudget.init(init.io, options.deadline_ms orelse default_deadline_ms);
+    var context = try commandContext(&budget);
     const a = init.gpa;
+    try budget.check();
     const raw = try local.cmd_cli_io.readFileAlloc(init.io, a, options.input, input_limit);
     defer a.free(raw);
+    try budget.check();
     const parsed = try record_reader.parseFromSlice(Input, a, raw, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     const input = &parsed.value;
     try input.validate(options.action);
+    try budget.check();
     var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = init.io, .path = options.keyring };
     try ring.validate();
+    try budget.check();
     const keys: local.common_directory_key.Managed = .{ .io = init.io, .owner = options.owner, .provider = ring.provider() };
     var source = try Source.init(a, init.io, options.origin, init.environ_map.get("ANTFLY_API_KEY"));
     defer source.deinit(a);
     // Local authorization here covers only use of the operator's own
     // keyring. The server independently checks the request credential.
-    const context: Context = .{
-        .setting_admin = true,
-        .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s,
-    };
+    context.setting_admin = true;
     try drive(a, context, &source, options, input, keys, report);
 }
 
 fn drive(a: A, context: Context, source: anytype, options: Options, input: *const Input, keys: local.common_directory_key.Managed, report: *Report) !void {
+    try context.ensureActive();
     const controller = if (input.current) |current| try plan.Controller.init(a, current) else null;
     const binding = if (controller) |*active| active.binding() else input.binding.?;
     const store = if (options.action == .enroll)
@@ -336,6 +364,57 @@ fn advance(a: A, context: Context, source: anytype, action: Action, input: *cons
     return turn.advance(source, step);
 }
 
+test "managed checkpoint activation operator budgets input and rejects cancellation before journal mutation" {
+    const t = std.testing;
+    const Clock = struct {
+        threadlocal var elapsed_ms: u64 = 0;
+        threadlocal var stopped: bool = false;
+
+        fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .awake) return clock.now(t.io);
+            return .{ .nanoseconds = @as(i96, elapsed_ms) * std.time.ns_per_ms };
+        }
+
+        fn check(_: ?*anyopaque) std.Io.Cancelable!void {
+            if (stopped) return error.Canceled;
+        }
+    };
+    var io = t.io;
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
+    vtable.checkCancel = Clock.check;
+    io.vtable = &vtable;
+    Clock.elapsed_ms = 0;
+    Clock.stopped = false;
+    const budget = try LocalBudget.init(io, default_deadline_ms);
+    // Time spent loading the request must not be added back during setup.
+    Clock.elapsed_ms = 5000;
+    var context = try commandContext(&budget);
+    try t.expect(!context.setting_admin);
+    const remaining = (try context.remainingTimeoutMs()).?;
+    try t.expect(remaining > 0 and remaining <= default_deadline_ms - Clock.elapsed_ms);
+    context.setting_admin = true;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(t.allocator, ".zig-cache/tmp/{s}/journal", .{tmp.sub_path});
+    defer t.allocator.free(path);
+    const options: Options = .{ .action = .preview, .journal_path = path };
+    const input: Input = .{ .binding = .{ .ref = .{ .data_group = 37, .operation = @splat(3) }, .voters = 3 }, .generation = 1 };
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = t.allocator, .io = io, .path = "unavailable" };
+    const keys: local.common_directory_key.Managed = .{ .io = io, .owner = "test-owner", .provider = ring.provider() };
+    var source: Source = .{};
+    var report: Report = .{};
+    defer report.deinit(t.allocator);
+    Clock.stopped = true;
+    try t.expectError(error.Canceled, drive(t.allocator, context, &source, options, &input, keys, &report));
+    Clock.stopped = false;
+    Clock.elapsed_ms = default_deadline_ms;
+    try t.expect(context.isCancellationRequested());
+    try t.expectError(error.DeadlineExceeded, drive(t.allocator, context, &source, options, &input, keys, &report));
+    try t.expect(report.journal == null and report.generation == null);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "journal", .{}));
+}
+
 test "managed checkpoint activation operator accepts only typed administrative actions and independent recovery pins" {
     const t = std.testing;
     std.mem.doNotOptimizeAway(&run);
@@ -354,8 +433,9 @@ test "managed checkpoint activation operator accepts only typed administrative a
         var args: Args = .{ .values = &remote };
         try t.expectError(error.InvalidArguments, Options.parse(name, &args));
     }
-    var owner_args: Args = .{ .values = &.{ "--url", "https://db", "--input", "owner.json" } };
+    var owner_args: Args = .{ .values = &.{ "--url", "https://db", "--input", "owner.json", "--deadline-ms", "50" } };
     const owner_options = try OwnerOptions.parse(&owner_args);
+    try t.expectEqual(@as(u64, 50), owner_options.deadline_ms.?);
     try t.expectEqualStrings("owner.json", owner_options.input);
     try t.expectEqualStrings("https://db", owner_options.origin);
     var journal_args: Args = .{ .values = &remote };
@@ -364,6 +444,12 @@ test "managed checkpoint activation operator accepts only typed administrative a
     try t.expectError(error.InvalidArguments, OwnerOptions.parse(&no_origin));
     var duplicate_origin: Args = .{ .values = &.{ "--input", "owner.json", "--url", "https://one", "--url", "https://two" } };
     try t.expectError(error.InvalidArguments, OwnerOptions.parse(&duplicate_origin));
+    var duplicate_deadline: Args = .{ .values = &.{ "--url", "https://db", "--input", "owner.json", "--deadline-ms", "50", "--deadline-ms", "20" } };
+    try t.expectError(error.InvalidArguments, OwnerOptions.parse(&duplicate_deadline));
+    var limited: Args = .{ .values = &(remote ++ [_][]const u8{ "--deadline-ms", "250" }) };
+    try t.expectEqual(@as(u64, 250), (try Options.parse("verify", &limited)).deadline_ms.?);
+    var invalid_deadline: Args = .{ .values = &(flags ++ [_][]const u8{ "--deadline-ms", "0" }) };
+    try t.expectError(error.InvalidArguments, Options.parse("preview", &invalid_deadline));
     var stray: Args = .{ .values = &(remote ++ [_][]const u8{ "--token", "denied" }) };
     try t.expectError(error.InvalidArguments, Options.parse("retry", &stray));
     var duplicate: Args = .{ .values = &(remote ++ [_][]const u8{ "--owner", "other" }) };

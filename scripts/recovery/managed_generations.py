@@ -27,6 +27,7 @@ from recovery.evidence import file_generation, hash_generation, validate_data_ro
 from recovery.key_dependency import (
     MANAGED_PRIMARY_FORMAT,
     ORDINARY_STATE_FORMAT,
+    ORDINARY_STATE_TREES,
     PHYSICAL_FORMAT,
     RAFT_DIRECTORY_ROLES,
     physical_descriptors,
@@ -312,6 +313,43 @@ def require_idle(path, generation, *, allow_payload=False):
         os.close(fd)
 
 
+def physical_generations(source, *, ordinary=False, visit_file=None):
+    """Pin one stopped tree and verify the owner locks throughout its walk."""
+    root_lock = source / REPLICA_ROOT_LOCK
+    pending = [source]
+    observed = []
+    if ordinary:
+        root = source.lstat()
+        if not stat.S_ISDIR(root.st_mode):
+            raise ValueError("expected an ordinary Raft node directory")
+        observed.append((source, file_generation(root)))
+        if source.parent.name in GENERATION_DIRS or os.path.lexists(
+            source / "cohort.manifest"
+        ):
+            raise ManagedCoverageError("managed_physical_generation_required")
+        pending = [source / name for name in ORDINARY_STATE_TREES]
+        if os.path.lexists(root_lock):
+            pending.append(root_lock)
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if path == root_lock:
+            require_idle(path, file_generation(info))
+        elif stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                if len(observed) + len(pending) >= 65_536:
+                    raise ValueError("too many physical generation members")
+                pending.append(child)
+        elif path == source or not stat.S_ISREG(info.st_mode):
+            raise ValueError("unexpected physical generation file type")
+        elif path.name in OWNER_LOCKS:
+            require_idle(path, file_generation(info))
+        if visit_file is not None and stat.S_ISREG(info.st_mode):
+            visit_file(path, info.st_size)
+        observed.append((path, file_generation(info)))
+    return observed
+
+
 def register(receipts, path, item, audit):
     """Only authenticated, non-destroyed rows can cover a present artifact."""
     fmt = item["format"]
@@ -594,7 +632,7 @@ def _replica_root(path, fmt):
     return None
 
 
-def scope_claims(base, items, roots):
+def scope_claims(base, items, roots, *, members=None):
     """Bind managed receipts to the same stopped root across fleet replay."""
     roots = set(roots)
     claims, missing = {}, set()
@@ -613,6 +651,8 @@ def scope_claims(base, items, roots):
         base_root = _replica_root(path, fmt)
         if base_root is None:
             continue
+        if members is not None:
+            members[item["ref"]] = path, base_root, fmt, item["sha256"]
         covered = False
         for root in (base_root, *base_root.parents):
             if root in roots:
@@ -640,10 +680,24 @@ def record_coverage(base, items, rows):
 
 
 def require_coverage(base, items, rows):
+    """Validate local references and bind the physical members for fleet replay."""
     indexed = {Path(row["path"]): row for row in rows}
-    claims, missing = scope_claims(base, items, indexed)
+    members = {}
+    claims, missing = scope_claims(base, items, indexed, members=members)
     if missing or any(
         row.get("managed_generation_refs", []) != claims.get(root, [])
         for root, row in indexed.items()
     ):
         raise ManagedCoverageError("incomplete_managed_generation_coverage")
+
+    # A rewrap can replace a capture or selector without changing a single
+    # directory.key. References are local to each inventory, so compare paths
+    # and authenticated bytes, including complete walks with no managed members.
+    bindings = [
+        (("managed_member", path), (owner, fmt, digest))
+        for path, owner, fmt, digest in members.values()
+    ]
+    for root in indexed:
+        paths = frozenset(members[ref][0] for ref in claims.get(root, ()))
+        bindings.append((("managed_walk", root), paths))
+    return bindings

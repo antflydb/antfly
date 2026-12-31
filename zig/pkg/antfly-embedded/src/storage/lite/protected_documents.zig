@@ -19,6 +19,7 @@
 const std = @import("std");
 const record_reader = @import("antfly-json").records;
 const db = @import("connection.zig");
+const RequestContext = @import("../../api/operation.zig").RequestContext;
 const record = @import("../../common/secret_record.zig");
 const contract = @import("../../common/secret_contract.zig");
 pub const principal_authority = @import("../../usermgr/row_policy_authority.zig");
@@ -33,7 +34,8 @@ const field_domain = "antfly/lite/aes256-gcm/managed-value/v1";
 const ManagedKeyEnvelope = record.KeyEnvelope(@sizeOf(record.DataKey), error.CorruptInput);
 const Sha = std.crypto.hash.sha2.Sha256;
 const salt_len = FileCipher.salt_len;
-const field_overhead = salt_len + Cipher.tag_length;
+pub const field_overhead = salt_len + Cipher.tag_length;
+const CopyWork = @import("protected_copy.zig").Work;
 const max_document = 256 * 1024;
 
 pub const DependencyReport = struct {
@@ -68,7 +70,35 @@ const ColumnSchema = column_schema;
 pub const column_values = @import("protected_column_values.zig");
 
 pub const definition = @import("protected_table_definition.zig");
+pub const document_filter = @import("protected_document_filter.zig");
 pub const Policy = definition.Policy;
+pub const SqlLimits = @import("protected_column_sql.zig").Limits;
+
+const QueryBudget = @import("../../sql/memory_budget.zig");
+
+/// Per point read, set by the trusted owner. The grant cannot raise it.
+pub const DocumentLimits = struct {
+    const maximum = @import("../../sql/resource_limits.zig").default_memory_bytes;
+    memory_bytes: usize = maximum,
+    /// All selected plaintext and one decoded envelope, including its
+    /// salt and tag. Zero allows public reads without opening any value.
+    decryption_bytes: usize = maximum,
+
+    pub fn validate(self: DocumentLimits) !void {
+        if (self.memory_bytes == 0 or self.memory_bytes > maximum or self.decryption_bytes > maximum)
+            return error.InvalidArgument;
+    }
+};
+
+/// Only the local caller receives these counters. No paths, values or
+/// sizes of unselected fields appear in the report.
+pub const DocumentWork = struct {
+    primary_lookups: usize = 0,
+    matched: bool = false,
+    decryption_bytes: usize = 0,
+    decrypted_cells: usize = 0,
+    result_bytes: usize = 0,
+};
 
 const key_policy = @import("../../common/primary_key_policy.zig");
 pub const Replica = key_policy.ManagedTableReplica;
@@ -163,6 +193,10 @@ pub const Config = struct {
     /// Live SQL ACL/membership epoch of the authenticated catalog. Required by
     /// relational handles. The immutable enrollment epoch is its lower bound.
     sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
+    /// Local query admission only. Never included in a policy commitment,
+    /// backup, replication request, or signed read grant.
+    sql_limits: SqlLimits = .{},
+    document_limits: DocumentLimits = .{},
     file_keys: record.KeyProvider,
     field_keys: ?record.KeyProvider,
     replica: ?Replica = null,
@@ -204,15 +238,12 @@ pub fn validateEnrollment(a: A, io: std.Io, config: Config, schema: ?[]const u8)
 
 /// Verify the concrete destination and round-trip the exact key before
 /// publishing either a field-key or a file-scope rotation.
-fn wrapForRotation(owner: ManagedKeyEnvelope, a: A, io: std.Io, key: *const record.DataKey, target: []const u8) ![]u8 {
-    const encoded = try owner.wrap(a, io, key);
-    errdefer a.free(encoded);
-    if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, target)) return error.InvalidArgument;
-    var verified: record.DataKey = undefined;
-    defer std.crypto.secureZero(u8, &verified);
-    _ = try owner.unlock(encoded, &verified);
-    if (!std.crypto.timing_safe.eql(record.DataKey, verified, key.*)) return error.CorruptInput;
-    return encoded;
+fn wrapForRotation(owner: ManagedKeyEnvelope, a: A, io: std.Io, key: *const record.DataKey, target: []const u8) !record.SealedEnvelope {
+    const issued = try owner.wrapTracked(a, io, key);
+    errdefer a.free(issued.encoded);
+    if (!std.mem.eql(u8, issued.dependency.key_id, target)) return error.InvalidArgument;
+    try owner.verifyIssued(issued, key);
+    return issued;
 }
 
 const FileKeys = struct {
@@ -248,12 +279,12 @@ const FileKeys = struct {
         const self: *FileKeys = @ptrCast(@alignCast(ptr));
         var buf: [97]u8 = undefined;
         const owner = try self.scopeEnvelope(id, &buf);
-        const encoded = if (self.rotation_key_id) |target|
+        const issued = if (self.rotation_key_id) |target|
             try wrapForRotation(owner, a, self.io, key, target)
         else
-            try owner.wrap(a, self.io, key);
-        errdefer a.free(encoded);
-        return .{ .key_id = try std.fmt.allocPrint(a, "{s}/{x}", .{ self.label(), &self.binding }), .bytes = encoded };
+            try owner.wrapTracked(a, self.io, key);
+        errdefer a.free(issued.encoded);
+        return .{ .key_id = try std.fmt.allocPrint(a, "{s}/{x}", .{ self.label(), &self.binding }), .bytes = issued.encoded };
     }
 
     fn unwrap(ptr: *anyopaque, id: record.Identity, key_id: []const u8, wrapped: []const u8, key: *record.DataKey) !void {
@@ -268,7 +299,7 @@ const FileKeys = struct {
     }
 
     fn scoped(self: *FileKeys) record.KeyProvider {
-        return .{ .ptr = self, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
+        return .{ .ptr = self, .wrapping = .scoped, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
     }
 };
 
@@ -305,11 +336,8 @@ const FileProtection = struct {
 
     fn fromAuthenticated(envelope: []const u8) !FileProtection {
         const outer = try record.decode(envelope);
-        const inner = try record.decode(outer.wrapped_key);
-        // The outer ID identifies the table binding. Only the inner
-        // authenticated envelope names the actual provider key.
         return .{
-            .dependency = .{ .identity = inner.identity, .key_id = inner.key_id, .cipher = inner.cipher },
+            .dependency = try record.KeyDependency.fromAuthenticated(envelope, .scoped),
             .envelope_cipher = outer.cipher,
         };
     }
@@ -401,6 +429,10 @@ const State = struct {
     field_id: [64]u8 = undefined,
     frozen: std.atomic.Value(bool) = .init(false),
     wrapped: []u8 = &.{},
+    // Borrowed from wrapped. The enclosing Lite catalog authenticates
+    // membership even on a public-only mount. Recovery still requires
+    // verifying the field key through the independent field provider.
+    field_dependency: ?record.KeyDependency = null,
     mutex: std.Io.Mutex = .init,
     rekey_mutex: std.Io.Mutex = .init,
     rekey_fence_sync_pending: bool = false,
@@ -410,6 +442,8 @@ const State = struct {
     schema_bytes: ?[]const u8 = null,
 
     fn allocate(a: A, io: std.Io, cfg: Config, schema: ?[]const u8) !*State {
+        try cfg.sql_limits.validate();
+        try cfg.document_limits.validate();
         if (cfg.signing_secret.len < 32 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
         if (cfg.grant_secret) |grant_key| {
             if (grant_key.len < 32 or grant_key.len > 4096 or std.mem.eql(u8, grant_key, cfg.signing_secret))
@@ -420,6 +454,7 @@ const State = struct {
         state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id } };
         errdefer state.arena.deinit();
         const scratch = state.arena.allocator();
+        if (state.config.sql_limits.encrypted_spill) |*spill| spill.directory = try scratch.dupe(u8, spill.directory);
         if (cfg.file_wrapping_key_id) |id| {
             state.config.file_wrapping_key_id = try scratch.dupe(u8, id);
             state.file_keys.rotation_key_id = state.config.file_wrapping_key_id;
@@ -500,7 +535,7 @@ const State = struct {
     pub const Grant = struct {
         access: roles.Access,
         decrypted_fields: FieldMask = .empty,
-        readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty,
+        readable_indexes: ColumnSchema.IndexMask = .empty,
         revision: u64,
         epoch: u64,
         expires: i64,
@@ -521,6 +556,19 @@ const State = struct {
     };
 
     pub fn admit(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !Grant {
+        var verified = try self.admitVerified(token, access, decrypt, false);
+        defer verified.proof.deinit();
+        return verified.grant;
+    }
+
+    const VerifiedGrant = struct {
+        grant: Grant,
+        proof: std.json.Parsed(roles.Payload),
+    };
+
+    // Keep the signed selection alive only for an owner projecting its point
+    // reply. No borrowed paths or principal data escape in a retained Grant.
+    fn admitVerified(self: *State, token: []const u8, access: roles.Access, decrypt: bool, project_document: bool) !VerifiedGrant {
         const p = self.config.policy;
         const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
         var scope = p.principalScope(access);
@@ -529,11 +577,12 @@ const State = struct {
             if (scope.catalog_epoch < p.catalog_epoch) return error.Forbidden;
         }
         var proof = try roles.verify(self.alloc, self.config.grant_secret orelse self.config.signing_secret, self.config.issuer, scope, @intCast(now), token);
-        defer proof.deinit();
+        errdefer proof.deinit();
         const user = proof.value;
         if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null)
             return error.Forbidden;
-        if (user.document_projection.len != 0 and (self.column_schema != null or !decrypt)) return error.Forbidden;
+        if (user.document_projection.len != 0 and (self.column_schema != null or (!decrypt and !project_document))) return error.Forbidden;
+        if (user.document_filter_json != null and (self.column_schema != null or !project_document)) return error.Forbidden;
         if (user.sql_projection != null and (self.column_schema == null or !decrypt)) return error.Forbidden;
         const grants = if (self.column_schema != null) user.sql_roles else user.roles;
         if (!hasRole(grants, if (access == .write) p.write_role else p.read_role)) return error.Forbidden;
@@ -553,15 +602,15 @@ const State = struct {
                 if (!selected.subsetOf(fields)) return error.Forbidden;
                 fields = selected;
             }
-            // A public-only projection still requires decrypt authority.
-            // Intersect before revealDocument can open any field envelope.
+            // An explicit decrypt request still requires decrypt authority
+            // even when its signed projection selects only public fields.
             if (user.document_projection.len != 0) {
                 for (p.paths(), 0..) |path, i| {
                     if (!user.selectsDocumentPath(path)) fields.unset(i);
                 }
             }
         }
-        var readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty;
+        var readable_indexes: ColumnSchema.IndexMask = .empty;
         if (access == .read) if (self.column_schema) |schema| {
             for (schema.indexes, 0..) |index, i| {
                 if (index.read_role == null or hasRole(grants, index.read_role.?)) readable_indexes.set(i);
@@ -577,7 +626,28 @@ const State = struct {
             .principal_instance = user.managed_principal_instance,
         };
         try grant.check(self);
-        return grant;
+        return .{ .grant = grant, .proof = proof };
+    }
+
+    /// Document and column point reads have one I/O boundary. In particular
+    /// an absent row or filter miss discloses information, even when no field
+    /// key is resolved. Revalidate both the grant and the request after I/O.
+    fn lookupGranted(self: *State, a: A, grant: Grant, row: []const u8, options: db_types.LookupOptions, context: *const RequestContext) !?db_types.LookupResult {
+        try context.ensureActive();
+        var opts = options;
+        opts.execution_deadline_ns = context.deadline_ns;
+        opts.execution_io = context.deadline_io;
+        opts.cancellation = if (context.cancellation.ptr != null) context.cancellation else null;
+        var result = self.connection.db.lookup(a, row, opts) catch |err| {
+            // The storage probe uses bool cancellation. Preserve a scoped
+            // timeout or caller cancellation reported by the request owner.
+            if (err == error.Timeout or err == error.Cancelled) try context.ensureActive();
+            return err;
+        };
+        errdefer if (result) |*saved| saved.deinit(a);
+        try grant.check(self);
+        try context.ensureActive();
+        return result;
     }
 
     fn commitGranted(self: *State, grant: Grant, request: db_types.BatchRequest) !void {
@@ -592,6 +662,12 @@ const State = struct {
         return .{ .provider = provider, .identity = self.keyIdentity() };
     }
 
+    fn installFieldEnvelope(self: *State, owned: []u8, dependency: record.KeyDependency) void {
+        self.alloc.free(self.wrapped);
+        self.wrapped = owned;
+        self.field_dependency = dependency;
+    }
+
     fn secret(self: *State) !*const record.DataKey {
         const provider = self.config.field_keys orelse return error.ProtectedFieldKeyRequired;
         self.mutex.lockUncancelable(self.io);
@@ -599,7 +675,8 @@ const State = struct {
         if (self.field_key == null) {
             var key: record.DataKey = undefined;
             defer std.crypto.secureZero(u8, &key);
-            _ = try self.fieldEnvelope(provider).unlock(self.wrapped, &key);
+            const verified = try self.fieldEnvelope(provider).unlock(self.wrapped, &key);
+            if (!verified.eql(self.field_dependency orelse return error.ProtectedFieldKeyRequired)) return error.CorruptInput;
             self.field_key = key;
         }
         return &self.field_key.?;
@@ -608,7 +685,8 @@ const State = struct {
     /// Re-read the committed envelope even if this owner has a cached data
     /// key. This makes a retry after an uncertain publication authenticate
     /// the surviving credential before acknowledging the rotation.
-    fn rewrapField(self: *State, destination: record.KeyProvider, target_id: []const u8) !bool {
+    fn rewrapField(self: *State, destination: record.KeyProvider, target_id: []const u8, work: CopyWork) !bool {
+        try work.check();
         try contract.validateName(target_id);
         if (!db.openModeCanWrite(self.connection.open_mode)) return error.ReadOnly;
         const source = self.config.field_keys orelse return error.ProtectedFieldKeyRequired;
@@ -623,19 +701,21 @@ const State = struct {
         const already = std.mem.eql(u8, current.key_id, target_id);
         var plain: record.DataKey = undefined;
         defer std.crypto.secureZero(u8, &plain);
-        _ = try self.fieldEnvelope(if (already) destination else source).unlock(existing, &plain);
+        const verified = try self.fieldEnvelope(if (already) destination else source).unlock(existing, &plain);
+        try work.check();
         if (already) {
-            self.alloc.free(self.wrapped);
-            self.wrapped = existing;
+            self.installFieldEnvelope(existing, verified);
             retained = true;
             return false;
         }
         const next = try wrapForRotation(self.fieldEnvelope(destination), self.alloc, self.io, &plain, target_id);
-        errdefer self.alloc.free(next);
-        try store.putCatalogRecord(self.catalogKey(), next);
+        errdefer self.alloc.free(next.encoded);
+        // Check before the durable update. The write, sync and in-memory
+        // switch form one non-interruptible commit boundary.
+        try work.check();
+        try store.putCatalogRecord(self.catalogKey(), next.encoded);
         try self.connection.db.sync(true);
-        self.alloc.free(self.wrapped);
-        self.wrapped = next;
+        self.installFieldEnvelope(next.encoded, next.dependency);
         return true;
     }
 
@@ -643,9 +723,12 @@ const State = struct {
         var generation = try s.connection.backend.native_docstore.?.file.captureGenerationKey(s.alloc) orelse return error.LiteFileKeyRequired;
         errdefer generation.deinit(s.alloc);
         const file_cipher = @import("file_cipher.zig").FileCipher;
-        var recovered = try file_cipher.unlock(s.alloc, s.file_keys.scoped(), generation.cipher.file_id, generation.envelope);
+        var verified: record.KeyDependency = undefined;
+        var recovered = try file_cipher.unlockWithDependency(s.file_keys.scoped(), generation.cipher.file_id, generation.envelope, &verified);
         defer recovered.deinit();
         if (!std.crypto.timing_safe.eql(record.DataKey, recovered.key, generation.cipher.key)) return error.CorruptInput;
+        const registered = (try s.connection.backend.native_docstore.?.file.keyDependency()) orelse return error.LiteFileKeyRequired;
+        if (!verified.eql(registered)) return error.SourceFileChanged;
         return generation;
     }
 
@@ -814,16 +897,6 @@ fn locateField(root: *std.json.Value, path: []const u8) ?LocatedField {
     return null;
 }
 
-const DocumentPath = enum { public, private, overlaps_private };
-
-fn documentPath(policy: *const Policy, path: []const u8) DocumentPath {
-    for (policy.paths()) |field| {
-        if (std.mem.eql(u8, path, field)) return .private;
-        if (definition.ancestorPath(path, field) or definition.ancestorPath(field, path)) return .overlaps_private;
-    }
-    return .public;
-}
-
 const PrivateDocumentInputs = struct {
     values: [max_protected_fields]*std.json.Value = undefined,
     plaintext: [max_protected_fields][]u8 = undefined,
@@ -939,6 +1012,16 @@ pub const Table = opaque {
         source_sha256: [32]u8,
         rows: u64,
         resumed_rows: u64 = 0,
+        copy_complete: bool = true,
+    };
+
+    /// The catalog owns the reservation. A controller supplies the acknowledged
+    /// high-water mark so a lost response cannot consume a second window.
+    pub const CopyWindow = struct {
+        operation_id: [16]u8,
+        after_rows: u64,
+        max_rows: u32,
+        work: CopyWork = .{},
     };
 
     pub const CopySession = struct {
@@ -946,6 +1029,7 @@ pub const Table = opaque {
         reserve: *const fn (*anyopaque, [16]u8) anyerror!void,
         discard: *const fn (*anyopaque) anyerror!void,
         resume_stage: ?[16]u8 = null,
+        window: ?CopyWindow = null,
         retained: bool = false,
     };
 
@@ -974,27 +1058,37 @@ pub const Table = opaque {
             self.stage.release();
         }
 
-        pub fn checkpoint(self: Candidate) !@import("embedded_catalog.zig").Migration {
+        pub fn checkpoint(self: Candidate, work: CopyWork) !@import("embedded_catalog.zig").Migration {
             const io = self.stage.io;
-            const digest = try migrationDigest(io, self.stage.path);
+            if (!self.receipt.copy_complete) return error.InvalidArgument;
+            const digest = try migrationDigest(io, self.stage.path, work);
             try fs.syncDirPortable(io, self.stage.dir);
             try fs.syncDirPortable(io, std.fs.path.dirname(self.stage.dir) orelse ".");
+            try work.check();
             return .{ .stage = self.stage.token, .source_sha256 = self.receipt.source_sha256, .file_sha256 = digest, .rows = self.receipt.rows, .resumed_rows = self.receipt.resumed_rows };
         }
     };
 
-    pub fn migrationDigest(io: std.Io, path: []const u8) ![32]u8 {
+    pub fn migrationDigest(io: std.Io, path: []const u8, work: CopyWork) ![32]u8 {
+        try work.check();
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.SourceFileChanged;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        try @import("../../api/backups.zig").hashFileContents(io, file, stat, &hash);
+        try @import("../../api/backups.zig").hashFileContentsCancellable(io, file, stat, &hash, work.cancellation());
         return hash.finalResult();
     }
 
     pub fn preparePlaintext(a: A, io: std.Io, source_path: []const u8, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession) !Candidate {
+        const work: CopyWork = if (session != null and session.?.window != null) session.?.window.?.work else .{};
+        try work.check();
         const resuming = session != null and session.?.resume_stage != null;
+        if (session) |copy| if (copy.window) |window| {
+            if (window.max_rows == 0 or window.max_rows > 256 or
+                (!resuming and window.after_rows != 0)) return error.InvalidArgument;
+        };
+        const validate_now = !resuming or session.?.window == null;
         if (config.replica != null or (if (resuming)
             config.enrollment != .confirmed or config.enrolled_file_id == null
         else
@@ -1007,8 +1101,8 @@ pub const Table = opaque {
             defer file.close(io);
             const stat = try file.stat(io);
             if (stat.size > 16 * 1024 * 1024 * 1024) return error.StreamTooLong;
-            try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, source_path, file, stat, expected_sha256);
-            return migrateSource(a, io, null, file, stat, destination, expected_sha256, config, schema, session);
+            if (validate_now) try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, source_path, file, stat, expected_sha256, work.cancellation());
+            return migrateSource(a, io, source_path, null, file, stat, destination, expected_sha256, config, schema, session, work);
         }
         var source = try db.Connection.open(a, source_path, .query_readonly);
         defer source.close();
@@ -1016,8 +1110,8 @@ pub const Table = opaque {
         if (native.file.page_cipher != null) return error.InvalidProtectedFieldPolicy;
         const file = native.file.file;
         const stat = try file.stat(io);
-        try verifySource(io, file, stat, expected_sha256);
-        return migrateSource(a, io, &source, file, stat, destination, expected_sha256, config, schema, session);
+        if (validate_now) try verifySource(io, file, stat, expected_sha256, work);
+        return migrateSource(a, io, source_path, &source, file, stat, destination, expected_sha256, config, schema, session, work);
     }
 
     fn validateMigrationSource(a: A, source: *db.Connection, schema: ?[]const u8) !void {
@@ -1063,7 +1157,126 @@ pub const Table = opaque {
         }
     }
 
-    fn migrateSource(a: A, io: std.Io, direct: ?*db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession) !Candidate {
+    // A bounded import keeps one read-only encrypted image. Both the
+    // original generation and the exact closed image are pinned by the
+    // destination catalog. Recreate disposable scratch if it disappeared
+    // after a crash. Never adopt an unrelated file from the stage.
+    const migration_input_key = "\x00antfly/protected-table/copy-input/v1";
+
+    fn inputGeneration(expected: [32]u8, stat: std.Io.File.Stat, portable: bool) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&expected);
+        hash.update(&.{@intFromBool(portable)});
+        @import("../../api/backups.zig").hashLocalArtifactStat(&hash, stat);
+        return hash.finalResult();
+    }
+
+    const MigrationInput = struct {
+        raw: std.Io.File,
+        stat: std.Io.File.Stat,
+        expected: [32]u8,
+        path: []const u8,
+        mirror: ?[]const u8,
+        mirror_digest: ?[32]u8 = null,
+        work: CopyWork,
+
+        fn validate(input: MigrationInput, a: A, io: std.Io) !void {
+            if (input.mirror != null) {
+                try @import("restore_staging.zig").validateLiteRestoreArchive(a, io, input.path, input.raw, input.stat, input.expected, input.work.cancellation());
+            } else try verifySource(io, input.raw, input.stat, input.expected, input.work);
+        }
+
+        fn prepare(input: *MigrationInput, target: *State, io: std.Io, stage: StagedFile, bounded: bool, resuming: bool, imported: *?db.Connection) !void {
+            const a = target.alloc;
+            const store = target.connection.backend.native_docstore.?;
+            const source_stamp = inputGeneration(input.expected, input.stat, input.mirror != null);
+            const saved = if (bounded and resuming) try store.getCatalogRecordAlloc(a, migration_input_key) else null;
+            defer if (saved) |receipt_bytes| a.free(receipt_bytes);
+            if (saved) |receipt_bytes| {
+                const want_len: usize = if (input.mirror == null) 32 else 96;
+                if (receipt_bytes.len != want_len or !std.mem.eql(u8, receipt_bytes[0..32], &source_stamp))
+                    return error.SourceFileChanged;
+            } else if (resuming and bounded) {
+                // A crash can follow reservation but precede the first pin.
+                try input.validate(a, io);
+            }
+            const path = input.mirror orelse {
+                if (bounded and saved == null) try store.putCatalogRecord(migration_input_key, &source_stamp);
+                return;
+            };
+            const opts: db.Connection.Options = .{
+                .file_key_provider = target.config.file_keys,
+                .file_cipher = target.config.file_cipher,
+                .create_default_full_text_index = false,
+            };
+            var reuse = false;
+            var image_digest: [32]u8 = undefined;
+            if (saved) |receipt_bytes| {
+                if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |existing| {
+                    if (existing.kind != .file) return error.SourceFileChanged;
+                    image_digest = receipt_bytes[32..64].*;
+                    const generation = inputGeneration(image_digest, existing, true);
+                    if (!std.mem.eql(u8, &generation, receipt_bytes[64..])) return error.SourceFileChanged;
+                    reuse = true;
+                } else |err| switch (err) {
+                    error.FileNotFound => try input.validate(a, io),
+                    else => return err,
+                }
+            }
+            if (!reuse) {
+                if (resuming) {
+                    const dir = try std.Io.Dir.cwd().openDir(io, stage.dir, .{ .follow_symlinks = false });
+                    defer dir.close(io);
+                    try removePortableImport(io, dir);
+                }
+                imported.* = try db.Connection.createWithOptions(a, path, true, opts);
+                const staging = &imported.*.?;
+                if (staging.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
+                try staging.db.importPortableFileIntoUnpublishedEmpty(a, io, input.raw, input.stat.size, db.embeddedRootIdentity(), input.work.cancellation());
+                try staging.db.sync(true);
+                // A single invocation scans its own disposable import. Keep
+                // that connection through both scans instead of unwrapping a
+                // key for scratch that cannot survive this operation. The
+                // protected candidate still gets an independent cold reopen.
+                if (!bounded) return;
+                // Resumable pages must bind the exact closed image that later
+                // invocations can reopen under their own key authority.
+                staging.close();
+                imported.* = null;
+                try verifySource(io, input.raw, input.stat, input.expected, input.work);
+                try fs.syncDirPortable(io, stage.dir);
+                image_digest = try migrationDigest(io, path, input.work);
+            }
+            imported.* = try db.Connection.openWithOptions(a, path, .query_readonly, opts);
+            const reader = &imported.*.?;
+            const native = reader.backend.native_docstore orelse return error.SourceFileChanged;
+            if (native.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
+            if (bounded) {
+                const stamp = inputGeneration(image_digest, try native.file.file.stat(io), true);
+                if (reuse) {
+                    if (!std.mem.eql(u8, &stamp, saved.?[64..])) return error.SourceFileChanged;
+                } else {
+                    const pin = source_stamp ++ image_digest ++ stamp;
+                    try store.putCatalogRecord(migration_input_key, &pin);
+                }
+                input.mirror_digest = image_digest;
+            }
+        }
+
+        fn finish(input: MigrationInput, io: std.Io, source: *db.Connection, complete: bool) !void {
+            if (!@import("../../api/backups.zig").localArtifactStatsEqual(try input.raw.stat(io), input.stat))
+                return error.SourceFileChanged;
+            if (!complete) return;
+            try verifySource(io, input.raw, input.stat, input.expected, input.work);
+            if (input.mirror_digest) |pin| {
+                const file = source.backend.native_docstore.?.file.file;
+                try verifySource(io, file, try file.stat(io), pin, input.work);
+            }
+        }
+    };
+
+    fn migrateSource(a: A, io: std.Io, source_path: []const u8, direct: ?*db.Connection, file: std.Io.File, stat: std.Io.File.Stat, destination: []const u8, expected_sha256: [32]u8, config: Config, schema: ?[]const u8, session: ?*CopySession, work: CopyWork) !Candidate {
+        try work.check();
         if (direct) |source| try validateMigrationSource(a, source, schema);
         const parent = std.fs.path.dirname(destination) orelse ".";
         const token = if (session) |copy| copy.resume_stage else null;
@@ -1087,6 +1300,7 @@ pub const Table = opaque {
         var imported: ?db.Connection = null;
         defer if (imported) |*reader| reader.close();
         var source: *db.Connection = undefined;
+        var input: MigrationInput = .{ .raw = file, .stat = stat, .expected = expected_sha256, .path = source_path, .mirror = import_path, .work = work };
         const receipt: MigrationReceipt = blk: {
             const writer = if (token != null)
                 try openWithSchema(a, io, stage.path, config, false, schema)
@@ -1105,41 +1319,28 @@ pub const Table = opaque {
                 };
                 copy.retained = true;
             };
-            source = direct orelse blk_source: {
-                if (token != null) {
-                    const dir = try std.Io.Dir.cwd().openDir(io, stage.dir, .{ .follow_symlinks = false });
-                    defer dir.close(io);
-                    try removePortableImport(io, dir);
-                }
-                imported = try db.Connection.createWithOptions(a, import_path.?, true, .{
-                    .file_key_provider = config.file_keys,
-                    .file_cipher = config.file_cipher,
-                    .create_default_full_text_index = false,
-                });
-                const reader = &imported.?;
-                if (reader.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
-                try reader.db.importPortableFileIntoUnpublishedEmpty(a, io, file, stat.size, db.embeddedRootIdentity());
-                try reader.db.sync(true);
-                try validateMigrationSource(a, reader, schema);
-                break :blk_source reader;
-            };
-            var resumed: u64 = 0;
-            const rows = try migrateRows(source, writer.state(), false, if (session != null) expected_sha256 else null, &resumed);
-            if (schema == null) try migrateDocumentFloor(source, writer.state(), false);
+            try work.check();
+            try input.prepare(writer.state(), io, stage, session != null and session.?.window != null, token != null, &imported);
+            source = direct orelse &imported.?;
+            if (imported != null) try validateMigrationSource(a, source, schema);
+            const progress = try migrateRows(source, writer.state(), false, if (session != null) expected_sha256 else null, if (session) |copy| copy.window else null, work);
+            if (progress.complete and schema == null) try migrateDocumentFloor(source, writer.state(), false);
             try writer.state().connection.db.sync(true);
-            break :blk .{ .enrollment = installed, .source_sha256 = expected_sha256, .rows = rows, .resumed_rows = resumed };
+            break :blk .{ .enrollment = installed, .source_sha256 = expected_sha256, .rows = progress.rows, .resumed_rows = progress.resumed, .copy_complete = progress.complete };
         };
-        {
+        try work.check();
+        if (receipt.copy_complete) {
             var confirmed = config;
             confirmed.enrollment = .{ .confirmed = receipt.enrollment.tag };
             confirmed.enrolled_file_id = receipt.enrollment.file_id;
             const reader = try openWithSchema(a, io, stage.path, confirmed, true, schema);
             defer reader.close();
             _ = try reader.confirmEnrollment(config.signing_secret);
-            if (try migrateRows(source, reader.state(), true, null, null) != receipt.rows) return error.SourceFileChanged;
+            if ((try migrateRows(source, reader.state(), true, null, null, work)).rows != receipt.rows) return error.SourceFileChanged;
             if (schema == null) try migrateDocumentFloor(source, reader.state(), true);
         }
-        try verifySource(io, file, stat, expected_sha256);
+        try input.finish(io, source, receipt.copy_complete);
+        if (!receipt.copy_complete) return .{ .stage = stage, .receipt = receipt };
         if (imported) |*reader| {
             reader.close();
             imported = null;
@@ -1151,9 +1352,9 @@ pub const Table = opaque {
         return .{ .stage = stage, .receipt = receipt };
     }
 
-    fn verifySource(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat, expected: [32]u8) !void {
+    fn verifySource(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat, expected: [32]u8, work: CopyWork) !void {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        try @import("../../api/backups.zig").hashFileContents(io, file, stat, &hash);
+        try @import("../../api/backups.zig").hashFileContentsCancellable(io, file, stat, &hash, work.cancellation());
         if (!std.mem.eql(u8, &hash.finalResult(), &expected)) return error.SourceFileChanged;
     }
 
@@ -1186,10 +1387,13 @@ pub const Table = opaque {
 
     const copy_cursor_key = "\x00antfly/protected-table/plaintext-copy/v1";
 
-    fn migrateRows(source: *db.Connection, target: *State, verify: bool, digest: ?[32]u8, resumed: ?*u64) !u64 {
+    const CopyProgress = struct { rows: u64, resumed: u64, complete: bool };
+
+    fn migrateRows(source: *db.Connection, target: *State, verify: bool, digest: ?[32]u8, window: ?CopyWindow, work: CopyWork) !CopyProgress {
+        try work.check();
         const a = target.alloc;
         const store = target.connection.backend.native_docstore.?;
-        var pending: RekeyBatch = .{ .alloc = a, .target = target };
+        var pending: RekeyBatch = .{ .alloc = a, .target = target, .work = work };
         defer pending.deinit();
         // The cursor is encrypted with the candidate. Its identity binds the
         // source cut and physical recipient, even across a replica rollback.
@@ -1207,14 +1411,24 @@ pub const Table = opaque {
                 @memcpy(cursor[56..saved.len], saved[56..]);
                 after = cursor[56..saved.len];
                 try checkRow(after);
-                resumed.?.* = rows;
             }
+        }
+        const resumed = rows;
+        if (window) |bounded| {
+            if (resumed < bounded.after_rows or resumed - bounded.after_rows > bounded.max_rows)
+                return error.SourceFileChanged;
+            // The previous attempt synced its encrypted cursor and lost its
+            // reply. Reissue the receipt without appending any more rows.
+            if (resumed != bounded.after_rows)
+                return .{ .rows = resumed, .resumed = resumed, .complete = false };
         }
         // A crash may leave a committed prefix beyond the durable cursor.
         // Verify that prefix exactly before appending any missing rows.
         var reconcile = digest != null;
         while (true) {
-            const options: db_types.ScanOptions = .{ .resume_from_key = after.len != 0, .limit = 256 };
+            try work.check();
+            const limit: u32 = if (window) |bounded| bounded.max_rows else 256;
+            const options: db_types.ScanOptions = .{ .resume_from_key = after.len != 0, .limit = if (window != null) limit + 1 else limit };
             var page = try source.db.scan(a, after, "", options);
             defer page.deinit(a);
             var existing: usize = 0;
@@ -1229,22 +1443,25 @@ pub const Table = opaque {
                 if (existing < page.hashes.len) reconcile = false;
             }
             if (page.hashes.len == 0) break;
-            for (page.hashes, 0..) |entry, i| {
+            for (page.hashes[0..@min(limit, page.hashes.len)], 0..) |entry, i| {
                 try checkRow(entry.id);
                 if (std.mem.order(u8, after, entry.id) != .lt) return error.SourceFileChanged;
+                try work.check();
                 try migrateRow(source, &pending, entry.id, i < existing);
                 @memcpy(cursor[56..][0..entry.id.len], entry.id);
                 after = cursor[56..][0..entry.id.len];
                 rows = try std.math.add(u64, rows, 1);
             }
             try pending.flush();
+            try work.check();
             if (digest != null) {
                 std.mem.writeInt(u64, cursor[48..56], rows, .little);
                 try store.putCatalogRecord(copy_cursor_key, cursor[0 .. 56 + after.len]);
                 try target.connection.db.sync(true);
             }
+            if (window != null) return .{ .rows = rows, .resumed = resumed, .complete = page.hashes.len <= limit };
         }
-        return rows;
+        return .{ .rows = rows, .resumed = resumed, .complete = true };
     }
 
     fn migrateRow(source: *db.Connection, pending: *RekeyBatch, row: []const u8, verify: bool) !void {
@@ -1343,18 +1560,16 @@ pub const Table = opaque {
             if (config.enrollment == .reserved) {
                 // A catalog assigns the file ID, while the native owner always
                 // generates a fresh data key locally and immediately wraps it.
-                var generation: @import("native.zig").GenerationKey = .{
-                    .cipher = .{
-                        .file_id = config.enrollment.reserved.file_id,
-                        .key = undefined,
-                        .suite = config.file_cipher orelse .aes256_gcm,
-                    },
-                    .envelope = undefined,
+                const native = @import("native.zig");
+                var cipher: native.FileKey = .{
+                    .file_id = config.enrollment.reserved.file_id,
+                    .key = undefined,
+                    .suite = config.file_cipher orelse .aes256_gcm,
                 };
-                defer generation.cipher.deinit();
-                try io.randomSecure(&generation.cipher.key);
-                generation.envelope = try generation.cipher.wrap(a, io, s.file_keys.scoped());
-                defer a.free(generation.envelope);
+                defer cipher.deinit();
+                try io.randomSecure(&cipher.key);
+                var generation = try native.GenerationKey.wrap(a, io, &cipher, s.file_keys.scoped(), native.default_page_size);
+                defer generation.deinit(a);
                 s.connection = try db.Connection.createGeneration(a, candidate, true, .{ .create_default_full_text_index = false }, &generation);
             } else s.connection = try db.Connection.createWithOptions(a, candidate, true, .{
                 .file_key_provider = s.file_keys.scoped(),
@@ -1379,12 +1594,12 @@ pub const Table = opaque {
             var key: record.DataKey = undefined;
             defer std.crypto.secureZero(u8, &key);
             try io.randomSecure(&key);
-            const encoded = try s.fieldEnvelope(field_provider).wrap(a, io, &key);
-            defer a.free(encoded);
+            const issued = try s.fieldEnvelope(field_provider).wrapTracked(a, io, &key);
+            defer a.free(issued.encoded);
             if (config.provision_field_wrapping_key_id) |expected| {
-                if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, expected)) return error.InvalidProtectedFieldPolicy;
+                if (!std.mem.eql(u8, issued.dependency.key_id, expected)) return error.InvalidProtectedFieldPolicy;
             }
-            try s.connection.backend.native_docstore.?.putCatalogRecord(s.catalogKey(), encoded);
+            try s.connection.backend.native_docstore.?.putCatalogRecord(s.catalogKey(), issued.encoded);
             try s.connection.db.sync(true);
         }
         try std.Io.Dir.cwd().renamePreserve(candidate, .cwd(), path, io);
@@ -1427,8 +1642,9 @@ pub const Table = opaque {
             s.frozen.store(fence.len != 0, .release);
         }
         s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
-        const encoded = try record.decode(s.wrapped);
-        if (!encoded.identity.eql(s.keyIdentity())) return error.CorruptInput;
+        const dependency = try record.KeyDependency.fromAuthenticated(s.wrapped, .direct);
+        if (!dependency.identity.eql(s.keyIdentity())) return error.CorruptInput;
+        s.field_dependency = dependency;
         return @ptrCast(s);
     }
 
@@ -1444,15 +1660,15 @@ pub const Table = opaque {
     pub fn rewrapFieldKey(self: *Table, operator_secret: []const u8, target_id: []const u8) !bool {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
-        return s.rewrapField(s.config.field_keys orelse return error.ProtectedFieldKeyRequired, target_id);
+        return s.rewrapField(s.config.field_keys orelse return error.ProtectedFieldKeyRequired, target_id, .{});
     }
 
     /// The destination provider is borrowed for the rewrap. The mounted
     /// provider must continue to unwrap all keys used by this table.
-    pub fn rewrapFieldKeyTo(self: *Table, operator_secret: []const u8, destination: record.KeyProvider, target_id: []const u8) !bool {
+    pub fn rewrapFieldKeyTo(self: *Table, operator_secret: []const u8, destination: record.KeyProvider, target_id: []const u8, work: CopyWork) !bool {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
-        return s.rewrapField(destination, target_id);
+        return s.rewrapField(destination, target_id, work);
     }
 
     /// Compare the authenticated disk envelope and prove the provider can
@@ -1582,7 +1798,7 @@ pub const Table = opaque {
         const manifest = opener.manifest.bytes;
         if (manifest.len != header.len + 34 or !std.mem.eql(u8, manifest[0..header.len], &header)) return error.InvalidManagedApplyIdentity;
         var reader: ReplicaRowsReader = .{ .opener = &opener };
-        var pending: RekeyBatch = .{ .alloc = a, .target = target };
+        var pending: RekeyBatch = .{ .alloc = a, .target = target, .work = .{} };
         defer pending.deinit();
         var key: [1024]u8 = undefined;
         var last: [1024]u8 = undefined;
@@ -1818,10 +2034,25 @@ pub const Table = opaque {
         s.frozen.store(mode != .release, .release);
     }
 
+    pub const RekeyWindow = union(enum) {
+        next,
+        /// A repeated turn observes at most the page committed since this cursor.
+        after_rows: u64,
+        /// Verification and publication cannot extend an incomplete copy.
+        sealed_rows: u64,
+    };
+
     /// Copy a bounded page from the fenced source into an independently
     /// enrolled successor. A crash can leave a prefix copied before its
     /// checkpoint. Authenticate such rows and preserve their write versions.
     pub fn copyFieldRekeyPage(self: *Table, destination: *Table, operator_secret: []const u8, limit: u32) !RekeyProgress {
+        return self.advanceFieldRekey(destination, operator_secret, limit, .next, .{});
+    }
+
+    /// A verified turn must only observe the completed copy. A missing or
+    /// earlier checkpoint cannot turn a publication retry into another copy.
+    pub fn advanceFieldRekey(self: *Table, destination: *Table, operator_secret: []const u8, limit: u32, window: RekeyWindow, work: CopyWork) !RekeyProgress {
+        try work.check();
         const source = self.state();
         const target = destination.state();
         try requireOperator(source.config.signing_secret, operator_secret);
@@ -1833,7 +2064,7 @@ pub const Table = opaque {
         source.rekey_mutex.lockUncancelable(source.io);
         defer source.rekey_mutex.unlock(source.io);
         try updateRekeyFence(source, target_id, .verify);
-        return copyRekeyRowsPage(source, target, limit, null);
+        return copyRekeyRowsPage(source, target, limit, null, window, work);
     }
 
     /// Reseal rows from a verified read-only checkpoint into a private,
@@ -1843,7 +2074,7 @@ pub const Table = opaque {
     pub fn copyReplicaImportPage(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt, limit: u32) !RekeyProgress {
         try self.requireReplicaImport(destination, source_secret, target_secret, image_digest, expected);
         if (try destination.orderedApplyReceipt() != null) return error.InvalidProtectedFieldPolicy;
-        return copyRekeyRowsPage(self.state(), destination.state(), limit, image_digest);
+        return copyRekeyRowsPage(self.state(), destination.state(), limit, image_digest, .next, .{});
     }
 
     fn requireReplicaImport(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
@@ -1893,7 +2124,8 @@ pub const Table = opaque {
         if (!std.meta.eql(source_receipt, restored)) return error.InvalidManagedApplyIdentity;
     }
 
-    fn copyRekeyRowsPage(source: *State, target: *State, limit: u32, image_digest: ?[32]u8) !RekeyProgress {
+    fn copyRekeyRowsPage(source: *State, target: *State, limit: u32, image_digest: ?[32]u8, window: RekeyWindow, work: CopyWork) !RekeyProgress {
+        try work.check();
         const source_id = source.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
         const target_id = target.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
         if (limit == 0 or limit > 256 or std.mem.eql(u8, &source_id, &target_id)) return error.InvalidProtectedFieldPolicy;
@@ -1915,10 +2147,22 @@ pub const Table = opaque {
             rows = std.mem.readInt(u64, bytes[32..40], .little);
             after = bytes[header_size..];
             if ((rows == 0) != (after.len == 0)) return error.CorruptInput;
-            if (bytes[40] == 1) {
-                try target.connection.db.sync(true);
-                return .{ .rows_copied = rows, .complete = true };
-            }
+        }
+        const done = if (retained) |bytes| bytes[40] == 1 else false;
+        switch (window) {
+            .next => {},
+            .sealed_rows => |expected| if (!done or expected != rows) return error.SourceFileChanged,
+            .after_rows => |cursor| {
+                if (cursor > rows or rows - cursor > limit) return error.SourceFileChanged;
+                // A non-final page is always full. Only the last page may be
+                // short, including a sealed empty source.
+                if (!done and cursor != rows and rows - cursor != limit) return error.SourceFileChanged;
+            },
+        }
+        if (done or (window == .after_rows and window.after_rows != rows)) {
+            // The last attempt may have lost its sync acknowledgement.
+            try target.connection.db.sync(true);
+            return .{ .rows_copied = rows, .complete = done };
         }
         // One lookahead identity avoids an empty final publication call. A
         // target range seek locates the prefix written before an interrupted
@@ -1932,15 +2176,17 @@ pub const Table = opaque {
         for (previous.hashes, page.hashes[0..previous.hashes.len]) |found, wanted| {
             if (!std.mem.eql(u8, found.id, wanted.id)) return error.InvalidProtectedFieldPolicy;
         }
-        var pending: RekeyBatch = .{ .alloc = source.alloc, .target = target };
+        var pending: RekeyBatch = .{ .alloc = source.alloc, .target = target, .work = work };
         defer pending.deinit();
         const count = @min(page.hashes.len, limit);
         for (page.hashes[0..count], 0..) |entry, i| {
             try checkRow(entry.id);
+            try work.check();
             try copyRekeyRow(source, &pending, entry.id, i < previous.hashes.len);
             after = entry.id;
         }
         try pending.flush();
+        try work.check();
         rows = try std.math.add(u64, rows, count);
         const complete = count == page.hashes.len;
         var next: [progress_header + 32 + 1024]u8 = undefined;
@@ -1964,7 +2210,7 @@ pub const Table = opaque {
         versions: std.StringHashMapUnmanaged(u64) = .empty,
         ttl_sources: std.StringHashMapUnmanaged(i128) = .empty,
         bytes: usize = 0,
-        const max_bytes = 2 * 1024 * 1024;
+        work: CopyWork,
 
         fn releaseRows(self: *RekeyBatch) void {
             for (self.writes.items) |write| {
@@ -1986,8 +2232,8 @@ pub const Table = opaque {
 
         fn append(self: *RekeyBatch, key: []const u8, ciphertext: []u8, version: u64, ttl_source: ?i128) !void {
             errdefer self.alloc.free(ciphertext);
+            if (try self.work.needsFlush(self.bytes, key.len, ciphertext.len)) try self.flush();
             const bytes = ciphertext.len + key.len;
-            if (self.bytes + bytes > max_bytes) try self.flush();
             const owned_key = try self.alloc.dupe(u8, key);
             errdefer self.alloc.free(owned_key);
             try self.versions.putNoClobber(self.alloc, owned_key, version);
@@ -1997,6 +2243,7 @@ pub const Table = opaque {
         }
 
         fn flush(self: *RekeyBatch) !void {
+            try self.work.check();
             if (self.writes.items.len == 0) return;
             try self.target.connection.db.batchInternal(.{ .writes = self.writes.items, .sync_level = .write }, null, .{
                 .restore_timestamps = &self.versions,
@@ -2166,9 +2413,11 @@ pub const Table = opaque {
         const field = (try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey())) orelse
             return error.ProtectedFieldKeyRequired;
         defer s.alloc.free(field);
-        const envelope = try record.decode(field);
+        const envelope = try record.KeyDependency.fromAuthenticated(field, .direct);
         if (!envelope.identity.eql(s.keyIdentity())) return error.CorruptInput;
-        const file_wrapping_key_id = try a.dupe(u8, try State.fileWrappingId(generation.envelope));
+        if (!envelope.eql(s.field_dependency orelse return error.ProtectedFieldKeyRequired)) return error.SourceFileChanged;
+        const registered = (try s.connection.backend.native_docstore.?.file.keyDependency()) orelse return error.LiteFileKeyRequired;
+        const file_wrapping_key_id = try a.dupe(u8, registered.key_id);
         errdefer a.free(file_wrapping_key_id);
         var envelope_digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(generation.envelope, &envelope_digest, .{});
@@ -2285,13 +2534,34 @@ pub const Table = opaque {
     /// Produce a complete standalone physical snapshot under the destination
     /// wrapping key. The file identity and field-record AAD are preserved.
     pub fn copyRewrappedFile(self: *Table, operator_secret: []const u8, destination: []const u8, provider: record.KeyProvider, target_id: []const u8) !@import("backend.zig").StableSnapshotReport {
+        return self.copyRewrappedFileWithWork(operator_secret, destination, provider, target_id, std.math.maxInt(u64), .{});
+    }
+
+    pub fn copyRewrappedFileWithWork(self: *Table, operator_secret: []const u8, destination: []const u8, provider: record.KeyProvider, target_id: []const u8, limit: u64, work: CopyWork) !@import("backend.zig").StableSnapshotReport {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
         try contract.validateName(target_id);
         var keys = s.file_keys;
         keys.provider = provider;
         keys.rotation_key_id = target_id;
-        return s.connection.backend.copyStableSnapshotWithKeys(destination, false, .{ .rotation = .{ .mode = .rewrap, .provider = keys.scoped() } });
+        try work.check();
+        const cancel: @import("../maintenance.zig").CancelToken = .{ .parent = work.cancellation() };
+        return s.connection.backend.copyStableSnapshotWithLimits(destination, false, .{ .rotation = .{ .mode = .rewrap, .provider = keys.scoped() } }, limit, if (work.deadline != null) &cancel else null) catch |err| switch (err) {
+            error.QueryCandidateBudgetExceeded => return error.LiteStorageBudgetExceeded,
+            else => return err,
+        };
+    }
+
+    /// Check the recoverable committed image before enrollment or unlink.
+    /// The caller separately verifies the exact signed key and file identity.
+    pub fn verifyFileIntegrity(self: *Table, operator_secret: []const u8, work: CopyWork) !void {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        try work.check();
+        const cancel: @import("../maintenance.zig").CancelToken = .{ .parent = work.cancellation() };
+        const checked = try s.connection.backend.checkWithCancel(&cancel);
+        if (!checked.valid) return error.CorruptInput;
+        try work.check();
     }
 
     pub const Mutation = struct {
@@ -2393,7 +2663,7 @@ pub const Table = opaque {
             if (op != .string or path != .string) return error.InvalidArgument;
             const field = if (std.mem.startsWith(u8, path.string, "$.")) path.string[2..] else path.string;
             if (!validPath(field, s.config.policy.nested())) return error.UnsupportedProtectedDocument;
-            const target = documentPath(&s.config.policy, field);
+            const target = definition.classifyPath(s.config.policy.paths(), field);
             if (target == .overlaps_private) return error.UnsupportedProtectedDocument;
             const verb = for ([_]mutation.TransformOpType{ .set, .unset, .inc, .min, .max }) |v| {
                 if (std.mem.eql(u8, op.string, mutation.transformOpText(v))) break v;
@@ -2429,7 +2699,7 @@ pub const Table = opaque {
             if (!encoded) {
                 for (ops, parsed.array.items) |*operation, item| {
                     const value = item.object.get("value") orelse continue;
-                    operation.value_json = if (documentPath(&s.config.policy, operation.path) == .private)
+                    operation.value_json = if (definition.classifyPath(s.config.policy.paths(), operation.path) == .private)
                         try std.json.Stringify.valueAlloc(a, try s.seal(a, row, s.fieldContext(operation.path), value.string), .{})
                     else
                         try std.json.Stringify.valueAlloc(a, value, .{});
@@ -2462,50 +2732,173 @@ pub const Table = opaque {
     }
 
     pub fn get(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool) !?record.SecretBytes {
-        const s = self.state();
-        const grant = try s.admit(token, .read, decrypt);
-        try checkRow(row);
-        const stored = (try s.connection.db.get(a, row)) orelse return null;
-        defer a.free(stored);
-        return try revealDocument(s, a, grant, row, stored);
+        return self.getControlled(a, token, row, decrypt, &.{});
+    }
+
+    pub fn getControlled(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, context: *const RequestContext) !?record.SecretBytes {
+        return self.readPoint(a, token, row, .{ .decrypt = decrypt, .context = context });
     }
 
     pub fn getVersioned(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?record.SecretBytes {
+        return self.readPoint(a, token, row, .{ .decrypt = decrypt, .reply = .{ .embedded = version } });
+    }
+
+    /// Managed HTTP reads project public siblings at the file owner. Embedded
+    /// reads use the signed selection only to limit private field decryption.
+    pub fn getProjectedVersioned(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?record.SecretBytes {
+        return self.getProjectedVersionedControlled(a, token, row, decrypt, version, &.{});
+    }
+
+    pub fn getProjectedVersionedControlled(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64, context: *const RequestContext) !?record.SecretBytes {
+        return self.readPoint(a, token, row, .{ .decrypt = decrypt, .reply = .{ .projected = version }, .context = context });
+    }
+
+    pub const PointOptions = struct {
+        decrypt: bool = false,
+        reply: union(enum) { embedded: ?*u64, projected: *u64 } = .{ .embedded = null },
+        context: *const RequestContext = &.{},
+        work: ?*DocumentWork = null,
+    };
+
+    // A point plan borrows only this call's verified proof. Rebinding on
+    // every request keeps projection, policy and revocation on one lifetime.
+    const DocumentPlan = struct {
+        grant: State.Grant,
+        fields: []const []const u8 = &.{},
+        filter: ?document_filter.Plan = null,
+        version: ?*u64 = null,
+        context: *const RequestContext = &.{},
+        work: *DocumentWork,
+    };
+
+    pub fn readPoint(self: *Table, a: A, token: []const u8, row: []const u8, options: PointOptions) !?record.SecretBytes {
+        var local: DocumentWork = .{};
+        const work = options.work orelse &local;
+        work.* = .{};
         const s = self.state();
-        const grant = try s.admit(token, .read, decrypt);
+        try options.context.ensureActive();
+        const projected = options.reply == .projected;
+        var verified = try s.admitVerified(token, .read, options.decrypt, projected);
+        defer verified.proof.deinit();
+        var memory: QueryBudget = .{ .backing = a, .limit = s.config.document_limits.memory_bytes, .erase_on_free = true };
+        const filter = if (verified.proof.value.document_filter_json) |json|
+            document_filter.Plan.bind(memory.allocator(), json, s.config.policy) catch |err| switch (err) {
+                error.OutOfMemory => return if (memory.isExhausted()) error.ProtectedReadLimitExceeded else err,
+                else => return error.Forbidden,
+            }
+        else
+            null;
+        const plan: DocumentPlan = .{
+            .grant = verified.grant,
+            .fields = if (projected) verified.proof.value.document_projection else &.{},
+            .filter = filter,
+            .version = switch (options.reply) {
+                .embedded => |version| version,
+                .projected => |version| version,
+            },
+            .context = options.context,
+            .work = work,
+        };
+        return readDocument(s, &memory, plan, row) catch |err| {
+            if (err == error.OutOfMemory and memory.isExhausted()) return error.ProtectedReadLimitExceeded;
+            return err;
+        };
+    }
+
+    fn readDocument(s: *State, memory: *QueryBudget, plan: DocumentPlan, row: []const u8) !?record.SecretBytes {
         try checkRow(row);
-        var saved = (try s.connection.db.lookup(a, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse return null;
+        if (plan.filter != null and plan.version == null) return error.Forbidden;
+        const a = memory.allocator();
+        // The primary lookup evaluates the bound public operands before it
+        // copies a matching row from the snapshot that supplies its version.
+        var projection: document_filter.SourceProjection = .{};
+        const source = projection.bind(plan.fields, s.config.policy.paths());
+        try plan.grant.check(s);
+        plan.work.primary_lookups = 1;
+        var saved = (try s.lookupGranted(a, plan.grant, row, .{
+            .fields = source,
+            .include_all_fields = source.len == 0,
+            .preserve_json_numbers = source.len != 0,
+            .include_primary_version = plan.version != null,
+            .credential_filter_json = if (plan.filter) |predicate| predicate.json else "",
+        }, plan.context)) orelse return null;
         defer saved.deinit(a);
-        const observed = saved.version orelse return error.CorruptInput;
-        const output = try revealDocument(s, a, grant, row, saved.json);
-        version.* = observed;
+        if (plan.version != null and saved.version == null) return error.CorruptInput;
+        plan.work.matched = true;
+        const output = try revealDocument(s, memory, plan, row, saved.json);
+        if (plan.version) |out| out.* = saved.version.?;
         return output;
     }
 
-    fn revealDocument(s: *State, a: A, grant: State.Grant, row: []const u8, stored: []const u8) !record.SecretBytes {
+    fn admitEnvelopes(s: *State, memory: *QueryBudget, plan: DocumentPlan, root: *std.json.Value) !void {
+        // Check the framing of every enrolled path before asking for the
+        // field key. Only the selected cells need any plaintext workspace.
+        var retained: usize = 0;
+        var scratch: usize = 0;
+        for (s.config.policy.paths(), 0..) |path, i| {
+            try plan.context.ensureActive();
+            const located = locateField(root, path) orelse return error.CorruptInput;
+            if (located.value.* != .string) return error.CorruptInput;
+            const bytes = try s.plainSize(located.value.string);
+            if (plan.grant.decrypted_fields.isSet(i)) {
+                retained += bytes;
+                scratch = @max(scratch, bytes + field_overhead);
+            }
+        }
+        // At most 16 fields of 64 KiB each. Ciphertext decode is
+        // temporary, while plaintext survives until serialization.
+        const required = retained + scratch;
+        if (required > s.config.document_limits.decryption_bytes or required > memory.limit -| memory.live)
+            return error.ProtectedReadLimitExceeded;
+        plan.work.decryption_bytes = required;
+    }
+
+    fn revealDocument(s: *State, memory: *QueryBudget, plan: DocumentPlan, row: []const u8, stored: []const u8) !record.SecretBytes {
+        const a = memory.allocator();
+        const grant = plan.grant;
+        const context = plan.context;
         var parsed = try parseDocument(a, stored, 2 * max_document, s.config.policy.nested());
         defer parsed.deinit();
+        try admitEnvelopes(s, memory, plan, &parsed.value);
+        try grant.check(s);
         var revealed: [max_protected_fields]record.SecretBytes = undefined;
         var count: usize = 0;
         var key: ?*const record.DataKey = null;
         defer for (revealed[0..count]) |*secret| secret.deinit(a);
         for (s.config.policy.paths(), 0..) |path, i| {
+            try context.ensureActive();
+            // orderedRemove can move siblings. Resolve each leaf afresh.
             const located = locateField(&parsed.value, path) orelse return error.CorruptInput;
             const value = located.value;
-            if (value.* != .string) return error.CorruptInput;
             if (grant.decrypted_fields.isSet(i)) {
-                if (key == null) key = try s.readKey(grant);
+                if (key == null) {
+                    key = try s.readKey(grant);
+                    try context.ensureActive();
+                }
                 revealed[count] = try s.unsealWithKey(a, row, s.fieldContext(path), value.string, &key);
                 value.* = .{ .string = revealed[count].bytes };
                 count += 1;
+                plan.work.decrypted_cells = count;
             } else {
-                _ = try s.plainSize(value.string);
                 _ = located.parent.orderedRemove(located.leaf);
             }
         }
-        var output: record.SecretBytes = .{ .bytes = try std.json.Stringify.valueAlloc(a, parsed.value, .{}) };
-        errdefer output.deinit(a);
+        try context.ensureActive();
+        const query = @import("../db/document_query.zig");
+        const fields = plan.fields;
+        var view = if (fields.len == 0) parsed.value else try query.projectLookupView(a, parsed.value, .{ .fields = fields, .include_all_fields = false });
+        defer if (fields.len != 0) query.deinitProjectionView(a, &view);
+        // The caller keeps the result after the request allocator expires.
+        // Charge it before allocation and never grow a plaintext buffer.
+        const size = std.fmt.count("{f}", .{std.json.fmt(view, .{})});
+        if (size > memory.limit -| memory.live) return error.ProtectedReadLimitExceeded;
+        var output: record.SecretBytes = .{ .bytes = try memory.backing.alloc(u8, size) };
+        errdefer output.deinit(memory.backing);
+        const written = try std.fmt.bufPrint(output.bytes, "{f}", .{std.json.fmt(view, .{})});
+        if (written.len != size) return error.CorruptInput;
         try grant.check(s);
+        try context.ensureActive();
+        plan.work.result_bytes = size;
         return output;
     }
 
@@ -2549,8 +2942,8 @@ pub const ColumnTable = opaque {
         return self.table().rewrapFieldKey(operator_secret, target_id);
     }
 
-    pub fn rewrapFieldKeyTo(self: *ColumnTable, operator_secret: []const u8, destination: record.KeyProvider, target_id: []const u8) !bool {
-        return self.table().rewrapFieldKeyTo(operator_secret, destination, target_id);
+    pub fn rewrapFieldKeyTo(self: *ColumnTable, operator_secret: []const u8, destination: record.KeyProvider, target_id: []const u8, work: CopyWork) !bool {
+        return self.table().rewrapFieldKeyTo(operator_secret, destination, target_id, work);
     }
 
     pub fn verifyFieldWrapper(self: *ColumnTable, operator_secret: []const u8, expected: []const u8) !void {
@@ -2563,6 +2956,10 @@ pub const ColumnTable = opaque {
 
     pub fn copyFieldRekeyPage(self: *ColumnTable, destination: *ColumnTable, operator_secret: []const u8, limit: u32) !Table.RekeyProgress {
         return self.table().copyFieldRekeyPage(destination.table(), operator_secret, limit);
+    }
+
+    pub fn advanceFieldRekey(self: *ColumnTable, destination: *ColumnTable, operator_secret: []const u8, limit: u32, window: Table.RekeyWindow, work: CopyWork) !Table.RekeyProgress {
+        return self.table().advanceFieldRekey(destination.table(), operator_secret, limit, window, work);
     }
 
     pub fn copyReplicaImportPage(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt, limit: u32) !Table.RekeyProgress {
@@ -2643,6 +3040,14 @@ pub const ColumnTable = opaque {
 
     pub fn fileUsesWrappingKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
         return self.table().fileUsesWrappingKey(operator_secret, target_id);
+    }
+
+    pub fn verifyFileIntegrity(self: *ColumnTable, operator_secret: []const u8, work: CopyWork) !void {
+        return self.table().verifyFileIntegrity(operator_secret, work);
+    }
+
+    pub fn copyRewrappedFileWithWork(self: *ColumnTable, operator_secret: []const u8, destination: []const u8, provider: record.KeyProvider, target_id: []const u8, limit: u64, work: CopyWork) !@import("backend.zig").StableSnapshotReport {
+        return self.table().copyRewrappedFileWithWork(operator_secret, destination, provider, target_id, limit, work);
     }
 
     pub fn copyRewrappedFile(self: *ColumnTable, operator_secret: []const u8, destination: []const u8, provider: record.KeyProvider, target_id: []const u8) !@import("backend.zig").StableSnapshotReport {
@@ -3330,47 +3735,56 @@ pub const ColumnTable = opaque {
     };
 
     pub fn get(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool) !?Row {
-        return self.lookupRow(a, token, row, decrypt, null);
+        return self.lookupRow(a, token, row, decrypt, null, &.{});
     }
 
     pub fn getVersioned(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?Row {
-        return self.lookupRow(a, token, row, decrypt, version);
+        return self.lookupRow(a, token, row, decrypt, version, &.{});
     }
 
-    fn lookupRow(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: ?*u64) !?Row {
+    pub fn getControlled(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: ?*u64, context: *const RequestContext) !?Row {
+        return self.lookupRow(a, token, row, decrypt, version, context);
+    }
+
+    fn lookupRow(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: ?*u64, context: *const RequestContext) !?Row {
+        try context.ensureActive();
         const s = self.table().state();
         const grant = try s.admit(token, .read, decrypt);
         try checkRow(row);
         const schema = s.column_schema.?;
         var projected: [ColumnSchema.max_columns][]const u8 = undefined;
-        var saved = (try s.connection.db.lookup(a, row, .{
-            .fields = projectedFields(s, grant.decrypted_fields, &projected),
+        var saved = (try s.lookupGranted(a, grant, row, .{
+            .fields = projectedFields(s, null, grant.decrypted_fields, &projected),
             .include_all_fields = false,
             .prefer_stored_relational_version = version != null and s.config.replica != null,
-        })) orelse return null;
+        }, context)) orelse return null;
         defer saved.deinit(a);
         const observed = if (version != null) saved.version orelse return error.CorruptInput else 0;
         if (version != null and observed == 0 and s.config.replica != null) return error.CorruptInput;
 
         var parsed = try parseDocument(a, saved.json, 2 * max_document, false);
         defer parsed.deinit();
+        try context.ensureActive();
         var field_key: ?*const record.DataKey = if (decrypt) try s.readKey(grant) else null;
-        var private = if (decrypt) try revealPrivate(s, a, grant.decrypted_fields, row, &parsed.value, &field_key) else null;
+        var private = if (decrypt) try revealPrivate(s, a, grant.decrypted_fields, row, &parsed.value, &field_key, context) else null;
         errdefer if (private) |*value| value.deinit(a);
+        try context.ensureActive();
         try schema.checkPublic(parsed.value);
         const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else saved.json;
         errdefer if (decrypt) a.free(public);
         try grant.check(s);
+        try context.ensureActive();
         if (!decrypt) saved.json = &.{};
         if (version) |out| out.* = observed;
         return .{ .public_json = public, .private_value = private };
     }
 
-    fn projectedFields(s: *const State, selected: State.FieldMask, output: *[ColumnSchema.max_columns][]const u8) []const []const u8 {
+    fn projectedFields(s: *const State, projection: ?ColumnSchema.PublicMask, selected: State.FieldMask, output: *[ColumnSchema.max_columns][]const u8) []const []const u8 {
         const schema = s.column_schema.?;
         var count: usize = 0;
-        for (schema.columns.keys(), schema.columns.values()) |name, kind| {
+        for (schema.columns.keys(), schema.columns.values(), 0..) |name, kind, i| {
             if (kind == .blob) continue;
+            if (projection) |mask| if (!mask.isSet(i)) continue;
             output[count] = name;
             count += 1;
         }
@@ -3380,7 +3794,7 @@ pub const ColumnTable = opaque {
         return output[0..count];
     }
 
-    fn revealPrivate(s: *State, a: A, selected: State.FieldMask, row: []const u8, value: *std.json.Value, field_key: *?*const record.DataKey) !record.SecretBytes {
+    fn revealPrivate(s: *State, a: A, selected: State.FieldMask, row: []const u8, value: *std.json.Value, field_key: *?*const record.DataKey, context: ?*const RequestContext) !record.SecretBytes {
         const names = s.config.policy.paths();
         var decoded: [max_protected_fields]record.SecretBytes = undefined;
         var count: usize = 0;
@@ -3389,6 +3803,7 @@ pub const ColumnTable = opaque {
         var revealed_names: [max_protected_fields][]const u8 = undefined;
         var ordinals = selected.iterator(.{});
         while (ordinals.next()) |ordinal| {
+            if (context) |request| try request.ensureActive();
             const name = names[ordinal];
             const removed = value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
             if (removed.value != .string) return error.CorruptInput;
@@ -3415,6 +3830,10 @@ pub const ColumnTable = opaque {
     }
 
     /// Revalidate the same signed proof before releasing serialized results.
+    pub fn confirmPublicRead(self: *ColumnTable, token: []const u8) !void {
+        try self.table().state().authorized(token, .read, false);
+    }
+
     pub fn confirmProtectedRead(self: *ColumnTable, token: []const u8) !void {
         try self.table().state().authorized(token, .read, true);
     }
@@ -3423,12 +3842,76 @@ pub const ColumnTable = opaque {
 
     pub const RangeOptions = struct {
         const ReaderValues = @import("../read_reader_values.zig");
+        const Scan = @import("../../sql/catalog.zig").Scan;
         pub const Condition = ReaderValues.Condition;
+        pub const max_public_keys = Scan.max_managed_primary_keys;
+
+        /// The managed range wire and compiled storage owner admit one
+        /// bounded request. All predicates share its byte allowance.
+        pub const max_request_bytes = 2 * 1024 * 1024;
+        pub const max_conditions = 256;
+
+        pub const PredicateBudget = struct {
+            remaining: u64 = max_request_bytes,
+
+            pub fn charge(self: *@This(), column: u64, collation: u64, text: u64) bool {
+                const cost = column +| collation +| text;
+                if (cost > self.remaining) return false;
+                self.remaining -= cost;
+                return true;
+            }
+        };
+        pub const max_public_columns = ColumnSchema.max_columns;
+        pub const Candidates = Scan.ManagedCandidates;
+
+        /// Null returns all public columns. Empty selects the identity
+        /// and any explicitly granted private cells, with no public data.
+        public_columns: ?[]const []const u8 = null,
+        public_candidates: ?Candidates = null,
 
         lower: ?ReaderValues.PrimaryBound = null,
         upper: ?ReaderValues.PrimaryBound = null,
         conditions: []const Condition = &.{},
         private_columns: []const []const u8 = &.{},
+        public_primary_keys: []const []const u8 = &.{},
+
+        pub fn selectionBytes(keys: []const []const u8, order: ?Candidates) usize {
+            var bytes = keys.len *| @sizeOf([]const u8);
+            for (keys) |key| bytes +|= key.len;
+            if (order) |ranking| bytes +|= @import("managed_candidates.zig").Selection.retainedBytes(ranking);
+            return bytes;
+        }
+
+        pub fn validPublicKeys(keys: []const []const u8) bool {
+            if (keys.len > max_public_keys) return false;
+            var bytes: usize = 0;
+            for (keys, 0..) |key, i| {
+                checkRow(key) catch return false;
+                bytes += key.len;
+                if (bytes > Scan.max_managed_key_bytes or !std.unicode.utf8ValidateSlice(key) or
+                    std.mem.indexOfScalar(u8, key, 0) != null or
+                    (i != 0 and std.mem.order(u8, keys[i - 1], key) != .lt)) return false;
+            }
+            return true;
+        }
+
+        pub fn copyPublicKeys(a: A, keys: []const []const u8) ![]const []const u8 {
+            if (!validPublicKeys(keys)) return error.InvalidArgument;
+            const owned = try a.alloc([]const u8, keys.len);
+            errdefer a.free(owned);
+            var initialized: usize = 0;
+            errdefer for (owned[0..initialized]) |key| a.free(key);
+            for (keys, owned) |key, *copy| {
+                copy.* = try a.dupe(u8, key);
+                initialized += 1;
+            }
+            return owned;
+        }
+
+        pub fn freePublicKeys(a: A, keys: []const []const u8) void {
+            for (keys) |key| a.free(key);
+            a.free(keys);
+        }
     };
 
     /// Open one primary snapshot for all pages. Bounds and predicates are
@@ -3457,11 +3940,31 @@ pub const ColumnTable = opaque {
             selected.set(ordinal);
         }
         if (!selected.subsetOf(grant.decrypted_fields)) return error.Forbidden;
+        const projection = try schema.publicProjection(options.public_columns);
+        var candidates = if (options.public_candidates) |order| blk: {
+            if (options.public_primary_keys.len != 0 or selected.count() == 0 or !order.valid() or
+                !order.validProjection(options.public_columns)) return error.InvalidArgument;
+            const kind = schema.columns.get(order.column) orelse return error.InvalidArgument;
+            if (kind == .blob) return error.Forbidden;
+            if (kind != .integer and kind != .boolean) return error.InvalidArgument;
+            break :blk try @import("managed_candidates.zig").Selection.init(s.alloc, order);
+        } else null;
+        errdefer if (candidates) |*selection| selection.deinit(s.alloc);
+        // Limit the physical planner before it checks readiness or samples
+        // candidates. Exact postings can score on the same transaction as
+        // winner hydration. Recheck all potential index grants on each page.
+        const at_most_one = options.lower != null and options.upper != null and
+            std.mem.order(u8, options.lower.?.key, options.upper.?.key) != .lt;
+        const indexes = ColumnSchema.IndexAccess.select(schema, grant.readable_indexes, options.conditions, if (at_most_one or options.public_primary_keys.len != 0) .primary else .ordered_equality);
         var projected: [ColumnSchema.max_columns][]const u8 = undefined;
         const cursor = try s.alloc.create(RangeCursor.Cursor);
         errdefer s.alloc.destroy(cursor);
         var read = try s.connection.db.beginRelationalRows(s.alloc, .{
-            .fields = projectedFields(s, selected, &projected),
+            .fields = projectedFields(s, projection, selected, &projected),
+            .allowed_indexes = indexes.names(),
+            .auto_index = indexes.names().len != 0,
+            .primary_ordered_equality = indexes.names().len != 0,
+            .typed_page_fields = if (candidates) |order| &.{order.column} else null,
             .primary_lower = options.lower,
             .primary_upper = options.upper,
             .conditions = options.conditions,
@@ -3476,9 +3979,13 @@ pub const ColumnTable = opaque {
             .state = s,
             .position = position,
             .reader = read,
+            .public_projection = projection,
+            .read_indexes = indexes.ordinals,
             .selected = selected,
             .revision = grant.revision,
             .epoch = grant.epoch,
+            .candidates = candidates,
+            .keys = try RangeOptions.copyPublicKeys(s.alloc, options.public_primary_keys),
         };
         return @ptrCast(cursor);
     }
@@ -3491,9 +3998,87 @@ pub const ColumnTable = opaque {
             reader: RelationalRows.Reader,
             position: ?db_types.OrderedApplyReceipt,
             selected: State.FieldMask,
+            public_projection: ?ColumnSchema.PublicMask,
+            read_indexes: ColumnSchema.IndexMask,
             revision: u64,
             epoch: u64,
+            keys: []const []const u8,
+            candidates: ?@import("managed_candidates.zig").Selection,
+            next_key: usize = 0,
             failed: bool = false,
+
+            // Advance by at most one native page per authorization check.
+            // Only public scores and row identities survive a page boundary.
+            fn selectPage(c: *Cursor, a: A, budget: Budget) !Page {
+                const selection = &c.candidates.?;
+                // The caller's row goal bounds hydrated output. This phase
+                // emits no rows. Scan one bounded page of public scores per
+                // grant check, retaining the record, byte and time limits.
+                var scores = budget;
+                scores.rows = @min(budget.records, 1024);
+                var page = try c.reader.nextTypedPage(a, c.state.io, scores);
+                defer page.deinit();
+                for (page.rows) |row| {
+                    try c.state.io.checkCancel();
+                    try checkRow(row.key);
+                    if (c.state.config.replica != null and row.version == 0) return error.CorruptInput;
+                    try selection.observeRow(c.state.column_schema.?, row);
+                }
+                if (!page.more) selection.seal();
+                return .{
+                    .rows = &.{},
+                    .more = page.more or selection.count != 0,
+                    .work = measure(page, page.rows.len),
+                };
+            }
+
+            // Point hydration uses the same pinned primary reader as the
+            // contiguous path. Its bounds, TTL and public predicates run
+            // before projection, so holes never enter field decryption.
+            fn sparsePage(c: *Cursor, a: A, budget: Budget) !RelationalRows.Page {
+                const time = @import("antfly_platform").time;
+                const started = time.monotonicNs();
+                var arena = std.heap.ArenaAllocator.init(a);
+                errdefer arena.deinit();
+                const owned = arena.allocator();
+                const key_count = if (c.candidates) |selection| selection.count else c.keys.len;
+                const rows = try owned.alloc(RelationalRows.Row, @min(key_count - c.next_key, budget.rows));
+                var count: usize = 0;
+                var bytes: usize = 0;
+                var examined: usize = 0;
+                const target = if (budget.target_bytes == 0) budget.output_bytes else budget.target_bytes;
+                while (c.next_key < key_count and count < rows.len and examined < budget.records) : (c.next_key += 1) {
+                    if (examined != 0 and (bytes >= target or time.monotonicNs() - started >= budget.time_ns)) break;
+                    try c.state.io.checkCancel();
+                    var scratch = std.heap.ArenaAllocator.init(a);
+                    defer scratch.deinit();
+                    const temp = scratch.allocator();
+                    const key = if (c.candidates) |selection| selection.keyAt(c.next_key) else c.keys[c.next_key];
+                    examined += 1;
+                    const row = try c.reader.lookupTypedRow(temp, key) orelse {
+                        if (c.candidates != null) return error.InvalidProtectedRangeCursor;
+                        continue;
+                    };
+                    if (c.candidates) |selection| try selection.requireVersion(c.next_key, row.version);
+                    if (!std.mem.eql(u8, row.key, key)) return error.CorruptInput;
+                    const json = try std.json.Stringify.valueAlloc(temp, row.typed orelse return error.CorruptInput, .{});
+                    const size = key.len + json.len;
+                    if (size > budget.output_bytes) return error.RelationalRowResultTooLarge;
+                    // On a byte boundary the unconsumed key is retried on
+                    // the same snapshot. A single legal row may exceed target.
+                    if (count != 0 and size > target -| bytes) break;
+                    rows[count] = .{
+                        .key = key,
+                        .json = try owned.dupe(u8, json),
+                        .version = row.version,
+                        .schema_version = row.schema_version,
+                        .semantic_hash = row.semantic_hash,
+                    };
+                    count += 1;
+                    bytes += size;
+                }
+                return .{ .arena = arena, .rows = rows[0..count], .more = c.next_key < key_count, .records_examined = examined, .primary_lookups = examined, .output_bytes = bytes };
+            }
         };
 
         pub const Entry = struct {
@@ -3507,9 +4092,21 @@ pub const ColumnTable = opaque {
             }
         };
 
+        pub const Work = @import("../../sql/catalog.zig").ManagedPageWork;
+
+        fn measure(page: RelationalRows.Page, scores: usize) Work {
+            return .{
+                .records_examined = @intCast(page.records_examined),
+                .primary_lookups = @intCast(page.primary_lookups),
+                .public_scores = @intCast(scores),
+                .projected_bytes = @intCast(page.output_bytes),
+            };
+        }
+
         pub const Page = struct {
             rows: []Entry,
             more: bool,
+            work: Work = .{},
 
             pub fn deinit(self: *Page, a: A) void {
                 for (self.rows) |*entry| entry.deinit(a);
@@ -3529,11 +4126,15 @@ pub const ColumnTable = opaque {
         pub fn close(self: *RangeCursor) void {
             const c = self.inner();
             c.reader.deinit();
+            if (c.candidates) |*selection| selection.deinit(c.state.alloc);
+            RangeOptions.freePublicKeys(c.state.alloc, c.keys);
             c.state.alloc.destroy(c);
         }
 
-        pub fn next(self: *RangeCursor, a: A, token: []const u8, budget: Budget) !Page {
+        pub fn next(self: *RangeCursor, a: A, token: []const u8, requested: Budget) !Page {
             const c = self.inner();
+            var budget = requested;
+            budget.resolve_primary_end = true;
             if (c.failed) return error.InvalidProtectedRangeCursor;
             try budget.validate();
             if (budget.native_cells) return error.InvalidArgument;
@@ -3541,12 +4142,18 @@ pub const ColumnTable = opaque {
             const decrypt = c.selected.count() != 0;
             const grant = try s.admit(token, .read, decrypt);
             if (grant.revision != c.revision or grant.epoch != c.epoch or
-                !c.selected.subsetOf(grant.decrypted_fields)) return error.Forbidden;
+                !c.selected.subsetOf(grant.decrypted_fields) or
+                !c.read_indexes.subsetOf(grant.readable_indexes)) return error.Forbidden;
 
             // Once the native page advances, a failure in authorization or
             // decryption makes this cursor terminal rather than skipping rows.
             errdefer c.failed = true;
-            var native = try c.reader.nextPage(a, s.io, budget);
+            if (c.candidates != null and !c.candidates.?.sealed) {
+                const scores = try c.selectPage(a, budget);
+                try grant.check(s);
+                return scores;
+            }
+            var native = if (c.keys.len != 0 or c.candidates != null) try c.sparsePage(a, budget) else try c.reader.nextPage(a, s.io, budget);
             defer native.deinit();
             try grant.check(s);
             var field_key: ?*const record.DataKey = if (decrypt and native.rows.len != 0) try s.readKey(grant) else null;
@@ -3559,9 +4166,9 @@ pub const ColumnTable = opaque {
                 if (s.config.replica != null and stored.version == 0) return error.CorruptInput;
                 var parsed = try parseDocument(a, stored.json, 2 * max_document, false);
                 defer parsed.deinit();
-                var private = if (decrypt) try revealPrivate(s, a, c.selected, stored.key, &parsed.value, &field_key) else null;
+                var private = if (decrypt) try revealPrivate(s, a, c.selected, stored.key, &parsed.value, &field_key, null) else null;
                 errdefer if (private) |*value| value.deinit(a);
-                try s.column_schema.?.checkPublic(parsed.value);
+                try s.column_schema.?.checkProjection(parsed.value, c.public_projection);
                 const key = try a.dupe(u8, stored.key);
                 errdefer a.free(key);
                 const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else try a.dupe(u8, stored.json);
@@ -3569,7 +4176,7 @@ pub const ColumnTable = opaque {
                 initialized += 1;
             }
             try grant.check(s);
-            return .{ .rows = rows, .more = native.more };
+            return .{ .rows = rows, .more = native.more, .work = measure(native, 0) };
         }
     };
 
@@ -4179,6 +4786,129 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             restricted.roles = &.{"reader"};
             const denied = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
             try std.testing.expectError(error.Forbidden, reports.get(a, denied, "row", true));
+            {
+                var owner_version: u64 = 0;
+                var work: DocumentWork = .{};
+                const options: Table.PointOptions = .{ .decrypt = true, .reply = .{ .projected = &owner_version }, .work = &work };
+                const limits = &reports.state().config.document_limits;
+                const initial = limits.*;
+                defer limits.* = initial;
+                const one_cell = 2 * "secret-notes".len + field_overhead;
+                limits.decryption_bytes = one_cell - 1;
+                try std.testing.expectError(error.ProtectedReadLimitExceeded, reports.readPoint(a, selected, "row", options));
+                try std.testing.expectEqual(@as(usize, 0), work.decrypted_cells);
+                try std.testing.expectEqual(@as(u64, 0), owner_version);
+                limits.decryption_bytes = one_cell;
+                var nested = (try reports.readPoint(a, selected, "row", options)).?;
+                defer nested.deinit(a);
+                try std.testing.expectEqual(DocumentWork{
+                    .primary_lookups = 1,
+                    .matched = true,
+                    .decryption_bytes = one_cell,
+                    .decrypted_cells = 1,
+                    .result_bytes = nested.bytes.len,
+                }, work);
+                try std.testing.expectError(error.ProtectedReadLimitExceeded, reports.readPoint(a, doctor, "row", options));
+                try std.testing.expectEqual(@as(usize, 0), work.decrypted_cells);
+                limits.* = initial;
+                try std.testing.expectEqual(observed_version, owner_version);
+                try std.testing.expectEqualStrings(limited.bytes, nested.bytes);
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, denied, "row", true, &owner_version));
+                try std.testing.expectError(error.Forbidden, reports.getVersioned(a, denied, "row", false, &owner_version));
+
+                // A signed public projection never confers decrypt authority,
+                // even if the caller flips the flag after grant issuance.
+                restricted.document_projection = &.{ "account", "account" };
+                const only_private = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                var empty = (try reports.getProjectedVersioned(a, only_private, "row", false, &owner_version)).?;
+                defer empty.deinit(a);
+                try std.testing.expectEqualStrings("{}", empty.bytes);
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, only_private, "row", true, &owner_version));
+                try std.testing.expectEqual(observed_version, owner_version);
+
+                // Without a field provider, a decrypting reader can still
+                // select public leaves. Private siblings must stay unopened.
+                const state = reports.state();
+                const provider = state.config.field_keys;
+                state.config.field_keys = null;
+                defer state.config.field_keys = provider;
+                restricted = projected;
+                restricted.document_projection = &.{ "patient.visits", "patient.visits" };
+                const visits = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                limits.decryption_bytes = 0;
+                var plain = (try reports.readPoint(a, visits, "row", options)).?;
+                try std.testing.expect(work.matched);
+                try std.testing.expectEqual(@as(usize, 0), work.decrypted_cells);
+                try std.testing.expectEqual(@as(usize, 0), work.decryption_bytes);
+                defer plain.deinit(a);
+                try std.testing.expectEqualStrings("{\"patient\":{\"visits\":2}}", plain.bytes);
+                try std.testing.expectError(error.ProtectedReadLimitExceeded, reports.readPoint(a, selected, "row", options));
+                limits.* = initial;
+                try std.testing.expectError(error.ProtectedFieldKeyRequired, reports.getProjectedVersioned(a, selected, "row", true, &owner_version));
+                limits.decryption_bytes = 0;
+                try std.testing.expectEqual(observed_version, owner_version);
+
+                // The filter uses a public sibling omitted from the projection.
+                // Nonmatches need no key and must not publish the row version.
+                restricted.document_projection = &.{"account"};
+                for ([_][]const u8{
+                    "{\"term\":{\"patient.visits\":3}}",
+                    "{\"term\":{\"patient.visits\":\"2\"}}",
+                    "{\"term\":{\"absent\":true}}",
+                }) |nonmatch| {
+                    restricted.document_filter_json = nonmatch;
+                    const filtered = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                    owner_version = 0;
+                    try std.testing.expect((try reports.readPoint(a, filtered, "row", options)) == null);
+                    try std.testing.expectEqual(DocumentWork{ .primary_lookups = 1 }, work);
+                    try std.testing.expectEqual(@as(u64, 0), owner_version);
+                    // No non-projecting entry point may drop a signed filter.
+                    try std.testing.expectError(error.Forbidden, reports.get(a, filtered, "row", true));
+                    try std.testing.expectError(error.Forbidden, reports.getVersioned(a, filtered, "row", true, &owner_version));
+                }
+                restricted.document_filter_json = "{\"term\":{\"path\":\"patient.visits\",\"value\":2}}";
+                const match = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                try std.testing.expectError(error.ProtectedReadLimitExceeded, reports.readPoint(a, match, "row", options));
+                limits.* = initial;
+                try std.testing.expectError(error.ProtectedFieldKeyRequired, reports.getProjectedVersioned(a, match, "row", true, &owner_version));
+                try std.testing.expectEqual(@as(u64, 0), owner_version);
+            }
+            restricted = projected;
+            restricted.document_projection = &.{};
+            restricted.document_filter_json = "{\"term\":{\"path\":\"patient.visits\",\"value\":2}}";
+            const matching = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+            var all_fields = (try reports.getProjectedVersioned(a, matching, "row", true, &observed_version)).?;
+            defer all_fields.deinit(a);
+            try std.testing.expectEqualStrings(input, all_fields.bytes);
+            for ([_][]const u8{
+                "{\"term\":{\"patient\":\"x\"}}",
+                "{\"term\":{\"patient.notes\":\"x\"}}",
+                "{\"term\":{\"account.part\":\"x\"}}",
+                "{\"conjuncts\":[{\"term\":{\"absent\":true}},{\"term\":{\"account\":1}}]}",
+                "{\"term\":{\"path\":\"account\",\"path\":\"patient.visits\",\"value\":2}}",
+            }) |forbidden| {
+                restricted.document_filter_json = forbidden;
+                const proof = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, proof, "missing", true, &observed_version));
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, proof, "row", true, &observed_version));
+            }
+            {
+                const state = reports.state();
+                const grant = try state.admit(doctor, .read, true);
+                const nonmatch = try document_filter.Plan.bind(a, "{\"term\":{\"patient.visits\":3}}", multi.policy);
+                revision.store(9, .release);
+                defer revision.store(8, .release);
+                var memory: QueryBudget = .{ .backing = a, .limit = max_document };
+                var work: DocumentWork = .{};
+                try std.testing.expectError(error.Forbidden, Table.readDocument(state, &memory, .{
+                    .grant = grant,
+                    .version = &observed_version,
+                    .filter = nonmatch,
+                    .work = &work,
+                }, "row"));
+                try std.testing.expectEqual(DocumentWork{}, work);
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, matching, "row", true, &observed_version));
+            }
             restricted = projected;
             restricted.document_projection = &.{"-patient"};
             const account_only = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
@@ -4221,6 +4951,15 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             var account = (try reports.get(a, account_only, "row", true)).?;
             defer account.deinit(a);
             try std.testing.expectEqualStrings("{\"patient\":{\"visits\":3},\"account\":\"updated-account\"}", account.bytes);
+            var full_version: u64 = 0;
+            var versioned = (try reports.getVersioned(a, account_only, "row", true, &full_version)).?;
+            defer versioned.deinit(a);
+            try std.testing.expectEqualStrings(account.bytes, versioned.bytes);
+            var narrowed = (try reports.getProjectedVersioned(a, account_only, "row", true, &observed_version)).?;
+            defer narrowed.deinit(a);
+            try std.testing.expectEqualStrings("{\"account\":\"updated-account\"}", narrowed.bytes);
+            try std.testing.expectEqual(full_version, observed_version);
+            try std.testing.expectError(error.AuthenticationFailed, reports.getProjectedVersioned(a, selected, "row", true, &observed_version));
             try std.testing.expectError(error.AuthenticationFailed, reports.get(a, selected, "row", true));
             try std.testing.expectError(error.AuthenticationFailed, reports.get(a, doctor, "row", true));
         }
@@ -4269,7 +5008,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 try table.fieldRekeyFence(signing, successor, .install);
                 try std.testing.expect(!table.state().rekey_fence_sync_pending);
                 // The row commit survived but the progress record did not.
-                var partial: Table.RekeyBatch = .{ .alloc = a, .target = newer.state() };
+                var partial: Table.RekeyBatch = .{ .alloc = a, .target = newer.state(), .work = .{} };
                 defer partial.deinit();
                 try Table.copyRekeyRow(table.state(), &partial, "one", false);
                 try partial.flush();
@@ -4282,10 +5021,22 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             }
             const resumed = try Table.open(a, io, next_path, resume_cfg, false);
             defer resumed.close();
-            const final = try table.copyFieldRekeyPage(resumed, signing, 2);
+            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 1 }, .{}));
+            const expired: CopyWork = .{ .deadline = .{ .io = io, .ns = std.math.minInt(i96) } };
+            try std.testing.expectError(error.Canceled, Table.migrationDigest(io, next_path, expired));
+            try std.testing.expectError(error.Canceled, table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 1 }, expired));
+            // The committed prefix remains replayable after a deadline.
+            const replay = try table.advanceFieldRekey(resumed, signing, 1, .{ .after_rows = 0 }, .{});
+            try std.testing.expect(!replay.complete and replay.rows_copied == 1);
+            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 1, .{ .after_rows = 2 }, .{}));
+            const final = try table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 1 }, .{});
+            try std.testing.expectEqual(final, try table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 1 }, .{}));
+            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .after_rows = 0 }, .{}));
             try std.testing.expect(final.complete);
             try std.testing.expectEqual(@as(u64, 3), final.rows_copied);
             try std.testing.expectEqual(final, try table.copyFieldRekeyPage(resumed, signing, 2));
+            try std.testing.expectError(error.SourceFileChanged, table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 2 }, .{}));
+            try std.testing.expectEqual(final, try table.advanceFieldRekey(resumed, signing, 2, .{ .sealed_rows = 3 }, .{}));
             try table.fieldRekeyFence(signing, successor, .release);
             try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(resumed, signing, 2));
             var original_version: u64 = 0;
@@ -4359,7 +5110,22 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         try std.testing.expectError(error.AuthenticationFailed, table.get(a, decrypt, "two", true));
         try table.delete(put, "two");
         try std.testing.expect((try table.get(a, decrypt, "two", true)) == null);
+        // Replay the admitted read across a revision change between admission
+        // and the miss. Neither variant can report absence or set a version.
+        const before_revoke = try table.state().admit(decrypt, .read, true);
+        var absent_version: u64 = 77;
+        try std.testing.expect((try table.getVersioned(a, decrypt, "two", true, &absent_version)) == null);
         revision.store(9, .release);
+        var memory: QueryBudget = .{ .backing = a, .limit = max_document };
+        var work: DocumentWork = .{};
+        try std.testing.expectError(error.Forbidden, Table.readDocument(table.state(), &memory, .{ .grant = before_revoke, .work = &work }, "two"));
+        try std.testing.expectError(error.Forbidden, Table.readDocument(table.state(), &memory, .{
+            .grant = before_revoke,
+            .version = &absent_version,
+            .fields = &.{"name"},
+            .work = &work,
+        }, "two"));
+        try std.testing.expectEqual(@as(u64, 77), absent_version);
         try std.testing.expectError(error.Forbidden, table.get(a, decrypt, "one", true));
         revision.store(8, .release);
     }
@@ -4380,6 +5146,54 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
     const token = try roles.sign(scratch, signing, "hospital", .{ .principal = "Alice", .roles = &.{ "reader", "clinician" }, .auth_revision = 8 }, policy.principalScope(.read), now);
     const author = try roles.sign(scratch, signing, "hospital", .{ .principal = "Alice", .roles = &.{"writer"}, .auth_revision = 8 }, policy.principalScope(.write), now);
+    // The file owner must stop as soon as a key provider returns to a
+    // canceled request. An invalid envelope distinguishes an early stop
+    // from cancellation detected only after attempting decryption.
+    for ([_]bool{ false, true }) |invalid_envelope| {
+        var resolved = std.atomic.Value(u64).init(0);
+        var probe: RevokingProvider = .{ .inner = enrolled.field_keys.?, .counter = &resolved };
+        var guarded = enrolled;
+        guarded.field_keys = .{ .ptr = &probe, .vtable = &.{ .wrap = RevokingProvider.wrap, .unwrap = RevokingProvider.unwrap } };
+        const restored = try Table.open(a, io, copy, guarded, true);
+        defer restored.close();
+        var version: u64 = 77;
+        const expired: RequestContext = .{ .deadline_ns = 0 };
+        try std.testing.expectError(error.DeadlineExceeded, restored.getProjectedVersionedControlled(a, token, "missing", true, &version, &expired));
+        try std.testing.expectEqual(@as(usize, 0), probe.calls);
+        const stop_on_key: RequestContext = .{ .cancellation = .{ .ptr = &resolved, .is_cancelled_fn = struct {
+            fn stopped(raw: *const anyopaque) bool {
+                const calls: *const std.atomic.Value(u64) = @ptrCast(@alignCast(raw));
+                return calls.load(.acquire) != 0;
+            }
+        }.stopped } };
+        if (invalid_envelope) {
+            const state = restored.state();
+            const grant = try state.admit(token, .read, true);
+            var work: DocumentWork = .{};
+            var memory: QueryBudget = .{ .backing = a, .limit = max_document, .erase_on_free = true };
+            const plan: Table.DocumentPlan = .{ .grant = grant, .work = &work, .context = &stop_on_key };
+            try std.testing.expectError(error.CorruptInput, Table.revealDocument(state, &memory, plan, "one", "{\"notes\":\"invalid\"}"));
+            try std.testing.expectEqual(@as(usize, 0), probe.calls);
+            // Admit a correctly framed record with an invalid tag. The
+            // cancellation after key resolution must still win over AEAD.
+            const invalid: [field_overhead + 1]u8 = @splat(0);
+            var encoded: [std.base64.standard.Encoder.calcSize(invalid.len)]u8 = undefined;
+            _ = std.base64.standard.Encoder.encode(&encoded, &invalid);
+            var malformed: [128]u8 = undefined;
+            const stored = try std.fmt.bufPrint(&malformed, "{{\"notes\":\"{s}{s}\"}}", .{ envelope_prefix, &encoded });
+            try std.testing.expectError(error.Canceled, Table.revealDocument(state, &memory, plan, "one", stored));
+            try std.testing.expectEqual(@as(usize, 0), work.decrypted_cells);
+        } else {
+            try std.testing.expectError(error.Canceled, restored.getProjectedVersionedControlled(a, token, "one", true, &version, &stop_on_key));
+        }
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        try std.testing.expectEqual(@as(u64, 77), version);
+        try std.testing.expectError(error.Canceled, restored.getControlled(a, token, "missing", true, &stop_on_key));
+        var fresh = (try restored.getProjectedVersioned(a, token, "one", true, &version)).?;
+        defer fresh.deinit(a);
+        try std.testing.expectEqualStrings(patient, fresh.bytes);
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    }
     {
         var probe: RevokingProvider = .{ .inner = enrolled.field_keys.?, .counter = &revision };
         var guarded = enrolled;
@@ -4420,7 +5234,11 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             \\{"active":"field2","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"id":"field2","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
         });
         try std.testing.expectError(error.InvalidArgument, resumed.rewrapFieldKey(signing, "not-active"));
+        const expired: CopyWork = .{ .deadline = .{ .io = io, .ns = std.math.minInt(i96) } };
+        try std.testing.expectError(error.Canceled, resumed.rewrapFieldKeyTo(signing, enrolled.field_keys.?, "field2", expired));
+        try std.testing.expectEqualStrings("field", resumed.state().field_dependency.?.key_id);
         try std.testing.expect(try resumed.rewrapFieldKey(signing, "field2"));
+        try std.testing.expectEqualStrings("field2", resumed.state().field_dependency.?.key_id);
         const raw_after = (try resumed.state().connection.db.get(scratch, "one")).?;
         try std.testing.expectEqualSlices(u8, raw_before, raw_after);
     }
@@ -4430,6 +5248,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     const rotated = try Table.open(a, io, copy, enrolled, false);
     defer rotated.close();
     try std.testing.expect(!try rotated.rewrapFieldKey(signing, "field2"));
+    try std.testing.expectEqualStrings("field2", rotated.state().field_dependency.?.key_id);
     var recovered = (try rotated.get(a, token, "one", true)).?;
     defer recovered.deinit(a);
     try std.testing.expectEqualStrings(next, recovered.bytes);
@@ -4443,6 +5262,11 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     var recovery_disk = Keyring{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "recovery.json", scratch) };
     try std.testing.expectError(error.Forbidden, rotated.copyRewrappedFile(token, rotated_path, recovery_disk.provider(), "recovery"));
     try std.testing.expectError(error.InvalidArgument, rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "wrong"));
+    const stopped: CopyWork = .{ .deadline = .{ .io = io, .ns = std.math.minInt(i96) } };
+    try std.testing.expectError(error.Canceled, rotated.copyRewrappedFileWithWork(signing, rotated_path, recovery_disk.provider(), "recovery", 1, stopped));
+    try std.testing.expectError(error.LiteStorageBudgetExceeded, rotated.copyRewrappedFileWithWork(signing, rotated_path, recovery_disk.provider(), "recovery", 1, .{}));
+    try std.testing.expectError(error.Canceled, rotated.verifyFileIntegrity(signing, stopped));
+    try std.testing.expectError(error.Forbidden, rotated.verifyFileIntegrity(token, .{}));
     const report = try rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "recovery");
     try std.testing.expect(report.page_count > 0);
     try std.testing.expectError(error.PathAlreadyExists, rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "recovery"));
@@ -4452,6 +5276,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     const recopy = try Table.open(a, io, rotated_path, copied_cfg, true);
     defer recopy.close();
     try std.testing.expect(try recopy.fileUsesWrappingKey(signing, "recovery"));
+    try recopy.verifyFileIntegrity(signing, .{});
     var after_copy = (try recopy.get(a, token, "one", true)).?;
     defer after_copy.deinit(a);
     try std.testing.expectEqualStrings(next, after_copy.bytes);
@@ -4594,6 +5419,33 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
 
             const state = owner.table().state();
             const underlying = &state.connection.db;
+            {
+                // The scoring page must not copy private ciphertext either.
+                // Its projection is an owned subset of the lookup projection.
+                try std.testing.expectError(error.InvalidRelationalRowsRequest, underlying.beginRelationalRows(a, .{
+                    .fields = &.{"visits"},
+                    .typed_page_fields = &.{"notes"},
+                }));
+                try std.testing.expectError(error.InvalidRelationalRowsRequest, underlying.beginRelationalRows(a, .{
+                    .fields = &.{ "visits", "notes" },
+                    .typed_page_fields = &.{ "visits", "visits" },
+                }));
+                var scoring_field = "visits".*;
+                var narrow = try underlying.beginRelationalRows(a, .{
+                    .fields = &.{ "notes", "visits" },
+                    .typed_page_fields = &.{&scoring_field},
+                });
+                defer narrow.deinit();
+                @memset(&scoring_field, 0);
+                var scores = try narrow.nextTypedPage(a, state.io, .{ .time_ns = std.time.ns_per_s });
+                defer scores.deinit();
+                try std.testing.expectEqual(@as(usize, 1), scores.rows.len);
+                const score = scores.rows[0].typed.?.object;
+                try std.testing.expect(score.count() == 1 and score.get("visits").?.integer == 3);
+                const fetched = (try narrow.lookupTypedRow(scratch, scores.rows[0].key)).?;
+                try std.testing.expectEqual(scores.rows[0].version, fetched.version);
+                try std.testing.expect(fetched.typed.?.object.get("notes") != null);
+            }
             const raw = (try underlying.get(a, "first")).?;
             defer a.free(raw);
             var stored = try parseDocument(a, raw, max_document, false);
@@ -4631,6 +5483,36 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             try std.testing.expectEqualSlices(u8, expected_projection, projected.private_value.?.bytes);
             try std.testing.expectError(error.CorruptInput, owner.get(a, both, "first", true));
             {
+                // An ID-only public projection does not constrain filters or
+                // admit columns through the public side of the reader.
+                const keys_only: ColumnTable.RangeOptions = .{
+                    .public_columns = &.{},
+                    .public_primary_keys = &.{"first"},
+                    .conditions = &.{.{ .column = "visits", .op = .gt, .value = .{ .integer = 2 } }},
+                };
+                const ids = try owner.openRange(reader, keys_only);
+                defer ids.close();
+                var identities = try ids.next(a, reader, .{ .time_ns = std.time.ns_per_s });
+                defer identities.deinit(a);
+                try std.testing.expectEqual(1, identities.rows.len);
+                try std.testing.expectEqualStrings("first", identities.rows[0].key);
+                try std.testing.expectEqualStrings("{}", identities.rows[0].row.public_json);
+                try std.testing.expect(identities.rows[0].row.private_value == null);
+
+                var one = keys_only;
+                one.private_columns = &.{"attachment"};
+                const cells = try owner.openRange(doctor, one);
+                defer cells.close();
+                var private_only = try cells.next(a, doctor, .{ .time_ns = std.time.ns_per_s });
+                defer private_only.deinit(a);
+                try std.testing.expectEqual(1, private_only.rows.len);
+                try std.testing.expectEqualStrings("{}", private_only.rows[0].row.public_json);
+                try std.testing.expectEqualSlices(u8, expected_projection, private_only.rows[0].row.private_value.?.bytes);
+                try std.testing.expectError(error.Forbidden, owner.openRange(both, .{ .public_columns = &.{"notes"} }));
+                try std.testing.expectError(error.InvalidArgument, owner.openRange(both, .{ .public_columns = &.{"typo"} }));
+                try std.testing.expectError(error.InvalidArgument, owner.openRange(both, .{ .public_columns = &.{ "visits", "visits" } }));
+            }
+            {
                 // A rejected public predicate must not open the malformed
                 // notes envelope, but still requires the selected grant.
                 const exact: ColumnTable.RangeOptions = .{
@@ -4643,9 +5525,11 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                 const excluded = try owner.openRange(both, exact);
                 defer excluded.close();
                 try std.testing.expectError(error.Forbidden, excluded.next(a, doctor, .{ .rows = 1 }));
-                var empty = try excluded.next(a, both, .{ .rows = 1 });
+                var empty = try excluded.next(a, both, .{ .rows = 1, .records = 1 });
                 defer empty.deinit(a);
                 try std.testing.expectEqual(@as(usize, 0), empty.rows.len);
+                try std.testing.expectEqual(1, empty.work.records_examined);
+                try std.testing.expect(!empty.more);
             }
             {
                 const damaged = try owner.openRange(both, .{ .private_columns = multi.policy.fields });
@@ -4653,12 +5537,98 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                 try std.testing.expectError(error.CorruptInput, damaged.next(a, both, .{ .rows = 1 }));
                 try std.testing.expectError(error.InvalidProtectedRangeCursor, damaged.next(a, both, .{ .rows = 1 }));
             }
+            {
+                // The malformed envelope lies inside the span but neither
+                // explicit alternative selects it. Both still need a grant.
+                const holes: ColumnTable.RangeOptions = .{
+                    .public_primary_keys = &.{ "a", "z" },
+                    .private_columns = multi.policy.fields,
+                };
+                try std.testing.expectError(error.Forbidden, owner.openRange(doctor, holes));
+                const sparse = try owner.openRange(both, holes);
+                defer sparse.close();
+                var missing = try sparse.next(a, both, .{ .time_ns = std.time.ns_per_s });
+                defer missing.deinit(a);
+                try std.testing.expect(missing.rows.len == 0 and !missing.more);
+            }
+            try owner.insert(author, "upper", "{\"visits\":42}", payload);
+            {
+                // The embedded planner uses the same certificates. The
+                // malformed loser also makes eager decryption observable.
+                for ([_][]const u8{
+                    "SELECT octet_length(notes) FROM vitals ORDER BY visits DESC LIMIT 1",
+                    "SELECT octet_length(v.notes) FROM vitals AS v ORDER BY v.visits DESC, v._id LIMIT 1",
+                    "SELECT octet_length(v.notes) FROM vitals AS v WHERE v.visits = 42",
+                    "SELECT octet_length(notes) FROM vitals WHERE _id IN ('a','upper','z')",
+                    "SELECT octet_length(v.notes) FROM vitals AS v WHERE v._id IN ('a','upper','z')",
+                }) |query| {
+                    var result = owner.queryProtected(a, both, query, &.{}) catch |err| {
+                        std.debug.print("protected projection failed for {s}: {s}\n", .{ query, @errorName(err) });
+                        return err;
+                    };
+                    defer result.deinit();
+                    try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+                    try std.testing.expectEqualStrings("16", result.output.rows[0][0].string);
+                }
+                try std.testing.expectError(error.CorruptInput, owner.queryProtected(a, both, "SELECT notes FROM vitals ORDER BY visits ASC LIMIT 1", &.{}));
+                try std.testing.expectError(error.CorruptInput, owner.queryProtected(a, both, "SELECT notes FROM vitals WHERE octet_length(notes) > 0 ORDER BY visits DESC LIMIT 1", &.{}));
+                try std.testing.expectError(error.CorruptInput, owner.queryProtected(a, both, "SELECT notes FROM vitals WHERE _id IN ('first','upper')", &.{}));
+            }
+            {
+                // A public top-K scan must never open the malformed losing
+                // envelope. Fetch the winner from this exact snapshot even
+                // after a concurrent write changes the public ordering.
+                const options: ColumnTable.RangeOptions = .{
+                    .private_columns = multi.policy.fields,
+                    .public_candidates = .{ .column = "visits", .descending = true, .count = 1 },
+                };
+                try std.testing.expectError(error.Forbidden, owner.openRange(doctor, options));
+                var no_score = options;
+                no_score.public_columns = &.{};
+                try std.testing.expectError(error.InvalidArgument, owner.openRange(both, no_score));
+                try std.testing.expectError(error.Forbidden, owner.openRange(both, .{
+                    .private_columns = multi.policy.fields,
+                    .public_candidates = .{ .column = "notes", .descending = false, .count = 1 },
+                }));
+                const ranked = try owner.openRange(both, options);
+                defer ranked.close();
+                {
+                    var first = try ranked.next(a, both, .{ .rows = 1, .records = 1 });
+                    defer first.deinit(a);
+                    try std.testing.expect(first.more and first.rows.len == 0);
+                    try std.testing.expectEqual(1, first.work.records_examined);
+                    try std.testing.expectEqual(0, first.work.primary_lookups);
+                    try std.testing.expect(!ranked.inner().candidates.?.sealed);
+                }
+                {
+                    // Two records exhaust the two public score pages. Do
+                    // not require a third allowance just to discover EOF.
+                    var decision = try ranked.next(a, both, .{ .rows = 1, .records = 1 });
+                    defer decision.deinit(a);
+                    try std.testing.expect(decision.more and decision.rows.len == 0);
+                    try std.testing.expectEqual(1, decision.work.records_examined);
+                    try std.testing.expectEqual(1, decision.work.public_scores);
+                    try std.testing.expect(ranked.inner().candidates.?.sealed);
+                }
+                try std.testing.expectError(error.Forbidden, ranked.next(a, reader, .{}));
+                try owner.put(author, "upper", "{\"visits\":0}", payload);
+                var winner = try ranked.next(a, both, .{ .time_ns = std.time.ns_per_s });
+                defer winner.deinit(a);
+                try std.testing.expect(!winner.more and winner.rows.len == 1);
+                try std.testing.expectEqual(1, winner.work.records_examined);
+                try std.testing.expectEqual(1, winner.work.primary_lookups);
+                try std.testing.expectEqual(0, winner.work.public_scores);
+                try std.testing.expect(winner.work.projected_bytes > 0);
+                try std.testing.expectEqualStrings("upper", winner.rows[0].key);
+                try std.testing.expectEqualStrings("{\"visits\":42}", winner.rows[0].row.public_json);
+                try std.testing.expectEqualSlices(u8, payload, winner.rows[0].row.private_value.?.bytes);
+            }
+            try owner.put(author, "upper", "{\"visits\":42}", payload);
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = raw }}, .sync_level = .write });
 
             try owner.insert(author, "below", "{\"visits\":30}", payload);
             try owner.insert(author, "second", "{\"visits\":31}", payload);
             try owner.insert(author, "third", "{\"visits\":0}", payload);
-            try owner.insert(author, "upper", "{\"visits\":42}", payload);
             try std.testing.expectError(error.Forbidden, owner.openRange(doctor, .{ .private_columns = &.{"notes"} }));
             try std.testing.expectError(error.Forbidden, owner.openRange(both, .{
                 .conditions = &.{.{ .column = "notes", .op = .is_null }},
@@ -4671,6 +5641,21 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                     .private_columns = &.{"attachment"},
                 });
                 defer range.close();
+                var later = "second".*;
+                const sparse = try owner.openRange(doctor, .{
+                    .lower = .{ .key = "first" },
+                    .upper = .{ .key = "upper", .inclusive = false },
+                    .public_primary_keys = &.{ "below", "first", "inserted", &later, "third", "upper" },
+                    .conditions = &.{.{ .column = "visits", .op = .gte, .value = .{ .integer = 3 } }},
+                    .private_columns = &.{"attachment"},
+                });
+                defer sparse.close();
+                @memset(&later, 'x');
+                try std.testing.expectError(error.Forbidden, sparse.next(a, reader, .{}));
+                var small = try sparse.next(a, both, .{ .target_bytes = 1, .time_ns = std.time.ns_per_s });
+                defer small.deinit(a);
+                try std.testing.expect(small.more and small.rows.len == 1);
+                try std.testing.expectEqualStrings("first", small.rows[0].key);
                 try std.testing.expectError(error.Forbidden, range.next(a, reader, .{ .rows = 1 }));
                 var first = try range.next(a, both, .{ .rows = 1 });
                 defer first.deinit(a);
@@ -4680,16 +5665,30 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                 try std.testing.expectEqualSlices(u8, expected_projection, first.rows[0].row.private_value.?.bytes);
                 try owner.put(author, "second", "{\"visits\":32}", payload);
                 try owner.insert(author, "inserted", "{\"visits\":33}", payload);
-                var second = try range.next(a, doctor, .{ .rows = 8 });
+                var rest = try sparse.next(a, doctor, .{ .time_ns = std.time.ns_per_s });
+                defer rest.deinit(a);
+                try std.testing.expect(!rest.more and rest.rows.len == 1);
+                try std.testing.expectEqualStrings("second", rest.rows[0].key);
+                try std.testing.expectEqualStrings("{\"visits\":31}", rest.rows[0].row.public_json);
+                try std.testing.expectEqualSlices(u8, expected_projection, rest.rows[0].row.private_value.?.bytes);
+                var second = try range.next(a, doctor, .{ .rows = 1, .records = 1 });
                 defer second.deinit(a);
-                try std.testing.expect(!second.more);
+                try std.testing.expect(second.more);
                 try std.testing.expectEqual(@as(usize, 1), second.rows.len);
                 try std.testing.expectEqualStrings("second", second.rows[0].key);
                 try std.testing.expectEqualStrings("{\"visits\":31}", second.rows[0].row.public_json);
                 try std.testing.expectEqualSlices(u8, expected_projection, second.rows[0].row.private_value.?.bytes);
+                // The third record still consumes a visit. Its public
+                // predicate excludes it before any private materialization.
+                var filtered = try range.next(a, doctor, .{ .rows = 1, .records = 1 });
+                defer filtered.deinit(a);
+                try std.testing.expectEqual(1, filtered.work.records_examined);
+                try std.testing.expectEqual(0, filtered.rows.len);
+                try std.testing.expect(!filtered.more);
                 revision.store(8, .release);
                 defer revision.store(7, .release);
                 try std.testing.expectError(error.Forbidden, range.next(a, doctor, .{}));
+                try std.testing.expectError(error.Forbidden, sparse.next(a, doctor, .{}));
                 const refreshed = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
                     .principal = "alice",
                     .roles = &.{ alias ++ rdr, alias ++ priv },
@@ -4734,6 +5733,37 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             defer result.deinit();
             try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
         }
+        {
+            // The fast probe stays live, but the request's fallible
+            // checkpoint expires as the cold provider unlocks the key.
+            var resolved = std.atomic.Value(u64).init(0);
+            var probe: RevokingProvider = .{ .inner = field.provider(), .counter = &resolved };
+            var guarded = multi;
+            guarded.field_keys = .{ .ptr = &probe, .vtable = &.{ .wrap = RevokingProvider.wrap, .unwrap = RevokingProvider.unwrap } };
+            const held = try ColumnTable.open(a, io, multi_path, guarded, multi_schema, true);
+            defer held.close();
+            const Expiry = struct {
+                fn active(_: *const anyopaque) bool {
+                    return false;
+                }
+                fn check(raw: *const anyopaque) !void {
+                    const calls: *const std.atomic.Value(u64) = @ptrCast(@alignCast(raw));
+                    if (calls.load(.acquire) != 0) return error.DeadlineExceeded;
+                }
+            };
+            const stop_on_key: RequestContext = .{ .cancellation = .{ .ptr = &resolved, .is_cancelled_fn = Expiry.active, .check_fn = Expiry.check } };
+            var version: u64 = 77;
+            try std.testing.expect((try held.getControlled(a, both, "missing", true, &version, &stop_on_key)) == null);
+            try std.testing.expectEqual(@as(usize, 0), probe.calls);
+            try std.testing.expectError(error.DeadlineExceeded, held.getControlled(a, both, "first", true, &version, &stop_on_key));
+            try std.testing.expectEqual(@as(u64, 77), version);
+            try std.testing.expectEqual(@as(usize, 1), probe.calls);
+            try std.testing.expectError(error.DeadlineExceeded, held.getControlled(a, reader, "first", false, null, &stop_on_key));
+            var fresh = (try held.getVersioned(a, both, "first", true, &version)).?;
+            defer fresh.deinit(a);
+            try std.testing.expectEqualSlices(u8, payload, fresh.private_value.?.bytes);
+            try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        }
         // Change the authorization revision or catalog epoch from inside
         // the provider, after admission and before any plaintext is read.
         const Read = enum { point, range, sql };
@@ -4752,6 +5782,21 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                 var empty = try table.queryProtected(a, both, "SELECT notes FROM vitals WHERE _id = 'missing'", &.{});
                 defer empty.deinit();
                 try std.testing.expectEqual(@as(usize, 0), empty.output.rows.len);
+                for ([_][]const u8{
+                    "SELECT v.notes FROM vitals AS v WHERE v.visits = -1",
+                    "SELECT notes FROM vitals WHERE _id IN ('a', 'z')",
+                    "SELECT v.notes FROM vitals AS v WHERE v._id IN ('a', 'z')",
+                    // Visits are 4 on the build and 32/33 on the probe.
+                    // These nonempty scans have no transferable WHERE
+                    // bound on visits. A public hash miss must skip unwrap.
+                    "SELECT v.notes FROM vitals v JOIN vitals b ON v.visits=b.visits WHERE b._id='first' AND v._id>'first'",
+                    "SELECT v.notes FROM vitals v JOIN vitals b ON v.visits=b.visits WHERE b._id='first' AND v._id IN ('second','inserted')",
+                }) |query| {
+                    errdefer std.debug.print("disjoint public query opened a protected field in {s}\n", .{query});
+                    var skipped = try table.queryProtected(a, both, query, &.{});
+                    defer skipped.deinit();
+                    try std.testing.expectEqual(@as(usize, 0), skipped.output.rows.len);
+                }
                 try std.testing.expectEqual(@as(usize, 0), probe.calls);
                 if (read_path == .point) {
                     var version: u64 = 0;
@@ -4807,11 +5852,119 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             defer owner.close();
             guarded = try testEnrolledConfig(guarded, owner);
             try owner.insert(author, "one", "{\"visits\":3}", "private");
+            for ([_][]const u8{ "ad", "abc", "aa", "ab" }) |id|
+                try owner.insert(author, id, "{\"visits\":4}", "private");
+            for ([_][]const u8{ "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7" }) |id|
+                try owner.insert(author, id, "{\"visits\":2}", "other");
         }
         const owner = try ColumnTable.open(a, io, guarded_path, guarded, schema, true);
         defer owner.close();
         try std.testing.expectError(error.Forbidden, owner.publicEqual(reader, "by_visits", .{ .integer = 3 }));
         try std.testing.expectError(error.Forbidden, owner.publicEqual(doctor, "by_visits", .{ .integer = 3 }));
+        {
+            const options: ColumnTable.RangeOptions = .{
+                .conditions = &.{.{ .column = "visits", .op = .eq, .value = .{ .integer = 4 } }},
+                .public_columns = &.{},
+                .lower = .{ .key = "aa", .inclusive = false },
+                .upper = .{ .key = "abc", .inclusive = true },
+            };
+            // A public predicate is legal with just table access. Only a
+            // permitted reader may use the index to satisfy that predicate.
+            for ([_][]const u8{ reader, index_reader }, 0..) |token, granted| {
+                const range = try owner.openRange(token, options);
+                defer range.close();
+                try std.testing.expectEqual(granted, range.inner().read_indexes.count());
+                if (comptime @hasField(ColumnTable.RelationalRows.Reader, "index")) {
+                    if (granted == 1) {
+                        try std.testing.expectEqualStrings("by_visits", range.inner().reader.index.?.name);
+                    } else try std.testing.expect(range.inner().reader.index == null);
+                }
+                if (granted == 1) try std.testing.expectError(error.Forbidden, range.next(a, reader, .{}));
+                const expected = [_][]const u8{ "ab", "abc" };
+                var seen: usize = 0;
+                for (0..12) |_| {
+                    var rows = try range.next(a, token, .{ .rows = 1, .records = 1, .time_ns = std.time.ns_per_s });
+                    defer rows.deinit(a);
+                    // Seek past "aa" and stop before "ad". Neither record
+                    // may consume the first or last one-record page.
+                    if (granted == 1) try std.testing.expectEqual(@as(usize, @intFromBool(seen < expected.len)), rows.rows.len);
+                    // The opaque reader exposes the same primary fallback
+                    // work without lending its internal index descriptor.
+                    try std.testing.expectEqual(granted * rows.rows.len, rows.work.primary_lookups);
+                    for (rows.rows) |entry| {
+                        try std.testing.expect(seen < expected.len);
+                        try std.testing.expectEqualStrings(expected[seen], entry.key);
+                        try std.testing.expectEqualStrings("{}", entry.row.public_json);
+                        seen += 1;
+                    }
+                    if (!rows.more) break;
+                } else return error.TestExpectedEqual;
+                try std.testing.expectEqual(expected.len, seen);
+            }
+            var point = options;
+            point.lower = .{ .key = "abc", .inclusive = true };
+            const single = try owner.openRange(index_reader, point);
+            defer single.close();
+            try std.testing.expectEqual(0, single.inner().read_indexes.count());
+            var singleton = try single.next(a, index_reader, .{ .rows = 1, .time_ns = std.time.ns_per_s });
+            defer singleton.deinit(a);
+            try std.testing.expectEqual(1, singleton.rows.len);
+            try std.testing.expectEqualStrings("abc", singleton.rows[0].key);
+            var inequality = options;
+            inequality.conditions = &.{.{ .column = "visits", .op = .gt, .value = .{ .integer = 2 } }};
+            const primary = try owner.openRange(index_reader, inequality);
+            defer primary.close();
+            try std.testing.expectEqual(0, primary.inner().read_indexes.count());
+        }
+        // Score the same ties on a primary scan and a permitted posting
+        // list. Only the second reader may skip the nine unrelated rows.
+        const indexed_doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+            .principal = "alice",
+            .roles = &.{ alias ++ rdr, alias ++ priv, alias ++ index_role },
+            .sql_roles = &.{ rdr, priv, index_role },
+            .auth_revision = 7,
+        }, guarded.policy.principalScope(.read), now);
+        for ([_][]const u8{ doctor, indexed_doctor }, 0..) |token, granted| {
+            const options: ColumnTable.RangeOptions = .{
+                .private_columns = &.{"notes"},
+                .public_candidates = .{ .column = "visits", .descending = true, .count = 2 },
+                .conditions = &.{.{ .column = "visits", .op = .eq, .value = .{ .integer = 4 } }},
+            };
+            const ranked = try owner.openRange(token, options);
+            defer ranked.close();
+            try std.testing.expectEqual(granted, ranked.inner().read_indexes.count());
+            var visited: usize = 0;
+            var scored: usize = 0;
+            var lookups: usize = 0;
+            for (0..16) |_| {
+                var scores = try ranked.next(a, token, .{ .records = 2, .time_ns = std.time.ns_per_s });
+                defer scores.deinit(a);
+                try std.testing.expect(scores.more and scores.rows.len == 0);
+                visited += scores.work.records_examined;
+                scored += scores.work.public_scores;
+                lookups += scores.work.primary_lookups;
+                if (ranked.inner().candidates.?.sealed) break;
+            } else return error.TestExpectedEqual;
+            try std.testing.expectEqual(@as(usize, if (granted == 0) 13 else 4), visited);
+            try std.testing.expectEqual(4, scored);
+            try std.testing.expectEqual(4 * granted, lookups);
+            // A new token may still decrypt notes but lack the posting grant.
+            if (granted == 1) try std.testing.expectError(error.Forbidden, ranked.next(a, doctor, .{}));
+            var winners = try ranked.next(a, token, .{ .time_ns = std.time.ns_per_s });
+            defer winners.deinit(a);
+            try std.testing.expect(!winners.more);
+            try std.testing.expectEqual(2, winners.work.primary_lookups);
+            try std.testing.expectEqual(2, winners.rows.len);
+            for (winners.rows, [_][]const u8{ "aa", "ab" }) |entry, key| {
+                try std.testing.expectEqualStrings(key, entry.key);
+                try std.testing.expectEqualStrings("private", entry.row.private_value.?.bytes);
+            }
+            var sql_page = try owner.queryProtected(a, token, "SELECT v._id, octet_length(v.notes) FROM vitals v WHERE v.visits = 4 ORDER BY v.visits DESC, v._id LIMIT 1 OFFSET 1", &.{});
+            defer sql_page.deinit();
+            try std.testing.expectEqual(1, sql_page.output.rows.len);
+            try std.testing.expectEqualStrings("ab", sql_page.output.rows[0][0].string);
+            try std.testing.expectEqualStrings("7", sql_page.output.rows[0][1].string);
+        }
         const matches = try owner.publicEqual(index_reader, "by_visits", .{ .integer = 3 });
         defer matches.close();
         try std.testing.expectError(error.Forbidden, matches.next(a, reader, 1));

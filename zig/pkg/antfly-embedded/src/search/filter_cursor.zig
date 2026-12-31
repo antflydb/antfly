@@ -41,7 +41,15 @@ pub const Cursor = struct {
     iterator: ?roaring.Iterator = null,
     failed: bool = false,
 
-    /// Internal constructor: the caller holds the writer's mutation fence.
+    /// The statement already retained a private deletion mask for each
+    /// segment. This cursor can outlive both the fence and the parent cut.
+    pub fn openStatement(a: A, snapshot: *index.IndexSnapshot, filter: query.Filter, control: query.ExecutionControl, limits: Limits) !*Cursor {
+        if (!snapshot.private_visibility) return error.SqlStatementSnapshotRequired;
+        return captureLocked(a, snapshot, filter, control, limits);
+    }
+
+    /// Internal constructor: the caller holds the writer's mutation fence
+    /// or has verified a private statement snapshot.
     /// Capture never binds cold navigation or reads stored documents.
     pub fn captureLocked(a: A, snapshot: *index.IndexSnapshot, filter: query.Filter, control: query.ExecutionControl, limits: Limits) !*Cursor {
         try control.check();

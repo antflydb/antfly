@@ -18,6 +18,7 @@ const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const port = @import("../cypher_read.zig");
 const domain = @import("../../system_catalog/domain.zig");
+const CancellationToken = @import("types.zig").CancellationToken;
 pub fn Snapshot(comptime DB: type) type {
     return struct {
         pub const Durable = Implementation(DB, DB);
@@ -51,8 +52,50 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
         producer_visibility: cypher.producer_visibility.Memo = .{},
         visibility_filter: ?@import("../../search/pattern_filter.zig").PreparedPatternFilter = null,
         tables: [1]Adapter.Table,
-        adapter: Adapter,
         policy: @import("row_policy_gate.zig").Gate.Lease,
+
+        // Operator work, projection demand and cancellation are borrowed by
+        // one synchronous invocation. Nothing on the retained snapshot points
+        // back into the caller or keeps its cancellation signal alive.
+        const Invocation = struct {
+            snapshot: *Self,
+            cancellation: CancellationToken,
+            adapter: Adapter,
+
+            fn init(call: *@This(), snapshot: *Self, cancellation: CancellationToken) void {
+                call.* = .{
+                    .snapshot = snapshot,
+                    .cancellation = cancellation,
+                    .adapter = .{
+                        .tables = &snapshot.tables,
+                        .ttl_now_ns = snapshot.input.ttl_now_ns,
+                        .partitioned = true,
+                        .graph = snapshot.graph,
+                        .authority = .{
+                            .ptr = call,
+                            .bind = bind,
+                            .checkpoint = checkpoint,
+                            .project = project,
+                            .project_stored = projectStored,
+                            .project_relationship = projectRelationship,
+                            .prepare_metadata = @import("query/cypher_projection.zig").prepareMetadata,
+                            .read_authorization = readAuthorization,
+                            .population_upper_bound = populationUpperBound,
+                            .search = search,
+                            .storage_projection = true,
+                            .ordered_projection = true,
+                        },
+                    },
+                };
+            }
+
+            pub fn openWriteObservation(call: *@This(), a: std.mem.Allocator) !@import("../relational_read_view.zig").View {
+                return openSql(call.snapshot, a, call.snapshot.input.table, "", "", .{ .include_range_proofs = true, .include_content_hashes = true, .sql_document_preimage = true, .relational_query = .{ .fields = &.{} }, .cancellation = call.cancellation });
+            }
+        };
+        fn invocation(ptr: *anyopaque) *Invocation {
+            return @ptrCast(@alignCast(ptr));
+        }
         pub fn create(a: std.mem.Allocator, db: *DB, fence: *const DB.StatementReadFence, input: port.Input, cancellation: @import("types.zig").CancellationToken) !port.Read {
             var stage: []const u8 = "catalog";
             errdefer std.log.warn("Cypher owner snapshot failed table_id={} stage={s}", .{ input.table_id, stage });
@@ -108,10 +151,11 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             } else readonly.cut.population_upper_bound;
             const guards = try owned.alloc(cypher.catalog_guard.Guard, graphs.len);
             for (graphs, guards) |entry, *guard| guard.* = try cypher.catalog_guard.Guard.init(owned, entry, copied.table);
-            self.* = .{ .catalog_guards = guards, .a = a, .arena = arena, .source = db, .db = readonly, .population_upper_bound = population, .input = copied, .graph = graph, .graphs = graphs, .policy = authority, .tables = undefined, .adapter = undefined };
+            self.* = .{ .catalog_guards = guards, .a = a, .arena = arena, .source = db, .db = readonly, .population_upper_bound = population, .input = copied, .graph = graph, .graphs = graphs, .policy = authority, .tables = undefined };
             self.tables = .{.{ .name = self.input.table, .db = &self.db }};
-            self.adapter = .{ .tables = &self.tables, .ttl_now_ns = copied.ttl_now_ns, .partitioned = true, .authority = .{ .ptr = self, .bind = bind, .checkpoint = checkpoint, .project = project, .project_stored = projectStored, .project_relationship = projectRelationship, .prepare_metadata = @import("query/cypher_projection.zig").prepareMetadata, .read_authorization = readAuthorization, .population_upper_bound = populationUpperBound, .search = search, .storage_projection = true, .ordered_projection = true } };
-            const backend = self.adapter.backend();
+            var call: Invocation = undefined;
+            call.init(self, cancellation);
+            const backend = call.adapter.backend();
             stage = "bind";
             // Every allowed immutable binding is checked once. Switching an
             // operation's graph later changes only the prevalidated catalog.
@@ -125,15 +169,21 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
                 self.graph_index = index;
                 break;
             };
-            self.adapter.graph = graph;
             self.arena = arena;
-            return .{ .ptr = self, .vtable = &.{ .invoke = invoke, .invoke_typed = invokeTyped, .release = release, .open_sql = openSql } };
+            return .{ .ptr = self, .vtable = &.{
+                .invoke = invoke,
+                .invoke_typed = invokeTyped,
+                .invoke_with_cancellation = invokeWithCancellation,
+                .invoke_typed_with_cancellation = invokeTypedWithCancellation,
+                .release = release,
+                .open_sql = openSql,
+            } };
         }
         fn cast(ptr: *anyopaque) *Self {
             return @ptrCast(@alignCast(ptr));
         }
         fn bind(ptr: *anyopaque, graph: cypher.catalog.Graph) !void {
-            const self = cast(ptr);
+            const self = invocation(ptr).snapshot;
             const allowed = for (self.graphs) |entry| {
                 if (graph.incarnation == entry.incarnation and graph.revision == entry.revision) break true;
             } else false;
@@ -141,7 +191,11 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             try checkpoint(ptr);
         }
         fn checkpoint(ptr: *anyopaque) !void {
-            const self = cast(ptr);
+            const call = invocation(ptr);
+            try call.cancellation.check();
+            try call.snapshot.checkSnapshot();
+        }
+        fn checkSnapshot(self: *Self) !void {
             const time = @import("antfly_platform").time.realtimeNs();
             if (time / std.time.ns_per_ms >= self.input.expires_ms) return error.DeadlineExceeded;
             try self.policy.checkAt(@intCast(time / std.time.ns_per_s));
@@ -173,16 +227,17 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             }
         };
         fn populationUpperBound(ptr: *anyopaque, table: []const u8) !?u64 {
-            const self = cast(ptr);
+            const self = invocation(ptr).snapshot;
             if (!std.mem.eql(u8, table, self.input.table)) return error.Forbidden;
             try checkpoint(ptr);
             return self.population_upper_bound;
         }
         fn readAuthorization(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8) !Adapter.ReadAuthorization {
-            const self = cast(ptr);
+            const call = invocation(ptr);
+            const self = call.snapshot;
             if (!std.mem.eql(u8, table, self.input.table)) return error.Forbidden;
             const remaining_ms = self.input.expires_ms -| @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-            return .{ .privacy_policy_version = self.input.privacy_policy_version, .proof = self.input.principal_proof, .database = self.input.database, .filter_query_json = self.input.filter_query_json, .deadline_ns = @import("antfly_platform").time.monotonicNs() + @as(u64, @min(remaining_ms, 5000)) * std.time.ns_per_ms };
+            return .{ .privacy_policy_version = self.input.privacy_policy_version, .proof = self.input.principal_proof, .database = self.input.database, .filter_query_json = self.input.filter_query_json, .deadline_ns = @import("antfly_platform").time.monotonicNs() + @as(u64, @min(remaining_ms, 5000)) * std.time.ns_per_ms, .cancellation = if (call.cancellation.ptr != null) call.cancellation else null };
         }
         fn projectStored(ptr: *anyopaque, _: std.mem.Allocator, node: *const cypher.value.Node) !?*const cypher.value.Node {
             // Only the count visitor calls this after the retained source has
@@ -191,9 +246,10 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             return node;
         }
         fn project(ptr: *anyopaque, a: std.mem.Allocator, node: *const cypher.value.Node) !?*const cypher.value.Node {
-            const self = cast(ptr);
+            const self = invocation(ptr).snapshot;
             if (self.input.filter_query_json.len != 0) {
-                var opts = try self.db.cypherDocumentScanOptions(a, .{ .inclusive_from = true, .limit = 1, .execution_deadline_ns = @import("antfly_platform").time.monotonicNs() + 5 * std.time.ns_per_s, .filter_query_json = self.input.filter_query_json, .row_policy_principal_proof = self.input.principal_proof, .row_policy_database = self.input.database, .privacy_policy_version = self.input.privacy_policy_version });
+                const authorization = try readAuthorization(ptr, a, self.input.table);
+                var opts = try self.db.cypherDocumentScanOptions(a, .{ .inclusive_from = true, .limit = 1, .execution_deadline_ns = authorization.deadline_ns, .cancellation = authorization.cancellation, .filter_query_json = self.input.filter_query_json, .row_policy_principal_proof = self.input.principal_proof, .row_policy_database = self.input.database, .privacy_policy_version = self.input.privacy_policy_version });
                 // Visibility needs only an admitted identity. Keep the filter
                 // authoritative against the full row, but never project wide
                 // user payloads into this metadata-only relational read.
@@ -205,7 +261,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             return node;
         }
         const SearchMembership = struct {
-            snapshot: *Self,
+            call: *Invocation,
             table: []const u8,
             max_examined: usize,
             examined: usize = 0,
@@ -220,7 +276,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 @import("antfly_platform").sync.lockYielding(&self.mutex);
                 defer self.mutex.unlock();
-                try checkpoint(self.snapshot);
+                try checkpoint(self.call);
                 var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
                 defer scratch.deinit();
                 const a = scratch.allocator();
@@ -229,7 +285,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
                 for (self.cache) |entry| if (entry.key) |cached| if (std.mem.eql(u8, cached, key)) return entry.allowed;
                 if (self.examined >= self.max_examined) return error.CypherAnchorBudgetExceeded;
                 self.examined += 1;
-                const backend = self.snapshot.adapter.backend();
+                const backend = self.call.adapter.backend();
                 const node = try backend.vtable.get(backend.ptr, a, .{ .table = self.table, .key = key });
                 const allowed = if (node) |value| value.labels.len != 0 else false;
                 const entry = &self.cache[self.next];
@@ -242,7 +298,8 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
         };
         fn search(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, input: cypher.backend.SearchInput) !cypher.backend.SearchPage {
             if (input.usage) |usage| usage.examined = 0;
-            const self = cast(ptr);
+            const call = invocation(ptr);
+            const self = call.snapshot;
             if (!std.mem.eql(u8, table, self.input.table)) return error.Forbidden;
             if (input.prepared_json.len == 0) return error.CypherSearchPreparationRequired;
             try checkpoint(ptr);
@@ -273,7 +330,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             const unrestricted = for (self.graph.labels) |label| {
                 if (std.mem.eql(u8, label.table, table) and label.predicate.len == 0) break true;
             } else false;
-            var membership: SearchMembership = .{ .snapshot = self, .table = table, .max_examined = input.max_examined };
+            var membership: SearchMembership = .{ .call = call, .table = table, .max_examined = input.max_examined };
             defer membership.deinit();
             defer if (input.usage) |usage| {
                 usage.examined = @max(usage.examined orelse 0, membership.examined);
@@ -282,12 +339,14 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
                 request.native_key_predicate = .{ .ptr = &membership, .allows = SearchMembership.allows };
             request.include_stored = false;
             request.privacy_policy_version = self.input.privacy_policy_version;
+            request.cancellation = authorization.cancellation;
+            request.execution_deadline_ns = authorization.deadline_ns;
             var result = try self.db.searchCypherCut(a, request, authorization.proof, authorization.database);
             defer result.deinit();
             if (result.hits.len > input.max_examined) return error.CypherAnchorBudgetExceeded;
             if (input.usage) |usage| usage.examined = result.hits.len;
             var seeds: std.ArrayList(cypher.backend.Seed) = .empty;
-            const backend = self.adapter.backend();
+            const backend = call.adapter.backend();
             for (result.hits) |hit| {
                 try checkpoint(ptr);
                 const node = (try backend.vtable.get(backend.ptr, a, .{ .table = table, .key = hit.id })) orelse continue;
@@ -300,9 +359,11 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             const examined = @max(membership.examined, seeds.items.len);
             return .{ .seeds = try seeds.toOwnedSlice(a), .examined = examined, .approximate = request.dense != null or request.dense_queries.len != 0 or request.query == .dense_knn or result.total_hits_relation != .exact };
         }
-        fn producerVisible(self: *Self, a: std.mem.Allocator, key: []const u8) !bool {
-            if (self.adapter.work) |work| try work.charge(work.ptr, 1);
-            var producer = (try self.db.getDocument(a, key, .{ .row_policy_principal_proof = self.input.principal_proof, .row_policy_database = self.input.database, .privacy_policy_version = self.input.privacy_policy_version })) orelse return false;
+        fn producerVisible(call: *Invocation, a: std.mem.Allocator, key: []const u8) !bool {
+            const self = call.snapshot;
+            if (call.adapter.work) |work| try work.charge(work.ptr, 1);
+            const authorization = try readAuthorization(call, a, self.input.table);
+            var producer = (try self.db.getDocument(a, key, .{ .row_policy_principal_proof = self.input.principal_proof, .row_policy_database = self.input.database, .privacy_policy_version = self.input.privacy_policy_version, .execution_deadline_ns = authorization.deadline_ns, .cancellation = authorization.cancellation })) orelse return false;
             defer producer.deinit(a);
             if (self.input.filter_query_json.len != 0) {
                 if (self.visibility_filter == null) self.visibility_filter = try @import("../../search/pattern_filter.zig").PreparedPatternFilter.init(self.arena.allocator(), self.input.filter_query_json);
@@ -311,7 +372,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             return true;
         }
         fn projectRelationship(ptr: *anyopaque, a: std.mem.Allocator, relationship: *const cypher.value.Relationship) !?*const cypher.value.Relationship {
-            const self = cast(ptr);
+            const self = invocation(ptr).snapshot;
             // Even a cached decision remains subordinate to current authority.
             // The document bytes, TTL time and row filter belong to this cut.
             try checkpoint(ptr);
@@ -320,55 +381,67 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
                 defer identity_scratch.deinit();
                 const producer_identity = (try relationship.producingDocument(identity_scratch.allocator())) orelse return error.CypherInvalidRelationship;
                 if (!std.mem.eql(u8, producer_identity.table, self.input.table)) return error.CypherInvalidRelationship;
-                if (!try self.producer_visibility.allows(a, producer_identity.key, self, producerVisible)) return null;
+                if (!try self.producer_visibility.allows(a, producer_identity.key, invocation(ptr), producerVisible)) return null;
             }
             return relationship;
         }
         fn invoke(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8) ![]u8 {
+            return invokeWithCancellation(ptr, a, body, .none);
+        }
+        fn invokeWithCancellation(ptr: *anyopaque, a: std.mem.Allocator, body: []const u8, cancellation: CancellationToken) ![]u8 {
             if (body.len > 1 << 20) return error.CypherRequestTooLarge;
             var arena = std.heap.ArenaAllocator.init(cypher.backend.reclaimingAllocator(a));
             defer arena.deinit();
             const scratch = arena.allocator();
             const request = try record_reader.parseFromSliceLeaky(cypher.rpc.Request, scratch, body, .{});
             const self = cast(ptr);
+            var call: Invocation = undefined;
+            call.init(self, cancellation);
             if (request.operation == .observe or request.operation == .observe_ranges) {
-                try checkpoint(ptr);
-                _ = try self.selectGraph(scratch, request);
+                try checkpoint(&call);
+                _ = try selectGraph(&call, request);
                 const observations = @import("cypher_write_observation.zig");
-                const observation = if (request.operation == .observe_ranges) try observations.captureRanges(Self, self, scratch) else try observations.capture(Self, self, scratch);
+                const observation = if (request.operation == .observe_ranges) try observations.captureRanges(Invocation, &call, scratch) else try observations.capture(Invocation, &call, scratch);
+                try cancellation.check();
                 return std.json.Stringify.valueAlloc(a, observation, .{});
             }
-            const reply = try invokeTypedLocal(ptr, scratch, request);
+            const reply = try invokeTypedLocal(&call, scratch, request);
             const encoded = try std.json.Stringify.valueAlloc(a, reply, .{});
             errdefer a.free(encoded);
             if (encoded.len > 32 << 20) return error.CypherResponseTooLarge;
             return encoded;
         }
-        fn selectGraph(self: *Self, a: std.mem.Allocator, request: cypher.rpc.Request) !cypher.catalog.Graph {
-            _ = a;
+        fn selectGraph(call: *Invocation, request: cypher.rpc.Request) !cypher.catalog.Graph {
+            const self = call.snapshot;
             const index = for (self.graphs, 0..) |graph, index| {
                 if (graph.incarnation == request.graph_incarnation and graph.revision == request.graph_revision) break index;
             } else return error.CatalogGenerationChanged;
             const selected = self.graphs[index];
             self.graph_index = index;
             self.graph = selected;
-            self.adapter.graph = selected;
-            try checkpoint(self);
+            call.adapter.graph = selected;
+            try checkpoint(call);
             return selected;
         }
         fn invokeTyped(ptr: *anyopaque, a: std.mem.Allocator, temporary: std.mem.Allocator, input: cypher.rpc.Request) !cypher.rpc.Reply {
+            return invokeTypedWithCancellation(ptr, a, temporary, input, .none);
+        }
+        fn invokeTypedWithCancellation(ptr: *anyopaque, a: std.mem.Allocator, temporary: std.mem.Allocator, input: cypher.rpc.Request, cancellation: CancellationToken) !cypher.rpc.Reply {
             // Build the owner arena in this runtime. Foreign arena vtables
             // cannot be peeled by the native adapter's per-document scratch.
             var arena = std.heap.ArenaAllocator.init(temporary);
             defer arena.deinit();
-            const reply = try invokeTypedLocal(ptr, arena.allocator(), input);
+            var call: Invocation = undefined;
+            call.init(cast(ptr), cancellation);
+            const reply = try invokeTypedLocal(&call, arena.allocator(), input);
+            try cancellation.check();
             return reply.clone(a);
         }
-        fn invokeTypedLocal(ptr: *anyopaque, a: std.mem.Allocator, input: cypher.rpc.Request) !cypher.rpc.Reply {
-            const self = cast(ptr);
+        fn invokeTypedLocal(ptr: *Invocation, a: std.mem.Allocator, input: cypher.rpc.Request) !cypher.rpc.Reply {
+            const self = ptr.snapshot;
             try checkpoint(ptr);
-            const selected = try self.selectGraph(a, input);
-            const backend = self.adapter.backend();
+            const selected = try selectGraph(ptr, input);
+            const backend = ptr.adapter.backend();
             if (input.operation == .project) {
                 const identity = input.identity orelse return error.CypherInvalidDocument;
                 if (!std.mem.eql(u8, identity.table, self.input.table) or !std.mem.eql(u8, input.table, self.input.table)) return error.Forbidden;
@@ -385,9 +458,9 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
                 if (value != .map) return error.CypherInvalidDocument;
                 const node: cypher.value.Node = .{ .identity = identity, .properties = try cypher.value.entityProperties(a, value.map) };
                 var meter: cypher.backend.Meter = .{ .a = a, .backend = backend, .limit = input.max_work };
-                self.adapter.work = meter.work();
-                defer self.adapter.work = null;
-                var membership = self.adapter.valueWork(a);
+                ptr.adapter.work = meter.work();
+                defer ptr.adapter.work = null;
+                var membership = ptr.adapter.valueWork(a);
                 var labels: std.ArrayList([]const u8) = .empty;
                 for (selected.labels) |label| if (try selected.admits(&node, label.name, &membership)) try labels.append(a, label.name);
                 const projected = try a.create(cypher.value.Node);
@@ -425,13 +498,10 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             try checkpoint(ptr);
             return result;
         }
-        pub fn openWriteObservation(self: *Self, a: std.mem.Allocator) !@import("../relational_read_view.zig").View {
-            return openSql(self, a, self.input.table, "", "", .{ .include_range_proofs = true, .include_content_hashes = true, .sql_document_preimage = true, .relational_query = .{ .fields = &.{} } });
-        }
         fn openSql(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, from: []const u8, to: []const u8, input: @import("types.zig").ScanOptions) !@import("../relational_read_view.zig").View {
             const self = cast(ptr);
             if (!std.mem.eql(u8, table, self.input.table)) return error.Forbidden;
-            try checkpoint(ptr);
+            try self.checkSnapshot();
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
             var opts = input;
@@ -446,7 +516,7 @@ fn Implementation(comptime DB: type, comptime ReadDB: type) type {
             return view;
         }
         pub fn sqlCheckpoint(self: *Self) !void {
-            try checkpoint(self);
+            try self.checkSnapshot();
         }
         pub fn releaseSql(self: *Self) void {
             release(self);

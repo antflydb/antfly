@@ -3310,8 +3310,15 @@ pub const PersistentIndex = struct {
     /// until this owner is released after off-fence materialization.
     pub const NativeSegmentCheckpoint = struct {
         snapshot: *index_mod.IndexSnapshot,
-        source_root: []const u8,
+        source_root: []u8,
         protected: bool = false,
+
+        /// Consumes the writer reference. The segment file store and its
+        /// path can close while this checkpoint is awaiting publication.
+        fn init(pinned: *index_mod.IndexSnapshot, root: []const u8, protected: bool) !NativeSegmentCheckpoint {
+            errdefer pinned.release();
+            return .{ .snapshot = pinned, .source_root = try pinned.alloc.dupe(u8, root), .protected = protected };
+        }
 
         fn physicalSource(self: *const NativeSegmentCheckpoint, data: index_mod.SegmentData) !index_mod.SegmentSource {
             return if (self.protected) protected_text.ciphertext(data.source()) else data.source();
@@ -3341,6 +3348,7 @@ pub const PersistentIndex = struct {
         }
 
         pub fn deinit(self: *NativeSegmentCheckpoint) void {
+            self.snapshot.alloc.free(self.source_root);
             self.snapshot.release();
             self.* = undefined;
         }
@@ -3408,11 +3416,11 @@ pub const PersistentIndex = struct {
         defer wal_trace_scope.end();
         self.lockStorage();
         defer self.unlockStorage();
-        const segments = if (self.segment_files != null)
-            NativeSegmentCheckpoint{ .snapshot = self.writer.acquireSnapshot(), .source_root = self.segment_files.?.root_dir, .protected = self.segment_files.?.protection != null }
+        var segments: ?NativeSegmentCheckpoint = if (self.segment_files) |*store|
+            try NativeSegmentCheckpoint.init(self.writer.acquireSnapshot(), store.root_dir, store.protection != null)
         else
             null;
-        errdefer if (segments) |checkpoint| checkpoint.snapshot.release();
+        errdefer if (segments) |*checkpoint| checkpoint.deinit();
         var main = try self.main_store_owner.pinNativeCheckpoint();
         errdefer main.deinit();
         const wal = try self.wal.pinNativeCheckpoint();
@@ -4755,6 +4763,28 @@ pub const PersistentIndex = struct {
         deleted_docs: ?[]const ?roaring.RoaringBitmap,
         source_map: ?*segment_mod.MergeSourceMap,
     ) ![]PreparedMergeSegment {
+        return self.prepareMergedSegmentToFileWithOptions(work_alloc, staging_alloc, snap, segment_indices, .{
+            .deleted_docs = deleted_docs,
+            .source_map = source_map,
+        });
+    }
+
+    pub const FileMergeOptions = struct {
+        deleted_docs: ?[]const ?roaring.RoaringBitmap = null,
+        source_map: ?*segment_mod.MergeSourceMap = null,
+        cancellation: CancellationToken = .none,
+    };
+
+    pub fn prepareMergedSegmentToFileWithOptions(
+        self: *PersistentIndex,
+        work_alloc: Allocator,
+        staging_alloc: Allocator,
+        snap: *const index_mod.IndexSnapshot,
+        segment_indices: []const usize,
+        options: FileMergeOptions,
+    ) ![]PreparedMergeSegment {
+        const deleted_docs = options.deleted_docs;
+        const source_map = options.source_map;
         if (segment_indices.len == 0) return error.NoSegments;
         if (deleted_docs) |frozen| {
             if (frozen.len != segment_indices.len) return error.InvalidDeletionSnapshot;
@@ -4811,6 +4841,7 @@ pub const PersistentIndex = struct {
         try segment_mod.writeMergedSegmentToSinkWithOptions(work_alloc, &sink, inputs, .{
             .index_sort = index_sort,
             .source_map = source_map,
+            .cancellation = options.cancellation,
             .scratch = self.mergeScratch(),
         });
         if (source_map) |map| try map.finishOutput(blk: {
@@ -10933,7 +10964,8 @@ test "lite persistent owned publication merge recovery and retained snapshot own
     // Export also uses the pinned native roots after both owners close.
     const export_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/native-export", .{tmp.sub_path});
     defer a.free(export_root);
-    const checkpoint = PersistentIndex.NativeSegmentCheckpoint{ .snapshot = pinned, .source_root = "/unused-native-path" };
+    var checkpoint = try PersistentIndex.NativeSegmentCheckpoint.init(pinned.retain(), "/unused-native-path", false);
+    defer checkpoint.deinit();
     const exported_bytes = try checkpoint.materialize(a, std.testing.io, export_root, CancellationToken.none);
     try std.testing.expectEqual(@as(u64, first.len + second.len), exported_bytes);
     for (pinned.segments, 0..) |segment, i| {
@@ -12148,11 +12180,23 @@ test "protected directory text index publishes searchable ciphertext and checkpo
     main.index_format = .primary;
     try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, PersistentIndex.open(a, opts));
     main.index_format = .graph;
-    var reopened = try PersistentIndex.open(a, opts);
-    defer reopened.close();
-    const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
-    defer a.free(results.hits);
-    try std.testing.expectEqual(@as(u32, 1), results.total_count);
+    var retained = blk: {
+        var reopened = try PersistentIndex.open(a, opts);
+        defer reopened.close();
+        const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
+        defer a.free(results.hits);
+        try std.testing.expectEqual(@as(u32, 1), results.total_count);
+        break :blk try reopened.pinNativeCheckpoints();
+    };
+    defer retained.deinit();
+    // Directory ownership, path resolution and the ciphertext all remain
+    // usable after the live text writer and its LSM providers have closed.
+    const detached = try std.fmt.allocPrint(a, "{s}/detached", .{std.mem.span(path)});
+    defer a.free(detached);
+    const segment = &retained.segments.?;
+    const bytes = try protected_text.ciphertext(segment.snapshot.segments[0].data.source());
+    try std.testing.expectEqual(bytes.len(), try segment.seal(a, io, detached, .none));
+    try std.testing.expectEqual(@as(usize, 1), try persistentSearchHitCount(a, segment.snapshot, marker));
 }
 
 test "protected directory text reclaims only interrupted segment publications after writable recovery" {
@@ -12200,6 +12244,89 @@ test "protected directory text reclaims only interrupted segment publications af
     for (preserved) |name| try dir.access(io, name, .{});
     try dir.access(io, "7.seg.tmp-1", .{});
     try std.testing.expectEqual(@as(usize, 1), try persistentSearchHitCount(a, writer.snapshot(), marker));
+}
+
+test "text merge cancellation interrupts a dictionary of one-hit terms before finalization" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        seen: usize = 0,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn begin(raw: *anyopaque, _: []const u8, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen += 1;
+            self.stop.store(true, .release);
+        }
+
+        fn finish(_: *anyopaque, _: u32, _: ?inverted_mod.BlockMaxInfo, _: ?u32) !void {}
+    };
+    var keys: [512][16]u8 = undefined;
+    var docs: [keys.len]TestDoc = undefined;
+    for (&docs, &keys, 0..) |*doc, *key, i| {
+        const value = try std.fmt.bufPrint(key, "id-{d:0>4}", .{i});
+        doc.* = .{ .doc_id = value, .term = value, .version = try DocVersion.of(nextTestWriteSequence(), 0) };
+    }
+    const bytes = try buildVersionedSegment(a, &docs);
+    defer a.free(bytes);
+    const other = try buildSimpleSegment(a, "other", "other");
+    defer a.free(other);
+    var first = try segment_mod.SegmentReader.init(a, bytes);
+    defer first.deinit();
+    var second = try segment_mod.SegmentReader.init(a, other);
+    defer second.deinit();
+    var out = segment_mod.MemorySegmentSink.init(a);
+    defer out.deinit();
+    var sink = out.sink();
+    var probe: Probe = .{};
+    sink.term_observer = .{ .ptr = &probe, .begin = Probe.begin, .finish = Probe.finish };
+    const inputs = [_]segment_mod.MergeInput{ .{ .reader = &first }, .{ .reader = &second } };
+    try std.testing.expectError(error.Canceled, segment_mod.writeMergedSegmentToSinkWithOptions(a, &sink, &inputs, .{
+        .cancellation = CancellationToken.fromAtomic(&probe.stop),
+    }));
+    try std.testing.expect(probe.seen > 0 and probe.seen <= 256);
+}
+
+test "text merge cancellation aborts an unpublished segment and preserves the source on reopen" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    const opts = PersistentIndexOptions{ .path = path, .io = std.testing.io };
+    const Stop = struct {
+        polls: usize = 0,
+
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.polls += 1;
+            return self.polls == 2;
+        }
+    };
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        for ([_][]const u8{ "a", "b" }) |id| {
+            const bytes = try buildSimpleSegment(a, id, "retained");
+            defer a.free(bytes);
+            try index.indexSegment(bytes);
+        }
+        const snapshot = index.acquireSnapshot();
+        defer snapshot.release();
+        var stop: Stop = .{};
+        try std.testing.expectError(error.Canceled, index.prepareMergedSegmentToFileWithOptions(a, a, snapshot, &.{ 0, 1 }, .{
+            .cancellation = .{ .ptr = &stop, .is_cancelled_fn = Stop.canceled },
+        }));
+        try std.testing.expectEqual(@as(usize, 2), stop.polls);
+        try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, snapshot, "retained"));
+    }
+    var reopened = try PersistentIndex.open(a, opts);
+    defer reopened.close();
+    const original = reopened.acquireSnapshot();
+    defer original.release();
+    try std.testing.expectEqual(@as(usize, 2), original.segments.len);
+    const prepared = try reopened.prepareMergedSegmentToFileWithAllocatorsAndDeletes(a, a, original, &.{ 0, 1 }, null);
+    try std.testing.expect(try reopened.replaceSegmentsIfActiveManyPrepared(&.{ original.segments[0].id, original.segments[1].id }, prepared));
+    try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, reopened.snapshot(), "retained"));
 }
 
 test "protected directory text sorted compaction retains encrypted remaps across publication" {

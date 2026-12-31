@@ -582,12 +582,20 @@ pub fn saveProjectionCheckpoint(store: anytype, index_name: []const u8, checkpoi
 /// The caller verified a policy-only change to the same physical projection.
 /// Never certify an unbound cursor or repair a mismatched configuration here.
 pub fn rebindProjectionConfigTxn(txn: anytype, name: []const u8, prior: u64, next: u64) !?u64 {
-    const progress = (loadProgressTxn(txn, name) catch |err| switch (err) {
+    const record = (loadProgressTxn(txn, name) catch |err| switch (err) {
         error.InvalidDerivedApplyState => return error.ArtifactRepairRequired,
         else => return err,
-    }) orelse return null;
-    if (progress.config_hash == 0) return null;
-    if (progress.config_hash != prior) return error.ArtifactRepairRequired;
+    });
+    if (record) |old| if (old.config_hash != 0 and old.config_hash != prior)
+        return error.ArtifactRepairRequired;
+    // A partial record belongs to the old configuration even if there is
+    // no durable full-record checkpoint. Restart it under the new policy.
+    try clearPartialReplayCursorTxn(txn, name);
+    if (record == null or record.?.config_hash == 0) {
+        try artifact_projection_epoch.revoke(txn);
+        return null;
+    }
+    const progress = record.?;
     // Preserve the applied sequence, lifecycle and WAL boundary while
     // revoking the old identity's count and completion certificate.
     try applyProgressUpdateTxn(txn, .{
@@ -1210,6 +1218,46 @@ test "max replay updates preserve newer projection identity and set updates are 
     // older cut.
     try saveAppliedSequenceUpdate(runtime, .{ .index_name = "text", .sequence = 99, .generation = 4, .config_hash = 44, .published_count = 2 });
     try std.testing.expectEqualDeep(ProjectionCheckpoint{ .applied_sequence = 99, .generation = 4, .config_hash = 44, .published_count = 2 }, try loadProjectionCheckpoint(std.testing.allocator, runtime, "text"));
+}
+
+test "db DAG catalog activation rebinds only matching replay progress in the catalog transaction" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var runtime = try backend.runtimeStore(a, .{ .name = "docs" });
+    defer runtime.deinit();
+    try contributeProgress(a, runtime, &.{.{
+        .consumer = "links",
+        .sequence = 27,
+        .status = .degraded,
+        .generation = 5,
+        .config_hash = 17,
+        .published_count = 10,
+        .lsm_wal_checkpointed_through = 23,
+    }}, &.{});
+    const prior = (try loadProgress(a, runtime, "links")).?;
+    try savePartialReplayCursor(a, runtime, "links", .{ .sequence = 28, .offset = 19, .config_hash = 17 });
+    {
+        var txn = try runtime.beginWrite();
+        defer txn.abort();
+        try std.testing.expectError(error.ArtifactRepairRequired, rebindProjectionConfigTxn(&txn, "links", 18, 19));
+        try std.testing.expectEqual(@as(?u64, 5), try rebindProjectionConfigTxn(&txn, "links", 17, 19));
+    }
+    try std.testing.expectEqual(prior, (try loadProgress(a, runtime, "links")).?);
+    try std.testing.expect((try loadPartialReplayCursor(a, runtime, "links")) != null);
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try std.testing.expectEqual(@as(?u64, 5), try rebindProjectionConfigTxn(&txn, "links", 17, 19));
+        try std.testing.expectEqual(@as(?u64, null), try rebindProjectionConfigTxn(&txn, "other", 17, 19));
+        try txn.commit();
+    }
+    var expected = prior;
+    expected.config_hash = 19;
+    expected.published_count = null;
+    try std.testing.expectEqual(expected, (try loadProgress(a, runtime, "links")).?);
+    try std.testing.expect((try loadProgress(a, runtime, "other")) == null);
+    try std.testing.expect((try loadPartialReplayCursor(a, runtime, "links")) == null);
 }
 
 test "projection checkpoint replacement revokes serving-certificate completion" {

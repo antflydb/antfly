@@ -80,6 +80,7 @@ def collect_replicas(
     retired_members=(),
     replica_envelopes_pin=None,
     auth_roots=(),
+    retained_returns=None,
 ):
     """Collect the exact directory set for live and explicitly retired QuePaxa voters."""
     if not re.fullmatch(r"[0-9a-f]{32}", incarnation):
@@ -88,7 +89,10 @@ def collect_replicas(
     prefixes = CheckpointPrefixes()
 
     def prepare(node, root, options, generations, cache, retained):
-        targets = list(derive_targets(node, scope, root, *options))
+        # Only registered, stopped donors can simultaneously retain a sealed
+        # archive and its old WAL. Decide from the same pinned disk walk.
+        extra = {"generations": generations} if retained_returns else {}
+        targets = list(derive_targets(node, scope, root, *options, **extra))
         manifests = {
             (root / target.path).parent / "archive.v1.json"
             for _, target, _ in targets
@@ -174,6 +178,7 @@ def collect_replicas(
         auth_roots=auth_roots,
         indexes=indexes,
         data_roots=validate_root is not None,
+        retained_returns=retained_returns,
     )
 
 

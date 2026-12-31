@@ -56,10 +56,12 @@ from recovery.kind_receipts import (
     auth_receipt,
     checked_controls,
     data_groups,
+    drill_identities,
     verify_receipts,
     verify_data_placement,
 )
 from recovery.native import validate_directory_control
+from recovery.kind_wal import initial_wal_digest
 
 
 # Local synthetic fixtures only. Each sealed copy has a 12-byte nonce and 16-byte tag.
@@ -122,7 +124,7 @@ def _logged_control_function(cli):
     return "\n".join(lines)
 
 
-def rotation_scripts(cli, targets):
+def rotation_scripts(cli, targets, *, wal_pins=None):
     """Exercise a process boundary after the first durable envelope change.
 
     Preserve the entire predecessor inventory separately. The replacement
@@ -132,6 +134,12 @@ def rotation_scripts(cli, targets):
     if not targets:
         raise ValueError("empty rotation")
     prepare = ["set -eu", _logged_control_function(cli)]
+    guard = []
+    if wal_pins is not None:
+        guard = ["kind_check_pins"]
+        prepare.extend([wal_pins.stopped_guard(targets), *guard])
+    elif any(role == "wal" and path.startswith("group-") for role, path, _ in targets):
+        raise ValueError("missing kind data WAL pins")
     preflight = prepare.copy()
     resume = []
     for i, (role, suffix, owner) in enumerate(targets):
@@ -179,6 +187,7 @@ def rotation_scripts(cli, targets):
             [
                 f"if rejection=$({old} 2>&1); then",
                 before_check + " >/dev/null",
+                *guard,
                 rewrap,
                 "else",
                 *rejected,
@@ -197,9 +206,9 @@ def rotation_scripts(cli, targets):
     # The first write runs in a different pod from the original inventory.
     # It must independently check the old roster on its own mounts.
     return (
-        "\n".join(prepare),
-        "\n".join([*prepare, *first]),
-        "\n".join(preflight + resume),
+        "\n".join([*prepare, *guard]),
+        "\n".join([*prepare, *guard, *first, *guard]),
+        "\n".join([*preflight, *guard, *resume, *guard]),
     )
 
 
@@ -518,7 +527,109 @@ def _verify_lite(report):
         raise ValueError("inconsistent kind Lite recovery")
 
 
-def _verify_volumes(report, claims, auth):
+def volume_binding(incarnation, report, source):
+    """Associated data for a sealed copy of this rotated voter."""
+    voter = source["voter"]
+    rotations = {
+        row["voter"]: row["rotation_receipts_sha256"]
+        for row in report["rotation_restarts"]
+    }
+    # The placement digest alone loses range order. The rotation receipt
+    # binds the voter's enrolled stores, keys, controls and local auth.
+    return bytes.fromhex(
+        canonical_json_sha256(
+            [
+                "antfly/kind-volume/v2",
+                incarnation,
+                report["binary_sha256"],
+                report["placement_sha256"],
+                list(data_groups(report)),
+                voter,
+                rotations[voter],
+                report["post_recovery_checkpoints"].get(str(voter)),
+                source["source_uid"],
+                source["source_volume"],
+                source["source_volume_uid"],
+                source["source_path_sha256"],
+            ]
+        )
+    )
+
+
+def volume_capture_digest(identity, row):
+    # Replay checks the commitment recorded at authenticated capture.
+    # Only the live worker has the ephemeral decryption key. Authenticate
+    # the saved report separately using its independently recorded digest.
+    return canonical_json_sha256(
+        [
+            "antfly/kind-volume-capture/v1",
+            identity.hex(),
+            row["archive_bytes"],
+            row["sha256"],
+        ]
+    )
+
+
+def volume_reopen(voter, rotations, auth_sha256):
+    """Commit the exact directory digests checked in the cold voter's pod."""
+    stores = {
+        row["store"]: row["envelope_sha256"]
+        for row in rotations
+        if row["voter"] == voter
+    }
+    if not stores:
+        raise ValueError("missing kind volume reopen inventory")
+    return dict(
+        version=1,
+        envelopes=1 + len(stores),
+        envelopes_sha256=canonical_json_sha256(
+            ["antfly/kind-volume-reopen/v1", voter, auth_sha256, stores]
+        ),
+    )
+
+
+def volume_restore_digest(report, row):
+    """Join the authenticated source to its replacement and recovery cut."""
+    voter = str(row["voter"])
+    # Catalog members have no shard cursors. The capture already binds each
+    # voter's rotation, store identities, original PVC, placement and binary.
+    return canonical_json_sha256(
+        [
+            "antfly/kind-volume-restore/v1",
+            row["capture_sha256"],
+            row["voter"],
+            row["restored_uid"],
+            row["restored_volume"],
+            row["restored_volume_uid"],
+            row["restored_path_sha256"],
+            row["restored_auth_sha256"],
+            row["reopened"],
+            report["restored_checkpoints"].get(voter),
+            report["post_restore_checkpoints"].get(voter),
+        ]
+    )
+
+
+_VOLUME_FIELDS = {
+    "voter",
+    "source_uid",
+    "source_volume",
+    "source_volume_uid",
+    "source_path_sha256",
+    "archive_bytes",
+    "sha256",
+    "capture_sha256",
+    "restored_uid",
+    "restored_volume",
+    "restored_volume_uid",
+    "restored_path_sha256",
+    "restored_auth_sha256",
+    "reopened",
+    "restore_sha256",
+}
+
+
+def _verify_volumes(report, claims, auth, incarnation):
     copies = report["volumes"]
     if not isinstance(copies, list) or len(copies) != len(claims):
         raise ValueError("incomplete volume recovery")
@@ -537,6 +648,7 @@ def _verify_volumes(report, claims, auth):
         ]
     )
     string_set([binary_digest(row["sha256"]) for row in copies])
+    rotations = report["rotations"] + report["catalog_rotations"]
     for row in copies:
         voter = row["voter"]
         if type(voter) is not int or claims.get(voter) != row["source_uid"]:
@@ -550,10 +662,23 @@ def _verify_volumes(report, claims, auth):
             <= VOLUME_LIMIT + VOLUME_OVERHEAD
         ):
             raise ValueError("incomplete sealed volume")
+        identity = volume_binding(incarnation, report, row)
+        if row.get("capture_sha256") != volume_capture_digest(identity, row):
+            raise ValueError("volume capture differs from rotated voter")
+        reopened = row.get("reopened")
+        if (
+            row.keys() != _VOLUME_FIELDS
+            or not isinstance(reopened, dict)
+            or type(reopened.get("version")) is not int
+            or type(reopened.get("envelopes")) is not int
+            or reopened != volume_reopen(voter, rotations, auth[voter])
+            or row["restore_sha256"] != volume_restore_digest(report, row)
+        ):
+            raise ValueError("volume restore differs from reopened voter")
     _count(
         report,
         "restored_envelopes",
-        len(report["rotations"]) + len(report["catalog_rotations"]) + len(auth),
+        len(rotations) + len(auth),
     )
     _count(report, "post_restore_writes", len(data_groups(report)))
 
@@ -578,8 +703,8 @@ def _verify_fleet(report, audit):
     _count(report, "offline_writes", 3 * width)
     # The fixture commits once before rotation and twice per data voter
     # (catalog voter for the catalog-only drill), then once after recovery.
-    for index, (check, voter) in enumerate(
-        zip(report["rolling_checks"], order, strict=True)
+    for index, (check, restart, voter) in enumerate(
+        zip(report["rolling_checks"], report["rotation_restarts"], order, strict=True)
     ):
         _count(check, "voter", voter)
         committed = 1 + 2 * min(index + 1, 3)
@@ -590,7 +715,10 @@ def _verify_fleet(report, audit):
             _count(check, "local_rows_per_voter", committed * width)
         if voter in (4, 5, 6):
             progress.restart(check.get("data_checkpoints"), voter)
-        elif "data_checkpoints" in check:
+            before = check["data_checkpoints"]["before"][str(voter)]
+            if restart.get("initial_wals_sha256") != initial_wal_digest(before):
+                raise ValueError("kind WAL pins differ from pre-rotation checkpoints")
+        elif "data_checkpoints" in check or "initial_wals_sha256" in restart:
             raise ValueError("unexpected catalog restart data checkpoints")
     _count(cold, "tables", 7 if catalog else 1)
     if catalog:
@@ -613,7 +741,7 @@ def _verify_fleet(report, audit):
     if volumes:
         progress.sample(report.get("restored_checkpoints"), (4, 5, 6))
         progress.after_write(report.get("post_restore_checkpoints"))
-        _verify_volumes(report, claims, auth)
+        _verify_volumes(report, claims, auth, incarnation)
 
 
 def _check_run(report, *, cluster=None, max_age=None):
@@ -715,11 +843,105 @@ def main(drill, *, data=False):
         print(json.dumps(report, sort_keys=True))
 
 
+def _load_report(path, digest):
+    source = PinnedInventory.load(path)
+    if digest is not None and source.sha256 != digest:
+        raise ValueError("kind report differs from approved digest")
+    return source
+
+
+def _finalize_replay(summary, pins, max_age):
+    if not current_generations(pins):
+        raise ValueError("kind report changed during verification")
+    # Rechecking file identities consumes part of the evidence lifetime.
+    _check_run(summary, max_age=max_age)
+    return summary
+
+
+def _reconcile(source, expected, *, cluster, shards):
+    report = source.document
+    qualify_report(report, expected, shards=shards)
+    _check_run(report, cluster=cluster)
+    return {
+        "audit": report["audit"],
+        "environment": "kind",
+        "started_at": report["started_at"],
+        "completed_at": report["completed_at"],
+        **{key: report[key] for key in _LITE_TIMINGS if key in report},
+        **({"cluster": report["cluster"]} if "cluster" in report else {}),
+        "binary_sha256": expected,
+        "report_sha256": source.sha256,
+        "status": "consistent",
+    }
+
+
+def qualify_suite(receipts, expected, *, cluster, shards, max_age):
+    """Reconcile all local kind drills for one independently selected candidate."""
+    expected = binary_digest(expected)
+    if (
+        not isinstance(cluster, str)
+        or not cluster
+        or type(shards) is not int
+        or shards not in (1, 3)
+        or type(max_age) is not int
+        or max_age <= 0
+        or len(receipts) != len(_DRILL_FIELDS)
+    ):
+        raise ValueError(
+            "expected one pinned receipt per kind drill, cluster, shards and maximum age"
+        )
+    results = {}
+    pins = []
+    identities = set()
+    for path, digest in receipts:
+        source = _load_report(Path(path), binary_digest(digest))
+        audit = (
+            source.document.get("audit") if isinstance(source.document, dict) else None
+        )
+        if not isinstance(audit, str) or audit not in _DRILL_FIELDS or audit in results:
+            raise ValueError("unexpected or repeated kind drill")
+        results[audit] = _reconcile(
+            source,
+            expected,
+            cluster=cluster,
+            shards=shards
+            if audit in ("kind-data-rotation", "kind-volume-recovery")
+            else None,
+        )
+        for role, identity in drill_identities(source.document):
+            if (role, identity) in identities:
+                raise ValueError(f"reused {role} across kind drills")
+            identities.add((role, identity))
+        pins.extend(source.pins)
+
+    # The four files are independent inputs. Recheck the earliest observation
+    # and every input generation together after the last report has passed.
+    summary = {
+        "audit": "kind-recovery-suite",
+        "environment": "kind",
+        "cluster": cluster,
+        "shards": shards,
+        "binary_sha256": expected,
+        "started_at": min(item["started_at"] for item in results.values()),
+        "completed_at": max(item["completed_at"] for item in results.values()),
+        "drills": results,
+        "status": "consistent",
+    }
+    return _finalize_replay(summary, pins, max_age)
+
+
 def replay(argv=None):
     parser = argparse.ArgumentParser(
-        description="Reconcile a saved local kind report against its expected drill and build."
+        description="Reconcile a saved local kind report or all four pinned drills for a candidate."
     )
-    parser.add_argument("report", type=Path)
+    parser.add_argument("report", type=Path, nargs="?")
+    parser.add_argument(
+        "--receipt",
+        nargs=2,
+        action="append",
+        metavar=("PATH", "SHA256"),
+        help="Repeat once per drill for --audit kind-recovery-suite",
+    )
     parser.add_argument("--binary-sha256", required=True, type=binary_digest)
     parser.add_argument("--audit", required=True)
     parser.add_argument(
@@ -736,33 +958,32 @@ def replay(argv=None):
     parser.add_argument("--shards", type=int, choices=(1, 3))
     args = parser.parse_args(argv)
     try:
-        source = PinnedInventory.load(args.report)
-        if args.report_sha256 is not None and source.sha256 != args.report_sha256:
-            raise ValueError("kind report differs from approved digest")
-        report = source.document
-        qualify_report(report, args.binary_sha256, shards=args.shards)
-        if report["audit"] != args.audit:
-            raise ValueError("unexpected kind drill")
-        if not current_generations(source.pins):
-            raise ValueError("kind report changed during verification")
-        _check_run(report, cluster=args.cluster, max_age=args.max_age_seconds)
+        if args.audit == "kind-recovery-suite":
+            if args.report is not None or args.report_sha256 is not None:
+                raise ValueError("use --receipt for every kind drill in the suite")
+            result = qualify_suite(
+                args.receipt or [],
+                args.binary_sha256,
+                cluster=args.cluster,
+                shards=args.shards,
+                max_age=args.max_age_seconds,
+            )
+        else:
+            if args.report is None or args.receipt:
+                raise ValueError("expected one kind drill report")
+            source = _load_report(args.report, args.report_sha256)
+            result = _reconcile(
+                source,
+                args.binary_sha256,
+                cluster=args.cluster,
+                shards=args.shards,
+            )
+            if result["audit"] != args.audit:
+                raise ValueError("unexpected kind drill")
+            _finalize_replay(result, source.pins, args.max_age_seconds)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    print(
-        json.dumps(
-            {
-                "audit": args.audit,
-                "environment": "kind",
-                "started_at": report["started_at"],
-                "completed_at": report["completed_at"],
-                **{key: report[key] for key in _LITE_TIMINGS if key in report},
-                **({"cluster": report["cluster"]} if "cluster" in report else {}),
-                "binary_sha256": args.binary_sha256,
-                "report_sha256": source.sha256,
-                "status": "consistent",
-            }
-        )
-    )
+    print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":

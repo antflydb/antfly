@@ -87,6 +87,7 @@ pub const Host = struct {
             .own_name = if (table) |t| t.name else "default",
             .own_table_id = if (table) |t| std.fmt.bufPrint(&self.identity, "lite:{d}", .{t.id}) catch unreachable else root_identity,
             .resolve_fn = resolveDb,
+            .capture_document_rows = true,
             .request_fn = executeRequest,
         };
         return &self.registry.?;
@@ -496,8 +497,7 @@ fn syncTables(root: *h.Handle, refresh: bool) !void {
 /// has not opened yet. Never write during open.
 pub fn attach(root: *h.Handle, table: ?*tables.Table) !void {
     const registry = if (table) |t| t.context_host.get(root, t) else root.context_host.get(root, null);
-    var reader = registry.reader();
-    reader.capture_document_rows = true;
+    const reader = registry.reader();
     if (try registry.own.restoreContextDependencyHost(reader, .{ .ptr = root, .deliver = deliver })) {
         _ = registry.own.pruneLocalContextDependents(&root.context_directory, .restore);
     }
@@ -997,6 +997,7 @@ test "capi Lite cross-table context sources bind automatic indexes on the input 
     try orgs.addIndex(.{ .name = "voices", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}" });
     try orgs.batch(.{ .writes = &.{.{ .key = "org:1", .value = "{\"embedding\":[1,0],\"voice\":\"warm\"}" }}, .sync_level = .full_index });
     const reader = root.context_host.get(root, null).reader();
+    try std.testing.expect(reader.capture_document_rows);
     const input = try identityAlloc(a, root.embedded_table_records.get("orgs").?);
     defer a.free(input);
     const request =

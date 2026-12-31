@@ -156,7 +156,7 @@ def rotate_locked(args, root, fd, check_locks, auth=None, *, independent=False):
     )
 
 
-def run(argv=None):
+def run(argv=None, *, encoded=False):
     parser = rotation_parser(__doc__, "metadata", optional_wal=True)
     parser.add_argument("--backend", choices=("raft", "quepaxa"), default="quepaxa")
     parser.add_argument("--agent-group", type=int)
@@ -181,7 +181,7 @@ def run(argv=None):
     parser.add_argument(
         "--voter-generation", help="Expected generation of this rebuilt catalog disk"
     )
-    return run_locked(parser.parse_args(argv), reconcile)
+    return run_locked(parser.parse_args(argv), reconcile, encoded=encoded)
 
 
 if __name__ == "__main__":

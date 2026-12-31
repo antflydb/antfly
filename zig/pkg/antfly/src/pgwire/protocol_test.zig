@@ -34,6 +34,7 @@ const Mock = struct {
     replication_large_payload: []const u8 = "",
     replication_stream_opens: usize = 0,
     replication_stream_closes: usize = 0,
+    replication_close_offset: ?usize = null,
     replication_polls: usize = 0,
     replication_feedbacks: usize = 0,
     replication_ack: u64 = 0,
@@ -147,6 +148,8 @@ const Mock = struct {
     sql_connection_starts: usize = 0,
     sql_connection_start_delay_ms: u32 = 0,
     sql_connection_pid_conflicts: usize = 0,
+    cancel_after_sql_start: bool = false,
+    shutdown_after_sql_start: bool = false,
     sql_connection_start_error: ?anyerror = null,
     sql_connection_receipt: ?[32]u8 = null,
     saw_distinct_owner_namespace: bool = false,
@@ -217,6 +220,8 @@ const Mock = struct {
         if (self.sql_connection_start_delay_ms != 0) try request.io.sleep(.fromMilliseconds(self.sql_connection_start_delay_ms), .awake);
         try request.check();
         self.sql_connection_starts += 1;
+        if (self.shutdown_after_sql_start) self.session.?.timer.?.finished.set(request.io);
+        if (self.cancel_after_sql_start) self.session.?.cancel_requested.store(true, .release);
         if (self.bare_connection_start_error) |err| return err;
         const err = if (self.sql_connection_starts <= self.sql_connection_pid_conflicts) error.SqlBackendPidInUse else self.sql_connection_start_error orelse return;
         // Match the native worker, including its ordinary SQL hint and any
@@ -299,6 +304,7 @@ const Mock = struct {
         const self: *Mock = @ptrCast(@alignCast(raw));
         std.debug.assert(self.replication_live_chunks == 0);
         self.replication_stream_closes += 1;
+        if (self.session) |session| self.replication_close_offset = session.writer.end;
     }
     fn replicationAuthorize(raw: *anyopaque, _: std.mem.Allocator, request: backend.Request, _: ?backend.replication_commands.Command) !void {
         const self: *Mock = @ptrCast(@alignCast(raw));
@@ -847,6 +853,7 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
         detail: []const u8 = "D{\"retryable\":false}",
         settings: bool = false,
         collisions: usize = 0,
+        cancel_during_start: bool = false,
         unknown: bool = false,
         receipt: ?[32]u8 = null,
     };
@@ -863,8 +870,29 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
         .{ .err = error.SessionWriteNotLeaderBeforeProposal, .mapped = error.SqlCommandAdmissionUnavailable, .code = "C53300", .detail = retry },
         .{ .err = error.SqlCommandAdmissionUnavailable, .code = "C53300", .detail = retry },
         .{ .err = error.SessionWriteOutcomeUnknown, .mapped = error.SqlMutationOutcomeUnknown, .code = "C40003", .unknown = true },
+        .{ .err = error.SessionWriteOutcomeUnknown, .mapped = error.SqlMutationOutcomeUnknown, .code = "C40003", .unknown = true, .cancel_during_start = true },
+        .{ .err = error.Canceled, .mapped = error.QueryCanceled, .code = "C57014", .detail = "D{}", .cancel_during_start = true },
+        .{ .err = error.DeadlineExceeded, .mapped = error.QueryCanceled, .code = "C57014", .detail = "D{}" },
+        .{
+            .err = error.Canceled,
+            .cancel_during_start = true,
+            .mapped = error.SqlMutationOutcomeUnknown,
+            .code = "C40003",
+            .unknown = true,
+            .receipt = "0123456789abcdef0123456789abcdef".*,
+            .detail = "D{\"transaction_id\":\"0123456789abcdef0123456789abcdef\",\"retryable\":false}",
+        },
         .{ .err = error.MetadataMutationOutcomeUnknown, .mapped = error.SqlMutationOutcomeUnknown, .code = "C40003", .unknown = true, .collisions = 1 },
         .{ .err = error.SqlMutationOutcomeUnknown, .code = "C40003", .unknown = true },
+        .{ .err = error.SqlBackendPidInUse, .collisions = 7, .code = "C55006" },
+        .{
+            .err = error.SqlBackendPidInUse,
+            .mapped = error.SqlMutationOutcomeUnknown,
+            .code = "C40003",
+            .unknown = true,
+            .receipt = "0123456789abcdef0123456789abcdef".*,
+            .detail = "D{\"transaction_id\":\"0123456789abcdef0123456789abcdef\",\"retryable\":false}",
+        },
         .{
             .err = error.SqlMutationOutcomeUnknown,
             .code = "C40003",
@@ -887,6 +915,7 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
         var mock: Mock = .{
             .track_sql_connection_start = true,
             .sql_connection_pid_conflicts = case.collisions,
+            .cancel_after_sql_start = case.cancel_during_start,
             .sql_connection_start_error = case.err,
             .setting_load_error = if (case.settings) case.err else null,
             .sql_connection_receipt = case.receipt,
@@ -897,6 +926,8 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
         {
             var session: protocol.Session = .{ .alloc = std.testing.allocator, .io = std.testing.io, .source = mock.source(), .reader = &reader, .writer = &output.writer, .limits = .{} };
             defer session.deinit();
+            mock.session = &session;
+            defer mock.session = null;
             try std.testing.expectError(case.mapped orelse case.err, session.run());
             try std.testing.expectEqual(case.unknown, session.completion.unknown);
             try std.testing.expectEqual(!case.unknown, session.completion_safe);
@@ -932,6 +963,59 @@ test "pgwire admission distinguishes temporary quorum loss from uncertain writes
         try std.testing.expectEqualStrings(case.detail, try body.string());
         try std.testing.expectEqualStrings("", try body.string());
         try body.finish();
+    }
+}
+
+test "pgwire admission cancellation during cleanup suppresses both PID retry and AuthenticationOk" {
+    var input: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try frame(&input.writer, 'Q', "SELECT 1\x00");
+    for (0..2) |collisions| {
+        var mock: Mock = .{ .track_sql_connection_start = true, .sql_connection_pid_conflicts = collisions, .cancel_after_sql_start = true };
+        var reader = std.Io.Reader.fixed(input.written());
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        var session: protocol.Session = .{ .alloc = std.testing.allocator, .io = std.testing.io, .source = mock.source(), .reader = &reader, .writer = &output.writer, .limits = .{} };
+        defer session.deinit();
+        mock.session = &session;
+        try std.testing.expectError(error.QueryCanceled, session.run());
+        try std.testing.expectEqual(@as(usize, 1), mock.sql_connection_starts);
+        try std.testing.expectEqual(@as(usize, 0), mock.executions);
+        try std.testing.expect(std.mem.startsWith(u8, output.written(), "R\x00\x00\x00\x08\x00\x00\x00\x03E"));
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "SERROR\x00C57014\x00") != null);
+    }
+}
+
+test "pgwire admission preserves executor and listener shutdown during enrollment" {
+    const deadlines = @import("deadlines.zig");
+    var input: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    for ([_]bool{ false, true }) |listener| {
+        var mock: Mock = .{
+            .track_sql_connection_start = true,
+            .bare_connection_start_error = error.Canceled,
+            .shutdown_after_sql_start = listener,
+            .cancel_after_sql_start = listener,
+        };
+        var reader = std.Io.Reader.fixed(input.written());
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        var queue: deadlines.Queue = .{};
+        var timer: deadlines.Timer = .{ .queue = &queue };
+        defer timer.remove(std.testing.io);
+        {
+            var session: protocol.Session = .{ .alloc = std.testing.allocator, .io = std.testing.io, .source = mock.source(), .reader = &reader, .writer = &output.writer, .limits = .{}, .timer = &timer };
+            defer session.deinit();
+            mock.session = &session;
+            defer mock.session = null;
+            try std.testing.expectError(error.Canceled, session.run());
+        }
+        try std.testing.expectEqual(@as(usize, 1), mock.sql_connection_starts);
+        try std.testing.expectEqual(@as(usize, 1), mock.disconnects);
+        try std.testing.expectEqual(@as(usize, 1), mock.releases);
+        try std.testing.expectEqualStrings("R\x00\x00\x00\x08\x00\x00\x00\x03", output.written());
     }
 }
 
@@ -5870,6 +5954,24 @@ fn replicationStatus(writer: *std.Io.Writer, lsn: u64, reply: bool) !void {
     try frame(writer, 'd', &bytes);
 }
 const replication_test_limits: protocol.Limits = .{ .idle_timeout_ms = 1000, .startup_timeout_ms = 3000, .statement_timeout_ms = 3000, .replication_timeout_ms = 3000, .replication_keepalive_ms = 50, .replication_poll_ms = 5, .replication_callback_ms = 1000, .replication_write_ms = 1000 };
+test "pgwire CopyBoth closes the slot stream before sending CopyDone and command completion" {
+    const a = std.testing.allocator;
+    var input: std.Io.Writer.Allocating = .init(a);
+    defer input.deinit();
+    try startupOptions(&input.writer, "replication\x00database\x00");
+    try frame(&input.writer, 'Q', "START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p')\x00");
+    try frame(&input.writer, 'c', "");
+    try frame(&input.writer, 'X', "");
+    var mock: Mock = .{ .replication_enabled = true, .replication_stream_enabled = true };
+    var output = try run(&mock, input.written(), replication_test_limits);
+    defer output.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mock.replication_stream_closes);
+    const close = mock.replication_close_offset orelse return error.TestUnexpectedResult;
+    const completion = try tags(a, output.written()[close..]);
+    defer a.free(completion);
+    try std.testing.expectEqualStrings("cCCZ", completion);
+}
+
 test "pgwire CopyBoth sends committed messages accepts duplex feedback and preserves following commands" {
     for ([_]bool{ false, true }) |acknowledge| {
         var mock: Mock = .{ .replication_enabled = true, .replication_stream_enabled = true, .renewable_auth = true, .replication_defer_first_poll = true, .replication_defer_first_feedback = true };

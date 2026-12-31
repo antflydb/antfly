@@ -129,10 +129,23 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     if (std.mem.eql(u8, kind, "managed-checkpoint")) return @import("managed_checkpoint.zig").run(init, iterator);
     const rewrap_snapshot = std.mem.eql(u8, kind, "rewrap-raft-snapshot");
     if (rewrap_snapshot or std.mem.eql(u8, kind, "verify-raft-snapshot")) {
-        const path = iterator.next() orelse return error.InvalidArguments;
-        const owner = iterator.next() orelse return error.InvalidArguments;
-        const keyring = iterator.next() orelse return error.InvalidArguments;
-        const replacement = if (rewrap_snapshot) iterator.next() orelse return error.InvalidArguments else null;
+        const rotation = @import("../raft/storage/snapshot_rotation.zig");
+        const first = iterator.next() orelse return error.InvalidArguments;
+        const inner_only = std.mem.eql(u8, first, "--inner-only");
+        if (rewrap_snapshot and inner_only) return error.InvalidArguments;
+        const path = if (inner_only) iterator.next() orelse return error.InvalidArguments else first;
+        const Binding = union(enum) {
+            group: u64,
+            journal: struct { owner: []const u8, keyring: []const u8, replacement: ?[]const u8 },
+        };
+        const binding: Binding = if (inner_only)
+            .{ .group = try readPositiveId(iterator) }
+        else
+            .{ .journal = .{
+                .owner = iterator.next() orelse return error.InvalidArguments,
+                .keyring = iterator.next() orelse return error.InvalidArguments,
+                .replacement = if (rewrap_snapshot) iterator.next() orelse return error.InvalidArguments else null,
+            } };
         const index = try readPositiveId(iterator);
         const term = try readPositiveId(iterator);
         var limit: ?u64 = null;
@@ -154,16 +167,69 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
             } else return error.InvalidArguments;
         }
         if ((ring == null) != (scope == null)) return error.InvalidArguments;
-        const report = try @import("../raft/storage/snapshot_rotation.zig").run(init.gpa, init.io, .{
-            .transfer = if (ring) |path_ring| .{ .keyring = path_ring, .scope = scope.? } else null,
-            .path = path,
-            .owner = owner,
-            .keyring = keyring,
-            .replacement = replacement,
-            .index = index,
-            .term = term,
-            .max_bytes = limit orelse @import("antfly_local_sources").common_backup_files.default_input_limit,
-        });
+        const transfer: ?rotation.Transfer = if (ring) |path_ring| .{ .keyring = path_ring, .scope = scope.? } else null;
+        const max_bytes = limit orelse @import("antfly_local_sources").common_backup_files.default_input_limit;
+        const report = switch (binding) {
+            .group => |group| try rotation.verifyInner(init.gpa, init.io, .{
+                .path = path,
+                .group = group,
+                .index = index,
+                .term = term,
+                .max_bytes = max_bytes,
+                .transfer = transfer orelse return error.InvalidArguments,
+            }),
+            .journal => |journal| try rotation.run(init.gpa, init.io, .{
+                .path = path,
+                .owner = journal.owner,
+                .keyring = journal.keyring,
+                .replacement = journal.replacement,
+                .index = index,
+                .term = term,
+                .max_bytes = max_bytes,
+                .transfer = transfer,
+            }),
+        };
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-native-return-bundle")) {
+        const inventory = @import("../data/native_return_inventory.zig");
+        const input: inventory.Input = .{
+            .directory = iterator.next() orelse return error.InvalidArguments,
+            .keyring = iterator.next() orelse return error.InvalidArguments,
+            .group = try readPositiveId(iterator),
+            .index = try readPositiveId(iterator),
+            .source_epoch = try readPositiveId(iterator),
+            .scope = try readHexIdentity(16, iterator),
+            .image_sha256 = try readHexIdentity(32, iterator),
+        };
+        if (iterator.next() != null) return error.InvalidArguments;
+        const report = try inventory.verify(init.gpa, init.io, input);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-native-return-lineage")) {
+        const lineage = @import("../data/native_return_inventory.zig").lineage;
+        var input: lineage.Input = .{
+            .directory = iterator.next() orelse return error.InvalidArguments,
+            .keyring = iterator.next() orelse return error.InvalidArguments,
+            .envelope = try readHexIdentity(32, iterator),
+            .incarnation = try readHexIdentity(32, iterator),
+            .node = try readPositiveId(iterator),
+            .group = try readPositiveId(iterator),
+            .epoch = try readPositiveId(iterator),
+            .activation_path = iterator.next() orelse return error.InvalidArguments,
+            .activation = try readHexIdentity(32, iterator),
+            .cutover_path = iterator.next() orelse return error.InvalidArguments,
+            .cutover = try readHexIdentity(32, iterator),
+            .authorized = try readHexIdentity(32, iterator),
+        };
+        if (iterator.next()) |flag| {
+            if (!std.mem.eql(u8, flag, "--archive-manifest")) return error.InvalidArguments;
+            input.archive = try readHexIdentity(32, iterator);
+        }
+        if (iterator.next() != null) return error.InvalidArguments;
+        const report = try lineage.verify(init.gpa, init.io, input);
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
@@ -1051,7 +1117,10 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 fn printUsage() void {
     std.debug.print("Usage: antfly storage managed-checkpoint <action> [options] (see managed-checkpoint --help)\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-snapshot <snapshot> <owner> <keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-snapshot --inner-only <snapshot> <group> <index> <term> --transfer-keyring PATH --transfer-scope HEX [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-raft-snapshot <snapshot> <owner> <current-keyring> <new-keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-native-return-bundle <bundle-dir> <transfer-keyring> <group> <index> <source-epoch> <transfer-scope-hex> <image-sha256-hex>\n", .{});
+    std.debug.print("Usage: antfly storage verify-native-return-lineage <wal-directory> <wal-keyring> <envelope-sha256> <catalog-incarnation-hex> <node> <group> <epoch> <activation-file> <activation-sha256> <cutover-file> <cutover-sha256> <approved-digest> [--archive-manifest <manifest-sha256>]\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-compaction <voter-directory> <catalog-incarnation-hex> <application> <group> <epoch> [--max-input-bytes <bytes>]\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-history <archive-directory> <wal-keyring> <manifest-sha256> < ready-cut.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});

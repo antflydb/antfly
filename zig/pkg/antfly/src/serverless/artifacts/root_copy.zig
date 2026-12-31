@@ -88,8 +88,8 @@ const Copy = struct {
                         break :blk true;
                     }
                     var encoded: [175]u8 = undefined;
-                    const id = try audit.spoolBinding(io, file, path, &encoded) orelse break :blk false;
-                    try spool.destination.mount.?.copyFrom(a, io, id, spool.source.mount, file, out, self.scratch);
+                    const binding = try audit.spoolBinding(io, file, path, &encoded) orelse break :blk false;
+                    try spool.destination.mount.?.copyFrom(a, io, binding.id, spool.source.mount, file, out, self.scratch);
                     break :blk true;
                 },
             };
@@ -167,7 +167,7 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, target: Target, out
     if (lock) |file| try file.lock(io, .shared);
     defer if (lock) |file| file.unlock(io);
     var old = switch (origin) {
-        .plaintext => try Fs.initExisting(a, source),
+        .plaintext => try Fs.openDirectory(a, source, .plaintext, .existing),
         .protected => |prior| try layout.open(a, io, source, prior.keyring, prior.namespace),
     };
     defer old.deinit();

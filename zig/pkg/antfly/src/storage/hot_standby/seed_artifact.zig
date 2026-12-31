@@ -713,7 +713,46 @@ pub fn restoreToStaging(alloc: Allocator, store: Store, request: RestoreRequest)
     };
 }
 
+/// Exact source of a published generation. A staging request only specifies a
+/// minimum checkpoint. Once selected, recovery must never advance the replay
+/// cursor beyond the checkpoint authenticated by that particular receipt.
+pub const StagedAuthority = struct {
+    seed_receipt_sha256: []const u8,
+    capture_receipt_sha256: []const u8,
+    manifest_sha256: []const u8,
+    aggregate_sha256: []const u8,
+    manifest_id: []const u8,
+    backup_lsn: u64,
+    checkpoint_lsn: u64,
+
+    /// Both the original seed and ACTIVE copy these fields verbatim.
+    pub fn from(receipt: anytype, digest: []const u8) StagedAuthority {
+        return .{
+            .seed_receipt_sha256 = digest,
+            .capture_receipt_sha256 = receipt.capture_receipt_sha256,
+            .manifest_sha256 = receipt.manifest_sha256,
+            .aggregate_sha256 = receipt.aggregate_sha256,
+            .manifest_id = receipt.manifest_id,
+            .backup_lsn = receipt.backup_lsn,
+            .checkpoint_lsn = receipt.checkpoint_lsn,
+        };
+    }
+
+    fn require(self: StagedAuthority, raw: []const u8, receipt: Receipt) !void {
+        try expectSha256(raw, self.seed_receipt_sha256, error.SeedReceiptDigestMismatch);
+        if (receipt.backup_lsn != self.backup_lsn or receipt.checkpoint_lsn != self.checkpoint_lsn or
+            !std.mem.eql(u8, receipt.manifest_id, self.manifest_id) or
+            !std.mem.eql(u8, receipt.capture_receipt_sha256, self.capture_receipt_sha256) or
+            !std.mem.eql(u8, receipt.manifest_sha256, self.manifest_sha256) or
+            !std.mem.eql(u8, receipt.aggregate_sha256, self.aggregate_sha256)) return error.ActivationReceiptMismatch;
+    }
+};
+
 pub fn verifyStaged(alloc: Allocator, staging_root: []const u8, expected: ExpectedArtifact, limits: Limits) !void {
+    return verifyStagedWithAuthority(alloc, staging_root, expected, limits, null);
+}
+
+pub fn verifyStagedWithAuthority(alloc: Allocator, staging_root: []const u8, expected: ExpectedArtifact, limits: Limits, authority: ?StagedAuthority) !void {
     const receipt_path = try std.fs.path.join(alloc, &.{ staging_root, receipt_name });
     defer alloc.free(receipt_path);
     const raw = try readFileAlloc(alloc, receipt_path, limits.max_receipt_bytes);
@@ -721,6 +760,7 @@ pub fn verifyStaged(alloc: Allocator, staging_root: []const u8, expected: Expect
     var parsed = record_reader.parseFromSlice(Receipt, alloc, raw, .{}) catch return error.InvalidArtifactReceipt;
     defer parsed.deinit();
     try validateReceipt(parsed.value, expected, limits);
+    if (authority) |bound| try bound.require(raw, parsed.value);
 
     const manifest_path = try std.fs.path.join(alloc, &.{ staging_root, staged_manifest_name });
     defer alloc.free(manifest_path);

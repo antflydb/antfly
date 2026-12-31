@@ -59,10 +59,16 @@ def record_volume_evidence(
     archive_remount=False,
     verifier_remount=False,
     metadata_key_remount=False,
+    migration_remount=False,
 ):
     """Report the filesystem used by this process's encrypted disk fixture."""
     profile = {"darwin": "apfs", "linux": "luks2-ext4"}[sys.platform]
-    if sum((archive_remount, verifier_remount, metadata_key_remount)) > 1:
+    if (
+        sum(
+            (archive_remount, verifier_remount, metadata_key_remount, migration_remount)
+        )
+        > 1
+    ):
         raise ValueError("ambiguous volume recovery evidence")
     marker = "encrypted_checkpoint_volume"
     if archive_remount:
@@ -71,6 +77,8 @@ def record_volume_evidence(
         marker = "encrypted_standby_verifier_remount"
     elif metadata_key_remount:
         marker = "encrypted_standby_metadata_key_remount"
+    elif migration_remount:
+        marker = "encrypted_migration_remount"
     request.node.user_properties.append((marker, profile))
 
 

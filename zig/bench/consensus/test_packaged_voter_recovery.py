@@ -250,6 +250,40 @@ def test_rotation_collector_agrees_on_members_and_envelopes():
             bind_collected(copies, invalid)
 
 
+def test_rotation_pins_successor_package_without_selector(tmp_path, monkeypatch):
+    import hashlib
+
+    from recovery.quepaxa_journals import SNAPSHOT_NAME
+    from rotation_evidence import bind_collected, pin_active_wal
+
+    root = tmp_path.resolve()
+    wal = root / "wal"
+    wal.mkdir()
+    envelope = wal / "directory.key"
+    envelope.write_bytes(b"owner")
+    scope = "cd" * 16
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", scope)
+    copy = dict(
+        path=str(envelope),
+        ref="successor",
+        owner=f"quepaxa-wal/{'ab' * 32}/7/11/2/105",
+        recovery_profile="WAL",
+    )
+    pin_active_wal(copy)
+    assert "quepaxa_generation" not in copy
+    # Only the outer header is parsed here. Native replay authenticates it.
+    package = b"AFQASNP4" + bytes(16) + (42).to_bytes(8, "big") + bytes([3]) * 57
+    (root / SNAPSHOT_NAME).write_bytes(package)
+    pin_active_wal(copy)
+    pin = copy["quepaxa_generation"]
+    assert pin["id"] is None and pin["selector_sha256"] is None
+    assert pin["group"] == 11 and pin["transfer_scope"] == scope
+    assert pin["snapshot_index"] == 42 and pin["snapshot_hash"] == "03" * 32
+    assert copy["quepaxa_package_sha256"] == hashlib.sha256(package).hexdigest()
+    with pytest.raises(AssertionError, match="quepaxa_package_sha256"):
+        bind_collected([copy], [dict(copy, quepaxa_package_sha256="00" * 32)])
+
+
 def test_rotation_pins_live_and_retired_voter_wal_controls(tmp_path, monkeypatch):
     from rotation_evidence import audit_rotation
 
@@ -482,6 +516,30 @@ def test_summary_requires_stable_live_voters_and_rewrapped_histories():
             runner.rotation_summary(before, after)
         for manifest in (before, after):
             manifest["scopes"][0]["resources"].pop()
+    # The successor's base and its independent WAL controls must both
+    # survive rotation. A control cannot substitute a nested transfer key.
+    for row in (live, voter):
+        row["components"][0]["envelope"]["member"] = "quepaxa-wal/fixture"
+        row["components"].extend(deepcopy(journal["components"][1:]))
+    control = dict(
+        resource=dict(
+            ref="current/wal.protection", format="directory_manifest_artifact"
+        ),
+        components=[deepcopy(live["components"][0])],
+        sha256="control",
+    )
+    for manifest in (before, after):
+        manifest["scopes"][0]["resources"].append(deepcopy(control))
+    assert runner.rotation_summary(before, after)["live_artifacts_after"] == 1
+    after["scopes"][0]["resources"][-1]["components"][0]["key_reference"] = "transfer"
+    with pytest.raises(ValueError, match="rotation artifact differs"):
+        runner.rotation_summary(before, after)
+    for manifest in (before, after):
+        manifest["scopes"][0]["resources"].pop()
+    missing = voter["components"].pop()
+    with pytest.raises(ValueError, match="voter snapshot"):
+        runner.rotation_summary(before, after)
+    voter["components"].append(missing)
     voter["voter_recovery"]["store_id"] = "substituted"
     with pytest.raises(ValueError, match="live store changed"):
         runner.rotation_summary(before, after)
@@ -821,3 +879,134 @@ def test_agent_recovery_requires_separate_journal_and_projection_envelopes(tmp_p
     files[-1].write_bytes(b"captured before cancellation")
     with pytest.raises(AssertionError, match="directory.key"):
         _verify_staged_voter(voter)
+
+
+@pytest.mark.parametrize("relational", (False, True))
+def test_initial_statement_waits_for_exact_table_before_first_batch(
+    monkeypatch, relational
+):
+    import hosted_catalog_recovery as hosted
+
+    table = {"table_id": 42, "requires_statement_timeline": not relational}
+    snapshot = {"ranges": [{"group_id": 8, "table_id": 42}], "tables": [table]}
+    stores = {i: {"api_url": f"http://data-{i}"} for i in (100, 101, 102)}
+    visible = {i: {"table_id": "42", "name": "placed"} for i in stores}
+    if not relational:
+        for i, row in visible.items():
+            row["statement_ready"] = i != 102
+    calls = []
+
+    def observe(url, method):
+        assert method == "GET"
+        node = next(i for i in stores if url == f"http://data-{i}/db/v1/tables/placed")
+        calls.append(node)
+        return 200, json.dumps(visible[node]).encode()
+
+    monkeypatch.setattr(hosted, "json_request", observe)
+
+    def ready():
+        return hosted.replacement_table_ready(snapshot, stores, 8, 42, relational)
+
+    if not relational:
+        assert not ready() and not calls
+        table["statement_timeline"] = {"activation_epoch": 1}
+        assert not ready() and calls == list(stores)
+        visible[102]["statement_ready"] = True
+    assert ready()
+    visible[101]["table_id"] = "43"
+    with pytest.raises(AssertionError):
+        ready()
+
+
+def test_replacement_root_uses_one_hybrid_grant_before_and_after_reopen(
+    monkeypatch, tmp_path
+):
+    import hosted_catalog_recovery as hosted
+
+    incarnation = "2" * 32
+    identity = dict(
+        metadata_incarnation=incarnation,
+        node_id=105,
+        store_id=105,
+        root_incarnation="28",
+        public_key="01" * 32,
+        pq_key_id="02" * 32,
+    )
+    binding = {"public_key": "03" * 2592, "signature": "04" * 4627}
+    proof = dict(identity=identity, mldsa87=binding, signature="05" * 64)
+    store = dict(
+        node_id=105,
+        store_id=105,
+        replica_root_incarnation=28,
+        replica_root_public_key=[1] * 32,
+        live=True,
+        status_generation=1,
+    )
+    calls = []
+
+    def submit(cluster, voter, query):
+        calls.append((voter, next(iter(query))))
+        if "store_root_enroll" in query:
+            request = query["store_root_enroll"]
+            assert request["mldsa87"] == binding
+            assert request["identity"]["pq_key_id"] == [2] * 32
+            return request["identity"]
+        return query["store_root_enrollment_status"]
+
+    monkeypatch.setattr(
+        hosted.subprocess, "check_output", lambda *a, **kw: json.dumps(proof)
+    )
+    monkeypatch.setattr(hosted, "catalog_call", submit)
+    pins = {}
+
+    def register():
+        return hosted.enroll_store_roots(
+            None,
+            "antfly",
+            incarnation,
+            {105: tmp_path},
+            (1, 2, 3),
+            registered={105: store},
+            verifiers=pins,
+        )
+
+    expected = register()
+    assert register() == expected
+    assert (
+        calls
+        == [(1, "store_root_enroll")]
+        + [(n, "store_root_enrollment_status") for n in (1, 2, 3)] * 2
+    )
+    store["replica_root_incarnation"] += 1
+    with pytest.raises(AssertionError):
+        register()
+    assert len(calls) == 7
+    store["replica_root_incarnation"] -= 1
+    pins.clear()
+    binding["signature"] = ""
+    with pytest.raises(AssertionError):
+        register()
+    assert len(calls) == 7
+
+
+def test_replacement_readiness_uses_enrolled_issuer_once():
+    import hosted_catalog_recovery as hosted
+
+    pins = {node: ({}, bytes([node]) * 2592) for node in (103, 104)}
+    rows = [
+        dict(
+            node_id=node,
+            proof=dict(
+                public=base64.b64encode(public).decode(),
+                mldsa87="A" * 6170,
+                signature=[1] * 64,
+            ),
+        )
+        for node, (_, public) in pins.items()
+    ]
+    hosted.check_replacement_signers(rows, pins)
+    with pytest.raises(AssertionError):
+        hosted.check_replacement_signers([rows[0], rows[0]], pins)
+    rows[1]["proof"]["public"] = rows[0]["proof"]["public"]
+    with pytest.raises(AssertionError):
+        hosted.check_replacement_signers(rows, pins)

@@ -42,12 +42,16 @@ const WireBinding = struct {
             self.registration.lease.expires_at_ms > @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
     }
 
+    fn confirmed(self: WireBinding, a: std.mem.Allocator, request: authority.Request) !bool {
+        if (!try self.port.notificationBindCommitted(a, request)) return false;
+        const bind = request.operation.notification_bind;
+        return self.current(a, bind.generation, bind.sender_pid, request.admission.head);
+    }
+
     fn submit(self: WireBinding, a: std.mem.Allocator, request: authority.Request) !void {
         _ = self.port.submit(a, request) catch |err| {
             if (err != error.MetadataMutationOutcomeUnknown) return err;
-            if (!(self.port.notificationBindCommitted(a, request) catch false)) return err;
-            const bind = request.operation.notification_bind;
-            if (!(self.current(a, bind.generation, bind.sender_pid, request.admission.head) catch false)) return err;
+            if (!@import("../session/connections.zig").observeWireReceipt(self.port.journalContext(), confirmed, .{ self, a, request })) return err;
             return;
         };
     }
@@ -112,7 +116,8 @@ fn bindIdentityMode(root: *execution.Adapter, a: std.mem.Allocator, comptime wir
     const connections = @import("../session/connections.zig");
     if (wire_startup) {
         const recovered = try connections.bindWireNotification(frame.source, connection.value, accepted, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context);
-        if (recovered and !(wire.current(a, connection.value.generation, accepted, null) catch false)) return error.SessionWriteOutcomeUnknown;
+        if (recovered and !connections.observeWireReceipt(root.context, WireBinding.current, .{ wire, a, connection.value.generation, accepted, null }))
+            return error.SessionWriteOutcomeUnknown;
         try root.context.ensureActive();
     } else {
         _ = try connections.mutateWithCommand(frame.source, .{ .notification_identity = .{ .id = frame.connection, .generation = connection.value.generation, .sender_pid = accepted } }, frame.principal, root.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context.sql_command_fence);
@@ -121,11 +126,11 @@ fn bindIdentityMode(root: *execution.Adapter, a: std.mem.Allocator, comptime wir
 }
 pub fn stage(raw: *anyopaque, a: std.mem.Allocator, command: local.sql_ast.notifications.Command) anyerror!void {
     const root: *execution.Adapter = @ptrCast(@alignCast(raw));
-    root.notePopulationTransactionalEffect();
+    root.noteTransactionalEffect();
     if (try bindIdentity(root, a) == null) return error.TableTopologyProtocolUpgradeRequired;
     const frame = try root.lockingFrame();
     if (command == .unlisten or command == .unlisten_all) {
-        var connection = try @import("../session/connections.zig").loadWithCommand(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context.sql_command_fence);
+        var connection = try @import("../session/connections.zig").loadControlled(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context.sql_command_fence, root.context);
         defer connection.deinit();
         if (!connection.value.notification_listen_seen) {
             var has_registration = false;
@@ -149,7 +154,7 @@ pub fn stage(raw: *anyopaque, a: std.mem.Allocator, command: local.sql_ast.notif
 
 test "pgwire notification bind resolves lost replies only from a matching receipt and live native command" {
     const a = std.testing.allocator;
-    const Case = enum { acknowledged, committed, absent, rejected, unreadable, stale, unbound, pid, backend, generation, connection, command, registration, owner };
+    const Case = enum { acknowledged, committed, lost_receipt_read, lost_binding_read, absent, rejected, unreadable, canceled, stale, unbound, pid, backend, generation, connection, command, registration, owner };
     const Ledger = struct {
         scenario: Case,
         snapshot: authority.Snapshot,
@@ -171,12 +176,14 @@ test "pgwire notification bind resolves lost replies only from a matching receip
                     self.lookups += 1;
                     try std.testing.expectEqual(self.digest.?, try authority.commandDigest(alloc, request));
                     if (self.scenario == .absent) return alloc.dupe(u8, "null");
-                    if (self.scenario == .unreadable) return error.NotLeader;
+                    if (self.scenario == .unreadable or (self.scenario == .lost_receipt_read and self.lookups == 1)) return error.NotLeader;
+                    if (self.scenario == .canceled) return error.Canceled;
                     const result: authority.outcomes.Outcome = if (self.scenario == .rejected) .{ .rejected = .SqlBackendPidInUse } else success;
                     return std.json.Stringify.valueAlloc(alloc, result, .{});
                 },
                 .sql_lock_read => {
                     self.reads += 1;
+                    if (self.scenario == .lost_binding_read and self.reads == 1) return error.MetadataSnapshotUnavailable;
                     return std.json.Stringify.valueAlloc(alloc, self.snapshot, .{});
                 },
                 else => return error.UnexpectedCall,
@@ -238,11 +245,21 @@ test "pgwire notification bind resolves lost replies only from a matching receip
         }
         const wire: WireBinding = .{ .frame = frame, .registration = registration, .port = .{ .ptr = &ledger, .call = Ledger.call } };
         const result = wire.submit(a, request);
-        if (scenario == .acknowledged or scenario == .committed) try result else try std.testing.expectError(error.MetadataMutationOutcomeUnknown, result);
+        switch (scenario) {
+            .acknowledged, .committed, .lost_receipt_read, .lost_binding_read => try result,
+            else => try std.testing.expectError(error.MetadataMutationOutcomeUnknown, result),
+        }
         try std.testing.expectEqual(@as(usize, 1), ledger.proposals);
-        try std.testing.expectEqual(@as(usize, @intFromBool(scenario != .acknowledged)), ledger.lookups);
+        const expected_lookups: usize = switch (scenario) {
+            .acknowledged => 0,
+            .lost_receipt_read, .lost_binding_read => 2,
+            .unreadable => 8,
+            else => 1,
+        };
+        try std.testing.expectEqual(expected_lookups, ledger.lookups);
         const expected_reads: usize = switch (scenario) {
-            .acknowledged, .absent, .rejected, .unreadable => 0,
+            .acknowledged, .absent, .rejected, .unreadable, .canceled => 0,
+            .lost_binding_read => 2,
             else => 1,
         };
         try std.testing.expectEqual(expected_reads, ledger.reads);

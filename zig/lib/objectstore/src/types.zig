@@ -55,6 +55,28 @@ pub const CancellationToken = struct {
     }
 };
 
+/// A native download must validate a listed version on the handle used
+/// for the transfer. An unguarded read after a stat is insufficient.
+pub const FileDownloadOptions = struct {
+    cancellation: ?CancellationToken = null,
+    listed: ?struct { size: u64, etag: []const u8 } = null,
+};
+
+/// A prefix walk can renew a lease on the calling task. Only the
+/// lightweight cancellation probe may be forwarded to file I/O workers.
+pub const PrefixControl = struct {
+    cancellation: ?CancellationToken = null,
+    owner: ?struct {
+        ptr: *const anyopaque,
+        check_fn: *const fn (*const anyopaque) anyerror!void,
+    } = null,
+
+    pub fn check(self: PrefixControl) !void {
+        if (self.owner) |owner| try owner.check_fn(owner.ptr);
+        if (self.cancellation) |token| try token.check();
+    }
+};
+
 pub const ObjectChecksumAlgorithm = enum {
     crc32_base64,
     crc32c_base64,
@@ -109,6 +131,16 @@ pub const ObjectRevision = union(enum) {
     etag: []const u8,
     generation: []const u8,
 
+    /// Only the provider's designated token can guard a write. An empty
+    /// token is missing even if another identity is available on the read.
+    fn captured(source: anytype) ?ObjectRevision {
+        const revision: ObjectRevision = switch (source.revision_kind) {
+            .etag => .{ .etag = source.etag orelse return null },
+            .generation => .{ .generation = source.version_id orelse return null },
+        };
+        return if (revision.token().len == 0) null else revision;
+    }
+
     pub fn token(self: ObjectRevision) []const u8 {
         return switch (self) {
             inline else => |bytes| bytes,
@@ -142,10 +174,7 @@ pub const ObjectMetadata = struct {
     last_modified_unix_ms: ?i64 = null,
 
     pub fn writeRevision(self: ObjectMetadata) ?ObjectRevision {
-        return switch (self.revision_kind) {
-            .etag => .{ .etag = self.etag orelse return null },
-            .generation => .{ .generation = self.version_id orelse return null },
-        };
+        return ObjectRevision.captured(self);
     }
 
     pub fn deinit(self: *ObjectMetadata, alloc: Allocator) void {
@@ -278,9 +307,9 @@ pub const GetOptions = struct {
     /// `error.PreconditionFailed` rather than data from another object version.
     if_match_etag: ?[]const u8 = null,
     part_number: ?u32 = null,
-    /// Avoid a separate provider metadata request when the caller only needs
-    /// the response body and response-derived metadata. Defaults to false so
-    /// existing callers retain complete metadata semantics.
+    /// Skip the initial metadata request when response-derived metadata is
+    /// sufficient. A conditional read may still need a bounded lookup of
+    /// the exact generation to verify a different media ETag (GCS).
     skip_metadata_probe: bool = false,
     /// Bound successful body bytes buffered by transports for this request.
     /// Provider error responses may use a separate bounded transport ceiling.
@@ -427,10 +456,7 @@ pub const PutResult = struct {
     version_id: ?[]u8 = null,
     revision_kind: enum { etag, generation } = .etag,
     pub fn writeRevision(self: PutResult) ?ObjectRevision {
-        return switch (self.revision_kind) {
-            .etag => .{ .etag = self.etag orelse return null },
-            .generation => .{ .generation = self.version_id orelse return null },
-        };
+        return ObjectRevision.captured(self);
     }
 
     pub fn deinit(self: *PutResult, alloc: Allocator) void {
@@ -445,9 +471,9 @@ pub const GetResult = struct {
     response_status: ?u16 = null,
     response_etag_strong: bool = false,
     response_range: ?ContentRange = null,
-    /// The provider enforced the supplied If-Match condition on this successful
-    /// GET. Media and JSON metadata can expose different ETag representations;
-    /// callers may use this proof instead of comparing those representations.
+    /// The provider adapter verified the supplied If-Match condition for
+    /// the returned object. When media and JSON ETags differ, the adapter
+    /// can verify the tag against metadata for the same generation.
     /// Hosts that do not supply this proof retain response-evidence validation.
     conditional_etag_verified: bool = false,
     body: []u8,
@@ -600,4 +626,33 @@ pub fn isStrongEtag(value: ?[]const u8) bool {
     if (tag.len < 2 or tag[0] != '"' or tag[tag.len - 1] != '"') return false;
     for (tag[1 .. tag.len - 1]) |byte| if (byte < 0x21 or byte == 0x22 or byte == 0x7f) return false;
     return true;
+}
+
+// JSON exposes bare tags while HTTP can quote the same opaque value.
+// A weak tag, wildcard or malformed list cannot prove a strong match.
+fn entityTagValue(value: []const u8) ?[]const u8 {
+    if (isStrongEtag(value)) return value[1 .. value.len - 1];
+    if (value.len == 0 or std.mem.eql(u8, value, "*")) return null;
+    for (value) |c| if (c < 0x21 or c == 0x7f or c == '"' or c == ',') return null;
+    return value;
+}
+
+/// Match one opaque provider revision, whether quoted on the wire or
+/// supplied by a metadata API as a bare string. HTTP success is insufficient.
+pub fn sameEntityTag(expected: []const u8, actual: ?[]const u8) bool {
+    const left = entityTagValue(expected) orelse return false;
+    const right = entityTagValue(actual orelse return false) orelse return false;
+    return std.mem.eql(u8, left, right);
+}
+
+test "conditional object revisions require a single matching entity tag" {
+    try std.testing.expect(sameEntityTag("x", "\"x\""));
+    try std.testing.expect(sameEntityTag("\"x\"", "x"));
+    try std.testing.expect(sameEntityTag("\"x,y\"", "\"x,y\""));
+    try std.testing.expect(!sameEntityTag("x", null));
+    try std.testing.expect(!sameEntityTag("x", "X"));
+    for ([_][]const u8{ "", "*", "x,y", "x y", "W/\"x\"", "\"x\", \"y\"", "\"x", "x\n" }) |invalid| {
+        try std.testing.expect(!sameEntityTag(invalid, invalid));
+        try std.testing.expect(!sameEntityTag("x", invalid));
+    }
 }

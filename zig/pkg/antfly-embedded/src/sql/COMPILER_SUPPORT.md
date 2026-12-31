@@ -164,6 +164,12 @@ key, with step-limited matching, empty/NULL truth tables and per-pattern NOT.
 EXISTS supports one correlated ordered comparison in addition to computed equality
 keys; its discarded projections are validated without runtime evaluation or
 scan payload dependencies.
+For EXISTS and NOT EXISTS over a compound query, the binder preserves the
+inner set comparisons, grouping, HAVING and row limits. A lateral probe
+returns at most one marker after those operations. Protected columns in
+the inner predicates and comparisons still require the original grants.
+An enclosing reference enters a set result only when an arm selects it.
+
 Uncorrelated scalar/membership/quantified value relations can contain set
 operations, CTEs, grouping/HAVING, windows and ORDER/LIMIT/OFFSET. An independently
 bound derived-query boundary preserves those semantics and rejects outer
@@ -174,8 +180,8 @@ CTE materializes when referenced more than once and otherwise stays pipelined.
 
 DISTINCT window aggregates remain unsupported. Multi-column
 membership, multiple correlated ranges, nested subquery
-expressions requiring outer bindings, per-key ORDER/LIMIT, correlated set/group/HAVING/window
-subquery forms, lazy CASE/COALESCE subquery
+expressions requiring outer bindings, arbitrary correlated window and per-key top-K plans,
+lazy CASE/COALESCE subquery
 branches, and non-decorrelatable mutation-expression subqueries
 remain unsupported. Typed expression and partial conflict arbiters share native
 uniqueness authority; deferrable conflict arbiters are deliberately rejected.

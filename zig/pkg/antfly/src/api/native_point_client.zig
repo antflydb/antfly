@@ -85,7 +85,7 @@ pub const Client = struct {
             .{ .name = auth.header_name, .value = token },
             .{ .name = authority.header_name, .value = grant orelse "" },
         };
-        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        const cancellation = http.RequestCancellation.fromToken(context.deadlineCancellation());
         for ([_]bool{ true, false }) |use_hint| {
             for (endpoints) |endpoint| {
                 if ((endpoint.target.node_id == mounted.leader_id) != use_hint) continue;
@@ -111,7 +111,11 @@ pub const Client = struct {
                         return error.RaftBatchWriteOutcomeUnknown;
                     }
                     switch (err) {
-                        error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => return err,
+                        error.Canceled, error.Cancelled => {
+                            try context.ensureActive();
+                            return err;
+                        },
+                        error.OutOfMemory, error.DeadlineExceeded => return err,
                         else => continue,
                     }
                 };
@@ -203,7 +207,7 @@ pub const Client = struct {
             .{ .name = auth.header_name, .value = token },
             .{ .name = authority.header_name, .value = grant },
         };
-        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        const cancellation = http.RequestCancellation.fromToken(context.deadlineCancellation());
         var response = self.executor.execute(a, .{
             .method = .POST,
             .uri = uri,
@@ -214,10 +218,15 @@ pub const Client = struct {
             .max_response_bytes = if (Response == replay.Progress) 1024 else readiness.max_receipt_bytes,
             .cancellation = &cancellation,
         }) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => return err,
+            error.Canceled, error.Cancelled => {
+                try context.ensureActive();
+                return err;
+            },
+            error.OutOfMemory, error.DeadlineExceeded => return err,
             else => return error.ReadUnavailable,
         };
         defer response.deinit(a);
+        try context.ensureActive();
         switch (response.status) {
             200 => {},
             401, 403 => return error.Forbidden,

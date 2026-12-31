@@ -1714,8 +1714,9 @@ pub const IndexManager = struct {
     retired_lsm_owner_labels_collapsed: [2]u64 = .{ 0, 0 },
     sparse_indexes: std.ArrayListUnmanaged(SparseIndex),
     graph_indexes: std.ArrayListUnmanaged(GraphIndex),
-    graph_read_owners_mutex: std.atomic.Mutex = .unlocked,
-    retired_graph_read_owners: ?*GraphReadOwner = null,
+    graph_read_owners_mutex: std.Io.Mutex = .init,
+    graph_read_owners_drained: std.Io.Condition = .init,
+    graph_read_owners: ?*GraphReadOwner = null,
     /// The DB-owned lazy metric runtime is notified only after a graph metric
     /// configuration is installed. The callback must not take catalog_mutex.
     graph_metric_notify: ?GraphMetricNotify = null,
@@ -2519,6 +2520,7 @@ pub const IndexManager = struct {
     };
 
     pub const TextMergeTask = struct {
+        cancellation: CancellationToken = .none,
         index_name: []u8,
         persistent: *persistent_mod.PersistentIndex,
         source: []TextMergeSourceSegment,
@@ -4165,19 +4167,21 @@ pub const IndexManager = struct {
             if (self.retired) |*entry| manager.deinitGraphIndexEntry(entry, self.abandon);
             // Keep the namespace fenced through physical close, including its
             // deferred flushes. Cleanup/recreation can proceed only afterward.
-            manager.lockAtomicWithBackoff(&manager.graph_read_owners_mutex);
-            var link = &manager.retired_graph_read_owners;
+            const io = manager.checkpointIo();
+            manager.graph_read_owners_mutex.lockUncancelable(io);
+            defer manager.graph_read_owners_mutex.unlock(io);
+            var link = &manager.graph_read_owners;
             while (link.*) |owner| {
                 if (owner == self) {
                     link.* = owner.next;
                     break;
                 }
                 link = &owner.next;
-            }
-            manager.graph_read_owners_mutex.unlock();
+            } else unreachable;
             manager.alloc.free(self.path);
             manager.alloc.free(self.name);
             manager.alloc.destroy(self);
+            if (manager.graph_read_owners == null) manager.graph_read_owners_drained.broadcast(io);
         }
     };
 
@@ -4191,6 +4195,14 @@ pub const IndexManager = struct {
                 const owned_name = try self.alloc.dupe(u8, name);
                 errdefer self.alloc.free(owned_name);
                 owner.* = .{ .manager = self, .name = owned_name, .path = try self.alloc.dupe(u8, entry.rebuild_root_path) };
+                // Register before exposing the first reader. Pointer publication
+                // can detach this entry and release the catalog long before the
+                // predecessor reaches deinitGraphIndexEntry.
+                const io = self.checkpointIo();
+                self.graph_read_owners_mutex.lockUncancelable(io);
+                defer self.graph_read_owners_mutex.unlock(io);
+                owner.next = self.graph_read_owners;
+                self.graph_read_owners = owner;
                 entry.read_owner = owner;
             }
             const owner = entry.read_owner.?;
@@ -4202,9 +4214,10 @@ pub const IndexManager = struct {
 
     fn graphRootRetained(self: *const IndexManager, path: []const u8) bool {
         const manager = @constCast(self);
-        manager.lockAtomicWithBackoff(&manager.graph_read_owners_mutex);
-        defer manager.graph_read_owners_mutex.unlock();
-        var owner = manager.retired_graph_read_owners;
+        const io = manager.checkpointIo();
+        manager.graph_read_owners_mutex.lockUncancelable(io);
+        defer manager.graph_read_owners_mutex.unlock(io);
+        var owner = manager.graph_read_owners;
         while (owner) |retained| : (owner = retained.next) {
             if (std.mem.eql(u8, retained.path, path) or
                 (retained.path.len > path.len and std.mem.startsWith(u8, retained.path, path) and retained.path[path.len] == '/')) return true;
@@ -4422,7 +4435,20 @@ pub const IndexManager = struct {
         return self.analysis_contributions;
     }
 
+    /// Standalone fixtures have no primary. Production opens must derive the
+    /// protection requirement from the mounted primary before allocating any
+    /// cache, scratch directory, or physical index backend.
     pub fn initWithOptions(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions) !IndexManager {
+        if (!builtin.is_test) @compileError("open indexes through the primary storage mount");
+        return initBound(alloc, base_path, opts, opts.protection);
+    }
+
+    pub fn initMounted(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions, mount: @import("../protection.zig").Mount) !IndexManager {
+        return initBound(alloc, base_path, opts, mount.indexes());
+    }
+
+    fn initBound(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions, inherited: db_config.IndexProtection) !IndexManager {
+        const protection = opts.resolveProtection(inherited);
         var owned_resource_manager: ?*resource_manager_mod.ResourceManager = null;
         const resource_manager = opts.resource_manager orelse blk: {
             const manager = try alloc.create(resource_manager_mod.ResourceManager);
@@ -4503,7 +4529,7 @@ pub const IndexManager = struct {
             .alloc = alloc,
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
-            .protection = opts.resolveProtection(opts.protection),
+            .protection = protection,
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -5395,20 +5421,13 @@ pub const IndexManager = struct {
         defer self.vector_block_build_mu.unlock();
 
         if (self.vector_block_projection_dirty.load(.acquire)) return false;
-        const root = try self.vectorBlockRootAlloc();
-        defer self.alloc.free(root);
         const scope_hashes = try self.vectorBlockArtifactScopeHashesAlloc();
         defer self.alloc.free(scope_hashes);
 
         if (self.acquireLiveVectorBlockGeneration()) |current| {
             defer current.release();
             if (!vectorBlockGenerationExactAtSequence(current, snapshot_sequence)) return false;
-            var opened = try vector_block_store_mod.Store.openWithBlocksReusing(
-                self.alloc,
-                storage,
-                root,
-                &current.opened,
-            );
+            var opened = try vector_block_store_mod.Store.openWithBlocksReusing(self.alloc, &current.opened);
             var opened_owned = true;
             defer if (opened_owned) opened.deinit();
             if (!openedVectorBlockGenerationExactAtSequence(&opened, snapshot_sequence)) return false;
@@ -5437,6 +5456,8 @@ pub const IndexManager = struct {
             if (dense_entry == entry or !denseIndexUsesVectorBlocks(dense_entry)) continue;
             if (dense_entry.index.stats().active_count != 0) return false;
         }
+        const root = try self.vectorBlockRootAlloc();
+        defer self.alloc.free(root);
         var writer = try vector_block_store_mod.Store.openWriter(self.alloc, storage, root, self.protection.vectors());
         defer writer.deinit();
         if (writer.manifest == null) {
@@ -5452,7 +5473,7 @@ pub const IndexManager = struct {
         }
         var opened = try vector_block_store_mod.Store.openReaders(self.alloc, storage, root, self.protection.vectors(), false, null);
         var opened_owned = true;
-        errdefer if (opened_owned) opened.deinit();
+        defer if (opened_owned) opened.deinit();
         if (!openedVectorBlockGenerationExactAtSequence(&opened, snapshot_sequence)) return false;
         const generation = try self.createVectorBlockGeneration(opened);
         opened_owned = false;
@@ -6060,14 +6081,12 @@ pub const IndexManager = struct {
         const started_ns = platform_time.monotonicNs();
         if (mutations.len == 0 or !denseIndexUsesVectorBlocks(entry)) return false;
         if (self.vector_block_projection_dirty.load(.acquire)) return false;
-        const storage = self.vector_block_storage orelse return false;
+        if (self.vector_block_storage == null) return false;
         const current = self.acquireLiveVectorBlockGeneration() orelse return false;
         defer current.release();
         const current_coverage = current.opened.store.covered_source_sequence;
         if (current_coverage > covered_source_sequence) return error.VectorBlockPublicationBoundaryRegressed;
 
-        const root = try self.vectorBlockRootAlloc();
-        defer self.alloc.free(root);
         var store = try current.opened.store.clone(self.alloc);
         defer store.deinit();
         if (store.manifest == null or store.covered_source_sequence != current_coverage) return false;
@@ -6142,7 +6161,7 @@ pub const IndexManager = struct {
             // Publication rotated WAL and CURRENT. Reopen so the installed
             // query lease owns exactly the new sparse generation rather than
             // the pre-checkpoint mmap/WAL view retained by the builder.
-            const checkpointed = try vector_block_store_mod.Store.openWithBlocksReusing(self.alloc, storage, root, &opened);
+            const checkpointed = try vector_block_store_mod.Store.openWithBlocksReusing(self.alloc, &opened);
             opened.deinit();
             opened = checkpointed;
         }
@@ -9401,12 +9420,11 @@ pub const IndexManager = struct {
     fn deinitGraphIndexEntry(self: *IndexManager, entry: *GraphIndex, abandon_after_crash: bool) void {
         if (entry.read_owner) |owner| {
             entry.read_owner = null;
-            self.lockAtomicWithBackoff(&self.graph_read_owners_mutex);
+            std.debug.assert(owner.manager == self);
+            // The catalog reference keeps the owner alive until both fields
+            // are published by the release below.
             owner.retired = entry.*;
             owner.abandon = abandon_after_crash;
-            owner.next = self.retired_graph_read_owners;
-            self.retired_graph_read_owners = owner;
-            self.graph_read_owners_mutex.unlock();
             owner.release();
             return;
         }
@@ -9427,6 +9445,26 @@ pub const IndexManager = struct {
         if (entry.artifact_sources.len > 0) self.alloc.free(entry.artifact_sources);
         self.alloc.free(entry.rebuild_root_path);
         entry.config.deinit(self.alloc);
+    }
+
+    /// Only final manager shutdown waits for retired roots. A normal logical
+    /// drop or repair never waits under the catalog or apply lock. The last
+    /// reader may still need the manager to close stores and clear their keys.
+    fn waitForGraphReadOwners(self: *IndexManager) void {
+        const io = self.checkpointIo();
+        self.graph_read_owners_mutex.lockUncancelable(io);
+        defer self.graph_read_owners_mutex.unlock(io);
+        while (self.graph_read_owners != null) {
+            if (comptime builtin.os.tag == .freestanding or builtin.single_threaded)
+                @panic("cannot close index manager with outstanding graph readers");
+            if (self.io != null) {
+                self.graph_read_owners_drained.waitUncancelable(io, &self.graph_read_owners_mutex);
+            } else {
+                self.graph_read_owners_mutex.unlock(io);
+                @import("antfly_platform").time.yieldNow();
+                self.graph_read_owners_mutex.lockUncancelable(io);
+            }
+        }
     }
 
     fn waitForGraphMetricSchedulePins(self: *IndexManager) void {
@@ -9516,6 +9554,7 @@ pub const IndexManager = struct {
         for (self.graph_indexes.items) |*entry| {
             if (abandon_after_crash) self.abandonGraphIndexEntryAfterCrash(entry) else self.freeGraphIndexEntry(entry);
         }
+        self.waitForGraphReadOwners();
         for (self.algebraic_indexes.items) |*entry| {
             self.freeAlgebraicIndexEntry(entry);
         }
@@ -14020,6 +14059,18 @@ pub const IndexManager = struct {
         return self.publishWalBoundaries(table_apply, .idle);
     }
 
+    /// A private reservation can be canceled before any source is opened.
+    /// Cover installed writer WALs without waiting for a finished projection,
+    /// promoting a sidecar, joining a live build or waiting for an idle tick.
+    /// The catalog lease protects inline entries while verification runs
+    /// outside the table, index and backup locks.
+    pub fn publishHiddenRestoreWalBoundaries(self: *IndexManager, table_apply: *apply_rw_lock_mod.ApplyRwLock) !void {
+        if (!self.protection.protectsIndexWals()) return;
+        if (!self.tryAcquireCatalogRead()) return error.IndexApplyBusy;
+        defer self.releaseCatalogRead();
+        try self.publishWalBoundaries(table_apply, .hidden_restore);
+    }
+
     /// Only the closing writer calls this after draining replay, maintenance
     /// and outstanding capture leases. A checkpoint can change the active WAL.
     /// Join it outside all publication locks, before observing the final tip.
@@ -14038,10 +14089,10 @@ pub const IndexManager = struct {
 
     const WalBoundary = posting_segment_store_mod.Store.WalBoundary;
 
-    // A live sweep has another turn. A fallible close must retain the
-    // quiesced owner until it can prove the cut or report a real I/O error.
+    // Only an idle sweep can rely on another turn. Close and hidden
+    // restore must retry a busy writer before releasing the owner.
     fn deferWalPublication(boundary: WalBoundary) error{IndexApplyBusy}!void {
-        if (boundary == .drained) return error.IndexApplyBusy;
+        if (boundary != .idle) return error.IndexApplyBusy;
     }
 
     fn publishWalBoundaries(self: *IndexManager, table_apply: *apply_rw_lock_mod.ApplyRwLock, boundary: WalBoundary) !void {
@@ -14054,12 +14105,12 @@ pub const IndexManager = struct {
         self.native_backup_pin_mu.unlock();
         try self.publishIdleVectorWal(boundary);
         const entries = self.dense_indexes.items;
-        const budget = if (boundary == .drained) entries.len else @min(entries.len, 8);
+        const budget = if (boundary != .idle) entries.len else @min(entries.len, 8);
         for (0..budget) |_| {
             const i = self.idle_posting_cursor % entries.len;
             self.idle_posting_cursor = i + 1;
             const entry = &entries[i];
-            if (self.repairUnavailable(entry.config.name)) continue;
+            if (boundary != .hidden_restore and self.repairUnavailable(entry.config.name)) continue;
             var incarnation: u64 = undefined;
             var pending = blk: {
                 const claim = (try idlePostingWriter(entry, table_apply, boundary)) orelse continue;
@@ -14068,6 +14119,7 @@ pub const IndexManager = struct {
                 break :blk (try claim.writer.captureWalBoundary(boundary)) orelse continue;
             };
             defer pending.deinit();
+            if (boundary == .hidden_restore and self.repairUnavailable(entry.config.name)) return error.PostingStoreRequiresReopen;
             const checked = pending.verify(wal_frames.posting_frame_magic);
             if (self.repairUnavailable(entry.config.name) or !self.native_backup_pin_mu.tryLock()) return deferWalPublication(boundary);
             defer self.native_backup_pin_mu.unlock();
@@ -14096,7 +14148,7 @@ pub const IndexManager = struct {
     };
 
     fn idlePostingWriter(entry: *DenseIndex, table_apply: *apply_rw_lock_mod.ApplyRwLock, boundary: WalBoundary) error{IndexApplyBusy}!?IdlePostingClaim {
-        const busy: error{IndexApplyBusy}!?IdlePostingClaim = if (boundary == .drained) error.IndexApplyBusy else null;
+        const busy: error{IndexApplyBusy}!?IdlePostingClaim = if (boundary != .idle) error.IndexApplyBusy else null;
         if (!table_apply.tryLockShared()) return busy;
         var claimed = false;
         defer if (!claimed) table_apply.unlockShared();
@@ -14105,8 +14157,9 @@ pub const IndexManager = struct {
         const index = entry.index;
         // A portable import can rebuild a managed posting sidecar while its
         // LSM retains mutation authority. The installed sidecar writer still
-        // owns its encrypted WAL extent. Closing it must never mint AUTHORITY.
-        if (!denseIndexUsesVectorBlocks(entry) or (boundary == .idle and !index.experimentalPostingWalAuthoritative())) return null;
+        // owns its encrypted WAL extent, including during idle publication.
+        // Store.captureWalBoundary excludes serving and backup handles.
+        if (!denseIndexUsesVectorBlocks(entry)) return null;
         if (!index.experimental_posting_checkpoint_build_mu.tryLock()) return busy;
         defer if (!claimed) index.experimental_posting_checkpoint_build_mu.unlock();
         if (!index.experimental_posting_sidecar_managed) return null;
@@ -14135,6 +14188,7 @@ pub const IndexManager = struct {
             if (!self.vector_block_generation_mu.tryLock()) return deferWalPublication(boundary);
             defer self.vector_block_generation_mu.unlock();
             const live = self.vector_block_generation orelse return;
+            if (boundary == .hidden_restore and live.opened.store.poisoned) return error.VectorBlockStoreRequiresReopen;
             if (live.idle_wal == .published or !try live.opened.store.needsIdleWalPublication()) return;
             if (boundary == .idle and live.idle_wal == .fresh) {
                 live.idle_wal = .observed;
@@ -17827,16 +17881,17 @@ pub const IndexManager = struct {
             self.catalog_mutex.unlockExclusive();
             return error.IndexGenerationStillActive;
         }
-        self.lockAtomicWithBackoff(&self.graph_read_owners_mutex);
-        var owner = self.retired_graph_read_owners;
+        const graph_io = self.checkpointIo();
+        self.graph_read_owners_mutex.lockUncancelable(graph_io);
+        var owner = self.graph_read_owners;
         while (owner) |retained| : (owner = retained.next) {
             if (std.mem.eql(u8, retained.name, name)) {
-                self.graph_read_owners_mutex.unlock();
+                self.graph_read_owners_mutex.unlock(graph_io);
                 self.catalog_mutex.unlockExclusive();
                 return error.IndexGenerationStillActive;
             }
         }
-        self.graph_read_owners_mutex.unlock();
+        self.graph_read_owners_mutex.unlock(graph_io);
         if (active_path) |path| self.invalidateIndexPathCaches(path);
         self.invalidateIndexPathCaches(canonical_path);
         self.catalog_mutex.unlockExclusive();
@@ -18064,6 +18119,15 @@ pub const IndexManager = struct {
     pub fn detachReplacementIndex(self: *IndexManager, name: []const u8) !DetachedIndex {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
+        // A private replacement can be adopted by a different manager. Never
+        // move its old manager's registration, or any reader that borrows it.
+        if (self.graphIndex(name)) |entry| {
+            if (entry.read_owner) |owner| {
+                if (owner.references.load(.acquire) != 1) return error.IndexGenerationStillActive;
+                entry.read_owner = null;
+                owner.release();
+            }
+        }
         const detached = self.detachInMemoryNoLock(name) orelse return error.IndexNotFound;
         self.invalidateWritePlanSnapshot();
         return detached;
@@ -18189,9 +18253,8 @@ pub const IndexManager = struct {
         protection: db_config.IndexProtection,
     ) !void {
         if (is_hostless) return error.Unsupported;
-        var manager = try IndexManager.init(alloc, db_root);
+        var manager = try initBound(alloc, db_root, .{}, protection);
         defer manager.deinit();
-        manager.protection = protection;
 
         const canonical_path = try manager.indexPath(index_name);
         defer alloc.free(canonical_path);
@@ -27971,6 +28034,9 @@ pub const IndexManager = struct {
 
     fn repairCleanupState(self: *IndexManager) !?index_repair_state.State {
         const location = self.repair_cleanup_checkpoint orelse return null;
+        // An absent or foreign binding cannot certify that an old generation
+        // is reclaimable, even if no checkpoint exists at that location.
+        if (location.parent != self.protection.directoryParent()) return error.LsmDirectoryIndexProtectionRequired;
         return index_repair_state.loadAt(self.alloc, location) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
@@ -28880,7 +28946,7 @@ pub const IndexManager = struct {
                             cfg.name,
                         );
                         posting_sequence = applied_sequence;
-                        index.activateExperimentalPostingReads(applied_sequence) catch |err| switch (err) {
+                        index.activateMountedPostingSidecar(applied_sequence, read_only) catch |err| switch (err) {
                             error.MissingPostingCheckpoint, error.PostingCheckpointSequenceMismatch => {
                                 if (!read_only) index.invalidateExperimentalPostingSidecar() catch |invalidate_err| {
                                     std.log.warn("dense posting sidecar startup invalidation failed index={s} err={s}", .{ cfg.name, @errorName(invalidate_err) });
@@ -28972,8 +29038,15 @@ pub const IndexManager = struct {
                 index_open = false;
                 errdefer self.freeDenseIndexEntry(&entry);
 
-                const dense_empty = if (entry.index.leann != null) entry.index.stats().active_count == 0 else entry.index.metadata.active_count == 0;
-                if (allow_backfill and dense_empty) {
+                // A validated native generation with no vectors is still an
+                // applied checkpoint. Replay the primary tail through its WAL
+                // capture, including on a mid-restore restart. Direct backfill
+                // can only populate a bootstrap store or a LEANN graph.
+                const needs_backfill = if (entry.index.leann != null)
+                    entry.index.stats().active_count == 0
+                else
+                    entry.index.metadata.active_count == 0 and !entry.index.experimentalPostingWalAuthoritative();
+                if (allow_backfill and needs_backfill) {
                     const backfill_started_ns = nowNs();
                     _ = try self.backfillDenseIndex(store, &entry);
                     backfill_ns += elapsedSince(backfill_started_ns);
@@ -29190,8 +29263,7 @@ pub const IndexManager = struct {
                     .reverse_lsm_root_generation = self.lsm_root_generation,
                     .edge_type_configs = graph_cfg.edge_type_configs,
                     .metric_configs = graph_cfg.metric_configs,
-                    .rebuild_root_path = path,
-                    .rebuild_owner_generation = coverageGenerationForConfig(cfg),
+                    .rebuild_state = self.rebuildState(.graph, path, cfg),
                     .algebraic_semiring_traversal = graph_cfg.algebraic_semiring_traversal,
                     .ttl_duration_ns = graph_cfg.ttl_duration_ns,
                 });
@@ -31118,6 +31190,7 @@ pub const IndexManager = struct {
     }
 
     pub fn executeTextMergeTask(alloc: Allocator, task: *const TextMergeTask) !TextMergeResult {
+        try task.cancellation.check();
         const maintenance_io = @import("../../benchmark_device_io.zig").Maintenance.begin(.text_merge);
         defer if (maintenance_io) |trace| trace.finish();
         const started_ns = platform_time.monotonicNs();
@@ -31138,13 +31211,12 @@ pub const IndexManager = struct {
         defer if (owns_source_map) source_map.deinit();
 
         if (comptime builtin.os.tag != .freestanding) {
-            if (task.persistent.prepareMergedSegmentToFileWithSourceMap(
+            if (task.persistent.prepareMergedSegmentToFileWithOptions(
                 task_alloc,
                 task.mergeAllocator(),
                 task.snapshot,
                 task.merge_indices,
-                deleted_docs,
-                &source_map,
+                .{ .deleted_docs = deleted_docs, .source_map = &source_map, .cancellation = task.cancellation },
             )) |prepared| {
                 var output_bytes: u64 = 0;
                 for (prepared) |*segment| output_bytes +|= @intCast(segment.data.len());
@@ -31180,6 +31252,7 @@ pub const IndexManager = struct {
 
         const merged = merger_mod.mergeSegmentsBounded(task_alloc, task.snapshot, task.merge_indices, .{
             .target_segment_bytes = activeTextMergePolicy().max_segment_size,
+            .cancellation = task.cancellation,
             .deleted_docs = deleted_docs,
             .source_map = &source_map,
         }) catch |err| {
@@ -32430,7 +32503,7 @@ pub const IndexManager = struct {
     }
 
     fn estimateTextMergeWorkingSetBytes(seg: *const index_mod.SegmentEntry, native_scratch: bool, provenance: bool) !u64 {
-        const layout = seg.layoutStats(false);
+        const layout = seg.layoutBytes();
 
         // Native plans retain per-input navigation and caches, not one
         // coordinate or sort-key object per document. The task allocator
@@ -46091,7 +46164,7 @@ test "repair shadow cleanup rechecks the rollback inventory before collecting an
     try fs_paths.createDirPathPortable(std.testing.io, orphan);
     var manager = try IndexManager.init(alloc, base);
     defer manager.deinit();
-    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io);
+    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io, manager.protection.directoryParent());
     const Restart = struct {
         location: index_repair_state.Location,
 
@@ -47082,6 +47155,75 @@ test "restored native projection certifies the same cut before and after pointer
     }
 }
 
+test "IndexManager encrypted dense capture releases rejected fresh and refreshed generations" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const zpath = try a.dupeSentinel(u8, path, 0);
+    defer a.free(zpath);
+    var store = try docstore_mod.DocStore.open(a, zpath, .{});
+    defer store.close();
+    var native = try lsm_backend_mod.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var parent = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(42), @splat(17));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(a, path, .{
+        .vector_block_storage = native.storage(),
+        .protection = .{ .directory = &parent },
+    });
+    defer manager.deinit();
+    manager.setIo(io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" }});
+    const entry = manager.denseIndex("v").?;
+    const root = try manager.vectorBlockRootAlloc();
+    defer a.free(root);
+    const binding = manager.protection.vectors();
+    try t.expect(binding.directory != null);
+
+    // A matching sequence alone cannot admit a non-preferred encoding. The
+    // rejected reader owns an independent root, manifest and key copy.
+    const incompatible: vector_block_store_mod.Encoding = if (IndexManager.denseVectorBlockPreferredEncoding() == .float32) .float16 else .float32;
+    const scopes = [_]u64{IndexManager.denseVectorArtifactScopeHashAt(entry, 0)};
+    {
+        var writer = try vector_block_store_mod.Store.openWriter(a, native.storage(), root, binding);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 7, .{ .encoding = incompatible });
+        try t.expect(!writer.hasArtifactScopes(&scopes));
+    }
+    try t.expect(!try manager.tryPrepareFreshDenseVectorCaptureBase(entry, 7));
+    try t.expect(manager.vector_block_generation == null);
+    {
+        // Scope publication proves capture reached the fresh-reader branch.
+        var rejected = try vector_block_store_mod.Store.openReaders(a, native.storage(), root, binding, true, null);
+        defer rejected.deinit();
+        try t.expect(rejected.store.hasArtifactScopes(&scopes));
+        try t.expectEqual(@as(u64, 7), rejected.store.covered_source_sequence);
+        try t.expect(rejected.usesBaseEncoding(incompatible));
+        try t.expect(!IndexManager.openedVectorBlockGenerationExactAtSequence(&rejected, 7));
+    }
+    try native.storage().deleteTree(root);
+    try t.expect(try manager.tryPrepareFreshDenseVectorCaptureBase(entry, 7));
+    const held = manager.acquireLiveVectorBlockGeneration() orelse return error.TestUnexpectedResult;
+    defer held.release();
+
+    // A concurrent writer advanced the physical WAL beyond this statement.
+    // Reject the refresh and leave both the held and installed cut intact.
+    {
+        var writer = try vector_block_store_mod.Store.openWriter(a, native.storage(), root, binding);
+        defer writer.deinit();
+        try writer.appendCoverage(1, 8, .{});
+    }
+    try t.expect(!try manager.tryPrepareFreshDenseVectorCaptureBase(entry, 7));
+    try t.expect(manager.vector_block_generation == held);
+    try t.expectEqual(@as(u64, 7), held.opened.store.covered_source_sequence);
+}
+
 test "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -47145,6 +47287,19 @@ test "IndexManager encrypted vector WAL idle publication ignores busy and supers
     defer fresh.deinit();
     try std.testing.expect(fresh.store.wal_committed_bytes > committed);
     try std.testing.expectEqual(fresh.store.wal_committed_bytes, fresh.store.manifest.?.wal_committed_bytes);
+    try std.testing.expectEqual(committed, reader.store.manifest.?.wal_committed_bytes);
+    // A stopped private voter gets no idle interval or orderly shutdown.
+    try std.testing.expect(try manager.advanceVectorBlockCoverage(4));
+    {
+        try std.testing.expect(manager.native_backup_pin_mu.tryLock());
+        defer manager.native_backup_pin_mu.unlock();
+        try std.testing.expectError(error.IndexApplyBusy, manager.publishHiddenRestoreWalBoundaries(&table_apply));
+    }
+    try manager.publishHiddenRestoreWalBoundaries(&table_apply);
+    var hidden = try vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, binding, true, null);
+    defer hidden.deinit();
+    try std.testing.expect(hidden.store.wal_committed_bytes > fresh.store.wal_committed_bytes);
+    try std.testing.expectEqual(hidden.store.wal_committed_bytes, hidden.store.manifest.?.wal_committed_bytes);
     try std.testing.expectEqual(committed, reader.store.manifest.?.wal_committed_bytes);
 }
 
@@ -63457,33 +63612,83 @@ test "backup rotates only oversized vector WALs and checkpoints without excludin
     var manager = try IndexManager.init(alloc, "/backup-vector-wal");
     defer manager.deinit();
     manager.setVectorBlockStorage(memory.storage());
+    try checkBackupVectorWalRollover(&manager);
+}
+
+test "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(path);
+    var native = try lsm_backend_mod.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var parent = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(42), @splat(17));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .vector_block_storage = native.storage(),
+        .protection = .{ .directory = &parent },
+    });
+    defer manager.deinit();
+    try std.testing.expect(manager.protection.vectors().directory != null);
+    try checkBackupVectorWalRollover(&manager);
+
+    const root = try manager.vectorBlockRootAlloc();
+    defer alloc.free(root);
+    var wrong = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(43), @splat(17));
+    defer wrong.deinit();
+    wrong.index_format = .graph;
+    try std.testing.expectError(error.AuthenticationFailed, vector_block_store_mod.Store.openReaders(alloc, native.storage(), root, .{ .directory = &wrong }, true, null));
+}
+
+fn checkBackupVectorWalRollover(manager: *IndexManager) !void {
+    const alloc = manager.alloc;
+    const storage = manager.vector_block_storage.?;
+    const binding = manager.protection.vectors();
+    const marker = "retained-private-embedding-key";
     const root = try manager.vectorBlockRootAlloc();
     defer alloc.free(root);
     {
-        var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
+        var writer = try vector_block_store_mod.Store.openWriter(alloc, storage, root, binding);
         defer writer.deinit();
         try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .float32 });
-        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{1} }}, 1, .{});
+        try writer.appendBatch(1, &.{
+            .{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{1} },
+            .{ .kind = .upsert, .key = marker, .source_sequence = 1, .revision = 1, .vector = &.{3} },
+        }, 1, .{});
     }
-    const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    const opened = try vector_block_store_mod.Store.openReaders(alloc, storage, root, binding, false, null);
     manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
     const old = manager.acquireVectorBlockGeneration().?;
     defer old.release();
     const size = old.opened.store.wal_committed_bytes;
     try std.testing.expect(size > 0);
+    const wal = try vector_block_store_mod.checkpointWalPathAlloc(alloc, root, old.opened.store.wal_generation);
+    defer alloc.free(wal);
+    const wire = try storage.fileSize(wal);
+    if (binding.directory != null) {
+        try std.testing.expect(wire > size);
+        const ciphertext = try storage.readFileAlloc(alloc, wal, 1024 * 1024);
+        defer alloc.free(ciphertext);
+        try std.testing.expect(std.mem.indexOf(u8, ciphertext, marker) == null);
+    } else try std.testing.expectEqual(size, wire);
+    // Only the authentication overhead puts the encrypted WAL over budget.
+    const too_small = if (binding.directory != null) size else size - 1;
     {
         try std.testing.expect(manager.native_backup_pin_mu.tryLock());
         defer manager.native_backup_pin_mu.unlock();
-        const fits = (try manager.backupVectorGenerationLocked(1, size)).?;
+        const fits = (try manager.backupVectorGenerationLocked(1, wire)).?;
         defer fits.generation.release();
-        try std.testing.expectEqual(size, fits.wire_bytes);
+        try std.testing.expectEqual(wire, fits.wire_bytes);
         try std.testing.expect(fits.generation == old);
         {
             try std.testing.expect(manager.vector_block_build_mu.tryLock());
             defer manager.vector_block_build_mu.unlock();
-            try std.testing.expect(try manager.backupVectorGenerationLocked(1, size - 1) == null);
+            try std.testing.expect(try manager.backupVectorGenerationLocked(1, too_small) == null);
         }
-        const rotated = (try manager.backupVectorGenerationLocked(1, size - 1)).?;
+        const rotated = (try manager.backupVectorGenerationLocked(1, too_small)).?;
         defer rotated.generation.release();
         try std.testing.expectEqual(0, rotated.wire_bytes);
         try std.testing.expectEqual(old.opened.store.wal_generation + 1, rotated.generation.opened.store.wal_generation);
@@ -63493,23 +63698,32 @@ test "backup rotates only oversized vector WALs and checkpoints without excludin
         try std.testing.expectEqual(0, again.wire_bytes);
         try std.testing.expect(again.generation == rotated.generation);
     }
-    // Cancellation during a merge releases the reservation and any
-    // partial files. A later maintenance turn must reuse this generation.
+    // Cancel after the first staged file exists, irrespective of how many
+    // cancellation polls precede readback. Retry must reuse the reservation.
+    const block = try vector_block_store_mod.checkpointBlockPathAlloc(alloc, root, 2, 0);
+    defer alloc.free(block);
     const Interrupted = struct {
-        checks: usize = 0,
+        files: lsm_backend_mod.Storage,
+        path: []const u8,
         fn cancelled(raw: *const anyopaque) bool {
-            const probe: *@This() = @ptrCast(@alignCast(@constCast(raw)));
-            probe.checks += 1;
-            return probe.checks >= 4;
+            const probe: *const @This() = @ptrCast(@alignCast(raw));
+            return (probe.files.fileSize(probe.path) catch return false) != 0;
         }
     };
-    var interruption: Interrupted = .{};
+    const interruption: Interrupted = .{ .files = storage, .path = block };
     try std.testing.expectError(error.Canceled, manager.publishNativeVectorPrefix(.{ .delta = .{
         .force = true,
         .cancellation = .{ .ptr = &interruption, .is_cancelled_fn = Interrupted.cancelled },
     } }));
     try std.testing.expect(!manager.vector_block_base_staging.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), manager.vector_block_generation.?.opened.store.manifest.?.latest_generation);
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(block));
+    {
+        var recovered = try vector_block_store_mod.Store.openReaders(alloc, storage, root, binding, true, null);
+        defer recovered.deinit();
+        try std.testing.expectEqual(@as(u64, 1), recovered.store.covered_source_sequence);
+        try std.testing.expectEqualSlices(f32, &.{1}, (try recovered.get("a", 1, 1)).vector.vectorView().?);
+    }
     const Probe = struct {
         fn beforeBuild(raw: *anyopaque) !void {
             const m: *IndexManager = @ptrCast(@alignCast(raw));
@@ -63518,19 +63732,19 @@ test "backup rotates only oversized vector WALs and checkpoints without excludin
             try std.testing.expect(m.native_backup_pin_mu.tryLock());
             m.native_backup_pin_mu.unlock();
             // A concurrent append must survive publication of the older prefix.
-            var writer = try vector_block_store_mod.Store.open(m.alloc, m.vector_block_storage.?, m.vector_block_generation.?.opened.store.root_dir);
+            var writer = try vector_block_store_mod.Store.openWriter(m.alloc, m.vector_block_storage.?, m.vector_block_generation.?.opened.store.root_dir, m.protection.vectors());
             defer writer.deinit();
             try writer.appendBatch(2, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 2, .revision = 2, .vector = &.{2} }}, 2, .{});
-            const next = try vector_block_store_mod.Store.openWithBlocks(m.alloc, m.vector_block_storage.?, writer.root_dir);
+            const next = try vector_block_store_mod.Store.openReaders(m.alloc, m.vector_block_storage.?, writer.root_dir, m.protection.vectors(), false, null);
             m.installVectorBlockGeneration(try m.createVectorBlockGeneration(next));
         }
     };
     const previous = test_before_vector_block_primary_snapshot_build;
-    test_before_vector_block_primary_snapshot_build = .{ .ctx = &manager, .call = Probe.beforeBuild };
+    test_before_vector_block_primary_snapshot_build = .{ .ctx = manager, .call = Probe.beforeBuild };
     defer test_before_vector_block_primary_snapshot_build = previous;
     // The caller still has a pre-backup query lease. Publishing and tip
     // validation must follow CURRENT even when this thread reads the old cut.
-    var context: IndexManager.DenseVectorLoadContext = .{ .manager = &manager, .index_name = &.{} };
+    var context: IndexManager.DenseVectorLoadContext = .{ .manager = manager, .index_name = &.{} };
     var session: IndexManager.DenseVectorLoadSession = .{ .context = &context, .snapshot_generation = old };
     const prior_session = IndexManager.active_dense_vector_load_session;
     defer IndexManager.active_dense_vector_load_session = prior_session;
@@ -63544,10 +63758,21 @@ test "backup rotates only oversized vector WALs and checkpoints without excludin
     defer live.release();
     try std.testing.expectEqual(@as(u64, 2), live.opened.store.covered_source_sequence);
     try std.testing.expectEqualSlices(f32, &.{1}, (try old.opened.get("a", 1, 1)).vector.vectorView().?);
-    var reopened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
+    var reopened = try vector_block_store_mod.Store.openReaders(alloc, storage, root, binding, true, null);
     defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.store.manifest.?.latest_generation);
     try std.testing.expectEqual(@as(u64, 2), reopened.store.covered_source_sequence);
     try std.testing.expectEqualSlices(f32, &.{2}, (try reopened.get("a", 2, 2)).vector.vectorView().?);
+    // Read the checkpointed row separately from the new active WAL suffix.
+    var buffer: vector_block_store_mod.ExactReadBuffer = .{};
+    defer buffer.deinit(alloc);
+    const lookup = try buffer.get(&reopened, alloc, marker, vector_block_mod.keyHash(marker), 2, 1);
+    try std.testing.expectEqualSlices(f32, &.{3}, lookup.vector.vectorView().?);
+    if (binding.directory != null) {
+        const ciphertext = try storage.readFileAlloc(alloc, block, 1024 * 1024);
+        defer alloc.free(ciphertext);
+        try std.testing.expect(std.mem.indexOf(u8, ciphertext, marker) == null);
+    }
 }
 
 test "exact sparse vector generation remains eligible for mutation capture before serving compaction" {
@@ -65296,6 +65521,70 @@ test "detached posting input pins native references across source replacement an
     try std.testing.expect(prepared.input == null);
     const result = try manager.publishPreparedDensePostingRefresh(prepared);
     try std.testing.expectEqual(@as(usize, 0), result.repaired);
+}
+
+test "graph read ownership fences detached encrypted roots through final storage close" {
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-retained-repair-root");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var protection = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(73), @splat(5));
+    defer protection.deinit();
+    protection.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(a, std.mem.span(path), .{ .protection = .{ .directory = &protection } });
+    defer manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "g", .kind = .graph, .config_json = "{}" }});
+    const root = try a.dupe(u8, manager.graphIndex("g").?.rebuild_root_path);
+    defer a.free(root);
+    {
+        const owner = try manager.retainGraphReadOwner("g");
+        defer owner.release();
+        var cut = try manager.graphIndex("g").?.index.beginEdgeReadContext(.both);
+        defer cut.deinit();
+        // A private candidate cannot transfer an outstanding reader to
+        // another manager. A serving predecessor can still be displaced.
+        try std.testing.expectError(error.IndexGenerationStillActive, manager.detachReplacementIndex("g"));
+        {
+            var predecessor = manager.detachInMemoryNoLock("g") orelse return error.TestUnexpectedResult;
+            defer manager.destroyDetachedReplacementIndex(&predecessor);
+            try std.testing.expect(manager.graphRootRetained(root));
+        }
+        try std.testing.expect(manager.graphRootRetained(root));
+        const rows = try cut.boundedAt(a, "absent", &.{}, .out, 8, 4096, 1);
+        defer graph_mod.GraphIndex.freeEdges(a, rows);
+        try std.testing.expectEqual(0, rows.len);
+    }
+    try std.testing.expect(!manager.graphRootRetained(root));
+}
+
+test "graph read ownership drains before the manager and its resource budget disappear" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-retained-manager-close");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(a, std.mem.span(path));
+    var local_close = true;
+    defer if (local_close) manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "g", .kind = .graph, .config_json = "{}" }});
+    const owner = try manager.retainGraphReadOwner("g");
+    defer if (local_close) owner.release();
+    const thread = try std.Thread.spawn(.{}, IndexManager.deinit, .{&manager});
+    local_close = false;
+    defer thread.join();
+    defer owner.release();
+    // The manager has relinquished its catalog reference. Only this reader
+    // can now close the index and signal the teardown waiter.
+    while (owner.references.load(.acquire) != 1) @import("antfly_platform").time.yieldNow();
+    try std.testing.expect(manager.graphRootRetained(owner.path));
 }
 
 test "graph artifact rebuild lease drains scheduler pins and excludes new snapshots" {

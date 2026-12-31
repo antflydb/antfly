@@ -961,6 +961,7 @@ pub const ModeledDevice = struct {
 };
 
 const modeled_storage_vtable: lsm_storage.Storage.VTable = .{
+    .checkpoint_lifetime = .caller_bound,
     .create_dir_path = modeledCreateDirPath,
     .read_file_alloc = modeledReadFileAlloc,
     .read_file_range_alloc = modeledReadFileRangeAlloc,

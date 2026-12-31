@@ -16,6 +16,7 @@
 const std = @import("std");
 const stable_sort = @import("../common/stable_sort.zig");
 const httpx = @import("httpx");
+const query_response = @import("../api/query_response.zig");
 const types = @import("../storage/db/types.zig");
 const expr = @import("expressions.zig");
 const ec = @import("evaluate_compiler.zig");
@@ -43,7 +44,7 @@ pub fn apply(a: std.mem.Allocator, req: types.SearchRequest, result: *types.Sear
 /// their expression bindings are still available for page-scoped aggregates.
 pub fn applyWithFinalizer(a: std.mem.Allocator, req: types.SearchRequest, result: *types.SearchResult, meta: anytype, options: anytype, finalizer: anytype) !void {
     // Pure SQL projections and empty batches may never dispatch a provider.
-    if (req.derived_release) |release| try release.revalidate();
+    try query_response.checkCoordinator(&req);
     var budget: @import("../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 * 1024 };
     return applyBounded(a, req, result, meta, options, budget.allocator(), finalizer) catch |err| {
         if (budget.exhausted) return error.DecisionLimitExceeded;
@@ -219,7 +220,7 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
     result.total_hits = @intCast(accepted);
     result.total_hits_relation = .exact;
     if (@TypeOf(finalizer) != void) {
-        if (req.derived_release) |release| try release.revalidate();
+        try query_response.checkCoordinator(&req);
         try finalizer.apply(result);
         if (has_page_aggregations) {
             page_indices = page_indices[0..result.hits.len];
@@ -244,7 +245,9 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
         .aggregations = aggregations,
     }, .{});
     errdefer a.free(summary);
-    if (req.derived_release) |release| try release.revalidate();
+    // Revalidation can itself block. Keep the rollback armed until both
+    // the grant and the caller's remaining budget have been checked.
+    try query_response.checkCoordinator(&req);
     for (original_hits) |*hit| {
         if (original_body_allocator) |body_allocator| {
             if (hit.stored_data) |body| body_allocator.free(body);
@@ -326,7 +329,7 @@ fn applyGraph(a: std.mem.Allocator, scratch: std.mem.Allocator, req: types.Searc
         kept[ordinal] = true;
         ready += 1;
     }
-    if (req.derived_release) |release| try release.revalidate();
+    try query_response.checkCoordinator(&req);
     if (meta.evaluation_json) |bytes| a.free(bytes);
     meta.evaluation_json = staged.evaluation_json;
     for (graph.matches, 0..) |*match, i| {
@@ -580,24 +583,41 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
     try std.testing.expectEqual(@as(usize, 2), fake.calls.load(.monotonic));
     // Revoke after the inner relation was admitted but before publishing
     // the graph match documents and their corresponding summary.
-    const GraphGrant = struct {
+    const PublicationGrant = struct {
         checks: usize = 0,
+        cancel: ?*std.atomic.Value(bool) = null,
 
         fn check(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.checks += 1;
-            if (self.checks >= 3) return error.Forbidden;
+            if (self.checks < 3) return;
+            if (self.cancel) |signal| signal.store(true, .release) else return error.Forbidden;
         }
     };
-    var graph_grant = GraphGrant{};
+    var publication = PublicationGrant{};
     var local_graph = request.req;
     local_graph.evaluation_json =
         \\{"graph_query":"customers","scope":"matches","max_rows":2,"compute":{"title":{"field":"customer.document.title"}}}
     ;
-    local_graph.derived_release = types.SearchRequest.DerivedRelease.init(&graph_grant, GraphGrant.check);
+    local_graph.derived_release = types.SearchRequest.DerivedRelease.init(&publication, PublicationGrant.check);
     const previous_summary = meta.evaluation_json.?;
+    local_graph.execution_deadline_ns = 0;
+    try std.testing.expectError(error.Timeout, apply(a, local_graph, &graph_result, &meta, options));
+    try std.testing.expectEqual(@as(usize, 0), publication.checks);
+    local_graph.execution_deadline_ns = null;
     try std.testing.expectError(error.Forbidden, apply(a, local_graph, &graph_result, &meta, options));
     try std.testing.expect(meta.evaluation_json.?.ptr == previous_summary.ptr);
+    try std.testing.expectEqual(@as(usize, 2), graphs[0].matches.len);
+    for (graphs[0].matches) |match| try std.testing.expect(match.computed_json == null);
+    // A successful final grant can race cancellation while the graph's
+    // replacement rows and aggregate metadata are still privately staged.
+    var cancelled = std.atomic.Value(bool).init(false);
+    publication = .{ .cancel = &cancelled };
+    local_graph.cancellation = types.CancellationToken.fromAtomic(&cancelled);
+    try std.testing.expectError(error.Cancelled, apply(a, local_graph, &graph_result, &meta, options));
+    try std.testing.expect(cancelled.load(.acquire));
+    try std.testing.expect(meta.evaluation_json.?.ptr == previous_summary.ptr);
+    try std.testing.expect(graphs[0].matches.ptr == graph_matches.ptr);
     try std.testing.expectEqual(@as(usize, 2), graphs[0].matches.len);
     for (graphs[0].matches) |match| try std.testing.expect(match.computed_json == null);
     try apply(a, request.req, &graph_result, &meta, options);
@@ -674,6 +694,21 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
         .derived_release = types.SearchRequest.DerivedRelease.init(&guard, RevokeOnPage.check),
     }, &direct_result, &meta, options, &guard));
     try std.testing.expect(guard.denied);
+    try std.testing.expect(meta.evaluation_json.?.ptr == prior.ptr);
+    try std.testing.expect(direct_result.hits.ptr == prior_hits.ptr);
+    try std.testing.expectEqual(@as(usize, 4), direct_result.hits.len);
+    // The same three boundaries surround admission, page finalization and
+    // publication when the finalizer consumes and replaces the hit window.
+    cancelled.store(false, .release);
+    publication = .{ .cancel = &cancelled };
+    try std.testing.expectError(error.Cancelled, applyWithFinalizer(a, .{
+        .evaluation_json = page_stage,
+        .evaluation_limit = 4,
+        .limit = 4,
+        .derived_release = types.SearchRequest.DerivedRelease.init(&publication, PublicationGrant.check),
+        .cancellation = types.CancellationToken.fromAtomic(&cancelled),
+    }, &direct_result, &meta, options, LastHit{}));
+    try std.testing.expect(cancelled.load(.acquire));
     try std.testing.expect(meta.evaluation_json.?.ptr == prior.ptr);
     try std.testing.expect(direct_result.hits.ptr == prior_hits.ptr);
     try std.testing.expectEqual(@as(usize, 4), direct_result.hits.len);

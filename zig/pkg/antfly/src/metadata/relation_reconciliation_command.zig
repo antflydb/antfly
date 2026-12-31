@@ -27,6 +27,11 @@ pub const Publication = struct { state: r.State, prior: ?r.Generation = null, ac
 pub fn publicationVersion(coverage: r.Coverage) u16 {
     return if (coverage == .constraint_names) protocol.constraint_occupancy_version else protocol.relation_publication_version;
 }
+/// Replay uses the exact stored floor. A released voter can advertise 100
+/// yet decode only relation-only AFRI01 records, including adoption at 31.
+pub fn proposalDecoderVersion(version: u16) u16 {
+    return if (version == protocol.constraint_occupancy_version) protocol.constraint_occupancy_decoder_version else version;
+}
 pub const Command = union(enum(u8)) {
     adopt: protocol.Activation = 1,
     start: struct { next: r.State, prior: ?r.State = null } = 2,
@@ -243,6 +248,8 @@ test "system catalog relation adoption preserves exact legacy and occupancy capa
         defer a.free(bytes);
         const decoded = try Command.decode(bytes);
         try std.testing.expectEqual(version, decoded.requiredDecoderVersion());
+        const required = if (version == protocol.constraint_occupancy_version) protocol.constraint_occupancy_decoder_version else version;
+        try std.testing.expectEqual(required, proposalDecoderVersion(decoded.requiredDecoderVersion()));
         try std.testing.expect(std.meta.eql(proof, decoded.adopt));
         for (0..bytes.len) |len| try std.testing.expectError(error.InvalidRelationReconciliationCommand, Command.decode(bytes[0..len]));
     }
@@ -282,6 +289,9 @@ test "system catalog relation namespace transaction occupancy frames require the
     const proof: protocol.Activation = .{ .version = protocol.constraint_occupancy_version, .incarnation = "11111111111111111111111111111111".*, .member_count = 1, .membership_fingerprint = @splat(3) };
     var publication: Command = .{ .publish = .{ .state = state, .activation = proof } };
     try std.testing.expectEqual(protocol.constraint_occupancy_version, publication.requiredDecoderVersion());
+    for ([_]Command{ start_command, advance, garbage, replacement, publication }) |intent| {
+        try std.testing.expectEqual(protocol.constraint_occupancy_decoder_version, proposalDecoderVersion(intent.requiredDecoderVersion()));
+    }
     const published = try publication.encodeAlloc(a);
     defer a.free(published);
     const decoded = try Command.decode(published);

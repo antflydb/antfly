@@ -22,6 +22,24 @@ relationships that Progenitor can't express. The generated code lands in
 antfly-sdk = "0.3.0"
 ```
 
+## Managed document lookups
+
+`lookup_key` and `lookup_namespace_table_document` keep their existing
+arguments. Their `_with_filter_query` variants accept an optional final
+filter. Pass raw JSON for exact terms on public fields. A nonmatch returns
+HTTP 404 before decryption.
+
+```rust
+let filter: antfly_sdk::types::LookupKeyFilterQuery =
+    r#"{"term":{"visits":7}}"#.parse()?;
+let record = client.lookup_key_with_filter_query(
+    "records", "row-1", None, None, Some(true), Some("notes"), Some(&filter),
+).await?;
+```
+
+For an explicit scope, use `lookup_namespace_table_document_with_filter_query`
+with a `types::LookupNamespaceTableDocumentFilterQuery`.
+
 ## Encrypted document restores
 
 Use `restore_table` or `restore_namespace_table` with a `RestoreRequest`
@@ -34,6 +52,19 @@ The [replay example](examples/restore_replay.rs) exercises this contract in
 the local signed restore drill. It uses a dedicated native HTTP client with
 redirects and retries disabled. Applications supplying their own reqwest
 client should use the same settings.
+
+Keep the original accepted job and poll with `client.get_restore_progress(&job).await`.
+Use `antfly_sdk::verify_restore_progress(&job, &observed)` to check a separate
+replay receipt. Both allow a worker change and reject changes to the
+creation time, restore identity or manifest pins. Use `get_restore_job` for
+historical lookup by ID.
+
+For an independent staged portable archive, set `RestoreRequest.table_manifest_sha256`
+to the trusted SHA-256 digest of the exact table manifest, encoded as
+64 lowercase hexadecimal characters. Leave `destination_primary_key_policy_id`
+unset. This pin excludes cluster backup cohorts and native restores. Both
+table restore methods check the returned `job.table_manifest_sha256` and
+job identity.
 
 ## Usage
 

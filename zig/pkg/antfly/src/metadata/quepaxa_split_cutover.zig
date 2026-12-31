@@ -143,9 +143,8 @@ pub const Mounted = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const temp = arena.allocator();
-        const decoded = try Split.Decision.read(temp, decision_bytes);
-        const plan = try decoded.split.prepare(temp, activation.Receipt.from(decoded.prior), decoded.prior);
-        return fromPrepared(&plan, decoded.sequence, Split.Publication.identity(decision_bytes), record, owners);
+        const opened = try Split.Decision.readPrepared(temp, decision_bytes);
+        return fromPrepared(&opened.plan, opened.decision.sequence, Split.Publication.identity(decision_bytes), record, owners);
     }
 
     /// Apply already has a validated plan and identity for the durable
@@ -383,14 +382,14 @@ test "metadata raft apply store statement frontier binds both QuePaxa split cuto
     const visibility = local.storage_db_apply_receipts.visibility;
     const bounds = local.storage_statement_read_fence.RankedRead.rangeDigest;
     const keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
-    const signer: signing.State = .{ .root_incarnation = 7, .seed = @splat(9), .public_key = keys.public_key.toBytes() };
+    const signer = try activation.StatementSigner.fixture(.{ .root_incarnation = 7, .seed = @splat(9), .public_key = keys.public_key.toBytes() });
     const source: activation.Range = .{
         .group = 17,
         .shard = 5,
         .range = 6,
         .bounds = bounds("h", "z"),
         .primary_root = 11,
-        .placement = .{ .node = 1, .store = 2, .replica = 1, .version = 3, .root = signer.root_incarnation },
+        .placement = .{ .node = 1, .store = 2, .replica = 1, .version = 3, .root = signer.root.root_incarnation },
         .quepaxa = try activation.QuePaxaConfig.init(2, 42, &.{ 1, 2, 3 }),
     };
     var daughter = source;
@@ -420,7 +419,7 @@ test "metadata raft apply store statement frontier binds both QuePaxa split cuto
         .last = time,
         .seal = try Split.Frozen.expectedSeal(&plan, source, 43),
     };
-    const frozen = try Split.Frozen.signAt(&plan, 0, source.placement, point, .{ .position = point.position, .seal = point.seal }, 43, signer, .{ .config = source.quepaxa.?, .index = 10, .hash = @splat(13) });
+    const frozen = try Split.Frozen.signAt(&plan, 0, source.placement, point, .{ .position = point.position, .seal = point.seal }, 43, &signer, .{ .config = source.quepaxa.?, .index = 10, .hash = @splat(13) });
     const decision: Split.Decision = .{ .prior = prior, .split = split, .sequence = 43, .proofs = &.{frozen} };
     const bytes = try decision.encode(a);
     defer a.free(bytes);
@@ -428,13 +427,13 @@ test "metadata raft apply store statement frontier binds both QuePaxa split cuto
     for (plan.next.ranges, &owners, 0..) |receiver, *owner, i| {
         const config = receiver.quepaxa.?;
         const position: @TypeOf(point.position) = .{ .term = config.epoch, .index = if (i == 0) 11 else 4 };
-        const cut = try Split.successor(&plan, receiver, frozen, signer.public_key, 43, if (i == 0) 0 else 3, position);
+        const cut = try Split.successor(&plan, receiver, frozen, signer.pin(), 43, if (i == 0) 0 else 3, position);
         const prefix: activation.QuePaxaPrefix = .{ .config = config, .index = position.index, .hash = @splat(if (i == 0) 14 else 15) };
         owner.* = try Split.Installed.signAt(&plan, receiver, cut, .{
             .binding = .{ .root = receiver.primary_root, .namespace = .{ .table_id = 9, .shard_id = 5, .range_id = 6 } },
             .progress = .{ .owner = cut.entry.owner, .position = position, .last = time, .closed = time },
-        }, signer, prefix);
-        try owner.verify(&plan, i, frozen, signer.public_key, 43, signer.public_key);
+        }, &signer, prefix);
+        try owner.verify(&plan, i, frozen, signer.pin(), 43, signer.pin());
     }
     const mounted = try Mounted.init(a, bytes, record, &owners);
     const id = Split.Publication.identity(bytes);

@@ -895,6 +895,7 @@ pub const Function = enum {
     get_bit,
     set_bit,
     bit_count,
+    convert,
 
     // The binder has already resolved the name. Classify the ordinal
     // without formatting and looking it up again on every evaluated row.
@@ -980,6 +981,12 @@ fn byteaBitCount(bytes: []const u8, work: *@import("numeric/value.zig").Context)
         remaining = remaining[n..];
     }
     return total;
+}
+
+/// Key, password and cipher-parameter operands have row-local lifetimes.
+/// A managed expression must never source them from an aggregate state.
+pub fn takesKeyMaterial(function: Function) bool {
+    return rawCipher(function) or pgpSignature(function) != null or function == .hmac or function == .crypt;
 }
 
 fn rawCipher(function: Function) bool {
@@ -1537,8 +1544,13 @@ pub fn validateTypedInstructions(instructions: []const Instruction, root: u32, o
                     .@"$array_subscript" => {
                         const array_type = instructions[op.args[0]].type;
                         const element = array_type.element_type orelse return error.InvalidSqlProgram;
-                        if (array_type.kind != .array or instruction.type.kind != arrayScalarType(element) or instruction.type.element_type != element) return error.InvalidSqlProgram;
+                        if (array_type.kind != .array or instruction.type.kind != ast.scalarTypeOf(element) or instruction.type.element_type != element) return error.InvalidSqlProgram;
                         for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .integer);
+                    },
+                    .convert => {
+                        try requireInstructionKind(instructions[op.args[0]].type, .bytea);
+                        for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .string);
+                        if (instruction.type.kind != .bytea) return error.InvalidSqlProgram;
                     },
                     .get_byte, .set_byte, .get_bit, .set_bit, .bit_count => {
                         try requireInstructionKind(instructions[op.args[0]].type, .bytea);
@@ -1575,6 +1587,25 @@ const ConstantPool = struct {
 };
 
 pub const Program = struct {
+    /// Keep a discarded output's type and parameter frame in an ordinal
+    /// plan without retaining its execution state or demanding input cells.
+    /// This replacement borrows the original statement's arena.
+    pub fn nullOutput(self: *const Program, alloc: Allocator) !Program {
+        const instructions = try alloc.alloc(Instruction, 1);
+        instructions[0] = .{ .type = self.output_type, .operation = .{ .literal = .null } };
+        return .{
+            .arena = self.arena,
+            .instructions = instructions,
+            .root = 0,
+            .output_type = self.output_type,
+            .parameter_types = self.parameter_types,
+            .parameter_descriptors = self.parameter_descriptors,
+            .required_columns = &.{},
+            .settings = self.settings,
+            .invocation = self.invocation,
+        };
+    }
+
     pub fn orderedEffects(self: Program) bool {
         return self.uses_sequences or self.uses_advisory or self.uses_nested_ordered_effects;
     }
@@ -2490,7 +2521,7 @@ pub fn validateParameterType(descriptor: Type) !void {
     if (descriptor.kind == .array) {
         if (descriptor.element_type == null) return error.InvalidSqlParameters;
     } else if (descriptor.element_type) |element| {
-        if (arrayScalarType(element) != descriptor.kind.?) return error.InvalidSqlParameters;
+        if (ast.scalarTypeOf(element) != descriptor.kind.?) return error.InvalidSqlParameters;
     }
 }
 
@@ -3694,16 +3725,6 @@ fn arrayElementType(kind: ast.ColumnType) !arrays.ElementType {
         .datetime, .array, .numrange, .daterange, .tsrange, .tstzrange, .enumeration, .bytea => error.UnsupportedSqlShape,
     };
 }
-fn arrayScalarType(kind: arrays.ElementType) ast.ColumnType {
-    return switch (kind) {
-        .text => .string,
-        .uuid => .uuid,
-        .int16, .int32, .int64 => .integer,
-        .float32, .float64, .numeric => .number,
-        .boolean => .boolean,
-        .jsonb => .json,
-    };
-}
 
 fn mixedNumberQuantified(value: arrays.Value, probe: arrays.Element, op: arrays.Comparison, every: bool, work: *arrays.Budget) !?bool {
     var unknown = false;
@@ -4353,7 +4374,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .armor => count == 1 or count == 3,
         .gen_salt => count == 1 or count == 2,
         .digest, .crypt, .get_byte, .get_bit => count == 2,
-        .hmac, .encrypt, .decrypt, .set_byte, .set_bit => count == 3,
+        .hmac, .encrypt, .decrypt, .set_byte, .set_bit, .convert => count == 3,
         .encrypt_iv, .decrypt_iv => count == 4,
         .dearmor, .pgp_key_id, .gen_random_bytes, .sha224, .sha256, .sha384, .sha512, .bit_count => count == 1,
         .fips_mode => count == 0,
@@ -4371,7 +4392,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
         .numrange, .daterange, .tsrange, .tstzrange, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => unreachable,
-        .armor, .dearmor, .pgp_key_id, .get_byte, .set_byte, .get_bit, .set_bit, .bit_count => unreachable,
+        .armor, .dearmor, .pgp_key_id, .get_byte, .set_byte, .get_bit, .set_bit, .bit_count, .convert => unreachable,
         .convert_from, .convert_to, .encode, .decode => count == 2,
         .lastval => count == 0,
         .nextval, .currval => count == 1,
@@ -4871,10 +4892,10 @@ const Binder = struct {
                 }
                 const pgp = pgpSignature(function);
                 const fixed_digest = byteaDigest(function) != null;
-                const binary_input = fixed_digest or function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
+                const binary_input = fixed_digest or function == .convert or function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
                 if (pgp != null or binary_input or function == .decode or function == .convert_to or function == .dearmor) {
                     const first: ast.ColumnType = if (pgp) |sig| sig.input else if (binary_input) .bytea else .string;
-                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input and !fixed_digest) .string else .bytea;
+                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input and !fixed_digest and function != .convert) .string else .bytea;
                     var nullable = false;
                     for (call.args, 0..) |arg, i| {
                         const input = try self.infer(arg, depth + 1);
@@ -5092,7 +5113,7 @@ const Binder = struct {
                         const actual = try self.infer(index, depth + 1);
                         if (actual.kind != null and !numeric(actual.kind)) return error.SqlTypeMismatch;
                     }
-                    break :blk .{ .kind = arrayScalarType(input.element_type.?), .element_type = input.element_type, .numeric_modifier = input.numeric_modifier, .nullable = true };
+                    break :blk .{ .kind = ast.scalarTypeOf(input.element_type.?), .element_type = input.element_type, .numeric_modifier = input.numeric_modifier, .nullable = true };
                 }
                 if (function == .@"$array_quantified" or function == .cardinality or function == .array_ndims or function == .array_length or function == .array_lower or function == .array_upper) {
                     const array_index: usize = if (function == .@"$array_quantified") 1 else 0;
@@ -5101,7 +5122,7 @@ const Binder = struct {
                     for (call.args, 0..) |arg, i| {
                         if (i == array_index) continue;
                         const actual = try self.infer(arg, depth + 1);
-                        const desired: ast.ColumnType = if (function == .@"$array_quantified") (if (i == 0) arrayScalarType(input.element_type.?) else if (i == 2) .integer else .boolean) else .integer;
+                        const desired: ast.ColumnType = if (function == .@"$array_quantified") (if (i == 0) ast.scalarTypeOf(input.element_type.?) else if (i == 2) .integer else .boolean) else .integer;
                         if (actual.kind != null and actual.kind != desired and !(numeric(actual.kind) and numeric(desired))) return error.SqlTypeMismatch;
                     }
                     // PostgreSQL array dimensions, bounds and cardinality are
@@ -5696,7 +5717,7 @@ const Binder = struct {
                 for (call.args, args, 0..) |arg, *out, i| {
                     const start = function == .array_position and i == 2;
                     const target: arrays.ElementType = if (start) .int32 else element;
-                    const desired: ast.ColumnType = if (arrayArgument(function, i)) .array else arrayScalarType(target);
+                    const desired: ast.ColumnType = if (arrayArgument(function, i)) .array else ast.scalarTypeOf(target);
                     const coercion = try self.alloc.create(ast.Scalar);
                     coercion.* = .{ .cast = .{ .operand = arg, .type = desired, .element_type = target } };
                     out.* = try self.compileArrayContext(coercion, desired, target, depth + 1);
@@ -5743,7 +5764,7 @@ const Binder = struct {
                     .sha224, .sha256, .sha384, .sha512 => .bytea,
                     .pgp_pub_encrypt => if (i == 1) .bytea else .string,
                     .pgp_pub_encrypt_bytea => if (i < 2) .bytea else .string,
-                    .pgp_key_id, .encode, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
+                    .pgp_key_id, .encode, .convert, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
                     .armor => if (i == 0) .bytea else .array,
                     .dearmor, .decode, .convert_to, .pgp_sym_encrypt => .string,
                     .@"$record_validate" => .json,
@@ -5756,8 +5777,8 @@ const Binder = struct {
                     .@"$document_patch" => .json,
                     .@"$contains", .@"$overlaps" => (try common(try self.infer(call.args[0], depth + 1), try self.infer(call.args[1], depth + 1))).kind,
                     .array_to_string => if (i == 0) .array else .string,
-                    .@"$array" => if (nested_constructor) .array else arrayScalarType(kind.element_type orelse return error.InvalidSqlProgram),
-                    .@"$array_quantified" => if (i == 0) (if ((try self.infer(arg, depth + 1)).kind == .number) .number else arrayScalarType((try self.infer(call.args[1], depth + 1)).element_type.?)) else if (i == 1) .array else if (i == 2) .integer else .boolean,
+                    .@"$array" => if (nested_constructor) .array else ast.scalarTypeOf(kind.element_type orelse return error.InvalidSqlProgram),
+                    .@"$array_quantified" => if (i == 0) (if ((try self.infer(arg, depth + 1)).kind == .number) .number else ast.scalarTypeOf((try self.infer(call.args[1], depth + 1)).element_type.?)) else if (i == 1) .array else if (i == 2) .integer else .boolean,
                     .@"$array_subscript", .cardinality, .array_ndims, .array_length, .array_lower, .array_upper => if (i == 0) .array else .integer,
                     .ai_decide, .ai_choice, .ai_score, .ai_probability => if ((try self.infer(arg, depth + 1)).kind == .json) .json else .string,
                     .@"$single" => if (i == 0) kind.kind else .integer,
@@ -5827,7 +5848,7 @@ const Binder = struct {
                 if (function == .@"$array" and self.explicit_arrays.contains(expression) and actual.kind != null) {
                     const target = kind.element_type orelse return error.InvalidSqlProgram;
                     const coercion = try self.alloc.create(ast.Scalar);
-                    coercion.* = .{ .cast = .{ .operand = arg, .type = if (nested_constructor) .array else arrayScalarType(target), .element_type = target } };
+                    coercion.* = .{ .cast = .{ .operand = arg, .type = if (nested_constructor) .array else ast.scalarTypeOf(target), .element_type = target } };
                     out.* = try self.compileArrayContext(coercion, desired, target, depth + 1);
                     continue;
                 }
@@ -7295,6 +7316,27 @@ const Evaluator = struct {
                     owned.* = .{ .bytes = bytes };
                     break :blk Datum.typedBytes(owned);
                 }
+                if (call.function == .convert) {
+                    var inputs: [3]Datum = undefined;
+                    if (!try self.strictCryptoInputs(call.args, &inputs, depth)) break :blk .{};
+                    const bytes = inputs[0].bytes() orelse return error.SqlTypeMismatch;
+                    if (inputs[1].value != .string or inputs[2].value != .string) return error.SqlTypeMismatch;
+                    var work = self.workBudget();
+                    try self.charge(@sizeOf(Bytea.Value));
+                    const limit = self.limits.output_bytes -| self.outputBytes().*;
+                    const output = try @import("text_conversion.zig").transcodeAlloc(self.alloc, bytes, inputs[1].value.string, inputs[2].value.string, limit, &work) orelse {
+                        try self.charge(bytes.len);
+                        break :blk inputs[0];
+                    };
+                    errdefer {
+                        std.crypto.secureZero(u8, output);
+                        self.alloc.free(output);
+                    }
+                    try self.charge(output.len);
+                    const owned = try self.alloc.create(Bytea.Value);
+                    owned.* = .{ .bytes = output };
+                    break :blk Datum.typedBytes(owned);
+                }
                 if (call.function == .convert_from or call.function == .convert_to or call.function == .encode or call.function == .decode) {
                     const binary_input = call.function == .convert_from or call.function == .encode;
                     const input = try self.runDatum(call.args[0], depth + 1);
@@ -7537,7 +7579,7 @@ const Evaluator = struct {
                         const array = input.array orelse return error.SqlTypeMismatch;
                         if (probe.array != null or op != .integer or every != .bool) return error.SqlTypeMismatch;
                         const compare_op = std.enums.fromInt(arrays.Comparison, op.integer) orelse return error.InvalidSqlProgram;
-                        const mixed_number = probe.value == .float and arrayScalarType(array.element_type) == .integer;
+                        const mixed_number = probe.value == .float and ast.scalarTypeOf(array.element_type) == .integer;
                         const exact_number = probe.numeric != null or array.element_type == .numeric;
                         const element: arrays.Element = if (exact_number) probe else if (probe.sql_null) .{} else if (mixed_number or builtin_cast.floating(array.element_type))
                             try self.castDatumBuiltin(probe, self.program.instructions[call.args[0]].type.element_type, .float64)
@@ -7546,7 +7588,7 @@ const Evaluator = struct {
                             // particular, a string is not serialized JSON text.
                             probe
                         else
-                            arrays.Element.json(try self.convert(probe.value, arrayScalarType(array.element_type)));
+                            arrays.Element.json(try self.convert(probe.value, ast.scalarTypeOf(array.element_type)));
                         const accepted = if (exact_number) try self.numericQuantified(probe, array.*, compare_op, every.bool) else ordinary: {
                             var work = self.workBudget();
                             if (!mixed_number and ((compare_op == .eq and !every.bool) or (compare_op == .ne and every.bool))) {
@@ -11248,7 +11290,7 @@ test "SQL fused scalar leaves preserve native prepared NULL text floats and wide
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const region = arena.allocator();
-        const scalar_kind = arrayScalarType(kind);
+        const scalar_kind = ast.scalarTypeOf(kind);
         var numeric_work: arrays.Budget = .{};
         const x = if (kind == .numeric) try numericTextLeaky(region, "12.340", &numeric_work) else Datum.json(switch (kind) {
             .boolean => .{ .bool = true },
@@ -11394,7 +11436,7 @@ test "SQL fused append widening writes packed scalar and array leaves directly" 
         const sql = if (kind == .float32) "array_prepend(x,array_append(a,x))::float8[]" else if (kind == .int16) "array_prepend(x,array_append(a,x))::int4[]::int8[]" else "array_prepend(x,array_append(a,x))::int8[]";
         var compiled = try @import("compiler.zig").compileScalar(a, sql, .{});
         defer compiled.deinit();
-        var program = try bind(a, compiled.expression, &.{ .{ .name = "a", .type = .array, .element_type = kind }, .{ .name = "x", .type = arrayScalarType(kind), .element_type = kind } }, &.{}, .{});
+        var program = try bind(a, compiled.expression, &.{ .{ .name = "a", .type = .array, .element_type = kind }, .{ .name = "x", .type = ast.scalarTypeOf(kind), .element_type = kind } }, &.{}, .{});
         defer program.deinit();
         const actual = (try program.evaluate(region, &.{ Datum.typedArray(&source), probe }, &.{}, .{})).array.?;
         var work: arrays.Budget = .{};
@@ -12126,6 +12168,59 @@ test "SQL bytea conversions own typed parameters and compose with JSON predicate
     var wrong = try compiler.compileScalar(a, "convert_from('text'::text,'UTF8')", .{});
     defer wrong.deinit();
     try std.testing.expectError(error.SqlUndefinedFunction, bindTyped(a, wrong.expression, &.{}, &.{}, .{}));
+}
+
+test "pgcrypto SQL bytea convert binds binary data and strict text operands" {
+    const a = std.testing.allocator;
+    const compiler = @import("compiler.zig");
+    const Frame = @import("parameter_frame.zig").Frame;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var parsed = try compiler.compileScalar(a, "pg_catalog.convert($1,$2,$3)", .{});
+    defer parsed.deinit();
+    var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+    defer bound.deinit();
+    try std.testing.expect(bound.output_type.kind == .bytea);
+    try std.testing.expect(bound.parameter_descriptors[0].kind == .bytea);
+    for (bound.parameter_descriptors[1..]) |descriptor| try std.testing.expect(descriptor.kind == .string);
+    var frame = try Frame.prepare(a, bound.parameter_descriptors, &.{ .{ .text = "\\x80e9" }, .{ .text = "Windows 1252" }, .{ .text = "UTF-8" } }, .{});
+    defer frame.deinit();
+    const ready = try bound.bindParameters(&frame);
+    const converted = try ready.evaluate(arena.allocator(), &.{}, .{});
+    try std.testing.expectEqualSlices(u8, "€é", converted.bytes().?);
+    try std.testing.expectEqualSlices(u8, "\x80\xe9", frame.values[0].bytes().?);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, ready.evaluate(std.testing.failing_allocator, &.{}, .{ .output_bytes = @sizeOf(Bytea.Value) + 4 }));
+    // A previous expression consumed one byte. Reject the five-byte
+    // conversion before allocation even when the nominal limit would fit.
+    var shared: EvaluationBudget = .{ .work = .{ .alloc = a }, .output_bytes = 1 };
+    const limits: EvalLimits = .{ .output_bytes = @sizeOf(Bytea.Value) + 5, .shared_budget = &shared };
+    try std.testing.expectError(error.SqlProgramLimitExceeded, ready.evaluate(std.testing.failing_allocator, &.{}, limits));
+
+    var identity = try Frame.prepare(a, bound.parameter_descriptors, &.{ .{ .text = "\\x81" }, .{ .text = "WIN1250" }, .{ .text = "SQL_ASCII" } }, .{});
+    defer identity.deinit();
+    const borrowed = try (try bound.bindParameters(&identity)).evaluate(std.testing.failing_allocator, &.{}, .{});
+    try std.testing.expect(borrowed.bytes().?.ptr == identity.values[0].bytes().?.ptr);
+    for ([_][]const u8{
+        "convert(NULL::bytea, 'bad', 'unknown')",
+        "convert(gen_random_bytes(0), NULL::text, 'UTF8')",
+        "convert(gen_random_bytes(0), 'UTF8', NULL::text)",
+    }) |sql| {
+        var expression = try compiler.compileScalar(a, sql, .{});
+        defer expression.deinit();
+        var program = try bindTyped(a, expression.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+    }
+    for ([_][]const u8{
+        "convert('x'::text, 'UTF8', 'UTF8')",
+        "convert('x', 'UTF8')",
+        "convert('x', 1, 'UTF8')",
+        "convert('x', 'UTF8', 1)",
+    }) |sql| {
+        var expression = try compiler.compileScalar(a, sql, .{});
+        defer expression.deinit();
+        try std.testing.expectError(error.SqlUndefinedFunction, bindTyped(a, expression.expression, &.{}, &.{}, .{}));
+    }
 }
 
 test "SQL bytea PostgreSQL reference preserves strict codecs types and diagnostics" {

@@ -336,7 +336,16 @@ pub const BackupOperationControl = struct {
             .is_cancelled_fn = struct {
                 fn call(raw: *const anyopaque) bool {
                     const control: *const BackupOperationControl = @ptrCast(@alignCast(raw));
-                    return control.isCancelled();
+                    // HTTP probes can run on another task. Do not invoke a
+                    // lease checkpoint from the transport's event loop.
+                    return (control.cancellation.is_cancelled_fn != null and control.cancellation.isCancelled()) or
+                        platform_time.monotonicNs() >= control.deadline_ns;
+                }
+            }.call,
+            .check_fn = struct {
+                fn call(raw: *const anyopaque) !void {
+                    const control: *const BackupOperationControl = @ptrCast(@alignCast(raw));
+                    try control.ensureActive();
                 }
             }.call,
         };

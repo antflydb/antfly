@@ -24,6 +24,7 @@ from pathlib import Path
 
 from .archives import retained_archive_bindings
 from .authority import pin_file, read_bytes
+from .checkpoint_archive import checkpoint_manifest_bindings
 from .evidence import unique_fields
 from .generations import current_generations, recovery_generation
 from .index_controls import (
@@ -38,16 +39,30 @@ from .key_dependency import (
     BACKUP_FORMATS,
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
+    NATIVE_RETURN_BUNDLE_FORMAT,
     RAFT_DIRECTORY_FORMATS,
     RAFT_DIRECTORY_ROLES,
     RAFT_SNAPSHOT_OWNER,
+    RAFT_TRANSFER_CUT,
     RAFT_TRANSFER_FIELDS,
+    RAFT_TRANSFER_FORMAT,
+    native_return_dependencies,
     quepaxa_package_digest,
+    raft_return_binding,
+    raft_transfer_dependencies,
     raft_transfer_roles,
     raft_wrapper_cipher_fields,
     restore_spool_slot,
+    transfer_descriptors,
 )
 from .managed_generations import SELECTOR, selector_cut
+from .native_return import (
+    RETURN_FIELDS,
+    receipt_binding,
+    source_binding,
+    validate_inventory_item,
+    validate_members,
+)
 from .standby_seed import SEEDS
 from .manifest_trust import policy_binding, trust_pin
 from .retained_inventory import (
@@ -184,6 +199,28 @@ def raft_transfer_keys(receipt):
     return tuple(dict.fromkeys(key for _, key in raft_transfer_roles(receipt)))
 
 
+def match_native_return_bundle(item, receipt):
+    """Compare against the independent inventory, not the candidate's own seal."""
+    validate_inventory_item(item)
+    native_return_dependencies(receipt)
+    validate_members(receipt["files"], item["sha256"])
+    if (
+        any(item[field] != receipt[field] for field in RETURN_FIELDS)
+        or item["files"] != receipt["files"]
+        or receipt.get("format") != NATIVE_RETURN_BUNDLE_FORMAT
+    ):
+        raise ValueError("native return differs from approved inventory")
+
+
+def match_raft_transfer(item, receipt):
+    """Match both independent digests and the approved cut, without a WAL owner."""
+    raft_transfer_dependencies(receipt)
+    if receipt["expected_sha256"] != item["sha256"] or any(
+        item[field] != receipt[field] for field in RAFT_TRANSFER_CUT
+    ):
+        raise ValueError("standalone Raft transfer differs from inventory")
+
+
 def match_raft_snapshot(item, receipt):
     """Pin the authenticated WAL owner and Raft cut, including retained hard links."""
     if (
@@ -205,6 +242,13 @@ def match_raft_snapshot(item, receipt):
         raise ValueError("invalid Raft snapshot evidence")
     if item.get("transfer_scope") != receipt.get("transfer_scope"):
         raise ValueError("Raft snapshot transfer scope differs from inventory")
+    if "native_return" in item and raft_return_binding(item) != raft_return_binding(
+        receipt
+    ):
+        raise ValueError("native Raft return differs from inventory")
+    if receipt.get("native_return") is not None:
+        # A witness key name alone cannot bind a return to this transfer.
+        transfer_descriptors(receipt, required=True)
     return raft_transfer_keys(receipt)
 
 
@@ -283,6 +327,9 @@ def directory_identity(digest, owner, key, store, index_format=None):
 
 def history_bindings(item, row):
     """Match QuePaxa journal cuts, selectors and transfer images across mirrors."""
+    if item.get("format") == NATIVE_RETURN_BUNDLE_FORMAT:
+        yield source_binding(item["plan"])
+        return
     if not any(
         field in item or field in row
         for field in ("quepaxa_generation", "quepaxa_history")
@@ -370,6 +417,10 @@ def local_copy_bindings(copy):
             )
             yield ("envelope_cipher", envelope), copy["envelope_cipher"]
         if fmt == "directory_key":
+            if "managed_checkpoint_verification" in copy:
+                yield from checkpoint_manifest_bindings(
+                    copy["managed_checkpoint_verification"]
+                )
             return
     if fmt in (
         "directory_primary_checkpoint",
@@ -467,24 +518,86 @@ def local_copy_bindings(copy):
         )
         yield copy["expected_sha256"], (fmt, root_evidence(copy))
         return
-    if fmt == "raft_snapshot":
+    if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+        fields = tuple(copy[field] for field in RETURN_FIELDS)
+        files, transfer = copy["files"], copy["transfer"]
+        yield copy["expected_sha256"], (fmt, fields, files, transfer)
+        if "source_seals_sha256" in copy:
+            controls = files["return.json"]["sha256"]
+            yield (fmt, "controls", controls), copy["source_seals_sha256"]
+        # The transfer precedes the terminal seal by one log entry.
+        yield receipt_binding(
+            copy["plan_sha256"],
+            copy["group"],
+            copy["index"] + 1,
+            copy["receipts_sha256"],
+        )
+        # Donor mirrors may carry different subsets of seals for the same
+        # approved image. The physical streams and their keys must agree.
+        streams = (files["snapshot.bin"], files["snapshot-manifest.bin"])
+        yield (fmt, "plan", copy["plan_sha256"]), (fields, streams, transfer)
+        yield (fmt, "image", copy["image_sha256"]), (streams, transfer)
+        yield (
+            (fmt, "payload", files["snapshot.bin"]["sha256"]),
+            (
+                copy["image_sha256"],
+                transfer,
+            ),
+        )
+        return
+    if fmt in ("raft_snapshot", RAFT_TRANSFER_FORMAT):
         # An offline voter can retain a different cut. A fleet cannot
         # clear a transfer key if any such inventory checked only WALs.
         yield ("raft_snapshot_transfer_coverage",), "transfer_scope" in copy
         transfer = tuple(copy.get(field) for field in RAFT_TRANSFER_FIELDS)
+        binding = raft_return_binding(copy)
         if "transfer_scope" in copy:
             # The logical digest covers the cut, witness and transfer
             # bytes before voter-specific WAL encryption. The transfer
             # authenticates its group and scope, independent of the node.
-            group = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])[2]
+            group = (
+                str(copy["group"])
+                if fmt == RAFT_TRANSFER_FORMAT
+                else RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])[2]
+            )
             yield (
                 ("raft_snapshot_transfer", copy["digest"]),
-                (group, copy["index"], copy["term"], transfer),
+                (group, copy["index"], copy["term"], transfer, binding),
             )
+            if binding is not None:
+                # The WAL and active checkpoint may differ across successive
+                # generations. The approved imported receipt set cannot.
+                yield receipt_binding(
+                    binding["plan_sha256"],
+                    int(group),
+                    binding["cut"],
+                    binding["receipt_set_sha256"],
+                )
+                yield (
+                    ("raft_native_return", binding["plan_sha256"]),
+                    (
+                        group,
+                        binding["cut"],
+                        binding["receipt_set_sha256"],
+                        binding["receipt_count"],
+                    ),
+                )
             # WAL rewraps and independent voter encryption preserve the
             # authenticated transfer bytes. Compare exact roles and counts,
             # even if the same suites are present under different keys.
             if "transfer_dependencies" in copy:
+                # A new checkpoint at the same cut may have fresh encrypted
+                # bytes. Mirrors of a single materialization must agree.
+                yield (
+                    (
+                        "raft_transfer_materialization",
+                        copy["transfer_scope"],
+                        group,
+                        copy["index"],
+                        copy["transfer_materialization"],
+                    ),
+                    (copy["term"], copy["digest"]),
+                )
                 yield (
                     ("raft_transfer_dependencies", copy["digest"]),
                     (
@@ -497,6 +610,20 @@ def local_copy_bindings(copy):
                     ("raft_transfer_ciphers", copy["digest"]),
                     copy["transfer_ciphers"],
                 )
+        if fmt == RAFT_TRANSFER_FORMAT:
+            yield (
+                copy["expected_sha256"],
+                (
+                    fmt,
+                    group,
+                    copy["index"],
+                    copy["term"],
+                    copy["digest"],
+                    copy["size_bytes"],
+                    transfer,
+                ),
+            )
+            return
         identity = (
             fmt,
             copy["owner"],
@@ -505,6 +632,7 @@ def local_copy_bindings(copy):
             copy["digest"],
             copy["cipher"],
             *transfer,
+            binding,
         )
         yield (
             copy["expected_sha256"],

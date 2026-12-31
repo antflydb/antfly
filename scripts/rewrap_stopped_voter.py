@@ -28,9 +28,13 @@ from pathlib import Path
 from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
 from recovery.managed_generations import require_idle
+from recovery import lifecycle, operation_control
+from recovery.lifecycle import check_deadline
 from recovery.replica_directories import DATA_JOBS, jobs_present
 from recovery.metadata_auth import AuthMount, collect_mount, declared_data_auth
 from recovery.stopped_rotation import (
+    add_execution_limits,
+    check_rotation_size,
     approved_plan,
     check_rotation_inputs,
     with_voter_root,
@@ -382,6 +386,13 @@ def reconcile(args, root, fd):
 
 
 def rotate_locked(args, root, fd, pins, auth=None):
+    # The operation controller owns the quorum lease. Check it under the
+    # same root lock as discovery, each replacement and the final receipt.
+    check_current = getattr(args, "check_current", None)
+    deadline = getattr(args, "deadline", None)
+    memory_bytes = getattr(args, "memory_bytes", None)
+    if check_current is not None:
+        check_current()
     cli = pin_executable(args.antfly)
     args.antfly = cli[-1][0]
     authority = {}
@@ -490,7 +501,12 @@ def rotate_locked(args, root, fd, pins, auth=None):
         if separate:
             # Failed primary probes cannot attest a readable account database.
             digest = auth.verify_independent(
-                args.antfly, (args.current, args.successor), pins, family="data"
+                args.antfly,
+                (args.current, args.successor),
+                pins,
+                family="data",
+                deadline=deadline,
+                memory_bytes=memory_bytes,
             )
             independent = verify(
                 args.antfly,
@@ -498,6 +514,8 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 auth.owner,
                 args.auth_keyring,
                 (auth_ring["id"],),
+                deadline=deadline,
+                memory_bytes=memory_bytes,
             )
             require(
                 independent["sha256"] == digest, "changed independent auth envelope"
@@ -509,8 +527,16 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 args.auth_keyring,
                 digest,
                 controls[auth.root],
+                deadline=deadline,
+                memory_bytes=memory_bytes,
             )
-            auth.verify(args.antfly, args.auth_keyring, independent)
+            auth.verify(
+                args.antfly,
+                args.auth_keyring,
+                independent,
+                deadline=deadline,
+                memory_bytes=memory_bytes,
+            )
             spec["independent_auth"] = dict(
                 keyring=auth_ring,
                 profile=args.auth_profile,
@@ -522,9 +548,18 @@ def rotate_locked(args, root, fd, pins, auth=None):
         require(history, "no retained voter stores")
         retained_controls = {}
         for path, owner in history.items():
+            check_deadline(deadline)
             envelope = path / "directory.key"
             _, digest = pin_inventory_file(envelope, history_pins[envelope], {})
-            row = verify(args.antfly, path, owner, args.retained_keyring, retained_ids)
+            row = verify(
+                args.antfly,
+                path,
+                owner,
+                args.retained_keyring,
+                retained_ids,
+                deadline=deadline,
+                memory_bytes=memory_bytes,
+            )
             require(row["sha256"] == digest, "retained receipt differs from disk")
             retained[path] = row
             if replica_table_store(path) or path.name == "change_journal":
@@ -538,6 +573,8 @@ def rotate_locked(args, root, fd, pins, auth=None):
                     args.retained_keyring,
                     digest,
                     controls[path],
+                    deadline=deadline,
+                    memory_bytes=memory_bytes,
                 )
                 retained_controls[str(path.relative_to(root))] = {
                     kind: pin for kind, (_, pin) in controls[path].items()
@@ -551,8 +588,11 @@ def rotate_locked(args, root, fd, pins, auth=None):
         )
     before = {}
     if args.plan is not None:
-        # A voter plan includes retained history and has no fixed size cap.
-        plan = approved_plan(args, authority, "voter", limit=None)
+        # The standalone tool accepts arbitrarily large retained inventories.
+        # A managed turn is bounded by its approved metadata budget.
+        plan = approved_plan(
+            args, authority, "voter", limit=getattr(args, "plan_limit", None)
+        )
         before = plan.pop("stores")
         require(
             plan == spec
@@ -572,6 +612,8 @@ def rotate_locked(args, root, fd, pins, auth=None):
         )
 
     def check():
+        if check_current is not None:
+            check_current()
         if auth is not None:
             current_mount = {}
             auth.check_publication(current_mount)
@@ -604,15 +646,18 @@ def rotate_locked(args, root, fd, pins, auth=None):
         )
         require(current_generations(cli), "rotation executable changed")
         check_rotation_inputs(root, fd, authority)
+        check_deadline(deadline)
 
     entries = {}
     pending = []
     identities = {independent["store_id"]} if independent else set()
 
     def inspect(name, *, after_write=False):
+        check_deadline(deadline)
         path = paths[name]
         envelope = path / "directory.key"
-        pins[envelope] = recovery_generation(envelope)[1]
+        if after_write:
+            pins[envelope] = recovery_generation(envelope)[1]
         row, needs_rewrap = inspect_rotation(
             args.antfly,
             path,
@@ -625,15 +670,25 @@ def rotate_locked(args, root, fd, pins, auth=None):
             new,
             before[name] if args.plan is not None else None,
             after_write=after_write,
+            deadline=deadline,
+            memory_bytes=memory_bytes,
         )
         if name == "auth":
             auth.verify(
-                args.antfly, args.current if needs_rewrap else args.successor, row
+                args.antfly,
+                args.current if needs_rewrap else args.successor,
+                row,
+                deadline=deadline,
+                memory_bytes=memory_bytes,
             )
         if needs_rewrap:
             pending.append(name)
         return row
 
+    for path in paths.values():
+        envelope = path / "directory.key"
+        pins[envelope] = recovery_generation(envelope)[1]
+    check_rotation_size(pins[path / "directory.key"] for path in paths.values())
     check()
     for name in paths:
         row = inspect(name)
@@ -641,9 +696,22 @@ def rotate_locked(args, root, fd, pins, auth=None):
         identities.add(row["store_id"])
         entries[name] = row
     require_paired_wal_modes(controls)
+    check_rotation_size(
+        (pins[p / "directory.key"] for p in paths.values()),
+        growth=max(0, len(new["id"].encode()) - len(old["id"].encode())) * len(pending),
+    )
     check()
     if args.plan is None:
         return dict(spec, stores=entries)
+    if admit_batch := getattr(args, "admit_batch", None):
+        # A committed batch may have lost its acknowledgement. Let the
+        # controller reconcile that prefix without writing the next one.
+        limit = admit_batch(entries, pending)
+        require(
+            type(limit) is int and 0 <= limit <= args.max_envelopes,
+            "unexpected voter batch size",
+        )
+        args.max_envelopes = limit
     # The approved predecessor receipts and the atomically replaced
     # envelopes are the recovery cursor. Never infer success from an
     # unavailable predecessor alone.
@@ -651,7 +719,13 @@ def rotate_locked(args, root, fd, pins, auth=None):
         path = paths[name]
         owner = auth.owner if name == "auth" else selected[path]
         check()
-        rewrap(args.antfly, path, owner, args.current, args.successor)
+        # The roster or keyring walk may have exhausted the observation
+        # taken at the start of check(). Never renew it inside this batch.
+        if before_rewrap := getattr(args, "before_rewrap", None):
+            before_rewrap()
+        rewrap(
+            args.antfly, path, owner, args.current, args.successor, deadline=deadline
+        )
         # The replacement changes the primary directory timestamp. Check
         # its archive membership before accepting that one expected change.
         if path.name == "table-db":
@@ -668,6 +742,8 @@ def rotate_locked(args, root, fd, pins, auth=None):
             roster[path] = pin
         require(current_generations(cli), "rotation executable changed")
         entries[name] = inspect(name, after_write=True)
+    if args.max_envelopes:
+        check_rotation_size(pins[p / "directory.key"] for p in paths.values())
     remaining = pending[args.max_envelopes :]
     if snapshots is not None:
         require(not remaining, "unfinished primary rotation")
@@ -727,7 +803,18 @@ def rotate_locked(args, root, fd, pins, auth=None):
     )
 
 
-def run(argv=None):
+def run(
+    argv=None,
+    *,
+    check_current=None,
+    admit_batch=None,
+    before_rewrap=None,
+    deadline=None,
+    memory_bytes=None,
+    plan_limit=None,
+    locked_root=None,
+    encoded=False,
+):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", default="antfly")
     parser.add_argument("--root", type=Path, required=True)
@@ -770,7 +857,26 @@ def run(argv=None):
         default=0,
         help="maximum writes, default 0 for inspection only",
     )
+    add_execution_limits(parser)
     args = parser.parse_args(argv)
+    local_deadline = lifecycle.operation_deadline(args)
+    if local_deadline is not None:
+        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
+    with operation_control.offline(
+        args, deadline=deadline, memory_bytes=memory_bytes
+    ) as budget:
+        args.check_current = check_current
+        args.admit_batch = admit_batch
+        args.before_rewrap = before_rewrap
+        args.deadline = deadline
+        args.memory_bytes = budget.memory_bytes
+        args.plan_limit = plan_limit
+        require(args.max_envelopes <= budget.max_rows, "rotation exceeds row limit")
+        report = _run(args, locked_root)
+        return operation_control.encode_report(report) if encoded else report
+
+
+def _run(args, locked_root):
     require(
         (args.plan is None) == (args.expect_plan_sha256 is None)
         and 0 <= args.max_envelopes <= 128
@@ -797,12 +903,25 @@ def run(argv=None):
         )
     else:
         require(args.retained_profile is None, "unexpected retained profile")
+    if locked_root is not None:
+        # A detached-copy turn keeps this same descriptor locked across the
+        # stopped batch and the independent retained-inventory verifier.
+        import fcntl
+
+        root, fd = locked_root
+        require(
+            root == args.root.absolute()
+            and os.path.samestat(os.fstat(fd), root.lstat()),
+            "changed stopped voter lease",
+        )
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return reconcile(args, root, fd)
     return with_voter_root(args, reconcile)
 
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(run(), sort_keys=True, allow_nan=False))
+        print(run(encoded=True))
     except (
         OSError,
         VerificationError,
@@ -821,6 +940,11 @@ if __name__ == "__main__":
             ):
                 if str(exc).startswith(diagnostic + ":"):
                     reason = diagnostic
+                    # Identify the affected shard without disclosing absolute
+                    # paths, index names, request keys or ring locations.
+                    group = re.search(r"/group-([0-9]{1,20})/table-db/", str(exc))
+                    if group:
+                        reason += " for group " + group[1]
                     break
         if isinstance(exc, OSError):
             reason += f" errno={exc.errno}"

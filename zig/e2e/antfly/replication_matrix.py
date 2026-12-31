@@ -67,7 +67,10 @@ CATALOG_ROLES = {
 }
 
 
-_SCOPED_PRIVACY = "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy"
+_SCOPED_TABLE = (
+    "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}"
+)
+_SCOPED_PRIVACY = _SCOPED_TABLE + "/privacy"
 _STORE_ROOT = (
     "test_backup_restore.py::test_store_root_enrollment_survives_cold_catalog[{engine}]"
 )
@@ -124,7 +127,169 @@ def gateway_outcome_failures(routes, cases):
 _READ_DOCUMENT = f"GET {_TABLE}/documents/{{key}}"
 _ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
 _REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
+_CONFORMANCE = "test_replication_conformance.py::"
+_BACKUP_RECOVERY = "test_backup_restore.py::test_"
+_RESTORE_JOB = ("POST /db/v1/restore", "GET /db/v1/restore/jobs/{job_id}")
+_REVIEW = _TABLE + "/resolvers/{resolverName}/reviews"
+_FEED = "/db/v1/changefeeds/{feed_id}"
+_RECOVERY_CASES = (
+    (ROOT / "replication_recovery_matrix.txt").read_text(encoding="utf-8").splitlines()
+)
 RECOVERY_ROLES = {
+    # A successful setup request alone cannot qualify a recovery workflow.
+    _ARTIFACT_REPLAY
+    + "maintenance_jobs_reject_recreated_table_after_issuer_restart[{engine}]": {
+        "data": (
+            f"DELETE {_TABLE}",
+            f"GET {_REPROCESS_JOB}",
+            f"POST {_REPROCESS_JOB}/cancel",
+            f"GET {_TABLE}/repair/jobs/{{jobId}}",
+            f"POST {_TABLE}/repair/jobs/{{jobId}}/cancel",
+        ),
+    },
+    **{
+        f"test_distributed_query_finalization.py::test_{operation}[{count}-{{engine}}]": {
+            "data": (_BATCH, f"POST {_TABLE}/query"),
+        }
+        for count in (1, 2)
+        for operation in (
+            "distributed_query_applies_pruner",
+            "distributed_query_applies_reranker",
+            "retained_query_finalizes_capture_replay_and_cursor_windows",
+        )
+    },
+    "test_resolver_curation.py::test_distributed_curator_review_decisions_survive_restart[resolution-{engine}]": {
+        "data": (_BATCH, f"GET {_REVIEW}", f"POST {_REVIEW}/{{reviewId}}"),
+    },
+    **{
+        "test_changefeed_cluster.py::test_" + case: {
+            "data": (_BATCH, f"GET {_FEED}/events", f"POST {_FEED}/ack"),
+        }
+        for case in (
+            "dag_changefeed_replays_snapshot[cold-{engine}]",
+            "dag_changefeed_replays_snapshot[live-{engine}]",
+            "initial_fk_child_changefeed_streams_cascade[child-{engine}]",
+            "initial_fk_child_changefeed_streams_cascade[family-{engine}]",
+        )
+    },
+    "test_graph.py::test_hosted_dag_source_rejects_stale_activation_fences[dag_activation_source_fences-{engine}]": {
+        "data": (_BATCH, f"POST {_INDEX}", f"GET {_INDEX}"),
+    },
+    _INTEGRITY
+    + "test_initial_fk_publishes_sql_identity_counter[definition_copy-{engine}]": {
+        "data": ("POST /db/v1/sql", f"GET {_TABLE}/constraints/status"),
+    },
+    _INTEGRITY + "test_publish_not_valid_fk_with_existing_rows[sql-{engine}]": {
+        "data": ("POST /db/v1/sql", _BATCH, _READ_DOCUMENT),
+    },
+    **{
+        f"test_system_catalog.py::test_distributed_{operation}[{{engine}}]": {
+            "data": ("POST /db/v1/sql", "POST /db/v1/sql/operations/status"),
+        }
+        for operation in (
+            "connected_subscription_recovers_with_credential_issuer",
+            "connected_subscription_resumes_after_cold_majorities",
+            "disabled_subscription_survives_cold_majorities",
+        )
+    },
+    **{
+        f"test_transactions.py::test_replicated_occ_cross_table_commit[{mode}-{{engine}}]": {
+            "data": (_BATCH, "POST /db/v1/transactions/commit", _READ_DOCUMENT),
+        }
+        for mode in ("write", "write-remote")
+    },
+    _BACKUP_RECOVERY
+    + "distributed_partial_backup_reuses_id_after_cold_catalog[portable-{engine}]": {
+        "data": ("POST /db/v1/backup", "GET /db/v1/backups"),
+    },
+    **{
+        _BACKUP_RECOVERY + case: {
+            "metadata": _RESTORE_JOB,
+            "data": (_BATCH, _READ_DOCUMENT),
+        }
+        for case in (
+            "published_restore_splits_middle_range_and_recovers_cold_quorums[{engine}]",
+            "published_restore_splits_under_write_load[{engine}]",
+        )
+    },
+    **{
+        _BACKUP_RECOVERY
+        + f"three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[{mode}-{{engine}}]": {
+            "metadata": _RESTORE_JOB,
+            "data": (
+                f"POST {_TABLE}/rows/mutate",
+                f"POST {_TABLE}/rows/query",
+                _READ_DOCUMENT,
+            ),
+        }
+        for mode in ("native-legacy-tree", "portable")
+    },
+    **{
+        _BACKUP_RECOVERY + operation + "[{engine}]": {"data": (_BATCH, _READ_DOCUMENT)}
+        for operation in (
+            "oversized_split_accepts_first_cross_shard_write_after_cold_restart",
+            "three_by_three_automatically_admits_online_document_merge",
+            "three_by_three_automatically_merges_undersized_shards",
+            "three_by_three_automatically_splits_oversized_shard",
+        )
+    },
+    **{
+        case: {"data": (_BATCH, f"POST {_TABLE}/query")}
+        for case in _RECOVERY_CASES
+        if case.startswith("test_resolution.py::")
+    },
+    # Owner recovery needs SQL on both data listeners. A successful
+    # constraint poll or a table create cannot establish this path.
+    **{
+        case: {"data": ("POST /db/v1/sql",)}
+        for case in _RECOVERY_CASES
+        if case.startswith("test_sql_boot_enrollment.py::")
+    },
+    "test_joins.py::test_replicated_joins_preserve_multiplicity_after_cold_quorum[{engine}]": {
+        "data": (_BATCH, f"POST {_TABLE}/query", _READ_DOCUMENT),
+    },
+    **{
+        f"test_system_catalog.py::test_distributed_scoped_join_keeps_literal_lookalikes_separate[{count}-{{engine}}]": {
+            "data": (f"POST {_SCOPED_TABLE}/batch", f"POST {_SCOPED_TABLE}/query"),
+        }
+        for count in (1, 8)
+    },
+    **{
+        _CONFORMANCE + case: {"data": (_BATCH, _READ_DOCUMENT)}
+        for case in (
+            "test_identified_increment_survives_lost_reply_and_restart[{engine}]",
+            "test_identified_insert_replays_after_schema_change[{engine}-False]",
+            "test_concurrent_ordinary_increments_survive_recovery[{engine}]",
+            "test_concurrent_identified_increment_survives_recovery[{engine}]",
+            "test_identified_increment_across_graph_admission[{engine}]",
+        )
+    },
+    **{
+        case: {"data": (_BATCH, f"POST {_TABLE}/query")}
+        for case in (
+            _CONFORMANCE + "test_concurrent_statement_consistency[{engine}]",
+            "test_distributed_query_finalization.py::test_distributed_sorted_first_page_uses_typed_statement_window[{engine}]",
+            "test_distributed_query_finalization.py::test_distributed_sorted_snapshot_rechecks_reader_grant[{engine}]",
+            "test_statement_merge.py::test_statement_merge_survives_cold_quorums[left-{engine}]",
+            "test_statement_merge.py::test_statement_merge_survives_cold_quorums[right-lost-ack-{engine}]",
+            "test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-receiver-{engine}]",
+            "test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-donor-lost-ack-{engine}]",
+        )
+    },
+    **{
+        "test_online_merge_recovery.py::test_active_dag_merge_after_two_splits"
+        f"[{role}-snapshot-{{engine}}]": {
+            "data": (f"POST {_INDEX}", _BATCH, f"POST {_TABLE}/query"),
+        }
+        for role in ("donor", "receiver", "third-shard")
+    },
+    "test_graph.py::test_active_dag_survives_source_shard_split[{engine}]": {
+        "data": (f"POST {_INDEX}", _BATCH, _READ_DOCUMENT),
+    },
+    "test_graph.py::test_identified_dag_reservation_rejects_after_index_removal"
+    "[identified_graph_admission-{engine}]": {
+        "data": (f"DELETE {_INDEX}", _READ_DOCUMENT),
+    },
     # Require both the model change and a successful advance of its job.
     # Creating the original enrichment cannot stand in for the PATCH.
     **{
@@ -147,7 +312,7 @@ RECOVERY_ROLES = {
     _STORE_ROOT: {"data": ("POST /db/v1/store-roots/enroll", _ENROLLMENT_STATUS)},
     _DISCOVERY
     + "test_backup_restore_discovers_leader_past_stalled_topology[{engine}]": {
-        "metadata": ("POST /db/v1/restore", "GET /db/v1/restore/jobs/{job_id}"),
+        "metadata": _RESTORE_JOB,
         "data": (_READ_DOCUMENT,),
     },
     _DISCOVERY
@@ -241,11 +406,7 @@ def catalog_capability_failures(build):
 def scenarios(include_recovery=False, include_loopback_s3=False):
     cases = (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
     if include_recovery:
-        cases.extend(
-            (ROOT / "replication_recovery_matrix.txt")
-            .read_text(encoding="utf-8")
-            .splitlines()
-        )
+        cases.extend(_RECOVERY_CASES)
     if include_loopback_s3:
         cases.extend(
             "test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog"
@@ -255,6 +416,8 @@ def scenarios(include_recovery=False, include_loopback_s3=False):
                 "aggregate",
                 "unavailable",
                 "decision_unavailable",
+                "cleanup_conflict",
+                "marker_full",
             )
             for backup_format in ("native", "portable")
         )

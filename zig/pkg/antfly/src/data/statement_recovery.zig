@@ -203,8 +203,25 @@ pub fn retryStatementObservation(err: anyerror) bool {
 
 /// Classify only descriptor, prefix and admission reads. An identical
 /// storage error after proposal is ambiguous and must never enter here.
-pub fn beforeMountedProposal(err: anyerror) anyerror {
+fn replicaStorageFailure(err: anyerror) bool {
     return switch (err) {
+        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota, error.ApplyStorageFull => true,
+        else => false,
+    };
+}
+
+/// Normalize storage failures only during read or pre-dispatch admission.
+pub fn replicaStorageAvailabilityError(err: anyerror) anyerror {
+    return if (replicaStorageFailure(err)) error.StorageReadTemporarilyUnavailable else err;
+}
+
+pub fn beforeMountedProposal(err: anyerror) anyerror {
+    return switch (replicaStorageAvailabilityError(err)) {
+        // A failed quorum read cannot admit the command. Let the caller
+        // look for a reachable owner instead of polling a partitioned
+        // voter as if it were a warming mount. Never classify a proposal
+        // or a lost reply by its underlying transport error.
+        error.QuorumUnavailable => error.StorageReadTemporarilyUnavailable,
         error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.UnknownGroup, error.TableNotMounted, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ReadApplyBudgetExhausted => error.MountedOwnerPending,
         else => err,
     };
@@ -228,6 +245,9 @@ pub fn mountedAdmissionFailure(begins: bool, err: anyerror) anyerror {
 /// distinct RaftBatchWriteOutcomeUnknown outcome, which must pass through.
 pub fn mountedDelivery(result: anyerror!void) !void {
     result catch |err| return switch (err) {
+        // A sealed configuration refuses new proposals. Refresh routing on
+        // both local and forwarded requests before crossing the storage ABI.
+        error.ConfigurationSealed => error.TopologyChanged,
         error.MountedOwnerPending,
         error.TableNotMounted,
         error.ReadSlotUnavailable,
@@ -235,7 +255,9 @@ pub fn mountedDelivery(result: anyerror!void) !void {
         error.ProposalBudgetExhausted,
         error.ReadApplyBudgetExhausted,
         => error.StorageReadTemporarilyUnavailable,
-        else => err,
+        // A raw storage failure escaping the proposal path has no proof of
+        // rejection. Preserve ambiguity, including across the storage ABI.
+        else => if (replicaStorageFailure(err)) error.RaftBatchWriteOutcomeUnknown else err,
     };
 }
 
@@ -248,6 +270,17 @@ test "retained read client search cohort preserves uncertainty at the mounted de
         error.RaftBatchWriteOutcomeUnknown, error.DecisionConflict, error.EnrichmentWaitTimeout,
         error.DeadlineExceeded,             error.Canceled,         error.PreDispatchDecisionAdmissionUnavailable,
     }) |failure| try std.testing.expectError(failure, mountedDelivery(failure));
+    try std.testing.expectError(error.TopologyChanged, mountedDelivery(error.ConfigurationSealed));
+    for ([_]anyerror{ error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota, error.ApplyStorageFull }) |failure| {
+        try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, replicaStorageAvailabilityError(failure));
+        try std.testing.expectEqual(error.MountedOwnerPending, beforeMountedProposal(failure));
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, mountedDelivery(failure));
+    }
+    const isolated = beforeMountedProposal(error.QuorumUnavailable);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, mountedDelivery(isolated));
+    try std.testing.expectEqual(error.GroupLeaderUnavailable, mountedAdmissionFailure(true, isolated));
+    // A raw error after dispatch is not proof of non-delivery.
+    try std.testing.expectError(error.QuorumUnavailable, mountedDelivery(error.QuorumUnavailable));
     try mountedDelivery({});
 }
 
@@ -257,6 +290,10 @@ pub const ObservationBudget = struct {
     deadline: u64,
     pause: u64 = std.time.ns_per_ms,
     owner_pause: u64 = std.time.ns_per_ms,
+    // A fresh, anonymous document proposal can only lose its exact slot
+    // before dispatch or to a different chosen value. Other gateways and
+    // background closes may keep advancing that slot under contention.
+    follow_prefix: bool = false,
 
     pub fn delay(self: *@This(), err: anyerror, now: u64) !u64 {
         if (err == error.MountedOwnerPending) {
@@ -271,6 +308,11 @@ pub const ObservationBudget = struct {
         // the slot. Preserve that fact if the short retry budget expires.
         const prefix_moved = err == error.PrefixChanged;
         const wait = self.pause;
+        if (prefix_moved and self.follow_prefix) {
+            if (self.deadline -| now <= wait) return exhausted(err);
+            self.pause = @min(16 * std.time.ns_per_ms, wait * 2);
+            return wait;
+        }
         if (!prefix_moved and !retryStatementObservation(err)) return err;
         if (wait > 4 * std.time.ns_per_ms or self.deadline -| now <= wait) return exhausted(err);
         self.pause *= 2;
@@ -284,6 +326,20 @@ pub const ObservationBudget = struct {
         };
     }
 };
+
+test "mounted document admission follows competing choices only within the original deadline" {
+    const ms = std.time.ns_per_ms;
+    var b = ObservationBudget{ .deadline = 80 * ms, .follow_prefix = true };
+    var now: u64 = 0;
+    for ([_]u64{ 1, 2, 4, 8, 16, 16, 16 }) |delay| {
+        try std.testing.expectEqual(delay * ms, try b.delay(error.PrefixChanged, now));
+        now += delay * ms;
+    }
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, b.delay(error.PrefixChanged, now + ms));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, b.delay(error.RaftBatchWriteOutcomeUnknown, now));
+    try std.testing.expectError(error.Canceled, b.delay(error.Canceled, now));
+    try std.testing.expectEqual(80 * ms, b.deadline);
+}
 
 test "retained read client search cohort bounds coordinator recapture without renewing observation deadline" {
     const ms = std.time.ns_per_ms;
@@ -322,10 +378,19 @@ test "retained read client search cohort bounds cold admission without retrying 
     for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Canceled, error.TopologyChanged, error.RowPolicyDenied, error.ConnectionResetByPeer }) |failure| {
         try std.testing.expectError(failure, budget.delay(beforeMountedProposal(failure), 0));
     }
+    // A partitioned voter must yield to the caller without spending
+    // either local wait budget. After dispatch the outcome stays unknown.
+    const isolated = beforeMountedProposal(error.QuorumUnavailable);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(isolated, 0));
+    try std.testing.expectEqual(error.GroupLeaderUnavailable, mountedAdmissionFailure(true, isolated));
+    try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, mountedAdmissionFailure(false, isolated));
+    try std.testing.expectError(error.QuorumUnavailable, budget.delay(error.QuorumUnavailable, 0));
+    try std.testing.expectError(error.QuorumUnavailable, mountedDelivery(error.QuorumUnavailable));
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(error.StorageReadTemporarilyUnavailable, 0));
     var now: u64 = 0;
     for ([_]u64{ 1, 2, 4, 8, 16, 25, 25 }) |pause| {
-        try std.testing.expectEqual(pause * ms, try budget.delay(beforeMountedProposal(error.StorageReadTemporarilyUnavailable), now));
+        const failure = if (now == 0) error.TableNotMounted else error.StorageReadTemporarilyUnavailable;
+        try std.testing.expectEqual(pause * ms, try budget.delay(beforeMountedProposal(failure), now));
         now += pause * ms;
     }
     // Owner recovery cannot consume the independent prefix-conflict
@@ -333,6 +398,7 @@ test "retained read client search cohort bounds cold admission without retrying 
     try std.testing.expectEqual(ms, try budget.delay(error.ReadUnavailable, now));
     now += ms;
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(beforeMountedProposal(error.UnknownGroup), now));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(beforeMountedProposal(error.QuorumUnavailable), now));
 }
 
 // Recovery has at most three passes over a validated, fixed-size roster.
