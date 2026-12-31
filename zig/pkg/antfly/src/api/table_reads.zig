@@ -5264,7 +5264,7 @@ pub const ProvisionedTableReadSource = struct {
             try fence.admission_cancellation.check();
             if (!table_catalog.routeMatchesFence(entry.route, fence)) return error.TopologyChanged;
             const rejected = entry.nodes.items;
-            var alternative = (try table_router.placementRoute(a, catalog, router, fence.route.group_id, rejected[rejected.len - 1])) orelse
+            var alternative = (try table_router.placementRouteExcluding(a, catalog, router, fence.route.group_id, rejected)) orelse
                 return error.StatementPlacementExhausted;
             errdefer alternative.deinit(a);
             const node = switch (alternative) {
@@ -25616,15 +25616,17 @@ fn consumerTests() type {
 
         test "retained read client SQL admission visits each voter once without replaying transport errors" {
             const Fixture = struct {
+                reordered: bool = false,
                 fn local(_: *anyopaque) u64 {
                     return 1;
                 }
                 fn status(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
                     return .active;
                 }
-                fn members(_: *anyopaque, a: std.mem.Allocator, group: u64, _: table_router.RouteBudget) ![]u64 {
+                fn members(raw: *anyopaque, a: std.mem.Allocator, group: u64, _: table_router.RouteBudget) ![]u64 {
                     try std.testing.expectEqual(7001, group);
-                    return a.dupe(u64, &.{ 3, 1, 2 });
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return a.dupe(u64, if (self.reordered) &.{ 1, 3, 2 } else &.{ 3, 1, 2 });
                 }
                 fn endpoint(_: *anyopaque, a: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try a.dupe(u8, "http://voter");
@@ -25671,6 +25673,9 @@ fn consumerTests() type {
             defer next.deinit(a);
             try std.testing.expect(next == .local);
             try std.testing.expectEqual(error.StatementOwnerDisplaced, redirects.refusal(router, fence, next, error.NotLeader));
+            // The last leader hint is still eligible according to the
+            // membership service. Do not let a reordered list send us back.
+            fixture.reordered = true;
             var last = try redirects.resolve(a, catalog, router, fence);
             defer last.deinit(a);
             try std.testing.expectEqual(2, last.remote.node_id);
