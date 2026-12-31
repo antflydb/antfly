@@ -7,6 +7,46 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Replication matrix and connector checks
+
+The release ladder omitted the independent increment workload. Its report
+checker accepted a synthetic four-row suite containing `raft0` and `raft1`
+in place of Raft and hot standby. The checker now requires the exact module
+and case names for the selected workload. It accepts any order and rejects
+skips, failures, errors and incomplete coverage. The schema workload uses
+standalone, Raft and two QuePaxa request modes. The other five workloads
+each require standalone, hot standby, Raft and QuePaxa.
+
+On macOS arm64, the stripped Debug server at `170c7317f6` with local
+inference disabled passed 24 public cases using the fixture at
+`a716bcf6b8`. All six JUnit reports passed the revised check. Run the
+six `test_replication_conformance` calls in
+`scripts/ci/zig-statement-ladder.sh` with fresh processes, Raft and
+QuePaxa enabled. The encrypted recovery suite has separate fixtures.
+The same server and its own hourly fixture passed 2,084 reads across
+the four- and sixteen-shard `tagged-960` cases with ten replacements
+each. The two runs retired 22 decisions and reported no failures. These
+are correctness checks. Use the optimized comparison for timings.
+
+With the merged `ad94719ffb` grepaf client, all 16 public federation
+tests passed. Sources at `acee3937c9` passed 738 tests with the Go race
+detector, including the client delivery tests, with 24 opt-in tests
+skipped. Set `GREPAF_TEST_BINARY` to the verified client, then run
+`GOWORK=off go test -race -p 1 -count=1 ./...` from `go/pkg/sources`.
+Run the native database checks separately with disposable storage.
+
+On the same stripped server, all 11 Lite smoke cases passed using
+`ANTFLY_SOURCE_SMOKE_ENGINE=lite`, 10 pipeline records, the test video and
+the local fixture configuration from `scripts/smoke_native_sources.sh`.
+Only the disposable server could fetch the synthetic media on loopback.
+An initial run had requested multiple shards and blocked the media fixture.
+Exclude its HTTP 400 and missing media results.
+
+The older server at `170c7317f6` still returned HTTP 503 from graph
+edge reads during the extended Lite suite. It predates `1f6a805f65`,
+which removed a second acquisition of the same replay lock. Repeat the
+full suite with that change and inspect any remaining failures separately.
+
 ## Follow-up on the encryption qualification branch
 
 ### SQL session ownership

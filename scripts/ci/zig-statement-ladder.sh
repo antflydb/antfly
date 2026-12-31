@@ -955,6 +955,7 @@ require_tests_passed "$reports/component.log" \
 [[ "$stage" != component ]] || exit 0
 
 # Every role must use the binary built above and a disposable local endpoint.
+unset PYTEST_ADDOPTS PYTEST_PLUGINS
 unset ANTFLY_E2E_METADATA_BIN ANTFLY_E2E_DATA_BIN ANTFLY_CLI_BIN ANTFLY_E2E_QUEPAXA \
     ANTFLY_STATEFUL_URL ANTFLY_SERVERLESS_URL ANTFLY_STATEFUL_API_ROOT
 export ANTFLY_BIN="$prefix/bin/antfly" \
@@ -1015,14 +1016,8 @@ run_case() {
     local report="$reports/$2.xml"
     "${runner[@]}" -m pytest -qs --junitxml="$report" \
         "e2e/antfly/${3:-test_hourly_statement}.py::$1"
-    "${runner[@]}" - "$report" "${4:-1}" <<'PY'
-import sys
-import xml.etree.ElementTree as ET
-
-cases = ET.parse(sys.argv[1]).findall(".//testcase")
-if len(cases) != int(sys.argv[2]) or any(case.find("skipped") is not None for case in cases):
-    sys.exit(f"Expected exactly {sys.argv[2]} executed workload(s)")
-PY
+    "${runner[@]}" ../scripts/ci/check_statement_cases.py \
+        "$report" "${4:-1}" "${3:-test_hourly_statement}" "$1"
 }
 run_profile() {
     run_case "test_hourly_statement_versions[$1]" "${2:-$1}"
@@ -1125,6 +1120,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
                 --component-log "$reports/component.log" > "$reports/encryption-release.json"
         fi
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_survives_lost_reply_and_restart receipt-recovery test_replication_conformance 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_ordinary_increments_survive_recovery concurrent-increments test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_identified_increment_survives_recovery concurrent-receipts test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_across_graph_admission receipt-constraints test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_statement_consistency concurrent-statements test_replication_conformance 4
