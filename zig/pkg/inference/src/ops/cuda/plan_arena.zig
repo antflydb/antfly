@@ -86,17 +86,40 @@ fn findEscape(state: *State, key: u64, index: usize) ?*Escape {
     return &state.escapes[at];
 }
 
-/// After a recording: storage for its escaped slots. A slot that already
-/// has storage keeps it (a re-recorded layout whose result changed size
-/// allocates it as usual).
+/// After a recording: storage for its escaped slots. A slot whose storage
+/// is at least the recording's size keeps it; smaller storage with neither
+/// side held is replaced. A re-recorded layout can put a larger result at
+/// an index (an allocation the earlier recording made inside the forward
+/// and this one before it shifts every later index), and a replay handed
+/// the earlier, smaller storage wrote past it.
 fn provideEscapes(self: *CudaCompute, key: u64) void {
     const state = &self.plan_arena;
     const planner = &state.planner.?;
     var slots: [max_escapes]layout.Planner.EscapedSlot = undefined;
     const count = planner.escapedSlots(key, &slots);
     for (slots[0..count]) |slot| {
-        if (slot.bytes >= max_escape_bytes or state.escape_count == max_escapes) continue;
-        if (findEscape(state, key, slot.index) != null) continue;
+        if (slot.bytes >= max_escape_bytes) continue;
+        if (findEscape(state, key, slot.index)) |escape| {
+            if (escape.buffers[0].len >= slot.bytes) continue;
+            if (escape.live[0] or escape.live[1]) continue;
+            if (state.escape_bytes - 2 * escape.buffers[0].len + 2 * slot.bytes > max_escape_total) continue;
+            var grown: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
+            grown[0] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch continue;
+            grown[1] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch {
+                grown[0].free(&self.ctx);
+                continue;
+            };
+            const at = state.escape_slots.get(.{ key, slot.index }).?;
+            state.escape_bytes = state.escape_bytes - 2 * escape.buffers[0].len + 2 * slot.bytes;
+            for (&escape.buffers, grown, 0..) |*buffer, fresh, side| {
+                _ = state.escape_addresses.remove(buffer.ptr);
+                cuda_compute.retireDeviceBuffer(self, buffer);
+                buffer.* = fresh;
+                state.escape_addresses.putAssumeCapacity(fresh.ptr, at * 2 + @as(u32, @intCast(side)));
+            }
+            continue;
+        }
+        if (state.escape_count == max_escapes) continue;
         if (state.escape_bytes + 2 * slot.bytes > max_escape_total) continue;
         var buffers: [2]buffer_mod.DeviceBuffer = .{ .{}, .{} };
         buffers[0] = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, slot.bytes, .command_workspace) catch continue;
@@ -135,6 +158,12 @@ fn takeEscape(state: *State, planner: *layout.Planner, len: usize) ?u64 {
         noteEscapeMiss(planner.key, index, len, "both sides still held", state.escape_count);
         return null;
     };
+    // Storage kept from an earlier layout under this key may be smaller
+    // than this one's slot at the same index: the owner allocates it then.
+    if (escape.buffers[side].len < len) {
+        noteEscapeMiss(planner.key, index, len, "storage smaller than the slot", state.escape_count);
+        return null;
+    }
     planner.skipEscaped();
     escape.live[side] = true;
     noteEscapeEvent("take", planner.key, index, escape.buffers[side].ptr);
@@ -512,4 +541,39 @@ pub fn deinit(self: *CudaCompute) void {
     state.escape_slots.deinit(self.allocator);
     state.escape_addresses.deinit(self.allocator);
     state.buffer = .{};
+}
+
+test "a replay takes escape storage only when it holds the slot's size" {
+    const allocator = std.testing.allocator;
+    var planner = layout.Planner.init(allocator, buffer_mod.DeviceBuffer.allocation_alignment);
+    defer planner.deinit();
+    const Owner0 = struct {
+        fn grow(_: *@This(), _: usize) ?u64 {
+            return 1 << 40;
+        }
+    };
+    var owner: Owner0 = .{};
+    const key = 7;
+    // A recording whose one allocation outlives the forward: an escaped slot.
+    planner.begin(key, &owner);
+    planner.record(0x1000_0000, 4096, buffer_mod.DeviceBuffer.allocation_alignment);
+    planner.end(true);
+    var state: State = .{};
+    defer state.escape_slots.deinit(allocator);
+    try state.escape_slots.put(allocator, .{ key, 0 }, 0);
+    // Storage an earlier layout under the key sized at 1,024 bytes.
+    state.escapes[0] = .{ .key = key, .index = 0, .buffers = .{ .{ .ptr = 0x2000_0000, .len = 1024 }, .{ .ptr = 0x3000_0000, .len = 1024 } } };
+    state.escape_count = 1;
+
+    planner.begin(key, &owner);
+    try std.testing.expectEqual(@as(?u64, null), takeEscape(&state, &planner, 4096));
+    try std.testing.expect(!state.escapes[0].live[0] and !state.escapes[0].live[1]);
+    planner.end(true);
+
+    // Storage of the slot's size is taken.
+    state.escapes[0].buffers = .{ .{ .ptr = 0x2000_0000, .len = 4096 }, .{ .ptr = 0x3000_0000, .len = 4096 } };
+    planner.begin(key, &owner);
+    try std.testing.expectEqual(@as(?u64, 0x2000_0000), takeEscape(&state, &planner, 4096));
+    try std.testing.expect(state.escapes[0].live[0]);
+    planner.end(true);
 }
