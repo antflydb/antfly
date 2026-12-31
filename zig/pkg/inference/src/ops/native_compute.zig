@@ -3920,15 +3920,12 @@ fn shouldUseQ4_Q5_KQ8KActivationQuant(rows: usize, out_dim: usize, row_blocks: u
 }
 
 fn usePreparedKBlockQ8KActivation(kind: gguf_tensor_types.KnownTensorType, rows: usize, out_dim: usize, row_blocks: usize) bool {
-    // ARM decoder projections amortize a Q8_K input conversion across
-    // hundreds of output channels, including full-page prefill batches.
-    const wide_projection = switch (row_blocks) {
-        4 => out_dim == 512 or out_dim == 2048 or out_dim == 3584 or out_dim == 4096 or out_dim == 6144,
-        8, 14 => out_dim == 1024,
-        else => false,
-    };
-    if (builtin.cpu.arch == .aarch64 and kind == .Q4_K and wide_projection and
-        (rows == 1 or (rows >= 64 and rows <= 4096))) return q4_q5_kQ8KActivationQuantEnabled();
+    // ARM Q4_K projections take llama.cpp's q4_K x q8_K route at every
+    // shape: the activation rows quantize to Q8_K once and the dots are
+    // integer. Qualified on first-token distributions against llama.cpp's
+    // CPU build and the F32-activation kernels (plan-execution.md, "Native
+    // CPU kernels, round 3").
+    if (builtin.cpu.arch == .aarch64 and kind == .Q4_K and rows > 0 and out_dim > 0 and row_blocks > 0) return q4_q5_kQ8KActivationQuantEnabled();
     return shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks);
 }
 
@@ -46950,18 +46947,79 @@ test "Native quantized BF16 prefill agrees with independently rounded GGUF rows"
     }
 }
 
+test "ARM Q4_K Q8_K activation route error matches llama.cpp's q8_K activation quantization" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x8c51);
+    const random = prng.random();
+    const k = 1024;
+    const n = 512;
+    const blocks = k / 256;
+    for ([_]usize{ 1, 65 }) |m| {
+        const weights = try a.alloc(f32, k * n);
+        defer a.free(weights);
+        for (weights) |*v| v.* = (random.float(f32) * 2 - 1) / 32.0;
+        const raw = try quant_codec.quantizeQ4_KFromF32(a, weights);
+        defer a.free(raw);
+        const tt: gguf_tensor_types.TensorType = .{ .known = .Q4_K };
+        var storage = QuantizedStorage{ .allocator = a, .raw_bytes = raw, .raw_owned = false, .tensor_type = tt, .shape = try a.dupe(i64, &.{ @intCast(n), @intCast(k) }) };
+        defer storage.deinit();
+        try prepareNativeQuantizedStorage(&storage);
+        try quant_codec.dequantizeToFloat32(tt, raw, weights);
+        // Decoder-like activations: mostly small, a few large channels.
+        const input = try a.alloc(f32, m * k);
+        defer a.free(input);
+        for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 97 == 3) @as(f32, 20) else 1);
+        const output = try a.alloc(f32, m * n);
+        defer a.free(output);
+        try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, m, n, blocks));
+        try std.testing.expect(try linearNoBiasQuantizedWithPolicy(.automatic, null, &storage, input, output, m, k, n));
+        // llama.cpp quantize_row_q8_K: d = max / -128 over the signed
+        // extreme, values nearest(x / d) clamped to 127.
+        const q = try a.alloc(f64, m * k);
+        defer a.free(q);
+        for (0..m * k / 256) |b| {
+            const xs = input[b * 256 ..][0..256];
+            var amax: f32 = 0;
+            var signed_max: f32 = 0;
+            for (xs) |x| if (@abs(x) > amax) {
+                amax = @abs(x);
+                signed_max = x;
+            };
+            const iscale: f32 = -128.0 / signed_max;
+            for (xs, 0..) |x, i| q[b * 256 + i] = @as(f64, @min(127.0, @round(iscale * x))) * @as(f64, 1.0 / iscale);
+        }
+        var ours_err: f64 = 0;
+        var llama_err: f64 = 0;
+        var norm: f64 = 0;
+        for (0..m) |r| for (0..n) |c| {
+            var exact: f64 = 0;
+            var llama: f64 = 0;
+            for (0..k) |j| {
+                exact += @as(f64, input[r * k + j]) * weights[c * k + j];
+                llama += q[r * k + j] * weights[c * k + j];
+            }
+            ours_err += (output[r * n + c] - exact) * (output[r * n + c] - exact);
+            llama_err += (llama - exact) * (llama - exact);
+            norm += exact * exact;
+        };
+        const ours_rel = @sqrt(ours_err / norm);
+        const llama_rel = @sqrt(llama_err / norm);
+        std.debug.print("Q4_K q8_K activation error rows={d}: ours={e:.3} llama.cpp={e:.3}\n", .{ m, ours_rel, llama_rel });
+        try std.testing.expect(ours_rel <= 1.25 * llama_rel);
+    }
+}
+
 test "ARM Q4_K decoder activation route matches dequantized SGEMM" {
     if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x41d707);
     const random = prng.random();
-    for ([_][2]usize{ .{ 1024, 512 }, .{ 1024, 2048 }, .{ 1024, 3584 }, .{ 1024, 4096 }, .{ 1024, 6144 }, .{ 2048, 1024 }, .{ 3584, 1024 } }) |shape| {
+    for ([_][2]usize{ .{ 1024, 512 }, .{ 1024, 1024 }, .{ 1024, 2048 }, .{ 1024, 3072 }, .{ 1024, 3584 }, .{ 1024, 4096 }, .{ 1024, 6144 }, .{ 2048, 1024 }, .{ 3072, 1024 }, .{ 3584, 1024 } }) |shape| {
         const k, const n = shape;
         const blocks = k / 256;
         try std.testing.expectEqual(shouldUseQ4_Q5_KQ8KActivationQuant(64, n, blocks), usePreparedKBlockQ8KActivation(.Q5_K, 64, n, blocks));
-        try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, 1680, n, blocks));
-        try std.testing.expect(!usePreparedKBlockQ8KActivation(.Q4_K, 4097, n, blocks));
-        try std.testing.expect(!usePreparedKBlockQ8KActivation(.Q4_K, 63, n, blocks));
+        for ([_]usize{ 1, 2, 7, 63, 1680, 4097 }) |m| try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, m, n, blocks));
         const weights = try a.alloc(f32, k * n);
         defer a.free(weights);
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(k)));
@@ -46973,7 +47031,7 @@ test "ARM Q4_K decoder activation route matches dequantized SGEMM" {
         defer storage.deinit();
         try prepareNativeQuantizedStorage(&storage);
         try quant_codec.dequantizeToFloat32(tt, raw, weights);
-        for ([_]usize{ 1, 65 }) |m| {
+        for ([_]usize{ 1, 3, 65 }) |m| {
             try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, m, n, blocks));
             const input = try a.alloc(f32, m * k);
             defer a.free(input);
@@ -48361,7 +48419,7 @@ test "prepared q4_q5 packed qkv panel16 production dispatch uses packed cache" {
         setQ4Q5PackedQKVPanel16OverrideForBench(false);
         try std.testing.expect(try linearQuantizedTriple(null, &storage_a, &storage_b, &storage_c, input, bias_a, bias_b, bias_c, reference_a, reference_b, reference_c, rows, in_dim, out_dim));
         const reference_stats = nativeQuantDispatchStatsForTest();
-        const reference_uses_q8k = shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks);
+        const reference_uses_q8k = usePreparedKBlockQ8KActivation(known, rows, out_dim, row_blocks);
         try std.testing.expectEqual(@as(u64, if (reference_uses_q8k) 1 else 0), reference_stats.q4_q5_k_q8k_activation_triple);
 
         try prepareQ4Q5QKVPanel16PackedStorageForBench(&storage_a, &storage_b, &storage_c, "k.weight", "v.weight");
@@ -48479,7 +48537,7 @@ fn expectAutoPackedQKVDispatchBucket(
     resetNativeQuantDispatchStatsForTest();
     try std.testing.expect(try linearQuantizedTriple(null, &storage_a, &storage_b, &storage_c, input, null, null, null, reference_a, reference_b, reference_c, rows, in_dim, out_dim));
     const reference_stats = nativeQuantDispatchStatsForTest();
-    if (shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks)) {
+    if (usePreparedKBlockQ8KActivation(known, rows, out_dim, row_blocks)) {
         try std.testing.expectEqual(@as(u64, 1), reference_stats.q4_q5_k_q8k_activation_triple);
     } else {
         try std.testing.expectEqual(@as(u64, 0), reference_stats.q4_q5_k_q8k_activation_triple);
