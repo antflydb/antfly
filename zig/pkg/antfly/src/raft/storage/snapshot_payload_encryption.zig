@@ -621,3 +621,113 @@ test "raft snapshot rewrap authenticates source and retry without rewriting fram
     try std.testing.expectError(error.AuthenticationFailed, rewrap(a, io, source, retry, 72, 4, old, next));
     try std.testing.expectError(error.InvalidSnapshotPayloadHeader, peek(retry, io, 72, 4));
 }
+
+test "raft snapshot rewrap preserves another stage on cancellation and pins retained readers across retry" {
+    const rotation = @import("snapshot_rotation.zig");
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "old", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "new", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const old_path = try tmp.dir.realPathFileAlloc(io, "old", a);
+    defer a.free(old_path);
+    const next_path = try tmp.dir.realPathFileAlloc(io, "new", a);
+    defer a.free(next_path);
+    const snapshots = try std.fs.path.join(a, &.{ std.fs.path.dirname(old_path).?, "snapshots" });
+    defer a.free(snapshots);
+    const old: Config = .{ .owner = "antfly/data-raft/wal/v1/01000000000000000000000000000000/7/3", .keyring_path = old_path };
+    const next: Config = .{ .owner = old.owner, .keyring_path = next_path };
+    const receipt = try store.writeBytes(a, io, snapshots, 72, 4, "committed data", old);
+    const reference: [32]u8 = @splat(7);
+    var target = try store.RetentionTarget.init(a, io, snapshots, reference);
+    defer target.deinit();
+    try target.pinWithKeyring(snapshots, receipt, .automatic, old);
+    var retained = try target.finish(a);
+    defer retained.deinit(a);
+    var reader = try store.openRetainedWithKeyring(a, io, snapshots, reference, receipt.identity, old);
+    defer reader.deinit();
+    const input: rotation.Input = .{ .path = target.path, .owner = old.owner, .keyring = old_path, .replacement = next_path, .index = 72, .term = 4, .max_bytes = 1 << 20 };
+
+    // Substitute a different producer's file between the last write and
+    // publication. Both canceled cleanup and normal admission must leave it.
+    const Fault = struct {
+        threadlocal var dir: std.Io.Dir = undefined;
+        threadlocal var stage: [96]u8 = undefined;
+        threadlocal var len: usize = 0;
+        threadlocal var cancel: bool = false;
+
+        fn sync(userdata: ?*anyopaque, file: File) File.SyncError!void {
+            const base = std.testing.io;
+            try base.vtable.fileSync(userdata, file);
+            if (len != 0) return;
+            var entries = dir.iterate();
+            while (entries.next(base) catch return error.InputOutput) |entry| {
+                if (!std.mem.startsWith(u8, entry.name, "state-72-4.snap.tmp-")) continue;
+                if (entry.name.len > stage.len) return error.InputOutput;
+                len = entry.name.len;
+                @memcpy(stage[0..len], entry.name);
+                dir.rename(stage[0..len], dir, "interrupted", base) catch return error.InputOutput;
+                dir.writeFile(base, .{ .sub_path = stage[0..len], .data = "other attempt" }) catch return error.InputOutput;
+                if (cancel) return error.Canceled;
+                return;
+            }
+        }
+    };
+    Fault.dir = try tmp.dir.openDir(io, "snapshots", .{ .iterate = true });
+    defer Fault.dir.close(io);
+    var vtable = io.vtable.*;
+    vtable.fileSync = Fault.sync;
+    const fault_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const Route = enum { publish, copy, rewrap_retained };
+    for ([_]Route{ .publish, .copy, .rewrap_retained }) |route| {
+        for ([_]bool{ true, false }) |cancel| {
+            Fault.len = 0;
+            Fault.cancel = cancel;
+            const expected: anyerror = if (cancel) error.Canceled else error.SourceFileChanged;
+            switch (route) {
+                .publish => try t.expectError(expected, store.writeBytes(a, fault_io, snapshots, 72, 4, "committed data", old)),
+                .copy => {
+                    var copied = try store.RetentionTarget.init(a, fault_io, snapshots, @splat(8));
+                    defer copied.deinit();
+                    try copied.pinWithKeyring(snapshots, receipt, .copy, old);
+                    try t.expectError(expected, copied.finish(a));
+                    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, copied.path, .{}));
+                },
+                .rewrap_retained => try t.expectError(expected, rotation.run(a, fault_io, input)),
+            }
+            try t.expect(Fault.len != 0);
+            const name = Fault.stage[0..Fault.len];
+            const other = try Fault.dir.readFileAlloc(io, name, a, .limited(64));
+            defer a.free(other);
+            try t.expectEqualStrings("other attempt", other);
+            try Fault.dir.deleteFile(io, name);
+            try Fault.dir.deleteFile(io, "interrupted");
+        }
+    }
+
+    for ([_]bool{ true, false }) |changed| {
+        const json = try rotation.run(a, io, input);
+        defer a.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        try t.expectEqual(changed, parsed.value.object.get("changed").?.bool);
+        try t.expectEqualStrings("b", parsed.value.object.get("key_dependency").?.object.get("key_reference").?.string);
+    }
+    try t.expectEqualDeep(receipt, try store.validateReceipt(a, io, snapshots, 72, 4, old));
+    var current = try store.openRetainedWithKeyring(a, io, snapshots, reference, receipt.identity, next);
+    defer current.deinit();
+    var original = try reader.read(a);
+    defer original.deinit(a);
+    var selected = try current.read(a);
+    defer selected.deinit(a);
+    try t.expectEqual(receipt.digest, original.digest);
+    try t.expectEqual(receipt.digest, selected.digest);
+    try t.expectEqualStrings("a", (try reader.dependency()).?.key_reference);
+    try t.expectEqualStrings("b", (try current.dependency()).?.key_reference);
+}

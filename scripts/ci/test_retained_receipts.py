@@ -66,6 +66,36 @@ class RetainedReceipts(unittest.TestCase):
         )[0]
         self.assertNotIn("FileReceipt", logical)
 
+    def test_raft_writers_keep_private_stages_until_the_installed_file_is_bound(self):
+        storage = (RAFT / "snapshot_payload_store.zig").read_text()
+        rotation = (RAFT / "snapshot_rotation.zig").read_text()
+        for source, method in (
+            (storage, "stageArtifactImpl"),
+            (storage, "publishCopy"),
+            (rotation, "run"),
+        ):
+            with self.subTest(method=method):
+                flow = function_flow(source, method)
+                self.assertIn("snapshot_files.discardStaging(", flow)
+                self.assertNotIn("snapshot_files.discardFile(", flow)
+                operations = [
+                    flow.index("snapshot_files.pinStaging("),
+                    flow.index("candidate.requireCurrent("),
+                    flow.index("Dir.rename"),
+                    flow.index("snapshot_files.rebindStaging("),
+                ]
+                self.assertEqual(operations, sorted(operations))
+        stage = function_flow(storage, "stageArtifactImpl")
+        self.assertIn("verifyTransferFile(alloc,.{.staged=candidate}", stage)
+        rollback = function_flow(storage, "discard")
+        self.assertIn("if(!self.installed)return;", rollback)
+        self.assertIn("self.version)", rollback)
+        delete = function_flow(storage, "deleteVersion")
+        self.assertLess(
+            delete.index("snapshot_files.sameVersion(installed,current)"),
+            delete.index("snapshot_files.discardFile("),
+        )
+
     def test_backup_handles_register_their_actual_envelopes_by_construction(self):
         codec = (ROOT / "antfly-embedded/src/storage/encrypted_backup.zig").read_text()
         header = codec.split("const Header = struct {", 1)[1]
