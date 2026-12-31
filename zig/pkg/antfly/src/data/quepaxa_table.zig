@@ -3327,6 +3327,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
             try self.peer.validateProposalSize(bytes.len);
             const group = read.fence.route.group_id;
+            var proposal_wait = quorum;
+            proposal_wait.write_position = .{ .group = group, .slot = prefix.cut.index +| 1 };
             const index = chosen: {
                 const client = proposal.clientIntent();
                 var gate = self.admitStatement(alloc, read, mutation, target, if (client) |intent| .{ .client = intent } else .proposal) catch |err| {
@@ -3346,7 +3348,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try command.requireLiveExecution(@intCast(@max(1, @divFloor(std.Io.Clock.real.now(self.peer.io).nanoseconds, std.time.ns_per_ms))));
                 var dispatched = false;
                 const result = switch (proposal) {
-                    inline else => |id, kind| quorum.runTracked(StatementProposal.phase(kind), switch (kind) {
+                    inline else => |id, kind| proposal_wait.runTracked(StatementProposal.phase(kind), switch (kind) {
                         .slot => Peer.chooseSlotBoundAtPrefixUntil,
                         .windowed => Peer.chooseWindowedAtPrefixUntil,
                         .identified, .fresh => Peer.chooseAtPrefixUntil,
@@ -3377,12 +3379,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // reproposed to resolve local writer contention.
             if (read.batch_effects) |effects| effects.* = true;
             read.recordChoice(prefix.config.epoch, index);
+            proposal_wait.write_position = .{ .group = group, .slot = index };
             const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer apply_timer.end(.consensus_apply_wait_ns);
             while (true) {
-                quorum.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| switch (err) {
+                proposal_wait.run(.row, Peer.applyThrough, .{ self.peer, index, self.sink, self.max_entries }) catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
-                        _ = quorum.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
+                        _ = proposal_wait.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                         self.peer.io.sleep(.fromMilliseconds(1), .awake) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                         continue;
                     },
