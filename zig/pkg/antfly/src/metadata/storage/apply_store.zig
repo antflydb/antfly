@@ -8452,7 +8452,7 @@ test "initial child root receipt requires enrollment across released Raft provis
         .namespace_id = system_catalog.default_namespace_id,
         .logical_name = "nodes",
         .min_ranges_explicit = true,
-        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1, .desired_replica_count = 1 },
+        .candidate = .{ .table_id = 0, .name = "", .schema_json = logical_schema, .min_ranges = 1 },
     });
     const prepared = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialCreatePrepare, a, prepared_bytes, .{});
     try std.testing.expectEqual(@as(usize, 1), prepared.child_ranges.len);
@@ -8477,9 +8477,20 @@ test "initial child root receipt requires enrollment across released Raft provis
     };
     const digest = try plan.digest(a);
     const begin: fk_generation_publication.InitialCommand = .{ .plan_id = plan.id, .child_table_id = child.table_id, .expected_revision = 0, .action = .begin, .plan = plan };
-    const reserve = try encodeTransitionCommand(a, .{ .apply_fk_initial_create = try std.json.Stringify.valueAlloc(a, begin, .{}) });
+    // A committed stale begin advances the log without reserving a group.
+    // Keep the catalog's placement policy even though only one replica
+    // will supply this historical receipt.
+    const begin_bytes = try std.json.Stringify.valueAlloc(a, begin, .{});
+    try store.preflightFkInitialCreateCommand(group, begin_bytes);
+    const reserve = try encodeTransitionCommand(a, .{ .apply_fk_initial_create = begin_bytes });
+    const proof: fk_generation_publication.InitialPlacementProof = .{
+        .plan_id = plan.id,
+        .plan_digest = digest,
+        .child_table_id = child.table_id,
+        .range_id = range.range_id,
+    };
     const place = try encodeTransitionCommand(a, .{ .upsert_fk_initial_replica_intent = .{
-        .proof = .{ .plan_id = plan.id, .plan_digest = digest, .child_table_id = child.table_id, .range_id = range.range_id },
+        .proof = proof,
         .expected_metadata_version = null,
         .expected_version_fence = 0,
         .expected_target_drain_requested = false,
@@ -8492,6 +8503,8 @@ test "initial child root receipt requires enrollment across released Raft provis
         });
         defer outcome.deinit();
     }
+    const reservation = (try store.initialGroupReservation(group, range.group_id)) orelse return error.MissingInitialGroupReservation;
+    try std.testing.expect(proof.activeMatches(reservation));
     const replica = blk: {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
