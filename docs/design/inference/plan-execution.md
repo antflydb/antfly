@@ -24597,9 +24597,9 @@ llama.cpp 0da2b84, which prefills 32k in 34.7 s where 1.2.0 takes 40.1.
   31,932-token prompts, its 31,932-token prefill against b1, the served rows
   above with it, and E2B and E4B served rows against base (their global
   layers have one and two KV heads; E4B's should gain).
-- The 194-token prompt is still 1.8% behind (4 ms). Its device time is
-  202 ms; the rest is host time around the prefill (7 to 8 ms against
-  llama.cpp's 0.8), not yet attributed.
+- The 194-token prompt was 1.8% behind (4 ms) on host time: see "The host
+  time before a short prompt's first token" below; the A4B served row with
+  that fix is owed (wolfspider).
 - Decode is 4 to 6% behind llama.cpp at every length here (planned step
   GPU-bound, see A4B decode on Metal); not part of this work.
 - The K/V pair item in the PR is stale: the F32 tile is A4B's default since
@@ -24610,3 +24610,54 @@ llama.cpp 0da2b84, which prefills 32k in 34.7 s where 1.2.0 takes 40.1.
   profile's labels are wrong after a runtime is recreated (pipelines keyed
   by pointer); attribution here used `ANTFLY_METAL_TRACE_DISPATCH_REPEAT`
   and command-buffer traces.
+
+### The host time before a short prompt's first token
+
+Timestamps through a served request (a measurement-only patch: the
+server's `ANTFLY_SERVER_GENERATE_TIMING` points in microseconds, a few more
+around the compatibility checks, and uptime stamps on the generation debug
+lines and the command-buffer trace; stinkbug, E2B, 190 tokens) put 6.3 ms
+between the request's arrival and the prefill's first command buffer, and
+1.5 ms after the last one. 4.5 ms of the 6.3 was
+`rejectExplicitBackendIncompatibility`: a request that names its backend
+(`"backend": "metal"`, as the acceptance scripts send) listed the bundle
+again and inspected its GGUF (`model_compatibility.inspectAlloc`, the whole
+metadata with a 262,144-entry vocabulary) on every request, where the
+node's own compatibility check is cached per bundle generation. The listing
+and the artifact signature of the cached check are 0.85 and 0.23 ms.
+
+An explicit backend's summary is now an entry of the same cache, keyed by
+the bundle and the backend and validated by the same artifact signature
+(5095831f24; the test changes a sidecar and sees the entry replaced). Served
+first token, E2B, 190 / 197 tokens, interleaved, medians of eight:
+
+| | before (d0165e479e) | after | llama.cpp |
+| --- | --- | --- | ---: |
+| first token | 44.9, 44.6 | 40.3, 40.5 | 41.3 |
+
+The responses are the same. The host time is the same for every model, so
+A4B's 194-token row should lose the same 4 ms (209.6 to about 205.5 against
+205.8); not yet measured.
+
+### E2B and E4B (stinkbug, served, against llama.cpp 1.2.0)
+
+Base is the eval-stride merge (s1), "grid" adds d0165e479e (s2); two rounds
+each; first token, then decode a token (ms):
+
+| model, prompt | base | grid | llama.cpp |
+| --- | --- | --- | ---: |
+| E2B 190 / 197, first token | 44.3, 44.3 | 44.3, 44.3 | 41.5 |
+| E2B 3,477 / 3,480, first token | 465.5, 465.6 | 466.7, 466.7 | 500.7 |
+| E2B decode after 190 | 6.78, 6.72 | 6.72, 6.75 | 7.22 |
+| E2B decode after 3,477 | 7.33, 7.16 | 7.32, 7.35 | 7.42 |
+| E4B 190 / 197, first token | 117.3, 117.3 | 117.6, 117.7 | 120.6 |
+| E4B 3,477 / 3,480, first token | 1,619.7, 1,619.1 | 1,620.8, 1,620.7 | 1,695.4 |
+| E4B decode after 190 | 11.52, 11.58 | 11.54, 11.57 | 11.77 |
+| E4B decode after 3,477 | 12.10, 12.17 | 12.12, 12.19 | 12.11 |
+
+The responses are the same on both builds. E2B and E4B decode is ahead of
+llama.cpp or level; only A4B's is behind. The grid costs E2B's and E4B's
+3,477-token prefill about 1 ms (0.1 to 0.25%), consistently in both
+rounds; their global layers have one and two KV heads and their sequences
+are short, so the harness's gain does not show there.
+
