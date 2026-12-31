@@ -198,7 +198,7 @@ pub const Client = struct {
             const budget = if (is_write)
                 try ops.WriteBudget.init(remaining, try caller.remainingTimeoutMs())
             else
-                ops.ReadBudget.init(remaining, !attempted and request.operation != null) catch break;
+                ops.ReadBudget.init(remaining, request.operation != null) catch break;
             attempted = true;
             var delivery: http.RequestDeliveryTracker = .{};
             var ms_buffer: [10]u8 = undefined;
@@ -296,11 +296,10 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
                 const budget = try ops.readIngressBudget(request.header(ops.read_remaining_ms_header));
                 try std.testing.expect(budget < self.timeout_ms);
-                if (self.calls == 1) {
-                    try std.testing.expect(budget > ops.read_timeout_ms and self.timeout_ms <= ops.max_receipt_read_ms);
-                    return .{ .status = 504 };
-                }
-                try std.testing.expect(budget <= ops.read_timeout_ms);
+                // A follower rejects the stale hint immediately. The next
+                // owner still needs a catalog check and a read barrier.
+                try std.testing.expect(budget > ops.read_timeout_ms and self.timeout_ms <= ops.max_receipt_read_ms);
+                if (self.calls == 1) return .{ .status = 503 };
                 const Observation = @import("antfly_local_sources").storage_managed_operation.QualifiedObservation;
                 const result: Observation = .{ .observation = .unknown, .applied_index = 77 };
                 const body = try alloc.alloc(u8, Observation.wire_len);

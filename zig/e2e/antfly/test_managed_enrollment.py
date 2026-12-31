@@ -88,18 +88,48 @@ def _managed_write_headers():
     }
 
 
-def _observe_managed_point(post, peers, request):
+def _observe_managed_point(post, peers, request, refusals=None):
+    # Match the coordinator's three-second ReadBudget for this pass. A
+    # stale preferred voter's fast rejection leaves the barrier time intact.
+    deadline = time.monotonic() + 3
     for peer in peers:
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining <= 1:
+            break
+        limit = min(2000, max(1100, remaining - 1000))
+        response_ms = min(remaining, limit)
+        work_ms = response_ms - max(1, min(100, response_ms // 20))
+        if limit == 1100:
+            work_ms = min(1000, work_ms)
         try:
             reply = post(
                 peer + "/internal/v1/managed/point-read-v1",
-                headers=internal_service_headers(),
+                headers={
+                    **internal_service_headers(),
+                    "X-Antfly-Managed-Read-Remaining-Ms": str(work_ms),
+                },
                 json=request,
-                timeout=5,
+                timeout=response_ms / 1000,
             )
-        except (requests.ConnectionError, requests.Timeout):
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if refusals is not None:
+                refusals[type(exc).__name__] += 1
             continue
         if reply.status_code in (503, 504):
+            if refusals is not None:
+                # Preserve only known error classes from the internal handler.
+                reason = reply.text
+                if reason not in {
+                    "NotLeader",
+                    "UnknownGroup",
+                    "ReadUnavailable",
+                    "CatalogRoutingUnavailable",
+                    "CatalogPublicationProofPending",
+                    "DeadlineExceeded",
+                    "Timeout",
+                }:
+                    reason = str(reply.status_code)
+                refusals[reason] += 1
             continue
         reply.raise_for_status()
         magic, state, term, index, outcome, cut = struct.unpack(
@@ -147,13 +177,16 @@ def _try_identified_managed_write(post, peers, request):
         # An observation failure cannot authorize a new submission. Only a
         # successful quorum read can return unknown for this exact identity.
         lookup = {k: request[k] for k in ("lookup", "expected", "grant", "operation")}
+        refusals = Counter()
         observed = wait_until(
-            lambda lookup=lookup: _observe_managed_point(post, peers, lookup),
+            lambda lookup=lookup, refusals=refusals: _observe_managed_point(
+                post, peers, lookup, refusals
+            ),
             timeout_s=15,
             interval_s=0.25,
         )
         assert observed is not None, (
-            "managed write receipt unavailable after submission"
+            f"managed write receipt unavailable after submission {dict(refusals)}"
         )
         (state, term, index, outcome), _ = observed
         if state == 1:
@@ -196,9 +229,31 @@ def test_managed_point_receipt_reconciles_only_the_original_operation(monkeypatc
         assert write.kwargs["headers"]["X-Antfly-Managed-Write-Observe-Ms"] == "5900"
         for read in (first, second):
             assert read.args[0].endswith("/point-read-v1")
+            assert (
+                1000
+                < int(read.kwargs["headers"]["X-Antfly-Managed-Read-Remaining-Ms"])
+                <= 1900
+            )
             assert read.kwargs["json"] == {
                 k: request[k] for k in ("lookup", "expected", "grant", "operation")
             }
+    clock = Mock(side_effect=[0, 0.1, 2.0])
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", clock)
+        post = Mock(
+            side_effect=[
+                Mock(status_code=503, text="NotLeader"),
+                Mock(status_code=504, text="private"),
+            ]
+        )
+        refusals = Counter()
+        assert _observe_managed_point(post, peers, request, refusals) is None
+        assert refusals == {"NotLeader": 1, "504": 1}
+        assert [
+            call.kwargs["headers"]["X-Antfly-Managed-Read-Remaining-Ms"]
+            for call in post.call_args_list
+        ] == ["1805", "950"]
+
     post = Mock(side_effect=[pending, observation(1)])
     assert _try_identified_managed_write(post, peers, request) is None
     assert post.call_count == 2
