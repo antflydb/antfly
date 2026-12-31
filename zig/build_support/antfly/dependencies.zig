@@ -449,12 +449,13 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     run_mutation_domain_tests.addArg("--require-no-skips");
     b.step("sql-mutation-domain-test", "Verify PostgreSQL assignment admission and precise borrowed temporal domains").dependOn(&run_mutation_domain_tests.step);
     const relation_name_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/system_catalog/relation_names.zig"),
+        .root_source_file = b.path("pkg/antfly-embedded/src/relation_names_test_root.zig"),
         .target = target,
         .optimize = optimize,
     }) });
     const run_relation_name_tests = b.addRunArtifact(relation_name_tests);
     relation_name_tests.root_module.addImport("antfly_platform", platform_mod);
+    relation_name_tests.root_module.addImport("antfly-json", json_mod);
     relation_name_tests.root_module.addImport("cypher", cypher_mod);
     b.step("system-catalog-relation-test", "Test namespace ownership and atomic catalog publication plans")
         .dependOn(&run_relation_name_tests.step);
@@ -474,6 +475,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     }) });
+    sequence_tests.root_module.addImport("antfly-json", json_mod);
     const run_sequence_tests = b.addRunArtifact(sequence_tests);
     b.step("system-catalog-sequence-test", "Test sequence arithmetic and bounded retry contracts against PostgreSQL witnesses")
         .dependOn(&run_sequence_tests.step);
@@ -483,6 +485,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     }) });
+    naming_wire_tests.root_module.addImport("antfly-json", json_mod);
     const run_naming_wire_tests = b.addRunArtifact(naming_wire_tests);
     b.step("system-catalog-naming-wire-test", "Test fixed-memory naming capability projection")
         .dependOn(&run_naming_wire_tests.step);
@@ -494,6 +497,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     graph_catalog_mod.addImport("cypher", cypher_mod);
     graph_catalog_mod.addImport("antfly_platform", platform_mod);
+    graph_catalog_mod.addImport("antfly-json", json_mod);
     const graph_catalog_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = graph_catalog_mod, .filters = &.{"graph catalog"} });
     const run_graph_catalog_tests = b.addRunArtifact(graph_catalog_tests);
     b.step("system-catalog-graph-test", "Test immutable graph catalog table bindings")
@@ -501,11 +505,12 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     run_sql_tests.step.dependOn(&run_graph_catalog_tests.step);
     const reconciliation_filters: []const []const u8 = &.{"relation_reconciliation.test."};
     const relation_reconciliation_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/system_catalog/relation_reconciliation.zig"),
+        .root_source_file = b.path("pkg/antfly-embedded/src/relation_reconciliation_test_root.zig"),
         .target = target,
         .optimize = optimize,
     }), .filters = reconciliation_filters });
     relation_reconciliation_tests.root_module.addImport("antfly_platform", platform_mod);
+    relation_reconciliation_tests.root_module.addImport("antfly-json", json_mod);
     relation_reconciliation_tests.root_module.addImport("cypher", cypher_mod);
     // The SQL target always needs the catalog prerequisite, even when a
     // caller selects a single planner test. Scope the standalone selector
@@ -1753,6 +1758,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     });
     sequence_binding_mod.addImport("antfly_schema_openapi", schema_openapi_mod);
     sequence_binding_mod.addImport("antfly_platform", platform_mod);
+    sequence_binding_mod.addImport("antfly-json", json_mod);
     const sequence_binding_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = sequence_binding_mod, .filters = &.{ "column sequence", "dependent retirement" } });
     const run_sequence_binding_tests = b.addRunArtifact(sequence_binding_tests);
     b.step("system-catalog-sequence-binding-test", "Verify canonical typed sequence references and allocation-failure ownership").dependOn(&run_sequence_binding_tests.step);
