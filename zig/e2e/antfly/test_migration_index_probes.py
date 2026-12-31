@@ -690,6 +690,43 @@ def test_voter_uncertain_outcome_is_terminal_and_sanitized(message, category):
     assert str(failure) == f"document capture HTTP 409 SQLSTATE 40003{detail}"
 
 
+def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
+    from datetime import timedelta
+
+    from retained_statement_qualification import _StatementFailure, _log_positions
+
+    response = SimpleNamespace(
+        elapsed=timedelta(milliseconds=753),
+        status_code=409,
+        json=lambda: {
+            "code": "40003",
+            "message": "private",
+            "transaction_status": "idle",
+            "retryable": True,
+        },
+    )
+    log = tmp_path / "log"
+    marker = b"implicit SQL failure stage="
+    log.write_bytes(marker + b"commit phase=active mutation=false err=Stale\n")
+    start = tuple(_log_positions([log]))
+    with log.open("ab") as file:
+        file.write(
+            marker + b"commit phase=deciding mutation=false err=DeadlineExceeded\n"
+        )
+        file.write(
+            marker + b"commit phase=deciding mutation=false err=Private sql=value\n"
+        )
+        file.write(marker + b"Other phase=deciding mutation=false err=Private\n")
+        file.write(marker + b"commit phase=secret mutation=false err=Private\n")
+        file.write(marker + b"commit phase=deciding mutation=false err=Incomplete")
+    failure = _StatementFailure("document", "released", response, start)
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "document released HTTP 409 SQLSTATE 40003 (transaction=idle, elapsed_ms=753)"
+        " (observed=implicit/commit/deciding/false/DeadlineExceeded)"
+    )
+
+
 def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
     from retained_statement_qualification import _StatementFailure, _log_positions
 

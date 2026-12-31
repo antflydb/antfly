@@ -124,8 +124,17 @@ def _unconfirmed_errors(positions):
         rb"cause=([A-Z][A-Za-z0-9_]{0,79}) "
         rb"finish=(none|[A-Z][A-Za-z0-9_]{0,79}) entered=(true|false)\r?\n"
     )
+    implicit = re.compile(
+        rb"(?m)^implicit SQL failure stage=(statement|commit|abort|abort_inspect|abort_rollback) "
+        rb"phase=(active|deciding|done|owned) mutation=(true|false) "
+        rb"err=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
+    )
     observations = set()
     for block in _recent_log_blocks(positions):
+        for stage, phase, mutation, error in implicit.findall(block):
+            observations.add(
+                b"observed=implicit/" + b"/".join((stage, phase, mutation, error))
+            )
         for cause, cleanup in marker.findall(block):
             observations.add(b"statement=" + cause + b" cleanup=" + cleanup)
         for cause, finish, entered in command.findall(block):
@@ -133,6 +142,17 @@ def _unconfirmed_errors(positions):
                 b"cause=" + cause + b" finish=" + finish + b" entered=" + entered
             )
     return ", ".join(value.decode("ascii") for value in sorted(observations)[:3])
+
+
+def _request_detail(response, payload):
+    details = []
+    status = payload.get("transaction_status")
+    if status in ("idle", "in_transaction", "failed"):
+        details.append(f"transaction={status}")
+    elapsed = getattr(response, "elapsed", None)
+    if isinstance(elapsed, timedelta) and elapsed >= timedelta(0):
+        details.append(f"elapsed_ms={elapsed // timedelta(milliseconds=1)}")
+    return details
 
 
 def _cancellation_detail(response, payload, positions):
@@ -160,12 +180,7 @@ def _cancellation_detail(response, payload, positions):
         if message in (text, text + hint):
             details.append(label)
             break
-    status = payload.get("transaction_status")
-    if status in ("idle", "in_transaction", "failed"):
-        details.append(f"transaction={status}")
-    elapsed = getattr(response, "elapsed", None)
-    if isinstance(elapsed, timedelta) and elapsed >= timedelta(0):
-        details.append(f"elapsed_ms={elapsed // timedelta(milliseconds=1)}")
+    details.extend(_request_detail(response, payload))
     # These local Debug markers may also belong to concurrent work. Never
     # disclose raw response text, identifiers, statements or log lines.
     marker = re.compile(
@@ -248,6 +263,8 @@ class _StatementFailure(AssertionError):
                 if message == text or (hint and message == f"{text} {hint}"):
                     detail = f" ({label})"
                     break
+            if context := _request_detail(response, payload):
+                detail += f" ({', '.join(context)})"
             if errors := _unconfirmed_errors(positions):
                 detail += f" ({errors})"
         if code == "40001":
