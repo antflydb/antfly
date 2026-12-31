@@ -5069,6 +5069,13 @@ class HybridProofPolicy(unittest.TestCase):
         dispatch = function_flow(host, "dispatchNextSnapshotCompaction")
         self.assertIn("grp.learnerCompactionLimit(),selected.learner_refresh", dispatch)
         publish = function_flow(host, "publishCompletedSnapshotCompaction")
+        # The worker may discard an unsubmitted image. After submission,
+        # storage borrows the same image until completion or teardown.
+        submitted = publish.split(".success=>|*completed|{", 1)[1]
+        self.assertLess(
+            submitted.index("if(pending.kind==.snapshot)return"),
+            submitted.index("self.clearSnapshotPublish("),
+        )
         self.assertLess(
             publish.index("grp.learnerCompactionLimit()"),
             publish.index("completed.compact_index>limit"),
@@ -5088,6 +5095,10 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(addition, "current"),
         )
         ladder = (ROOT.parents[1] / "scripts/ci/zig-statement-ladder.sh").read_text()
+        self.assertIn(
+            "multi raft pending snapshot keeps its payload through a leader change",
+            ladder,
+        )
         self.assertIn(
             "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion",
             ladder,

@@ -2733,6 +2733,13 @@ pub const MultiRaft = struct {
                 self.metrics.snapshot_compaction_candidates = self.snapshot_candidates.count();
             },
             .success => |*completed| {
+                // Once persistence starts it owns the publication decision and
+                // borrows the checkpoint until completion or explicit teardown.
+                // A later election can revoke the transfer grant, but cannot
+                // revoke that borrow. Only unsubmitted work may be discarded.
+                if (self.pending_persistence.getPtr(completed.group_id)) |pending| {
+                    if (pending.kind == .snapshot) return;
+                }
                 if (self.group_incarnations.get(completed.group_id) != completed.incarnation) {
                     self.metrics.snapshot_compaction_stale_drops += 1;
                     self.clearSnapshotPublish(result);
@@ -2764,11 +2771,6 @@ pub const MultiRaft = struct {
                     return;
                 }
                 const group_storage = self.hooks.group_storage orelse return;
-                // An active snapshot persistence operation borrows this
-                // payload until completion. Never drop its owner early.
-                if (self.pending_persistence.getPtr(completed.group_id)) |pending| {
-                    if (pending.kind == .snapshot) return;
-                }
                 if (self.scheduler.isQuiesced(completed.group_id)) {
                     // A paused or quarantined group must not hold the only
                     // publication slot. Keep just the newest applied target.

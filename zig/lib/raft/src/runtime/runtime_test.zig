@@ -3997,6 +3997,70 @@ test "multi raft asynchronous snapshot publication retries startup, fences compa
     try std.testing.expect(host.snapshot_publish == null);
 }
 
+test "multi raft pending snapshot keeps its payload through a leader change" {
+    const t = std.testing;
+    const id = 68;
+    var store = core.MemoryStorage.init(t.allocator);
+    defer store.deinit();
+    var storage = StorageRecorder{ .alloc = t.allocator, .async_begin = true, .release_compaction = false };
+    defer storage.deinit();
+    try storage.registerStore(id, &store);
+    var apply = ApplyRecorder{ .alloc = t.allocator };
+    var transport = TransportRecorder{ .alloc = t.allocator };
+    var host = runtime.MultiRaft.init(t.allocator, .{
+        .applied_log_retained_entries = 1,
+        .applied_log_compaction_min_interval_entries = 1,
+        .applied_log_compaction_single_node_only = true,
+    }, .{ .group_storage = storage.iface(), .state_machine = apply.iface(), .transport = transport.iface() });
+    defer host.deinit();
+    try host.addGroup(.{
+        .group_id = id,
+        .local_node_id = 1,
+        .raft_config = .{ .id = 1, .group_id = id, .peers = &.{ 1, 2, 3 }, .pre_vote = false, .async_storage_writes = true },
+        .storage = store.storage(),
+    });
+    try host.campaignGroup(id);
+    _ = try drainGroup(&host, id);
+    try host.step(id, .{ .msg_type = .request_vote_response, .from = 2, .to = 1, .term = 1 });
+    _ = try drainGroup(&host, id);
+    const grp = host.group(id).?;
+    try grp.admitSnapshotTransfer(1, grp.status().conf_state);
+    try host.step(id, .{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = 1, .log_index = 1 });
+    _ = try drainGroup(&host, id);
+    try t.expectEqual(1, grp.status().applied_index);
+    try host.propose(id, "applied-before-election");
+    _ = try drainGroup(&host, id);
+    try host.step(id, .{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = 1, .log_index = 2 });
+    _ = try drainGroup(&host, id);
+    const deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (storage.retained_compact_index == null and clock.monotonicNs() < deadline) {
+        _ = try host.drainReady(0);
+        sleepOneMillisecond();
+    }
+    try t.expectEqual(@as(?u64, 1), storage.retained_compact_index);
+    try t.expect(grp.snapshotTransferAdmitted());
+
+    // A newer leader invalidates future transfers while the already
+    // submitted operation still owns the old checkpoint's bytes.
+    try host.step(id, .{ .msg_type = .heartbeat, .from = 3, .to = 1, .term = 2, .commit_index = 2 });
+    try t.expect(!grp.snapshotTransferAdmitted());
+    _ = try host.drainReady(0);
+    try t.expect(host.snapshot_publish != null);
+    try t.expectEqual(0, host.metricsSnapshot().snapshot_compaction_stale_drops);
+    try t.expectEqual(0, apply.published_compactions);
+    try t.expectEqual(1, try store.storage().firstIndex());
+
+    storage.release_compaction = true;
+    _ = try drainGroup(&host, id);
+    try t.expect(host.snapshot_publish == null);
+    try t.expectEqual(0, host.pending_persistence.count());
+    try t.expectEqual(1, apply.published_compactions);
+    try t.expectEqual(2, try store.storage().firstIndex());
+    try t.expectEqual(2, grp.raw_node.raft.log.firstIndex());
+    try t.expectEqual(2, grp.status().hard.current_term);
+    try t.expect(!grp.snapshotTransferAdmitted());
+}
+
 test "multi raft completed incoming snapshot still requires apply admission" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();

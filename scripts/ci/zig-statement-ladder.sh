@@ -437,6 +437,7 @@ if [[ "$stage" == release ]]; then
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     require_tests_passed "$reports/recovery.log" \
         "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion" \
+        "multi raft pending snapshot keeps its payload through a leader change" \
         "leader defers a busy snapshot read without consuming a transfer attempt" \
         "wal replica state async incoming snapshot owns payload and gates installation proof" \
         "multi raft retryable async apply acknowledges only completed groups" \
