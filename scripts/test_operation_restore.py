@@ -499,9 +499,12 @@ def test_withdrawn_cold_read_closes_before_next_sdk_call(
         restore, "_catalog_names", lambda *a: calls.append("inventory") or {"docs"}
     )
     monkeypatch.setattr(worker, "verify_restored_tables", Mock(return_value={}))
-    db.list_tables.side_effect = lambda: (
-        calls.append("inventory") or ([] if calls.count("open") == 1 else ["docs"])
-    )
+
+    def inventory():
+        calls.append("inventory")
+        return [] if calls.count("open") == 1 else ["docs"]
+
+    db.list_tables.side_effect = inventory
     db.import_encrypted_file.side_effect = lambda *a, **kw: calls.append("import")
 
     def withdrawn():
