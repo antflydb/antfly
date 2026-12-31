@@ -4656,11 +4656,20 @@ def reconcile(
             raise ValueError("retirement evidence changed during fleet reconciliation")
         return not checkpoint_sources or current_generations(checkpoint_sources)
 
+    def recheck_destroyed_copies():
+        # A detached copy may have no surviving parent to pin. Its name can
+        # return while the fleet walk, lease or plan checks are in progress.
+        # Check the absent names again at the decision and publication cuts.
+        if mounted is not None and mounted.absences:
+            mounted.check_absences()
+            check_budget()
+
     def check_publication():
         check_budget()
         if not check_generations():
             raise ValueError(cursor_error)
         require_plan()
+        recheck_destroyed_copies()
         remaining_seconds(
             approval_until if approval_until is not None else initial_limit
         )
@@ -4674,6 +4683,7 @@ def reconcile(
             # Preserve a cursor race observed on either side of the callback.
             cursors_current = check_generations() and cursors_current
             require_plan()
+        recheck_destroyed_copies()
         verified_at = verification_time()
         for result in results.values():
             if "recovery_transport" in result and result["status"] != UNVERIFIED:

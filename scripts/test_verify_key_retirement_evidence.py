@@ -12260,9 +12260,11 @@ def mixed_snapshots(snapshot_plan, compute_plan, tmp_path):
             )
         )
 
-    def reconcile():
+    def reconcile(**kwargs):
         publish()
-        return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+        return evidence.reconcile(
+            write(), lambda: now, dependency_manifest=True, **kwargs
+        )
 
     return plan, reports, receipts["copies"], reconcile
 
@@ -12838,15 +12840,8 @@ def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
         assert outcome["mounted_files"]["checked_entries"] == 21
 
 
-@pytest.mark.parametrize(
-    "relative",
-    ["removed.aflite", "replica/removed.aflite", "restored-ebs/removed.aflite"],
-)
-def test_mounted_fleet_rechecks_detached_destruction(
-    mounted_plan, mixed_snapshots, tmp_path, capsys, relative
-):
-    plan, reconcile = mounted_plan
-    _, reports, _, _ = mixed_snapshots
+def _destroyed_detached_copy(mixed_snapshots, tmp_path, capsys, relative):
+    plan, reports, _, _ = mixed_snapshots
     retired = tmp_path / relative
     entry = dict(
         id="detached",
@@ -12870,6 +12865,18 @@ def test_mounted_fleet_rechecks_detached_destruction(
     # The fixture's fleet clock was captured before this new audit.
     audit["started_at"] = audit["completed_at"] = reports["local"]["completed_at"]
     reports["detached"] = audit
+    return retired
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["removed.aflite", "replica/removed.aflite", "restored-ebs/removed.aflite"],
+)
+def test_mounted_fleet_rechecks_detached_destruction(
+    mounted_plan, mixed_snapshots, tmp_path, capsys, relative
+):
+    plan, reconcile = mounted_plan
+    retired = _destroyed_detached_copy(mixed_snapshots, tmp_path, capsys, relative)
     if relative.startswith("restored-ebs/"):
         # Another mount's missing file cannot discharge this obligation.
         result = reconcile()
@@ -12887,6 +12894,49 @@ def test_mounted_fleet_rechecks_detached_destruction(
     assert "dependency_manifest" not in result
     del plan["snapshot_recovery"]["verify_mounted_files"]
     assert reconcile()["status"] == evidence.CLEAR
+
+
+@pytest.mark.parametrize("stage", ["decision", "publication"])
+@pytest.mark.parametrize("during", ["inventories", "plan"])
+def test_destroyed_copy_returning_during_final_evidence_walk_blocks_retirement(
+    mounted_plan, mixed_snapshots, tmp_path, capsys, monkeypatch, stage, during
+):
+    plan, reconcile = mounted_plan
+    retired = _destroyed_detached_copy(
+        mixed_snapshots, tmp_path, capsys, "removed.aflite"
+    )
+    # A complete fleet check sees both inventories in a single pass. The
+    # absent leaf is outside every tree that can pin its parent listing.
+    inventories = {
+        tmp_path / entry["inventory"]
+        for entry in plan["scopes"]
+        if entry["id"] in ("detached", "local")
+    }
+    assert len(inventories) == 2
+    if stage == "publication":
+        checks = []
+        assert reconcile(retain_check=checks.append)["status"] == evidence.CLEAR
+        (finish,) = checks
+    else:
+        finish = reconcile
+    check = evidence.current_generations
+    walked = False
+
+    def reappear(sources):
+        nonlocal walked
+        current = check(sources)
+        paths = {path for path, _ in sources}
+        if inventories <= paths:
+            walked = True
+        if walked and (during == "inventories" or tmp_path / "plan.json" in paths):
+            retired.write_bytes(b"expired")
+            walked = False
+        return current
+
+    monkeypatch.setattr(evidence, "current_generations", reappear)
+    with pytest.raises(ValueError, match="mounted payload claimed destroyed"):
+        finish()
+    assert retired.is_file()
 
 
 @pytest.mark.parametrize(
