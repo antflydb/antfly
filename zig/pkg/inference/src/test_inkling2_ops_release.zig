@@ -408,7 +408,7 @@ test "Inkling 2 ops planned prompts of 35,000 tokens run back to back on one pla
         var offset: u32 = 0;
         while (offset < total) {
             const count: u32 = @min(chunk, total - offset);
-            const part = (try cb.elementView(&.{ .tensor = rows, .first = @as(usize, offset) * hidden, .rows = count, .cols = hidden })) orelse return error.UnsupportedOperation;
+            const part = (try cb.elementView(&.{ .tensor = rows, .first = @as(usize, offset) * hidden, .rows = count, .cols = h.model.text.hidden_size })) orelse return error.UnsupportedOperation;
             defer cb.free(part);
             cb.free(try inkling2.appendPlanned(cb, plan, allocator, &h.model, &seq, .{ .rows = .{ .tensor = part, .count = count } }));
             // As `inkling2_ops_prompt.prefill` does: the last width's
