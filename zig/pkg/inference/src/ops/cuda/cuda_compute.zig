@@ -41,6 +41,7 @@ const gliner_family = @import("families/gliner/compute.zig");
 const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
 test {
     _ = @import("attention_bit_identity.zig");
+    _ = plan_arena;
     _ = @import("compact_rows.zig");
     _ = @import("compact_rows_ops.zig");
     _ = deberta_family;
