@@ -9288,8 +9288,10 @@ pub const HostedProvisionedTableReadSource = struct {
             }
         }
         var response = client.executeRequest(routed_request) catch |err| {
-            if (self.router.observeReadEndpointFailure(request.uri, err) and self.retry_failed_endpoint)
+            if (self.router.observeReadEndpointFailure(request.uri, err) and self.retry_failed_endpoint) {
+                std.log.debug("routed read endpoint disconnected err={s}", .{@errorName(err)});
                 return error.ReadPeerEndpointUnavailable;
+            }
             // Primary prefetch can drain its siblings before retrying an
             // unsent request when the local transport lane is saturated.
             return if (err == error.ConcurrencyUnavailable) err else normalizeDistributedReadTransportError(err);
@@ -9532,13 +9534,37 @@ pub const HostedProvisionedTableReadSource = struct {
                 .remote => |remote| (if (try @import("native_sql_lock_read.zig").isPrivateControl(alloc, key, opts, fence))
                     lookupRemoteWithFence(routed.handoffReceiptExecutor(), alloc, remote.base_uri, group_id, table_name, key, opts, consistency, fence)
                 else
-                    lookupRemote(routed.internalExecutor(), alloc, remote.base_uri, group_id, table_name, key, opts, consistency)) catch |err| switch (err) {
+                    routed.lookupNativeRemote(alloc, remote.base_uri, group_id, table_name, key, opts, consistency)) catch |err| switch (err) {
                     error.AuthoritativeLookupMissing => null,
                     else => return err,
                 },
             };
         }
         return try lookupGroupLocal(&routed, alloc, group_id, table_name, key, opts, consistency);
+    }
+
+    /// A restart can leave an idle connection to the native owner in the
+    /// pool. Only a transport disconnect permits one more observation. Keep
+    /// the pinned route and owner, recompute the remaining deadline and
+    /// sign a fresh request. An HTTP refusal is already an answer.
+    fn lookupNativeRemote(
+        self: *HostedProvisionedTableReadSource,
+        alloc: std.mem.Allocator,
+        uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        key: []const u8,
+        opts: db_mod.types.LookupOptions,
+        consistency: raft_mod.ReadConsistency,
+    ) !?LookupResponse {
+        var attempt = self.*;
+        attempt.retry_failed_endpoint = consistency == .read_index;
+        return lookupRemote(attempt.internalExecutor(), alloc, uri, group_id, table_name, key, opts, consistency) catch |err| {
+            if (err != error.ReadPeerEndpointUnavailable or !attempt.retry_failed_endpoint) return err;
+            try checkLookupOptionsActive(opts);
+            attempt.retry_failed_endpoint = false;
+            return lookupRemote(attempt.internalExecutor(), alloc, uri, group_id, table_name, key, opts, consistency);
+        };
     }
 
     fn documentArtifactManifestGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, doc_key: []const u8, artifact_name: []const u8, consistency: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifest {
@@ -47611,6 +47637,9 @@ test "SQL relation lifetime remote status reads sign exact captured body and rej
         fence: metadata_api.CatalogRouteFence,
         accepted: persistence.Descriptor,
         calls: usize = 0,
+        disconnects: usize = 0,
+        cancel_on_disconnect: ?*std.atomic.Value(bool) = null,
+        refusal: bool = false,
         const secret = "native-status-test-user-preparation-secret";
         const issuer = "native-status-issuer";
         fn sign(_: *anyopaque, allocator: std.mem.Allocator, owner: persistence.Owner, scope: authority.Scope) ![]u8 {
@@ -47645,9 +47674,15 @@ test "SQL relation lifetime remote status reads sign exact captured body and rej
             var changed_body = expected;
             changed_body.body_digest = authority.bodyDigest("a different lookup body");
             try std.testing.expectError(error.Forbidden, authority.verify(allocator, secret, issuer, changed_body, self.accepted, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)), grant.?));
+            if (self.disconnects > 0) {
+                self.disconnects -= 1;
+                if (self.cancel_on_disconnect) |signal| signal.store(true, .release);
+                return error.ConnectionClosed;
+            }
             const headers = try allocator.alloc(http_common.Header, 1);
             errdefer allocator.free(headers);
             headers[0] = .{ .name = try allocator.dupe(u8, metadata_api.catalog_route_fence_ack_header), .value = try allocator.dupe(u8, metadata_api.catalog_route_fence_ack_value) };
+            if (self.refusal) return .{ .status = 503, .headers = headers, .body = try allocator.dupe(u8, "temporarily unavailable") };
             return .{ .status = 200, .headers = headers, .body = try allocator.dupe(u8, "{}") };
         }
     };
@@ -47670,6 +47705,36 @@ test "SQL relation lifetime remote status reads sign exact captured body and rej
     fixture.fence.admission_relation_minter = null;
     try std.testing.expectError(error.SqlTemporaryRelationNotOwned, HostedProvisionedTableReadSource.executeInternalRequest(&hosted, a, request));
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+
+    // A stale pooled connection can outlive a restarted native owner.
+    // Both attempts must still present the same signed owner and route.
+    var router = table_router.CatalogBackedGroupRouter.init(hosted.catalog, 1);
+    hosted.router = router.router();
+    fixture.fence.admission_relation_minter = .{ .ptr = &fixture, .sign_fn = Fixture.sign, .owner = owner };
+    const opts: db_mod.types.LookupOptions = .{ .relational_integrity_catalog = true };
+    fixture.calls = 0;
+    fixture.disconnects = 1;
+    var result = (try hosted.lookupNativeRemote(a, "http://owner", 11, "rows", "", opts, .read_index)) orelse return error.TestExpectedCatalog;
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("{}", result.json);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture.calls = 0;
+    fixture.disconnects = 2;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.lookupNativeRemote(a, "http://owner", 11, "rows", "", opts, .read_index));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture.calls = 0;
+    var signal = std.atomic.Value(bool).init(false);
+    fixture.disconnects = 1;
+    fixture.cancel_on_disconnect = &signal;
+    var canceled = opts;
+    canceled.cancellation = db_mod.types.CancellationToken.fromAtomic(&signal);
+    try std.testing.expectError(error.Cancelled, hosted.lookupNativeRemote(a, "http://owner", 11, "rows", "", canceled, .read_index));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture.cancel_on_disconnect = null;
+    fixture.calls = 0;
+    fixture.refusal = true;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.lookupNativeRemote(a, "http://owner", 11, "rows", "", opts, .read_index));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
 test "SQL relation lifetime snapshot cohorts retain native routes Boot authority owner grants and actual local remote primary cuts" {
