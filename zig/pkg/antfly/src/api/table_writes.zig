@@ -43385,7 +43385,10 @@ fn consumerTests() type {
             // A retained cross-table decision needs the original member
             // even when we replay the acknowledgement from a new gateway.
             executor = .{ .lineage = @splat(7) };
-            try std.testing.expectError(error.UnknownGroup, source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage));
+            // A grouped route's 404 means its capability is unavailable. Do
+            // not downgrade to the single-ACK route or report success.
+            try std.testing.expectError(error.UnsupportedOperation, source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage));
+            try std.testing.expectEqual(@as(usize, 1), executor.requests);
             _ = (try source.source().acknowledgeTransactionCommitWithLineage(alloc, txn_id, 7001, "docs", executor.lineage)) orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(@as(usize, 2), executor.requests);
         }
