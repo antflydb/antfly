@@ -699,6 +699,49 @@ def test_spool_offline_copy_and_rekey(tmp_path):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_plaintext_spool_listener_checks_protection_markers(tmp_path, backend):
+    """Exercise the separately linked listener even without pg_recvlogical."""
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    namespace = subprocess.check_output(
+        [binary, "storage", "provision-pgwire-spool", spool], text=True, timeout=15
+    ).strip()
+    server = PgwireBackupCluster(
+        binary,
+        {
+            "replication_publication": "changes",
+            "replication_spool": {"directory": str(spool), "namespace": namespace},
+        },
+        backend=backend,
+    )
+    try:
+        server.assert_processes_alive()
+        server.data_procs[0].kill()
+        server.data_procs[0].wait(timeout=15)
+
+        # Only missing markers mean plaintext. An interrupted key installation
+        # must block admission even when the configured namespace still matches.
+        lock = spool / "artifact.key.lock"
+        lock.touch(exist_ok=False)
+        offset = server.data_log_paths[0].stat().st_size
+        with pytest.raises(AssertionError):
+            server.restart_crashed_node(metadata=False, index=0, startup_timeout_s=8)
+        assert server.data_procs[0].wait(timeout=5) != 0
+        failure = server.data_log_paths[0].read_bytes()[offset:]
+        assert b"error.ArtifactKeyRequired" in failure, failure
+
+        lock.unlink()
+        server.restart_crashed_node(metadata=False, index=0)
+        server.assert_processes_alive()
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("rekey", [False, True], ids=["rewrap", "rekey"])
 def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
     binary = harness.resolve_binary_path(
