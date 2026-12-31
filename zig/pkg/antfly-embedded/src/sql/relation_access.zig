@@ -1044,6 +1044,7 @@ test "SQL relation access authorizes each alias before projecting live managed f
         sql: []const u8,
         grants: []const u64,
         pruned: bool = false,
+        set_reads_notes: ?bool = null,
         public_star: bool = false,
         storage_order: ?[]const []const u8 = null,
     };
@@ -1083,6 +1084,12 @@ test "SQL relation access authorizes each alias before projecting live managed f
         // Authorization follows the lexical reference even when the outer
         // aggregate and join need only public inputs from the ordered scan.
         .{ .sql = "SELECT sum(c.visits), count(*) FROM (SELECT visits,octet_length(notes)/(visits-3) AS unused FROM reports WHERE visits>=3 ORDER BY visits) q JOIN reports c ON q.visits=c.visits", .grants = &.{ 1, 0 }, .pruned = true },
+        // Both arms require the grant. Only set operations that compare the
+        // hidden column actually need its plaintext from either reader.
+        .{ .sql = "SELECT q.n FROM (SELECT visits AS n,octet_length(notes)/(visits-3) AS unused FROM reports UNION ALL SELECT visits AS other,octet_length(notes)/(visits-3) AS unneeded FROM reports) q", .grants = &.{ 1, 1 }, .set_reads_notes = false },
+        .{ .sql = "SELECT q.n FROM (SELECT visits AS n,octet_length(notes) AS unused FROM reports UNION SELECT visits AS other,octet_length(notes)+1 AS unneeded FROM reports) q", .grants = &.{ 1, 1 }, .set_reads_notes = true },
+        .{ .sql = "SELECT q.n FROM (SELECT visits AS n,octet_length(notes) AS unused FROM reports INTERSECT ALL SELECT visits AS other,octet_length(notes)+1 AS unneeded FROM reports) q", .grants = &.{ 1, 1 }, .set_reads_notes = true },
+        .{ .sql = "SELECT q.n FROM (SELECT visits AS n,octet_length(notes) AS unused FROM reports EXCEPT ALL SELECT visits AS other,octet_length(notes)+1 AS unneeded FROM reports) q", .grants = &.{ 1, 1 }, .set_reads_notes = true },
         // The two consumers of one materialized input retain its private
         // requirement once. Dropping the grant still rejects the whole plan.
         .{ .sql = "WITH cached AS MATERIALIZED (SELECT octet_length(notes) AS n FROM reports WHERE visits=3) SELECT sum(n),count(*) FROM (SELECT n FROM cached UNION ALL SELECT n FROM cached) d", .grants = &.{1} },
@@ -1133,6 +1140,25 @@ test "SQL relation access authorizes each alias before projecting live managed f
             const scan = bound.relation.?.scans[0];
             try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
             try std.testing.expectEqualDeep(@as([]const []const u8, &.{"visits"}), scan.request.fields);
+        }
+        if (case.set_reads_notes) |expected| {
+            try std.testing.expectEqual(2, bound.relation.?.scans.len);
+            // When a hidden value determines membership, the result rows
+            // inherit both aliases even though the output value is public.
+            const protection = bound.projectionProtection();
+            try std.testing.expectEqual(@as(u64, if (expected) 3 else 0), protection.rows);
+            try std.testing.expectEqual(@as(u64, if (expected) 3 else 0), protection.sources());
+            for (bound.relation.?.scans) |scan| {
+                try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+                var reads_visits = false;
+                var reads_notes = false;
+                for (scan.request.fields) |field| {
+                    reads_visits = reads_visits or std.mem.eql(u8, "visits", field);
+                    reads_notes = reads_notes or std.mem.eql(u8, "notes", field);
+                }
+                try std.testing.expect(reads_visits);
+                try std.testing.expectEqual(expected, reads_notes);
+            }
         }
         try @import("execution_prepare.zig").validate(owned, backend, bound);
         var required: u64 = 0;
@@ -1383,6 +1409,16 @@ test "SQL relation access retains managed input provenance across expression and
         .{
             .sql = "SELECT q.n FROM (SELECT visits AS n FROM records UNION ALL SELECT balance AS n FROM records) q",
             .outputs = &.{2},
+        },
+        .{
+            .sql = "SELECT q.n FROM (SELECT visits AS n, balance AS hidden FROM records UNION ALL SELECT visits AS other, balance AS ignored FROM records WHERE private_tag IS NULL) q",
+            .outputs = &.{0},
+            .rows = 2,
+        },
+        .{
+            .sql = "SELECT count(*) FROM (SELECT visits AS n, balance AS hidden FROM records EXCEPT ALL SELECT visits AS other, balance AS other_hidden FROM records) q",
+            .outputs = &.{3},
+            .rows = 3,
         },
         .{
             .sql = "SELECT q.n FROM (SELECT row_number() OVER (ORDER BY balance) AS n FROM records) q",

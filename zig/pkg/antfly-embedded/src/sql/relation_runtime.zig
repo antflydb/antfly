@@ -938,6 +938,10 @@ test "SQL set operations preserve multiplicities precedence and output ordering"
     for ([_]Case{
         .{ .sql = "SELECT 1 AS x UNION ALL SELECT 1 UNION ALL SELECT 2 ORDER BY x DESC", .expected = &.{ 2, 1, 1 } },
         .{ .sql = "SELECT 1 AS x UNION SELECT 1 UNION SELECT 2 ORDER BY x", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT x FROM (SELECT 1 AS x,2 AS unused UNION ALL SELECT 1 AS y,3 AS other) d", .expected = &.{ 1, 1 } },
+        .{ .sql = "SELECT x FROM (SELECT 1 AS x,2 AS hidden UNION SELECT 1 AS y,3 AS other) d", .expected = &.{ 1, 1 } },
+        .{ .sql = "SELECT x FROM (SELECT 1 AS x,2 AS hidden INTERSECT ALL SELECT 1 AS y,3 AS other) d", .expected = &.{} },
+        .{ .sql = "SELECT x FROM (SELECT 1 AS x,2 AS hidden EXCEPT ALL SELECT 1 AS y,3 AS other) d", .expected = &.{1} },
         .{ .sql = "SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 2 ORDER BY x", .expected = &.{ 1, 2 } },
         .{ .sql = "SELECT 1 AS x UNION ALL SELECT 1 EXCEPT ALL SELECT 1", .expected = &.{1} },
         .{ .sql = "SELECT 1 AS x UNION ALL SELECT 1 EXCEPT SELECT 1", .expected = &.{} },
@@ -2870,17 +2874,13 @@ fn Engine(comptime Context: type) type {
                         return null;
                     };
                     const values = try self.setValues(scratch.allocator(), input);
-                    var emit = false;
-                    if (set.kind == .@"union" and set.all) {
-                        emit = true;
-                    } else {
+                    var emit = !set.comparesRows();
+                    if (!emit) {
                         try self.prepareSetCapacity(values, set);
                         if (self.set_external) |state| {
                             try state.add(values, false, 1);
                             continue;
                         }
-                    }
-                    if (!(set.kind == .@"union" and set.all)) {
                         if (set.kind == .@"union" or (set.kind == .except and !set.all)) {
                             const index = (try self.setSlot(values, true)).?;
                             const entry = &self.set_entries.items[index];
@@ -4793,6 +4793,7 @@ test "SQL derived mixed projections fit a bounded working memory budget" {
 test "SQL derived demand prunes unused expressions and preserves shared positional domains" {
     const cases = [_]struct { sql: []const u8, expected: []const i64 }{
         .{ .sql = "SELECT a FROM (SELECT x AS a,1/0 AS unused FROM (VALUES(1),(2)) t(x)) d", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT a FROM (SELECT x AS a,1/(x-1) AS unused FROM (VALUES(1),(2)) t(x) UNION ALL SELECT x AS b,1/(x-3) AS other FROM (VALUES(3),(4)) u(x)) d", .expected = &.{ 1, 2, 3, 4 } },
         .{ .sql = "WITH d AS MATERIALIZED (SELECT x AS a,x+2 AS b FROM (VALUES(1),(2)) t(x)) SELECT a FROM d UNION ALL SELECT b FROM d", .expected = &.{ 1, 2, 3, 4 } },
         .{ .sql = "SELECT a FROM (SELECT x AS a,x+2 AS b FROM (VALUES(1),(2)) t(x) UNION SELECT x AS a,x+3 AS b FROM (VALUES(1),(2)) t(x)) d ORDER BY a", .expected = &.{ 1, 1, 2, 2 } },
     };

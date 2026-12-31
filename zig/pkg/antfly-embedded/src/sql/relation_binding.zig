@@ -129,6 +129,18 @@ fn physicalScope(table: catalog.Table, name: ast.Name, aliased: bool) ?catalog.T
 
 pub const Node = struct {
     pub const ConstantRef = struct { frame: usize, ordinal: usize };
+    pub const Set = struct {
+        kind: ast.SetKind,
+        all: bool,
+        left: *const Node,
+        right: *const Node,
+
+        // INTERSECT ALL and EXCEPT ALL compare entire rows to compute
+        // multiplicity. Only UNION ALL can discard an unused output.
+        pub fn comparesRows(self: Set) bool {
+            return self.kind != .@"union" or !self.all;
+        }
+    };
 
     /// No optimizer callback may use the source below a policy boundary.
     /// Test both fields even while a view is being assembled.
@@ -183,7 +195,7 @@ pub const Node = struct {
             output_needed: ?[]const bool = null,
             constant_refs: []const ConstantRef = &.{},
         },
-        set: struct { kind: ast.SetKind, all: bool, left: *const Node, right: *const Node },
+        set: Set,
         /// Compiler-generated INSERT VALUES arms in input order. Each arm
         /// retains its own captured source dependencies, but execution opens
         /// only one arm iterator at a time after statement capture.
@@ -1046,7 +1058,7 @@ const Builder = struct {
             .apply => |apply| apply.left.private_rows | apply.right.private_rows,
             .recursive => |part| part.seed.private_rows | part.step.private_rows | if (part.all) 0 else privateColumns(columns),
             .unnest => |part| part.source.private_rows | privateColumns(columns),
-            .set => |part| part.left.private_rows | part.right.private_rows | if (part.all and part.kind == .@"union") 0 else privateColumns(columns),
+            .set => |part| part.left.private_rows | part.right.private_rows | if (part.comparesRows()) privateColumns(columns) else 0,
             .values => |arms| blk: {
                 var mask: u64 = 0;
                 for (arms) |arm| mask |= arm.private_rows;
@@ -1686,6 +1698,7 @@ const Builder = struct {
                 }
                 column.internal = try self.internal();
                 column.private_sources |= other.private_sources;
+                column.read_type_guard = column.read_type_guard or other.read_type_guard;
                 column.nullable = column.nullable or other.nullable;
                 column.untyped_null = column.untyped_null and other.untyped_null;
             }
@@ -3282,8 +3295,20 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             try projectScans(builder, query.source, needed);
         },
         .set => |set| {
-            for (set.left.columns) |column| try needed.put(builder.alloc, column.internal, {});
-            for (set.right.columns) |column| try needed.put(builder.alloc, column.internal, {});
+            // The set result has its own names. Map demand by ordinal to
+            // both inputs before pruning either one. Each child still binds
+            // all references for admission and retains its own policy, order
+            // and non-repeatable expressions.
+            if (node.columns.len != set.left.columns.len or node.columns.len != set.right.columns.len)
+                return error.InvalidSqlBackendResponse;
+            const full = set.comparesRows() or node.restrictsPushdown();
+            for (node.columns, set.left.columns, set.right.columns) |output, left, right| {
+                if (!full and !needed.contains(output.internal) and
+                    output.type != .void and !output.read_type_guard and
+                    left.domain_view == null and right.domain_view == null) continue;
+                try needed.put(builder.alloc, left.internal, {});
+                try needed.put(builder.alloc, right.internal, {});
+            }
             try projectScans(builder, set.left, needed);
             try projectScans(builder, set.right, needed);
         },

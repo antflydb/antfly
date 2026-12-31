@@ -545,6 +545,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .{ .root = sql_test_mod, .name = "protected-sql-planner", .filters = &.{
             "SQL relation access",
             "SQL derived demand",
+            "SQL set operations preserve multiplicities",
             "SQL weighted relational operators",
             "SQL managed hash join",
             "SQL managed residual joins",
