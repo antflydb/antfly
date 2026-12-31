@@ -488,6 +488,8 @@ jobs:
             scripts/test_collect_quepaxa_data_inventory.py \
             scripts/test_quepaxa_history.py \
             scripts/test_quepaxa_journals.py \
+            scripts/test_quepaxa_catalog_restart.py \
+            scripts/fixtures/quepaxa_catalog.py \
             scripts/test_compacted_dependencies.py \
             scripts/collect_raft_snapshot_inventory.py \
             scripts/collect_raft_transfer_inventory.py \
@@ -917,6 +919,24 @@ jobs:
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
           antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
           antfly-storage-contract-bin leann-storage-bench -Dlocal-inference=false -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+
+      - name: Verify CLI compilation and catalog checkpoint recovery
+        if: needs.changes.outputs.zig_tests == 'true'
+        working-directory: zig
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/catalog-checkpoint.log"
+          zig build antfly quepaxa-successor-reconciliation-test antfly-metadata-scope-retirement-test \
+            -Dlocal-inference=false -Dcuda=false -Dmetal=false -Doptimize=Debug \
+            -Dcpu=baseline -Dstrip=true -j1 --summary all 2>&1 | tee "$log"
+          PYTHONPATH="$PWD/../scripts" python3 -B - "$log" <<'PY'
+          import sys
+          from recovery.encryption_qualification import CATALOG_RECOVERY_TESTS
+          from recovery.zig_evidence import require_passes
+
+          with open(sys.argv[1], errors="replace") as log:
+              require_passes(log, CATALOG_RECOVERY_TESTS)
+          PY
 
       - name: Check bounded statement activation on Raft and QuePaxa
         if: needs.changes.outputs.zig_tests == 'true'
@@ -2712,6 +2732,7 @@ jobs:
           scripts/test_collect_quepaxa_data_inventory.py
           scripts/test_quepaxa_history.py
           scripts/test_quepaxa_journals.py
+          scripts/test_quepaxa_catalog_restart.py
           scripts/test_compacted_dependencies.py
           scripts/test_collect_raft_snapshot_inventory.py
           scripts/test_raft_transfer_inventory.py

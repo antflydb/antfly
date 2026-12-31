@@ -83,6 +83,18 @@ PROOF_TESTS = {
     "raft": "statement hybrid scale authenticates 4096 placements across a cold checkpoint",
     "quepaxa": "statement hybrid scale authenticates 4096 placements across a cold QuePaxa checkpoint",
 }
+CATALOG_RECOVERY_TESTS = (
+    "file checkpoint preserves metadata snapshot encoding and authenticates the mapped payload",
+    "file checkpoint preserves metadata snapshot cut and witness checks in streaming inspection",
+    "file checkpoint preserves metadata snapshot authority across compacted and rebuilt catalog rewrap",
+    "file checkpoint preserves metadata snapshot through interrupted compacted catalog voter rebuild",
+    "SQL command fence ordinary catalog DDL journals exact topology outcomes across cold replicas and eviction",
+    "SQL scope retirement native admission retains exact outcomes and cancellation across cold standalone Raft and snapshot owners",
+    "SQL scope retirement raced committed definition and topology commands preserve custody without blocking later entries",
+    "SQL scope retirement native drainage fences new commands preserves completion and retains exact cold proof",
+    "SQL scope retirement physical children borrow exact root custody without independent catalog publication",
+)
+
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
@@ -103,10 +115,7 @@ STORAGE_TESTS = (
     "SQL relation boot proof binds actual process action reporter root and clean proof",
     "SQL relation lifetime native restore acceptance binds actual image position attempt and current initialized Boot",
     "QuePaxa voter WAL publication pins protected enrollment and the verified snapshot until selection",
-    "file checkpoint preserves metadata snapshot encoding and authenticates the mapped payload",
-    "file checkpoint preserves metadata snapshot cut and witness checks in streaming inspection",
-    "file checkpoint preserves metadata snapshot authority across compacted and rebuilt catalog rewrap",
-    "file checkpoint preserves metadata snapshot through interrupted compacted catalog voter rebuild",
+    *CATALOG_RECOVERY_TESTS,
     "QuePaxa data voter resumes selected snapshot after interrupted native install",
     "QuePaxa data voter resumes selected snapshot after interrupted protected staging",
     "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen",

@@ -151,9 +151,14 @@ RAFT_CATALOG_CASE = (
 QUEPAXA_CATALOG_CASE = (
     "test_backup_restore.py::test_encrypted_quepaxa_rolling_catalog_rotation"
 )
+COMPACTED_CATALOG_FOCUS = "quepaxa-compacted-catalog-rotation"
+COMPACTED_CATALOG_TEST = "test_encrypted_quepaxa_compacted_catalog_rotation"
+COMPACTED_CATALOG_CASE = f"test_backup_restore.py::{COMPACTED_CATALOG_TEST}"
+CATALOG_SNAPSHOTS = "quepaxa_catalog_snapshots"
 CATALOG_CASES = {
     RAFT_CATALOG_CASE: "raft_catalog_rotation",
     QUEPAXA_CATALOG_CASE: "quepaxa_catalog_rotation",
+    COMPACTED_CATALOG_CASE: "quepaxa_compacted_catalog_rotation",
 }
 DISCONNECT_CASES = {
     f"test_backup_restore.py::test_encrypted_commit_disconnect_cold_receipt[{backend}]": backend
@@ -398,6 +403,7 @@ VOLUME_FOCUSES = (
     MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
+    COMPACTED_CATALOG_FOCUS,
     migration.FOCUS,
     migration.TAKEOVER_FOCUS,
     STATEMENT_FOCUS,
@@ -956,6 +962,9 @@ FOCUSED = {
             PENDING_TEST: ("hot_standby",),
         }
     },
+    COMPACTED_CATALOG_FOCUS: {
+        "test_backup_restore": {COMPACTED_CATALOG_TEST: (None,)},
+    },
     REPLICA_FOCUS: {
         "test_index_source_proof": {
             "test_encrypted_index_source_reproof_after_restart": (
@@ -1021,6 +1030,7 @@ FOCUSED = {
             **SESSION_CASES,
             "test_encrypted_raft_rolling_catalog_rotation": (None,),
             "test_encrypted_quepaxa_rolling_catalog_rotation": (None,),
+            COMPACTED_CATALOG_TEST: (None,),
             "test_encrypted_commit_disconnect_cold_receipt": ("raft", "quepaxa"),
             "test_quepaxa_encrypted_frozen_replacement": ("full-history", "checkpoint"),
             quepaxa_qualification.TEST: quepaxa_qualification.MODES,
@@ -2603,6 +2613,7 @@ CASE_MEASUREMENTS = {
     *VOLUME_MARKERS,
     *DERIVED_MARKERS,
     *CATALOG_CASES.values(),
+    CATALOG_SNAPSHOTS,
     *CUTOVER_METRICS,
     "commit_disconnect",
     "local_managed_rotation",
@@ -2628,6 +2639,69 @@ def index_case_evidence(report):
                 entries.add(prop)
                 break
     return pending
+
+
+def validate_catalog_snapshots(report):
+    """Bind each encrypted generation and its cold receipt to the same restart."""
+    steps = report.get(CATALOG_CASES[COMPACTED_CATALOG_CASE])
+    snapshots = report.get(CATALOG_SNAPSHOTS)
+    if not all(
+        isinstance(rows, list) and len(rows) == 3 for rows in (steps, snapshots)
+    ):
+        raise ValueError("incomplete QuePaxa catalog snapshot rotation")
+    digests = {
+        "selector_sha256",
+        "source_sha256",
+        "package_sha256",
+        "receipt_sha256",
+        "cold_receipt_sha256",
+    }
+    nodes = set()
+    generations = set()
+    selectors = set()
+    receipts = set()
+    packages = set()
+    previous = 0
+    for step, snapshot in zip(steps, snapshots, strict=True):
+        if (
+            not isinstance(step, dict)
+            or step.keys() != {"voter", "applied_through"}
+            or not isinstance(snapshot, dict)
+            or snapshot.keys()
+            != {"voter", "generation_id", "snapshot_index", "cut_index", *digests}
+            or any(
+                type(n) is not int
+                for n in (
+                    step["voter"],
+                    step["applied_through"],
+                    snapshot["voter"],
+                    snapshot["snapshot_index"],
+                    snapshot["cut_index"],
+                )
+            )
+            or step["voter"] != snapshot["voter"]
+            or not previous < step["applied_through"] < 2**64
+            or not 0 < snapshot["snapshot_index"] <= snapshot["cut_index"] < 2**64
+            or snapshot["snapshot_index"] > step["applied_through"]
+            or not isinstance(snapshot["generation_id"], str)
+            or not re.fullmatch(r"[0-9a-f]{32}", snapshot["generation_id"])
+            or not all(valid_nonempty_pin(snapshot[field]) for field in digests)
+            or snapshot["receipt_sha256"] != snapshot["cold_receipt_sha256"]
+        ):
+            raise ValueError("invalid QuePaxa catalog snapshot rotation receipt")
+        nodes.add(step["voter"])
+        generations.add(snapshot["generation_id"])
+        selectors.add(snapshot["selector_sha256"])
+        receipts.add(snapshot["receipt_sha256"])
+        packages.update((snapshot["source_sha256"], snapshot["package_sha256"]))
+        previous = step["applied_through"]
+    # These voters publish independent local, randomly encrypted checkpoints.
+    if (
+        nodes != {1, 2, 3}
+        or len(packages) != 6
+        or any(len(values) != 3 for values in (generations, selectors, receipts))
+    ):
+        raise ValueError("repeated QuePaxa catalog snapshot rotation identity")
 
 
 def verify_results(path, matrix, *, require_volume=False, selection=None):
@@ -2926,6 +3000,16 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings[expected_key] = [
                 {"voter": node, "applied_through": cut} for node, cut in steps
             ]
+        snapshots = case.findall(f"./properties/property[@name='{CATALOG_SNAPSHOTS}']")
+        if name == COMPACTED_CATALOG_CASE or snapshots:
+            if name != COMPACTED_CATALOG_CASE or len(snapshots) != 1:
+                raise ValueError(
+                    "missing or misplaced QuePaxa catalog snapshot evidence"
+                )
+            timings[CATALOG_SNAPSHOTS] = json.loads(
+                snapshots[0].get("value", ""), object_pairs_hook=unique_fields
+            )
+            validate_catalog_snapshots(timings)
         if name in DISCONNECT_CASES or receipts:
             backend = DISCONNECT_CASES.get(name)
             valid = {
@@ -3264,6 +3348,7 @@ def qualify_focused(
         RECLAIM_FOCUS,
         DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
+        COMPACTED_CATALOG_FOCUS,
         migration.FOCUS,
         migration.TAKEOVER_FOCUS,
         STATEMENT_FOCUS,

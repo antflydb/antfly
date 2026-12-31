@@ -321,6 +321,15 @@ def _enrollment(report, pins):
     rolling.validate_enrollments(report["quepaxa_enrollment"])
 
 
+def _catalog_rotation(report, pins):
+    cases = {local.COMPACTED_CATALOG_CASE}
+    require_matrix(
+        report, f"local-loopback/{local.COMPACTED_CATALOG_FOCUS}", pins, cases
+    )
+    _require_volumes(report, cases)
+    local.validate_catalog_snapshots(report)
+
+
 # Run and replay share the same ordered checks. Validate each scope before
 # admitting the next drill. No receipt can replace a missing or partial scope.
 _DRILLS = (
@@ -329,6 +338,7 @@ _DRILLS = (
     ("rolling_enrollment", rolling.FOCUS, _enrollment),
     ("remote_reads", local.REMOTE_DOCUMENT_FOCUS, _remote_reads),
     ("standby_promotion", local.STANDBY_FOCUS, _standby_promotion),
+    ("catalog_rotation", local.COMPACTED_CATALOG_FOCUS, _catalog_rotation),
 )
 _SCOPE = "local-loopback/encryption-release"
 

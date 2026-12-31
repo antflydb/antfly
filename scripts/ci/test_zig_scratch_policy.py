@@ -6830,6 +6830,26 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             {},
         )
 
+    def test_ci_checks_cli_and_selected_catalog_recovery(self):
+        workflow = (ROOT.parents[1] / ".github/workflows/zig-tests.yml").read_text()
+        job = workflow.split(
+            "name: Verify CLI compilation and catalog checkpoint recovery", 1
+        )[1].split("\n      - name:", 1)[0]
+        for part in (
+            "zig build antfly quepaxa-successor-reconciliation-test antfly-metadata-scope-retirement-test",
+            "-Dlocal-inference=false",
+            "-Dstrip=true",
+            "-j1",
+            "--summary all",
+            "from recovery.encryption_qualification import CATALOG_RECOVERY_TESTS",
+            "require_passes(log, CATALOG_RECOVERY_TESTS)",
+        ):
+            self.assertIn(part, job)
+        self.assertIn("scripts/fixtures/quepaxa_catalog.py", workflow)
+        self.assertGreaterEqual(
+            workflow.count("scripts/test_quepaxa_catalog_restart.py"), 2
+        )
+
     def test_ci_reconciles_both_bounded_statement_proof_profiles(self):
         workflow = (ROOT.parents[1] / ".github/workflows/zig-tests.yml").read_text()
         job = workflow.split("name: Check bounded statement activation", 1)[1].split(
@@ -8974,6 +8994,14 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         for name in ("copyHotStandbyCheckpoint", "importHotStandbyCheckpoint"):
             self.assertIn("self.importCheckpointRows(", function_flow(store, name))
         self.assertIn("log.applyOne(", function_flow(rebuild, "applyThrough"))
+        self.assertLess(
+            replay.index("catchUpSurvivor("), replay.index("settleOfflinePair(")
+        )
+        catch_up = function_flow(rebuild, "catchUpSurvivor")
+        self.assertLess(
+            catch_up.index(".catch_up=recipient"), catch_up.index("operation.open(")
+        )
+        self.assertIn("recipient.profile.voter_generation,plan.prior", stage)
         self.assertLess(
             replay.index("applyThrough(rebuilt,anchor)"),
             replay.index("operation.finish(io,rebuilt,anchor)"),

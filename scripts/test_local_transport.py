@@ -693,6 +693,26 @@ def takeover_evidence(name):
     )
 
 
+def catalog_snapshot_evidence():
+    def digest(voter, role):
+        return hashlib.sha256(f"catalog-{voter}-{role}".encode()).hexdigest()
+
+    return [
+        dict(
+            voter=voter,
+            snapshot_index=index,
+            cut_index=index + 1,
+            generation_id=digest(voter, "generation")[:32],
+            selector_sha256=digest(voter, "selector"),
+            source_sha256=digest(voter, "old"),
+            package_sha256=digest(voter, "new"),
+            receipt_sha256=digest(voter, "receipt"),
+            cold_receipt_sha256=digest(voter, "receipt"),
+        )
+        for voter, index in ((3, 12), (1, 22), (2, 36))
+    ]
+
+
 def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
@@ -833,6 +853,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name=local.CATALOG_CASES[name],
                 value="[[3,15],[1,26],[2,48]]",
+            )
+        if name == local.COMPACTED_CATALOG_CASE:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name=local.CATALOG_SNAPSHOTS,
+                value=json.dumps(catalog_snapshot_evidence()),
             )
         if name in local.DISCONNECT_CASES:
             ET.SubElement(
@@ -1359,7 +1386,7 @@ def test_replica_inventory_matches_pytest_collection():
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 82
+    assert len(cases) == 83
     assert cases == sorted(local.expected_cases(matrix))
     backup = "test_backup_restore.py::"
     assert {
@@ -1371,6 +1398,7 @@ def test_replica_inventory_matches_pytest_collection():
         backup + "test_quepaxa_encrypted_frozen_replacement[checkpoint]",
         backup + "test_quepaxa_compacted_consensus_key_retirement[local]",
         backup + "test_quepaxa_compacted_consensus_key_retirement[installed]",
+        local.COMPACTED_CATALOG_CASE,
     } <= set(cases)
     assert {
         backup + f"test_encrypted_replica_handoff[{kind}-{backend}]"
@@ -1948,6 +1976,71 @@ def test_released_roll_inventory_matches_pytest_collection(monkeypatch):
     assert cases == sorted(local.expected_cases(matrix))
     monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
     assert collected_ids(selector) == [name for name in cases if "[restarted-" in name]
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        (None, None),
+        ("changed", "Python source for _ffi.py"),
+        ("preloaded", "preloaded embedded binding"),
+        ("resolution", "pinned v0.3.12 Python binding"),
+        ("different-library", "loaded a different embedded library"),
+    ],
+)
+def test_released_embedded_fixture_writer_imports_only_pinned_sources(
+    tmp_path, monkeypatch, fault, reason
+):
+    from unittest.mock import patch
+
+    monkeypatch.syspath_prepend(str(local.EMBEDDED / "data"))
+    import write_plaintext_v0312 as writer
+
+    # An exported tree is sufficient. No release checkout, native loader or
+    # archive regeneration is needed to exercise the provenance checks.
+    source = tmp_path / "src"
+    package = source / "antfly_embedded"
+    package.mkdir(parents=True)
+    library = tmp_path / "library"
+    library.touch()
+    loaded = (
+        "__file__" if fault == "different-library" else "os.environ['ANTFLY_LIBRARY']"
+    )
+    files = {
+        "__init__.py": b"from . import _ffi\ndef validate_abi(): pass\n",
+        "_ffi.py": (
+            "import os\nfrom types import SimpleNamespace\n"
+            f"def get_lib(): return SimpleNamespace(_name={loaded})\n"
+        ).encode(),
+    }
+    monkeypatch.setattr(
+        writer,
+        "BINDING_SHA256",
+        {n: hashlib.sha256(b).hexdigest() for n, b in files.items()},
+    )
+    for name, data in files.items():
+        (package / name).write_bytes(data)
+    (package / "_ffi.so").write_bytes(b"local extension")
+    if fault == "changed":
+        (package / "_ffi.py").write_text("raise RuntimeError('unpinned import')")
+    monkeypatch.setenv("ANTFLY_LIBRARY", "ambient")
+    with patch.dict(sys.modules):
+        for name in tuple(sys.modules):
+            if name == "antfly_embedded" or name.startswith("antfly_embedded."):
+                del sys.modules[name]
+        if fault == "preloaded":
+            sys.modules["antfly_embedded._ffi"] = object()
+        if fault == "resolution":
+            monkeypatch.setattr(writer.importlib.util, "find_spec", lambda _: None)
+        if reason:
+            with pytest.raises(ValueError, match=reason):
+                writer.load_released_binding(source, library, tmp_path)
+            return
+        af = writer.load_released_binding(source, library, tmp_path)
+        staged = tmp_path / "binding/antfly_embedded"
+        assert Path(af.__file__) == staged / "__init__.py"
+        assert Path(af._ffi.__file__) == staged / "_ffi.py"
+        assert not (staged / "_ffi.so").exists()
 
 
 def test_released_embedded_inventory_matches_pytest_collection(monkeypatch):
@@ -2923,7 +3016,8 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 29, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 82, {"antfly"}),
+        ("encrypted-replica-recovery", 83, {"antfly"}),
+        (local.COMPACTED_CATALOG_FOCUS, 1, {"antfly"}),
         ("encrypted-statement-recovery", 4, {"antfly"}),
         ("encrypted-statement-pages", 2, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
@@ -3085,6 +3179,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.STANDBY_FOCUS,
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
+            local.COMPACTED_CATALOG_FOCUS,
             local.migration.TAKEOVER_FOCUS,
             local.STATEMENT_FOCUS,
             local.SECONDARY_FOCUS,
@@ -3105,6 +3200,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.ROTATION_FOCUS,
                 local.DATA_ACCOUNT_FOCUS,
                 local.REPLICA_FOCUS,
+                local.COMPACTED_CATALOG_FOCUS,
                 local.migration.TAKEOVER_FOCUS,
                 local.STATEMENT_FOCUS,
                 local.PAGE_FOCUS,
@@ -3380,6 +3476,10 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert "quepaxa_compaction_recovery" not in report
         assert "maintenance_job_recovery" not in report
         assert "mixed_index_recovery" not in report
+    if focus in (local.REPLICA_FOCUS, local.COMPACTED_CATALOG_FOCUS):
+        assert report[local.CATALOG_SNAPSHOTS] == catalog_snapshot_evidence()
+    else:
+        assert local.CATALOG_SNAPSHOTS not in report
     if focus in (local.REPLICA_FOCUS, local.SESSION_FOCUS):
         assert report["raft_session_expiry"] == expiry_metrics("raft")
         assert report["quepaxa_session_expiry"] == expiry_metrics("quepaxa")
@@ -5591,6 +5691,66 @@ def test_replica_report_requires_distinct_rolling_voters_and_advancing_cuts(
         local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "misplaced",
+        "duplicate",
+        "order",
+        "wrong-cold",
+        "no-rewrap",
+        "reused",
+        "selector",
+        "late",
+        "zero",
+        "unknown",
+        "bool",
+        "duplicate-field",
+    ],
+)
+def test_catalog_snapshot_recovery_requires_distinct_verified_cuts(tmp_path, fault):
+    path = tmp_path / "catalog.xml"
+    matrix = local.FOCUSED[local.COMPACTED_CATALOG_FOCUS]
+    assert local.expected_cases(matrix) == {local.COMPACTED_CATALOG_CASE}
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    _, report = local.verify_results(path, matrix)
+    assert report[local.CATALOG_SNAPSHOTS] == catalog_snapshot_evidence()
+    prop = suite.find(f".//property[@name='{local.CATALOG_SNAPSHOTS}']")
+    values = json.loads(prop.get("value"))
+    if fault == "missing":
+        prop.set("name", "unused")
+    elif fault == "misplaced":
+        ET.SubElement(suite, "property", **prop.attrib)
+    elif fault == "duplicate":
+        ET.SubElement(suite.find("testcase/properties"), "property", **prop.attrib)
+    elif fault == "order":
+        values.reverse()
+    elif fault == "wrong-cold":
+        values[0]["cold_receipt_sha256"] = values[1]["receipt_sha256"]
+    elif fault == "no-rewrap":
+        values[0]["package_sha256"] = values[0]["source_sha256"]
+    elif fault == "reused":
+        values[0]["generation_id"] = values[2]["generation_id"]
+    elif fault == "selector":
+        values[2]["selector_sha256"] = values[1]["selector_sha256"]
+    elif fault == "late":
+        values[0].update(snapshot_index=16, cut_index=17)
+    elif fault == "zero":
+        values[1]["cut_index"] = 0
+    elif fault == "unknown":
+        values[1]["path"] = "unapproved"
+    elif fault == "bool":
+        values[1]["voter"] = True
+    raw = json.dumps(values)
+    if fault == "duplicate-field":
+        raw = raw.replace('{"voter":', '{"voter": 3, "voter":', 1)
+    prop.set("value", raw)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError):
+        local.verify_results(path, matrix)
+
+
 @pytest.mark.parametrize("route", local.TENANT_STORAGE_ROUTES)
 @pytest.mark.parametrize(
     "fault",
@@ -6401,6 +6561,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
+    assert len(_engine_results()) == 172
 
 
 @pytest.mark.parametrize(
@@ -6670,6 +6831,10 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "missing-cypher-grant",
         "missing-standby-case",
         "missing-remount",
+        "catalog-binary",
+        "selected-catalog",
+        "catalog-volume",
+        "catalog-receipt",
     ],
 )
 def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fault):
@@ -6684,13 +6849,12 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
     takeover = report["controller_takeover"]
     remote = report["remote_reads"]
     standby = report["standby_promotion"]
+    assert report["passed"] == list(local.migration.NODES) + takeover["passed"] + list(
+        gate.rolling.CASES
+    ) + remote["passed"] + standby["passed"] + [local.COMPACTED_CATALOG_CASE]
     assert (
-        report["passed"]
-        == list(local.migration.NODES)
-        + takeover["passed"]
-        + list(gate.rolling.CASES)
-        + remote["passed"]
-        + standby["passed"]
+        report["catalog_rotation"][local.CATALOG_SNAPSHOTS]
+        == catalog_snapshot_evidence()
     )
     assert takeover["replica_takeovers"] == {
         node: takeover_evidence(node) for node in local.migration.TAKEOVER_NODES
@@ -6812,6 +6976,7 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             local.REMOTE_DOCUMENT_FOCUS: "remote",
             local.STANDBY_FOCUS: "standby",
             local.migration.TAKEOVER_FOCUS: "takeover",
+            local.COMPACTED_CATALOG_FOCUS: "catalog",
         }[focus]
         matrix = local.FOCUSED[focus]
         path = tmp_path / (focus + ".xml")
@@ -6830,6 +6995,14 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         if fault == "selected-" + suite:
             package["selection"] = {"requested": passed}
 
+        if suite == "catalog":
+            package["volume_recovery"] = {
+                **local.volume_environment(),
+                "verified_cases": len(passed) - int(fault == "catalog-volume"),
+            }
+            if fault == "catalog-receipt":
+                package[local.CATALOG_SNAPSHOTS].pop()
+            return package
         if suite == "takeover":
             records = package["replica_takeovers"]
             first, last = passed[0], passed[-1]

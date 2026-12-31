@@ -143,9 +143,13 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.quepaxa_journals import (
         SELECTOR_NAME as QUEPAXA_SELECTOR,
         live_generation_checkpoint,
+        resolve_catalog_generation,
         stopped_generation_checkpoint,
     )
     from recovery.quepaxa import (
+        CATALOG_APP,
+        CATALOG_GROUP,
+        catalog_targets as _catalog_targets,
         Shard as QuePaxaShard,
         data_directories as quepaxa_data_directories,
         applied_checkpoint,
@@ -15663,6 +15667,14 @@ def test_encrypted_quepaxa_rolling_catalog_rotation(monkeypatch, request):
     _rolling_catalog_rotation(monkeypatch, request, "quepaxa")
 
 
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1", reason="enable QuePaxa qualification"
+)
+def test_encrypted_quepaxa_compacted_catalog_rotation(monkeypatch, request):
+    _rolling_catalog_rotation(monkeypatch, request, "quepaxa", compacted=True)
+
+
 def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
     """Confirm the same log position through each available local state machine."""
     from recovery import operation_control
@@ -15918,7 +15930,7 @@ def test_cold_catalog_jobs_require_exact_issuer_state(monkeypatch, change):
         _check_catalog_jobs(endpoint, issued, foreign)
 
 
-def _rolling_catalog_rotation(monkeypatch, request, backend):
+def _rolling_catalog_rotation(monkeypatch, request, backend, *, compacted=False):
     """Keep a writable majority while replacing catalog, issuer and account keys."""
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
@@ -15937,6 +15949,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
 
     raft = backend == "raft"
+    assert not (raft and compacted)
     with encrypted_image(f"{backend}-rolling-catalog") as work:
         roles = ("METADATA", "AUTH") if raft else ("WAL", "METADATA", "AUTH")
         auth_setting = "ANTFLY_AUTH_DIRECTORY_KEYRING"
@@ -15961,7 +15974,12 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
             )
         else:
             rings = _quepaxa_session_keys(monkeypatch, work)
-            cluster = CatalogCluster(binary, backend=backend, root_parent=work)
+            cluster = CatalogCluster(
+                binary,
+                backend=backend,
+                root_parent=work,
+                catalog_compact_after_entries=1 if compacted else None,
+            )
         try:
             assert cluster.metadata_auth_enabled
             # Every restart must recover the administrator from disk.
@@ -16036,6 +16054,20 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     endpoint, jobs[index], jobs[(index + 1) % 3], cluster=cluster
                 )
 
+            if compacted:
+                roots = [cluster.root / f"metadata-{n}-replicas" for n in range(1, 4)]
+                assert wait_until(
+                    lambda: all(
+                        (root / QUEPAXA_SELECTOR).is_file()
+                        and not (root / "wal").exists()
+                        for root in roots
+                    ),
+                    timeout_s=45,
+                ), "catalog voters did not publish checkpoints"
+                # Recovered peers must retain the exact approved journal for
+                # the subsequent cold audit, even as the quorum keeps writing.
+                cluster.catalog_compact_after_entries = None
+
             cut = wait_until(position, timeout_s=30) if raft else 1
             prior_prefix = None
             prior_after = None
@@ -16044,6 +16076,8 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
             identities = set()
             accounts = {}
             envelopes = {}
+            snapshots = {}
+            catalog_receipts = {}
             steps = []
             for amount, index in enumerate(order, 1):
                 if raft:
@@ -16077,7 +16111,12 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 for mount in (root, auth_root):
                     found, required, _, _ = directory_envelope_members(mount)
                     assert not [p.relative_to(mount) for p in required - found]
-                command, plan = _metadata_rotation_plan(*inputs, auth_root=auth_root)
+                command, plan = _metadata_rotation_plan(
+                    *inputs,
+                    auth_root=auth_root,
+                    env=cluster.process_env,
+                    catalog_receipts=catalog_receipts,
+                )
                 auth = AuthMount.capture(auth_root, auth_root.stat(), "auth")
                 assert plan["auth"] == auth.document()
                 stores = (
@@ -16088,6 +16127,12 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         for t in catalog_targets(node, incarnation.encode().hex())
                     }
                 )
+                if compacted:
+                    assert plan.get("compactions")
+                if "compactions" in plan:
+                    ((name, snapshot),) = plan["compactions"].items()
+                    stores["wal"] = stores["wal"]._replace(path=name)
+                    snapshots[root / name / "directory.key"] = snapshot
                 add_catalog_jobs(stores)
                 stores["auth"] = auth.target()
                 assert plan["stores"].keys() == stores.keys()
@@ -16097,7 +16142,9 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
 
                 def step(*args):
                     return json.loads(
-                        subprocess.check_output([*command, *args], timeout=90)
+                        subprocess.check_output(
+                            [*command, *args], timeout=90, env=cluster.process_env
+                        )
                     )
 
                 assert step()["pending"] == list(stores)
@@ -16153,6 +16200,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 completed = step("--advance")
                 assert completed["pending"] == [] and step("--advance") == completed
                 assert completed["auth"] == plan["auth"]
+                assert completed.get("compactions") == plan.get("compactions")
                 assert completed["stores"].keys() == stores.keys()
                 accounts[node] = (root, auth, completed["stores"]["auth"], records)
                 for label, target in stores.items():
@@ -16217,6 +16265,8 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 )
                 steps.append([node, cut])
             assert len(identities) == len(envelopes) == 12
+            if compacted:
+                assert len(snapshots) == 3
             auth_ring.rename(work / "withdrawn-AUTH.json")
             rings["METADATA"].rename(work / "withdrawn-METADATA.json")
             survivors = (order[0], order[2])
@@ -16233,6 +16283,9 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     next_rings,
                     envelopes,
                     markers,
+                    snapshots,
+                    cluster.process_env,
+                    catalog_receipts,
                 ),
             )
             with cluster.connect_after_recovery() as db:
@@ -16243,9 +16296,19 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 _check_catalog_jobs(endpoints[index], jobs[index], jobs[peer])
         finally:
             cluster.stop()
-    request.node.user_properties.append(
-        (f"{backend}_catalog_rotation", json.dumps(steps))
+    field = (
+        "quepaxa_compacted_catalog_rotation"
+        if compacted
+        else f"{backend}_catalog_rotation"
     )
+    request.node.user_properties.append((field, json.dumps(steps)))
+    if compacted:
+        request.node.user_properties.append(
+            (
+                "quepaxa_catalog_snapshots",
+                json.dumps([catalog_receipts[node] for node, _ in steps]),
+            )
+        )
     record_volume_evidence(request)
 
 
@@ -16296,7 +16359,17 @@ def test_rolling_catalog_account_audit_rejects_invalid_recovery(monkeypatch, cha
 
 
 def _audit_rolling_catalog(
-    binary, backend, work, incarnation, accounts, next_rings, envelopes, markers
+    binary,
+    backend,
+    work,
+    incarnation,
+    accounts,
+    next_rings,
+    envelopes,
+    markers,
+    snapshots,
+    env,
+    catalog_receipts,
 ):
     """Match every stopped store to its approved successor receipt after restart."""
     scripts = REPO_ROOT.parent / "scripts"
@@ -16330,6 +16403,12 @@ def _audit_rolling_catalog(
         Path(row["path"]): (row["owner"], row["recovery_profile"], row["sha256"])
         for row in directories
     } == envelopes
+    selected = {
+        row["ref"]: snapshots[Path(row["path"])]
+        for row in directories
+        if "quepaxa_generation" in row
+    }
+    assert len(selected) == len(snapshots)
     profiles = work / "rolling-profiles.json"
     profiles.write_text(
         json.dumps(
@@ -16355,12 +16434,128 @@ def _audit_rolling_catalog(
                 *(arg for root in roots for arg in ("--directory-envelope-root", root)),
             ],
             timeout=90,
+            env=env,
         )
     )
     assert report["status"] == "verified_clear"
+    cold = {
+        row["ref"]: {field: row[field] for field in selected[row["ref"]]}
+        for row in report["copies"]
+        if "quepaxa_generation" in row
+    }
+    assert cold == selected
+    for proof in cold.values():
+        node = proof["quepaxa_generation"]["catalog_node"]
+        catalog_receipts[node]["cold_receipt_sha256"] = canonical_json_sha256(proof)
     assert sorted(
         item["envelope_count"] for item in report["directory_envelope_coverage"]
     ) == [1, 1, 1, 3, 3, 3]
+
+
+def _rewrap_catalog_snapshot(
+    binary,
+    root,
+    incarnation,
+    node,
+    voters,
+    voter_generation,
+    rings,
+    next_rings,
+    env,
+    catalog_receipts,
+):
+    """Rotate the checked snapshot before opening the locked directory plan."""
+    scope = incarnation.encode().hex()
+    generations = directory_envelope_members(root, track_payloads=True)[2]
+    selected = resolve_catalog_generation(root, generations)
+    assert selected.snapshot is not None
+    owner = next(t.owner for t in _catalog_targets(node, scope) if t.role == "wal")
+    pin = selected.catalog_pin(owner, voters, voter_generation)
+    options = [
+        "--catalog-node",
+        str(node),
+        "--catalog-voters",
+        ",".join(map(str, voters)),
+    ]
+    if voter_generation is not None:
+        options += ["--voter-generation", voter_generation]
+
+    def run(name, *arguments):
+        command = [binary, "storage", name, root, scope, *arguments, *options]
+        report = json.loads(subprocess.check_output(command, timeout=30, env=env))
+        snapshot = report.pop("catalog_snapshot")
+        assert report == dict(
+            version=1,
+            incarnation=scope,
+            application=CATALOG_APP,
+            epoch=1,
+            **{
+                field: pin[field]
+                for field in (
+                    "group",
+                    "id",
+                    "cut_index",
+                    "cut_hash",
+                    "snapshot_index",
+                    "snapshot_hash",
+                    "catalog_node",
+                    "catalog_voters",
+                    "voter_generation",
+                )
+            },
+        )
+        assert snapshot["sha256"] == file_sha256(selected.snapshot).hex()
+        assert snapshot["size_bytes"] == selected.snapshot.stat().st_size
+        return snapshot
+
+    before = run(
+        "verify-quepaxa-compaction",
+        str(CATALOG_APP),
+        str(CATALOG_GROUP),
+        "1",
+        "--catalog-keyring",
+        rings["METADATA"],
+    )
+    assert before["changed"] is False and before["wrapping_key_id"] == "METADATA"
+    change = (
+        "rewrap-quepaxa-catalog",
+        pin["id"],
+        rings["METADATA"],
+        next_rings["METADATA"],
+    )
+    changed = run(*change)
+    assert changed["changed"] is True
+    assert before["sha256"] != changed["sha256"]
+    assert changed == dict(
+        before,
+        changed=True,
+        sha256=changed["sha256"],
+        size_bytes=changed["size_bytes"],
+        wrapping_key_id="METADATA-next",
+        key_dependency=dict(before["key_dependency"], key_reference="METADATA-next"),
+    )
+    # A retry after the native rename must authenticate the replacement
+    # without changing the envelope a second time.
+    recovered = run(*change)
+    assert recovered == dict(changed, changed=False)
+    proof = {
+        "quepaxa_generation": pin,
+        "quepaxa_package_sha256": recovered["sha256"],
+        "quepaxa_catalog_snapshot": recovered,
+    }
+    if catalog_receipts is not None:
+        assert node not in catalog_receipts
+        catalog_receipts[node] = dict(
+            voter=node,
+            snapshot_index=pin["snapshot_index"],
+            cut_index=pin["cut_index"],
+            generation_id=pin["id"],
+            selector_sha256=pin["selector_sha256"],
+            source_sha256=before["sha256"],
+            package_sha256=recovered["sha256"],
+            receipt_sha256=canonical_json_sha256(proof),
+        )
+    return {str(selected.wal.relative_to(root)): proof}
 
 
 def _metadata_rotation_plan(
@@ -16378,6 +16573,9 @@ def _metadata_rotation_plan(
     agent_group=None,
     voter_generation=None,
     expect_open=False,
+    catalog_voters=(1, 2, 3),
+    env=None,
+    catalog_receipts=None,
 ):
     command = [
         sys.executable,
@@ -16401,6 +16599,23 @@ def _metadata_rotation_plan(
         command.extend(["--independent-auth-root", independent_auth_root])
     if agent_group is not None:
         command.extend(["--agent-group", str(agent_group)])
+    selected = {}
+    if backend == "quepaxa" and agent_group is None:
+        command.extend(["--catalog-voters", *map(str, catalog_voters)])
+        if not expect_open and (root / QUEPAXA_SELECTOR).exists():
+            selected = _rewrap_catalog_snapshot(
+                binary,
+                root,
+                incarnation,
+                node,
+                catalog_voters,
+                voter_generation,
+                rings,
+                next_rings,
+                env,
+                catalog_receipts,
+            )
+            command.extend(["--catalog-keyring", next_rings["METADATA"]])
     if voter_generation is not None:
         command.extend(["--voter-generation", voter_generation])
     for role in next_rings:
@@ -16413,13 +16628,14 @@ def _metadata_rotation_plan(
         assert not result.stdout and not plan.exists()
         return
     raw = subprocess.check_output(
-        command, timeout=90 if auth_root or independent_auth_root else 30
+        command, timeout=90 if auth_root or independent_auth_root else 30, env=env
     )
     plan.write_bytes(raw)
     command.extend(
         ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
     )
     document = json.loads(raw)
+    assert document.get("compactions", {}) == selected
     return command, document
 
 
@@ -16568,12 +16784,20 @@ def _rotate_stopped_metadata(
     if raft:
         assert agent_group is None and voter_generation is None and prior_root is None
 
-    def stores_for(node):
+    selected = {}
+    rewrapped = {}
+
+    def stores_for(node, root):
         if raft:
             return raft_catalog_stores(node)
-        return {
+        stores = {
             t.role: t for t in catalog_targets(node, scope, agent_group=agent_group)
         }
+        if root in selected:
+            stores["wal"] = stores["wal"]._replace(
+                path=str(selected[root].wal.relative_to(root))
+            )
+        return stores
 
     key_roles = ("METADATA",) if raft else ("WAL", "METADATA")
     retained_ref = f"retained-0/node-{issuer}/"
@@ -16601,6 +16825,11 @@ def _rotate_stopped_metadata(
         profiles[successor] = {"keyring": str(next_rings[role])}
 
     live_roots = list(roots.values())
+    if not raft and agent_group is None:
+        for root in [*live_roots, retained]:
+            if (root / QUEPAXA_SELECTOR).exists():
+                observed = directory_envelope_members(root, track_payloads=True)[2]
+                selected[root] = resolve_catalog_generation(root, observed)
     if accounts:
         profiles["AUTH"] = {"keyring": str(auth_ring)}
         for auth, receipt in accounts.values():
@@ -16621,7 +16850,20 @@ def _rotate_stopped_metadata(
             agent_group=agent_group,
             voter_generation=voter_generation if root != prior_root else None,
             independent_auth_root=account[0].root if account else None,
+            catalog_voters=sorted(roots),
+            env=env,
         )
+        if root in selected:
+            # The explicit, independently verified rewrap is the only permitted
+            # payload file change. All selectors, logs and projections stay pinned.
+            name = stores_for(node, root)["wal"].path
+            assert document["compactions"].keys() == {name}
+            proof = rewrapped[root] = document["compactions"][name]
+            package = selected[root].snapshot
+            assert proof["quepaxa_package_sha256"] != original[package]
+            original[package] = proof["quepaxa_package_sha256"]
+        else:
+            assert "compactions" not in document
         if account:
             auth, receipt = account
             assert document["auth"] == auth.document()
@@ -16652,7 +16894,7 @@ def _rotate_stopped_metadata(
         completed = work / f"rotation-{node}-completed.json"
         command, planned = plan_rotation(node, root, plan)
         for expected in (["apply" if raft else "metadata"], []):
-            raw = subprocess.check_output([*command, "--advance"], timeout=30)
+            raw = subprocess.check_output([*command, "--advance"], timeout=30, env=env)
             result = json.loads(raw)
             assert result["pending"] == expected
         completed.write_bytes(raw)
@@ -16665,7 +16907,7 @@ def _rotate_stopped_metadata(
                 completion_sha256=file_sha256(completed).hex(),
             )
         )
-        for label, target in stores_for(node).items():
+        for label, target in stores_for(node, root).items():
             path = root / target.path
             role = target.role.upper()
             row = _verify_directory_key(
@@ -16685,7 +16927,7 @@ def _rotate_stopped_metadata(
     assert len(live_ids) == 2 * len(roots)
     assert live_ids.isdisjoint(row["store_id"] for _, row in accounts.values())
     _assert_markers_absent(retained, markers)
-    targets = stores_for(issuer)
+    targets = stores_for(issuer, retained)
     pending = set()
     for label, target in targets.items():
         role = target.role.upper()
@@ -16729,6 +16971,10 @@ def _rotate_stopped_metadata(
             for label, target in targets.items():
                 role = target.role.upper()
                 command.append(role if label in pending else role + "-next")
+            if retained in rewrapped and "metadata" in pending:
+                command.extend(
+                    ["--catalog-snapshot-profile", retained, "METADATA-next"]
+                )
         candidate = json.loads(subprocess.check_output(command, timeout=15))
         if retained_only:
             audited = [retained]
@@ -16754,6 +17000,21 @@ def _rotate_stopped_metadata(
             path
             for path in receipts
             if any(path.is_relative_to(root) for root in audited)
+        }
+        assert {
+            Path(row["path"]): (
+                row["catalog_recovery_profile"],
+                row["quepaxa_package_sha256"],
+            )
+            for row in envelopes
+            if "quepaxa_generation" in row
+        } == {
+            generation.wal / "directory.key": (
+                "METADATA-next" if root in rewrapped else "METADATA",
+                original[generation.snapshot],
+            )
+            for root, generation in selected.items()
+            if root in audited
         }
         for row in rows:
             receipt = receipts[Path(row.get("envelope", row["path"]))]
@@ -16788,6 +17049,7 @@ def _rotate_stopped_metadata(
             ],
             capture_output=True,
             timeout=60,
+            env=env,
         )
         assert result.stdout, result.stderr
         report = json.loads(result.stdout)
@@ -16818,17 +17080,32 @@ def _rotate_stopped_metadata(
         # Each catalog envelope occupies one resource even when a copy shares
         # its owner and store ID with a live voter.
         indexed = {}
+        snapshots = {}
         for key in dependencies["key_index"]:
             for use in key["resources"]:
                 assert use["scope_id"] == "voter"
-                assert use["component_indices"] == [0]
                 resource = resources[use["resource_index"]]
                 ref = resource["resource"]["ref"]
-                assert ref not in indexed
-                indexed[ref] = key["key_reference"], resource["sha256"]
+                (position,) = use["component_indices"]
+                component = resource["components"][position]
+                assert component["key_reference"] == key["key_reference"]
+                if component["role"] == "catalog_snapshot":
+                    assert ref not in snapshots
+                    snapshots[ref] = key["key_reference"], component["member"]
+                else:
+                    assert component["role"] == "directory" and ref not in indexed
+                    indexed[ref] = key["key_reference"], resource["sha256"]
+        copies = json.loads(manifest.read_bytes())["copies"]
         assert indexed == {
-            row["ref"]: (row["recovery_profile"], row["sha256"])
-            for row in json.loads(manifest.read_bytes())["copies"]
+            row["ref"]: (row["recovery_profile"], row["sha256"]) for row in copies
+        }
+        assert snapshots == {
+            row["ref"]: (
+                row["catalog_recovery_profile"],
+                row["quepaxa_generation"]["catalog_owner"],
+            )
+            for row in copies
+            if "quepaxa_generation" in row
         }
         assert {
             item["ref"] for item in full["copies"] if item["status"] == "requires_key"
@@ -16868,14 +17145,16 @@ def _rotate_stopped_metadata(
     check_dependencies()
 
     command, planned = plan_rotation(issuer, retained, work / "retained-plan.json")
+    if retained in rewrapped:
+        check_dependencies()
     for label, target in targets.items():
         assert planned[label] == receipts[retained / target.path / "directory.key"]
     for label, target in targets.items():
         for node, root in [*roots.items(), (issuer, retained)]:
-            directory = root / stores_for(node)[label].path
+            directory = root / stores_for(node, root)[label].path
             assert any(path.is_relative_to(directory) for path in original)
         report = json.loads(
-            subprocess.check_output([*command, "--advance"], timeout=30)
+            subprocess.check_output([*command, "--advance"], timeout=30, env=env)
         )
         pending.remove(label)
         assert report["pending"] == sorted(pending)
@@ -16885,10 +17164,14 @@ def _rotate_stopped_metadata(
                 receipts[envelope] = report["stores"][store_label]
             else:
                 assert report["stores"][store_label] == receipts[envelope]
-        assert json.loads(subprocess.check_output(command, timeout=30)) == report
+        assert (
+            json.loads(subprocess.check_output(command, timeout=30, env=env)) == report
+        )
         check_dependencies()
     assert (
-        json.loads(subprocess.check_output([*command, "--advance"], timeout=30))
+        json.loads(
+            subprocess.check_output([*command, "--advance"], timeout=30, env=env)
+        )
         == report
     )
     if fleet_scopes is not None:
@@ -16947,7 +17230,9 @@ def _rotate_stopped_metadata(
                 )
                 / target.path
                 / "directory.key"
-                for label, target in stores_for(node).items()
+                for label, target in stores_for(
+                    node, wal_root if node == issuer else root
+                ).items()
             }
             stores = {
                 row["ref"]: row["recovery_profile"]
@@ -16996,7 +17281,7 @@ def _rotate_stopped_metadata(
                 _check_reopened_catalog_account(auth_urls[node - 1])
             root = roots[node]
             source = retained if prior_root is None and node == issuer else root
-            stores = stores_for(node).values()
+            stores = stores_for(node, source).values()
             directories = [root, *(root / store.path for store in stores)]
 
             def check_mount():
@@ -17005,6 +17290,16 @@ def _rotate_stopped_metadata(
                         root / "quepaxa-generation.v1"
                     ).read_text() == voter_generation
                 observed = {path: file_generation(path.lstat()) for path in directories}
+                if source in selected:
+                    observed = directory_envelope_members(root, track_payloads=True)[2]
+                    generation = resolve_catalog_generation(root, observed)
+                    assert (
+                        generation.selector_sha256 == selected[source].selector_sha256
+                    )
+                    assert (
+                        file_sha256(generation.snapshot).hex()
+                        == rewrapped[source]["quepaxa_package_sha256"]
+                    )
                 digest = (
                     raft_catalog_mount_digest(root, observed, node)
                     if raft

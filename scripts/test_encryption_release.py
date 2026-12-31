@@ -781,7 +781,7 @@ def test_release_admits_only_bound_nonoverlapping_drills(
 
     def focused(candidate, focus):
         result = run(candidate, focus)
-        if focus == gate.local.STANDBY_FOCUS and change == "late-finish":
+        if focus == gate.local.COMPACTED_CATALOG_FOCUS and change == "late-finish":
             result["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
         completed[focus] = datetime.fromisoformat(result["finished_at"])
         return result
@@ -950,6 +950,8 @@ def test_release_audit_rechecks_identical_byte_replacements(
         ("wrong-observation", r"invalid encryption observation resume\.job_id"),
         ("wrong-driver", "mismatched package evidence"),
         ("reused-enrollment", "reused QuePaxa enrollment inventory"),
+        ("replayed-catalog", "invalid QuePaxa catalog snapshot rotation receipt"),
+        ("missing-catalog", "incomplete QuePaxa catalog snapshot rotation"),
         ("float-version", "inconsistent release inputs"),
     ],
 )
@@ -969,7 +971,7 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
     elif change == "future-finish":
         report["finished_at"] = (datetime.now(UTC) + timedelta(days=1)).isoformat()
     elif change == "late-drill":
-        last = datetime.fromisoformat(report["standby_promotion"]["finished_at"])
+        last = datetime.fromisoformat(report["catalog_rotation"]["finished_at"])
         report["finished_at"] = (last - timedelta(microseconds=1)).isoformat()
     elif change == "overlap":
         prior = datetime.fromisoformat(report["controller_takeover"]["finished_at"])
@@ -993,6 +995,11 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
         field = "active_store_inventory_sha256"
         copied = stores["quepaxa-document-full"][field]
         stores["quepaxa-relational-full"][field] = copied
+    elif change == "replayed-catalog":
+        receipts = report["catalog_rotation"][gate.local.CATALOG_SNAPSHOTS]
+        receipts[0]["cold_receipt_sha256"] = receipts[1]["receipt_sha256"]
+    elif change == "missing-catalog":
+        del report["catalog_rotation"][gate.local.CATALOG_SNAPSHOTS]
     elif change == "float-version":
         report["version"] = 1.0
     # Re-pin after mutation so the digest gate cannot hide semantic failures.
