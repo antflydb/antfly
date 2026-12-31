@@ -15556,6 +15556,7 @@ def test_encrypted_quepaxa_rolling_catalog_rotation(monkeypatch, request):
 
 def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
     """Confirm the same log position through each available local state machine."""
+    from recovery import operation_control
     from recovery.replica_roster import collect_quepaxa_catalog_cut
 
     def fetch(node, body):
@@ -15569,11 +15570,14 @@ def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
                     url,
                     json=body,
                     headers=internal_service_headers(),
-                    timeout=5,
+                    timeout=operation_control.request_timeout(5),
                     allow_redirects=False,
                 )
             except (requests.ConnectionError, requests.Timeout):
                 return None
+            finally:
+                # A withdrawn observation cannot retry or use a late reply.
+                operation_control.check()
             if response.status_code == 503:
                 return None
             assert response.status_code == 200, (
@@ -15582,7 +15586,9 @@ def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
             )
             return response.json()
 
-        return wait_until(probe, timeout_s=30)
+        sample = wait_until(probe, timeout_s=operation_control.request_timeout(30))
+        operation_control.check()
+        return sample
 
     return collect_quepaxa_catalog_cut(
         fetch,
@@ -15592,6 +15598,77 @@ def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
         offline=offline,
         index=cut,
     )
+
+
+@pytest.mark.parametrize("mode", ["independent", "shared", "deadline", "withdraw"])
+def test_quepaxa_catalog_observer_budget(monkeypatch, mode):
+    from types import SimpleNamespace
+    from recovery import operation_control
+    from recovery.evidence import RecoveryDeadlineExceeded
+    from recovery.replica_roster import CATALOG_GROUP
+
+    now = 10
+    waits, requests_seen = [], []
+    cluster = SimpleNamespace(
+        metadata_admin_urls=["http://catalog.invalid"] * 3,
+        voter_generation="ab" * 16,
+    )
+
+    def post(url, *, json, headers, timeout, allow_redirects):
+        nonlocal now
+        assert not allow_redirects
+        requests_seen.append((json["node"], timeout))
+        now += 1
+        if mode == "deadline":
+            now += 5
+            raise requests.Timeout()
+        if len(requests_seen) == 1:
+            return SimpleNamespace(status_code=503)
+        row = dict(
+            json,
+            version=1,
+            epoch=1,
+            group=CATALOG_GROUP,
+            members=[1, 2, 3],
+            index=7,
+            prefix="cd" * 32,
+        )
+        return SimpleNamespace(status_code=200, json=lambda: row)
+
+    wait = wait_until
+
+    def poll(probe, *, timeout_s):
+        waits.append(timeout_s)
+        return wait(probe, timeout_s=timeout_s, interval_s=0)
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setitem(globals(), "wait_until", poll)
+    monkeypatch.setitem(globals(), "internal_service_headers", lambda: {})
+
+    def sample():
+        return _quepaxa_catalog_samples(cluster, "23" * 16)
+
+    if mode == "independent":
+        assert len(sample()) == 3
+        assert waits == [30, 30, 30]
+        assert requests_seen == [(1, 5), (1, 5), (2, 5), (3, 5)]
+        return
+
+    limits = dict(max_rows=3, memory_bytes=4 << 20, max_bytes=1024, concurrency=1)
+    turn = operation_control.admitted(
+        14.5, limits, cancelled=lambda: mode == "withdraw" and bool(requests_seen)
+    )
+    if mode == "shared":
+        with turn:
+            assert len(sample()) == 3
+        assert waits == [4.5, 2.5, 1.5]
+        assert requests_seen == [(1, 4.5), (1, 3.5), (2, 2.5), (3, 1.5)]
+    else:
+        error = InterruptedError if mode == "withdraw" else RecoveryDeadlineExceeded
+        with pytest.raises(error), turn:
+            sample()
+        assert waits == [4.5] and requests_seen == [(1, 4.5)]
 
 
 def _catalog_job_request(endpoint, path, *, body=None):
