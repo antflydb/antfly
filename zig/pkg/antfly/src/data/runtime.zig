@@ -541,40 +541,14 @@ const IndexOwnerPermission = struct {
     audited_installation: ?@import("antfly_local_sources").storage_db_relational_index_validation.InstallCommand = null,
 };
 
-// Local to one fresh, anonymous row batch. Only an explicit refusal or
-// proven non-delivery can return a forwarded attempt to preparation.
-const RowDispatch = enum {
-    preparing,
-    submitted,
+const RowDispatch = @import("../replication/write_outcome.zig").RowDispatch;
 
-    fn ordinary(req: antfly.db.types.BatchRequest) bool {
-        // Public HTTP installs this local result sink even for a plain counter.
-        var rows = req;
-        rows.seed_report = null;
-        return rows.hasOnlyOrdinaryDocumentEffects();
-    }
-
-    fn forwardedFailure(self: RowDispatch, err: anyerror) anyerror {
-        // Only a leader refusal before dispatch permits another hop.
-        if (self == .preparing and (err == error.LeaderUnavailable or err == error.GroupLeaderUnavailable)) return err;
-        const classified = self.failure(err);
-        return if (classified == error.PreDispatchDecisionAdmissionUnavailable) error.StorageReadTemporarilyUnavailable else classified;
-    }
-
-    fn failure(self: RowDispatch, err: anyerror) anyerror {
-        const refusal = switch (err) {
-            error.StorageBusy, error.GenerationTransitionActive, error.ReadIndexTimeout => error.PreDispatchDecisionAdmissionUnavailable,
-            else => @import("../replication/write_outcome.zig").preDispatchRoutingError(err, true),
-        };
-        if (self == .preparing) return refusal;
-        if (err == error.Timeout or err == error.DeadlineExceeded or err == error.Canceled or err == error.Cancelled)
-            return error.RaftBatchWriteOutcomeUnknown;
-        if (refusal == err) return err;
-        if (refusal == error.PreDispatchDecisionAdmissionUnavailable or refusal == error.PreDispatchCatalogGenerationChanged)
-            return error.RaftBatchWriteOutcomeUnknown;
-        return err;
-    }
-};
+fn ordinaryRows(req: antfly.db.types.BatchRequest) bool {
+    // Public HTTP installs this local result sink even for a plain counter.
+    var rows = req;
+    rows.seed_report = null;
+    return rows.hasOnlyOrdinaryDocumentEffects();
+}
 
 /// Request-local proof for the legacy Raft wire format. Never serialized,
 /// cached across requests, or used as a decoder activation barrier.
@@ -36008,7 +35982,11 @@ pub const DataServer = struct {
                     // Combined rows use the earliest translated deadline.
                     route.admission_deadline_ns = queued.deadline;
                     route.admission_deadline_io = queued.quorum.clock.io;
-                    return ctx.server.submitMountedStatementOnce(ctx.host, a, route, name, queued.req, queued.quorum.cancellation, null, .ordinary, effects);
+                    // A selected follower can also be retried individually after
+                    // a refused batch. Give each such attempt its own proof.
+                    var attempt: @import("quepaxa_table.zig").TableHost.RowAttempt = .{ .shared_effects = effects };
+                    ctx.server.submitMountedStatementOnce(ctx.host, a, route, name, queued.req, queued.quorum.cancellation, null, .ordinary, &attempt) catch |err|
+                        return attempt.failure(err);
                 }
             };
             return mounted.queueStatementRows(alloc, table, rows, admitted_fence, clock, cancellation, Runner{ .server = self, .host = mounted }, Runner.submit);
@@ -36026,7 +36004,7 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken,
         key: ?@import("quepaxa_table.zig").RequestKey,
         authority: MountedAdmission,
-        batch_effects: ?*bool,
+        row_attempt: ?*@import("quepaxa_table.zig").TableHost.RowAttempt,
     ) !void {
         // An inbox must first acquire destination work. All other context
         // commands stay on the mount that planned them.
@@ -36157,7 +36135,7 @@ pub const DataServer = struct {
             const routes = if (direct and !refreshed_peers) shards.endpoints.observe() else null;
             const proposal_time = self.dataRaftRealtimeNs();
             const root = mounted.submitMutation(.{
-                .batch_effects = batch_effects,
+                .row_attempt = row_attempt,
                 .owner = owner,
                 .table = table,
                 .descriptor = desc,
@@ -36248,7 +36226,7 @@ pub const DataServer = struct {
             fence.admission_trigger_minter != null or fence.admission_trigger_grant.len != 0 or
             fence.admission_body_digest != null or fence.admission_command_digest != null) return false;
         if (req.source_producer != .ordinary or req.sync_level != .write or req.timestamp_ns != 0 or
-            req.document_version_scheme != .admit_current or req.transforms.len != 0 or !RowDispatch.ordinary(req)) return false;
+            req.document_version_scheme != .admit_current or req.transforms.len != 0 or !ordinaryRows(req)) return false;
         for (req.writes) |row| if (row.prepared_domain != null or row.json_null_fields.len != 0) return false;
         return true;
     }
@@ -36410,7 +36388,7 @@ pub const DataServer = struct {
         const deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
         try cancellation.check();
         var dispatch: RowDispatch = .preparing;
-        const fresh_rows = local_work == null and RowDispatch.ordinary(req);
+        const fresh_rows = local_work == null and ordinaryRows(req);
         // Negotiate once, before any possible submission. A failed or
         // ambiguous labelled write can never initiate a legacy retry.
         const cancel = if (fence.admission_cancellation.ptr != null) &signal else null;
@@ -37350,7 +37328,7 @@ pub const DataServer = struct {
         // A local SQL gateway can originate a lock for a group it does not
         // host. Only the receiver of a forwarded request must avoid blind hops.
         const origin_lock = authority == .transaction and req.sql_lock != null and forwarding.locally_originated;
-        const fresh_rows = write_route_fence != null and RowDispatch.ordinary(req);
+        const fresh_rows = write_route_fence != null and ordinaryRows(req);
         var dispatch: RowDispatch = .preparing;
         self.proposeRaftBatchGroupWithLeaderWait(
             alloc,
@@ -42316,7 +42294,7 @@ pub const DataServer = struct {
             .clock = clock,
             .cancellation = if (route.cancellation) |signal| signal.token() else cancellation,
         };
-        const fresh_rows = identity == null and RowDispatch.ordinary(req);
+        const fresh_rows = identity == null and ordinaryRows(req);
         const classify = antfly.public_api.distributed_txn.preDispatchRoutingError;
         var peers = remote.acquireControlReadGeneration(budget) catch |err|
             return if (fresh_rows) classify(err, .{}) else err;
@@ -92707,9 +92685,9 @@ fn consumerTests() type {
             var rows: antfly.db.types.BatchRequest = .{ .deletes = &.{"row"}, .seed_report = .{ .ptr = &sink, .report = struct {
                 fn report(_: *anyopaque, _: []const u8) void {}
             }.report } };
-            try std.testing.expect(RowDispatch.ordinary(rows));
+            try std.testing.expect(ordinaryRows(rows));
             rows.activate_range_tracking = true;
-            try std.testing.expect(!RowDispatch.ordinary(rows));
+            try std.testing.expect(!ordinaryRows(rows));
             for ([_]anyerror{ error.DeadlineExceeded, error.Timeout }) |timeout| {
                 try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, RowDispatch.preparing.failure(timeout));
                 try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, RowDispatch.preparing.forwardedFailure(timeout));

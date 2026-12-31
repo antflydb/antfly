@@ -546,6 +546,25 @@ pub const TableHost = struct {
         drained: std.Io.Condition = .init,
     };
     const WorkMode = enum { current, recover, context, artifact_control };
+    /// Only fresh anonymous document rows pass through this queue. Receipt
+    /// lookups and worker mutations may already have an earlier decision.
+    pub const RowAttempt = struct {
+        shared_effects: ?*bool,
+        dispatch: @import("../replication/write_outcome.zig").RowDispatch = .preparing,
+
+        fn noteSubmission(self: *RowAttempt) void {
+            self.dispatch = .submitted;
+            if (self.shared_effects) |flag| flag.* = true;
+        }
+
+        pub fn failure(self: RowAttempt, err: anyerror) anyerror {
+            // The queue needs the original cause to resolve the entire batch.
+            // Only the result of a single request goes back to the caller.
+            if (self.shared_effects != null) return err;
+            return self.dispatch.failure(err);
+        }
+    };
+
     pub const StatementRead = struct {
         owner: *KernelOwner,
         table: []const u8,
@@ -569,9 +588,7 @@ pub const TableHost = struct {
         // The precomputed admission digest, only for a local projection
         // pass after all participants replied. Never send across an RPC.
         delivery_target: ?[32]u8 = null,
-        // Only anonymous document writes share a proposal. Set once it could
-        // have taken effect, before any fallible application or result read.
-        batch_effects: ?*bool = null,
+        row_attempt: ?*RowAttempt = null,
         deadline_ns: u64,
         cancellation: types.CancellationToken = .none,
 
@@ -3363,7 +3380,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // this identity. Resolve it at a fresh applied prefix.
                         if (err == error.RequestConflict and client != null) return error.PrefixChanged;
                         if (!dispatched) return replicaStorageAvailabilityError(err);
-                        if (read.batch_effects) |effects| effects.* = true;
+                        if (read.row_attempt) |attempt| attempt.noteSubmission();
                         // The caller must be able to find the attempted slot
                         // even if delivery or the response was interrupted.
                         // Work may probe the attempted slot. An owner-control
@@ -3377,7 +3394,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             // Apply may re-enter the write source. A chosen slot is never
             // reproposed to resolve local writer contention.
-            if (read.batch_effects) |effects| effects.* = true;
+            if (read.row_attempt) |attempt| attempt.noteSubmission();
             read.recordChoice(prefix.config.epoch, index);
             proposal_wait.write_position = .{ .group = group, .slot = index };
             const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
@@ -3455,8 +3472,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
                 const record = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal);
-                if (read.batch_effects != null and (!plainDocumentProfile(record, false) or !hasOnlyPlainFullText(alloc, record.indexes_json)))
-                    return error.IncompatibleQueuedRows;
+                if (read.row_attempt) |attempt| {
+                    if (attempt.shared_effects != null and (!plainDocumentProfile(record, false) or !hasOnlyPlainFullText(alloc, record.indexes_json)))
+                        return error.IncompatibleQueuedRows;
+                }
                 if (purpose == .client)
                     try @import("statement_entry.zig").MutationAttempt.validateFreshClient(alloc, purpose.client, .routed(routing, rows), record.schema_json, rows);
                 const reserve = purpose == .client and purpose.client != .rows;
@@ -6788,6 +6807,13 @@ const WriteQueue = struct {
             for (batch.followers[0..batch.count]) |waiter| self.complete(io, waiter, null);
         } else |err| {
             if (may_have_effects or @as(anyerror, err) == error.RaftBatchWriteOutcomeUnknown) {
+                // The shared failure is flattened for every waiter. Preserve
+                // the original cause without logging table names or keys.
+                if (admitUnknownWriteLog(.coalesced)) {
+                    std.log.warn("QuePaxa write outcome unknown group_id={} phase=coalesced requests={} may_have_effects={} err={s}", .{
+                        first.fence.route.group_id, batch.count + 1, may_have_effects, @errorName(err),
+                    });
+                }
                 for (batch.followers[0..batch.count]) |waiter| self.complete(io, waiter, error.RaftBatchWriteOutcomeUnknown);
                 return error.RaftBatchWriteOutcomeUnknown;
             }
@@ -7350,6 +7376,27 @@ test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quo
     try std.testing.expectEqual(8, fixture.quorum_checks);
 }
 
+test "QuePaxa statement queue allows retry only before a fresh row can have effects" {
+    const result = @import("../replication/write_outcome.zig");
+    var row: TableHost.RowAttempt = .{ .shared_effects = null };
+    const failures = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable, error.ConnectionResetByPeer };
+    for (failures) |err| {
+        const refusal = row.failure(err);
+        try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, refusal);
+        try std.testing.expect(result.batchFailure(refusal).mayResubmit());
+    }
+    try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, row.failure(error.RaftBatchWriteOutcomeUnknown));
+    row.noteSubmission();
+    for (failures) |err| {
+        const lost = row.failure(err);
+        try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, lost);
+        try std.testing.expect(!result.batchFailure(lost).mayResubmit());
+    }
+    try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, row.failure(error.Canceled));
+    try std.testing.expectEqual(error.VersionConflict, row.failure(error.VersionConflict));
+    try std.testing.expectEqual(error.EnrichmentRetryInProgress, row.failure(error.EnrichmentRetryInProgress));
+}
+
 test "QuePaxa statement queue separates histories and never replays ambiguous followers" {
     const io = std.testing.io;
     const first: QueuedRows = .{
@@ -7377,27 +7424,38 @@ test "QuePaxa statement queue separates histories and never replays ambiguous fo
     next.table = first.table;
     const Attempt = struct {
         calls: u8 = 0,
-        failure: enum { pre_dispatch, dispatched, unknown },
+        failure: enum { pre_dispatch, dispatched, unknown, split_deadlines },
 
         fn submit(self: *@This(), _: std.mem.Allocator, _: []const u8, work: QueuedRows, effects: ?*bool) !void {
             self.calls += 1;
-            if (effects) |flag| {
+            var attempt: TableHost.RowAttempt = .{ .shared_effects = effects };
+            if (effects != null) {
                 try std.testing.expectEqual(2, work.req.deletes.len);
-                if (self.failure == .unknown) return error.RaftBatchWriteOutcomeUnknown;
-                flag.* = self.failure == .dispatched;
-                return error.StorageReadTemporarilyUnavailable;
+                if (self.failure == .unknown) return attempt.failure(error.RaftBatchWriteOutcomeUnknown);
+                if (self.failure == .dispatched) attempt.noteSubmission();
+                return attempt.failure(error.StorageReadTemporarilyUnavailable);
             }
             try std.testing.expectEqual(1, work.req.deletes.len);
+            if (self.failure == .split_deadlines) {
+                // The owner times out loading a descriptor. Its follower gets
+                // through dispatch and loses the result at the same deadline.
+                if (std.mem.eql(u8, work.req.deletes[0], "b")) attempt.noteSubmission();
+                return attempt.failure(error.DeadlineExceeded);
+            }
         }
     };
-    for ([_]@FieldType(Attempt, "failure"){ .pre_dispatch, .dispatched, .unknown }) |failure| {
+    for ([_]@FieldType(Attempt, "failure"){ .pre_dispatch, .dispatched, .unknown, .split_deadlines }) |failure| {
         var queue: WriteQueue = .{ .held = true };
         var follower: WriteQueue.Waiter = .{ .work = next };
         queue.pending.append(&follower.node);
         var ctx: Attempt = .{ .failure = failure };
         const result = queue.submit(std.testing.allocator, first.table, first, 32, &ctx, Attempt.submit);
         try std.testing.expect(follower.ready.isSet() and follower.state == .completed);
-        if (failure != .pre_dispatch) {
+        if (failure == .split_deadlines) {
+            try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, result);
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, follower.failure.?);
+            try std.testing.expectEqual(3, ctx.calls);
+        } else if (failure != .pre_dispatch) {
             try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, result);
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, follower.failure.?);
             try std.testing.expectEqual(1, ctx.calls);
@@ -7806,15 +7864,19 @@ test "QuePaxa slot admission distinguishes canceled lock waits from uncertain vo
     try std.testing.expectError(error.ProposalNotStarted, admission.submit(.admission, &dispatched));
 }
 
-const UnknownWritePhase = enum { wait, submit, apply, result };
+const UnknownWritePhase = enum { wait, submit, apply, result, coalesced };
 var next_unknown_write_log: [@typeInfo(UnknownWritePhase).@"enum".field_names.len]std.atomic.Value(u64) =
     @splat(.init(0));
 
-fn unknownWriteOutcome(group: u64, slot: u64, phase: UnknownWritePhase, err: anyerror) error{RaftBatchWriteOutcomeUnknown} {
+fn admitUnknownWriteLog(phase: UnknownWritePhase) bool {
     const next = &next_unknown_write_log[@backingInt(phase)];
     const now = @import("antfly_platform").time.monotonicNs();
     const previous = next.load(.monotonic);
-    if (now >= previous and next.cmpxchgStrong(previous, now +| 5 * std.time.ns_per_s, .monotonic, .monotonic) == null) {
+    return now >= previous and next.cmpxchgStrong(previous, now +| 5 * std.time.ns_per_s, .monotonic, .monotonic) == null;
+}
+
+fn unknownWriteOutcome(group: u64, slot: u64, phase: UnknownWritePhase, err: anyerror) error{RaftBatchWriteOutcomeUnknown} {
+    if (admitUnknownWriteLog(phase)) {
         std.log.warn("QuePaxa write outcome unknown group_id={} slot={} phase={s} err={s}", .{
             group, slot, @tagName(phase), @errorName(err),
         });
