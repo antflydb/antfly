@@ -252,6 +252,9 @@ pub fn Peer(comptime Log: type) type {
         voter_snapshot_transfers: [n]VoterSnapshotTransfer = @splat(.{}),
         mutex: std.Io.Mutex = .init,
         maintenance_draining: bool = false,
+        // Nonzero only inside applyProjectionLocked. The mutex excludes
+        // changes to the recorder for that entire interval.
+        applying_vote_bound: std.atomic.Value(u64) = .init(0),
         projection_retry_after_ns: ?i96 = null,
         transport_mutex: std.Io.Mutex = .init,
         read_probes: ReadProbeBatch = .{},
@@ -324,6 +327,14 @@ pub fn Peer(comptime Log: type) type {
             var range_storage: std.Io.Writer.Allocating = .init(a);
             defer range_storage.deinit();
             const message: Wire.Message = blk: {
+                // A fresh ordinary probe needs only the recorder's durable
+                // upper bound. It can linearize at this load while the
+                // application is busy. The reader still has to recover and
+                // apply the quorum prefix before it can serve a snapshot.
+                if (receiver == null and req.message == .read_probe) {
+                    const upper = self.applying_vote_bound.load(.seq_cst);
+                    if (upper != 0) break :blk .{ .read_bound = upper };
+                }
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
                 if (receiver) |node| {
@@ -2570,6 +2581,13 @@ pub fn Peer(comptime Log: type) type {
                 if (std.Io.Clock.now(.awake, self.io).nanoseconds < deadline) return error.ApplyStorageFull;
                 self.projection_retry_after_ns = null;
             }
+            // Application can take seconds while a cold index is being
+            // rebuilt. The log is read-only here. Publish the highest vote
+            // (which can exceed the committed and applied cursors), then
+            // withdraw it before releasing the lock, including on error.
+            const upper = if (self.log.sealed == null) self.log.readUpperBound() catch 0 else 0;
+            self.applying_vote_bound.store(upper, .seq_cst);
+            defer self.applying_vote_bound.store(0, .seq_cst);
             return self.log.applyOneRetained(self.alloc, sink, retained) catch |err| {
                 if (@as(anyerror, err) == error.ApplyStorageFull)
                     self.projection_retry_after_ns = std.Io.Clock.now(.awake, self.io).nanoseconds + 250 * std.time.ns_per_ms;
