@@ -441,7 +441,7 @@ test "Sync pool completes inline while its only worker is occupied" {
 }
 
 test "spinning pool runs every job once across bursts, parks, and busy fallbacks" {
-    if (comptime !supports_sync_parallelism) return error.SkipZigTest;
+    if (comptime !supports_spin_pool) return error.SkipZigTest;
     var counter: std.atomic.Value(u32) = .init(0);
     var contexts: [4]TestCtx = .{
         .{ .counter = &counter, .contribution = 1 },

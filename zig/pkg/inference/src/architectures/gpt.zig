@@ -1111,6 +1111,30 @@ pub const PlainRecurrentState = struct {
     }
 };
 
+test "planned recurrent slots follow prompt chunks of either parity and the steps after them" {
+    try built_architectures.skipUnless(.gpt);
+    var state = PlainRecurrentState{ .allocator = std.testing.allocator, .cache = undefined, .conv = &.{}, .recurrent = &.{}, .committed = 0, .conv_elements = 0, .recurrent_elements = 0, .geometry = .{ .key_heads = 1, .value_heads = 1, .head_dim = 1, .kernel = 4 } };
+    // Rows [0, 5) read slot 0 and leave their state in slot 1.
+    try std.testing.expectEqual(@as(usize, 0), state.slot(0));
+    state.commit(0, 5);
+    try std.testing.expectEqual(@as(usize, 1), state.slot(state.committed));
+    // An even chunk [5, 9) reads slot 1 and writes slot 0, which row 9 reads.
+    try std.testing.expectEqual(@as(usize, 1), state.slot(5));
+    state.commit(5, 9);
+    try std.testing.expectEqual(@as(usize, 0), state.slot(9));
+    // Steps alternate from there, each reading what the last one wrote.
+    var position: usize = 9;
+    while (position < 14) : (position += 1) {
+        const read = state.slot(position);
+        state.commit(position, position + 1);
+        try std.testing.expectEqual(1 - read, state.slot(position + 1));
+    }
+    // A forward that never committed (a declined frame) leaves the slot
+    // its rerun reads unchanged.
+    const before = state.slot(14);
+    try std.testing.expectEqual(before, state.slot(state.committed));
+}
+
 pub const DecodeContext = struct {
     pub const SelectionQueryCapture = struct {
         pub const Metrics = struct {
