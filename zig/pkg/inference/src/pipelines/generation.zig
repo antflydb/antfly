@@ -16689,6 +16689,8 @@ test "generation prefill entry honors admitted cursor shapes and eager logits wi
     var plan = try runtime.scheduler.native_generate.PrefillChunkPlan.init(a, ids.len, 2, 4096, .shared, .fixed_ceiling);
     defer plan.deinit(a);
     const result = try pipeline.executePrefill(&ids, ids.len, 0, &state, .{ .max_tokens = 2, .prefill_chunk_size = 99, .prefill_chunk_plan = plan }, false, false, null);
+    // The planned chunks' sequence state goes before the KV manager it views.
+    defer pipeline.releasePlainKv();
     defer if (result.last_logits) |values| a.free(values);
     defer if (result.last_hidden) |hidden| pipeline.cb.free(hidden);
     try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, Probe.rows[0..Probe.count]);
