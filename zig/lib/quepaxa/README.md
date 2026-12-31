@@ -2028,6 +2028,16 @@ reopen mixed runs after truncation, replacement and an unclean close.
 A retry of a truncated entry still returns its original LSN and a
 conflicting digest still fails.
 
+The modeled device test injects a sync failure after 96 idempotent
+appends, compaction and truncation through entry 48. After a simulated
+power loss, entry 97 may have survived or disappeared. The cursor must
+agree with its payload. A retry resolves to 97 in either case. A second
+power loss checks all 97 original identities and the next cursor.
+The [live repair run](../../bench/consensus/README.md#live-voter-snapshot-repair)
+also interrupted a 308,393,158-byte checkpoint and verified a cold
+restart on each receiver. The second recovered with the original donor
+offline.
+
 ### Public reads after ownership changes
 
 The [tenant pool test](../../e2e/antfly/test_tenant_failover.py) pins

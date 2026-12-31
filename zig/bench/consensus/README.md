@@ -3438,6 +3438,20 @@ all 516 documents and their local full-text matches. The macOS arm64
 stripped Debug binary had SHA-256
 `078e3164a14ca3656774b31223095779953945cd3a51bbc14ecfd09fdfb773cc`.
 
+On December 31 the same interrupted relay with 257 MiB of fields at
+`0192e81abe` used a 16 GiB APFS volume. Voter 104 resumed the checkpoint
+at slot 505 from byte 83,885,295 of 308,393,158. Voter 101
+returned the expected count after 363.52 seconds of quorum recovery.
+The original increment still left the count at two. A fresh increment
+advanced it to three. Voter 104 reopened cold and later compacted past
+four. With voter 100 offline, voter 103 recovered from 104 alone.
+Voter 101 returned four after 300.82 seconds. Each cold receiver
+served all 1,028 documents and the expected full-text matches locally.
+Both old identities left the count at four. A new increment reached five
+on 101, 103 and 104. This recovery check used the macOS arm64 stripped
+Debug binary with SHA-256
+`5752c9e22b60b27a3c99f4021202ef4aeb062c36786c10f364952bb269f11f41`.
+
 Use `--snapshot-receiver-binary PATH` to change only the receiving
 voter's executable while it is offline. The voter starts on the original
 build and reopens its existing root on the candidate for both live repair
