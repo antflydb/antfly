@@ -69,6 +69,11 @@ fn releaseCursor(ptr: *anyopaque) void {
     view.deinit();
 }
 
+fn registerCursor(registry: *retained.Registry, scope: retained.Scope, connection: u128, expires_ns: u64, view: *View, cancellation: *std.atomic.Value(bool)) !retained.Token {
+    errdefer view.deinit();
+    return registry.insert(scope, connection, 1, expires_ns, .{ .ptr = view, .kind = .cursor, .close = releaseCursor, .cancellation = cancellation });
+}
+
 fn path(arena: std.mem.Allocator, root: []const u8, name: []const u8) ![:0]const u8 {
     return std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, name }, 0);
 }
@@ -157,18 +162,17 @@ fn reopenPromotion(arena: std.mem.Allocator, directory: []const u8, key_path: []
     receiver.progress_wal_options.directory_keyring.?.create_if_missing = false;
     const persisted = (try ha.readPersistedIdentity(a, progress.ptr, receiver)) orelse return error.MissingProgress;
     try t.expectEqualDeep(receipt.identity, persisted);
-    const handoff = recovered: {
-        var standby = try ha.Standby.open(a, log.ptr, progress.ptr, identity, receiver);
-        defer standby.close();
-        try t.expectEqualDeep(persisted, standby.identitySnapshot());
-        const cut = expected.handoff.switch_lsn;
-        try t.expectEqualDeep(ha.Progress{ .received_lsn = cut, .applied_lsn = cut, .safe_read_lsn = cut }, standby.currentProgress());
-        break :recovered try standby.promotedPrimaryHandoff();
-    };
+    var standby = try ha.Standby.open(a, log.ptr, progress.ptr, identity, receiver);
+    defer standby.close();
+    try t.expectEqualDeep(persisted, standby.identitySnapshot());
+    const cut = expected.handoff.switch_lsn;
+    try t.expectEqualDeep(ha.Progress{ .received_lsn = cut, .applied_lsn = cut, .safe_read_lsn = cut }, standby.currentProgress());
+    try t.expectError(error.StandbyAlreadyPromoted, standby.promote(receipt.promotionRequest()));
+    const handoff = try standby.promotedPrimaryHandoff();
     try t.expectEqualDeep(expected.handoff, handoff);
     try t.expect(handoff.receive_store_id != null);
     // Use the recovered handoff rather than the original in-memory receipt.
-    var primary = try Primary.openPromotedFromStandby(a, log.ptr, (try path(arena, directory, "slots")).ptr, handoff, .{
+    var primary = try Primary.adoptPromotedStandby(a, &standby, (try path(arena, directory, "slots")).ptr, handoff, .{
         .replication_log_options = receiver.receive_log_options,
         .slot_store_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = key_path, .owner = "promoted-slots", .create_if_missing = false } } },
     });
@@ -257,7 +261,7 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         const authorized = try cursor(route, &prior);
         var authorized_open = true;
         defer if (authorized_open) authorized.deinit();
-        var registry = try retained.Registry.init(a, io, 1, 2, 2, 100);
+        var registry = try retained.Registry.init(a, io, 1, 3, 3, 100);
         defer registry.deinit();
         var grant: retained_fixture.Grant = undefined;
         try grant.init(identity.table_id, identity.shard_id, 1, 1);
@@ -265,35 +269,34 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         const scope = grant.admitted;
         var cancelled = std.atomic.Value(bool).init(false);
         var revoked = try cursor(route, &prior);
-        const token = registry.insert(scope, 9, 1, 50, .{ .ptr = &revoked, .kind = .cursor, .close = releaseCursor, .cancellation = &cancelled }) catch |err| {
-            revoked.deinit();
-            return err;
-        };
+        const token = try registerCursor(&registry, scope, 9, 50, &revoked, &cancelled);
         var borrow = try registry.borrow(token, scope, .cursor, 2);
         defer borrow.deinit();
         var timed_out = std.atomic.Value(bool).init(false);
         var expiring = try cursor(route, &prior);
-        const short = registry.insert(scope, 10, 1, retained_fixture.expires_ns, .{ .ptr = &expiring, .kind = .cursor, .close = releaseCursor, .cancellation = &timed_out }) catch |err| {
-            expiring.deinit();
-            return err;
-        };
+        const short = try registerCursor(&registry, scope, 10, retained_fixture.expires_ns, &expiring, &timed_out);
+        var disconnected = std.atomic.Value(bool).init(false);
+        var interrupted = try cursor(route, &prior);
+        const lost = try registerCursor(&registry, scope, 11, 50, &interrupted, &disconnected);
+        var running = try registry.borrow(lost, scope, .cursor, 2);
+        defer running.deinit();
         {
             try writer.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"after\"}" }}, .sync_level = .write });
             try replay(&publisher, &receiver, &prior, 2);
             published.publishStandbyProgress(receiver.currentProgress());
-            try expectKey(&prior, "a", 4);
+            try expectKey(&prior, "a", 5);
         }
         var expired = try retained_fixture.expireCursor(&registry, short, scope, expiring);
         defer expired.deinit();
-        try expectKey(&prior, "a", 4);
+        try expectKey(&prior, "a", 5);
 
         // Open an independent generation under the replacement key and replay
         // the same log. The older reader still owns its original physical cut.
         var replacement = try db.DB.open(a, next_db, options(&next, &published));
         defer replacement.close();
+        var candidate = try ha.Standby.open(a, next_log.ptr, (try path(arena, second, "progress")).ptr, identity, next_options);
+        defer candidate.close();
         const promotion: Promotion = blk: {
-            var candidate = try ha.Standby.open(a, next_log.ptr, (try path(arena, second, "progress")).ptr, identity, next_options);
-            defer candidate.close();
             try replay(&publisher, &candidate, &replacement, 1);
             try replay(&publisher, &candidate, &replacement, 2);
             try expectKey(&replacement, "b", 0);
@@ -309,6 +312,21 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
             authorized.deinit();
             authorized_open = false;
             {
+                // Lose one connection after a page has been materialized.
+                // Its sibling still owns a valid request on the same grant.
+                const request = View.RequestContext{ .cancellation = local.api_operation.CancellationToken.fromAtomic(&disconnected) };
+                var page = try interrupted.nextControlled(a, 1, &request);
+                defer page.deinit();
+                try t.expectEqual(1, page.rows.len);
+                try t.expectEqualStrings("before", (try page.rows[0].cell("body")).value.string);
+                try running.validate(3);
+                registry.disconnectScoped(scope, 11);
+                try t.expect(disconnected.load(.acquire));
+                try t.expectError(error.RetainedReadExpired, running.validate(3));
+                try t.expectError(error.Canceled, interrupted.nextControlled(a, 1, &request));
+                try borrow.validate(3);
+            }
+            {
                 var page = try revoked.next(a, 1);
                 defer page.deinit();
                 try t.expectEqual(1, page.rows.len);
@@ -317,7 +335,7 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
                 try t.expect(cancelled.load(.acquire));
             }
             try t.expectError(error.Canceled, revoked.nextControlled(a, 1, &.{ .cancellation = local.api_operation.CancellationToken.fromAtomic(&cancelled) }));
-            try expectKey(&prior, "a", 3);
+            try expectKey(&prior, "a", 4);
             try collect(root, 0);
             var fence = try fencing.Store.open(a, (try path(arena, second, "fence")).ptr, .{
                 .wal_options = .{ .directory_keyring = .{ .keyring_path = next.path, .owner = "fence" } },
@@ -343,7 +361,7 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
                 .table_store = table_store,
             };
         };
-        var promoted = try Primary.openPromotedFromStandby(a, next_log.ptr, (try path(arena, second, "slots")).ptr, promotion.handoff, .{
+        var promoted = try Primary.adoptPromotedStandby(a, &candidate, (try path(arena, second, "slots")).ptr, promotion.handoff, .{
             .replication_log_options = next_options.receive_log_options,
             .slot_store_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = next.path, .owner = "promoted-slots" } } },
         });
@@ -353,14 +371,26 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         try t.expectError(error.HAReadRequiresPrimary, stale.countRows());
         stale.deinit();
         stale_open = false;
-        // The revoked and expired borrows each retain a physical snapshot
-        // across promotion. Account for both before allowing collection.
-        try expectKey(&prior, "a", 2);
+        {
+            const current = try cursor(route, &replacement);
+            defer current.deinit();
+            try expectKey(&replacement, "b", 1);
+            try expectBody(current, "after");
+        }
+        try expectKey(&replacement, "b", 0);
+        // The revoked, expired and disconnected borrows still own separate
+        // snapshots of A while fresh readers are admitted to B.
+        try expectKey(&prior, "a", 3);
         try collect(root, 0);
         borrow.deinit();
-        try expectKey(&prior, "a", 1);
+        try expectKey(&prior, "a", 2);
         expired.deinit();
         try t.expectError(error.RetainedReadNotFound, registry.borrow(short, scope, .cursor, retained_fixture.expires_ns));
+        try expectKey(&prior, "a", 1);
+        try collect(root, 0);
+        try t.expectError(error.RetainedReadExpired, running.validate(3));
+        running.deinit();
+        try t.expectError(error.RetainedReadNotFound, registry.borrow(lost, scope, .cursor, 3));
         try expectKey(&prior, "a", 0);
         // A live owner still holds the activation receipt after readers
         // drain. The collector must wait for closure of the runtime as well.
