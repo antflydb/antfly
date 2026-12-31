@@ -142,8 +142,10 @@ test "generated readers preserve absent, null, duplicate and missing fields" {
 test "wide generated object indexes preserve unknown keys, duplicates and null checks" {
     const a = std.testing.allocator;
     const T = public.VectorSourceStorageStatus;
+    // These two real keys and the unknown typo have the same length,
+    // first and last bytes. All three start at the same index bucket.
     const raw =
-        \\{"unresolved_primary_commits":8,"":{"unknown":true},"directory_publications":3,"wal_bytes_written":7}
+        \\{"collection_max_setup_ns":1,"checkpoint_receipt_hits":2,"checkpoint_receipt_hats":9,"unresolved_primary_commits":8,"":{"unknown":true},"directory_publications":3,"wal_bytes_written":7}
     ;
     const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const parsed = try std.json.parseFromSlice(T, a, raw, opts);
@@ -153,6 +155,8 @@ test "wide generated object indexes preserve unknown keys, duplicates and null c
     const from_tree = try std.json.parseFromValue(T, a, tree.value, opts);
     defer from_tree.deinit();
     try std.testing.expectEqualDeep(parsed.value, from_tree.value);
+    try std.testing.expectEqual(1, parsed.value.collection_max_setup_ns.?);
+    try std.testing.expectEqual(2, parsed.value.checkpoint_receipt_hits.?);
     try std.testing.expectEqual(8, parsed.value.unresolved_primary_commits.?);
     try std.testing.expectEqual(3, parsed.value.directory_publications.?);
     try std.testing.expectEqual(7, parsed.value.wal_bytes_written.?);

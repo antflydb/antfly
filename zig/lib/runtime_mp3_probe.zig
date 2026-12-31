@@ -21,6 +21,8 @@ pub const antfly_shared_mp3 = options.shared and options.id != 0;
 fn run(n: u32) callconv(.c) usize {
     var state: synthesis.QmfState = .{};
     var samples: [576]f32 = @splat(0);
+    // Distinct channel histories expose swapped inputs and duplicated channels.
+    var right: [576]f32 = @splat(0);
     var pcm: [1152]f32 = undefined;
     var sum: usize = 0;
     for (0..n / 10) |i| {
@@ -28,7 +30,8 @@ fn run(n: u32) callconv(.c) usize {
         if (options.id % 2 == 0) {
             synthesis.synthesizeFrameMono(&state, &samples, pcm[0..576]) catch unreachable;
         } else {
-            synthesis.synthesizeFrameStereo(&state, &samples, &samples, &pcm) catch unreachable;
+            right[(i + 137) % right.len] = -@as(f32, @floatFromInt(i + 1));
+            synthesis.synthesizeFrameStereo(&state, &samples, &right, &pcm) catch unreachable;
         }
         const count = if (options.id % 2 == 0) 576 else 1152;
         sum +%= std.hash.Wyhash.hash(i, std.mem.sliceAsBytes(pcm[0..count]));

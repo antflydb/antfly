@@ -22,7 +22,9 @@ const mp4 = @import("media/src/mp4_audio.zig");
 fn capture(ctx: *anyopaque, pcm: []const f32, rate: u32, channels: u8) !void {
     const sum: *usize = @ptrCast(@alignCast(ctx));
     if (rate == 0 or channels == 0 or pcm.len == 0) return error.InvalidPcm;
-    sum.* +%= std.hash.Wyhash.hash(rate + channels, std.mem.sliceAsBytes(pcm));
+    // Chain blocks in playback order so a permutation cannot pass the check.
+    const format = (@as(u64, rate) << 8) | channels;
+    sum.* = @truncate(std.hash.Wyhash.hash(sum.* ^ format, std.mem.sliceAsBytes(pcm)));
 }
 
 fn run(n: u32) callconv(.c) usize {
