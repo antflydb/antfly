@@ -380,6 +380,83 @@ the publication failure. The restore checks on 6edc9a482b passed all
 six targeted cases, 170 ranked cohort checks and one applied-prefix
 notification check.
 
+#### Full redo log during maintenance
+
+Two clean-directory runs on 7c57786b03 each passed 596 of 597 Sources
+tests and both restart probes. Both failed `TestSourceMediaArtifactIntegration`
+with four `FileBusy` events at the retained reader's pin step. One also
+reported a catalog routing timeout. Two reduced runs reproduced the
+same failure in 40 tests with no routing timeout.
+
+One reduced run sampled the two physical slots and the synced hint every
+32 ms. The nearest samples before each failure showed the following
+sequence numbers. The samples bracket reader admission rather than
+observing the reader's exact instant.
+
+| Attempt | Newest physical slot | Folded through | Synced hint |
+| --- | ---: | ---: | ---: |
+| 1 | 21104 | 20961 | 20961 |
+| 2 | 21516 | 21177 | 21177 |
+| 3 | 22319 | 21771 | 21771 |
+| 4 | 23542 | 23227 | 23227 |
+
+Force the WAL to one remaining byte immediately before a deferred
+ledger reclaim and a deferred fold. A real slot write must publish its
+fold boundary and visibility proof even if the caller requested a
+deferred commit. A deferred record that actually fits must keep the
+previous durable boundary until sync. Exercise mapped and regionless
+readers while the writer still holds its lease. A cold export must see
+the same committed row without a second write, a close or a query retry.
+
+The one-byte control on 0b89540e29 expected checkpoint 11 but observed
+10. After the fix, a local integration of a56ca7d581 onto 7c57786b03
+(1701589107) passed all 40 reduced checks and three runs of 597 Sources
+checks. Each run used a fresh Lite root with the same grepaf client, then
+reopened the root and passed both restart probes. All three complete runs
+included media export. None required a client retry to overcome a busy pin.
+
+In the #2300 stack, c4b6e50ac0 still lost the durable frontier of a
+single extent (expected 2, found 1) and synced a reset in no-sync mode.
+On f7d0664b78 the Lite redo selection passed 99 checks and skipped the
+opt-in crash oracle. The separate reclamation selection passed 24.
+Reproduce the targeted storage tests with
+
+```sh
+cd zig
+zig build lite-native-test -Dstrip=true -j1 -Dlocal-inference=false \
+  -Dstatement-terminal-trace=true -Dstatement-test-faults=true \
+  '-Dtest-filter=lite redo log checkpoint' '-Dtest-filter=lite reclamation' \
+  '-Dtest-filter=redo overlay' -Dtest-filter=redo-only \
+  '-Dtest-filter=ride-along passes force no sync' \
+  '-Dtest-filter=redo differential oracle' \
+  '-Dtest-filter=an idle physical fold publishes its slot' \
+  '-Dtest-filter=a second writer-mode handle catches up'
+zig build lite-native-test -Dstrip=true -j1 -Dlocal-inference=false \
+  -Dstatement-terminal-trace=true -Dstatement-test-faults=true \
+  '-Dtest-filter=lite redo deferred reclamation' \
+  '-Dtest-filter=lite redo log a non-durable reclaim' \
+  '-Dtest-filter=lite redo regionless slot-only commit' \
+  '-Dtest-filter=lite redo mapped slot-only publication' \
+  '-Dtest-filter=lite redo log vacuum captures' \
+  '-Dtest-filter=lite redo idle recovery prefers' \
+  '-Dtest-filter=lite query snapshot' '-Dtest-filter=lite redo checkpoint reconciliation' \
+  '-Dtest-filter=lite redo handoff' '-Dtest-filter=lite redo writer handoff' \
+  '-Dtest-filter=lite allocator v4 certificate uncertain' \
+  '-Dtest-filter=lite redo stable snapshot' '-Dtest-filter=lite redo no-sync handoff' \
+  '-Dtest-filter=lite pipelined lease handoff'
+```
+
+Include the differential crash oracle explicitly
+with `ANTFLY_LITE_REDO_ORACLE_CRASH=1` before closing the recovery gate.
+
+One full run and the reduced run each logged a background context
+catalog timeout. A failing idle probe can consume its entire routing
+budget. Starting another discovery with the expired deadline backs off
+every worker sharing that round. The controlled clock on 3fa61936f0
+shows that a spent hint yields, only the context sweep is paced and
+the next attempt acquires routing with a fresh budget. The three focused
+checks passed. The log alone cannot identify which read used the budget.
+
 ### Delivery and failover controls
 
 The isolated b876050596 server passed the four hourly failover and
@@ -410,6 +487,22 @@ After a revoked credential is rejected, no retained read may reach the
 owner. Both cases passed on the same server after changing the fixture.
 Run `test_remote_document_revocation.py` with a packaged `antfly` binary
 and `ANTFLY_E2E_QUEPAXA=1`. A skipped backend cannot qualify delivery.
+
+On 78ba28d9bd ten separate one-page QuePaxa reproductions passed.
+The larger public run also passed all 20 checks, including the four
+one-page and multi-page merge cases, rollback, recovery, cold quorum
+changes, hourly reads, suspended portals and both owner revocations.
+Four separate query-builder revocations passed without skips.
+The route change applies only when transport proves the request was
+refused before dispatch. It preserves the original read floor and
+deadline. A lost response cannot authorize replay.
+
+On the #2300 stack a rejected renewal consumes that retained snapshot.
+Trying to cancel a join on the revoked handle therefore failed first
+with `RetainedReadNotFound`. d4e150a4ea uses separate retained handles
+to require both revocation and cancellation. On c4b6e50ac0 the table
+and scope groups passed 318 checks, and the retained join and related
+groups passed 182. These are separate Debug suites, with no skips or leaks.
 
 ## Earlier public recovery and placement checks
 
