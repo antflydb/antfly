@@ -1140,7 +1140,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
             ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_encrypted_mixed_merge_retries_after_generated_page_refusal generated-vector-rollback test_encrypted_mixed_merge 2
         )
     fi
-    ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 4
+    ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 8
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_PAGE=1 run_case test_statement_merge_resumes_after_metadata_owner_loss merge-interrupted test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_statement_merge_rolls_back_ineligible_page merge-rollback test_statement_merge 2
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_grouped_generation_survives_cold_data_quorum grouped-cold test_grouped_sources 2

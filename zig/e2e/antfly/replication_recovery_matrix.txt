@@ -104,6 +104,8 @@ test_replication_recovery.py::test_extension_lifecycle_survives_cold_catalog_quo
 test_schema_migration.py::test_distributed_schema_rebuild_across_gateways[{engine}]
 test_statement_merge.py::test_statement_merge_survives_cold_quorums[left-{engine}]
 test_statement_merge.py::test_statement_merge_survives_cold_quorums[right-lost-ack-{engine}]
+test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-receiver-{engine}]
+test_statement_merge.py::test_statement_merge_survives_cold_quorums[split-donor-lost-ack-{engine}]
 test_sql_population.py::test_population_and_lock_ownership_survive_cold_majorities[{engine}]
 test_sql_population.py::test_repeatable_read_renews_remote_snapshot[{engine}]
 test_system_catalog.py::test_credential_filtered_documents_survive_cold_owners[{engine}]
