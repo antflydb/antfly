@@ -25720,20 +25720,25 @@ static NSString *antfly_metal_shader_source(void) {
            "            for (uint i = lane; i < 8u * SLICE; i += 32u) { const uint r = i / SLICE; const uint d = i - r * SLICE; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d0 + d] = so[i] / lr; } }\n"
            "        }\n"
            "    }\n"
-           "}kernel void antfly_prefill_attention_sg8_hd64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<64u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "}kernel void antfly_prefill_attention_sg8_hd64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 31u) / 32u;\n"
+           "    antfly_prefill_attention_sg8<64u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
-           "kernel void antfly_prefill_attention_sg8_hd96(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<96u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_sg8_hd96(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 31u) / 32u;\n"
+           "    antfly_prefill_attention_sg8<96u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
-           "kernel void antfly_prefill_attention_sg8_hd128(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_sg8<128u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_sg8_hd128(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 31u) / 32u;\n"
+           "    antfly_prefill_attention_sg8<128u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
-           "kernel void antfly_prefill_attention_dsplit_hd256(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_dsplit<256u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_dsplit_hd256(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 7u) / 8u;\n"
+           "    antfly_prefill_attention_dsplit<256u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
-           "kernel void antfly_prefill_attention_dsplit_hd512(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
-           "    antfly_prefill_attention_dsplit<512u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
+           "kernel void antfly_prefill_attention_dsplit_hd512(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *spans [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint tiles = (p.q_len + 7u) / 8u;\n"
+           "    antfly_prefill_attention_dsplit<512u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, uint2(group % tiles, group / tiles));\n"
            "}\n"
            // tile-codegen:end attention.prefill_sg8 family
            // tile-codegen:begin attention.metal_paged_compatibility family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -38586,6 +38591,13 @@ static size_t antfly_metal_prefill_sg8_rows(size_t head_dim) {
     return head_dim > 128u ? 8u : 32u;
 }
 
+// The description's grid: one dimension, query tile fastest then head
+// (`prefill_attention.zig`), so the threadgroups in flight read one KV head.
+static MTLSize antfly_metal_prefill_sg8_grid(size_t q_len, size_t num_heads, size_t head_dim) {
+    const size_t rows = antfly_metal_prefill_sg8_rows(head_dim);
+    return MTLSizeMake(((q_len + rows - 1u) / rows) * num_heads, 1, 1);
+}
+
 static bool antfly_metal_handwritten_flash_prefill_eligible(
     antfly_metal_decode_runtime *runtime,
     uint32_t format,
@@ -40160,8 +40172,7 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
     } else if (prefill_sg8_pipeline != nil) {
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-        const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
+        antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, num_heads, head_dim), MTLSizeMake(128u, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
@@ -49151,8 +49162,7 @@ static int antfly_metal_apply_attention_f32_device(
                     [encoder setBytes:&prefill_params length:sizeof(prefill_params) atIndex:6];
                     [encoder setBytes:&no_spans length:sizeof(no_spans) atIndex:7];
                     [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-                    const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
-                    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
+                    antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, num_heads, head_dim), MTLSizeMake(128u, 1, 1));
                     antfly_metal_end_scoped_compute_encoder(encoder, encoder_owned);
                     if (frame_owned) {
                         antfly_metal_commit(command_buffer);
@@ -80438,8 +80448,7 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
     } else if (prefill_sg8_pipeline != nil) {
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16(antfly_metal_prefill_sg8_memory_bytes(head_dim)) atIndex:0];
-        const size_t rows_per_group = antfly_metal_prefill_sg8_rows(head_dim);
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + rows_per_group - 1u) / rows_per_group, num_heads, 1), MTLSizeMake(128u, 1, 1));
+        antfly_metal_dispatch_threadgroups(encoder, antfly_metal_prefill_sg8_grid(q_len, num_heads, head_dim), MTLSizeMake(128u, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
