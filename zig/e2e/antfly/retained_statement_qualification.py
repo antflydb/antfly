@@ -635,6 +635,7 @@ class StandbyPage:
     origin: str
     case: Workload = field(repr=False)
     continuation: dict = field(repr=False)
+    _warm_binding: str | None = field(default=None, repr=False)
 
     @staticmethod
     def _post(session, endpoint, case, request):
@@ -762,6 +763,22 @@ class StandbyPage:
         self.assert_current(backend, current)
         return promoted.status_code
 
+    def _binding(self, credential, control):
+        # Private to the fixture. Bind the exact request, expected image and
+        # both bearer values, even if a credential is replaced under the same
+        # key ID. Neither the binding nor its inputs go into the receipt.
+        return canonical_json_sha256(
+            [
+                self.origin,
+                self.case.mode,
+                self.case.table,
+                self.case.rows,
+                self.continuation,
+                (credential["key_id"], credential["encoded"]),
+                (control["key_id"], control["encoded"]),
+            ]
+        )
+
     def assert_withdrawn(self, client, credential, control):
         # This credential was valid when the primary issued and resumed the
         # page. Its withdrawal must win even on a listener missing that cut.
@@ -783,6 +800,35 @@ class StandbyPage:
             # Its warmed account must not restore authority to the retired key.
             deny(fresh.continuation, fresh.case)
             deny(self._first_request(), fresh.case)
+        # Keep the sibling's exact page for the promoted listener's restart.
+        # A newly captured page on the cold process proves a different claim.
+        return responses, replace(
+            fresh, _warm_binding=fresh._binding(credential, control)
+        )
+
+    def assert_reopened(self, client, current, credential, control):
+        """Retry the promoted writer's warm continuation with both identities."""
+        assert client.url == self.origin
+        assert (self.case.mode, self.case.table) == (current.mode, current.table)
+        current.assert_rows(self.case.rows, include_later=True)
+        if self._warm_binding != self._binding(credential, control):
+            raise AssertionError("standby restart changed the warm page or its readers")
+        responses = []
+        with bearer_reader(client, credential) as withdrawn:
+
+            def deny():
+                response = self._post(
+                    withdrawn.session, self.origin, self.case, self.continuation
+                )
+                self._assert_withheld(response, 401, current)
+                responses.append(response)
+
+            # Check both before and after the successful reader warms the
+            # account. No first-page request can replace the original cut.
+            deny()
+            with bearer_reader(client, control) as reader:
+                self.resume(reader, responses=responses)
+            deny()
         return responses
 
     def assert_fenced(self, backend, current):

@@ -147,7 +147,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-197 engine regressions. They include separate 4,096-range proof recovery
+201 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -157,7 +157,12 @@ for split delivery and QuePaxa, interrupted QuePaxa learner
 transfers, graph filters with row grants and active table replacement
 fences. The gates also cover voter journal and checkpoint publication,
 rewrap cleanup, graph denials at cutover, canceled point reads and
-native restore evidence across cold reopen. The sixth packaged drill
+native restore evidence across cold reopen. Four hot standby checks
+require the promoted primary to preserve its log through two restarts and
+a key rewrap, refuse a substituted slot store, reject malformed ownership
+records and preserve any suffix whose ownership is uncertain.
+
+The sixth packaged drill
 requires both rolling catalog rotation and encrypted voter replacement.
 Check the three cold receipts, the replacement disk remount, and quorum
 reads with each survivor separately. A mounted-only result cannot stand

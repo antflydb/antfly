@@ -6351,6 +6351,7 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
                 (f"streamed-retained-{mode}", [200, 200]),
                 (f"primary-retained-{mode}", [401, 200, 200, 401, 401]),
                 (f"promoted-retained-{mode}", [401, 200, 200, 401, 401]),
+                (f"cold-promoted-resume-{mode}", [401, 200, 401]),
                 (f"cold-promoted-retained-{mode}", [401, 200, 200, 401, 401]),
                 (f"primary-{mode}-projection", [200, 401]),
                 (f"promoted-{mode}-projection", [200, 401]),
@@ -6470,6 +6471,47 @@ def test_query_revocation_evidence(tmp_path, focus, scenario, step, statuses):
     props.remove(props.find(f"property[@name='query_revocation.{step}']"))
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="missing query revocation"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "before-warm",
+        "after-fresh",
+        "early-projection",
+        "substituted",
+        "denied",
+        "late-grant",
+    ],
+)
+def test_standby_requires_exact_warm_page_recovery_sequence(tmp_path, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.STANDBY_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    test = "test_standby_promotion_preserves_statement_grants"
+    props = next(c for c in suite if c.get("name") == test).find("properties")
+    name = "query_revocation.cold-promoted-resume-relational"
+    marker = props.find(f"property[@name='{name}']")
+    if change in ("before-warm", "after-fresh"):
+        props.remove(marker)
+        if change == "before-warm":
+            props.insert(0, marker)
+        else:
+            props.append(marker)
+    elif change == "early-projection":
+        projection = props.find(
+            "property[@name='query_revocation.cold-promoted-document-projection']"
+        )
+        props.remove(projection)
+        props.insert(list(props).index(marker), projection)
+    elif change == "substituted":
+        marker.set("name", name.replace("relational", "document"))
+    else:
+        codes = "401:409:401" if change == "denied" else "401:200:200"
+        marker.set("value", f"{test}:{codes}")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="invalid query revocation"):
         local.verify_results(path, matrix)
 
 
@@ -6779,7 +6821,7 @@ def test_encryption_release_executes_every_shared_engine_case():
     ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
     missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
     assert not missing
-    assert len(_engine_results()) == 197
+    assert len(_engine_results()) == 201
 
 
 @pytest.mark.parametrize(
@@ -7046,6 +7088,9 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "missing-promoted-rows",
         "missing-streamed-resume",
         "promoted-foreign-cut",
+        "cold-missing-warm-page",
+        "cold-warm-page-unavailable",
+        "cold-warm-page-disclosed",
         "cold-denied-control",
         "cold-reused-credential",
         "cold-missing-projection",
@@ -7322,6 +7367,12 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
                 revocations[statement]["streamed-retained-document"] = [200]
             elif fault == "promoted-foreign-cut":
                 revocations[statement]["promoted-retained-relational"][0] = 409
+            elif fault == "cold-missing-warm-page":
+                del revocations[statement]["cold-promoted-resume-document"]
+            elif fault == "cold-warm-page-unavailable":
+                revocations[statement]["cold-promoted-resume-relational"][1] = 409
+            elif fault == "cold-warm-page-disclosed":
+                revocations[statement]["cold-promoted-resume-document"][-1] = 200
             elif fault == "cold-denied-control":
                 revocations[statement]["cold-promoted-retained-document"][2] = 401
             elif fault == "cold-reused-credential":

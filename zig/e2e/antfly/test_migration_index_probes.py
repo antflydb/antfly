@@ -1993,12 +1993,13 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
 
     monkeypatch.setattr(readers, "requests", SimpleNamespace(Session=session))
     with pytest.raises(AssertionError) if fault else nullcontext():
-        responses = page.assert_withdrawn(
+        responses, fresh = page.assert_withdrawn(
             SimpleNamespace(url=endpoint),
             dict(key_id=1, encoded="old"),
             dict(key_id=2, encoded="sibling"),
         )
         assert [r.status_code for r in responses] == [401, 200, 200, 401, 401]
+        assert fresh.origin == endpoint and [fresh.continuation] == authorized
     expected = ["Bearer old"]
     if fault not in ("missing_cut", "token", "source"):
         expected.append("Bearer sibling")
@@ -2009,6 +2010,152 @@ def test_withdrawn_page_requires_auth_denial_and_fresh_sibling_cut(
                 if fault in (None, "fresh_allowed", "fresh_disclosed"):
                     expected.append("Bearer old")
     assert calls == expected
+
+
+def test_promoted_verifier_does_not_warm_the_retained_reader(monkeypatch):
+    import test_standby as ha
+
+    users = []
+    replies = iter(
+        [
+            _reader_reply(403),
+            _reader_reply(503, code="ha_mutation_not_replicated"),
+            _reader_reply(409, error="StoreRootEnrollmentChanged"),
+        ]
+    )
+    listener = SimpleNamespace(
+        auth_url="auth",
+        request_raw=lambda *args, **kwargs: next(replies),
+        post=lambda path, body: body,
+    )
+    monkeypatch.setattr(ha, "AuthApi", lambda url, node: listener)
+    monkeypatch.setattr(ha, "_wait_for_admin_auth", lambda url: True)
+    monkeypatch.setattr(ha, "_as", lambda client, user, password: users.append(user))
+    cluster = SimpleNamespace(standby=SimpleNamespace(url="promoted"))
+    assert (
+        ha._authenticated_promoted_writer(cluster, {"pq_key_id": "a" * 64}) is listener
+    )
+    assert users == ["revoked", "admin"]
+    assert not list(replies)
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "origin",
+        "mode",
+        "membership",
+        "changed_request",
+        "reader",
+        "retired",
+        "reader_token",
+        "retired_token",
+        "changed_image",
+        "cold_disclosure",
+        "lost_cut",
+        "reissued_cut",
+        "missing_row",
+        "extra_row",
+        "warmed_disclosure",
+    ],
+)
+def test_promoted_reader_resumes_the_same_warm_page_after_restart(
+    monkeypatch, mode, fault
+):
+    import retained_statement_qualification as readers
+
+    case = next(c for c in readers.cases() if c.mode == mode)
+    rows = case.rows | {"later": case.later}
+    old = readers.StandbyPage("former", case, {"remote_snapshot": "native2:former"})
+    warm = SimpleNamespace(url="promoted")
+    cold = SimpleNamespace(url="other" if fault == "origin" else warm.url)
+    retired = {"key_id": 1, "encoded": "withdrawn"}
+    control = {"key_id": 2, "encoded": "sibling"}
+    calls = []
+    saved = []
+
+    def listener(client, credential):
+        def post(url, *, json, headers, allow_redirects, timeout):
+            assert url == f"{warm.url}/tables/{case.table}/query"
+            assert headers == {"Prefer": "retained-snapshot"} and not allow_redirects
+            if client is cold:
+                calls.append((credential["encoded"], json))
+            if credential is retired:
+                denied = _reader_reply(401, error="unauthorized")
+                if client is cold and fault == "cold_disclosure":
+                    denied.headers["X-Detail"] = json["remote_snapshot"]
+                if client is cold and fault == "warmed_disclosure" and len(calls) == 3:
+                    denied = _reader_reply(200, responses=[])
+                return denied
+            token = "native2:promoted"
+            if client is cold and fault == "lost_cut":
+                return _reader_reply(409, error="retained_query_snapshot_unavailable")
+            if "remote_snapshot" in json:
+                keys = sorted(rows)[1:]
+                if client is warm:
+                    saved.append(json)
+                elif fault == "reissued_cut":
+                    token = "native2:new"
+                elif fault == "missing_row":
+                    keys.pop()
+                elif fault == "extra_row":
+                    keys.append(keys[-1])
+            else:
+                keys = [min(rows)]
+            hits = [{"_id": key, "_source": rows[key], "_sort": [key]} for key in keys]
+            return _reader_reply(
+                responses=[{"remote_snapshot": token, "hits": {"hits": hits}}]
+            )
+
+        return nullcontext(
+            SimpleNamespace(session=SimpleNamespace(post=post), api_url=client.url)
+        )
+
+    monkeypatch.setattr(readers, "bearer_reader", listener)
+    _, promoted = old.assert_withdrawn(warm, retired, control)
+    (expected,) = saved
+    if fault == "mode":
+        case = next(c for c in readers.cases() if c.mode != mode)
+    elif fault == "membership":
+        promoted.case.rows.pop("later")
+    elif fault == "changed_request":
+        promoted.continuation["search_after"] = ["changed"]
+    elif fault == "reader":
+        control = {"key_id": 3, "encoded": "another-reader"}
+    elif fault == "retired":
+        retired = {"key_id": 4, "encoded": "another-withdrawn"}
+    elif fault == "reader_token":
+        control["encoded"] = "substituted-sibling"
+    elif fault == "retired_token":
+        retired["encoded"] = "substituted-withdrawn"
+    elif fault == "changed_image":
+        # The first row is outside the continuation. Changing both copies
+        # must still fail before serving a page from a different image.
+        first = min(case.rows)
+        for expected_rows in (case.rows, promoted.case.rows):
+            expected_rows[first]["body"] = "changed"
+    with pytest.raises(AssertionError) if fault else nullcontext():
+        replies = promoted.assert_reopened(cold, case, retired, control)
+        assert [reply.status_code for reply in replies] == [401, 200, 401]
+    count = {
+        "cold_disclosure": 1,
+        "lost_cut": 2,
+        "reissued_cut": 2,
+        "missing_row": 2,
+        "extra_row": 2,
+        "warmed_disclosure": 3,
+        None: 3,
+    }.get(fault, 0)
+    assert (
+        calls
+        == [
+            ("withdrawn", expected),
+            ("sibling", expected),
+            ("withdrawn", expected),
+        ][:count]
+    )
 
 
 @pytest.mark.parametrize("mode", migration.MODES)

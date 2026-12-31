@@ -20137,9 +20137,41 @@ table grant before capture. In each restricted case, the destination's
 public fields remain readable while both briefs and their derived results
 stay hidden.
 
+#### Recovering a promoted writer
+
+The timeline switch fixes the standby's final read position. The primary
+can append past that position. During adoption, Antfly flushes the switch
+and appends a terminal ownership record to the local progress WAL before
+allowing primary writes. The record identifies the timeline, epoch, switch
+position and digest. On protected storage it also binds the receive log
+and slot store to their directory IDs. Rewrapping those directories
+preserves the IDs. Keep all three directories and their key references
+together when backing up or restoring a promoted writer.
+
+On restart the [receiver](pkg/antfly/src/replication/hot_standby/standby.zig)
+checks the records through the durable log tail. The
+[primary](pkg/antfly/src/replication/hot_standby/primary.zig) must reopen
+the same protected slot store before continuing at the next log position.
+The receiver's last safe read stays at the original switch. An older binary
+that only understands progress records at version 1 cannot read the
+version 2 ownership record. Upgrade recovery tools before promoting.
+
+If restart reports `PromotionRecoveryRequired`, keep both writers fenced.
+Preserve copies of the receive log, progress WAL, slots and database.
+After an interrupted ownership change, reopen the intact set with the
+same build to determine whether the record committed. If a log suffix
+exists without evidence of which writer owns it, recovery stops before
+truncation. Do not delete progress, reset slots or truncate to the switch.
+Reconcile the suffix against the original writer's durable history and
+acknowledgements before selecting a verified recovery source. An older
+seed alone cannot establish that all later writes are present.
+
 The [standby scope](../scripts/recovery/local_transport.py) covers context
 vectors, artifact sources, ranked graphs, SQL and Cypher statements.
-The statement cases check both seeded and replicated publications.
+The statement cases check both seeded and replicated publications. For
+document and relational reads, the cold promoted writer must deny a revoked
+key, serve the authorized sibling's saved continuation and deny the same
+revoked key again, before running fresh queries.
 A sixth case checks metadata seed activation and retirement.
 Run the scope from the repository root on macOS or Linux with the
 encrypted volume fixture prerequisites.

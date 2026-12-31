@@ -316,6 +316,7 @@ RECLAIM_CASES = {
 MANAGED_SQL_FOCUS = "encrypted-managed-sql"
 STANDBY_FOCUS = "encrypted-standby-recovery"
 STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
+STANDBY_STATEMENT_CASE = "test_standby_promotion_preserves_statement_grants"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
 ROLL_UPGRADE_FOCUS = "released-raft-rolling"
@@ -834,7 +835,7 @@ FOCUSED = {
             "test_standby_promotion_preserves_context_vectors": (None,),
             "test_standby_promotion_preserves_artifact_source_access": (None,),
             "test_standby_promotion_preserves_ranked_graph_grants": (None,),
-            "test_standby_promotion_preserves_statement_grants": (None,),
+            STANDBY_STATEMENT_CASE: (None,),
             "test_standby_promotion_preserves_cypher_statement_grants": (None,),
         },
     },
@@ -1861,24 +1862,31 @@ def query_revocation_steps(test):
             "primary-digest-index": ("200:200:403:403",),
             "promoted-digest-index": ("200:200:403:403",),
         }
-    if name == "test_standby_promotion_preserves_statement_grants":
+    if name == STANDBY_STATEMENT_CASE:
         # The seed exercises SQL grants. In active HA, SQL POST is fenced
         # before auth. Retained queries and projections must still check
         # credentials on the live primary, promotion and cold recovery.
-        steps = {"selector-regrant": ("200:403:200",)}
+        # Preserve execution order in JUnit. Both warm pages must be
+        # resumed before any fresh projection or query on the cold writer.
+        steps = {f"seed-sql-{mode}": ("200:403:200",) for mode in migration.MODES}
+        steps["selector-regrant"] = ("200:403:200",)
         for mode in migration.MODES:
-            steps[f"seed-sql-{mode}"] = ("200:403:200",)
-            steps[f"streamed-{mode}-projection"] = ("200",)
             steps[f"streamed-retained-{mode}"] = ("200:200",)
+            steps[f"streamed-{mode}-projection"] = ("200",)
         for role in ("primary", "promoted", "cold-promoted"):
-            steps[f"{role}-statement"] = ("200:200:403:403:401",)
-            steps[f"{role}-digest-index"] = ("200:200:403:403",)
+            if role == "cold-promoted":
+                # Reuse the warm writer's continuation first. The revoked
+                # key must be denied on either side of the sibling's resume.
+                for mode in migration.MODES:
+                    steps[f"cold-promoted-resume-{mode}"] = ("401:200:401",)
             for mode in migration.MODES:
-                steps[f"{role}-{mode}-projection"] = ("200:401",)
-                steps[f"{role}-sql-guard-{mode}"] = ("503:503",)
                 # Old continuation denied, sibling captures and resumes,
                 # retired key denied on both sibling cut and a new query.
                 steps[f"{role}-retained-{mode}"] = ("401:200:200:401:401",)
+                steps[f"{role}-{mode}-projection"] = ("200:401",)
+                steps[f"{role}-sql-guard-{mode}"] = ("503:503",)
+            steps[f"{role}-digest-index"] = ("200:200:403:403",)
+            steps[f"{role}-statement"] = ("200:200:403:403:401",)
         return steps
     if name in (
         "test_standby_promotion_preserves_context_vectors",
@@ -1931,6 +1939,8 @@ def query_revocations(case, unmatched):
         observed[step] = [int(status) for status in valid[value].split(":")]
     if missing := expected.keys() - observed.keys():
         raise ValueError(f"missing query revocation evidence: {test}/{sorted(missing)}")
+    if test == STANDBY_STATEMENT_CASE and list(observed) != list(expected):
+        raise ValueError(f"invalid query revocation order: {test}")
     return observed
 
 

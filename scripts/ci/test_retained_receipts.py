@@ -304,6 +304,45 @@ class RetainedReceipts(unittest.TestCase):
                 function_flow((STANDBY / adapter).read_text(), "adminPromotionHandoff"),
             )
 
+    def test_adoption_seals_the_original_cut_before_transferring_the_log(self):
+        protocol = SERVER / "replication/hot_standby"
+        standby = (protocol / "standby.zig").read_text()
+        primary = (protocol / "primary.zig").read_text()
+        transfer = function_flow(primary, "adoptPromotedStandby")
+        steps = [
+            transfer.index("validatePromotedLog("),
+            transfer.index("SlotStore.open("),
+            transfer.index("sealAdoptionLocked(handoff,slots.directory_store_id)"),
+            transfer.index("consumePromotedReceiveLogLocked("),
+        ]
+        self.assertEqual(steps, sorted(steps))
+        self.assertIn("ring.create_if_missing=false", transfer)
+        seal = function_flow(standby, "sealAdoptionLocked")
+        self.assertIn("handoff.requireLog(", seal)
+        self.assertIn("switchDigest(", seal)
+        steps = [
+            seal.index("receive_log.wal.sync(true)"),
+            seal.index("adoption_uncertain=true"),
+            seal.index("progress_wal.appendSynced("),
+            seal.index("adoption_uncertain=false"),
+        ]
+        self.assertEqual(steps, sorted(steps))
+        opening = function_flow(standby, "open")
+        self.assertLess(
+            opening.index("standby.switchDigest("),
+            opening.index("standby.progress_state.received_lsn=durable_received_lsn"),
+        )
+        self.assertIn("error.PromotionRecoveryRequired", opening)
+        self.assertIn("visitRecords(", function_flow(standby, "validateReceivedLog"))
+        for method in (
+            "receiveLocked",
+            "bootstrapCheckpoint",
+            "applyAvailableLockedWithOptions",
+            "promote",
+        ):
+            with self.subTest(method=method):
+                self.assertIn("tryself.checkReceiver()", function_flow(standby, method))
+
     def test_quepaxa_snapshot_donors_retain_a_scoped_encrypted_offer(self):
         peer = (SERVER / "quepaxa/peer.zig").read_text()
         for method in (

@@ -2814,9 +2814,9 @@ def _setup_context_standby(cluster, monkeypatch, echo_generator):
     return api
 
 
-def _assert_standby_verifier(api, identity):
+def _assert_standby_verifier(api, identity, *, nonadmin="both_tables"):
     path = "/store-roots/enrollment-status"
-    _as(api, "both_tables", "both_tables")
+    _as(api, nonadmin, nonadmin)
     denied = api.request_raw("POST", path, json=identity, timeout=15)
     assert denied.status_code == 403, denied.text
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -3415,7 +3415,9 @@ def _seed_context_standby(
 def _authenticated_promoted_writer(cluster, identity):
     promoted = AuthApi(cluster.standby.url + DB_API_ROOT, cluster.standby)
     assert _wait_for_admin_auth(promoted.auth_url)
-    _assert_standby_verifier(promoted, identity)
+    # Keep the account that owns the two retained-page keys cold. The
+    # independent seeded user still has read access but cannot enroll roots.
+    _assert_standby_verifier(promoted, identity, nonadmin="revoked")
     return promoted
 
 
@@ -4723,13 +4725,17 @@ def _check_standby_statement_grants(
     _confirm_answer_withdrawal(cluster, api, keys, retired["key_id"], before, response)
     lsn = _primary_lsn(cluster)
     documents = ("seeded", "streamed")
+    promoted_pages = {}
 
     def no_access(client):
         return [check(client, key, allowed=False) for key in documents]
 
     def verify(client, *, role="promoted"):
         for case in cases:
-            observed = pages[case.mode].assert_withdrawn(client, retired, reader)
+            observed, fresh = pages[case.mode].assert_withdrawn(client, retired, reader)
+            if role == "promoted":
+                assert case.mode not in promoted_pages
+                promoted_pages[case.mode] = fresh
             _record_revocation(request, f"{role}-retained-{case.mode}", *observed)
             current = _standby_projection(client, case, reader)
             rejected = _standby_projection(client, case, retired, revoked=True)
@@ -4773,7 +4779,13 @@ def _check_standby_statement_grants(
     promoted, receipt = _promote_context_standby(cluster, lsn, identity)
     _check_promoted_source_revocation(promoted, verify, no_access, check_revoked)
     if cases:
+        assert promoted_pages.keys() == set(statements.MODES)
         recovered = _restart_promoted_statement_writer(cluster, receipt, identity)
+        for case in cases:
+            observed = promoted_pages[case.mode].assert_reopened(
+                recovered, case, retired, reader
+            )
+            _record_revocation(request, f"cold-promoted-resume-{case.mode}", *observed)
         verify(recovered, role="cold-promoted")
         check_revoked(recovered, no_access)
 

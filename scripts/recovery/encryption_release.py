@@ -288,7 +288,7 @@ def _standby_promotion(report, pins):
 
     # SQL is admitted before seeding. The active HA listener fences SQL
     # POST. Check retained pages and projections through cold promotion.
-    statement = "test_standby.py::test_standby_promotion_preserves_statement_grants"
+    statement = f"test_standby.py::{local.STANDBY_STATEMENT_CASE}"
     required = {
         name
         for mode in contract.MODES
@@ -296,6 +296,7 @@ def _standby_promotion(report, pins):
             f"seed-sql-{mode}",
             f"streamed-{mode}-projection",
             f"streamed-retained-{mode}",
+            f"cold-promoted-resume-{mode}",
         )
     }
     for role in ("primary", "promoted", "cold-promoted"):
