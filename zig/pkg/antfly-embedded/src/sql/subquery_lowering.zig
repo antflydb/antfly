@@ -437,7 +437,18 @@ const Builder = struct {
         };
         var keys: std.ArrayList(Key) = .empty;
         var range: ?Key = null;
-        const residual = if (original.predicate) |predicate| try self.extract(try self.predicateScalar(predicate), local, &keys, if (exists) &range else null) else null;
+        const residual = if (original.predicate) |predicate| residual: {
+            const filter = try self.predicateScalar(predicate);
+            break :residual self.extract(filter, local, &keys, if (exists) &range else null) catch |err| {
+                // A grouped key and a single extremum cannot represent
+                // arbitrary comparisons. Before attaching a producer, keep
+                // the entire predicate in the child's correlation frame.
+                // Nested reads need their own lexical binding and demand.
+                if (err == error.UnsupportedSqlShape and exists and !has(filter))
+                    return self.existsProducer(original, null);
+                return err;
+            };
+        } else null;
         var query = original.*;
         query.order_by = &.{};
         query.count_all = false;
@@ -453,7 +464,10 @@ const Builder = struct {
         for (probes, 0..) |*probe, index| {
             const projection = original.columns[index];
             probe.* = projection.expression orelse try self.scalar(.{ .column = projection.field });
-            if (self.referencesOuter(probe.*, local)) return error.UnsupportedSqlShape;
+            if (self.referencesOuter(probe.*, local)) {
+                if (has(probe.*)) return error.UnsupportedSqlShape;
+                return self.existsProducer(original, null);
+            }
         }
         const columns = try self.alloc.alloc(ast.Projection, keys.items.len + 2);
         const groups = try self.alloc.alloc(*const ast.Scalar, keys.items.len);

@@ -983,6 +983,10 @@ test "SQL derived demand keeps set output separate from correlated lexical input
 
 test "SQL derived demand preserves existence after set comparisons grouping and paging" {
     try checkDerivedResults(&.{
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT 1/(v-v) FROM (VALUES (1),(1),(NULL)) s(v) WHERE v<>r.k) ORDER BY k", .expected = &.{ 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE NOT EXISTS (SELECT 1 FROM (VALUES (1,1),(2,3),(3,NULL)) s(v,w) WHERE s.v=r.k AND s.w<>r.k) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT 1 FROM (VALUES (1),(3)) s(v) WHERE s.v>r.k-1 AND s.v<r.k+1) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT r.k FROM (VALUES (1),(3)) s(v) WHERE v=r.k) ORDER BY k", .expected = &.{ 1, 3 } },
         .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT v FROM (VALUES (1),(2)) s(v) INTERSECT SELECT r.k) ORDER BY k", .expected = &.{ 1, 2 } },
         .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE NOT EXISTS (SELECT r.k EXCEPT SELECT v FROM (VALUES (1),(2)) s(v)) ORDER BY k", .expected = &.{ 1, 2 } },
         .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT v FROM (VALUES (1),(2)) s(v) UNION ALL SELECT r.k) ORDER BY k", .expected = &.{ 1, 2, 3 } },

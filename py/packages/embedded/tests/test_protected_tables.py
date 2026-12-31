@@ -1463,6 +1463,11 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
             (projection + "ORDER BY n, a._id", ordered[2:] + ordered[:2]),
             ("WITH d AS (SELECT DISTINCT notes FROM reports) SELECT count(*) FROM d", [["3"]]),
             (
+                "SELECT a._id FROM reports a WHERE EXISTS "
+                "(SELECT 1 FROM reports b WHERE a.notes=b.notes AND b._id<>a._id) ORDER BY a._id",
+                [["a"], ["b"]],
+            ),
+            (
                 "SELECT a._id FROM reports a WHERE a.notes IN (SELECT notes FROM reports WHERE visits=2 "
                 "EXCEPT SELECT notes FROM reports WHERE visits=3) ORDER BY a._id",
                 [["c"]],
