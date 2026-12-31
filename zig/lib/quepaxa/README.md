@@ -1962,6 +1962,33 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### SQL owner recovery across generation changes
+
+When a private foreign-key parent loses its image, another relation in
+the cohort can still have a live native owner. That owner must fence the
+old image before installing the replacement. The data server rebuilds
+the command from the catalog decision and checks the phase, catalog
+incarnation, store, generation and group fence. It pins the destination
+through installation and verification of the native receipt. A lost
+predecessor still needs its loss proof.
+
+A pooled socket can outlive the native owner process. In the released
+parent case, both engines observed a truncated response on the first
+child insert after recovery. A strong read can make one more signed
+request on the same pinned route after a disconnect, subject to the
+original deadline and cancellation. HTTP refusals end the attempt.
+This retry never resubmits the insert.
+
+The [shared recovery matrix](../../e2e/antfly/replication_recovery_matrix.txt)
+includes 15 pairs from the [SQL boot suite](../../e2e/antfly/test_sql_boot_enrollment.py).
+Each pair needs a successful SQL request on both data listeners. The
+pre-stamp crash injection runs separately on Debug builds. On stripped
+Debug build
+`bd1501d89b52886ee7867865e3c725755d1cf7882c58294ef29d212f7364579e`,
+both engines passed the parent-only loss cases at staging, activation
+and release. Both also passed a separate release-point run that counted
+disconnects.
+
 ### Encrypted voter replacement
 
 The [enrolled-owner test](../../e2e/antfly/test_sql_boot_enrollment.py)
@@ -2013,6 +2040,11 @@ shard hosts ran Raft/Raft, QuePaxa/Raft and QuePaxa/QuePaxa. The managed
 file cohort replicates independently. Each run issued 4,160 writes, restored
 a lagging voter, elected a cold majority, transferred the checkpoint and
 checked both later writes and reopen.
+
+With the default file cipher and strict PQ, the same 4,160-write
+workload passed on QuePaxa/QuePaxa (`499e27d7a4ad`) and on both
+QuePaxa/Raft and Raft/Raft (`d176f200829f`). These runs include
+the revised receipt lookup budget.
 
 ### December 31 UTC splitting a table with an active DAG
 
