@@ -22448,3 +22448,58 @@ stinkbug.
   DiffusionGemma, and it is still the `--tower source` arm. Revisit once
   those models move to the shared block.
 - The tower's 280-token gap to llama.cpp (kernels).
+
+### Follow-ups on the served path, 2026-12-31
+
+**Tower at 1,098 tokens with replay** (escape storage change in;
+glowworm, same method as above, medians of passes 8 to 15, two rounds, ms;
+rows identical):
+
+| Case | source | planned |
+|---|---|---|
+| E2B, 1,098 tokens | 398.1 / 402.0 | 389.2 / 405.2 |
+| E4B, 1,098 tokens | 393.6 / 396.9 | 394.2 / 395.0 |
+| A4B, 1,098 tokens | 716.5 / 733.5 | 689.0 / 684.3 |
+
+E2B replays on every request from the fifth one (stats). A4B records no
+replay program. Four of its 366 frame inputs are tower weights that are
+not CUDA model constants: three BF16 matrices of 4,958,208 values and the
+F32 input projection, 3,244,032 values. They are uploaded again on every
+request (44.8 MB moved, over the staging bound), so the forward reads
+them in place. Making them model constants is projector weight residency
+work and is not done. Escape storage reported by `ANTFLY_INFERENCE_PLAN_STATS=1`
+(new "escapes" line): A4B 280 tokens 1 slot, 6.1 MB (caps 9.2 / 67 MB);
+A4B 1,120 tokens 1 slot, 24.7 MB (caps 37.6 / 150 MB). Nothing came near
+the total, so escapes have no eviction yet.
+
+**Tower at 280 tokens against llama.cpp.** Per-op profile of the planned
+E2B tower (frames off, each op synchronized, about 81 ms): clamps 22.0 ms
+(224 calls), projections 20.4 ms (113), attention 17.1 ms (16), RMS norm
+10.0 ms (81), gated activation 6.7 ms (16), adds 2.7 ms (40), norm-rope
+1.6 ms (32). E4B is the same shape. The clamps are the clipped linears'
+input and output bounds, run as separate kernels.
+`clippedLinear` fuses them into the F16 activation staging and runs a
+clamp after the GEMM, but CUDA takes it only for F16 weights, and the
+compact projector weights are not F16. Folding both bounds into the
+projection for the compact formats is the largest item toward llama.cpp's
+72 to 76 ms. Not started.
+
+**Whisper encoder on CUDA plans.** Still eager by default. Two refusals
+were fixed:
+- The forward uploaded its position ids inside itself
+  (`ComputeBackend.embeddingLookup` on a recording backend). They now go
+  up before the forward, with the features (`plannedWhisperEncoder`,
+  `whisper.encoderPositionIds`).
+- CUDA im2col declined while a frame recorded, so the framed run took the
+  direct convolution and parted from its guide (`PlanDiverged at
+  conv1dIm2col`). It now runs inside frames.
+
+The frame now declines at the encoder attention
+(`denseSeq2seqF16Attention` refuses any capture,
+`CudaGraphCaptureUnsafeMatmulPlan at unmaskedAttentionTensorCore`). Its
+default vendor (cuDNN) branch would have to run in a frame or be bypassed
+there with the same bits. Interim timing before these fixes (no replay,
+exclusive lane, small, 10 s, total ms): eager 106.4 / 108.3, planned
+111.6 / 110.1; 60 s: 209.5 / 207.5 against 214.0 / 212.6. Same
+transcripts. These commits are not verified on Metal or native, where the
+features upload also moved out of the forward.
