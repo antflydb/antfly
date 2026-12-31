@@ -28,6 +28,10 @@ from .evidence import file_generation
 from .generations import path_absent
 from .replica_directories import replica_wal_path
 from .quepaxa import (
+    CATALOG_APP,
+    CATALOG_GROUP,
+    catalog_snapshot_owner,
+    require_catalog_binding,
     CheckpointPrefixes,
     Shard,
     applied_checkpoint,
@@ -37,6 +41,9 @@ from .quepaxa import (
 
 SELECTOR_NAME = "quepaxa-voter-wal.v1"
 SNAPSHOT_NAME = "quepaxa-compaction-snapshot.v1"
+REBUILD_PENDING = frozenset(
+    ("quepaxa-rebuild.pending", "quepaxa-rebuild.pending.partial")
+)
 HISTORY_PACKAGE = "quepaxa-handoff-archive.v1"
 # These are separately wrapped images, not payloads under wal/directory.key.
 # Even a partial transfer can already contain a recoverable key envelope.
@@ -54,6 +61,7 @@ TRANSFER_NAMES = frozenset(
     # moves into a generation as SNAPSHOT_NAME. Its progress marker only
     # contains hashes and offsets.
     "quepaxa-voter-snapshot.partial",
+    SNAPSHOT_NAME + ".rewrap",
 }
 
 
@@ -96,6 +104,8 @@ def transfer_member(name):
 def require_transfer_coverage(generations, approved=()):
     """Only explicitly pinned history packages have a native replay receipt."""
     expected = set(approved)
+    if any(path.name in REBUILD_PENDING for path in generations):
+        raise ValueError("unfinished QuePaxa catalog rebuild")
     actual = {p for p in generations if transfer_member(p.name)}
     if actual != expected or any(
         not generations[p][2] or not stat.S_ISREG(p.lstat().st_mode) for p in actual
@@ -142,10 +152,49 @@ class WalGeneration:
     selector_sha256: str | None = None
     install_tag: str | None = None
 
+    def catalog_pin(self, owner, voters, voter_generation):
+        """The catalog verifies its own AFMJSNP1 cut, without a data install tag."""
+        incarnation, app, group, epoch, node, role = parse_consensus_owner(owner)
+        if (
+            (app, group, epoch, role) != (CATALOG_APP, CATALOG_GROUP, 1, "wal")
+            or self.generation_id is None
+            or self.checkpoint not in ("root", "install_snapshot")
+            or self.install_tag is not None
+        ):
+            raise ValueError("expected selected QuePaxa catalog WAL")
+        pin = self._anchors(group)
+        pin.update(
+            catalog_owner=catalog_snapshot_owner(incarnation),
+            catalog_voters=list(voters),
+            catalog_node=node,
+            voter_generation=voter_generation,
+            catalog_install=self.checkpoint == "install_snapshot",
+        )
+        require_catalog_binding(pin)
+        return pin
+
+    def matches_pin(self, pin):
+        """Compare physical selection, with catalog authority checked by the caller."""
+        if self.snapshot is None:
+            return False
+        if "catalog_owner" not in pin:
+            return self.pin(pin["group"], pin["transfer_scope"]) == pin
+        require_catalog_binding(pin)
+        return (
+            self.checkpoint in ("root", "install_snapshot")
+            and (self.checkpoint == "install_snapshot") == pin["catalog_install"]
+            and all(
+                pin[name] == value
+                for name, value in self._anchors(pin["group"]).items()
+            )
+        )
+
     def pin(self, group, transfer_scope):
+        return dict(self._anchors(group), transfer_scope=transfer_scope)
+
+    def _anchors(self, group):
         return dict(
             group=group,
-            transfer_scope=transfer_scope,
             id=self.generation_id.hex() if self.generation_id is not None else None,
             selector_sha256=self.selector_sha256,
             snapshot_index=self.snapshot_index,
@@ -179,7 +228,7 @@ def _pinned(path, generations, *, directory=False):
                     raise ValueError("changed QuePaxa generation member")
 
 
-def _selected_generation(root, generations, *, pin):
+def _selected_generation(root, generations, *, pin, catalog=False):
     """Resolve the native selector, WAL, snapshot and checkpoint owner together."""
     selector = root / SELECTOR_NAME
     pin(selector, generations)
@@ -211,7 +260,18 @@ def _selected_generation(root, generations, *, pin):
     if not generations[payload][2]:
         raise ValueError("empty QuePaxa generation snapshot")
     install_tag = None
-    if checkpoint == "install_snapshot":
+    if catalog:
+        # The outer encrypted file has no data-application installation tag.
+        # The native verifier must still authenticate the entire file and the
+        # inner prefix before this untrusted candidate is usable as evidence.
+        prefix, size = _read_member(payload, generations, 12)
+        if (
+            checkpoint == "copied"
+            or size <= 12
+            or prefix != b"AFRSPAY\x00\x03\x00\x00\x00"
+        ):
+            raise ValueError("expected a protected QuePaxa catalog snapshot")
+    elif checkpoint == "install_snapshot":
         # application_snapshot.Snapshot stores its authenticated tag in
         # the final 32 bytes. Native replay still verifies the full MAC.
         size = generations[payload][2]
@@ -292,7 +352,30 @@ def live_checkpoint(voter_root, group, generations):
     return live_generation_checkpoint(voter_root, group, generations)[1]
 
 
-def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:
+def resolve_catalog_generation(voter_root, generations):
+    """Resolve only catalog checkpoints and reject abandoned journal stages."""
+    root = Path(voter_root)
+    selected = resolve_generation(root, generations, catalog=True)
+    active = selected.wal.parent
+    if any(active / marker in generations for marker in REBUILD_PENDING):
+        raise ValueError("unfinished QuePaxa catalog rebuild")
+    for path in generations:
+        if path.parent != root:
+            continue
+        if (
+            path.name.startswith("quepaxa-wal-")
+            and path != active
+            or path.name == "wal"
+            and active != root
+            or path.name == SELECTOR_NAME + ".partial"
+        ):
+            raise ValueError("unaccounted QuePaxa catalog journal stage")
+    return selected
+
+
+def resolve_generation(
+    voter_root: Path, generations: dict, *, catalog=False
+) -> WalGeneration:
     """Resolve voter_wal.Generation.read against a pinned physical walk.
 
     A missing selector alone selects the initial WAL. Never scan for the newest
@@ -313,6 +396,8 @@ def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:
                 _pinned(root, generations, directory=True)
                 package = root / SNAPSHOT_NAME
                 if package in generations:
+                    if catalog:
+                        raise ValueError("QuePaxa catalog snapshot requires a selector")
                     # A replacement voter without a selector retains the
                     # predecessor's authenticated base beside its initial WAL.
                     # Read only a candidate anchor. The CLI verifies the MAC.
@@ -333,7 +418,7 @@ def resolve_generation(voter_root: Path, generations: dict) -> WalGeneration:
                 return WalGeneration(wal=root / "wal", checkpoint_dir=root)
             raise ValueError("unlisted QuePaxa generation selector")
 
-        selected = _selected_generation(root, generations, pin=_pinned)
+        selected = _selected_generation(root, generations, pin=_pinned, catalog=catalog)
         _pinned(selector, generations)
         _pinned(root, generations, directory=True)
         return selected

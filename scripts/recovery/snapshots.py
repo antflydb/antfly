@@ -74,26 +74,36 @@ from recovery.key_dependency import (
     restore_decoder_owner,
     restore_spool_paths,
 )
+from recovery.quepaxa import CATALOG_STORES, initial_catalog_root
 from recovery.quepaxa_journals import (
+    REBUILD_PENDING,
     HISTORY_PACKAGE,
     SELECTOR_NAME,
     SNAPSHOT_NAME,
     resolve_generation,
+    resolve_catalog_generation,
     transfer_member,
 )
-from recovery.replica_directories import live_table_root, standby_activation_root
+from recovery.replica_directories import (
+    CATALOG_JOBS,
+    live_table_root,
+    standby_activation_root,
+)
 from recovery.retained_inventory import (
     RESTORE_DECODER_STAGE,
     RESTORE_SOURCE,
+    check_detached_raft_snapshot,
     match_history_pin,
     primary_spool_member,
     require_settled_raft_transport,
+    reserved_raft_snapshot_root,
     restore_primary_envelopes,
     restore_source_envelopes,
     restore_spool_inventory,
     rewrite_frame_owners,
 )
 from recovery.evidence import (
+    check_catalog_generation,
     auth_root_id,
     root_checkpoint_digest,
     canonical_json_sha256,
@@ -656,12 +666,14 @@ class SnapshotPaths:
         self.standby_roots = {}
         self.voter_wals = {}
         self.raft_snapshots = {}
+        self.raft_images = set()
         self.vectors = VectorInventory()
         self.secondary = SecondaryInventory()
         self.secondary_scopes = []
         self.inherited_journals = {}
         self.history_packages = {}
         self.generation_selectors = {}
+        self.initial_catalogs = {}
         self.managed_receipts = {}
         self.restore_spools = {}
         self.restore_owners = {}
@@ -678,11 +690,13 @@ class SnapshotPaths:
         self.secondary_scopes.extend(inventory.secondary_scopes)
         self.vectors.members.update(inventory.vectors.members)
         self.vectors.empty_active.update(inventory.vectors.empty_active)
+        self.raft_images.update(inventory.raft_images)
         for target, pins in (
             (self.vectors.authorities, inventory.vectors.authorities),
             (self.inherited_journals, inventory.inherited_journals),
             (self.history_packages, inventory.history_packages),
             (self.generation_selectors, inventory.generation_selectors),
+            (self.initial_catalogs, inventory.initial_catalogs),
             (self.managed_receipts, inventory.managed_receipts),
             (self.restore_spools, inventory.restore_spools),
             (self.restore_owners, inventory.restore_owners),
@@ -755,7 +769,7 @@ class SnapshotPaths:
             if paths:
                 self.paths.add(root)
 
-    def check_raft_snapshot(self, path, directory):
+    def check_raft_snapshot(self, path, directory, *, managed=False):
         if path in self.raft_snapshots:
             if not directory:
                 raise ValueError("invalid mounted Raft snapshot directory")
@@ -770,6 +784,13 @@ class SnapshotPaths:
             directory or path not in self.raft_snapshots[root]
         ):
             raise ValueError("unlisted mounted Raft snapshot")
+        if (
+            root not in self.raft_snapshots
+            and not managed
+            and (directory or path not in self.raft_images)
+            and reserved_raft_snapshot_root(path, directory=directory) is not None
+        ):
+            raise ValueError("unlisted mounted Raft snapshot without voter WAL")
 
     def check_history_member(self, path, directory):
         # The publisher can leave a package in a pending archive before
@@ -785,8 +806,20 @@ class SnapshotPaths:
                     if pin["id"] is None
                     else parent / ("quepaxa-wal-" + pin["id"])
                 )
+                if (
+                    "catalog_owner" in pin
+                    and path in self.envelopes
+                    and path.parent
+                    in (
+                        parent / CATALOG_STORES["metadata"],
+                        parent / CATALOG_JOBS,
+                    )
+                ):
+                    continue
                 if path != base / "wal/directory.key":
                     raise ValueError("unexpected mounted QuePaxa WAL envelope")
+        elif path.name in REBUILD_PENDING:
+            raise ValueError("unfinished mounted QuePaxa catalog rebuild")
         elif path.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial"):
             if (
                 directory
@@ -859,12 +892,19 @@ class SnapshotPaths:
             self.paths.add(selector)
 
     def verify_generations(self, observed):
+        for root, generation in self.initial_catalogs.items():
+            if resolve_catalog_generation(root, observed).snapshot is not None:
+                raise ValueError("unexpected mounted QuePaxa catalog snapshot")
+            check_catalog_generation(root, observed, generation)
         for selector, pin in self.generation_selectors.items():
-            selected = resolve_generation(selector.parent, observed)
-            if (
-                selected.snapshot is None
-                or selected.pin(pin["group"], pin["transfer_scope"]) != pin
-            ):
+            if "catalog_owner" in pin:
+                selected = resolve_catalog_generation(selector.parent, observed)
+                check_catalog_generation(
+                    selector.parent, observed, pin["voter_generation"]
+                )
+            else:
+                selected = resolve_generation(selector.parent, observed)
+            if not selected.matches_pin(pin):
                 raise ValueError("mounted QuePaxa selector differs from audit")
 
     def register(self, base, item, audit):
@@ -913,6 +953,9 @@ class SnapshotPaths:
                 (wrapper["content_sha256"] for wrapper in audit["wrappers"]),
             )
         elif item["format"] in PAYLOAD_FILES or item["format"] == "lake_cache_key":
+            if item["format"] == "raft_snapshot":
+                check_detached_raft_snapshot(path, item)
+                self.raft_images.add(path)
             if item["format"] in SEEDS:
                 identity = item["format"], item["generation"]
                 if self.standby_seeds.setdefault(path, identity) != identity:
@@ -941,6 +984,14 @@ class SnapshotPaths:
                     raise ValueError("conflicting mounted auth identity")
                 self.paths.add(identity)
             self.register_restore_sources(path, item, audit)
+            if root := initial_catalog_root(path, item):
+                generation = item.get("quepaxa_voter_generation")
+                if (
+                    generation != audit.get("quepaxa_voter_generation")
+                    or self.initial_catalogs.setdefault(root, generation) != generation
+                ):
+                    raise ValueError("conflicting mounted QuePaxa voter generation")
+                self.paths.add(root)
             if "quepaxa_generation" in item or "quepaxa_generation" in audit:
                 self.register_generation(path, item, audit)
             elif path.parent.name == "wal" and path.parent.parent.name.startswith(
@@ -1268,8 +1319,10 @@ def verify_mounted_files(
             and (directory or path.name not in inventory.voter_wals[parent])
         ):
             raise ValueError("unlisted mounted voter WAL control")
-        if inventory.raft_snapshots:
-            inventory.check_raft_snapshot(path, directory)
+        if inventory.raft_snapshots or parent.name in ("snapshots", "retained"):
+            inventory.check_raft_snapshot(
+                path, directory, managed=isinstance(aggregate, MountedRaft)
+            )
         if checkpoints.cuts:
             checkpoints.check_layout(path, directory)
         dependencies = enrollment_envelopes(path)

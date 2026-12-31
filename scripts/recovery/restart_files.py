@@ -49,13 +49,17 @@ from .key_dependency import (
     validate_wal_owner,
 )
 from .quepaxa import (
+    CATALOG_BINDING_FIELDS,
     Shard,
     applied_checkpoint,
+    catalog_wal_owner,
     parse_consensus_owner,
+    require_catalog_binding,
     require_install_claim,
 )
 from .quepaxa_journals import (
     HISTORY_PACKAGE,
+    REBUILD_PENDING,
     SELECTOR_NAME,
     SNAPSHOT_NAME,
     TRANSFER_NAMES,
@@ -121,6 +125,29 @@ def _archive_index(base, copies):
             raise ValueError("duplicate QuePaxa restart archive")
         archives[epoch] = row
     return by_group
+
+
+def _check_catalog_use(item, use):
+    """Tie the separately wrapped image to its own live or historical journal."""
+    pin = item.get("quepaxa_generation")
+    if not nested_voter_use(use):
+        if item.get("quepaxa_voter_generation") != use.get("quepaxa_voter_generation"):
+            raise ValueError("QuePaxa restart enrollment differs from inventory")
+        return
+    if (
+        not pin
+        or use.get("backend") != "quepaxa"
+        or use.get("group") != pin["group"]
+        or use.get("transfer_role") != "catalog_snapshot"
+        or use.get("generation_id") != pin["id"]
+        or use.get("selector_sha256") != pin["selector_sha256"]
+        or use.get("package_sha256") != item["quepaxa_package_sha256"]
+        or type(use.get("snapshot_index")) is not int
+        or use.get("snapshot_index") != pin["snapshot_index"]
+        or any(use.get(name) != pin[name] for name in CATALOG_BINDING_FIELDS)
+    ):
+        raise ValueError("QuePaxa catalog restart snapshot differs from inventory")
+    require_catalog_binding(use)
 
 
 def _sealed_predecessor(root, owner, histories, expect, packages, observed):
@@ -577,6 +604,9 @@ class RestartFiles:
         quepaxa_directories = set()
         quepaxa_groups = set()
         quepaxa_roots = {}
+        catalogs = set()
+        catalog_wals = set()
+        catalog_images = set()
         reclaimed = set()
         histories = {}
         observed = set()
@@ -690,6 +720,37 @@ class RestartFiles:
                     quepaxa_directories.add(root)
                 else:
                     continue
+                if catalog_wal_owner(item["owner"]):
+                    _check_catalog_use(item, use)
+                    catalogs.add(root)
+                    enrollment = item.get("quepaxa_voter_generation")
+                    if pin:
+                        enrollment = pin["voter_generation"]
+                        identity = (
+                            use["scope_id"],
+                            use["ref"],
+                            use["cluster"],
+                            use["voter"],
+                            use["store_id"],
+                            use.get("retained", False),
+                        )
+                        claims = (
+                            catalog_images if nested_voter_use(use) else catalog_wals
+                        )
+                        if identity in claims:
+                            raise ValueError("duplicate QuePaxa catalog restart claim")
+                        claims.add(identity)
+                    # The peer key changes with the voter generation, even
+                    # when the WAL, projection and snapshot are unchanged.
+                    for pending in REBUILD_PENDING:
+                        expect(selected / pending, None)
+                    expect(root / "quepaxa-generation.pending", None)
+                    expect(
+                        root / "quepaxa-generation.v1",
+                        hashlib.sha256(enrollment.encode("ascii")).hexdigest()
+                        if enrollment is not None
+                        else None,
+                    )
                 if replica_wal_path(path.parent):
                     quepaxa_groups.add(root.parent)
                     scope = use["scope_id"]
@@ -713,6 +774,8 @@ class RestartFiles:
         }
         if not covered or covered != expected_voters:
             raise ValueError("incomplete live restart inventory")
+        if catalog_wals != catalog_images:
+            raise ValueError("missing QuePaxa catalog restart dependency")
 
         for group in table_groups:
             _check_table_group(group, files, observed)
@@ -728,7 +791,10 @@ class RestartFiles:
         for root, selected in quepaxa_roots.items():
             expected = "wal" if selected == root else selected.name
             listing = ReservedDirectories(
-                r"wal|quepaxa-wal-[0-9a-f]{32}", frozenset([expected])
+                r"wal|quepaxa-wal-[\s\S]*"
+                if root in catalogs
+                else r"wal|quepaxa-wal-[0-9a-f]{32}",
+                frozenset([expected]),
             )
             if not listing.matches(root):
                 raise ValueError("unlisted or missing QuePaxa restart generation")
@@ -750,6 +816,8 @@ class RestartFiles:
                 observed.add((path, None))
                 continue
             generation = file_generation(path.lstat())
+            if path.name == "quepaxa-generation.v1" and generation[2] != 32:
+                raise ValueError("invalid QuePaxa restart enrollment size")
             _, actual = pin_inventory_file(path, generation, self.cache)
             if actual != expected:
                 raise ValueError("restart file differs from audit")

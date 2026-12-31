@@ -13320,7 +13320,7 @@ def test_raft_transport_reserves_only_transfer_names_in_covered_trees(tmp_path):
     bindings = {walk: frozenset()}
     for name in (
         "group-17/node-4/quepaxa-results.v2",
-        "snapshots/state-2-1.snap",
+        "snapshots/notes.txt",
         "archive/cohort-v11-image.v2",
         "archive/managed-790-image.v2",
         "archive/17-1-4-27.v2",
@@ -13342,6 +13342,80 @@ def test_raft_transport_reserves_only_transfer_names_in_covered_trees(tmp_path):
     ) == {walk, archive}
     with pytest.raises(ValueError, match="unresolved Raft snapshot transfer"):
         evidence.verify_mounted_files({root: "restored"}, {"restored"}, {})
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "snapshots/state-2-1.snap",
+        "snapshots/state-2-1.snap.tmp-123",
+        "snapshots/retained/" + "ef" * 32 + ".snap",
+        "group-17/node-5/snapshots/new-transfer",
+        "group-17/node-5/snapshots/retained/unknown",
+    ],
+)
+def test_detached_raft_snapshot_without_wal_blocks_offline_and_mounted_walks(
+    tmp_path, relative
+):
+    root = tmp_path / "disk"
+    walk = ("directory_walk", root)
+    other = root / "group-17/node-4/raft-log/state-wal/directory.key"
+    bindings = {walk: frozenset([other])}
+    # Unrelated disks have independent inventories. A verified sibling WAL
+    # never proves ownership of a staged file on the same disk.
+    outside = ("retained_path", tmp_path / "mirror" / relative)
+    assert not list(
+        evidence.inventory_walk_conflicts({**bindings, outside: "ac" * 32}, set())
+    )
+    member = root / relative
+    member.parent.mkdir(parents=True)
+    detached = ("retained_path", member)
+    nested = ("retained_path", member / "archive.afe")
+    empty = ("archive_walk", member)
+    for key, value in (
+        (detached, "ac" * 32),
+        (nested, "af" * 32),
+        (empty, frozenset()),
+    ):
+        assert set(
+            evidence.inventory_walk_conflicts({**bindings, key: value}, set())
+        ) == {walk, key}
+    evidence.verify_mounted_files({root: "cold"}, {"cold"}, {})
+    member.touch()
+    with pytest.raises(ValueError, match="unlisted mounted Raft snapshot"):
+        evidence.verify_mounted_files({root: "cold"}, {"cold"}, {})
+
+
+@pytest.mark.parametrize("name", ["state-2-1.snap", "retained/" + "ab" * 32 + ".snap"])
+def test_mounted_detached_raft_snapshot_pins_exact_owner_and_name(tmp_path, name):
+    root = tmp_path.resolve()
+    snapshots = root / "group-17/node-5/snapshots"
+    member = snapshots / name
+    member.parent.mkdir(parents=True)
+    member.write_bytes(b"protected standalone image")
+    item = dict(
+        ref="offline",
+        format="raft_snapshot",
+        owner=f"antfly/data-raft/wal/v1/{'af' * 16}/17/5",
+        index=2,
+        term=1,
+        sha256=hashlib.sha256(member.read_bytes()).hexdigest(),
+        path=str(member),
+    )
+    for owner in ("unbound", item["owner"][:-1] + "4"):
+        with pytest.raises(ValueError, match="detached Raft snapshot"):
+            evidence.SnapshotPaths().register(root, dict(item, owner=owner), {})
+    pins = evidence.SnapshotPaths()
+    pins.register(root, item, {})
+    combined = evidence.SnapshotPaths()
+    combined.include(pins)
+    args = ({root: "cold"}, {"cold"}, {})
+    result = evidence.verify_mounted_files(*args, inventory=combined)
+    assert result["verified_payloads"] == 1
+    # Even a hard link to an approved copy needs its own dependency pin.
+    (snapshots / "state-2-1.snap.tmp-1").hardlink_to(member)
+    with pytest.raises(ValueError, match="unlisted mounted Raft snapshot"):
+        evidence.verify_mounted_files(*args, inventory=combined)
 
 
 @pytest.mark.parametrize(

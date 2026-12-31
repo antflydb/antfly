@@ -29,6 +29,7 @@ from .evidence import (
     string_set,
 )
 from .key_dependency import validate_wal_owner
+from .metadata_auth import catalog_auth_path
 from .replica_directories import (
     DATA_JOBS,
     ISSUER_JOBS,
@@ -46,6 +47,7 @@ from .quepaxa import (
     AGENT_APP,
     CATALOG_GROUP,
     catalog_directory,
+    catalog_wal_root,
     parse_consensus_owner,
     CATALOG_STORES,
     DataLineage,
@@ -1056,7 +1058,11 @@ def _require_data_owner(directory, owner):
             raise ValueError("expected Raft data WAL owner")
     elif (
         directory.name == "wal"
-        and (voter := _quepaxa_node(directory)).name.startswith("node-")
+        and (
+            voter := catalog_wal_root(directory)
+            if metadata_role(owner) == "wal"
+            else _quepaxa_node(directory)
+        ).name.startswith("node-")
         and voter.parent.name.startswith("group-")
     ):
         if (
@@ -1114,6 +1120,7 @@ class LiveReplicaOwners:
         self.raft_catalogs = {}
         self.quepaxa_catalogs = {}
         self._directories = {}
+        self._catalog_wals = Counter()
         self._wals = {}
         self._history = {}
         self.history_refs = {}
@@ -1132,6 +1139,8 @@ class LiveReplicaOwners:
             if location.name == "directory.key":
                 directory = location.parent.absolute()
                 wal = replica_wal_path(directory)
+                if not wal and directory.name == "wal" and self._indexed_scopes:
+                    self._catalog_wals[catalog_wal_root(directory)] += 1
                 if wal:
                     backend = "raft" if wal["raft"] else "quepaxa"
                     group = directory.parents[
@@ -1270,12 +1279,19 @@ class LiveReplicaOwners:
         metadata_roles = {}
         jobs = {}
         expected_jobs = {}
+        account_stores = {}
         directories = self._directories
+        catalog_wals = self._catalog_wals
         if not self._indexed_scopes:
             directories = Counter(
                 path.parent.absolute()
                 for path in (inventory_dir / value for value in paths.values())
                 if path.name == "directory.key"
+            )
+            catalog_wals = Counter(
+                catalog_wal_root(path)
+                for path in directories
+                if path.name == "wal" and not replica_wal_path(path)
             )
         tables = {}
         table_backends = {}
@@ -1300,6 +1316,9 @@ class LiveReplicaOwners:
         for ref in member["stores"]:
             owner = owners[ref]
             directory = (inventory_dir / paths[ref]).parent
+            expected = (member.get("scope_id"), ref) if self._indexed_scopes else 1
+            if directory.name == "auth" and auth_root_id(owner) is not None:
+                account_stores[directory.absolute()] = expected
             # Restore staging directories and sealed generation images have
             # valid keys of their own but cannot establish a live cold reopen.
             if re.search(
@@ -1309,7 +1328,6 @@ class LiveReplicaOwners:
             # Require jobs with their physical parent on the same voter and
             # in the same scope, independent of the supplied store order.
             if directory.name in ISSUER_JOBS:
-                expected = (member.get("scope_id"), ref) if self._indexed_scopes else 1
                 if directories.get(directory.absolute()) != expected:
                     raise ValueError("ambiguous artifact reprocess directory")
                 jobs[directory.absolute()] = owner
@@ -1330,7 +1348,6 @@ class LiveReplicaOwners:
                 self.raft_catalogs.setdefault(member["cluster"], set()).add(
                     member["voter"]
                 )
-                expected = (member.get("scope_id"), ref) if self._indexed_scopes else 1
                 if directories.get(directory.absolute()) != expected:
                     raise ValueError("ambiguous Raft catalog directory")
                 bound[ref] = verified
@@ -1349,7 +1366,6 @@ class LiveReplicaOwners:
                 if metadata_roots.setdefault(group, root) != root:
                     raise ValueError("mixed QuePaxa catalog roots")
                 metadata_roles.setdefault(group, set()).add(role)
-                expected = (member.get("scope_id"), ref) if self._indexed_scopes else 1
                 if directories.get(directory.absolute()) != expected:
                     raise ValueError("ambiguous QuePaxa catalog directory")
             if verified is not None:
@@ -1434,6 +1450,19 @@ class LiveReplicaOwners:
                     raise ValueError("incomplete live Raft catalog recovery")
             elif pair_roles != CATALOG_STORES.keys():
                 raise ValueError("incomplete live QuePaxa catalog recovery")
+        if root := metadata_roots.get(CATALOG_GROUP):
+            if (
+                self.backends[(member["cluster"], CATALOG_GROUP)] == "quepaxa"
+                and catalog_wals[root] != 1
+            ):
+                raise ValueError("ambiguous live QuePaxa catalog WAL")
+            # A retained disk can share the same owner and key, but cannot
+            # stand in for the account store mounted by this catalog.
+            auth = catalog_auth_path(root)
+            if auth in directories and (
+                auth not in account_stores or directories[auth] != account_stores[auth]
+            ):
+                raise ValueError("live catalog auth missing from member recovery")
         if root_id is not None:
             key = (member["cluster"], root_id)
             if key in self.roots:

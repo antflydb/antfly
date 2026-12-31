@@ -19,7 +19,12 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
-from .quepaxa import require_generation_selector
+from .quepaxa import (
+    CATALOG_BINDING_FIELDS,
+    CATALOG_GROUP,
+    require_catalog_binding,
+    require_generation_selector,
+)
 from .standby_seed import SEEDS
 from .replica_directories import (
     ISSUER_JOBS,
@@ -388,11 +393,18 @@ def snapshot_identity(copy):
     validate_wal_owner(
         copy["owner"], group=cut_number(copy, "group") if "group" in copy else None
     )
+    return _snapshot_file_identity(
+        copy["owner"], cut_number(copy, "index"), cut_number(copy, "term")
+    )
+
+
+def _snapshot_file_identity(owner, index, term):
+    """Mirror the shared file-key binding after verifying the family's owner."""
     digest = hashlib.sha256(
         b"antfly/raft/snapshot/replica-cut/v1\x00"
-        + cut_number(copy, "index").to_bytes(8, "little")
-        + cut_number(copy, "term").to_bytes(8, "little")
-        + copy["owner"].encode()
+        + index.to_bytes(8, "little")
+        + term.to_bytes(8, "little")
+        + owner.encode()
     )
     return "antfly/raft/snapshot/file-key/v1", digest.hexdigest()
 
@@ -1054,6 +1066,7 @@ _DIRECTORY_RECOVERY_FIELDS = frozenset(
         "quepaxa_history",
         "quepaxa_package_sha256",
         "quepaxa_transfer",
+        "quepaxa_catalog_snapshot",
     )
 )
 
@@ -1293,6 +1306,7 @@ def quepaxa_generation(copy):
             or not isinstance(pin["snapshot_hash"], str)
             or not re.fullmatch("[0-9a-f]{64}", pin["snapshot_hash"])
             or not valid_transfer_scope(pin["transfer_scope"])
+            or pin["group"] == CATALOG_GROUP
             or any(
                 type(pin[k]) is not int or not 0 < pin[k] < 2**64
                 for k in ("snapshot_index", "group")
@@ -1301,20 +1315,22 @@ def quepaxa_generation(copy):
             raise ValueError("invalid QuePaxa successor pin")
         return pin
     digests = {"id": 32, "selector_sha256": 64, "snapshot_hash": 64, "cut_hash": 64}
-    if isinstance(pin, dict) and "install_tag" in pin:
+    catalog = isinstance(pin, dict) and "catalog_owner" in pin
+    binding = CATALOG_BINDING_FIELDS if catalog else {"transfer_scope"}
+    if not catalog and isinstance(pin, dict) and "install_tag" in pin:
         digests["install_tag"] = 64
     if (
         "quepaxa_history" in copy
         or not isinstance(pin, dict)
-        or pin.keys()
-        != {*digests, "snapshot_index", "cut_index", "transfer_scope", "group"}
+        or pin.keys() != {*digests, "snapshot_index", "cut_index", *binding, "group"}
         or any(
             not isinstance(pin[field], str)
             or not re.fullmatch(f"[0-9a-f]{{{width}}}", pin[field])
             for field, width in digests.items()
         )
         or not valid_nonempty_pin(pin["selector_sha256"])
-        or not valid_transfer_scope(pin["transfer_scope"])
+        or catalog != (pin["group"] == CATALOG_GROUP)
+        or (not catalog and not valid_transfer_scope(pin["transfer_scope"]))
         or any(
             type(pin[field]) is not int or not 0 < pin[field] < 2**64
             for field in ("snapshot_index", "cut_index", "group")
@@ -1326,6 +1342,8 @@ def quepaxa_generation(copy):
         )
     ):
         raise ValueError("invalid QuePaxa generation pin")
+    if catalog:
+        require_catalog_binding(pin)
     require_generation_selector(pin)
     return pin
 
@@ -1343,10 +1361,64 @@ def quepaxa_package_digest(copy):
     return digest
 
 
+def catalog_snapshot_dependency(receipt, pin, digest):
+    """Catalog snapshots use the shared protected file envelope, never data transfer roles."""
+    if (
+        not isinstance(receipt, dict)
+        or receipt.keys()
+        != {
+            "format",
+            "owner",
+            "index",
+            "term",
+            "size_bytes",
+            "sha256",
+            "digest",
+            "ciphertext_digest",
+            "cipher",
+            "changed",
+            "key_dependency",
+            "wrapping_key_id",
+            "envelope_cipher",
+        }
+        or receipt["format"] != "quepaxa_catalog_snapshot"
+        or receipt["owner"] != pin["catalog_owner"]
+        or cut_number(receipt, "index") != pin["snapshot_index"]
+        or cut_number(receipt, "term") != 1
+        or cut_number(receipt, "size_bytes") <= 12
+        or receipt["sha256"] != digest
+        or not valid_nonempty_pin(receipt["digest"])
+        or not valid_nonempty_pin(receipt["ciphertext_digest"])
+        or receipt["cipher"] not in ARCHIVE_CIPHERS
+        or receipt["changed"] is not False
+    ):
+        raise ValueError("invalid QuePaxa catalog snapshot receipt")
+    scope, member = _snapshot_file_identity(
+        pin["catalog_owner"], pin["snapshot_index"], 1
+    )
+    return EnvelopeDependency.read(
+        receipt,
+        "raft_snapshot",
+        binding=(scope, "raft_snapshot", member),
+        required=True,
+    )
+
+
 def quepaxa_transfer(copy):
     """Require native transfer evidence for every pinned snapshot package."""
     package = quepaxa_package_digest(copy)
     history = copy.get("quepaxa_history")
+    generation = copy.get("quepaxa_generation", {})
+    if "catalog_owner" in generation:
+        if "quepaxa_transfer" in copy:
+            raise ValueError("data transfer supplied for a catalog snapshot")
+        receipt = copy.get("quepaxa_catalog_snapshot")
+        dependency = catalog_snapshot_dependency(receipt, generation, package)
+        return {"catalog_snapshot": dependency}, {
+            "catalog_snapshot": {receipt["cipher"], dependency.cipher}
+        }
+    if "quepaxa_catalog_snapshot" in copy:
+        raise ValueError("unexpected QuePaxa catalog snapshot")
     if package is None and not (history and history["compacted"]):
         if "quepaxa_transfer" in copy:
             raise ValueError("unexpected QuePaxa transfer evidence")

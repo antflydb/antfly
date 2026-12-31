@@ -35,8 +35,9 @@ from .evidence import (
     mutable_table_primary,
     string_set,
     unique_fields,
+    voter_snapshot_keys,
 )
-from .key_dependency import EnvelopeDependency, valid_nonempty_pin
+from .key_dependency import EnvelopeDependency, quepaxa_generation, valid_nonempty_pin
 from .metadata_auth import AuthMount, default_catalog_auth, default_data_auth
 from .replica_directories import (
     CATALOG_JOBS,
@@ -52,6 +53,8 @@ from .replica_directories import (
     table_owners,
 )
 from .replica_roster import planned_node
+from .retained_inventory import match_history_pin
+from .quepaxa_journals import SELECTOR_NAME, resolve_catalog_generation
 from .quepaxa import (
     DataLineage,
     catalog_targets,
@@ -279,6 +282,8 @@ class RotatedMetadata:
     auth: AuthMount | None = None
     agent_group: int | None = None
     unchanged: dict[str, str] = field(default_factory=dict)
+    catalog_generation: dict | None = None
+    catalog_snapshot_key: str | None = None
 
     @property
     def refs(self):
@@ -318,10 +323,37 @@ def check_rotation_mounts(rotations, observed):
             sibling = default_catalog_auth(voter.root, observed)
             if sibling and (voter.auth is None or sibling != voter.auth.root):
                 raise ValueError("mounted catalog auth differs from approved rotation")
+        generation = voter.catalog_generation
+        if (voter.root / SELECTOR_NAME in observed) != (generation is not None):
+            raise ValueError("mounted catalog selector differs from approved rotation")
         if voter.backend == "raft":
             mount = raft_catalog_mount_digest(voter.root, observed, identity[1])
         else:
-            check_catalog_generation(voter.root, observed, voter.voter_generation)
+            check_catalog_generation(
+                voter.root,
+                observed,
+                voter.voter_generation,
+                agent_group=voter.agent_group,
+            )
+            if generation is not None:
+                # SnapshotPaths checks the package digest on this same walk.
+                selected = resolve_catalog_generation(voter.root, observed)
+                wal = next(
+                    t
+                    for t in catalog_targets(
+                        identity[1], voter.incarnation.encode().hex()
+                    )
+                    if t.role == "wal"
+                )
+                if (
+                    selected.catalog_pin(
+                        wal.owner, generation["catalog_voters"], voter.voter_generation
+                    )
+                    != generation
+                ):
+                    raise ValueError(
+                        "mounted catalog generation differs from approved rotation"
+                    )
             mount = metadata_mount_digest(voter.root, observed)
         if (
             observed.get(voter.root, ())[:2] != voter.identity
@@ -355,6 +387,15 @@ def require_live_roster(rotations, members, *, rolling=None):
                 raise ValueError("Raft catalog rotation differs from approved cluster")
             if member["stores"] != (voter.successors | voter.unchanged):
                 raise ValueError("metadata recovery differs from approved rotation")
+            if voter.catalog_snapshot_key is not None:
+                if member.get("cluster") != voter.incarnation:
+                    raise ValueError("catalog snapshot differs from approved cluster")
+                if rolling is not None:
+                    available = rolling[member["cluster"]]["keyrings"][member["voter"]]
+                    if voter.catalog_snapshot_key not in string_set(available):
+                        raise ValueError(
+                            "restart keyring omits the catalog snapshot dependency"
+                        )
             continue
         if (
             node is None
@@ -383,6 +424,7 @@ class RotationBindings:
     stores: set = field(default_factory=set)
     catalog_generations: dict = field(default_factory=dict)
     catalog_backends: dict = field(default_factory=dict)
+    catalog_rosters: dict = field(default_factory=dict)
     data_voters: set = field(default_factory=set)
     raft_wals: set = field(default_factory=set)
     placements: dict = field(default_factory=dict)
@@ -408,6 +450,7 @@ def conflicting_scopes(scopes):
         for kind, claims in (
             ("catalog", bindings.catalog_generations),
             ("catalog_backend", bindings.catalog_backends),
+            ("catalog_roster", bindings.catalog_rosters),
             ("placement", bindings.placements),
         ):
             for identity, version in claims.items():
@@ -425,6 +468,43 @@ def conflicting_scopes(scopes):
         if any(scopes[scope].keyrings[digest] != ring for scope in sources):
             conflicts.update(sources)
     return conflicts
+
+
+_CATALOG_FIELDS = frozenset(
+    {
+        "quepaxa_generation",
+        "quepaxa_package_sha256",
+        "quepaxa_catalog_snapshot",
+    }
+)
+
+
+def _catalog_compaction(root, plan, targets):
+    """Only the physical WAL location changes when a catalog is compacted."""
+    packages = plan["compactions"]
+    if (
+        plan.get("agent_group") is not None
+        or not isinstance(packages, dict)
+        or len(packages) != 1
+    ):
+        raise ValueError("invalid catalog compaction roster")
+    name, receipt = next(iter(packages.items()))
+    if not isinstance(receipt, dict) or receipt.keys() != _CATALOG_FIELDS:
+        raise ValueError("invalid catalog compaction receipt")
+    generation = quepaxa_generation(receipt)
+    if (
+        generation.get("catalog_node") != plan["node"]
+        or generation.get("voter_generation") != plan.get("voter_generation")
+        or name != f"quepaxa-wal-{generation['id']}/wal"
+    ):
+        raise ValueError("catalog compaction differs from approved voter")
+    target = targets["wal"]
+    match_history_pin(
+        dict(receipt, owner=target.owner, path=str(root / name / "directory.key")),
+        receipt,
+    )
+    targets["wal"] = target._replace(path=name)
+    return receipt
 
 
 def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, fingerprints):
@@ -460,7 +540,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
     if (
         plan.keys()
         - {"auth", "independent_auth_sha256"}
-        - (set() if raft else {"voter_generation"})
+        - (set() if raft else {"voter_generation", "compactions"})
         != {
             "version",
             "root",
@@ -518,6 +598,10 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         add_catalog_jobs(targets)
     if auth is not None and not independent:
         targets["auth"] = auth.target()
+    selected = (
+        _catalog_compaction(root, plan, targets) if "compactions" in plan else None
+    )
+    catalog_snapshot_key = None
     predecessors = set()
     successors = {}
     for label, target in targets.items():
@@ -529,7 +613,9 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         old, new = (ring["id"] for ring in rings)
         store = root / target.path
         path = store / "directory.key"
-        key = members[path]
+        key = members.get(path)
+        if key is None or key["ref"] not in receipts:
+            raise ValueError("missing metadata rotation audit")
         row = receipts[key["ref"]]
         after = final["stores"][label]
         before = plan["stores"][label]
@@ -544,6 +630,23 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             successor=new,
         )
         audit_envelope(key, row, target.owner, after, new)
+        if label == "wal" and selected is not None:
+            match_history_pin(key, selected)
+            if (
+                "quepaxa_history" in row
+                or "quepaxa_transfer" in row
+                or json.dumps({k: row.get(k) for k in selected}, sort_keys=True)
+                != json.dumps(selected, sort_keys=True)
+            ):
+                raise ValueError("catalog snapshot evidence changed after rotation")
+            catalog_snapshot_key = voter_snapshot_keys(row)["catalog_snapshot"]
+        elif any(
+            not (_CATALOG_FIELDS | {"quepaxa_transfer", "quepaxa_history"}).isdisjoint(
+                item
+            )
+            for item in (key, row)
+        ):
+            raise ValueError("unplanned catalog compaction")
         marker = plan["wal_protection"][label]
         if (
             check_store_controls(store, "wal_protection", key, members, receipts)
@@ -595,6 +698,8 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         auth,
         plan.get("agent_group"),
         unchanged,
+        selected["quepaxa_generation"] if selected else None,
+        catalog_snapshot_key,
     )
 
 
@@ -716,6 +821,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
     fingerprints = {}
     summaries = []
     metadata_group = None
+    catalog_roster = None
     auth_owners = set()
     consensus_nodes = set()
     consensus_catalog = None
@@ -836,6 +942,11 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             )
             if identity in rotations or (rotations and metadata_group != group):
                 raise ValueError("mixed or duplicate metadata rotation roster")
+            if rotation.catalog_generation is not None:
+                roster = tuple(rotation.catalog_generation["catalog_voters"])
+                if catalog_roster is not None and roster != catalog_roster:
+                    raise ValueError("inconsistent catalog rotation voter set")
+                catalog_roster = roster
             if rotation.auth is not None:
                 if rotation.auth.owner in auth_owners:
                     raise ValueError("duplicate metadata auth identity")
@@ -850,6 +961,11 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                     node=plan["node"],
                     incarnation=group[0],
                     agent_group=group[1],
+                    **(
+                        {"catalog_snapshot_key": rotation.catalog_snapshot_key}
+                        if rotation.catalog_snapshot_key is not None
+                        else {}
+                    ),
                     stores=len(rotation.successors),
                     plan_sha256=pin["plan_sha256"],
                     completion_sha256=pin["completion_sha256"],
@@ -994,6 +1110,10 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             and (
                 not members.keys() <= (keys | metadata_paths)
                 or (metadata_group[1] is not None and len(rotations) != 3)
+                or (
+                    catalog_roster is not None
+                    and any(node not in catalog_roster for _, node in rotations)
+                )
             )
         )
         or roots != set(entry["scope"]["directory_envelope_roots"])
@@ -1024,5 +1144,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             if metadata_group[1] is None:
                 bindings.catalog_generations[metadata_group[0]] = metadata_group[2]
                 bindings.catalog_backends[metadata_group[0]] = metadata_group[3]
+                if catalog_roster is not None:
+                    bindings.catalog_rosters[metadata_group[0]] = catalog_roster
         bindings.stores.update(stores)
     return summaries, rotations

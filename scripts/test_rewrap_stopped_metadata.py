@@ -250,6 +250,9 @@ def _rotated_catalog(root, plan):
     )
     if rotate.CATALOG_JOBS in plan["stores"]:
         rotate.add_catalog_jobs(targets)
+    if "compactions" in plan:
+        (wal,) = plan["compactions"]
+        targets["wal"] = targets["wal"]._replace(path=wal)
     final = dict(plan, pending=[], stores={})
     for index, (role, target) in enumerate(targets.items()):
         for i, document in enumerate((plan, final)):
@@ -1442,3 +1445,214 @@ def test_stopped_catalog_rejects_budget_before_the_first_writer(voter):
     _, _, approved = voter
     with pytest.raises(ValueError, match="rotation exceeds byte limit"):
         rotate.run([*approved, "--advance", "--max-bytes", "1"])
+
+
+def _select_catalog(voter, monkeypatch, *, installed=False):
+    """Use the real selector and native receipt validators with an offline CLI stub."""
+    from fixtures.quepaxa_catalog import selected_catalog
+    from recovery.quepaxa import CATALOG_APP, CATALOG_GROUP
+
+    root, command, _ = voter
+    incarnation = ("ab" * 16).encode().hex()
+    roster = [1, 2, 3, 4, 5] if installed else [1, 2, 3]
+    command = [*command, "--catalog-voters", *map(str, roster)]
+    key = "metadata-1" if installed else "metadata-0"
+    voter_generation = "de" * 16 if installed else None
+    if installed:
+        command += [
+            "--catalog-keyring",
+            str(root.parent / key),
+            "--voter-generation",
+            voter_generation,
+        ]
+    package, native = selected_catalog(
+        root, 2, roster, key, installed=installed, voter_generation=voter_generation
+    )
+
+    def report(args, timeout):
+        assert args[1:8] == [
+            "storage",
+            "verify-quepaxa-compaction",
+            root,
+            incarnation,
+            str(CATALOG_APP),
+            str(CATALOG_GROUP),
+            "1",
+        ]
+        options = dict(zip(args[8::2], args[9::2], strict=True))
+        assert options["--catalog-node"] == "2"
+        assert options["--catalog-voters"] == ",".join(map(str, roster))
+        assert options.get("--voter-generation") == voter_generation
+        assert options["--catalog-keyring"] == str(root.parent / key)
+        assert timeout > 0
+        if "--max-input-bytes" in options:
+            assert int(options["--max-input-bytes"]) == 1048576
+        return native.copy()
+
+    monkeypatch.setattr(rotate, "native_report", report)
+    return command, package, native["catalog_snapshot"]
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_catalog_rotation_preserves_selected_snapshot_and_requires_its_restart_key(
+    voter, monkeypatch, installed
+):
+    from recovery import voter_rotation as fleet
+    from recovery.retained_inventory import directory_envelope_members
+
+    command, package, receipt = _select_catalog(voter, monkeypatch, installed=installed)
+    root = voter[0]
+    plan = rotate.run(command + ["--max-bytes", "1048576"])
+    name = str((package.parent / "wal").relative_to(root))
+    assert plan["compactions"].keys() == {name}
+    audit = plan["compactions"][name]
+    assert audit["quepaxa_catalog_snapshot"] == receipt
+    assert audit["quepaxa_generation"]["catalog_install"] is installed
+    assert "transfer_scope" not in audit["quepaxa_generation"]
+    assert "catalog_keyring" not in plan
+    approved = root.parent / "selected-plan"
+    approved.write_text(json.dumps(plan))
+    resume = command + [
+        "--plan",
+        str(approved),
+        "--expect-plan-sha256",
+        hashlib.sha256(approved.read_bytes()).hexdigest(),
+    ]
+    assert rotate.run(resume)["pending"] == ["wal", "metadata"]
+    _, copies, rows, member, pin, docs, final = _rotated_catalog(root, plan)
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    entry = dict(
+        voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])
+    )
+    wal = next(c for c in copies if c["ref"] == "wal")
+    wal.update({k: audit[k] for k in ("quepaxa_generation", "quepaxa_package_sha256")})
+    row = next(r for r in rows if r["ref"] == "wal")
+    row.update(audit)
+
+    def check():
+        return fleet.reconcile(entry, copies, dict(copies=rows), docs.__getitem__)
+
+    summaries, rotations = check()
+    assert summaries[0]["catalog_snapshot_key"] == receipt["wrapping_key_id"]
+    cluster = member["cluster"] = plan["incarnation"]
+    keys = ["wal-1", receipt["wrapping_key_id"]]
+    rolling = {cluster: {"keyrings": {"2": keys}}}
+    fleet.require_live_roster(rotations, [member], rolling=rolling)
+    keys.pop()
+    with pytest.raises(ValueError, match="catalog snapshot dependency"):
+        fleet.require_live_roster(rotations, [member], rolling=rolling)
+    observed = directory_envelope_members(root, track_payloads=True)[2]
+    fleet.check_rotation_mounts(rotations, observed)
+    del observed[root / rotate.SELECTOR_NAME]
+    with pytest.raises(ValueError, match="selector"):
+        fleet.check_rotation_mounts(rotations, observed)
+    row["quepaxa_catalog_snapshot"] = dict(receipt, digest="ef" * 32)
+    with pytest.raises(ValueError, match="changed after rotation"):
+        check()
+    row.update(audit)
+    wal["quepaxa_generation"] = dict(audit["quepaxa_generation"], catalog_node=3)
+    with pytest.raises(ValueError, match="owner or path"):
+        check()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["roster", "package", "missing", "receipt", "keyring", "budget", "orphan", "agent"],
+)
+def test_selected_catalog_rotation_refuses_drift_before_writer(
+    voter, monkeypatch, fault
+):
+    root = voter[0]
+    command, package, receipt = _select_catalog(voter, monkeypatch)
+    plan = root.parent / "selected-plan"
+    plan.write_text(json.dumps(rotate.run(command)))
+    resume = command + [
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        hashlib.sha256(plan.read_bytes()).hexdigest(),
+        "--advance",
+    ]
+    if fault == "roster":
+        resume = [*resume, "--node", "5"]
+    elif fault == "package":
+        package.write_bytes(package.read_bytes()[:-1] + b"x")
+    elif fault == "missing":
+        del resume[resume.index("--catalog-voters") : resume.index("--plan")]
+    elif fault == "receipt":
+        receipt["changed"] = True
+    elif fault == "keyring":
+        report = rotate.native_report
+
+        def change(*args):
+            result = report(*args)
+            with (root.parent / "metadata-0").open("a") as f:
+                f.write(" ")
+            return result
+
+        monkeypatch.setattr(rotate, "native_report", change)
+    elif fault == "budget":
+        resume += ["--max-bytes", "400"]
+    elif fault == "orphan":
+        (root / "wal").mkdir()
+    else:
+        resume.extend(["--agent-group", "901"])
+    with pytest.raises(ValueError):
+        rotate.run(resume)
+
+
+@pytest.mark.parametrize("voter", ["raft", "quepaxa"], indirect=True)
+def test_initial_catalog_rejects_irrelevant_or_invalid_selector_authority(voter):
+    root, command, _ = voter
+    roster = ["--catalog-voters", "1", "2", "3"]
+    if "--backend" in command:
+        with pytest.raises(ValueError):
+            rotate.run(command + roster)
+    else:
+        assert rotate.run(command + roster) == rotate.run(command)
+        for ids in (["1", "3", "4"], ["1", "3", "2"], ["2", "2", "3"], ["1", "2"]):
+            with pytest.raises(ValueError):
+                rotate.run(command + ["--catalog-voters", *ids])
+    with pytest.raises(ValueError):
+        rotate.run(command + ["--catalog-keyring", str(root.parent / "metadata-0")])
+
+
+def test_selected_catalog_resumes_after_wal_rename_without_rewriting_snapshot(
+    voter, auth_voter, monkeypatch
+):
+    root, auth, _, _, _, writes, _ = auth_voter
+    args, package, _ = _select_catalog(voter, monkeypatch, installed=True)
+    args += ["--auth-root", str(auth)]
+    prior = package.read_bytes()
+    plan = root.parent / "selected-auth-plan"
+    plan.write_text(json.dumps(rotate.run(args)))
+    advance = args + [
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        hashlib.sha256(plan.read_bytes()).hexdigest(),
+        "--advance",
+    ]
+    writer = rotate.rewrap
+
+    def interrupted(*args):
+        writer(*args)
+        raise InterruptedError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rotate, "rewrap", interrupted)
+        with pytest.raises(InterruptedError):
+            rotate.run(advance)
+    assert writes == [package.parent / "wal"]
+    assert rotate.run(advance[:-1])["pending"] == ["metadata", "auth"]
+    assert rotate.run(advance)["pending"] == ["auth"]
+    final = rotate.run(advance)
+    assert final["pending"] == [] and final == rotate.run(advance)
+    assert final["compactions"] == json.loads(plan.read_bytes())["compactions"]
+    assert writes == [
+        package.parent / "wal",
+        root / "metadata/metadata-apply-store",
+        auth,
+    ]
+    assert package.read_bytes() == prior

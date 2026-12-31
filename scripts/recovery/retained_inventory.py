@@ -49,8 +49,12 @@ from recovery.replica_directories import (
     job_sibling,
     jobs_present,
 )
-from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
+from recovery.quepaxa_journals import REBUILD_PENDING, SELECTOR_NAME, transfer_member
 from recovery.quepaxa import (
+    CATALOG_APP,
+    CATALOG_GROUP,
+    catalog_snapshot_owner,
+    initial_catalog_root,
     metadata_role,
     parse_consensus_owner,
     require_ready_cut,
@@ -61,6 +65,7 @@ from recovery.evidence import (
     canonical_json_sha256,
     auth_root_id,
     validate_data_root,
+    validate_voter_generation,
     enrollment_envelopes,
     pin_inventory_file,
     inherited_journal_marker,
@@ -185,8 +190,20 @@ def require_generation_pin(copy):
     if pin is None or not isinstance(copy.get("owner"), str):
         raise ValueError("missing QuePaxa generation pin or owner")
     quepaxa_package_digest(copy)
-    _, application, group, epoch, node, role = parse_consensus_owner(copy["owner"])
+    incarnation, application, group, epoch, node, role = parse_consensus_owner(
+        copy["owner"]
+    )
     path = Path(copy["path"])
+    if "catalog_owner" in pin:
+        if (
+            (application, group, epoch, role) != (CATALOG_APP, CATALOG_GROUP, 1, "wal")
+            or node != pin["catalog_node"]
+            or catalog_snapshot_owner(incarnation) != pin["catalog_owner"]
+            or ".." in path.parts
+            or path.parts[-3:] != ("quepaxa-wal-" + pin["id"], "wal", "directory.key")
+        ):
+            raise ValueError("catalog WAL owner or path differs from the selector")
+        return
     voter = f"node-{node}" + (f"-quepaxa-epoch-{epoch}" if epoch != 1 else "")
     parent = (voter,) if pin["id"] is None else (voter, "quepaxa-wal-" + pin["id"])
     suffix = (*parent, "wal", "directory.key")
@@ -582,6 +599,21 @@ def inventory(
             and Path(copy["path"]).parent.parent.name.startswith("quepaxa-wal-")
         ):
             raise ValueError("missing QuePaxa generation pin")
+        if "quepaxa_voter_generation" in copy:
+            if (
+                "disposition" in copy
+                or initial_catalog_root(Path(copy["path"]), copy) is None
+            ):
+                raise ValueError("unexpected QuePaxa voter generation")
+            validate_voter_generation(copy["quepaxa_voter_generation"])
+        if ("catalog_recovery_profile" in copy) != (
+            "catalog_owner" in copy.get("quepaxa_generation", {})
+        ):
+            raise ValueError(
+                "catalog keyring requires a selected catalog and vice versa"
+            )
+        if "quepaxa_catalog_snapshot" in copy:
+            raise ValueError("a catalog receipt must come from native verification")
         if fmt == "native_repository" and "disposition" not in copy:
             generation, pair = policy_binding(trust_pin(copy))
             if signers.setdefault(generation, pair) != pair:
@@ -648,6 +680,7 @@ def inventory(
             ),
             "field_recovery_profile": (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT),
             "primary_recovery_profile": (NATIVE_PRIMARY_AFE_FORMAT,),
+            "catalog_recovery_profile": ("directory_key",),
         }.items():
             if key in copy and (
                 fmt not in formats
@@ -1564,7 +1597,14 @@ def directory_envelope_members(
                     or primary_spool_member(member)
                     or item.name.startswith(("source.spool.key", "rewrite-frame."))
                     or item.name in ("restore-source.scope", "restore-source.released")
-                    or item.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
+                    or item.name
+                    in (
+                        SELECTOR_NAME,
+                        SELECTOR_NAME + ".partial",
+                        "quepaxa-generation.v1",
+                        "quepaxa-generation.pending",
+                    )
+                    or item.name in REBUILD_PENDING
                     or transfer_member(item.name)
                     or item.name in RETURN_FILES
                     or (
@@ -1611,6 +1651,59 @@ def valid_raft_snapshot_name(path, item):
             re.fullmatch("[0-9a-f]{64}[.]snap", path.name) and int(path.stem, 16)
         )
     return path.name == f"state-{item['index']}-{item['term']}.snap"
+
+
+def reserved_raft_snapshot_root(path, *, directory=False):
+    """Identify Raft files even if the voter WAL did not survive the copy."""
+    parent = path.parent
+    retained = parent.name == "retained"
+    root = parent.parent if retained else parent
+    if root.name != "snapshots":
+        return None
+    if directory and not retained and path.name == "retained":
+        return None
+    # A native voter owns the entire namespace. On a detached disk that
+    # lost its group/node prefix, reserve only the native payload names.
+    if (
+        replica_wal_path(root.parent / "raft-log/state-wal")
+        or re.fullmatch(r"state-[0-9]+-[0-9]+\.snap(?:\.tmp-[0-9]+)?", path.name)
+        or (retained and re.fullmatch(r"[0-9a-fA-F]{64}\.snap", path.name))
+    ):
+        return root
+    return None
+
+
+def check_detached_raft_snapshot(path, item):
+    """A detached image can prove its own cut, never another voter's WAL."""
+    if ".." in path.parts:
+        raise ValueError("ambiguous detached Raft snapshot path")
+    root = reserved_raft_snapshot_root(path)
+    if root is None:
+        return
+    owner = validate_wal_owner(item["owner"])
+    if owner is None or not valid_raft_snapshot_name(path, item):
+        raise ValueError("invalid detached Raft snapshot identity")
+    voter = f"group-{owner[2]}", f"node-{owner[3]}"
+    if (
+        replica_wal_path(root.parent / "raft-log/state-wal")
+        and root.parent.parts[-2:] != voter
+    ):
+        raise ValueError("Raft WAL owner differs from detached Raft snapshot directory")
+
+
+def independent_raft_snapshots(base, items):
+    """Authenticated images, generations and transfer trees cover exact cuts."""
+    for item in items:
+        if "disposition" in item:
+            continue
+        if item["format"] in RAFT_DIRECTORY_FORMATS:
+            root = Path(os.path.abspath(base / item["path"]))
+            for snapshot in item["descriptor"].get("snapshots", ()):
+                yield root / snapshot["path"]
+        elif item["format"] in ("raft_snapshot", RAFT_TRANSFER_FORMAT):
+            path = Path(os.path.abspath(base / item["path"]))
+            if valid_raft_snapshot_name(path, item):
+                yield path
 
 
 class RaftSnapshotIndex:
@@ -1715,6 +1808,9 @@ def raft_snapshot_members(
         if directory.name == "snapshots" and directory.parent in managed:
             raise ValueError("ordinary snapshot overlaps managed aggregate")
         if directory not in voters:
+            # Keep detached copies in the fleet inventory without charging
+            # their wrappers to the live voter's restart key set.
+            check_detached_raft_snapshot(path, item)
             continue
         if voters[directory].startswith("antfly/metadata-raft/"):
             raise ValueError("unexpected external Raft catalog snapshot")
