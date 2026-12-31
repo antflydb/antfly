@@ -24,6 +24,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 // Backend is implemented by a runtime after binding its authenticated scope.
@@ -167,6 +169,16 @@ func putSourceConditionally(ctx context.Context, b Backend, source Source, h htt
 	return backend.PutSourceIfMatch(ctx, source, revision)
 }
 
+type rankedRequestKey struct{}
+
+// RankedRequestID reports the server response's correlation ID.
+// Never trust a client header or propagate credentials here.
+// In-process callers have no associated HTTP request.
+func RankedRequestID(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(rankedRequestKey{}).(string)
+	return id, ok
+}
+
 // Handler expects a base-relative path. The caller mounts and authenticates it.
 // Route validation and JSON/error semantics are shared by both hosting runtimes.
 func Handler(b Backend) http.Handler {
@@ -212,7 +224,16 @@ func Handler(b Backend) http.Handler {
 			} else {
 				var input RankedRequest
 				if err = Decode(w, r, &input); err == nil {
-					response, searchErr := backend.Federation().RankedSearch(r.Context(), input)
+					ctx := r.Context()
+					if id, parseErr := uuid.Parse(w.Header().Get("X-Request-ID")); parseErr == nil && id != uuid.Nil {
+						ctx = context.WithValue(ctx, rankedRequestKey{}, id.String())
+					} else if w.Header().Get("X-Request-ID") == "" {
+						if id, genErr := uuid.NewRandom(); genErr == nil {
+							w.Header().Set("X-Request-ID", id.String())
+							ctx = context.WithValue(ctx, rankedRequestKey{}, id.String())
+						}
+					}
+					response, searchErr := backend.Federation().RankedSearch(ctx, input)
 					result, err = response, searchErr
 					if err != nil && len(response.Outcomes) == 1 && response.Outcomes[0].RetryAfter > 0 {
 						w.Header().Set("Retry-After", strconv.Itoa(response.Outcomes[0].RetryAfter))

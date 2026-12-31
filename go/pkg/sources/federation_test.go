@@ -16,10 +16,12 @@
 package sources
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -706,6 +708,165 @@ type rankedHTTPFixture struct {
 }
 
 func (b rankedHTTPFixture) Federation() management.RankedService { return b.ranked }
+
+// A published search must return a single storage outcome, including a
+// bounded server cooldown, without exposing the native failure or reissuing
+// a statement against a different revision.
+func TestRankedPublishedCooldown(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	const serverID = "80728b24-4126-4499-b375-da6991c87bc3"
+	_, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "private-source", Table: "privatetable", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	var calls atomic.Int32
+	var accepted atomic.Bool
+	var status atomic.Int32
+	status.Store(503)
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != "POST" || r.Header.Get("X-Antfly-Source-ID") != testSourceID {
+			w.WriteHeader(400)
+			return
+		}
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(int(status.Load()))
+		fmt.Fprintf(w, `{"code":"index_rebuilding","retryable":%t,"message":"private-error"}`, accepted.Load())
+	}))
+	defer native.Close()
+	target := (Profile{RequirePublishedText: true}).indexedTarget(NewCatalogRecord(b, "google_workspace", "r1", Permissions{}), &Publisher{Endpoint: native.URL}, "policy")
+	backend := rankedHTTPFixture{ranked: Federation{Scope: "reader", Resolve: func(context.Context) ([]SearchTarget, error) { return []SearchTarget{target}, nil }}}
+	catalog, err := backend.ranked.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	body, err := json.Marshal(management.RankedRequest{Revision: catalog.Revision, Sources: []string{testSourceID}, Text: "private-question"})
+	require.NoError(t, err)
+	for _, retry := range []bool{true, false} {
+		accepted.Store(retry)
+		calls.Store(0)
+		logs.Reset()
+		w := httptest.NewRecorder()
+		w.Header().Set("X-Request-ID", serverID)
+		req := httptest.NewRequest(http.MethodPost, "/search", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Request-ID", "private-header")
+		management.Handler(backend).ServeHTTP(w, req)
+		require.Equal(t, 503, w.Code)
+		var event map[string]any
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &event))
+		require.Equal(t, serverID, event["request_id"])
+		require.Equal(t, "published_read", event["phase"])
+		require.Equal(t, map[bool]string{true: "cooldown", false: "unavailable"}[retry], event["reason"])
+		for _, forbidden := range []string{"private", testSourceID, "index_rebuilding"} {
+			require.NotContains(t, logs.String(), forbidden)
+		}
+		require.JSONEq(t, `{"code":"all_sources_failed","version":1}`, w.Body.String())
+		require.Equal(t, int32(1), calls.Load())
+		want := ""
+		if retry {
+			want = "1"
+		}
+		require.Equal(t, want, w.Header().Get("Retry-After"))
+	}
+	// The same indexed error is an HTTP 429 for a single source and a
+	// per-source outcome when a live provider succeeds.
+	status.Store(429)
+	accepted.Store(true)
+	calls.Store(0)
+	serve := func(payload []byte) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/search", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		management.Handler(backend).ServeHTTP(response, req)
+		return response
+	}
+	single := serve(body)
+	require.Equal(t, 429, single.Code, single.Body.String())
+	require.Regexp(t, "^[0-9a-f-]{36}$", single.Header().Get("X-Request-ID"))
+	require.Contains(t, logs.String(), single.Header().Get("X-Request-ID"))
+	require.Equal(t, "1", single.Header().Get("Retry-After"))
+	require.Equal(t, int32(1), calls.Load())
+	healthy := fixtureTarget("live", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
+		return RankedPage{Method: "keyword", Hits: []management.RankedHit{{ItemId: "1", Title: "healthy"}}}, nil
+	}))
+	backend.ranked.Resolve = func(context.Context) ([]SearchTarget, error) { return []SearchTarget{target, healthy}, nil }
+	catalog, err = backend.ranked.RankedCatalog(t.Context(), 10, "")
+	require.NoError(t, err)
+	combo, err := json.Marshal(management.RankedRequest{Revision: catalog.Revision, Sources: []string{testSourceID, "live"}, AllowLive: true, Text: "private-question"})
+	require.NoError(t, err)
+	mixed := serve(combo)
+	require.Equal(t, 200, mixed.Code, mixed.Body.String())
+	require.Empty(t, mixed.Header().Get("Retry-After"))
+	var result management.RankedResponse
+	require.NoError(t, json.Unmarshal(mixed.Body.Bytes(), &result))
+	require.True(t, result.Partial)
+	require.Len(t, result.Hits, 1)
+	require.Equal(t, "healthy", result.Hits[0].Title)
+	require.Len(t, result.Outcomes, 2)
+	require.Equal(t, "throttled", result.Outcomes[0].Status)
+	require.Equal(t, 1, result.Outcomes[0].RetryAfter)
+	require.Equal(t, int32(2), calls.Load())
+	require.NotContains(t, mixed.Body.String(), "private-error")
+}
+
+func TestRankedPublishedRetryAfterSyntax(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, values := range [][]string{nil, {"1", "9"}, {"-1"}, {"+7"}, {"1_2"}, {"1e3"}, {"0.5"}, {"0"}, {"86401"}, {now.Add(25 * time.Hour).Format(http.TimeFormat)}} {
+		require.True(t, publishedRetryAt(values, now).IsZero(), "%q", values)
+	}
+	for _, hint := range []string{" 7 ", now.Add(7 * time.Second).Format(http.TimeFormat)} {
+		require.Equal(t, now.Add(7*time.Second), publishedRetryAt([]string{hint}, now))
+	}
+}
+
+type hostedStatus struct {
+	hostedCooldown
+	status int
+}
+
+func (e hostedStatus) HTTPStatus() int { return e.status }
+
+type hostedCooldown struct {
+	at               time.Time
+	retryable, known bool
+}
+
+func (c hostedCooldown) Error() string                    { return "private body" }
+func (c hostedCooldown) AntflyRetryAfter() time.Time      { return c.at }
+func (c hostedCooldown) AntflyRetryability() (bool, bool) { return c.retryable, c.known }
+
+func TestRankedHostedCooldown(t *testing.T) {
+	now := time.Now()
+	for _, tt := range []struct {
+		delay        time.Duration
+		retry, known bool
+		want         int
+	}{
+		{time.Second + 1, true, true, 2},
+		{time.Millisecond, false, false, 0},
+		{30 * time.Second, false, true, 0},
+		{-time.Second, true, true, 0},
+		{0, true, true, 0},
+		{48 * time.Hour, true, true, 0},
+	} {
+		err := fmt.Errorf("upstream: %w", hostedCooldown{now.Add(tt.delay), tt.retry, tt.known})
+		require.Equal(t, tt.want, indexedCooldown(err, now))
+	}
+	require.Zero(t, indexedCooldown(&PublishHTTPError{Status: 403, RetryAt: now.Add(time.Hour)}, now))
+	require.Zero(t, indexedCooldown(errors.New("Retry-After: 120"), now))
+	until := now.Add(time.Second)
+	for _, code := range []int{401, 403, 404} {
+		for _, err := range []error{&GoogleHTTPError{Status: code, RetryAt: until}, &ProviderHTTPError{Status: code, RetryAt: until}, hostedStatus{hostedCooldown{until, true, true}, code}} {
+			require.Zero(t, indexedCooldown(fmt.Errorf("upstream: %w", err), now))
+		}
+	}
+	require.Equal(t, 1, indexedCooldown(hostedStatus{hostedCooldown{until, false, false}, 503}, now))
+	require.Equal(t, 1, indexedCooldown(&GoogleHTTPError{Status: 403, Reason: "rateLimitExceeded", RetryAt: until}, now))
+	require.Equal(t, 429, indexedStatus(&PublishHTTPError{Status: 429}))
+	require.Zero(t, indexedCooldown(&PublishHTTPError{Status: 429}, now))
+}
 
 func TestGrepafDistributedPublishedRead(t *testing.T) {
 	bin := os.Getenv("GREPAF_TEST_BINARY")

@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"time"
 )
 
 // ViewerItem carries only immutable identity and revision evidence from a
@@ -93,8 +94,8 @@ func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuth
 					case err == nil:
 						allowed[i] = true
 					case errors.Is(err, ErrInvalidInput), errors.As(err, &changed):
-					case errors.As(err, &g) && g.RateLimited(), errors.As(err, &m) && m.Status == 429:
-						errs[i] = &SearchFailure{Code: "throttled"}
+					case IsRateLimited(err):
+						errs[i] = &SearchFailure{Code: "throttled", RetryAfter: indexedCooldown(err, time.Now())}
 						return
 					case errors.As(err, &g) && (g.Status == 403 || g.Status == 404):
 					case errors.As(err, &m) && (m.Status == 403 || m.Status == 404):

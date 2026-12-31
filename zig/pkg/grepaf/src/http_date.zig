@@ -80,7 +80,12 @@ fn number(value: []const u8) ?i64 {
 
 pub fn retryMilliseconds(value: []const u8, now: i64, cap: u64) ?u64 {
     const text = std.mem.trim(u8, value, " \t");
-    if (std.fmt.parseInt(u64, text, 10)) |seconds| return @min(cap, seconds *| 1000) else |_| {}
+    // Delay-seconds allows only decimal digits, unlike Zig integer syntax.
+    if (text.len != 0 and std.ascii.isDigit(text[0])) {
+        for (text) |c| if (!std.ascii.isDigit(c)) return null;
+        const seconds = std.fmt.parseInt(u64, text, 10) catch return null;
+        return @min(cap, seconds *| 1000);
+    }
     const date = parse(text, now) orelse return null;
     if (date <= now) return 0;
     return @min(cap, @as(u64, @intCast(date - now)) *| 1000);
@@ -95,7 +100,8 @@ test "HTTP-date formats, obsolete year rollover and bounded Retry-After" {
     try t.expectEqual(@as(?u64, 2000), retryMilliseconds("Sun, 06 Nov 1994 08:49:37 GMT", timestamp - 2, 30_000));
     try t.expectEqual(@as(?u64, 0), retryMilliseconds("Sun, 06 Nov 1994 08:49:37 GMT", timestamp + 2, 30_000));
     try t.expectEqual(@as(?u64, 30_000), retryMilliseconds("18446744073709551615", timestamp, 30_000));
-    try t.expectEqual(@as(?u64, null), retryMilliseconds("-1", timestamp, 30_000));
+    for ([_][]const u8{ "-1", "+7", "1_2", "1e3", "0.75" }) |invalid|
+        try t.expectEqual(@as(?u64, null), retryMilliseconds(invalid, timestamp, 30_000));
 }
 
 test "RFC850 fifty-year boundary includes month day and time" {

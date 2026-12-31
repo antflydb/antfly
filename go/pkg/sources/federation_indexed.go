@@ -18,7 +18,10 @@ package sources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -174,6 +177,90 @@ func rankedTextMethods(b Binding) []string {
 	return methods
 }
 
+// Only emit fixed categories for failed indexed operations. Never attach
+// source identities, queries, upstream messages, or proof material.
+func indexedWarning(ctx context.Context, phase string, err error, delay int) {
+	id, ok := management.RankedRequestID(ctx)
+	if !ok {
+		return
+	}
+	reason := "unavailable"
+	var failure *SearchFailure
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		reason = "timeout"
+	case ctx.Err() != nil || errors.Is(err, context.Canceled):
+		reason = "canceled"
+	case errors.Is(err, errSearchIndexIncomplete):
+		reason = "index_incomplete"
+	case transientSearchObservation(err):
+		reason = "index_changed"
+	case errors.As(err, &failure) && failure.Code == "throttled", indexedStatus(err) == http.StatusTooManyRequests:
+		reason = "throttled"
+	case delay > 0:
+		reason = "cooldown"
+	}
+	slog.WarnContext(ctx, "indexed source search failed", "request_id", id, "phase", phase, "reason", reason)
+}
+
+// Some providers report quota exhaustion as a 403 with a typed reason.
+func indexedStatus(err error) int {
+	if IsRateLimited(err) {
+		return http.StatusTooManyRequests
+	}
+	var remote interface{ HTTPStatus() int }
+	var local *PublishHTTPError
+	var google *GoogleHTTPError
+	var provider *ProviderHTTPError
+	switch {
+	case errors.As(err, &remote):
+		return remote.HTTPStatus()
+	case errors.As(err, &local):
+		return local.Status
+	case errors.As(err, &google):
+		return google.Status
+	case errors.As(err, &provider):
+		return provider.Status
+	}
+	return 0
+}
+
+// Without a transport status require a positive retry decision. Neither
+// authorization errors nor arbitrary headers can turn into a delay.
+func indexedCooldown(err error, now time.Time) int {
+	var decision interface{ AntflyRetryability() (bool, bool) }
+	var retry, known bool
+	if errors.As(err, &decision) {
+		retry, known = decision.AntflyRetryability()
+		if known && !retry {
+			return 0
+		}
+	}
+	switch indexedStatus(err) {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+	case 0:
+		if !known || !retry {
+			return 0
+		}
+	default:
+		return 0
+	}
+	var until time.Time
+	var remote interface{ AntflyRetryAfter() time.Time }
+	var local *PublishHTTPError
+	switch {
+	case errors.As(err, &remote):
+		until = remote.AntflyRetryAfter()
+	case errors.As(err, &local):
+		until = local.RetryAt
+	}
+	delay := until.Sub(now)
+	if delay <= 0 || delay > 24*time.Hour {
+		return 0
+	}
+	return int((delay + time.Second - 1) / time.Second)
+}
+
 func (p indexedProvider) Search(ctx context.Context, q RankedQuery) (RankedPage, error) {
 	r := SearchRequest{Mode: q.Method, Text: q.Text, Limit: q.Limit, Matches: 1, RequireSnapshot: q.RequireSnapshot}
 	if r.Mode == "" && len(p.methods) > 0 {
@@ -184,6 +271,20 @@ func (p indexedProvider) Search(ctx context.Context, q RankedQuery) (RankedPage,
 	}
 	raw, err := SearchIndexed(ctx, p.client, p.binding, r)
 	if err != nil {
+		phase := "compatibility_read"
+		if publishedStream(p.client, r) {
+			phase = "published_read"
+		}
+		delay := indexedCooldown(err, time.Now())
+		indexedWarning(ctx, phase, err, delay)
+		if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			if indexedStatus(err) == http.StatusTooManyRequests {
+				return RankedPage{}, &SearchFailure{Code: "throttled", RetryAfter: delay}
+			}
+			if delay > 0 {
+				return RankedPage{}, &SearchFailure{Code: "unavailable", RetryAfter: delay}
+			}
+		}
 		return RankedPage{}, err
 	}
 	stream, err := selectRankedStream(p.binding, r)
@@ -240,6 +341,9 @@ func (p RankedPage) verifyViewers(ctx context.Context) *SearchFailure {
 		allowed, err := proof.check(ctx, proof.items)
 		if ctx.Err() != nil {
 			return &SearchFailure{Code: "timeout"}
+		}
+		if err != nil || len(allowed) != len(proof.items) {
+			indexedWarning(ctx, "viewer_recheck", err, 0)
 		}
 		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
 			return &SearchFailure{Code: "throttled", RetryAfter: max(0, min(86400, failure.RetryAfter))}
@@ -311,6 +415,9 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 		}
 		var err error
 		allowed, err = viewer(ctx, items)
+		if err != nil || len(allowed) != len(items) {
+			indexedWarning(ctx, "viewer_check", err, 0)
+		}
 		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
 			return RankedPage{}, failure
 		}

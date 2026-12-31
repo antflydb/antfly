@@ -279,7 +279,7 @@ func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Bindi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx = scopedSearchContext(ctx, binding)
+	ctx = scopedSearchContext(ctx, binding, published)
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
 	}

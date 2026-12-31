@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -110,6 +111,20 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	query := method == http.MethodPost && strings.HasSuffix(path, "/query")
 	if response.StatusCode < 200 || response.StatusCode >= 300 || (query && response.StatusCode != http.StatusOK) {
 		failure := &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+		if query && publishedRead(ctx) && (failure.Status == http.StatusTooManyRequests || failure.Status == http.StatusServiceUnavailable) {
+			failure.RetryAt = publishedRetryAt(response.Header.Values("Retry-After"), time.Now())
+			// A negative retry decision takes precedence over a generic
+			// proxy cooldown. Do not retain the error body or its message.
+			var fields struct {
+				Retryable *bool `json:"retryable"`
+			}
+			const limit = 64 << 10
+			raw, readErr := io.ReadAll(io.LimitReader(response.Body, limit+1))
+			if readErr == nil && len(raw) <= limit && json.Unmarshal(raw, &fields) == nil && fields.Retryable != nil && !*fields.Retryable {
+				failure.RetryAt = time.Time{}
+				return nil, &permanentQueryError{failure}
+			}
+		}
 		if response.StatusCode == http.StatusUnprocessableEntity && query {
 			var payload struct {
 				Error string `json:"error"`
@@ -151,6 +166,27 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	}
 	return data, nil
 }
+
+// A delay is advice for an independent request. Do not shorten a provider embargo.
+func publishedRetryAt(values []string, now time.Time) time.Time {
+	if len(values) != 1 {
+		return time.Time{}
+	}
+	value := strings.TrimSpace(values[0])
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil && seconds > 0 && seconds <= 86400 {
+		return now.Add(time.Duration(seconds) * time.Second)
+	}
+	if at, err := http.ParseTime(value); err == nil && at.After(now) && at.Sub(now) <= 24*time.Hour {
+		return at
+	}
+	return time.Time{}
+}
+
+type permanentQueryError struct{ *PublishHTTPError }
+
+func (*permanentQueryError) AntflyRetryability() (bool, bool) { return false, true }
+
+func (e *permanentQueryError) Unwrap() error { return e.PublishHTTPError }
 
 type candidateBudgetError struct{ error }
 

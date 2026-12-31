@@ -21,7 +21,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -33,6 +35,8 @@ class FederationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.requests = []
+        self.search_failure = None
+        self.docs_failure = None
         self.changed = False
         self.partial = False
         self.fallback = False
@@ -54,10 +58,12 @@ class FederationTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-            def reply(self, payload):
+            def reply(self, payload, status=200, retry_after=None):
                 assert self.headers["Authorization"] == "Bearer search-only"
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                if retry_after is not None:
+                    self.send_header("Retry-After", retry_after)
                 self.end_headers()
                 self.wfile.write(json.dumps(payload).encode())
 
@@ -96,6 +102,27 @@ class FederationTests(unittest.TestCase):
                 assert self.path == "/sources/v1/search"
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 owner.requests.append(data)
+                if owner.search_failure:
+                    return self.reply({"error": "private-body"}, *owner.search_failure)
+                if owner.docs_failure:
+                    status, delay = owner.docs_failure
+                    return self.reply(
+                        {
+                            "hits": [
+                                {"item_id": "ok", "source_id": "b", "title": "Live hit"}
+                            ],
+                            "outcomes": [
+                                {
+                                    "source_id": "a",
+                                    "status": status,
+                                    "retry_after": delay,
+                                },
+                                {"source_id": "b", "status": "ok", "retry_after": 42},
+                            ],
+                            "partial": True,
+                            "truncated": False,
+                        }
+                    )
                 self.reply(
                     {
                         "hits": [
@@ -214,6 +241,71 @@ class FederationTests(unittest.TestCase):
         result = self.cli("--allow-live", "--search=why?", "--source=all", "--json")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertTrue(json.loads(result.stdout)["partial"])
+
+    def test_mixed_indexed_failure_preserves_live_hit(self):
+        args = ["--source=all", "--allow-live", "--search=question"]
+        for status, delay, advisory in (
+            ("throttled", 7, True),
+            ("unavailable", 8, True),
+            ("unavailable", 86401, False),
+            ("needs_consent", 9, False),
+        ):
+            with self.subTest(status=status, delay=delay):
+                self.docs_failure = status, delay
+                self.requests.clear()
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Live hit", result.stdout)
+                self.assertEqual("Retry docs in " in result.stderr, advisory)
+                self.assertNotIn("Retry chat", result.stderr)
+                if advisory:
+                    self.assertIn(f"Retry docs in {delay}s", result.stderr)
+                self.assertEqual(len(self.requests), 3)
+                result = self.cli(*args, "--json")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                body = json.loads(result.stdout)
+                self.assertTrue(body["partial"])
+                self.assertEqual(body["hits"][0]["source_id"], "b")
+                self.assertEqual(body["outcomes"][0]["status"], status)
+                self.assertEqual(body["outcomes"][0]["retry_after"], delay)
+                self.assertNotIn("Retry ", result.stderr)
+
+    def test_ranked_retry_after_is_advisory(self):
+        for status, header, expected in (
+            (503, "7", "Retry in 7s"),
+            (429, "86400", "Retry in 86400s"),
+            (503, formatdate(time.time() + 3600, usegmt=True), "Retry in "),
+            (503, "Sun, 06 Nov 1994 08:49:37 GMT", None),
+            (503, None, None),
+            (503, "0", None),
+            (503, "86401", None),
+            (503, "private-header", None),
+            (429, "1_2", None),
+            (429, "+7", None),
+            (503, "1e3", None),
+            (502, "7", None),
+        ):
+            with self.subTest(status=status, header=header):
+                self.requests.clear()
+                self.search_failure = status, header
+                result = self.cli(
+                    "--source", "docs", "--search", "private-query", "--json"
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"HTTP {status}", result.stderr)
+                error = (
+                    "SourceRateLimited" if status == 429 else "SourceServiceUnavailable"
+                )
+                self.assertIn(error, result.stderr)
+                self.assertNotIn("private-", result.stderr)
+                if expected:
+                    self.assertIn(expected, result.stderr)
+                else:
+                    self.assertNotIn("Retry in ", result.stderr)
+                # Two catalog pages followed by exactly one search.
+                self.assertEqual(len(self.requests), 3)
+                self.assertEqual(self.requests[-1]["sources"], ["a"])
 
     def test_published_freshness_required_before_output(self):
         scalar = self.evidence["freshness"]

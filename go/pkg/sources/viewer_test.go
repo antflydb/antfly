@@ -19,10 +19,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/stretchr/testify/require"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestViewerRankedCandidates(t *testing.T) {
@@ -53,6 +55,43 @@ func TestViewerRankedCandidates(t *testing.T) {
 		require.Empty(t, p.Hits)
 	}
 	require.Nil(t, IndexedTarget(CatalogRecord{Permissions: Permissions{Mode: "provider"}}, nil, "f").Provider)
+}
+
+func TestViewerGoogleDriveRateLimitAtEveryCheck(t *testing.T) {
+	raw := []byte(`{"hits":{"hits":[{"_id":"a","_source":{"source":{"path":"private/file","revision":"v1"},"metadata":{"provider":"google_workspace","resource":"drive","shared_drive_id":"team","file_id":"file"}}}]}}`)
+	for _, denyAt := range []int32{1, 2} {
+		var calls atomic.Int32
+		client := fixtureClient(t, func(r *http.Request) (int, any) {
+			if calls.Add(1) == denyAt {
+				return http.StatusTooManyRequests, map[string]any{"error": "sensitive"}
+			}
+			return 200, map[string]any{"id": "file", "version": "v1", "capabilities": map[string]any{"canDownload": true}}
+		})
+		fixture := client.Transport
+		client.Transport = collaborationTransport(func(r *http.Request) (*http.Response, error) {
+			resp, err := fixture.RoundTrip(r)
+			if err == nil && resp.StatusCode == 429 {
+				resp.Header.Set("Retry-After", "60")
+			}
+			return resp, err
+		})
+		c := &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, DriveBase: "https://fixture.test", HTTPClient: withDriveScopes(client, "https://www.googleapis.com/auth/drive.readonly"), Services: []string{"drive"}}
+		check := c.DriveViewer(CollaborationConfig{Resource: "drive", SharedDriveID: "team"})
+		page, err := viewerPage(t.Context(), raw, SearchRequest{Limit: 1}, nil, "text", check)
+		var failure *SearchFailure
+		if denyAt == 1 {
+			require.ErrorAs(t, err, &failure)
+			require.Empty(t, page.Hits)
+		} else {
+			require.NoError(t, err)
+			require.Len(t, page.Hits, 1)
+			failure = page.verifyViewers(t.Context())
+			require.NotNil(t, failure)
+		}
+		require.Equal(t, "throttled", failure.Code)
+		require.InDelta(t, 60, failure.RetryAfter, 1)
+		require.Equal(t, denyAt, calls.Load())
+	}
 }
 
 func TestViewerGoogleDrive(t *testing.T) {

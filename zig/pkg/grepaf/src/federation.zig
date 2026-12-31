@@ -95,6 +95,15 @@ const Response = struct {
     truncated: bool,
 };
 
+// Only print a parsed delay. Never echo the header or the error body, or
+// replay a query that may have already reached a live provider.
+fn reportRetryAfter(io: std.Io, value: Str) void {
+    const day_ms = 86_400_000;
+    // Detect delays beyond the service's one-day bound without shortening them.
+    const delay = @import("http_date.zig").retryMilliseconds(value, std.Io.Clock.real.now(io).toSeconds(), day_ms + 1) orelse return;
+    if (delay > 0 and delay <= day_ms) std.debug.print("Retry in {d}s\n", .{delay / 1000});
+}
+
 fn request(a: A, http: *httpx.Client, session: *connection.Session, url: Str, timeout: u64, body: ?Str) !Str {
     for (0..2) |attempt| {
         const token = session.token();
@@ -107,10 +116,13 @@ fn request(a: A, http: *httpx.Client, session: *connection.Session, url: Str, ti
             continue;
         }
         if (result.status.code == 409) return error.DiscoveryChanged;
-        if (result.status.code == 429) return error.SourceRateLimited;
         if (result.status.code == 422) return error.RankedStreamUnavailable;
         if (!result.ok()) {
             std.debug.print("source service returned HTTP {d}\n", .{result.status.code});
+            if (result.status.code == 429 or result.status.code == 503) {
+                if (result.header("retry-after")) |value| reportRetryAfter(session.io, value);
+            }
+            if (result.status.code == 429) return error.SourceRateLimited;
             return error.SourceServiceUnavailable;
         }
         return a.dupe(u8, result.body orelse return error.InvalidSourceResponse);
@@ -282,7 +294,7 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
             if (s.freshness) |f| {
                 if (!f.caught_up) std.debug.print("{s} is catching up (revision {d} of {d}).\n", .{ try clean(a, try label(rows, s.source_id)), f.read_revision, f.target_revision });
             }
-            if (s.retry_after > 0) std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after });
+            if (s.retry_after > 0 and s.retry_after <= 86400 and (eq(s.status, "throttled") or eq(s.status, "unavailable"))) std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after });
             if (!eq(s.status, "ok") or s.truncated or eq(s.method, "keyword")) std.debug.print("{s}: {s} {s}{s}\n", .{ try clean(a, try label(rows, s.source_id)), try clean(a, s.status), try clean(a, s.method), if (s.truncated) " (truncated)" else "" });
         }
         if (response.truncated and !source_truncated) std.debug.print("Combined ranked results truncated.\n", .{});

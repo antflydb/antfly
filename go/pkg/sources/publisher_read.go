@@ -24,9 +24,21 @@ import (
 	"time"
 )
 
+func publishedRead(ctx context.Context) bool {
+	scope, _ := ctx.Value(searchScopeKey{}).(*searchScope)
+	return scope != nil && scope.published
+}
+
 // Only explicitly read-only operations enter this policy. POST /query is safe
 // to repeat with the identical bounds; batch/merge/create must never enter it.
 func (p *Publisher) callRead(ctx context.Context, method, path string, body any) ([]byte, error) {
+	// Reissuing a published query starts a second statement at a new cut.
+	// The caller decides whether to begin another request after a failure.
+	if publishedRead(ctx) {
+		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return p.callContentType(wait, method, path, body, "application/json")
+	}
 	return retrySourceRead(ctx, func(wait context.Context) ([]byte, error) {
 		return p.callContentType(wait, method, path, body, "application/json")
 	})
@@ -69,6 +81,10 @@ func retrySourceRead(ctx context.Context, read func(context.Context) ([]byte, er
 }
 
 func retryableSourceRead(err error) bool {
+	var permanent *permanentQueryError
+	if errors.As(err, &permanent) {
+		return false
+	}
 	var status *PublishHTTPError
 	if errors.As(err, &status) {
 		switch status.Status {
