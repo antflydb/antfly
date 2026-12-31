@@ -7933,14 +7933,15 @@ fn quantizedStorageBudgetBytes(storage: *const QuantizedStorage) usize {
     return storage.raw_bytes.len + prepared_bytes + group_cache_bytes;
 }
 
-/// ARM Q4_K builds no prepared copy: its projections read the GGUF blocks
-/// (`linearQ4KRawQ8KActivationDispatch`). Packed experts keep theirs.
-fn q4KReadsGgufBlocks(storage: *const QuantizedStorage) bool {
+/// ARM Q4_K and Q6_K build no prepared copies: their projections read the
+/// GGUF blocks (`KRawQ8K`). Packed experts keep theirs.
+fn kReadsGgufBlocks(storage: *const QuantizedStorage) bool {
     if (builtin.is_test and q4k_prepared_copies_for_test) return false;
-    return builtin.cpu.arch == .aarch64 and storage.packed_expert == null and storage.tensor_type.eql(.{ .known = .Q4_K });
+    return builtin.cpu.arch == .aarch64 and storage.packed_expert == null and
+        (storage.tensor_type.eql(.{ .known = .Q4_K }) or storage.tensor_type.eql(.{ .known = .Q6_K }));
 }
 
-/// Tests of the prepared Q4_K programs (still the x86 route) build and
+/// Tests of the prepared Q4_K/Q6_K programs (still the x86 route) build and
 /// dispatch the prepared copies on ARM too.
 var q4k_prepared_copies_for_test = false;
 pub fn preparedQ4KCopiesForTest() PreparedQ4KCopiesForTest {
@@ -7958,7 +7959,7 @@ fn preparedKBlockAdditionalBytes(storage: *const QuantizedStorage) usize {
         .known => |value| value,
         else => return 0,
     };
-    if (q4KReadsGgufBlocks(storage)) return 0;
+    if (kReadsGgufBlocks(storage)) return 0;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1 and known != .Q8_K) return 0;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return 0;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return 0;
@@ -13551,6 +13552,10 @@ fn linearNoBiasQuantizedWithWorkspace(
         storage.tensor_type.eql(.{ .known = .Q5_K }) or
         storage.tensor_type.eql(.{ .known = .Q6_K }))
     {
+        if (useKRawQ8K(storage, policy, rows, in_dim, out_dim)) {
+            try linearNoBiasKRawQ8KRoute(storage.allocator, io, input, &.{storage}, &.{output}, rows, in_dim, out_dim, activation_workspace);
+            return true;
+        }
         if (storage.tensor_type.eql(.{ .known = .Q6_K }) and storage.packed_expert == null) {
             const values_per_block = gguf_tensor_types.valuesPerBlock(storage.tensor_type).?;
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
@@ -13566,11 +13571,6 @@ fn linearNoBiasQuantizedWithWorkspace(
                 @import("../execution/runtime_observation.zig").nativeDispatchFamily(@as(enum { q6_k_q8k_activation }, .q6_k_q8k_activation), .successful_return);
                 return true;
             }
-        }
-        if (useQ4KRawQ8K(storage, policy, rows, in_dim, out_dim)) {
-            try linearNoBiasQ4KRawQ8KActivation(storage.allocator, io, input, &.{storage.raw_bytes}, &.{output}, rows, in_dim, out_dim, activation_workspace);
-            noteNativeQuantOuterDispatch(.q4_q5_k_q8k_activation, .successful_return);
-            return true;
         }
         if ((storage.tensor_type.eql(.{ .known = .Q4_K }) or storage.tensor_type.eql(.{ .known = .Q5_K })) and storage.packed_expert == null) {
             const values_per_block = gguf_tensor_types.valuesPerBlock(storage.tensor_type).?;
@@ -13940,9 +13940,8 @@ fn linearNoBiasQuantizedPairWithWorkspace(
     };
     if (!(try projections.admit(in_dim, out_dim))) return false;
 
-    if (useQ4KRawQ8K(storage_a, .automatic, rows, in_dim, out_dim) and useQ4KRawQ8K(storage_b, .automatic, rows, in_dim, out_dim)) {
-        try linearNoBiasQ4KRawQ8KActivation(allocator, io, input, &.{ storage_a.raw_bytes, storage_b.raw_bytes }, &.{ output_a, output_b }, rows, in_dim, out_dim, activation_workspace);
-        noteNativeQuantOuterDispatch(.q4_q5_k_q8k_activation_pair, .successful_return);
+    if (useKRawQ8K(storage_a, .automatic, rows, in_dim, out_dim) and useKRawQ8K(storage_b, .automatic, rows, in_dim, out_dim) and storage_a.tensor_type.eql(storage_b.tensor_type)) {
+        try linearNoBiasKRawQ8KRoute(allocator, io, input, &.{ storage_a, storage_b }, &.{ output_a, output_b }, rows, in_dim, out_dim, activation_workspace);
         return true;
     }
     if (storage_a.tensor_type.eql(.{ .known = .Q4_K }) or storage_a.tensor_type.eql(.{ .known = .Q5_K })) {
@@ -14375,12 +14374,13 @@ fn linearQuantizedTripleWithCleanup(
     };
     if (!(try projections.admit(in_dim, out_dim))) return false;
 
-    if (useQ4KRawQ8K(storage_a, .automatic, rows, in_dim, out_dim) and useQ4KRawQ8K(storage_b, .automatic, rows, in_dim, out_dim) and useQ4KRawQ8K(storage_c, .automatic, rows, in_dim, out_dim)) {
-        try linearNoBiasQ4KRawQ8KActivation(storage_a.allocator, io, input, &.{ storage_a.raw_bytes, storage_b.raw_bytes, storage_c.raw_bytes }, &.{ output_a, output_b, output_c }, rows, in_dim, out_dim, null);
+    if (useKRawQ8K(storage_a, .automatic, rows, in_dim, out_dim) and useKRawQ8K(storage_b, .automatic, rows, in_dim, out_dim) and useKRawQ8K(storage_c, .automatic, rows, in_dim, out_dim) and
+        storage_a.tensor_type.eql(storage_b.tensor_type) and storage_a.tensor_type.eql(storage_c.tensor_type))
+    {
+        try linearNoBiasKRawQ8KRoute(storage_a.allocator, io, input, &.{ storage_a, storage_b, storage_c }, &.{ output_a, output_b, output_c }, rows, in_dim, out_dim, null);
         if (bias_a) |bias| addLinearBiasRows(output_a, bias, rows, out_dim);
         if (bias_b) |bias| addLinearBiasRows(output_b, bias, rows, out_dim);
         if (bias_c) |bias| addLinearBiasRows(output_c, bias, rows, out_dim);
-        noteNativeQuantOuterDispatch(.q4_q5_k_q8k_activation_triple, .successful_return);
         return true;
     }
     if (storage_a.tensor_type.eql(.{ .known = .Q4_K }) or storage_a.tensor_type.eql(.{ .known = .Q5_K })) {
@@ -15051,8 +15051,8 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
     }
     // Q4_0 builds no prepared copy: its tiles read the GGUF blocks
     // (`Q4_0RawLegacyBlocks`, `linearNoBiasQ4_0RawActivationRow`); nor does
-    // ARM Q4_K (`q4KReadsGgufBlocks`).
-    if (q4KReadsGgufBlocks(storage)) return;
+    // ARM Q4_K and Q6_K (`kReadsGgufBlocks`).
+    if (kReadsGgufBlocks(storage)) return;
     if (known != .Q1_0 and known != .Q4_1 and known != .Q5_0 and known != .Q5_1 and known != .Q2_K and known != .Q3_K and known != .Q4_K and known != .Q5_K and known != .Q6_K and known != .Q8_0 and known != .Q8_1) return;
     if ((known == .Q1_0 or known == .Q4_0 or known == .Q4_1 or known == .Q5_0 or known == .Q5_1 or known == .Q2_K or known == .Q3_K) and storage.packed_expert != null) return;
     if ((known == .Q5_K or known == .Q6_K) and storage.packed_expert != null) return;
@@ -15120,7 +15120,7 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
 }
 
 fn nativePreparedStorageComplete(storage: *const QuantizedStorage, known: gguf_tensor_types.KnownTensorType) bool {
-    if (q4KReadsGgufBlocks(storage)) return true;
+    if (kReadsGgufBlocks(storage)) return true;
     if (known == .Q8_K) {
         if (storage.preparedBytes(.panel4) == null) return preparedKBlockAdditionalBytes(storage) == 0;
         if (q8KPanel8DirectEnabled() and storage.shape.len == 2 and storage.shape[0] > 0 and storage.shape[1] > 0 and @rem(storage.shape[1], 256) == 0) {
@@ -16127,7 +16127,7 @@ fn canPrepareQ4Q5QKVPanel16Cache(
     out_dim: usize,
     rows: usize,
 ) bool {
-    if (q4KReadsGgufBlocks(storage_a)) return false;
+    if (kReadsGgufBlocks(storage_a)) return false;
     if (!useQ4Q5Panel16DirectForShape(rows, out_dim, in_dim / 256, true)) return false;
     if (key_b.len == 0 or key_c.len == 0) return false;
     if (!storage_a.tensor_type.eql(storage_b.tensor_type) or !storage_a.tensor_type.eql(storage_c.tensor_type)) return false;
@@ -27235,46 +27235,22 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivation(
     return linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(allocator, io, input, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, bias, output, rows, in_dim, out_dim, known, null);
 }
 
-// CPU q4_K x q8_K projections that read the Q4_K GGUF blocks (144 bytes per
-// 256 weights) and need no prepared copy. Each output element takes
-// llama.cpp's per-block program: the sub-block integer dots are exact,
-// sumi = sum(sc[s] * dot_s) and summ = sum(m[s] * bsum_s) stay integer, and
-// the block folds into the F32 accumulator as
-// acc = fma(-(dx * dmin), summ, acc); acc = fma(dx * d, sumi, acc), in block
-// order. The one-row form (dotprod) and the row-pair form (SMMLA, 2 x 8 by
-// 8 x 2 int8) compute each element with the same operations, so a row gives
-// the same bits whatever the row count or column split.
-const q4_k_raw_block_bytes: usize = 144;
-const q4_k_raw_q8_block_bytes: usize = 292;
+// CPU K-quant x q8_K projections that read the GGUF blocks (Q4_K: 144 bytes,
+// Q6_K: 210 bytes per 256 weights) and need no prepared copy. Each output
+// element takes llama.cpp's per-block program: the sub-block integer dots
+// are exact, the scaled sums stay integer, and the block folds into the F32
+// accumulator in block order (Q4_K: acc = fma(-(dx * dmin), summ, acc) then
+// acc = fma(dx * d, sumi, acc); Q6_K: acc = fma(dx * d, sumi, acc)). The
+// one-row form (dotprod) and the row-pair form (SMMLA, 2 x 8 by 8 x 2 int8)
+// compute each element with the same operations, so a row gives the same
+// bits whatever the row count or column split.
+const k_raw_q8_block_bytes: usize = 292;
 /// Output columns per work item: four SMMLA column pairs.
-const q4_k_raw_panel_cols: usize = 8;
+const k_raw_panel_cols: usize = 8;
 /// Weight blocks widened per operand group in the row-pair form.
-const q4_k_raw_group_blocks: usize = 8;
+const k_raw_group_blocks: usize = 8;
 
-const Q4KRawScaleMins = struct { sc: [8]i32, m: [8]i32 };
-
-/// The six-bit sub-block scales and minimums of one Q4_K block
-/// (llama.cpp's get_scale_min_k4).
-inline fn q4KRawScaleMins(scales: *const [12]u8) Q4KRawScaleMins {
-    var out: Q4KRawScaleMins = undefined;
-    inline for (0..4) |j| {
-        out.sc[j] = scales[j] & 63;
-        out.m[j] = scales[j + 4] & 63;
-    }
-    inline for (4..8) |j| {
-        out.sc[j] = @as(i32, scales[j + 4] & 0x0f) | (@as(i32, scales[j - 4] >> 6) << 4);
-        out.m[j] = @as(i32, scales[j + 4] >> 4) | (@as(i32, scales[j] >> 6) << 4);
-    }
-    return out;
-}
-
-/// The 16 nibbles of sub-block `s` starting at value `half * 16`.
-inline fn q4KRawNibbles(block: *const [144]u8, comptime s: usize, comptime half: usize) U8x16 {
-    const qs: U8x16 = block[16 + (s / 2) * 32 + half * 16 ..][0..16].*;
-    return if (s % 2 == 0) qs & @as(U8x16, @splat(0x0f)) else qs >> @as(@Vector(16, u3), @splat(4));
-}
-
-inline fn q4KRawDot16(acc: I32x4, x: U8x16, w: U8x16) I32x4 {
+inline fn kRawDot16(acc: I32x4, x: U8x16, w: U8x16) I32x4 {
     if (comptime native_aarch64_dotprod) return aarch64Sdot16(acc, x, w);
     const xi: @Vector(16, i32) = @as(@Vector(16, i8), @bitCast(x));
     const wi: @Vector(16, i32) = @as(@Vector(16, i8), @bitCast(w));
@@ -27283,212 +27259,316 @@ inline fn q4KRawDot16(acc: I32x4, x: U8x16, w: U8x16) I32x4 {
         @shuffle(i32, p, undefined, [4]i32{ 8, 9, 10, 11 }) + @shuffle(i32, p, undefined, [4]i32{ 12, 13, 14, 15 });
 }
 
-inline fn q4KRawBsum(x: *const [292]u8, comptime s: usize) i32 {
-    const a = std.mem.readInt(i16, x[260 + 4 * s ..][0..2], .little);
-    const b = std.mem.readInt(i16, x[262 + 4 * s ..][0..2], .little);
-    return @as(i32, a) + b;
+/// The two row operands of SMMLA for values `at..at+16` of a row pair:
+/// [r0 k0..8 | r1 k0..8] and [r0 k8..16 | r1 k8..16].
+inline fn kRawRowPair(xb0: *const [292]u8, xb1: *const [292]u8, comptime at: usize) [2]U8x16 {
+    const lo: U8x16 = xb0[4 + at ..][0..16].*;
+    const hi: U8x16 = xb1[4 + at ..][0..16].*;
+    return .{ interleaveHalves(true, lo, hi), interleaveHalves(false, lo, hi) };
 }
 
-/// One block of one row and one column, folded into `acc`.
-inline fn q4KRawQ8KBlockFold(acc: f32, block: *const [144]u8, x: *const [292]u8) f32 {
-    const sm = q4KRawScaleMins(block[4..16]);
-    var sumi: i32 = 0;
-    var summ: i32 = 0;
-    inline for (0..8) |s| {
-        var dot: I32x4 = @splat(0);
-        inline for (0..2) |half| dot = q4KRawDot16(dot, x[4 + s * 32 + half * 16 ..][0..16].*, q4KRawNibbles(block, s, half));
-        sumi += sm.sc[s] * @reduce(.Add, dot);
-        summ += sm.m[s] * q4KRawBsum(x, s);
+inline fn kRawQ8Bsum(x: *const [292]u8, comptime group16: usize) i32 {
+    return std.mem.readInt(i16, x[260 + 2 * group16 ..][0..2], .little);
+}
+
+const Q4KRawFormat = struct {
+    const block_bytes: usize = 144;
+    const ScaleMins = struct { sc: [8]i32, m: [8]i32 };
+
+    /// The six-bit sub-block scales and minimums (llama.cpp's get_scale_min_k4).
+    inline fn scaleMins(scales: *const [12]u8) ScaleMins {
+        var out: ScaleMins = undefined;
+        inline for (0..4) |j| {
+            out.sc[j] = scales[j] & 63;
+            out.m[j] = scales[j + 4] & 63;
+        }
+        inline for (4..8) |j| {
+            out.sc[j] = @as(i32, scales[j + 4] & 0x0f) | (@as(i32, scales[j - 4] >> 6) << 4);
+            out.m[j] = @as(i32, scales[j + 4] >> 4) | (@as(i32, scales[j] >> 6) << 4);
+        }
+        return out;
     }
-    const dx = readF32Le(x[0..4]);
-    const d = decodeFp16Le(block[0], block[1]);
-    const dmin = decodeFp16Le(block[2], block[3]);
-    const folded = @mulAdd(f32, -(dx * dmin), @floatFromInt(summ), acc);
-    return @mulAdd(f32, dx * d, @floatFromInt(sumi), folded);
-}
 
-/// Every row of columns `first..end`, one row at a time.
-fn q4KRawQ8KColumns(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, first: usize, end: usize) void {
-    const row_bytes = row_blocks * q4_k_raw_block_bytes;
-    const x_bytes = row_blocks * q4_k_raw_q8_block_bytes;
-    for (0..rows) |r| {
-        const x_row = q_input[r * x_bytes ..][0..x_bytes];
-        for (first..end) |o| {
-            const w_row = raw[o * row_bytes ..][0..row_bytes];
-            var acc: f32 = 0;
-            for (0..row_blocks) |b| acc = q4KRawQ8KBlockFold(acc, w_row[b * q4_k_raw_block_bytes ..][0..q4_k_raw_block_bytes], x_row[b * q4_k_raw_q8_block_bytes ..][0..q4_k_raw_q8_block_bytes]);
-            output[r * out_dim + o] = acc;
+    /// The 16 values of 32-value sub-block `s` starting at value `half * 16`.
+    inline fn values(block: *const [144]u8, comptime s: usize, comptime half: usize) U8x16 {
+        const qs: U8x16 = block[16 + (s / 2) * 32 + half * 16 ..][0..16].*;
+        return if (s % 2 == 0) qs & @as(U8x16, @splat(0x0f)) else qs >> @as(@Vector(16, u3), @splat(4));
+    }
+
+    inline fn bsum32(x: *const [292]u8, comptime s: usize) i32 {
+        return kRawQ8Bsum(x, 2 * s) + kRawQ8Bsum(x, 2 * s + 1);
+    }
+
+    inline fn fold(acc: f32, block: *const [144]u8, x: *const [292]u8) f32 {
+        const sm = scaleMins(block[4..16]);
+        var sumi: i32 = 0;
+        var summ: i32 = 0;
+        inline for (0..8) |s| {
+            var dot: I32x4 = @splat(0);
+            inline for (0..2) |half| dot = kRawDot16(dot, x[4 + s * 32 + half * 16 ..][0..16].*, values(block, s, half));
+            sumi += sm.sc[s] * @reduce(.Add, dot);
+            summ += sm.m[s] * bsum32(x, s);
+        }
+        const dx = readF32Le(x[0..4]);
+        const folded = @mulAdd(f32, -(dx * decodeFp16Le(block[2], block[3])), @floatFromInt(summ), acc);
+        return @mulAdd(f32, dx * decodeFp16Le(block[0], block[1]), @floatFromInt(sumi), folded);
+    }
+
+    /// One column pair's operands for one block: chunks
+    /// [c k8j..8j+8 | c+1 k8j..8j+8], scales and minimums as [c, c+1, c, c+1].
+    const Pair = struct {
+        w: [8][4]U8x16,
+        sc: [8]I32x4,
+        m: [8]I32x4,
+        d: F32x4,
+        dmin: F32x4,
+    };
+
+    fn buildPair(dst: *Pair, b0: *const [144]u8, b1: *const [144]u8) void {
+        const s0 = scaleMins(b0[4..16]);
+        const s1 = scaleMins(b1[4..16]);
+        inline for (0..8) |s| {
+            inline for (0..2) |half| {
+                const v0 = values(b0, s, half);
+                const v1 = values(b1, s, half);
+                dst.w[s][half * 2] = interleaveHalves(true, v0, v1);
+                dst.w[s][half * 2 + 1] = interleaveHalves(false, v0, v1);
+            }
+            dst.sc[s] = .{ s0.sc[s], s1.sc[s], s0.sc[s], s1.sc[s] };
+            dst.m[s] = .{ s0.m[s], s1.m[s], s0.m[s], s1.m[s] };
+        }
+        const d0 = decodeFp16Le(b0[0], b0[1]);
+        const d1 = decodeFp16Le(b1[0], b1[1]);
+        const m0 = decodeFp16Le(b0[2], b0[3]);
+        const m1 = decodeFp16Le(b1[2], b1[3]);
+        dst.d = .{ d0, d1, d0, d1 };
+        dst.dmin = .{ m0, m1, m0, m1 };
+    }
+
+    /// Several column pairs against one row pair's block.
+    inline fn foldPairs(comptime pairs: usize, acc: *[pairs]F32x4, ops_: *const [pairs]Pair, xb0: *const [292]u8, xb1: *const [292]u8) void {
+        var sumi: [pairs]I32x4 = @splat(@splat(0));
+        var summ: [pairs]I32x4 = @splat(@splat(0));
+        inline for (0..8) |s| {
+            const a0 = kRawRowPair(xb0, xb1, s * 32);
+            const a1 = kRawRowPair(xb0, xb1, s * 32 + 16);
+            const a = [4]U8x16{ a0[0], a0[1], a1[0], a1[1] };
+            const b0s = bsum32(xb0, s);
+            const b1s = bsum32(xb1, s);
+            const bs: I32x4 = .{ b0s, b0s, b1s, b1s };
+            inline for (0..pairs) |p| {
+                var dot: I32x4 = @splat(0);
+                inline for (0..4) |k| dot = aarch64Smmla(dot, a[k], ops_[p].w[s][k]);
+                sumi[p] += ops_[p].sc[s] * dot;
+                summ[p] += ops_[p].m[s] * bs;
+            }
+        }
+        const dx0 = readF32Le(xb0[0..4]);
+        const dx1 = readF32Le(xb1[0..4]);
+        const dx: F32x4 = .{ dx0, dx0, dx1, dx1 };
+        inline for (0..pairs) |p| {
+            const folded = @mulAdd(F32x4, -(dx * ops_[p].dmin), @floatFromInt(summ[p]), acc[p]);
+            acc[p] = @mulAdd(F32x4, dx * ops_[p].d, @floatFromInt(sumi[p]), folded);
         }
     }
-}
-
-/// One column pair's operands for one block: per sub-block four eight-value
-/// chunks [c k8j..8j+8 | c+1 k8j..8j+8], scales and minimums as
-/// [c, c+1, c, c+1], and the two F16 scales widened the same way.
-const Q4KRawPairBlock = struct {
-    w: [8][4]U8x16,
-    sc: [8]I32x4,
-    m: [8]I32x4,
-    d: F32x4,
-    dmin: F32x4,
 };
 
-fn q4KRawBuildPair(dst: *Q4KRawPairBlock, b0: *const [144]u8, b1: *const [144]u8) void {
-    const s0 = q4KRawScaleMins(b0[4..16]);
-    const s1 = q4KRawScaleMins(b1[4..16]);
-    inline for (0..8) |s| {
-        inline for (0..2) |half| {
-            const v0 = q4KRawNibbles(b0, s, half);
-            const v1 = q4KRawNibbles(b1, s, half);
-            dst.w[s][half * 2] = interleaveHalves(true, v0, v1);
-            dst.w[s][half * 2 + 1] = interleaveHalves(false, v0, v1);
-        }
-        dst.sc[s] = .{ s0.sc[s], s1.sc[s], s0.sc[s], s1.sc[s] };
-        dst.m[s] = .{ s0.m[s], s1.m[s], s0.m[s], s1.m[s] };
-    }
-    const d0 = decodeFp16Le(b0[0], b0[1]);
-    const d1 = decodeFp16Le(b1[0], b1[1]);
-    const m0 = decodeFp16Le(b0[2], b0[3]);
-    const m1 = decodeFp16Le(b1[2], b1[3]);
-    dst.d = .{ d0, d1, d0, d1 };
-    dst.dmin = .{ m0, m1, m0, m1 };
-}
+const Q6KRawFormat = struct {
+    const block_bytes: usize = 210;
 
-/// Rows in pairs against one eight-column panel with SMMLA; an unpaired
-/// last row takes the one-row form.
-fn q4KRawQ8KPanelRows(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, o: usize) void {
-    const row_bytes = row_blocks * q4_k_raw_block_bytes;
-    const x_bytes = row_blocks * q4_k_raw_q8_block_bytes;
-    const pairs = q4_k_raw_panel_cols / 2;
-    var operands: [q4_k_raw_group_blocks][pairs]Q4KRawPairBlock = undefined;
-    var g: usize = 0;
-    while (g < row_blocks) : (g += q4_k_raw_group_blocks) {
-        const group = @min(q4_k_raw_group_blocks, row_blocks - g);
-        for (0..group) |gb| inline for (0..pairs) |p| {
-            const b = g + gb;
-            q4KRawBuildPair(&operands[gb][p], raw[(o + 2 * p) * row_bytes + b * q4_k_raw_block_bytes ..][0..q4_k_raw_block_bytes], raw[(o + 2 * p + 1) * row_bytes + b * q4_k_raw_block_bytes ..][0..q4_k_raw_block_bytes]);
-        };
-        var r: usize = 0;
-        while (r + 1 < rows) : (r += 2) {
-            const x0 = q_input[r * x_bytes ..][0..x_bytes];
-            const x1 = q_input[(r + 1) * x_bytes ..][0..x_bytes];
-            const out0 = output[r * out_dim + o ..][0..q4_k_raw_panel_cols];
-            const out1 = output[(r + 1) * out_dim + o ..][0..q4_k_raw_panel_cols];
-            var acc: [pairs]F32x4 = undefined;
-            inline for (0..pairs) |p| acc[p] = if (g == 0) @splat(0) else .{ out0[2 * p], out0[2 * p + 1], out1[2 * p], out1[2 * p + 1] };
-            for (0..group) |gb| {
-                const b = g + gb;
-                const xb0 = x0[b * q4_k_raw_q8_block_bytes ..][0..q4_k_raw_q8_block_bytes];
-                const xb1 = x1[b * q4_k_raw_q8_block_bytes ..][0..q4_k_raw_q8_block_bytes];
-                var sumi: [pairs]I32x4 = @splat(@splat(0));
-                var summ: [pairs]I32x4 = @splat(@splat(0));
-                inline for (0..8) |s| {
-                    var a: [4]U8x16 = undefined;
-                    inline for (0..2) |half| {
-                        const lo: U8x16 = xb0[4 + s * 32 + half * 16 ..][0..16].*;
-                        const hi: U8x16 = xb1[4 + s * 32 + half * 16 ..][0..16].*;
-                        a[half * 2] = interleaveHalves(true, lo, hi);
-                        a[half * 2 + 1] = interleaveHalves(false, lo, hi);
-                    }
-                    const bs: I32x4 = .{ q4KRawBsum(xb0, s), q4KRawBsum(xb0, s), q4KRawBsum(xb1, s), q4KRawBsum(xb1, s) };
-                    inline for (0..pairs) |p| {
-                        const w = &operands[gb][p];
-                        var dot: I32x4 = @splat(0);
-                        inline for (0..4) |k| dot = aarch64Smmla(dot, a[k], w.w[s][k]);
-                        sumi[p] += w.sc[s] * dot;
-                        summ[p] += w.m[s] * bs;
-                    }
-                }
-                const dx0 = readF32Le(xb0[0..4]);
-                const dx1 = readF32Le(xb1[0..4]);
-                const dx: F32x4 = .{ dx0, dx0, dx1, dx1 };
-                inline for (0..pairs) |p| {
-                    const w = &operands[gb][p];
-                    const folded = @mulAdd(F32x4, -(dx * w.dmin), @floatFromInt(summ[p]), acc[p]);
-                    acc[p] = @mulAdd(F32x4, dx * w.d, @floatFromInt(sumi[p]), folded);
-                }
-            }
+    /// The 16 signed values (q - 32) of 16-value sub-block `j`.
+    inline fn values(block: *const [210]u8, comptime j: usize) U8x16 {
+        // Sub-block j covers values 16j..16j+16: half n = j / 8 of 128,
+        // quarter q = (j % 8) / 2 of 32, and lanes l0 = (j % 2) * 16.
+        const n = j / 8;
+        const q = (j % 8) / 2;
+        const l0 = (j % 2) * 16;
+        const ql: U8x16 = block[n * 64 + (q % 2) * 32 + l0 ..][0..16].*;
+        const qh: U8x16 = block[128 + n * 32 + l0 ..][0..16].*;
+        const low = if (q < 2) ql & @as(U8x16, @splat(0x0f)) else ql >> @as(@Vector(16, u3), @splat(4));
+        const high = (qh >> @as(@Vector(16, u3), @splat(@intCast(2 * q)))) & @as(U8x16, @splat(3));
+        return (low | (high << @as(@Vector(16, u3), @splat(4)))) -% @as(U8x16, @splat(32));
+    }
+
+    inline fn scale(block: *const [210]u8, comptime j: usize) i32 {
+        // ql/qh order puts sub-block j's scale at n * 8 + (j % 2) + 2 * q.
+        const n = j / 8;
+        const q = (j % 8) / 2;
+        return @as(i8, @bitCast(block[192 + n * 8 + (j % 2) + 2 * q]));
+    }
+
+    inline fn fold(acc: f32, block: *const [210]u8, x: *const [292]u8) f32 {
+        var sumi: i32 = 0;
+        inline for (0..16) |j| {
+            const dot = kRawDot16(@splat(0), x[4 + j * 16 ..][0..16].*, values(block, j));
+            sumi += scale(block, j) * @reduce(.Add, dot);
+        }
+        const dx = readF32Le(x[0..4]);
+        return @mulAdd(f32, dx * decodeFp16Le(block[208], block[209]), @floatFromInt(sumi), acc);
+    }
+
+    const Pair = struct {
+        w: [16][2]U8x16,
+        sc: [16]I32x4,
+        d: F32x4,
+    };
+
+    fn buildPair(dst: *Pair, b0: *const [210]u8, b1: *const [210]u8) void {
+        inline for (0..16) |j| {
+            const v0 = values(b0, j);
+            const v1 = values(b1, j);
+            dst.w[j] = .{ interleaveHalves(true, v0, v1), interleaveHalves(false, v0, v1) };
+            dst.sc[j] = .{ scale(b0, j), scale(b1, j), scale(b0, j), scale(b1, j) };
+        }
+        const d0 = decodeFp16Le(b0[208], b0[209]);
+        const d1 = decodeFp16Le(b1[208], b1[209]);
+        dst.d = .{ d0, d1, d0, d1 };
+    }
+
+    inline fn foldPairs(comptime pairs: usize, acc: *[pairs]F32x4, ops_: *const [pairs]Pair, xb0: *const [292]u8, xb1: *const [292]u8) void {
+        var sumi: [pairs]I32x4 = @splat(@splat(0));
+        inline for (0..16) |j| {
+            const a = kRawRowPair(xb0, xb1, j * 16);
             inline for (0..pairs) |p| {
-                out0[2 * p] = acc[p][0];
-                out0[2 * p + 1] = acc[p][1];
-                out1[2 * p] = acc[p][2];
-                out1[2 * p + 1] = acc[p][3];
+                var dot: I32x4 = @splat(0);
+                dot = aarch64Smmla(dot, a[0], ops_[p].w[j][0]);
+                dot = aarch64Smmla(dot, a[1], ops_[p].w[j][1]);
+                sumi[p] += ops_[p].sc[j] * dot;
             }
         }
+        const dx0 = readF32Le(xb0[0..4]);
+        const dx1 = readF32Le(xb1[0..4]);
+        const dx: F32x4 = .{ dx0, dx0, dx1, dx1 };
+        inline for (0..pairs) |p| acc[p] = @mulAdd(F32x4, dx * ops_[p].d, @floatFromInt(sumi[p]), acc[p]);
     }
-    if (rows % 2 == 1) q4KRawQ8KColumns(q_input[(rows - 1) * x_bytes ..][0..x_bytes], raw, output[(rows - 1) * out_dim ..][0..out_dim], 1, row_blocks, out_dim, o, o + q4_k_raw_panel_cols);
-}
+};
 
-/// Columns `first..end` of every row: whole eight-column panels in row pairs
-/// on i8mm hosts, the rest one row at a time.
-fn q4KRawQ8KRange(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, first: usize, end: usize) void {
-    var o = first;
-    if (comptime native_aarch64_i8mm) {
-        if (rows >= 2) while (o + q4_k_raw_panel_cols <= end) : (o += q4_k_raw_panel_cols) {
-            q4KRawQ8KPanelRows(q_input, raw, output, rows, row_blocks, out_dim, o);
-        };
-    }
-    if (o < end) q4KRawQ8KColumns(q_input, raw, output, rows, row_blocks, out_dim, o, end);
-}
+fn KRawQ8K(comptime F: type) type {
+    return struct {
+        const bb = F.block_bytes;
 
-/// Q8_K activation rows (already quantized) against Q4_K GGUF blocks.
-/// Workers claim eight-column panels from a shared counter, so P- and
-/// E-cores finish together.
-fn linearQ4KRawQ8KActivationDispatch(io: ?std.Io, q_input: []const u8, raw: []const u8, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !void {
-    const row_blocks = in_dim / 256;
-    std.debug.assert(raw.len == out_dim * row_blocks * q4_k_raw_block_bytes);
-    std.debug.assert(q_input.len == rows * row_blocks * q4_k_raw_q8_block_bytes);
-    const panels = out_dim / q4_k_raw_panel_cols;
-    const work = rows * out_dim * row_blocks;
-    const max_workers = @min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers());
-    const workers = if (quantParallelEnabled() and work >= 4096 and panels >= 2) @min(max_workers, panels) else 1;
-    if (workers <= 1) return q4KRawQ8KRange(q_input, raw, output, rows, row_blocks, out_dim, 0, out_dim);
-    // Claims of a few panels each: about eight per worker.
-    const step = @max(1, panels / (workers * 8));
-    const Shared = struct {
-        q_input: []const u8,
-        raw: []const u8,
-        output: []f32,
-        rows: usize,
-        row_blocks: usize,
-        out_dim: usize,
-        panels: usize,
-        step: usize,
-        next: std.atomic.Value(usize) = .init(0),
-    };
-    const Worker = struct {
-        shared: *Shared,
-        err: ?anyerror = null,
-        fn job(ctx: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const s = self.shared;
-            while (true) {
-                const i = s.next.fetchAdd(s.step, .monotonic);
-                if (i >= s.panels) break;
-                const last = @min(s.panels, i + s.step);
-                const end = if (last == s.panels) s.out_dim else last * q4_k_raw_panel_cols;
-                q4KRawQ8KRange(s.q_input, s.raw, s.output, s.rows, s.row_blocks, s.out_dim, i * q4_k_raw_panel_cols, end);
+        /// Every row of columns `first..end`, one row at a time.
+        fn columns(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, first: usize, end: usize) void {
+            const row_bytes = row_blocks * bb;
+            const x_bytes = row_blocks * k_raw_q8_block_bytes;
+            for (0..rows) |r| {
+                const x_row = q_input[r * x_bytes ..][0..x_bytes];
+                for (first..end) |o| {
+                    const w_row = raw[o * row_bytes ..][0..row_bytes];
+                    var acc: f32 = 0;
+                    for (0..row_blocks) |b| acc = F.fold(acc, w_row[b * bb ..][0..bb], x_row[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes]);
+                    output[r * out_dim + o] = acc;
+                }
             }
         }
+
+        /// Rows in pairs against one eight-column panel with SMMLA; an
+        /// unpaired last row takes the one-row form.
+        fn panelRows(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, o: usize) void {
+            const row_bytes = row_blocks * bb;
+            const x_bytes = row_blocks * k_raw_q8_block_bytes;
+            const pairs = k_raw_panel_cols / 2;
+            var operands: [k_raw_group_blocks][pairs]F.Pair = undefined;
+            var g: usize = 0;
+            while (g < row_blocks) : (g += k_raw_group_blocks) {
+                const group = @min(k_raw_group_blocks, row_blocks - g);
+                for (0..group) |gb| inline for (0..pairs) |p| {
+                    const b = g + gb;
+                    F.buildPair(&operands[gb][p], raw[(o + 2 * p) * row_bytes + b * bb ..][0..bb], raw[(o + 2 * p + 1) * row_bytes + b * bb ..][0..bb]);
+                };
+                var r: usize = 0;
+                while (r + 1 < rows) : (r += 2) {
+                    const x0 = q_input[r * x_bytes ..][0..x_bytes];
+                    const x1 = q_input[(r + 1) * x_bytes ..][0..x_bytes];
+                    const out0 = output[r * out_dim + o ..][0..k_raw_panel_cols];
+                    const out1 = output[(r + 1) * out_dim + o ..][0..k_raw_panel_cols];
+                    var acc: [pairs]F32x4 = undefined;
+                    inline for (0..pairs) |p| acc[p] = if (g == 0) @splat(0) else .{ out0[2 * p], out0[2 * p + 1], out1[2 * p], out1[2 * p + 1] };
+                    for (0..group) |gb| {
+                        const b = g + gb;
+                        F.foldPairs(pairs, &acc, &operands[gb], x0[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes], x1[b * k_raw_q8_block_bytes ..][0..k_raw_q8_block_bytes]);
+                    }
+                    inline for (0..pairs) |p| {
+                        out0[2 * p] = acc[p][0];
+                        out0[2 * p + 1] = acc[p][1];
+                        out1[2 * p] = acc[p][2];
+                        out1[2 * p + 1] = acc[p][3];
+                    }
+                }
+            }
+            if (rows % 2 == 1) columns(q_input[(rows - 1) * x_bytes ..][0..x_bytes], raw, output[(rows - 1) * out_dim ..][0..out_dim], 1, row_blocks, out_dim, o, o + k_raw_panel_cols);
+        }
+
+        /// Columns `first..end` of every row: whole eight-column panels in
+        /// row pairs on i8mm hosts, the rest one row at a time.
+        fn range(q_input: []const u8, raw: []const u8, output: []f32, rows: usize, row_blocks: usize, out_dim: usize, first: usize, end: usize) void {
+            var o = first;
+            if (comptime native_aarch64_i8mm) {
+                if (rows >= 2) while (o + k_raw_panel_cols <= end) : (o += k_raw_panel_cols) {
+                    panelRows(q_input, raw, output, rows, row_blocks, out_dim, o);
+                };
+            }
+            if (o < end) columns(q_input, raw, output, rows, row_blocks, out_dim, o, end);
+        }
+
+        /// Q8_K activation rows (already quantized) against the GGUF blocks.
+        /// Workers claim eight-column panels from a shared counter, so P-
+        /// and E-cores finish together.
+        fn dispatch(io: ?std.Io, q_input: []const u8, raw: []const u8, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !void {
+            const row_blocks = in_dim / 256;
+            std.debug.assert(raw.len == out_dim * row_blocks * bb);
+            std.debug.assert(q_input.len == rows * row_blocks * k_raw_q8_block_bytes);
+            const panels = out_dim / k_raw_panel_cols;
+            const work = rows * out_dim * row_blocks;
+            const max_workers = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
+            const workers = if (quantParallelEnabled() and work >= 4096 and panels >= 2) @min(max_workers, panels) else 1;
+            if (workers <= 1) return range(q_input, raw, output, rows, row_blocks, out_dim, 0, out_dim);
+            const Shared = struct {
+                q_input: []const u8,
+                raw: []const u8,
+                output: []f32,
+                rows: usize,
+                row_blocks: usize,
+                out_dim: usize,
+                panels: usize,
+                step: usize,
+                next: std.atomic.Value(usize) = .init(0),
+            };
+            const Worker = struct {
+                shared: *Shared,
+                err: ?anyerror = null,
+                fn job(ctx: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    const s = self.shared;
+                    while (true) {
+                        const i = s.next.fetchAdd(s.step, .monotonic);
+                        if (i >= s.panels) break;
+                        const last = @min(s.panels, i + s.step);
+                        const end = if (last == s.panels) s.out_dim else last * k_raw_panel_cols;
+                        range(s.q_input, s.raw, s.output, s.rows, s.row_blocks, s.out_dim, i * k_raw_panel_cols, end);
+                    }
+                }
+            };
+            // Claims of a few panels each: about eight per worker.
+            var shared = Shared{ .q_input = q_input, .raw = raw, .output = output, .rows = rows, .row_blocks = row_blocks, .out_dim = out_dim, .panels = panels, .step = @max(1, panels / (workers * 8)) };
+            var contexts: [max_q4_k_parallel_workers]Worker = undefined;
+            var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
+            for (contexts[0..workers], jobs[0..workers]) |*ctx, *job| {
+                ctx.* = .{ .shared = &shared };
+                job.* = .{ .fn_ptr = Worker.job, .ctx = ctx };
+            }
+            try dispatchAndCheckQuantWorkers(io, jobs[0..workers], contexts[0..workers]);
+        }
     };
-    var shared = Shared{ .q_input = q_input, .raw = raw, .output = output, .rows = rows, .row_blocks = row_blocks, .out_dim = out_dim, .panels = panels, .step = step };
-    var contexts: [max_q4_k_parallel_workers]Worker = undefined;
-    var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
-    const count = @min(workers, max_q4_k_parallel_workers);
-    for (contexts[0..count], jobs[0..count]) |*ctx, *job| {
-        ctx.* = .{ .shared = &shared };
-        job.* = .{ .fn_ptr = Worker.job, .ctx = ctx };
-    }
-    try dispatchAndCheckQuantWorkers(io, jobs[0..count], contexts[0..count]);
 }
 
-/// F32 activation rows quantized to Q8_K once, as llama.cpp does, then
-/// `linearQ4KRawQ8KActivationDispatch` for each projection sharing them.
-fn linearNoBiasQ4KRawQ8KActivation(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
+/// F32 activation rows quantized to Q8_K once, as llama.cpp does, then the
+/// GGUF-block program for each projection sharing them.
+fn linearNoBiasKRawQ8KActivation(comptime F: type, allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
     if (in_dim % 256 != 0) return error.InvalidQuantizedLinearShape;
     const row_blocks = in_dim / 256;
-    for (raws) |raw| if (raw.len != out_dim * row_blocks * q4_k_raw_block_bytes) return error.InvalidQuantizedDataSize;
-    const q_input_len = rows * row_blocks * q4_k_raw_q8_block_bytes;
+    for (raws) |raw| if (raw.len != out_dim * row_blocks * F.block_bytes) return error.InvalidQuantizedDataSize;
+    const q_input_len = rows * row_blocks * k_raw_q8_block_bytes;
     var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
     var owned: ?[]u8 = null;
     defer if (owned) |bytes| allocator.free(bytes);
@@ -27503,16 +27583,43 @@ fn linearNoBiasQ4KRawQ8KActivation(allocator: std.mem.Allocator, io: ?std.Io, in
     try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
     noteNativeQuantPhase(.q8k_activation_quant, quant_start);
     const compute_start = nativeQuantPhaseStart();
-    for (raws, outputs) |raw, output| try linearQ4KRawQ8KActivationDispatch(io, q_input, raw, output, rows, in_dim, out_dim);
+    for (raws, outputs) |raw, output| try KRawQ8K(F).dispatch(io, q_input, raw, output, rows, in_dim, out_dim);
     noteNativeQuantPhase(.q4q5_q8k_compute, compute_start);
 }
 
-/// ARM Q4_K projections read the GGUF blocks: any row count, no packed
-/// experts, the automatic activation policy.
-fn useQ4KRawQ8K(storage: *const QuantizedStorage, policy: QuantizedActivationPolicy, rows: usize, in_dim: usize, out_dim: usize) bool {
-    if (policy != .automatic or !q4KReadsGgufBlocks(storage)) return false;
+fn linearNoBiasQ4KRawQ8KActivation(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
+    return linearNoBiasKRawQ8KActivation(Q4KRawFormat, allocator, io, input, raws, outputs, rows, in_dim, out_dim, activation_workspace);
+}
+
+fn linearNoBiasQ6KRawQ8KActivation(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, raws: []const []const u8, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
+    return linearNoBiasKRawQ8KActivation(Q6KRawFormat, allocator, io, input, raws, outputs, rows, in_dim, out_dim, activation_workspace);
+}
+
+/// ARM Q4_K and Q6_K projections read the GGUF blocks: any row count, no
+/// packed experts, the automatic activation policy.
+fn useKRawQ8K(storage: *const QuantizedStorage, policy: QuantizedActivationPolicy, rows: usize, in_dim: usize, out_dim: usize) bool {
+    if (policy != .automatic or !kReadsGgufBlocks(storage)) return false;
     if (storage.shape.len != 2 or storage.shape[0] != out_dim or storage.shape[1] != in_dim) return false;
-    return rows > 0 and in_dim % 256 == 0 and storage.raw_bytes.len == out_dim * (in_dim / 256) * q4_k_raw_block_bytes;
+    const block_bytes: usize = if (storage.tensor_type.eql(.{ .known = .Q4_K })) Q4KRawFormat.block_bytes else Q6KRawFormat.block_bytes;
+    return rows > 0 and in_dim % 256 == 0 and storage.raw_bytes.len == out_dim * (in_dim / 256) * block_bytes;
+}
+
+/// Projections of one format sharing their activation rows (`useKRawQ8K`).
+fn linearNoBiasKRawQ8KRoute(allocator: std.mem.Allocator, io: ?std.Io, input: []const f32, storages: []const *const QuantizedStorage, outputs: []const []f32, rows: usize, in_dim: usize, out_dim: usize, activation_workspace: ?[]u8) !void {
+    var raws: [3][]const u8 = undefined;
+    for (storages, 0..) |storage, i| raws[i] = storage.raw_bytes;
+    const q6 = storages[0].tensor_type.eql(.{ .known = .Q6_K });
+    if (q6) {
+        try linearNoBiasQ6KRawQ8KActivation(allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace);
+        @import("../execution/runtime_observation.zig").nativeDispatchFamily(@as(enum { q6_k_q8k_activation }, .q6_k_q8k_activation), .successful_return);
+        return;
+    }
+    try linearNoBiasQ4KRawQ8KActivation(allocator, io, input, raws[0..storages.len], outputs, rows, in_dim, out_dim, activation_workspace);
+    noteNativeQuantOuterDispatch(switch (storages.len) {
+        1 => .q4_q5_k_q8k_activation,
+        2 => .q4_q5_k_q8k_activation_pair,
+        else => .q4_q5_k_q8k_activation_triple,
+    }, .successful_return);
 }
 
 fn linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(
@@ -47341,30 +47448,35 @@ test "ARM Q4_K Q8_K activation routes compute llama.cpp's q4_K x q8_K product" {
     }
 }
 
-test "Q4_K GGUF-block q8_K rows match their one-row form bit for bit" {
+test "K-quant GGUF-block q8_K rows match their one-row form and llama.cpp's product" {
     const a = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4b1d);
     const random = prng.random();
-    // 1,048 columns: whole eight-column panels plus no tail; 1,051: a tail.
-    for ([_][2]usize{ .{ 1024, 1048 }, .{ 2048, 1051 }, .{ 3072, 64 } }) |shape| {
-        const k, const n = shape;
-        const weights = try a.alloc(f32, k * n);
-        defer a.free(weights);
-        for (weights) |*v| v.* = (random.float(f32) * 2 - 1) / 16.0;
-        const raw = try quant_codec.quantizeQ4_KFromF32(a, weights);
-        defer a.free(raw);
-        for ([_]usize{ 2, 3, 7, 66 }) |m| {
-            const input = try a.alloc(f32, m * k);
-            defer a.free(input);
-            for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 89 == 7) @as(f32, 12) else 1);
-            const all = try a.alloc(f32, m * n);
-            defer a.free(all);
-            try linearNoBiasQ4KRawQ8KActivation(a, null, input, &.{raw}, &.{all}, m, k, n, null);
-            const one = try a.alloc(f32, n);
-            defer a.free(one);
-            for (0..m) |r| {
-                try linearNoBiasQ4KRawQ8KActivation(a, null, input[r * k ..][0..k], &.{raw}, &.{one}, 1, k, n, null);
-                try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(one)), @as([]const u32, @ptrCast(all[r * n ..][0..n])));
+    inline for (.{ gguf_tensor_types.KnownTensorType.Q4_K, gguf_tensor_types.KnownTensorType.Q6_K }) |known| {
+        const tt: gguf_tensor_types.TensorType = .{ .known = known };
+        // 1,048 columns: whole eight-column panels; 1,051: a tail.
+        for ([_][2]usize{ .{ 1024, 1048 }, .{ 2048, 1051 }, .{ 3072, 64 } }) |shape| {
+            const k, const n = shape;
+            const weights = try a.alloc(f32, k * n);
+            defer a.free(weights);
+            for (weights) |*v| v.* = (random.float(f32) * 2 - 1) / 16.0;
+            const raw = if (known == .Q4_K) try quant_codec.quantizeQ4_KFromF32(a, weights) else try quant_codec.quantizeQ6_KFromF32(a, weights);
+            defer a.free(raw);
+            try quant_codec.dequantizeToFloat32(tt, raw, weights);
+            for ([_]usize{ 2, 3, 7, 66 }) |m| {
+                const input = try a.alloc(f32, m * k);
+                defer a.free(input);
+                for (input, 0..) |*v, i| v.* = (random.float(f32) * 2 - 1) * (if (i % 89 == 7) @as(f32, 12) else 1);
+                const all = try a.alloc(f32, m * n);
+                defer a.free(all);
+                try linearNoBiasKRawQ8KActivation(if (known == .Q4_K) Q4KRawFormat else Q6KRawFormat, a, null, input, &.{raw}, &.{all}, m, k, n, null);
+                if (m == 7) try expectQ8KActivationProductMatches(a, input, weights, all, m, k, n);
+                const one = try a.alloc(f32, n);
+                defer a.free(one);
+                for (0..m) |r| {
+                    try linearNoBiasKRawQ8KActivation(if (known == .Q4_K) Q4KRawFormat else Q6KRawFormat, a, null, input[r * k ..][0..k], &.{raw}, &.{one}, 1, k, n, null);
+                    try std.testing.expectEqualSlices(u32, @as([]const u32, @ptrCast(one)), @as([]const u32, @ptrCast(all[r * n ..][0..n])));
+                }
             }
         }
     }
@@ -59968,8 +60080,8 @@ fn quantizedSingleRecipeForGeometry(self: *NativeCompute, tensor: CT, descriptor
     const blocks = @as(usize, linear.in_dim) / (if (q8) @as(usize, 32) else 256);
     const raw = gguf_tensor_types.byteLen(storage.tensor_type, &.{ linear.out_dim, linear.in_dim }) orelse return null;
     if (storage.raw_bytes.len != raw) return null;
-    // ARM Q4_K reads its GGUF blocks through the ordinary dispatch.
-    if (useQ4KRawQ8K(storage, self.quantized_activation_policy, linear.rows, linear.in_dim, linear.out_dim)) return null;
+    // ARM Q4_K and Q6_K read their GGUF blocks through the ordinary dispatch.
+    if (useKRawQ8K(storage, self.quantized_activation_policy, linear.rows, linear.in_dim, linear.out_dim)) return null;
     const row_major = storage.preparedBytes(.row_major_blocks) orelse return null;
     if (q8) {
         _ = try validateQ8_0ProjectionFamily(1, .{storage.raw_bytes}, .{row_major}, .{storage.preparedBytes(.panel4)}, .{storage.preparedBytes(.panel8)}, linear.in_dim, linear.out_dim);
