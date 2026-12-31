@@ -1,0 +1,395 @@
+# Symbolic Reasoning Design (Fact View, Rule Catalog, Datalog)
+
+## Summary
+
+This document proposes how Antfly answers questions by proof instead of by
+retrieved passages: an agent grounds a question in stored facts, writes one
+query, and the engine either binds an answer with its evidence or reports that
+no proof exists. It then lays out the long-term shape behind that loop: one
+predicate view over graph edges, table rows and memory assertions, a versioned
+catalog of rules, and three ways to evaluate them.
+
+Investigated 2026-12-31 against `origin/main` at `7c57786b`. This is a
+proposal. Nothing here is implemented. The first three phases need no rule
+language and reuse shipped query surfaces; the Datalog phases are conditional
+on an evaluation described under "Evaluation Gate".
+
+It builds on:
+
+- [MEMORY.md](MEMORY.md) for assertions, evidence, support sets and `explain`.
+- [GRAPH.md](GRAPH.md) and [CYPHER.md](CYPHER.md) for edges and pattern queries.
+- [RESOLUTION.md](RESOLUTION.md) and [AUTOSCHEMA.md](AUTOSCHEMA.md) for
+  extracted, entity-resolved facts and schema induction.
+- [QUERY_BUILDER.md](QUERY_BUILDER.md) for the validate-and-repair authoring loop.
+
+## Why
+
+The motivating work is Nistor, *Towards Fully Symbolic Knowledge Representation
+and Reasoning with Large Language Models* (alphaXiv, submitted 2026-12-05), and
+its Towards Data Science summary. A language model encodes a corpus into a
+Prolog knowledge base once, a second call writes one clause per question, and
+SWI-Prolog derives the answer. Only the abstract and alphaXiv's generated
+overview were readable when this was written, so the figures below are
+unverified against the paper body.
+
+Findings that shape this design:
+
+- **Grounding dominates.** Of three dimensions tested (14 fact schemas, 3
+  groundings, 2 logics), what the query writer can see mattered most. With
+  Opus 5.5, pooled F1 was 0.666 when it saw the full knowledge base, 0.633 when
+  it could search it, and 0.462 when it saw predicate declarations only.
+- **Rules add little accuracy.** Facts-only and facts plus Horn rules performed
+  almost alike.
+- **The win is conditional.** The pipeline scored 0.968 F1 against 0.861 for
+  RAG on 705 held-out questions, 454 of them from MoreHopQA. On the
+  conventional pooled corpora no representation reached RAG with BM25 top-3
+  passages, and on tenfold-larger corpora every representation degraded more
+  than retrieval with Haiku.
+- **Precision improves.** On FEVER the symbolic pipeline answered fewer claims
+  but was wrong on 2.2 to 4.4% against 6.7% for RAG. An empty or failed query
+  is an abstention.
+- **A proof does not check its facts.** A wrong extracted fact supports a valid
+  proof of a wrong answer.
+- **Rewriting the representation overfits.** Letting a model revise the schema
+  from failures raised held-out F1 to 0.840 by round 5, then it fell to 0.757
+  by round 10, partly because rewrites dropped rules.
+
+What this means for Antfly:
+
+1. Search grounding is the setting that scales past a context window, and
+   hybrid search over facts is what Antfly already does. This is the first
+   thing to build.
+2. A schema description alone is the weakest grounding, so a predicate catalog
+   is necessary but not sufficient.
+3. A rule language is not an accuracy feature. Its value is consistency,
+   explanation and maintenance, so it comes last and only if the evaluation
+   supports it.
+4. The symbolic path complements retrieval and must fall back to it.
+
+## Current State
+
+Most of the substrate exists. There is no logic layer.
+
+| Needed piece | Shipped today | Gap |
+| --- | --- | --- |
+| Facts written by a model | Extraction artifacts promoted to `entities`, `events` and `concepts` tables with graph edges (`RESOLUTION.md`, `AUTOSCHEMA.md`); memory assertions with subject, predicate, value | The NLI `verifier` producer is designed but not built (`AUTOSCHEMA.md` engine gap 11) |
+| A query language | openCypher, SQL `GRAPH_TABLE`, linear `WITH RECURSIVE` | Memory storage rejects ordinary SQL, join and graph access (`MEMORY.md`, "Remote spaces"); recall is a filter struct without variables |
+| A model writing the query | Query-builder agent with `describe_table`, `submit_query` and repair from validation errors | The retrieval agent has no Cypher, SQL or memory tool |
+| Proofs | Memory `support_sets`, `depends_on` and `explain` | Nothing derives facts from rules |
+| Abstention | Memory reports completeness | No "no proof" result at query time |
+
+Constraints inherited from existing designs:
+
+- SQL recursion is linear only. Mutual and nonlinear recursion and recursive
+  aggregates are unsupported
+  (`pkg/antfly-embedded/src/sql/COMPILER_SUPPORT.md`).
+- `MEMORY.md` declines a full ontology reasoner for the first implementation
+  and says not to add hard-coded belief semantics to Antfly core.
+- Memory's predicate type carries only `name`, `cardinality`, `subject_type`
+  and `object_type` (`pkg/antfly-embedded/src/memory/types.zig`).
+- Consolidation reports active `inferred` claims as `unverified`
+  (`pkg/antfly-embedded/src/memory/service.zig`).
+- Edge validity lives in metadata as `valid_at` and `invalid_at`
+  (`specs/openapi/antfly/indexes.yaml`), while memory uses `valid_from` and
+  `valid_to`.
+- Extraction schemas, graph edge types and memory predicates share no
+  vocabulary.
+
+## Design Overview
+
+```text
+agents       reason tool: search facts -> write query -> prove or abstain -> fall back
+surfaces     Datalog queries | Cypher | SQL GRAPH_TABLE     (same predicates)
+rules        versioned catalog: predicate properties, Horn rules, constraints
+evaluation   query-time lowering | materialized derived edges | inferred assertions
+facts        graph edges | table rows | memory assertions   (viewed as predicates)
+sources      extraction + verifier | agent writes | user data
+```
+
+Each layer is usable without the ones above it. The agent loop runs on the
+bottom two layers plus Cypher.
+
+## Fact Model
+
+Every stored thing is viewable as a predicate with one envelope: arguments,
+valid time, recorded time and provenance.
+
+| Storage | Predicate form | Provenance |
+| --- | --- | --- |
+| Graph edge | `edge_type(Source, Target)` | `owner_document`, `edge_id` |
+| Table row | `table(Id, Field...)`, keyed by `_id` | The document |
+| Event | Reified: an `events` document plus participant edges | The extraction artifact |
+| Memory assertion | `claim(Subject, Predicate, Value)` within one space | `evidence`, `support_sets` |
+
+Rules:
+
+- The view is read-only and adds no storage. It is a naming and typing layer
+  over existing indexes.
+- N-ary facts stay reified as event documents, as the resolver already keys
+  them by participants and predicate. Reified and property-graph forms were
+  both among the schemas the paper tested, so the storage model does not
+  change.
+- Memory facts are visible only through memory's own service capability. The
+  fact view does not weaken the catalog admission boundary; see "Memory".
+- Time has one convention at the view: half-open `[valid_from, valid_to)` and
+  `[recorded_from, recorded_to)` instants. Edge metadata `valid_at` and
+  `invalid_at` map onto it. A missing bound is open.
+
+### Predicate catalog
+
+One registry that extraction schemas, graph edge types and memory predicates
+all reference. It extends memory's `Predicate` shape:
+
+```yaml
+predicates:
+  - name: reports_to
+    subject_type: Person
+    object_type: Person
+    cardinality: one
+    properties: [transitive]
+  - name: part_of
+    inverse: has_part
+  - name: alternative_to
+    properties: [symmetric]
+  - name: leads
+    sub_predicate_of: member_of
+```
+
+- Entries are namespaced and versioned. A change is a migration with an
+  explicit reprocessing policy, matching the rule `MEMORY.md` already sets for
+  predicate changes.
+- Extraction validates relation types and argument types against the catalog
+  at promotion.
+- Named graph definitions map relationship names to catalog predicates, so
+  Cypher and SQL `GRAPH_TABLE` see the same names.
+
+## Rule Catalog
+
+Three kinds of entry, stored and versioned beside named graph definitions.
+
+```prolog
+% properties (sugar for the rules they imply)
+:- transitive(is_a).
+:- symmetric(alternative_to).
+:- inverse(part_of, has_part).
+
+% derivation rules
+reports_to(X, Z) :- reports_to(X, Y), reports_to(Y, Z).
+owner(Svc, P)    :- part_of(Svc, Team), leads(P, Team), not departed(P).
+
+% constraints
+violation(born_after_death, P) :- born(P, D1), died(P, D2), D2 < D1.
+```
+
+### Language
+
+Datalog with stratified negation and stratified aggregation. No function
+symbols, no cut, no clause-order semantics.
+
+The syntax is Prolog-like because models write it well. The semantics are not
+Prolog's, for the reasons `RESOLUTION.md` gives for rejecting a scripting
+language in the resolver scorer. Rules must be:
+
+- **terminating**, which the absence of function symbols guarantees;
+- **deterministic**, so replay on any replica produces the same derived facts;
+- **analyzable**, so bodies push down to indexes and the planner can bound work;
+- **introspectable**, so a derived fact can name the rule and premises behind it.
+
+Admission rejects a rule set that is not stratifiable, references an unknown
+predicate, or violates declared argument types.
+
+### Time
+
+Every body atom carries the envelope implicitly. A derived fact is valid on
+the intersection of its premises' valid intervals and is recorded when the
+last premise was recorded. A query fixes `valid_at` and `known_at` once for
+the whole evaluation, matching the existing edge filter.
+
+### Negation and absence
+
+Negation is over the stored fact set at the query's snapshot. It does not
+claim the world lacks the fact. A result that depends on negation says so, and
+memory's rule that top-k recall cannot prove absence still holds: negation is
+admitted only over predicates whose enumeration is exact and complete for the
+query's scope.
+
+## Evaluation
+
+| Mode | Used for | Built on |
+| --- | --- | --- |
+| Query-time lowering | Default. Properties, non-recursive rules, linear recursion | SQL `WITH RECURSIVE` and Cypher variable-length paths |
+| Materialized derived edges | Hot predicates over the document graph | Edges whose `owner_document` names the rule version; incrementally maintained |
+| Inferred assertions | Conclusions an agent should remember and explain | Memory assertions with `role: inferred` and one support set per rule firing |
+
+### Query-time lowering
+
+The compiler rewrites a query over derived predicates into the existing
+relational and graph plans. Properties lower directly: `transitive` to a
+variable-length path, `symmetric` to an undirected match, `inverse` to a
+reversed edge. Nothing is stored, so there is nothing to invalidate.
+
+### Fixpoint evaluator
+
+Needed only for mutual or nonlinear recursion and for maintaining materialized
+results. It is semi-naive and incremental: a changed base fact produces a
+delta that is propagated through the affected strata.
+
+- It runs as leader-owned background work. A leadership change stops it, and
+  the new leader resumes from durable progress.
+- Derived edges are written through the same managed replay path as other
+  graph artifacts, so they inherit catch-up and crash recovery.
+- Work is bounded per rule version by depth, derived-fact count and time. A
+  rule that exceeds its budget is reported and its predicate falls back to
+  query-time evaluation or is marked incomplete.
+- Ownership transitions are tested through the Zig simulation harnesses.
+
+### Provenance
+
+A derived fact records the rule version and the premises of each firing.
+Graph indexes can already opt into bounded provenance-semiring traversal
+(`ALGEBRAIC.md`); that is the intended carrier for proofs of lowered queries.
+Materialized results store provenance explicitly.
+
+## Memory
+
+Memory already behaves like a truth-maintenance system, so it is where derived
+conclusions and their proofs live.
+
+- **Derived claims are assertions.** `role: inferred`, with `depends_on`
+  naming the premises and one entry in `support_sets` per rule firing.
+  Alternative derivations are alternative support sets.
+- **Retraction is inherited.** When a premise is superseded or retracted,
+  existing support handling retires the derived claim and its descendants.
+- **`explain` returns the proof tree** down to evidence.
+- **Constraints feed reconciliation.** A violated constraint raises a dispute
+  through the same path as today's deterministic conflict checks. Those checks
+  (single-valued conflict, interval overlap, source authority) move into a
+  default rule pack shipped with `software_team_v1`.
+- **Recall gains conjunctive queries.** A recall may carry a query with
+  variables across claims in one space, evaluated by the memory service.
+
+Boundaries:
+
+- Rule evaluation over a space runs inside the memory service under its
+  capability. Generic SQL, Cypher and graph access to memory storage stays
+  rejected.
+- Rule packs are per space and versioned with the space's predicate
+  configuration. Nothing belief-specific is added to Antfly core; core
+  provides the evaluator, memory supplies the rules.
+- Model-inferred and rule-inferred claims need to be distinguished.
+  Consolidation flags inferred claims as `unverified` because a model's
+  inference needs checking. A rule-derived claim is as good as its premises
+  and should carry that status from them instead.
+- Visibility taint and generation provenance apply unchanged: a derived claim
+  inherits the taint of every premise.
+
+## Extraction and Schema Induction
+
+- **Extraction writes against the catalog.** A relation whose type or argument
+  types the catalog rejects is not promoted; it goes to the review queue.
+- **The verifier gates promotion.** Because proofs do not check facts, the
+  designed NLI `verifier` producer becomes a prerequisite for presenting
+  answers as proven.
+- **Schema induction proposes catalog changes.** New predicates, `is_a` edges
+  and candidate rules arrive as proposals through the existing review routes.
+- **Proposals are evaluated before promotion.** Each catalog revision is
+  scored on held-out questions against the current revision, and a revision
+  that removes a rule must show the rule was unused. This addresses the
+  overfitting the paper observed.
+- **`is_a` gets semantics.** Declaring it transitive gives subclass inference
+  by lowering, with no reasoner.
+- **Constraints are quality checks.** A violation over extracted facts flags
+  the contributing extractions for review.
+
+## Agent Loop
+
+A `reason` tool for the retrieval agent, the main MCP server and the
+TypeScript AI SDK.
+
+1. **Ground.** Search the fact view with hybrid search to find the predicates
+   and entity keys the question refers to. On the server this can be the
+   existing `CALL antfly.search(...)` seed inside the query itself.
+2. **Write.** Emit one query. Cypher first; Datalog once the rule catalog
+   exists.
+3. **Repair.** Validation errors return to the model, as in the query-builder
+   agent.
+4. **Execute.** Bindings return with the facts that support them and their
+   provenance.
+5. **Abstain or fall back.** No bindings is reported as "no proof", distinct
+   from an error, and the agent continues with ordinary retrieval.
+
+The tool is admitted through the retrieval agent's existing tool policy and
+budgets. It needs a new policy value, a tool schema, dispatch and budget
+accounting.
+
+Grounding modes are selectable so they can be compared: catalog only, search,
+and full fact dump for small corpora.
+
+## Phases
+
+| Phase | Deliverable | Needs a rule language |
+| --- | --- | --- |
+| 1 | `reason` tool with search grounding over Cypher; evaluation harness | No |
+| 2 | Predicate catalog, shared by extraction, graph and memory; one time convention | No |
+| 3 | Conjunctive recall over memory | No |
+| 4 | Predicate properties and non-recursive rules by query-time lowering | Yes |
+| 5 | Rule-inferred assertions with support sets; constraints; default rule pack | Yes |
+| 6 | Fixpoint evaluator and incremental materialized edges | Yes |
+
+The `verifier` producer is independent of these phases and should land before
+phase 1 results are shown to users as proofs.
+
+## Evaluation Gate
+
+Phase 1 ships with an evaluation, and phases 4 to 6 proceed only if it
+supports them.
+
+- **Corpus:** MoreHopQA, which is where the paper reports its gain, plus one
+  conventional pooled corpus where it reports none.
+- **Arms:** the existing retrieval agent; the `reason` tool under each
+  grounding mode; the `reason` tool with retrieval fallback.
+- **Measures:** answer F1, split into the share of questions where the query
+  bound an answer and the F1 of those answers; wrong-answer rate; cost and
+  latency per question.
+- **Scale check:** repeat at tenfold corpus size.
+
+Proceed past phase 3 if the fallback arm beats retrieval alone on F1 or
+wrong-answer rate at both sizes. Phases 4 to 6 are then justified by
+explanation and maintenance needs, not by an expected accuracy gain.
+
+## Non-Goals
+
+- A Prolog implementation, or any Turing-complete rule language.
+- OWL or description-logic reasoning. Predicate properties cover the subset
+  that lowers to existing plans.
+- Replacing retrieval. The symbolic path is tried first and abstains.
+- Opening memory storage to generic query surfaces.
+- Training a small encoder or query-writer model. The paper's trained 4B
+  model stayed at or below its own retrieval baseline.
+
+## Open Questions
+
+1. Does the predicate catalog live in the system catalog beside named graphs,
+   or is memory's per-space predicate configuration the single source with
+   graphs referencing it?
+2. How are rule-inferred and model-inferred claims distinguished: a new role
+   value, or a derivation field beside `role: inferred`?
+3. Can provenance-semiring traversal carry proofs for all lowered queries, or
+   only for the traversals it is eligible for today?
+4. What is the replay policy for materialized results when a rule version
+   changes: recompute, or record and re-apply as resolver decisions are?
+5. Should Datalog be a public query surface, or only the rule language with
+   Cypher and SQL as the query surfaces?
+6. How do cross-shard graphs bound fixpoint evaluation, given global
+   cross-shard projections are still deferred in `GRAPH.md`?
+
+## References
+
+- Nistor, *Towards Fully Symbolic Knowledge Representation and Reasoning with
+  Large Language Models: An Empirical Study of Formalisms for Neuro-Symbolic
+  Question Answering*, alphaXiv, 2026-12-05:
+  https://www.alphaxiv.org/abs/2612.towards-fully-symbolic-knowledge-representation-and-reasoning-with-llms
+- Nistor, *LLM-Written Prolog Knowledge Bases Beat RAG, 0.968 F1 to 0.861*,
+  Towards Data Science:
+  https://towardsdatascience.com/llm-written-prolog-knowledge-bases-beat-rag-0968-f1-to-0861/
+- AutoSchemaKG, arXiv:2505.23628: https://arxiv.org/abs/2505.23628

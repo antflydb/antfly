@@ -307,6 +307,9 @@ file's own title and a one-line description taken from its first paragraph.
 - [AUTOSCHEMA.md](AUTOSCHEMA.md) — AutoSchema Knowledge Graphs: proposal for
   schema-free knowledge-graph construction in the autograph pipeline, with
   entity/event triple extraction and emergent `is_a` schema induction.
+- [REASONING.md](REASONING.md) — Symbolic Reasoning Design (Fact View, Rule
+  Catalog, Datalog): proposal for proof-based question answering over graph
+  edges, table rows, and memory assertions, with a conditional rule language.
 - [ALGEBRAIC.md](ALGEBRAIC.md) — Algebraic Sparse-Token Database Theory: a
   database design sketch representing records as sparse symbolic tokens.
 - [VISIBILITY.md](VISIBILITY.md) — Visibility Masks: how query execution
