@@ -22844,6 +22844,130 @@ test "publication cancellation and timeout release admission without invalidatin
     }
 }
 
+test "owner descriptor admission blocks same-root publication until encrypted cursors close" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Source = ProvisionedKernelOwnerSource;
+    const native = @import("../storage/relational_read_provider.zig");
+    const lifecycle = @import("antfly_local_sources").storage_db_generation_lifecycle;
+    const Route = struct {
+        const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{\"version\":0}", .indexes_json = "{}" }};
+        const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 1, .range_id = 1, .doc_identity_shard_id = 1, .start_key = "" }};
+        fn capture(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return .{ .metadata_group_id = 11, .catalog_revision = 42, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+        }
+        fn routing(ptr: *anyopaque, deadline: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return capture(ptr, "docs", deadline);
+        }
+        fn free(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+        fn replicatedLeann(_: *anyopaque, group: u64) !bool {
+            try t.expectEqual(1, group);
+            return true;
+        }
+    };
+    for ([_]@import("../storage/replica_protection.zig").Backend{ .raft, .quepaxa }) |backend| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(t.io, "replica/group-1");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "local.json", .data =
+            \\{"active":"local","keys":[{"id":"local","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+        });
+        const keyring = try tmp.dir.realPathFileAlloc(t.io, "local.json", a);
+        defer a.free(keyring);
+        const root = try tmp.dir.realPathFileAlloc(t.io, "replica", a);
+        defer a.free(root);
+        const path = try metadata_domain.groupDbPathFromReplicaRoot(a, root, 1);
+        defer a.free(path);
+        var vtable = table_catalog.emptyCatalogSource().vtable.*;
+        vtable.routing_snapshot = Route.routing;
+        vtable.linearizable_routing_snapshot = Route.routing;
+        vtable.table_routing_snapshot = Route.capture;
+        vtable.linearizable_table_routing_snapshot = Route.capture;
+        vtable.free_routing_snapshot = Route.free;
+        const catalog = table_catalog.CatalogSource{ .ptr = &tmp, .vtable = &vtable };
+        var source = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
+        defer source.deinit();
+        const context = try source.storageContextHandle();
+        switch (backend) {
+            .raft => {
+                source.raft_directory_keys = true;
+                try client.Context.configureRaftTableDirectoryKeys(context, root, keyring);
+            },
+            .quepaxa => {
+                source.replicated_leann_group = .{ .ptr = &tmp, .enabled = Route.replicatedLeann };
+                try client.Context.configureTableDirectoryKeys(context, root, keyring);
+            },
+        }
+        var descriptor = try source.loadDescriptor(a, 1, "docs");
+        defer descriptor.deinit(a);
+        try t.expectEqualStrings(path, descriptor.path);
+        var writer = try source.acquireDescriptor(1, "docs", path, descriptor.view());
+        defer writer.deinit();
+        var first = try writer.owner().batchJson("docs", "{\"inserts\":{\"a\":{\"body\":\"before\"}},\"sync_level\":\"write\"}");
+        first.deinit();
+        const provider = try native.acquire(writer.owner().handle);
+        const initial = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(0, initial.retained_snapshots);
+        const routed = try table_catalog.routedGroupIdSnapshotUntil(a, catalog, "docs", 1, null);
+        const cursor = (try Source.openRelationalReadRouted(&source, a, routed.fence().?, 1, "docs", "", "", .{
+            .relational_query = .{ .fields = &.{"_id"}, .schema_version = 0 },
+            .sql_document_preimage = true,
+            .limit = 1,
+        }, .read_index)) orelse return error.MissingRetainedCursor;
+        var held = true;
+        defer if (held) cursor.deinit();
+        var second = try writer.owner().batchJson("docs", "{\"inserts\":{\"a\":{\"body\":\"after\"}},\"sync_level\":\"write\"}");
+        second.deinit();
+        // The routed cursor alone must keep the owner and physical cut alive.
+        writer.deinit();
+        for ([_]bool{ false, true }) |cancel| {
+            var signal = std.atomic.Value(bool).init(false);
+            var wait = PublicationWaitTest{ .cancel = if (cancel) &signal else null };
+            var clock: std.Io.VTable = undefined;
+            try t.expectError(if (cancel) error.Canceled else error.StorageBusy, source.snapshotSource().beginPublication(.{
+                .io = wait.io(&clock),
+                .group_id = 1,
+                .table_name = "docs",
+                .cancellation = .fromAtomic(&signal),
+                .drain_timeout_ns = std.time.ns_per_ms,
+            }));
+            try t.expectEqual(1, wait.sleeps);
+            try t.expectEqual(0, source.publications.items.len);
+            try t.expectEqual(1, source.ownerCountForTest());
+            try t.expectEqual(1, source.entries.items[0].active_users);
+            const pinned = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+            try t.expectEqual(initial.store_id, pinned.store_id);
+            try t.expectEqual(1, pinned.retained_snapshots);
+            try t.expectError(error.GenerationTransitionActive, lifecycle.beginProcessExclusiveWithIo(path, t.io));
+        }
+        {
+            var page = try cursor.next(a, 1);
+            defer page.deinit();
+            try t.expectEqual(1, page.rows.len);
+            try t.expectEqualStrings("before", page.rows[0].document.?.object.get("body").?.string);
+        }
+        cursor.deinit();
+        held = false;
+        {
+            var publication = try source.snapshotSource().beginPublication(.{ .io = t.io, .group_id = 1, .table_name = "docs", .drain_timeout_ns = 0 });
+            defer publication.deinit();
+            try t.expectEqual(0, source.ownerCountForTest());
+            var exclusive = try lifecycle.beginProcessExclusiveWithIo(path, t.io);
+            defer exclusive.deinit();
+            try exclusive.validate(path);
+        }
+        var reopened = try source.acquireDescriptor(1, "docs", path, descriptor.view());
+        defer reopened.deinit();
+        const current = try native.acquire(reopened.owner().handle);
+        const latest = (try current.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(initial.store_id, latest.store_id);
+        try t.expectEqual(0, latest.retained_snapshots);
+        var found = try reopened.owner().lookupJson("docs", "{\"key\":\"a\",\"include_all_fields\":true}");
+        defer found.deinit();
+        try t.expect(std.mem.indexOf(u8, found.bytes(), "after") != null);
+    }
+}
+
 test "owner timeline queue preserves retirement and refuses cancelled or malformed notifications" {
     const Recorder = struct {
         count: usize = 0,
