@@ -16716,8 +16716,12 @@ fn chooseQuantLinearParallelPlan(
 
 // A single decoder row can still contain millions of independent weights.
 // The ordinary work threshold and worker budget decide whether to split it.
+/// One-row Q4_K/Q6_K projections split their columns over workers on
+/// panel boundaries, so each column sums as the serial path does. Every
+/// ARM host: on macOS the Gemma 4 E2B Q6_K head ran on one core (16% of a
+/// decode step's main-thread time at 1k tokens, M4 Max).
 fn singleRowPackedKColumns(known: ?gguf_tensor_types.KnownTensorType, in_dim: usize, out_dim: usize) bool {
-    return builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 and
+    return builtin.cpu.arch == .aarch64 and
         (known == .Q4_K or known == .Q6_K) and in_dim >= 1024 and out_dim >= 1024;
 }
 
@@ -18313,6 +18317,19 @@ fn TypedQuantWorker(comptime kind: gguf_tensor_types.KnownTensorType) type {
     };
 }
 
+/// The typed path dots each column on its own (no panels or tails), so any
+/// column split gives the serial values. Small one-row projections the
+/// shared plan leaves serial (under 512 columns or 16k work units: Gemma 4
+/// E2B's per-layer input gates and projections, 13% of a decode step's
+/// main-thread time at 1k tokens on an M4 Max) still split, at 32 columns
+/// and 8k work units per worker or more.
+fn typedColumnParallelPlan(shared: QuantLinearParallelPlan, rows: usize, out_dim: usize, row_blocks: usize) QuantLinearParallelPlan {
+    if (shared.worker_count > 1 or !quantParallelEnabled() or rows == 0 or rows > quant_col_parallel_max_rows) return shared;
+    const work = std.math.mul(usize, std.math.mul(usize, rows, out_dim) catch return shared, row_blocks) catch return shared;
+    const workers = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), @min(out_dim / 32, work / 8192));
+    return if (workers > 1) .{ .worker_count = workers } else shared;
+}
+
 fn linearNoBiasQuantizedTyped(
     comptime kind: gguf_tensor_types.KnownTensorType,
     io: ?std.Io,
@@ -18331,14 +18348,14 @@ fn linearNoBiasQuantizedTyped(
     const row_stride = row_blocks * block_size;
     if (weight_raw.len != out_dim * row_stride) return error.InvalidQuantizedDataSize;
 
-    const col_plan = chooseQuantLinearColumnParallelPlan(
+    const col_plan = typedColumnParallelPlan(chooseQuantLinearColumnParallelPlan(
         quantParallelEnabled(),
         quantParallelDispatchAvailable(io),
         rows,
         out_dim,
         row_blocks,
         quantParallelMaxWorkers(),
-    );
+    ), rows, out_dim, row_blocks);
     if (col_plan.worker_count > 1) {
         if (quantParallelDebugRequested()) {
             std.debug.print(
@@ -38280,8 +38297,6 @@ fn gqaPagedAttentionDirectInto(
 ) !void {
     const q_seq_len = attention.query_sequence_len;
     const kv_seq_len = attention.kv_sequence_len;
-    const query_position_offset = attention.total_sequence_len - q_seq_len;
-    const kv_position_offset = attention.kv_position_offset;
     const H_q = num_heads * head_dim;
     const heads_per_group = num_heads / num_kv_heads;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
@@ -38293,40 +38308,99 @@ fn gqaPagedAttentionDirectInto(
         return gqaPagedDecodeReuseRows(pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, scale, output);
     }
 
-    for (0..num_heads) |h| {
-        const kv_h = h / heads_per_group;
-        for (0..q_seq_len) |qi| {
-            const q_ptr = Q[qi * H_q + h * head_dim ..].ptr;
-            const out_ptr = output[qi * H_q + h * head_dim ..].ptr;
-            var accumulator: PagedAttentionAccumulator = .{
-                .maximum = if (sink_scores) |scores| scores[h] else -std.math.inf(f32),
-                .sum = if (sink_scores != null) 1 else 0,
+    var heads = PagedAttentionHeads{ .pool = pool, .block_ids = block_ids, .layer_index = layer_index, .Q = Q, .bias = bias, .attention = attention, .num_heads = num_heads, .head_dim = head_dim, .heads_per_group = heads_per_group, .scale = scale, .sink_scores = sink_scores, .output = output };
+    // Heads are independent online softmaxes over the same keys, each
+    // writing only its own output columns, so splitting them over the
+    // kernel pool keeps every value. F32 pages are read in place; F16 and
+    // FP8 rows widen into the pool's one shared scratch row, so those stay
+    // on one thread. (Gemma 4 E2B decode at 1k tokens spent 36% of its
+    // main-thread time here, on one core, M4 Max.)
+    const work = std.math.mul(usize, std.math.mul(usize, num_heads, q_seq_len) catch 0, std.math.mul(usize, kv_seq_len, head_dim) catch 0) catch 0;
+    const workers = if (pool.config.dtype == .f32 and work >= 64 * 1024) @min(num_heads, @min(linalg.pool.cachedCpuCount(), linalg.pool.max_workers)) else 1;
+    if (workers <= 1) return heads.run(0, num_heads);
+    var ranges: [linalg.pool.max_workers]PagedAttentionHeads.Range = undefined;
+    var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+    for (ranges[0..workers], jobs[0..workers], 0..) |*range, *job, i| {
+        range.* = .{ .heads = &heads, .first = i * num_heads / workers, .end = (i + 1) * num_heads / workers };
+        job.* = .{ .fn_ptr = PagedAttentionHeads.Range.job, .ctx = range };
+    }
+    try linalg.pool.dispatchKernelJobs(null, jobs[0..workers]);
+    for (ranges[0..workers]) |range| if (range.failure) |err| return err;
+}
+
+/// The per-head online softmax of `gqaPagedAttentionDirectInto`'s general
+/// route, over a range of query heads.
+const PagedAttentionHeads = struct {
+    pool: *runtime.kv.storage.KvStorage,
+    block_ids: []const runtime.kv.block.KvBlockId,
+    layer_index: usize,
+    Q: []const f32,
+    bias: ?[]const f32,
+    attention: AttentionContext,
+    num_heads: usize,
+    head_dim: usize,
+    heads_per_group: usize,
+    scale: f32,
+    sink_scores: ?[]const f32,
+    output: []f32,
+
+    const Range = struct {
+        heads: *const PagedAttentionHeads,
+        first: usize,
+        end: usize,
+        failure: ?anyerror = null,
+        fn job(raw: *anyopaque) void {
+            const self: *Range = @ptrCast(@alignCast(raw));
+            self.heads.run(self.first, self.end) catch |err| {
+                self.failure = err;
             };
-            const query_pos = query_position_offset + qi;
+        }
+    };
 
-            const span = CausalWindow.keySpan(query_pos, query_pos, kv_position_offset, kv_seq_len, attention.sliding_window, attention.attn_or_mask != null);
-            for (span.begin..span.end) |token_idx| {
-                const key_pos = kv_position_offset + token_idx;
-                if (key_pos > query_pos and !allowsFutureAttention(attention.attn_or_mask, attention.total_sequence_len, query_pos, key_pos)) continue;
-                const block_idx = token_idx / pool.config.page_size_tokens;
-                const token_offset = token_idx % pool.config.page_size_tokens;
-                if (block_idx >= block_ids.len) return error.InvalidPagedKvState;
-                const block_id = block_ids[block_idx];
-                const row = try pool.readToken(block_id, layer_index, token_offset);
-                const k_ptr = row.k[kv_h * head_dim ..].ptr;
-                const v_ptr = row.v[kv_h * head_dim ..].ptr;
+    fn run(self: *const PagedAttentionHeads, first_head: usize, end_head: usize) !void {
+        const pool = self.pool;
+        const attention = self.attention;
+        const head_dim = self.head_dim;
+        const q_seq_len = attention.query_sequence_len;
+        const kv_seq_len = attention.kv_sequence_len;
+        const query_position_offset = attention.total_sequence_len - q_seq_len;
+        const kv_position_offset = attention.kv_position_offset;
+        const H_q = self.num_heads * head_dim;
+        for (first_head..end_head) |h| {
+            const kv_h = h / self.heads_per_group;
+            for (0..q_seq_len) |qi| {
+                const q_ptr = self.Q[qi * H_q + h * head_dim ..].ptr;
+                const out_ptr = self.output[qi * H_q + h * head_dim ..].ptr;
+                var accumulator: PagedAttentionAccumulator = .{
+                    .maximum = if (self.sink_scores) |scores| scores[h] else -std.math.inf(f32),
+                    .sum = if (self.sink_scores != null) 1 else 0,
+                };
+                const query_pos = query_position_offset + qi;
 
-                var score = linalg.dot(q_ptr[0..head_dim], k_ptr[0..head_dim]) * scale;
-                if (bias) |bias_data| {
-                    score += bias_data[h * q_seq_len * kv_seq_len + qi * kv_seq_len + key_pos];
+                const span = CausalWindow.keySpan(query_pos, query_pos, kv_position_offset, kv_seq_len, attention.sliding_window, attention.attn_or_mask != null);
+                for (span.begin..span.end) |token_idx| {
+                    const key_pos = kv_position_offset + token_idx;
+                    if (key_pos > query_pos and !allowsFutureAttention(attention.attn_or_mask, attention.total_sequence_len, query_pos, key_pos)) continue;
+                    const block_idx = token_idx / pool.config.page_size_tokens;
+                    const token_offset = token_idx % pool.config.page_size_tokens;
+                    if (block_idx >= self.block_ids.len) return error.InvalidPagedKvState;
+                    const block_id = self.block_ids[block_idx];
+                    const row = try pool.readToken(block_id, self.layer_index, token_offset);
+                    const k_ptr = row.k[kv_h * head_dim ..].ptr;
+                    const v_ptr = row.v[kv_h * head_dim ..].ptr;
+
+                    var score = linalg.dot(q_ptr[0..head_dim], k_ptr[0..head_dim]) * self.scale;
+                    if (self.bias) |bias_data| {
+                        score += bias_data[h * q_seq_len * kv_seq_len + qi * kv_seq_len + key_pos];
+                    }
+
+                    accumulator.add(score, v_ptr[0..head_dim], out_ptr[0..head_dim]);
                 }
-
-                accumulator.add(score, v_ptr[0..head_dim], out_ptr[0..head_dim]);
+                accumulator.normalize(out_ptr[0..head_dim]);
             }
-            accumulator.normalize(out_ptr[0..head_dim]);
         }
     }
-}
+};
 
 const PagedAttentionAccumulator = struct {
     maximum: f32 = -std.math.inf(f32),
