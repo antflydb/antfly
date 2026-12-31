@@ -77,7 +77,9 @@ pub const EmbeddingOptions = struct {
     // consumes these borrowed strings before its request arena is released.
     pub fn wireValue(self: @This(), arena: std.mem.Allocator) !Json {
         var opts = std.json.ObjectMap{};
-        try opts.ensureTotalCapacity(arena, 5);
+        const field_count = @typeInfo(EmbeddingOptions).@"struct".field_names.len;
+        if (field_count != 5) @compileError("update the embedding options wire fields");
+        try opts.ensureTotalCapacity(arena, field_count);
         opts.putAssumeCapacity("task_type", .{ .string = @tagName(self.task_type) });
         opts.putAssumeCapacity("dimensions", .{ .integer = self.dimensions });
         if (self.min_similarity) |value| opts.putAssumeCapacity("min_similarity", .{ .float = value });

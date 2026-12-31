@@ -192,7 +192,7 @@ test "api query contract decision options preserve JSON keys, ordering and optio
         .{},
         .{ .task_type = .CLASSIFICATION, .dimensions = 128, .calibration_id = "v1" },
         .{ .min_similarity = -0.125, .min_margin = 0.0 },
-        .{ .min_similarity = 1.0, .min_margin = 2.0 },
+        .{ .min_similarity = 1.0, .min_margin = 2.0, .calibration_id = "all fields" },
     }) |opts| {
         const raw = try std.json.Stringify.valueAlloc(a, opts, .{ .emit_null_optional_fields = false });
         const reference = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});

@@ -28561,18 +28561,20 @@ fn appendFoundHighlightFragments(alloc: Allocator, fragments: *std.ArrayListUnma
 
             var combined = std.ArrayListUnmanaged(types.HighlightSpan).empty;
             defer combined.deinit(alloc);
-            try combined.appendSlice(alloc, existing.spans);
-            for (fragment.highlights) |span| {
-                const candidate: types.HighlightSpan = .{ .start = span.start, .end = span.end };
-                var seen = false;
-                for (combined.items) |prior| {
-                    if (prior.start == candidate.start and prior.end == candidate.end) {
-                        seen = true;
-                        break;
-                    }
+            // Different analyzers often return identical windows. Keep the
+            // original allocation until the first genuinely new span.
+            next_span: for (fragment.highlights) |span| {
+                const prior_spans = if (combined.items.len == 0) existing.spans else combined.items;
+                for (prior_spans) |prior| {
+                    if (prior.start == span.start and prior.end == span.end) continue :next_span;
                 }
-                if (!seen) try combined.append(alloc, candidate);
+                if (combined.items.len == 0) {
+                    try combined.ensureTotalCapacityPrecise(alloc, existing.spans.len + fragment.highlights.len);
+                    combined.appendSliceAssumeCapacity(existing.spans);
+                }
+                combined.appendAssumeCapacity(.{ .start = span.start, .end = span.end });
             }
+            if (combined.items.len == 0) continue :fragment_loop;
             const merged = try combined.toOwnedSlice(alloc);
             alloc.free(existing.spans);
             existing.spans = merged;
@@ -28595,6 +28597,11 @@ fn appendFoundHighlightFragments(alloc: Allocator, fragments: *std.ArrayListUnma
 }
 
 fn normalizeHighlightSpans(alloc: Allocator, fragment: *PendingHighlightFragment) !void {
+    // A single analyzer usually emits disjoint spans in document order.
+    if (fragment.spans.len < 2) return;
+    for (fragment.spans[1..], 0..) |span, i| {
+        if (span.start <= fragment.spans[i].end) break;
+    } else return;
     stable_sort.sort(types.HighlightSpan, fragment.spans, {}, struct {
         fn lessThan(_: void, a: types.HighlightSpan, b: types.HighlightSpan) bool {
             return if (a.start == b.start) a.end > b.end else a.start < b.start;
@@ -28673,6 +28680,27 @@ fn finalizeHighlightFragments(
     stable_sort.sort(PendingHighlightFragment, fragments.items, HighlightOrder.location, lessHighlight);
 }
 
+test "api query contract repeated highlight windows retain only distinct merged spans" {
+    const a = std.testing.allocator;
+    var fragments: std.ArrayListUnmanaged(PendingHighlightFragment) = .empty;
+    defer {
+        for (fragments.items) |*fragment| freePendingHighlightFragment(a, fragment);
+        fragments.deinit(a);
+    }
+    const first = highlight_mod.Span{ .start = 0, .end = 1 };
+    const last = highlight_mod.Span{ .start = 4, .end = 6 };
+    try appendFoundHighlightFragments(a, &fragments, &.{
+        .{ .text = "abcdef", .offset = 0, .highlights = &.{first} },
+        .{ .text = "abcdef", .offset = 0, .highlights = &.{ first, last, last } },
+    }, null, 0);
+    try std.testing.expectEqual(1, fragments.items.len);
+    try std.testing.expectEqual(2, fragments.items[0].spans.len);
+    try finalizeHighlightFragments(a, &fragments, 1);
+    try std.testing.expectEqualSlices(types.HighlightSpan, &.{
+        .{ .start = 0, .end = 1 }, .{ .start = 4, .end = 6 },
+    }, fragments.items[0].spans);
+}
+
 test "api query contract highlight ranking preserves ties and clipped overlaps" {
     const a = std.testing.allocator;
     const single = [_]highlight_mod.Span{.{ .start = 1, .end = 2 }};
@@ -28689,6 +28717,10 @@ test "api query contract highlight ranking preserves ties and clipped overlaps" 
             .{ .text = "earlier", .offset = 0, .highlights = &single },
         }, null, 0);
         try appendFoundHighlightFragments(a, &fragments, &.{.{ .text = "third", .offset = 0, .highlights = &single }}, null, 1);
+        var no_space = std.heap.FixedBufferAllocator.init(&.{});
+        try appendFoundHighlightFragments(no_space.allocator(), &fragments, &.{
+            .{ .text = "second", .offset = 2, .highlights = &pair },
+        }, null, 0);
         try finalizeHighlightFragments(a, &fragments, limit);
         try std.testing.expectEqual(limit, fragments.items.len);
         if (limit == 0) continue;
