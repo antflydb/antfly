@@ -5191,7 +5191,7 @@ pub const IndexManager = struct {
             // blocks while the new catalog checks physical identity.
             const refs = &generation.opened;
             if (refs.readers.len != 0 and refs.shared_catalog == null) {
-                const prior = self.acquireVectorBlockGeneration();
+                const prior = self.acquireLiveVectorBlockGeneration();
                 defer if (prior) |old| old.release();
                 refs.prepareSourceCatalogWithBase(if (prior) |old| &old.opened else null, true) catch |err| switch (err) {
                     error.OutOfMemory => {}, // Optional. Exact lookup remains available.
@@ -5210,7 +5210,7 @@ pub const IndexManager = struct {
         if (self.source_payload_store == null) return null;
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         defer self.vector_block_build_mu.unlock();
-        const current = self.acquireVectorBlockGeneration() orelse return null;
+        const current = self.acquireLiveVectorBlockGeneration() orelse return null;
         errdefer current.release();
         var opened = try current.opened.clone(self.alloc);
         errdefer opened.deinit();
@@ -5399,7 +5399,7 @@ pub const IndexManager = struct {
         const scope_hashes = try self.vectorBlockArtifactScopeHashesAlloc();
         defer self.alloc.free(scope_hashes);
 
-        if (self.acquireVectorBlockGeneration()) |current| {
+        if (self.acquireLiveVectorBlockGeneration()) |current| {
             defer current.release();
             if (!vectorBlockGenerationExactAtSequence(current, snapshot_sequence)) return false;
             var opened = try vector_block_store_mod.Store.openWithBlocksReusing(
@@ -5486,7 +5486,7 @@ pub const IndexManager = struct {
     }
 
     fn attachVectorBlockResidencyPolicy(self: *IndexManager, index: *hbc_mod.HBCIndex) void {
-        const generation = self.acquireVectorBlockGeneration() orelse return;
+        const generation = self.acquireLiveVectorBlockGeneration() orelse return;
         generation.release();
         // Startup can load CURRENT before dense index objects are constructed.
         // Apply the same no-duplicate-residency policy to each later index as
@@ -5523,7 +5523,7 @@ pub const IndexManager = struct {
     }
 
     pub fn publishedVectorSequence(self: *IndexManager) ?u64 {
-        const generation = self.acquireVectorBlockGeneration() orelse return null;
+        const generation = self.acquireLiveVectorBlockGeneration() orelse return null;
         defer generation.release();
         return generation.opened.store.covered_source_sequence;
     }
@@ -5534,7 +5534,7 @@ pub const IndexManager = struct {
         // must remain on the native projection path for this manager's full
         // lifetime (including status snapshots collected by another lane).
         if (self.vector_block_storage == null) return !denseVectorBlockStoreEnabled();
-        const generation = self.acquireVectorBlockGeneration() orelse return false;
+        const generation = self.acquireLiveVectorBlockGeneration() orelse return false;
         defer generation.release();
         return vectorBlockGenerationReadyAtSequence(generation, source_sequence);
     }
@@ -5599,7 +5599,7 @@ pub const IndexManager = struct {
         expected_count: u64,
     ) bool {
         if (self.vector_block_storage == null) return !denseVectorBlockStoreEnabled();
-        const generation = self.acquireVectorBlockGeneration() orelse return false;
+        const generation = self.acquireLiveVectorBlockGeneration() orelse return false;
         defer generation.release();
         return vectorBlockGenerationReadyAtSequenceAndCount(
             generation,
@@ -5745,7 +5745,7 @@ pub const IndexManager = struct {
 
     pub fn vectorPublicationReached(self: *IndexManager, target: u64) bool {
         if (target == 0) return true;
-        const generation = self.acquireVectorBlockGeneration() orelse return false;
+        const generation = self.acquireLiveVectorBlockGeneration() orelse return false;
         defer generation.release();
         const seq = generation.opened.store.covered_source_sequence;
         return seq >= target and supportsDenseSnapshot(generation, seq);
@@ -5766,7 +5766,7 @@ pub const IndexManager = struct {
             if (self.repairUnavailable(entry.config.name)) continue;
             if (self.vectorBlockReadyForDenseIndex(entry.config.name)) continue;
             const posting_sequence = entry.index.experimentalPostingDurableAppliedSequence();
-            const generation = self.acquireVectorBlockGeneration() orelse {
+            const generation = self.acquireLiveVectorBlockGeneration() orelse {
                 std.log.info("shared vector-block maintenance needed index={s} reason=generation_missing posting_sequence={?}", .{
                     entry.config.name,
                     posting_sequence,
@@ -6365,7 +6365,7 @@ pub const IndexManager = struct {
         // Catalog changes rebind an already-open primary too. A previous
         // capture failure still requires a primary snapshot in that case.
         if (self.vector_block_storage == null or self.vector_block_projection_dirty.load(.acquire)) return;
-        if (self.acquireVectorBlockGeneration()) |current| {
+        if (self.acquireLiveVectorBlockGeneration()) |current| {
             current.release();
             return;
         }
@@ -6439,7 +6439,7 @@ pub const IndexManager = struct {
     }
 
     fn vectorBlockUsesDesiredEncoding(self: *IndexManager) bool {
-        const generation = self.acquireVectorBlockGeneration() orelse return false;
+        const generation = self.acquireLiveVectorBlockGeneration() orelse return false;
         defer generation.release();
         return generation.opened.usesBaseEncoding(self.vectorBlockStorageEncoding());
     }
@@ -6570,7 +6570,7 @@ pub const IndexManager = struct {
         var build_mu_locked = true;
         defer if (build_mu_locked) self.vector_block_build_mu.unlock();
 
-        if (self.acquireVectorBlockGeneration()) |current| {
+        if (self.acquireLiveVectorBlockGeneration()) |current| {
             const current_coverage = current.opened.store.covered_source_sequence;
             const preferred_encoding = current.opened.usesBaseEncoding(self.vectorBlockStorageEncoding());
             const preferred_layout = current.opened.store.manifest.?.shard_count == (vector_block_store_mod.BaseBuildOptions{}).shard_count;
@@ -6719,7 +6719,7 @@ pub const IndexManager = struct {
             // publishing the snapshot in that state would lose the batch.
             var can_preserve_snapshot_tail = !self.vector_block_projection_dirty.load(.acquire);
             const captured_generation = if (can_preserve_snapshot_tail)
-                self.acquireVectorBlockGeneration()
+                self.acquireLiveVectorBlockGeneration()
             else
                 null;
             defer if (captured_generation) |generation_lease| generation_lease.release();
@@ -6770,7 +6770,7 @@ pub const IndexManager = struct {
         }
         const stats = build.stats;
 
-        const previous = self.acquireVectorBlockGeneration();
+        const previous = self.acquireLiveVectorBlockGeneration();
         defer if (previous) |generation_lease| generation_lease.release();
         const was_dirty = self.vector_block_projection_dirty.load(.acquire);
         self.vector_block_build_mu.unlock();
@@ -6797,7 +6797,7 @@ pub const IndexManager = struct {
             defer probe.abort();
             break :blk try @import("../artifact_source_gap.zig").load(&probe);
         };
-        const tip = self.acquireVectorBlockGeneration();
+        const tip = self.acquireLiveVectorBlockGeneration();
         const unchanged = range_epoch == current_epoch and tip == previous and was_dirty == self.vector_block_projection_dirty.load(.acquire) and
             (!requires_stable_source or primary.lastReplaySequence(0) == applied_sequence);
         if (tip) |lease| lease.release();
@@ -6848,7 +6848,7 @@ pub const IndexManager = struct {
                 entry.index.stats().active_count,
             ))
         {
-            const current = self.acquireVectorBlockGeneration();
+            const current = self.acquireLiveVectorBlockGeneration();
             defer if (current) |lease| lease.release();
             std.log.warn("shared vector-block publication incomplete index={s} sequence={} built_vectors={} expected_vectors={} covered_vectors={?}", .{
                 name,                                                                                  applied_sequence, stats.vectors, entry.index.stats().active_count,
@@ -7178,7 +7178,7 @@ pub const IndexManager = struct {
         var has_native_generation = false;
         var native_generation_requires_initial_flatten = false;
         const native_generation_self_contained = blk: {
-            const generation = self.acquireVectorBlockGeneration() orelse break :blk false;
+            const generation = self.acquireLiveVectorBlockGeneration() orelse break :blk false;
             defer generation.release();
             has_native_generation = true;
             const exact_at_source_sequence = vectorBlockGenerationExactAtSequence(generation, source_sequence);
@@ -14364,7 +14364,7 @@ pub const IndexManager = struct {
             }
             var metadata = entry.index.capturePostingMetadataSnapshot();
             defer if (metadata) |*snapshot| snapshot.deinit();
-            var source = self.acquireVectorBlockGeneration();
+            var source = self.acquireLiveVectorBlockGeneration();
             defer if (source) |generation| generation.release();
             const detached = metadata != null and source != null and
                 !self.vector_block_projection_dirty.load(.acquire) and
@@ -22539,7 +22539,7 @@ pub const IndexManager = struct {
                         return error.InvalidFreshDenseVectorCaptureCapability;
                     break :blk sequence;
                 } else posting_sequence;
-                if (self.acquireVectorBlockGeneration()) |generation| {
+                if (self.acquireLiveVectorBlockGeneration()) |generation| {
                     // Mutation capture needs an exact transaction authority,
                     // not the preferred serving layout. In particular, the
                     // compact empty bootstrap generation has no physical base
@@ -64140,7 +64140,9 @@ test "ANN base publication serves exact source references before source consolid
     defer test_before_vector_block_primary_snapshot_build = previous;
     const source_tip = source.opened.store.manifest.?.latest_generation;
     manager.resource_manager = &pacing_manager;
-    const initial_wal = manager.vector_block_generation.?.opened.store.wal_generation;
+    const initial = manager.acquireLiveVectorBlockGeneration().?;
+    defer initial.release();
+    const initial_wal = initial.opened.store.wal_generation;
     pacing_manager.physical_maintenance_stopping.store(true, .release);
     try std.testing.expectError(error.Canceled, manager.compactVectorBlockGenerationAtStableTip(entry, 1));
     // A stop known at admission must leave CURRENT and the append target
@@ -64153,6 +64155,23 @@ test "ANN base publication serves exact source references before source consolid
     try std.testing.expectEqual(source_tip, source.opened.store.manifest.?.latest_generation);
     const published = manager.acquireVectorBlockGeneration().?;
     defer published.release();
+    {
+        // A source refresh must clone the installed generation even when
+        // invoked inside an older query. Restoring the query's append
+        // target here would let later writes mutate a sealed WAL.
+        var context: IndexManager.DenseVectorLoadContext = .{ .manager = &manager, .index_name = &.{} };
+        var session: IndexManager.DenseVectorLoadSession = .{ .context = &context, .snapshot_generation = initial };
+        const prior = IndexManager.active_dense_vector_load_session;
+        defer IndexManager.active_dense_vector_load_session = prior;
+        IndexManager.active_dense_vector_load_session = &session;
+        const displaced = (try manager.replaceSourcePayloadGeneration()).?;
+        defer displaced.release();
+        try std.testing.expect(displaced == published);
+        const refreshed = manager.acquireLiveVectorBlockGeneration().?;
+        defer refreshed.release();
+        try std.testing.expectEqual(published.opened.store.wal_generation, refreshed.opened.store.wal_generation);
+        try std.testing.expectEqual(published.opened.store.manifest.?.latest_generation, refreshed.opened.store.manifest.?.latest_generation);
+    }
     try std.testing.expectEqual(@as(?u64, 1), IndexManager.denseVectorArtifactCoverageCount(&published.opened, entry));
     const catalog = published.opened.shared_catalog orelse return error.MissingReferenceCatalog;
     const membership = catalog.membership orelse return error.MissingReferenceMembership;
