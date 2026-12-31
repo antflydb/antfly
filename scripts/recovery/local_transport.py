@@ -60,6 +60,8 @@ MANAGED_SQL_CHECKS = {
         "leader-failover",
         "mixed-mapping-grants",
         "composite-mapping-grants",
+        "set-projection-grants",
+        "shared-projection-grants",
         "decrypt-revoked",
         "public-retained",
         "spill-clean",
@@ -399,7 +401,10 @@ VOLUME_FOCUSES = (
 )
 PEER_CASES = {
     "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
-    "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
+    "test_data_raft_requires_post_quantum_tls": (
+        "isolated-data-issuer",
+        "full-cluster",
+    ),
     "test_data_raft_rolling_peer_tls": (None,),
     "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
 }
@@ -2676,9 +2681,7 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 pending["encryption_migration"],
                 f"missing or invalid encryption migration evidence: {name}",
             )
-            timings.setdefault("encryption_migrations", {})[name] = migration.validate(
-                name, observation
-            )
+            timings.setdefault("encryption_migrations", {})[name] = observation
         if name in migration.TAKEOVER_NODES:
             timings.setdefault("replica_takeovers", {})[name] = release_observation(
                 case,
@@ -2893,6 +2896,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             raise ValueError(f"duplicate or misplaced {CASE_EVIDENCE[prefix]} evidence")
     if missing := expected - seen:
         raise ValueError(f"missing required tests: {sorted(missing)}")
+    if migrations := expected & migration.NODES.keys():
+        migration.validate_migrations(
+            timings.get("encryption_migrations"), selection=migrations
+        )
     if takeovers := expected & migration.TAKEOVER_NODES.keys():
         migration.validate_takeovers(
             timings.get("replica_takeovers"), selection=takeovers

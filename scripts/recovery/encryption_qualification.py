@@ -75,13 +75,17 @@ READER_TESTS = {
     "quepaxa": "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment",
     "hot_standby": "protected owner-local statement pins across storage.hot_standby replay and promotion",
 }
-PROOF_TEST = (
-    "statement hybrid scale authenticates 4096 placements across a cold checkpoint"
-)
+PROOF_TESTS = {
+    "raft": "statement hybrid scale authenticates 4096 placements across a cold checkpoint",
+    "quepaxa": "statement hybrid scale authenticates 4096 placements across a cold QuePaxa checkpoint",
+}
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
     "db ordered timeline SQL range activation is a durable control without row time",
+    "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart",
+    "statement lock denials preserve the exact outcome through receipt replay",
+    "SQL pgwire native full rollback has bounded capacity independent of query preparation and execution",
     "graph read ownership fences detached encrypted roots through final storage close",
     "graph read ownership drains before the manager and its resource budget disappear",
     "core close retires cached text readers before draining a recovery-fenced store",
@@ -199,16 +203,37 @@ def validate(node, report):
     return report
 
 
+def validate_migrations(records, *, selection=None):
+    """Every workload creates its own encrypted source and successor archive."""
+    expected = NODES.keys() if selection is None else set(selection)
+    if (
+        not expected
+        or not expected <= NODES.keys()
+        or not isinstance(records, dict)
+        or records.keys() != expected
+    ):
+        raise ValueError("incomplete encryption migration evidence")
+    seen = set()
+    for node, report in records.items():
+        handoff = validate(node, report)["observations"]["archive_handoff"]
+        for name in ("source_sha256", "destination_sha256"):
+            if handoff[name] in seen:
+                raise ValueError(f"reused migration archive for {node}/{name}")
+            seen.add(handoff[name])
+    return records
+
+
 def _positive(value):
     return type(value) is int and 0 < value < 2**64
 
 
 def _job(value):
+    # restore_jobs.zig masks native job IDs to a nonzero signed 64-bit
+    # integer. Keep the same canonical decimal identity as the controller.
     return (
-        isinstance(value, str)
-        and value.isascii()
-        and value.isdecimal()
-        and (len(value) <= 20 and value == str(int(value)) and _positive(int(value)))
+        type(value) is str
+        and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
+        and int(value) < 2**63
     )
 
 
@@ -266,7 +291,7 @@ def validate_takeovers(records, *, selection=None):
             backend=backend,
             mode=mode,
             plan_sha256=valid_nonempty_pin,
-            job_id=lambda value: _job(value) and int(value) < 2**63,
+            job_id=_job,
             initial=_attempt,
             successor=_attempt,
             published_tables=1,
@@ -372,6 +397,7 @@ def _validate_readers(expect, row, backend, mode):
             )
             if (
                 row[step]["page_sha256"] != first["page_sha256"]
+                or row[step]["page_sha256"] == row[step]["expected_sha256"]
                 or row[step]["expected_sha256"] != first["expected_sha256"]
                 or row[step]["resumed_sha256"] != first["expected_sha256"]
             ):
@@ -388,6 +414,7 @@ def _validate_readers(expect, row, backend, mode):
 
     original = row["restart"]["rows"]
     survivor = min({4, 5, 6} - {row["replacement"]["departing"]})
+    previous_images = set()
     for step, gateway, receiver, before, fresh in (
         ("reader_rewrap", 5, 4, original, original),
         (
@@ -417,12 +444,18 @@ def _validate_readers(expect, row, backend, mode):
             **continuity,
         )
         cut = row[step]
+        # Only the four-row baseline is shared across transitions. The
+        # rejoin reader includes a sentinel, then three more rows, so its
+        # full images cannot be replayed from either side of the rewrap.
+        images = {cut["before_sha256"], cut["fresh_sha256"]}
         if (
             cut["before_sha256"] != cut["retained_sha256"]
             or cut["fresh_sha256"] != cut["released_sha256"]
-            or cut["fresh_sha256"] == cut["before_sha256"]
+            or len(images) != 2
+            or not images.isdisjoint(previous_images)
         ):
             raise ValueError(f"invalid SQL reader cut for {step}")
+        previous_images.update(images)
 
 
 def _validate_voters(expect, row, mode, backend):
@@ -433,6 +466,12 @@ def _validate_voters(expect, row, mode, backend):
         kind="graph_dense_sparse" if mode == "document" else "relational_secondary",
     )
     expect("restart", rows=4, voters=3)
+    # Each cold voter opens a session and apply root, then a table,
+    # change journal, apply projection and consensus WAL per group.
+    # Additional catalog or cancelled owners can increase the scan.
+    voter_stores = 2 + 4 * row["journals"]["groups"]
+    if row["restore"]["stores"] < row["restart"]["voters"] * voter_stores:
+        raise ValueError("incomplete cold voter envelope inventory")
     # One session store plus a primary and change journal per shard.
     stores = 1 + 2 * row["journals"]["groups"]
     expect(
@@ -473,10 +512,11 @@ def _validate_voters(expect, row, mode, backend):
     if primed % 3 or (backend == "raft" and primed < 6):
         raise ValueError("missing checkpoint priming range")
     expect("retirement", blocked_before_rewrap=_positive, verified_copies=_positive)
+    # Even an unlogged directory has both its envelope and mode marker.
     if (
         row["retirement"]["verified_copies"]
         != row["retirement"]["blocked_before_rewrap"]
-        or row["retirement"]["verified_copies"] < stores + retained_stores
+        or row["retirement"]["verified_copies"] < 2 * row["retained"]["dependencies"]
     ):
         raise ValueError("incomplete checkpoint reconciliation")
     expect(
@@ -484,7 +524,7 @@ def _validate_voters(expect, row, mode, backend):
         departing=lambda n: type(n) is int and n in (4, 5, 6),
         incoming=7,
         groups=3,
-        stores=2 + 4 * row["journals"]["groups"],
+        stores=voter_stores,
         index_name=row["indexes"]["index_name"],
         indexed_rows=row["restart"]["rows"] + 1,
         local_index_groups=row["journals"]["groups"] if mode == "document" else 0,
@@ -513,6 +553,10 @@ def _validate_standby(expect, row, mode):
     generation = f"restored-{mode}"
     expect("seed", generation=generation, checkpoint_lsn=_positive, rows=3)
     expect("journals", files=_positive, encrypted_volume=True)
+    # The primary, replay and progress WALs and both fence WALs each
+    # contribute at least one nonempty file in the cold standby fixture.
+    if row["journals"]["files"] < 5:
+        raise ValueError("missing standby journal files")
     expect(
         "artifacts",
         metadata_key_id="metadata",
@@ -563,9 +607,13 @@ def _validate_standby(expect, row, mode):
         changed_policy_rejected=True,
     )
     expect("promotion", switch_lsn=lsn + 1, timeline_id=_positive, epoch=_positive)
-    if lsn <= row["seed"]["checkpoint_lsn"] or any(
-        row["promotion"][key] <= row["enrollment"][key]
-        for key in ("timeline_id", "epoch")
+    if (
+        lsn <= row["seed"]["checkpoint_lsn"]
+        or not _positive(row["promotion"]["switch_lsn"])
+        or any(
+            row["promotion"][key] != row["enrollment"][key] + 1
+            for key in ("timeline_id", "epoch")
+        )
     ):
         raise ValueError("standby promotion did not advance the activated seed")
     expect("fencing", primary_id="primary-a", fence_sha256=valid_nonempty_pin)
@@ -581,14 +629,19 @@ def _validate_standby(expect, row, mode):
         "archives", generation=generation, sha256=row["checkpoints"]["sha256"], copies=2
     )
     expect("retained", dependencies=_positive, key_reference="metadata")
-    if row["retained"]["dependencies"] < row["archives"]["copies"]:
-        raise ValueError("standby archive dependencies missing")
+    # retained_root.audit_standby_metadata_retirement checks two immutable
+    # seed copies and two live roots. Each root has its envelope, WAL policy
+    # and current index, plus optional checkpoint and replay indexes.
+    live_stores = row["enrollment"]["stores"]
+    controls = row["retained"]["dependencies"] - row["archives"]["copies"]
+    if not 3 * live_stores <= controls <= 5 * live_stores:
+        raise ValueError("incomplete or extraneous standby recovery dependencies")
     expect(
         "retirement",
         status="retirement_dependency",
         live_key_reference="metadata-primary-live",
         live_key_status="verified_clear",
-        live_stores_rewrapped=2,
+        live_stores_rewrapped=live_stores,
         retained_seeds=row["archives"]["copies"],
         omitted_seeds_rejected=True,
     )
