@@ -3966,9 +3966,11 @@ test "multi raft learner retries do not rematerialize an immutable checkpoint ab
     _ = try drainGroup(&host, id);
     try host.propose(id, "before-learner");
     _ = try drainGroup(&host, id);
+    // A zero-step maintenance pass can submit a build, but publishing
+    // the async completion consumes a Ready step for this group.
     const initial_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
     while (apply.published_compactions == 0 and clock.monotonicNs() < initial_deadline) {
-        _ = try host.drainReady(0);
+        _ = try host.drainReady(1);
         sleepOneMillisecond();
     }
     try t.expectEqual(1, apply.published_compactions);
@@ -4022,7 +4024,7 @@ test "multi raft learner retries do not rematerialize an immutable checkpoint ab
     try host.requestLearnerCheckpoint(id);
     const newer_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
     while (apply.published_compactions < 3 and clock.monotonicNs() < newer_deadline) {
-        _ = try host.drainReady(0);
+        _ = try host.drainReady(1);
         sleepOneMillisecond();
     }
     try t.expectEqual(3, apply.snapshot_materializations.load(.acquire));
