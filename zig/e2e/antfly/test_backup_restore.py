@@ -169,6 +169,7 @@ with pytest.MonkeyPatch.context() as patch:
         stable_catalog_placements,
         stable_catalog_sample,
         stable_voter_reports,
+        voter_set_fingerprint,
     )
     from recovery.voter_rotation import require_rotated_primaries
     from recovery.rolling import prepare_restart
@@ -11573,6 +11574,157 @@ def test_rolling_rewrap_requires_a_verified_writer_cut(
         reads.assert_any_call(target, topology, rows, consistency="read_index")
 
 
+def _raft_outage_reporter(snapshots, catalog, group, voters, outgoing, previous):
+    """Require every catalog to see the restarted voter at the same applied cut."""
+    if len(snapshots) != 3 or outgoing not in voters:
+        return None
+    groups = {
+        str(group): {"voters": sorted(map(str, voters)), "quorum": len(voters) // 2 + 1}
+    }
+    try:
+        stable_catalog_placements(catalog, groups, snapshots, backend="raft")
+    except ValueError:
+        return None
+
+    # The roster check allows membership observed before the last applied
+    # write. An outage needs the exact installed cut, including on the voter
+    # whose disk is about to disappear. Never combine rows from other groups.
+    cuts = set()
+    reporters = {}
+    for snapshot in snapshots:
+        for store in snapshot["stores"]:
+            voter = store["store_id"]
+            if voter not in voters:
+                continue
+            reporter = store.get("reporter_incarnation")
+            generation = store.get("status_generation")
+            if (
+                store.get("live") is not True
+                or store.get("drain_requested") is not False
+                or type(reporter) is not int
+                or reporter <= 0
+                or type(generation) is not int
+                or generation <= 0
+                or reporters.setdefault(voter, reporter) != reporter
+            ):
+                return None
+            (row,) = (r for r in store["group_statuses"] if r["group_id"] == group)
+            term = row.get("raft_term")
+            if (
+                type(term) is not int
+                or term <= 0
+                or row["raft_membership_index"] != row["raft_applied_index"]
+                or type(row.get("replay_required")) is not bool
+                or (row["replay_required"] and row.get("replay_caught_up") is not True)
+            ):
+                return None
+            cuts.add((term, row["raft_applied_index"]))
+    if len(cuts) != 1 or reporters[outgoing] == previous:
+        return None
+    return reporters[outgoing]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "aligned",
+        "missing-endpoint",
+        "missing-voter",
+        "stale-reporter",
+        "stale-placement",
+        "no-status",
+        "stale-membership",
+        "behind",
+        "different-term",
+        "learner",
+        "mixed-group",
+        "joint",
+        "replaying",
+    ],
+)
+def test_raft_outage_requires_fresh_aligned_voter_reports(case):
+    voters = {4, 5, 6}
+    report = dict(
+        group_id=17,
+        relocation_generation=1,
+        local_voter=True,
+        voter_set_known=True,
+        voter_count=len(voters),
+        voter_set_fingerprint=list(voter_set_fingerprint(voters)),
+        joint_consensus=False,
+        transition_pending=False,
+        raft_membership_index=23,
+        raft_applied_index=23,
+        raft_term=2,
+        replay_required=False,
+    )
+    snapshots = [
+        dict(
+            status=dict(metadata_incarnation="cluster"),
+            placement_intents=[
+                dict(
+                    record=dict(group_id=17, local_node_id=node),
+                    store_id=node,
+                    serving_state="serving",
+                    peer_node_ids=sorted(voters),
+                    learner_node_ids=[],
+                    relocation_generation=1,
+                )
+                for node in sorted(voters)
+            ],
+            stores=[
+                dict(
+                    node_id=node,
+                    store_id=node,
+                    live=True,
+                    drain_requested=False,
+                    reporter_incarnation=100 + node,
+                    status_generation=sample + 1,
+                    group_statuses=[
+                        dict(report, group_id=18, raft_term=1),
+                        dict(report),
+                    ],
+                )
+                for node in sorted(voters)
+            ],
+        )
+        for sample in range(3)
+    ]
+    view = snapshots[-1]
+    store = view["stores"][-1]
+    row = store["group_statuses"][-1]
+    if case == "missing-endpoint":
+        snapshots[-1] = None
+    elif case == "missing-voter":
+        view["stores"].pop()
+    elif case == "stale-reporter":
+        store["reporter_incarnation"] = 96
+    elif case == "stale-placement":
+        row["relocation_generation"] = 0
+    elif case == "no-status":
+        store["status_generation"] = 0
+    elif case == "stale-membership":
+        row["raft_membership_index"] -= 1
+    elif case == "behind":
+        row.update(raft_membership_index=19, raft_applied_index=19)
+    elif case == "different-term":
+        row["raft_term"] -= 1
+    elif case == "learner":
+        row["local_voter"] = False
+    elif case == "mixed-group":
+        store["group_statuses"] = [dict(report, group_id=18)]
+    elif case == "joint":
+        row["joint_consensus"] = True
+    elif case == "replaying":
+        row.update(replay_required=True, replay_caught_up=False)
+    observed = _raft_outage_reporter(snapshots, "cluster", 17, voters, 6, 96)
+    if case == "aligned":
+        assert observed == 106
+        assert _raft_outage_reporter(snapshots, "cluster", 17, voters, 6, 106) is None
+    else:
+        assert observed is None
+
+
 def _membership_observation(snapshots, group, voters):
     """Keep endpoint and voter gaps distinct without logging application data."""
     fields = (
@@ -12116,7 +12268,27 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
         profile_probes[0] = ("profiles", _leann_vector(7), winner)
         markers.extend(embedded_markers(winner.encode()))
 
-    def recover_writer_extents(nodes, voters, expected, expected_chunks):
+    def wait_for_raft_outage_reporter(previous):
+        reporter = wait_until(
+            lambda: _raft_outage_reporter(
+                cluster.metadata_snapshots(request_timeout_s=5, annotate_names=False),
+                cluster.catalog_incarnation,
+                group,
+                original,
+                outgoing,
+                previous,
+            ),
+            timeout_s=60,
+            interval_s=0.25,
+        )
+        assert reporter, _membership_observation(
+            cluster.last_metadata_snapshots, group, original
+        )
+        return reporter
+
+    def recover_writer_extents(
+        nodes, voters, expected, expected_chunks, *, outage_reporter=None
+    ):
         # A gateway can satisfy the probes before the local encrypted writer
         # has reopened. Stop only after each pending writer has had a chance
         # to publish its recovered extent. A later append needs another cut.
@@ -12130,6 +12302,8 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             assert provider.stats() == cut
             if pending:
                 assert wait_until(moved, timeout_s=30, interval_s=0.25), pending
+            if outage_reporter is not None:
+                outage_reporter = wait_for_raft_outage_reporter(outage_reporter)
             for node in nodes:
                 proc = cluster.data_procs[node - 4]
                 proc.kill()
@@ -12415,6 +12589,11 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
     assert coordinator
     url = f"{cluster.metadata_admin_urls[coordinator - 1]}/internal/v1/nodes/{outgoing}/shutdown"
     if outage:
+        outage_reporter = (
+            wait_for_raft_outage_reporter(None)
+            if disks and cluster.backend == "raft"
+            else None
+        )
         lost = cluster.data_procs[outgoing - 4]
         lost.kill()
         lost.wait(timeout=10)
@@ -12422,7 +12601,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             # Catch-up after the initial replay can append to a WAL that
             # already has a committed prefix. Fence those appends through
             # the writer before pinning the exact extent of the lost disk.
-            recover_writer_extents([outgoing], original, docs, chunks)
+            recover_writer_extents(
+                [outgoing], original, docs, chunks, outage_reporter=outage_reporter
+            )
             directories = []
             stores = _assert_table_protection(
                 cluster,
