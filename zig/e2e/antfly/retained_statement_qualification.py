@@ -136,8 +136,22 @@ def _unconfirmed_errors(positions):
         rb"predecessor_resolve|predecessor_lock_release|command|seal) "
         rb"err=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
     )
+    preparation = re.compile(
+        rb"(?m)^SQL participant preparation failed phase="
+        rb"(admission|begin|locks|vote|ordinary_vote|observe_vote|capture_plan|capacity_request|"
+        rb"capacity_reserve|capacity_verify|capacity_record|capture_vote|capture_receipt|prepared)\r?\n"
+    )
+    lock = re.compile(
+        rb"(?m)^SQL native lock recovery failed phase="
+        rb"(proof|lookup|release|metadata_read|metadata_retire) resolving=(true|false)\r?\n"
+    )
     observations = set()
+    phases = set()
     for block in _recent_log_blocks(positions):
+        for phase in preparation.findall(block):
+            phases.add(b"observed=participant/" + phase)
+        for phase, resolving in lock.findall(block):
+            phases.add(b"observed=lock/" + phase + b"/" + resolving)
         for stage, phase, mutation, error in implicit.findall(block):
             observations.add(
                 b"observed=implicit/" + b"/".join((stage, phase, mutation, error))
@@ -150,7 +164,8 @@ def _unconfirmed_errors(positions):
             observations.add(
                 b"cause=" + cause + b" finish=" + finish + b" entered=" + entered
             )
-    return ", ".join(value.decode("ascii") for value in sorted(observations)[:3])
+    details = sorted(observations)[:3] + sorted(phases)[:2]
+    return ", ".join(value.decode("ascii") for value in details)
 
 
 def _request_detail(response, payload):

@@ -747,12 +747,18 @@ def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
         stream.write(marker + b"arbitrary err=Private\n")
         stream.write(marker + b"admit err=Private sql=secret\n")
         stream.write(b"prefix=" + marker + b"admit err=Private\n")
+        stream.write(b"SQL participant preparation failed phase=private\n")
+        stream.write(b"SQL participant preparation failed phase=begin extra\n")
+        stream.write(b"SQL participant preparation failed phase=locks\n")
+        stream.write(b"SQL native lock recovery failed phase=lookup resolving=false\n")
+        stream.write(b"SQL native lock recovery failed phase=lookup resolving=secret\n")
         stream.write(marker + b"admit err=Incomplete")
     failure = _StatementFailure("document", "released", response, start)
     assert not failure.retry_capture
     assert str(failure) == (
         "document released HTTP 409 SQLSTATE 40003 "
-        "(observed=scoped/session/DeadlineExceeded, observed=scoped/session_scope/LockOwnerBusy)"
+        "(observed=scoped/session/DeadlineExceeded, observed=scoped/session_scope/LockOwnerBusy, "
+        "observed=lock/lookup/false, observed=participant/locks)"
     )
 
 
