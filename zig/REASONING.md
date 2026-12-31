@@ -137,8 +137,14 @@ Rules:
 
 ### Predicate catalog
 
-One registry that extraction schemas, graph edge types and memory predicates
-all reference. It extends memory's `Predicate` shape:
+One predicate type in shared core code, used by two registries: the graph
+catalog, which extraction schemas and graph edge types reference, and each
+memory space's configuration. A single registry is rejected because it would
+place memory's predicates in a catalog that generic callers can read, against
+memory's admission boundary. A predicate pack or rule pack can be imported
+into either registry, which is how the two stay aligned.
+
+The type extends memory's `Predicate` shape:
 
 ```yaml
 predicates:
@@ -246,9 +252,30 @@ delta that is propagated through the affected strata.
 ### Provenance
 
 A derived fact records the rule version and the premises of each firing.
-Graph indexes can already opt into bounded provenance-semiring traversal
-(`ALGEBRAIC.md`); that is the intended carrier for proofs of lowered queries.
-Materialized results store provenance explicitly.
+
+- **Lowered queries** build proofs from the query result. The plan returns
+  the matched paths, and the supporting edges and rows are read from those at
+  the same snapshot.
+- **Materialized results** store provenance explicitly.
+- **Provenance-semiring traversal** (`ALGEBRAIC.md`) is an optimization where
+  a traversal is eligible for it, not a dependency. It is opt-in and bounded
+  today, so proofs cannot rely on it for every lowered query.
+
+### Rule version changes
+
+A new rule version recomputes its derived facts. Resolver decisions are
+recorded and re-applied on replay because a model made them and they are not
+reproducible; rule evaluation is deterministic, so recomputing gives the same
+result on every replica. The new version's facts are built alongside the old
+set, the catalog switches versions, and the old set is then retired through
+the normal artifact path. Queries never see a mix of two versions.
+
+### Sharding
+
+Until the global cross-shard projections deferred in `GRAPH.md` exist, a rule
+may be materialized only when every body predicate lives in one shard. Other
+rules stay query-time under the existing depth and state limits. Cross-shard
+fixpoint evaluation is not designed here.
 
 ## Memory
 
@@ -276,10 +303,13 @@ Boundaries:
 - Rule packs are per space and versioned with the space's predicate
   configuration. Nothing belief-specific is added to Antfly core; core
   provides the evaluator, memory supplies the rules.
-- Model-inferred and rule-inferred claims need to be distinguished.
-  Consolidation flags inferred claims as `unverified` because a model's
-  inference needs checking. A rule-derived claim is as good as its premises
-  and should carry that status from them instead.
+- Rule-derived claims keep `role: inferred` and add a derivation field naming
+  the rule and its version. A new role value is rejected because `role` is a
+  public enum describing epistemic status, and adding to it breaks clients
+  that switch on it.
+- Consolidation flags inferred claims as `unverified` because a model's
+  inference needs checking. A rule-derived claim is as good as its premises,
+  so it is flagged only while one of its premises is.
 - Visibility taint and generation provenance apply unchanged: a derived claim
   inherits the taint of every premise.
 
@@ -515,6 +545,10 @@ plan and secure, and can be revisited if users ask to query in it.
   ```
 
   Results are bindings, each with the assertions that satisfied it.
+
+  Memory keeps this triple form and graphs keep Cypher. Claims are uniformly
+  subject, predicate, value, so triples are complete there, and offering
+  Cypher over a space would suggest the generic access memory refuses.
 - **Explain.** The existing `explain` endpoints return a rule node and its
   premises for a rule-derived claim, in the graph they already return.
 - **Rule packs.** Part of space configuration beside predicates, versioned
@@ -586,21 +620,33 @@ explanation and maintenance needs, not by an expected accuracy gain.
 - Training a small encoder or query-writer model. The paper's trained 4B
   model stayed at or below its own retrieval baseline.
 
-## Open Questions
+## Decisions and Open Questions
 
-1. Does the predicate catalog live in the system catalog beside named graphs,
-   or is memory's per-space predicate configuration the single source with
-   graphs referencing it?
-2. How are rule-inferred and model-inferred claims distinguished: a new role
-   value, or a derivation field beside `role: inferred`?
-3. Can provenance-semiring traversal carry proofs for all lowered queries, or
-   only for the traversals it is eligible for today?
-4. What is the replay policy for materialized results when a rule version
-   changes: recompute, or record and re-apply as resolver decisions are?
-5. Should memory pattern recall and graph queries share one pattern syntax, or
-   does memory keep the triple form while graphs use Cypher?
-6. How do cross-shard graphs bound fixpoint evaluation, given global
-   cross-shard projections are still deferred in `GRAPH.md`?
+Proposed answers to questions raised while drafting. Each is stated in full in
+the section named.
+
+| Question | Proposed answer | Section |
+| --- | --- | --- |
+| Where does the predicate catalog live? | One shared type, two registries: the graph catalog and memory space configuration | Predicate catalog |
+| How are rule-inferred and model-inferred claims told apart? | A derivation field beside `role: inferred`, not a new role | Memory |
+| Do proofs depend on provenance-semiring traversal? | No. Proofs come from matched paths; the semiring is an optimization | Provenance |
+| What happens to materialized results when a rule version changes? | Recompute, build alongside, switch, retire | Rule version changes |
+| Do memory and graphs share a pattern syntax? | No. Triples for memory, Cypher for graphs | API and User Experience, Memory |
+| How is fixpoint evaluation bounded across shards? | Materialize single-shard rules only, for now | Sharding |
+| Is Datalog a query surface? | No. It is the rule language; queries stay Cypher and SQL | Level 4: author |
+| Is `reason` on by default? | Opt-in until the evaluation gate passes | Level 1: ask |
+
+The last two are product decisions and need confirmation.
+
+Still open:
+
+1. Which traversals are eligible for provenance-semiring evaluation today, and
+   is extending it cheaper than reading matched paths for the common proof
+   shapes? This needs a closer read of the algebraic law code.
+2. How does a predicate pack imported into both registries stay in step when
+   one side migrates and the other does not?
+3. What does cross-shard fixpoint evaluation look like once global
+   projections exist?
 
 ## References
 
