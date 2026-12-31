@@ -27520,8 +27520,8 @@ fn KRawQ8K(comptime F: type) type {
             std.debug.assert(q_input.len == rows * row_blocks * k_raw_q8_block_bytes);
             const panels = out_dim / k_raw_panel_cols;
             const work = rows * out_dim * row_blocks;
-            const max_workers = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
-            const workers = if (quantParallelEnabled() and work >= 4096 and panels >= 2) @min(max_workers, panels) else 1;
+            const max_workers: usize = @min(@min(linalg.pool.cachedCpuCount(), quantParallelMaxWorkers()), max_q4_k_parallel_workers);
+            const workers: usize = if (quantParallelEnabled() and work >= 4096 and panels >= 2) @min(max_workers, panels) else 1;
             if (workers <= 1) return range(q_input, raw, output, rows, row_blocks, out_dim, 0, out_dim);
             const Shared = struct {
                 q_input: []const u8,
