@@ -607,6 +607,15 @@ pub const TableHost = struct {
         predecessor: u64,
         batch_protocol: u16,
         mount_generation: u64 = 0,
+
+        // The range is a value selected from this request's authenticated
+        // preparation. Check each new observation against that same owner.
+        // The ordered proposal still verifies the exact mounted prefix.
+        fn requirePreparedOwner(self: *const @This(), route: Activation.Range) !void {
+            if (route.primary_root != self.primary_root or !std.meta.eql(route.placement, self.placement) or
+                !std.meta.eql(route.quepaxa orelse return error.InvalidTimelineOwner, self.config))
+                return error.InvalidTimelineOwner;
+        }
     };
 
     pub const BaselinePhase = enum { uninstalled, drained, installed };
@@ -652,7 +661,7 @@ pub const TableHost = struct {
                 .hash = initial.hash,
             }, signer);
         }
-        try self.requireBaselinePlan(read, initial, plan, accepted);
+        try initial.requirePreparedOwner(route);
         const verifier = read.verifierFor(route.group);
         try verifier.verifyUninstalledRange((try plan.timeline()).lineage, route.bounds, initial.primary_root);
         const ready = if (initial.batch_protocol >= protocol.statement_version) initial else try self.ensureBaselineProtocol(read, initial);
@@ -747,9 +756,7 @@ pub const TableHost = struct {
 
     fn requireBaselinePlan(self: *TableHost, read: StatementRead, expected: BaselineCut, plan: Activation.Intent, accepted: [32]u8) !void {
         const route = try self.preparedBaselineRange(read, plan, accepted);
-        if (route.primary_root != expected.primary_root or !std.meta.eql(route.placement, expected.placement) or
-            !std.meta.eql(route.quepaxa orelse return error.InvalidTimelineOwner, expected.config))
-            return error.InvalidTimelineOwner;
+        try expected.requirePreparedOwner(route);
     }
 
     /// Installation is conditional on both the new preparation (after
@@ -1014,7 +1021,7 @@ pub const TableHost = struct {
             const logical = plan.logicalDigest();
             var expected = try observe(entry.work.ptr, &read, .{ .drained = logical });
             expected.mount_generation = entry.generation;
-            try self.requireBaselinePlan(read, expected, plan, accepted);
+            try expected.requirePreparedOwner(route);
             if (expected.authority != .drain or !std.meta.eql(expected.authority.drain, logical))
                 return error.InvalidTableTransitionFence;
             _ = try install(entry.work.ptr, self.alloc, &read, expected, plan, accepted);
@@ -7159,6 +7166,47 @@ test "QuePaxa mounted finalized split validation keeps the quorum deadline and c
     try std.testing.expectEqual(0, fixture.calls);
     try std.testing.expectError(error.Canceled, captureFinalizedSplitRouting(std.testing.allocator, source, "docs", .{ .deadline_ns = fixture.deadline }, .fromAtomic(&fixture.stop)));
     try std.testing.expectEqual(1, fixture.calls);
+}
+
+test "QuePaxa mounted baseline rechecks the prepared owner on every new cut" {
+    const route = Activation.Range{
+        .group = 8,
+        .shard = 4,
+        .range = 5,
+        .bounds = @splat(6),
+        .primary_root = 11,
+        .placement = .{ .node = 1, .store = 2, .replica = 1, .version = 3, .root = 7 },
+        .quepaxa = try Activation.QuePaxaConfig.init(2, 42, &.{ 1, 2, 3 }),
+    };
+    const observed = TableHost.BaselineCut{
+        .placement = route.placement,
+        .primary_root = route.primary_root,
+        .config = route.quepaxa.?,
+        .authority = .{ .drain = @splat(8) },
+        .enrollment = @splat(9),
+        .index = 23,
+        .hash = @splat(10),
+        .predecessor = 22,
+        .batch_protocol = protocol.statement_version,
+        .mount_generation = 4,
+    };
+    try observed.requirePreparedOwner(route);
+    for (0..6) |change| {
+        var next = observed;
+        switch (change) {
+            0 => next.primary_root += 1,
+            1 => next.placement.root += 1,
+            2 => next.placement.version += 1,
+            3 => next.config.epoch += 1,
+            4 => next.config.application += 1,
+            5 => next.config.roster[0] ^= 1,
+            else => unreachable,
+        }
+        try std.testing.expectError(error.InvalidTimelineOwner, next.requirePreparedOwner(route));
+    }
+    var other = route;
+    other.quepaxa = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, observed.requirePreparedOwner(other));
 }
 
 test "QuePaxa mounted control admission binds a captured prefix to the pinned host generation" {
