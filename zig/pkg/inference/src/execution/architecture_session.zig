@@ -7302,6 +7302,18 @@ pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
 
 /// Development off arm (`gpt rerank --eager`): later forwards of this
 /// session run eagerly instead of through plans. Not reachable from serving.
+/// Dev arm: several-row Q8_0 projections of a CUDA session keep the F16
+/// tensor-core kernel instead of the int8 activation tiles.
+pub fn setCudaQ8ActivationTiles(session: Session, enabled: bool) void {
+    if (comptime !build_options.enable_cuda) return;
+    if (session.vtable != &arch_vtable) return;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    switch (self.backend_type) {
+        .cuda => self.backend_data.cuda.compute.q8_i8_tiles = enabled,
+        else => {},
+    }
+}
+
 pub fn disableSessionPlans(session: Session) void {
     if (session.vtable != &arch_vtable) return;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));

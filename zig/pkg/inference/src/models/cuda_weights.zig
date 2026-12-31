@@ -1048,6 +1048,10 @@ pub fn prepareWithOptions(
     else
         false;
     if (cuda_compute.qualified_decide_q8) cuda_compute.runtime_policy.workspace_bytes = gliner_specialty.cuda_matmul_workspace_bytes;
+    // A Qwen3 generative reranker only prefills: its Q8_0 layer projections
+    // keep the tensor-core layout alone (one weight copy).
+    cuda_compute.q8_packed_projections = cuda_profile == .causal_transformer and source_task == .classifier and
+        model_manifest.isQwen3TextReranker();
     cuda_compute.qualified_span_fp32 = model_manifest.gliner_specialty_profile != null;
     if (model_manifest.gliner_specialty_profile) |profile| {
         // Model admission reserves this exact shared sequential GEMM bound.

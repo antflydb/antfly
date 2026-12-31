@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! `gpt rerank --model <dir> --input <file.json> [--batch B] [--repeat N]
-//! [--vary] [--eager] [--backend native|metal|cuda]`: one query against N documents through the
+//! [--vary] [--eager] [--q8-tc] [--backend native|metal|cuda]`: one query against N documents through the
 //! reranking pipeline a served Qwen3 generative reranker uses (pointwise
 //! yes/no scoring, `--batch` pairs per forward, 8 like the server).
 //!
@@ -54,6 +54,7 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     var vary = false;
     var eager = false;
     var compare = false;
+    var q8_tc = false;
     var rest: std.ArrayListUnmanaged([]const u8) = .empty;
     defer rest.deinit(allocator);
     var i: usize = 0;
@@ -65,6 +66,8 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
             eager = true;
         } else if (std.mem.eql(u8, arg, "--compare")) {
             compare = true;
+        } else if (std.mem.eql(u8, arg, "--q8-tc")) {
+            q8_tc = true;
         } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "--batch")) {
             i += 1;
             if (i >= args.rest.len) return error.MissingArgument;
@@ -89,6 +92,7 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         return error.InvalidArguments;
     }
     std.debug.print("load_ms={d:.1}\n", .{@as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms});
+    if (q8_tc) session_factory.setCudaQ8ActivationTiles(model.session, false);
 
     // `--compare` times every input planned, then every input eagerly, in
     // this one process; plans cannot be turned back on once off.
