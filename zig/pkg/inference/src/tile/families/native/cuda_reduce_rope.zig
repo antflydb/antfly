@@ -130,6 +130,50 @@ pub const bf16_source =
     \\
 ;
 
+/// Packed Q/K/V rows split with the two-axis vision rotation of
+/// `antfly_qwen3vl_vision_rope_f32` (the same expressions, so Q's bits equal
+/// a split then that rope) while K and V are rounded to F16 with
+/// `__float2half_rn` for attention over F16 keys and values. Positions are
+/// axis-major `[2][rows]`; one thread per output column of a row.
+pub const split_rotary_qkv_source =
+    \\// native-program:entry antfly_split_rotary_qkv_f16kv_f32
+    \\extern "C" __global__ void antfly_split_rotary_qkv_f16kv_f32(ANTFLY_CUDA_SPLIT_ROTARY_QKV_F16KV_PARAMS) {
+    \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    unsigned int total = rows * hidden;
+    \\    if (idx >= total) return;
+    \\
+    \\    unsigned int row = idx / hidden;
+    \\    unsigned int column = idx - row * hidden;
+    \\    unsigned int head = column / head_dim;
+    \\    unsigned int d = column - head * head_dim;
+    \\    unsigned int rotary_pairs = head_dim / 2u;
+    \\    unsigned int pairs_per_axis = rotary_pairs / 2u;
+    \\    unsigned int pair = d < rotary_pairs ? d : d - rotary_pairs;
+    \\    unsigned int axis = pair < pairs_per_axis ? 0u : 1u;
+    \\    unsigned int local_pair = pair % pairs_per_axis;
+    \\    unsigned int position = positions[axis * rows + row];
+    \\    float exponent = (2.0f * (float)local_pair) / (float)(head_dim / 2u);
+    \\    float frequency = 1.0f / powf(theta, exponent);
+    \\    float angle = (float)position * frequency;
+    \\    unsigned int base = row * 3u * hidden + head * head_dim;
+    \\    q[idx] = antfly_qwen3vl_rotate(input, base, pair, rotary_pairs, d, angle);
+    \\    k[idx] = __half_as_ushort(__float2half_rn(antfly_qwen3vl_rotate(input, base + hidden, pair, rotary_pairs, d, angle)));
+    \\    v[idx] = __half_as_ushort(__float2half_rn(input[base + 2u * hidden + d]));
+    \\}
+    \\
+;
+
+/// F16 to F32, exact (every F16 value is an F32 value).
+pub const widen_f16_source =
+    \\// native-program:entry antfly_widen_f16_f32
+    \\extern "C" __global__ void antfly_widen_f16_f32(ANTFLY_CUDA_WIDEN_F16_F32_PARAMS) {
+    \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    if (idx >= count) return;
+    \\    dst[idx] = __half2float(__ushort_as_half(input[idx]));
+    \\}
+    \\
+;
+
 test "static source rotary export has one parseable native entry after original programs" {
     const std = @import("std");
     const programs = comptime @import("../../native_sources.zig").sources(bf16_source, .cuda);

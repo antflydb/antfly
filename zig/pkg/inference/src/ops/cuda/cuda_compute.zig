@@ -31239,28 +31239,6 @@ fn sdpaUnmaskedVideoBatch(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, se
     return sdpaUnmaskedAttention(ctx, q, k, v, batch, seq, heads, dim, true, true);
 }
 
-/// Long token-major unmasked F32 attention through the F16 key/value tiles
-/// (`attention_unmasked.tilesLongF16Kv`): K and V are rounded to F16 once
-/// into operation scratch (`__float2half_rn`, the rounding the F32 tiles
-/// apply to every staged tile) and the tiles copy them with `cp.async`. The
-/// output bits are the F32 long tiles'. False when the shape is shorter or
-/// no kernel serves it.
-fn launchLongTilesF16Kv(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !bool {
-    const attention_unmasked = @import("../../tile/attention_unmasked.zig");
-    if (seq_len < attention_unmasked.tile_long_min_keys or self.ctx.info.compute_major < 8) return false;
-    if (std.mem.indexOfScalar(u32, &attention_unmasked.tile_long_f16kv_widths, std.math.cast(u32, head_dim) orelse return false) == null) return false;
-    if (self.kernels.attention_tiles_long_f16kv_d64_token_major == null or self.kernels.f32_to_f16 == null) return false;
-    const count = try checkedMul(try checkedMul(batch, seq_len), try checkedMul(num_heads, head_dim));
-    if (count > std.math.maxInt(u32)) return false;
-    var scratch = try allocOperationScratch(self, try checkedMul(count, 4));
-    defer releaseDeviceBuffer(self, &scratch);
-    const k16 = try scratch.borrowRange(0, count * 2);
-    const v16 = try scratch.borrowRange(count * 2, count * 2);
-    try self.kernels.launchF32ToF16(&self.ctx, k16, k, count);
-    try self.kernels.launchF32ToF16(&self.ctx, v16, v, count);
-    return self.kernels.launchAttentionTilesLongF16Kv(&self.ctx, dst, q, k16, v16, .{}, batch, seq_len, num_heads, head_dim, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))));
-}
-
 fn sdpaUnmaskedVisionTensorCore(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     // This public entry is an unmasked BSHD adapter shared across models.
@@ -31272,6 +31250,33 @@ fn sdpaUnmaskedVisionTensorCore(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, b
         return sdpaUnmaskedF32(ctx, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim);
     }
     self.stats.launch_qwen3vl_vision_attention += 1;
+    // F16 keys and values from `splitRotaryQkvF16Kv` go straight to the F16
+    // key/value long tiles; a shape those decline (pages packed shorter
+    // than 2,048 keys) widens them and takes the F32 routes below.
+    if (tensorFromCt(k_ct).dtype == .f16 or tensorFromCt(v_ct).dtype == .f16) {
+        const q_half = tensorFromCt(q_ct);
+        const k_half = tensorFromCt(k_ct);
+        const v_half = tensorFromCt(v_ct);
+        try ensureF32(q_half);
+        if (k_half.dtype != .f16 or v_half.dtype != .f16 or k_half.quant_type != null or v_half.quant_type != null) return error.UnsupportedTensorType;
+        const half_count = try checkedMul(try checkedMul(batch, seq_len), try checkedMul(num_heads, head_dim));
+        try ensureCount(q_half, half_count);
+        if (k_half.elem_count != half_count or v_half.elem_count != half_count) return error.InvalidShape;
+        {
+            var output = try OwnedF32Output.alloc(self, q_half.shape, half_count);
+            defer output.deinit();
+            if (try self.kernels.launchAttentionTilesLongF16Kv(&self.ctx, output.buffer, q_half.buffer, k_half.buffer, v_half.buffer, .{}, batch, seq_len, num_heads, head_dim, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))))) {
+                self.stats.attention_tiles_f16_launches += 1;
+                self.stats.launch_attention += 1;
+                return output.intoTensor();
+            }
+        }
+        const k_wide = try widenF16Tensor(self, k_half);
+        defer freeTensor(self, k_wide);
+        const v_wide = try widenF16Tensor(self, v_half);
+        defer freeTensor(self, v_wide);
+        return sdpaUnmaskedVisionTensorCore(ctx, q_ct, k_wide, v_wide, batch, seq_len, num_heads, head_dim);
+    }
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_QWEN3VL_VISION_ATTENTION_TC_BF16", true)) {
         return sdpaLaunch(ctx, q_ct, k_ct, v_ct, null, null, batch, seq_len, num_heads, head_dim);
     }
@@ -31307,11 +31312,6 @@ fn sdpaUnmaskedVisionTensorCore(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, b
     {
         var output = try OwnedF32Output.alloc(self, q_tensor.shape, count);
         defer output.deinit();
-        if (try launchLongTilesF16Kv(self, output.buffer, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, batch, seq_len, num_heads, head_dim)) {
-            self.stats.attention_tiles_f16_launches += 1;
-            self.stats.launch_attention += 3;
-            return output.intoTensor();
-        }
         if (try self.kernels.launchAttentionTilesF16(&self.ctx, output.buffer, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, .{}, batch, seq_len, num_heads, head_dim, false, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))))) {
             self.stats.attention_tiles_f16_launches += 1;
             self.stats.launch_attention += 1;
@@ -33960,6 +33960,59 @@ fn visionRope(
     return output.intoTensor();
 }
 
+/// `ComputeBackend.splitRotaryQkv` for the long vision attention: packed
+/// Q/K/V rows to the rotated F32 Q plane and F16 K and V planes in one pass
+/// (`launchSplitRotaryQkvF16Kv`), which `sdpaUnmaskedVisionTensorCore`
+/// hands to the F16 key/value long tiles. The bits equal `splitLastDim3`,
+/// `visionRope` on Q and K, then K and V rounded to F16, and the F32 K and
+/// V planes are never made. Shorter sequences and other widths decline
+/// (the caller splits and rotates in F32).
+fn splitRotaryQkvF16Kv(ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?ops.SplitLastDim3Result {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const attention_unmasked = @import("../../tile/attention_unmasked.zig");
+    if (rows < attention_unmasked.tile_long_min_keys or self.ctx.info.compute_major < 8) return null;
+    if (std.mem.indexOfScalar(u32, &attention_unmasked.tile_long_f16kv_widths, std.math.cast(u32, head_dim) orelse return null) == null) return null;
+    if (self.kernels.split_rotary_qkv_f16kv_f32 == null or self.kernels.widen_f16_f32 == null or self.kernels.attention_tiles_long_f16kv_d64_token_major == null) return null;
+    if (hidden == 0 or hidden % head_dim != 0 or !(theta > 0)) return null;
+    const input_tensor = tensorFromCt(input);
+    if (input_tensor.dtype != .f32 or input_tensor.quant_type != null) return null;
+    if (positions.len != try checkedMul(2, rows)) return error.InvalidShape;
+    const count = try checkedMul(rows, hidden);
+    try ensureCount(input_tensor, try checkedMul(count, 3));
+    const positions_device = (try cachedLightOnMropePositions(self, positions)) orelse try uploadTempU32(self, positions);
+    var q = try OwnedF32Output.alloc2(self, rows, hidden, count);
+    defer q.deinit();
+    var k = try allocDeviceBuffer(self, try checkedMul(count, 2));
+    var k_owned = true;
+    errdefer if (k_owned) discardUnpublishedDeviceBuffer(self, &k);
+    var v = try allocDeviceBuffer(self, try checkedMul(count, 2));
+    var v_owned = true;
+    errdefer if (v_owned) discardUnpublishedDeviceBuffer(self, &v);
+    try self.kernels.launchSplitRotaryQkvF16Kv(&self.ctx, q.buffer, k, v, input_tensor.buffer, positions_device, rows, hidden, head_dim, theta);
+    self.stats.launch_rope += 1;
+    self.stats.launch_qwen3vl_vision_rope += 1;
+    const k_shape = try allocShape2(self.allocator, rows, hidden);
+    errdefer self.allocator.free(k_shape);
+    const k_ct = try createTensorWithDType(self, k, k_shape, count, .f16);
+    k_owned = false;
+    errdefer freeTensor(self, k_ct);
+    const v_shape = try allocShape2(self.allocator, rows, hidden);
+    errdefer self.allocator.free(v_shape);
+    const v_ct = try createTensorWithDType(self, v, v_shape, count, .f16);
+    v_owned = false;
+    errdefer freeTensor(self, v_ct);
+    return .{ .first = q.intoTensor(), .second = k_ct, .third = v_ct };
+}
+
+/// A copy of an F16 tensor widened to F32 (exact).
+fn widenF16Tensor(self: *CudaCompute, tensor: *const CudaTensor) !CT {
+    var output = try OwnedF32Output.alloc(self, tensor.shape, tensor.elem_count);
+    defer output.deinit();
+    try self.kernels.launchWidenF16F32(&self.ctx, output.buffer, tensor.buffer, tensor.elem_count);
+    self.stats.launch_other += 1;
+    return output.intoTensor();
+}
+
 fn rmsNormHeadsRope(ctx: *anyopaque, input: CT, weight: CT, rows: usize, total_dim: usize, head_dim: usize, rope_dim: usize, eps: f32, theta: f32, freq_scale: f32, position_offset: usize, seq_len: usize, consecutive_pairs: bool, scale: f32) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input_tensor = tensorFromCt(input);
@@ -35688,6 +35741,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .mrope = &mrope,
     .visionNormRope = &gemma4VisionNormRope,
     .visionRope = &visionRope,
+    .splitRotaryQkv = &splitRotaryQkvF16Kv,
     .ropeScaled = &ropeScaled,
     .ropePerItem = &ropePerItem,
     .runAttentionResidual = &runAttentionResidualOp,

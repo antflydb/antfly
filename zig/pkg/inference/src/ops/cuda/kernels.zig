@@ -2260,6 +2260,8 @@ pub const KernelModule = struct {
     qwen3vl_mrope_f32: driver_mod.CUfunction = null,
     rotary_axis_bf16_values_f32: driver_mod.CUfunction = null,
     qwen3vl_vision_rope_f32: driver_mod.CUfunction = null,
+    split_rotary_qkv_f16kv_f32: driver_mod.CUfunction = null,
+    widen_f16_f32: driver_mod.CUfunction = null,
     rope_decode_scalars_f32: driver_mod.CUfunction = null,
     decode_scalars_advance: driver_mod.CUfunction = null,
     rope_scaled_f32: driver_mod.CUfunction = null,
@@ -9144,6 +9146,37 @@ pub const KernelModule = struct {
 
         var arguments: launch_abi.ArgumentsFor("ROTARY_AXIS_BF16_VALUES_F32") = .{ .dst = dst.ptr, .input = input.ptr, .positions = positions.ptr, .total_chunks = try toU32(total_chunks), .token_count = try toU32(token_count), .chunks_per_token = try toU32(chunks_per_token), .head_dim = try toU32(head_dim), .theta = theta, .freq_scale = freq_scale, .section_height = sections[1], .section_width = sections[2] };
         var params = launch_abi.fieldsFor("ROTARY_AXIS_BF16_VALUES_F32", &arguments);
+        try launch1d(function, ctx, count, &params);
+    }
+
+    /// Packed `[rows, 3 * hidden]` Q/K/V rows to rotated F32 Q and F16 K and
+    /// V (`antfly_split_rotary_qkv_f16kv_f32`): Q's bits are
+    /// `launchQwen3VlVisionRopeF32` of the split Q plane, K and V those of
+    /// the rotated K and the V plane rounded with `__float2half_rn`.
+    pub fn launchSplitRotaryQkvF16Kv(self: *KernelModule, ctx: *context_mod.CudaContext, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, positions: buffer_mod.DeviceBuffer, rows: usize, hidden: usize, head_dim: usize, theta: f32) driver_mod.Error!void {
+        const function = self.split_rotary_qkv_f16kv_f32 orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or head_dim == 0 or head_dim % 4 != 0 or hidden % head_dim != 0 or !(theta > 0)) return error.InvalidCudaState;
+        const count = try checkedTensorElements(rows, hidden);
+        const packed_count = try checkedTensorElements(count, 3);
+        _ = try toU32(packed_count);
+        try checkBytes(q, count);
+        try checkRawBytes(k, count * 2);
+        try checkRawBytes(v, count * 2);
+        try checkBytes(input, packed_count);
+        try checkRawBytes(positions, try checkedTensorElements(try checkedTensorElements(2, rows), @sizeOf(u32)));
+        var arguments: launch_abi.ArgumentsFor("SPLIT_ROTARY_QKV_F16KV") = .{ .q = q.ptr, .k = k.ptr, .v = v.ptr, .input = input.ptr, .positions = positions.ptr, .rows = try toU32(rows), .hidden = try toU32(hidden), .head_dim = try toU32(head_dim), .theta = theta };
+        var params = launch_abi.fieldsFor("SPLIT_ROTARY_QKV_F16KV", &arguments);
+        try launch1d(function, ctx, count, &params);
+    }
+
+    /// Exact F16 to F32 (`antfly_widen_f16_f32`).
+    pub fn launchWidenF16F32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, count: usize) driver_mod.Error!void {
+        const function = self.widen_f16_f32 orelse return error.CudaKernelUnavailable;
+        try checkBytes(dst, count);
+        try checkRawBytes(input, try checkedTensorElements(count, 2));
+        if (count == 0) return;
+        var arguments: launch_abi.ArgumentsFor("WIDEN_F16_F32") = .{ .dst = dst.ptr, .input = input.ptr, .count = try toU32(count) };
+        var params = launch_abi.fieldsFor("WIDEN_F16_F32", &arguments);
         try launch1d(function, ctx, count, &params);
     }
 

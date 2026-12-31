@@ -337,6 +337,85 @@ test "attention F16 key/value long tiles match the F32 long tiles bit for bit" {
     }
 }
 
+// The fused vision split (`splitRotaryQkv` on CUDA): rotated F32 Q equal to
+// `splitLastDim3` then `visionRope`, K and V equal to the rotated K and the
+// V plane rounded to F16; then attention over those planes equals the F32
+// long tiles over the F32 planes, bit for bit.
+test "CUDA fused vision split gives the split, rope and F16 rounding bits and the same attention" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const tensorFromCt = @import("cuda_compute.zig").tensorFromCt;
+    const grid_x: usize = 64;
+    const rows: usize = grid_x * 33; // 2,112 patches
+    const heads: usize = 3;
+    const dim: usize = 64;
+    const hidden = heads * dim;
+    const host = try a.alloc(f32, rows * 3 * hidden);
+    defer a.free(host);
+    fill(host, 401, .uniform, 0, 3 * hidden);
+    const positions = try a.alloc(u32, 2 * rows);
+    defer a.free(positions);
+    for (0..rows) |r| {
+        positions[r] = @intCast(r / grid_x);
+        positions[rows + r] = @intCast(r % grid_x);
+    }
+    const qkv = try cb.fromFloat32Shape(host, &.{ @intCast(rows), @intCast(3 * hidden) });
+    defer cb.free(qkv);
+    const fused = (try cb.splitRotaryQkv(qkv, rows, hidden, dim, 10000, positions)) orelse return error.TestUnexpectedResult;
+    defer cb.free(fused.first);
+    defer cb.free(fused.second);
+    defer cb.free(fused.third);
+    try std.testing.expectEqual(@import("../../backends/tensor.zig").DType.f16, tensorFromCt(fused.second).dtype);
+    const split = try cb.splitLastDim3(a, qkv, rows, hidden);
+    defer cb.free(split.first);
+    defer cb.free(split.second);
+    defer cb.free(split.third);
+    const q = (try cb.visionRope(split.first, rows, dim, 10000, positions)).?;
+    defer cb.free(q);
+    const k = (try cb.visionRope(split.second, rows, dim, 10000, positions)).?;
+    defer cb.free(k);
+    const count = rows * hidden;
+    var k16 = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, count * 2);
+    defer k16.free(&compute.ctx);
+    var v16 = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, count * 2);
+    defer v16.free(&compute.ctx);
+    try compute.kernels.launchF32ToF16(&compute.ctx, k16, tensorFromCt(k).buffer, count);
+    try compute.kernels.launchF32ToF16(&compute.ctx, v16, tensorFromCt(split.third).buffer, count);
+    try compute.ctx.synchronize();
+    const want_q = try cb.downloadFloat32(q, a, count);
+    defer a.free(want_q);
+    const got_q = try cb.downloadFloat32(fused.first, a, count);
+    defer a.free(got_q);
+    try std.testing.expectEqual(@as(usize, 0), compareBits(want_q, got_q).count);
+    const halves = try a.alloc(u16, 4 * count);
+    defer a.free(halves);
+    try k16.copyToHost(&compute.ctx, std.mem.sliceAsBytes(halves[0..count]));
+    try tensorFromCt(fused.second).buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(halves[count .. 2 * count]));
+    try v16.copyToHost(&compute.ctx, std.mem.sliceAsBytes(halves[2 * count .. 3 * count]));
+    try tensorFromCt(fused.third).buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(halves[3 * count ..]));
+    try std.testing.expectEqualSlices(u16, halves[0..count], halves[count .. 2 * count]);
+    try std.testing.expectEqualSlices(u16, halves[2 * count .. 3 * count], halves[3 * count ..]);
+    // Attention: F16 planes against the F32 planes (the F32 long tiles).
+    const want = try cb.scaledDotProductAttentionQwen3VlVision(q, k, split.third, 1, rows, heads, dim);
+    defer cb.free(want);
+    const got = try cb.scaledDotProductAttentionQwen3VlVision(fused.first, fused.second, fused.third, 1, rows, heads, dim);
+    defer cb.free(got);
+    const want_out = try cb.downloadFloat32(want, a, count);
+    defer a.free(want_out);
+    const got_out = try cb.downloadFloat32(got, a, count);
+    defer a.free(got_out);
+    const mismatch = compareBits(want_out, got_out);
+    std.debug.print("fused vision split: attention {d} differing bits of {d}\n", .{ mismatch.count, count });
+    try std.testing.expectEqual(@as(usize, 0), mismatch.count);
+    // Packed pages shorter than the long tiles widen K and V and still serve.
+    const short = try cb.scaledDotProductAttentionQwen3VlVision(fused.first, fused.second, fused.third, 3, rows / 3, heads, dim);
+    defer cb.free(short);
+}
+
 fn toBf16(x: f32) u16 {
     const bits: u32 = @bitCast(x);
     return @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);

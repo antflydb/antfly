@@ -22765,6 +22765,38 @@ extern "C" __global__ void antfly_rotary_axis_bf16_values_f32(ANTFLY_CUDA_ROTARY
     antfly_rotary_indexed<antfly_rotary_products::bf16_source>(dst,input,positions,total_chunks,token_count,chunks_per_token,head_dim,theta,freq_scale,section_height,section_width);
 }
 // tile-codegen:end reduce.rotary.axis.bf16_values_f32 family
+// tile-codegen:begin reduce.rotary.split_qkv_f16kv family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_split_rotary_qkv_f16kv_f32(ANTFLY_CUDA_SPLIT_ROTARY_QKV_F16KV_PARAMS) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = rows * hidden;
+    if (idx >= total) return;
+
+    unsigned int row = idx / hidden;
+    unsigned int column = idx - row * hidden;
+    unsigned int head = column / head_dim;
+    unsigned int d = column - head * head_dim;
+    unsigned int rotary_pairs = head_dim / 2u;
+    unsigned int pairs_per_axis = rotary_pairs / 2u;
+    unsigned int pair = d < rotary_pairs ? d : d - rotary_pairs;
+    unsigned int axis = pair < pairs_per_axis ? 0u : 1u;
+    unsigned int local_pair = pair % pairs_per_axis;
+    unsigned int position = positions[axis * rows + row];
+    float exponent = (2.0f * (float)local_pair) / (float)(head_dim / 2u);
+    float frequency = 1.0f / powf(theta, exponent);
+    float angle = (float)position * frequency;
+    unsigned int base = row * 3u * hidden + head * head_dim;
+    q[idx] = antfly_qwen3vl_rotate(input, base, pair, rotary_pairs, d, angle);
+    k[idx] = __half_as_ushort(__float2half_rn(antfly_qwen3vl_rotate(input, base + hidden, pair, rotary_pairs, d, angle)));
+    v[idx] = __half_as_ushort(__float2half_rn(input[base + 2u * hidden + d]));
+}
+// tile-codegen:end reduce.rotary.split_qkv_f16kv family
+// tile-codegen:begin tensor.layout.widen_f16_f32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_widen_f16_f32(ANTFLY_CUDA_WIDEN_F16_F32_PARAMS) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    dst[idx] = __half2float(__ushort_as_half(input[idx]));
+}
+// tile-codegen:end tensor.layout.widen_f16_f32 family
 
 // tile-codegen:begin attention.prefix.bf16.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/score_softmax_bf16_program.cuh"
