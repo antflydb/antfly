@@ -12379,8 +12379,8 @@ pub const EncoderOperations = struct {
 /// use the existing F32-output linear dispatch, not the backbone's BF16 GEMM.
 /// The packed Q/K/V and gate/up projections of one EmbeddingGemma 2 layer
 /// by kind, for forwards that cannot pass weight names (a plan): the
-/// same packed weights and GEMM as `linearPackedNamed`. Null for single
-/// projections and when packing is off.
+/// same packed weights and GEMM as `linearPackedNamed`, whatever the
+/// resident encoder's packing policy. Null for single projections.
 fn embeddingModelLinearOp(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingModelProjection, input: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .embedding_gemma2) return null;
@@ -12401,12 +12401,17 @@ fn embeddingModelLinearOp(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingMode
         total += widths[i];
     }
     if (total != out_dim) return error.InvalidTensorShape;
-    return embeddingGemma2PackedNamed(ctx, input, names[0..suffixes.len], widths[0..suffixes.len], rows, in_dim);
+    return packedNamedProjection(self, input, names[0..suffixes.len], widths[0..suffixes.len], rows, in_dim);
 }
 
 fn embeddingGemma2PackedNamed(ctx: *anyopaque, input: CT, names: []const []const u8, widths: []const usize, rows: usize, in_dim: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2.policy.packed_projections) return null;
+    return packedNamedProjection(self, input, names, widths, rows, in_dim);
+}
+
+fn packedNamedProjection(self: *CudaCompute, input: CT, names: []const []const u8, widths: []const usize, rows: usize, in_dim: usize) anyerror!?CT {
+    const ctx: *anyopaque = self;
     if (names.len < 2 or names.len > 3 or names.len != widths.len or in_dim == 0) return error.InvalidTensorShape;
     var width: usize = 0;
     for (widths) |value| width = try checkedAdd(width, value);
@@ -30106,7 +30111,7 @@ fn embeddingWorkspaceNorm(ctx: *anyopaque, layer: usize, kind: ops.EmbeddingMode
 /// and the product at four bytes and converts the product again.
 fn embeddingStreamedFFN(ctx: *anyopaque, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2.policy.packed_projections) return null;
+    if (self.capability_profile != .embedding_gemma2) return null;
     if (rows < 2 or hidden == 0 or intermediate == 0) return null;
     const blas = if (self.cublaslt) |*value| value else return null;
     const input_tensor = tensorFromCt(input);
