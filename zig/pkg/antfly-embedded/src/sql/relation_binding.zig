@@ -169,6 +169,10 @@ pub const Node = struct {
     /// Predicates, joins and ordering can reveal protected values through
     /// membership or sequence even when every projected field is public.
     private_rows: u64 = 0,
+    /// A compiler-owned selection has already established the final row
+    /// sequence. Producers attached for its projection must stream it in
+    /// order. An ordinary derived table starts a new ordering domain.
+    selection_order: bool = false,
     replay_policy: ReplayPolicy = .captured,
     security_barrier: bool = false,
     row_filter: ?catalog.ViewRowFilter = null,
@@ -1079,7 +1083,19 @@ const Builder = struct {
                 break :blk mask;
             },
         };
-        result.* = .{ .columns = columns, .private_rows = inherited | row_inputs, .operation = operation, .replay_policy = replayPolicy(operation) };
+        const selection_order = switch (operation) {
+            .query => |query| query.preserve_scope and query.statement.order_by.len != 0,
+            .apply => |apply| apply.left.selection_order,
+            .join => |join| join.left.selection_order,
+            else => false,
+        };
+        result.* = .{
+            .columns = columns,
+            .private_rows = inherited | row_inputs,
+            .selection_order = selection_order,
+            .operation = operation,
+            .replay_policy = replayPolicy(operation),
+        };
         // Nested query executors receive a virtual table. Keep the already
         // resolved input contract on that frame instead of rediscovering
         // private fields by looking at its generated column names.
@@ -3872,7 +3888,7 @@ pub const JoinPlanning = struct {
         if (source.operation != .join or source.restrictsPushdown()) return source;
         const join = source.operation.join;
         if (join.kind != .left and join.kind != .right and join.kind != .full) return source;
-        if (join.correlation or join.membership != null or join.output_order != null or
+        if (source.selection_order or join.correlation or join.membership != null or join.output_order != null or
             source.columns.len != join.left.columns.len + join.right.columns.len) return source;
         const program = predicate orelse return source;
         if (!purePredicate(program)) return source;
@@ -3928,7 +3944,7 @@ pub const JoinPlanning = struct {
     fn collect(self: *JoinPlanning, node: *const Node) bool {
         if (node.operation == .join) {
             const join = node.operation.join;
-            if (join.kind != .inner or join.correlation or join.membership != null or join.output_order != null or join.left_keys.len == 0 or join.left_keys.len != join.right_keys.len) return false;
+            if (join.kind != .inner or join.left.selection_order or join.correlation or join.membership != null or join.output_order != null or join.left_keys.len == 0 or join.left_keys.len != join.right_keys.len) return false;
             const condition = join.condition orelse return false;
             if ((equalities(condition) orelse return false) != join.left_keys.len) return false;
             if (!self.collect(join.left) or !self.collect(join.right)) return false;

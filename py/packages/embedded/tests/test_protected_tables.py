@@ -1426,6 +1426,67 @@ def test_document_decryption_redacts_independently_protected_siblings(require_na
                     assert table.get_versioned(token, "row", decrypt=True) == (wanted, version)
 
 
+def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
+    """An ordered selection remains ordered through late, private projections."""
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor = (digit * 32 for digit in "123")
+    grants = json.dumps({"field": "notes", "read_role": reader, "write_role": writer, "decrypt_role": decryptor})
+    with af.open(tmp_path / "source", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.sql(
+            "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        write = _proof(secret, policy, [writer], "write", relational=True)
+        for key, visits, notes in (("a", 2, b"xx"), ("b", 3, b"xx"), ("c", 2, b"xxx"), ("d", 1, b"zz")):
+            table.put(write, key, {"visits": visits}, private_bytes=notes)
+
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        projection = "SELECT a._id, (SELECT count(*) FROM reports b WHERE a.notes=b.notes) AS n FROM reports a "
+        ordered = [["a", "2"], ["b", "2"], ["c", "1"], ["d", "1"]]
+        cases = [
+            (projection + "ORDER BY a._id", ordered),
+            (projection + "ORDER BY a._id DESC", ordered[::-1]),
+            (projection + "ORDER BY 1 DESC LIMIT 2 OFFSET 1", ordered[::-1][1:3]),
+            (projection + "ORDER BY n, a._id", ordered[2:] + ordered[:2]),
+            ("WITH d AS (SELECT DISTINCT notes FROM reports) SELECT count(*) FROM d", [["3"]]),
+            (
+                "SELECT a._id FROM reports a WHERE a.notes IN (SELECT notes FROM reports WHERE visits=2 "
+                "EXCEPT SELECT notes FROM reports WHERE visits=3) ORDER BY a._id",
+                [["c"]],
+            ),
+            (
+                "SELECT _id FROM reports WHERE EXISTS "
+                "(SELECT 1 FROM reports GROUP BY notes HAVING count(*) > 2) ORDER BY _id",
+                [],
+            ),
+        ]
+        for sql, expected in cases:
+            assert table.select(read, sql, decrypt=True)["rows"] == expected, sql
+
+        # Even a no-match or cardinality-only plan needs its private inputs.
+        db.set_protected_table_revisions(8, 4)
+        public = _proof(secret, policy, [reader], "read", relational=True, auth_revision=8)
+        assert table.select(public, "SELECT count(*) FROM reports")["rows"] == [["4"]]
+        for sql, _ in cases:
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(read, sql, decrypt=True)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(public, sql)
+
+
 def test_protected_sql_sparse_and_public_ranking_across_native_batches(require_native, tmp_path):
     """Compare the embedded physical plans with a statement-independent reference."""
     from test_file_encryption import write_ring

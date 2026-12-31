@@ -119,6 +119,7 @@ if [[ "$stage" == release ]]; then
         "managed read resource requirements follow nested producers and reset at every bind"
         "SQL relation access narrows a nullable managed leaf from a preserved mixed join"
         "SQL managed hash join skips decryption on public misses without exporting build keys"
+        "SQL managed hash join preserves selected row order across private scalar projections"
         "SQL managed hash join weighs physical bounds, private frames and authenticated spill"
         "SQL managed hash join explains structural cost without private field names or policy material"
         "SQL managed direct candidates require a common public filter on every global aggregate"

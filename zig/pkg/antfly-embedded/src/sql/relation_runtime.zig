@@ -1838,13 +1838,25 @@ fn Engine(comptime Context: type) type {
                         // for direct streaming concatenation; ordinary recursive
                         // joins still probe the delta and build invariant data.
                         const outer_attachment = (join.kind == .inner or join.kind == .cross) and join.membership == null and join.condition == null and join.left_keys.len == 0 and join.right_keys.len == 0 and (join.left.operation == .outer_ref or join.right.operation == .outer_ref);
-                        if (engine.allow_runtime_filters and !outer_attachment and recursive_id == null and !apply_mode and !join.correlation and join.membership == null and binding.JoinPlanning.hasPairedHashKey(join)) {
+                        if (engine.allow_runtime_filters and !join.left.selection_order and !outer_attachment and recursive_id == null and !apply_mode and !join.correlation and join.membership == null and binding.JoinPlanning.hasPairedHashKey(join)) {
                             if (engine.context.backend.distributed_join) |remote| {
                                 self.remote_join = try remote.open(remote.ptr, alloc, node, engine.context.binding.relation.?.scans, engine.cursors, engine.context.parameters, engine.context.backend.distributed_context);
                                 if (self.remote_join != null) return self;
                             }
                         }
-                        self.flipped_join = if (outer_attachment) join.left.operation == .outer_ref else if (join.membership != null) false else if (apply_mode and outerMask(node) != 0) outerMask(join.left) == 0 and outerMask(join.right) != 0 else if (recursive_id) |id| !dependsOn(join.left, id) and dependsOn(join.right, id) else try engine.preferLeftBuild(join);
+                        // A staged ORDER BY (possibly with LIMIT/OFFSET) is
+                        // final. Hash build costs, correlation and recursion
+                        // cannot move that sequence onto the build side.
+                        self.flipped_join = if (join.left.selection_order or join.membership != null)
+                            false
+                        else if (outer_attachment)
+                            join.left.operation == .outer_ref
+                        else if (apply_mode and outerMask(node) != 0)
+                            outerMask(join.left) == 0 and outerMask(join.right) != 0
+                        else if (recursive_id) |id|
+                            !dependsOn(join.left, id) and dependsOn(join.right, id)
+                        else
+                            try engine.preferLeftBuild(join);
                         self.left = try createContext(engine, if (self.flipped_join) join.right else join.left, recursive_id, apply_mode);
                         self.right = try createContext(engine, if (self.flipped_join) join.left else join.right, recursive_id, apply_mode);
                     },
@@ -3510,7 +3522,9 @@ fn Engine(comptime Context: type) type {
                         // split the bounded workspace across multiple workers.
                         // Partitioning a residual-only comparison cannot reduce
                         // the build and would also spool the streaming probe.
-                        if (paired and !protected and !shared and self.engine.context.spill != null) {
+                        // Partitioning also destroys probe order. The normal
+                        // hash spill keeps the left stream in selection order.
+                        if (paired and !protected and !shared and !join.left.selection_order and self.engine.context.spill != null) {
                             if (self.partition_join) |owner| {
                                 try owner.addBatch(true, batch, keys_, 0);
                             } else {
@@ -5323,6 +5337,36 @@ test "SQL managed transparent aliases retain private build costs and stop at vie
     try std.testing.expect(binding.scanColumn(&guarded, 1) == null);
     try std.testing.expect(owner.engine.publicLineage(&guarded, 1) == null);
     try std.testing.expect(owner.engine.columnStatistics(&guarded, 1) == null);
+}
+
+test "SQL managed hash join preserves selected row order across private scalar projections" {
+    const a = std.testing.allocator;
+    // The inner inputs look much wider than the selected left side.
+    // Choosing the smaller build would group the already sorted outer
+    // stream by the inner keys, including across projection attachments.
+    for ([_]u32{ 1, 4 }) |page| {
+        var fixture: MixedJoinFixture = .{};
+        fixture.inputs[0].upper = 4;
+        fixture.inputs[1].estimate = 512;
+        fixture.inputs[2].estimate = 512;
+        const sql =
+            \\SELECT x.v, (SELECT COUNT(*) FROM reports a WHERE a.k=x.k),
+            \\       (SELECT COUNT(*) FROM reports b WHERE b.k=x.k)
+            \\FROM reports x ORDER BY x.v DESC LIMIT 3 OFFSET 1
+        ;
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = page });
+        defer result.deinit();
+        const expected = [_][2][]const u8{ .{ "2", "0" }, .{ "1", "2" }, .{ "0", "2" } };
+        try std.testing.expectEqual(expected.len, result.output.rows.len);
+        for (result.output.rows, expected) |row, pair| {
+            try std.testing.expectEqual(3, row.len);
+            try std.testing.expectEqualStrings(pair[0], row[0].string);
+            try std.testing.expectEqualStrings(pair[1], row[1].string);
+            try std.testing.expectEqualStrings(pair[1], row[2].string);
+        }
+    }
 }
 
 test "SQL managed nested build costs distinguish physical bounds from residual estimates" {

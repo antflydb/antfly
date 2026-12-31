@@ -22,7 +22,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-69 engine regressions. They include separate 4,096-range proof recovery
+70 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
@@ -33,6 +33,8 @@ fences.
 The release runner and CI both use `sql-protected-plan-test`. The SQL
 checks cover per-alias admission, mixed joins, ordering and grouping,
 public filters before decryption, and memory costs for encrypted spill.
+A late scalar projection must keep the selected row order when it joins
+on private values, including after LIMIT and OFFSET.
 The managed execution check requires an allowance for private comparison
 keys even when a set operation or subquery hides the compared columns.
 A successful compile or a skipped case cannot supply a passing receipt.
