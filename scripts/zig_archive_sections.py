@@ -116,17 +116,37 @@ def elf(obj):
 
     if not count:
         count = section(0)[5]
+    if stride < 64 or count > (len(obj) - start) // stride:
+        raise ValueError("invalid ELF section table")
     sections = [section(i) for i in range(count)]
+    # Each SHT_SYMTAB_SHNDX links to one symbol table and has one
+    # 32-bit section index per symbol, including non-functions.
+    extended = {s[6]: s[4:6] for s in sections if s[1] == 18}
     seen = set()
-    for _, kind, _, _, offset, size, link, _, _, step in sections:
+    for table, (_, kind, _, _, offset, size, link, _, _, step) in enumerate(sections):
         if kind != 2:  # SHT_SYMTAB
             continue
+        if step < 24 or size % step or offset + size > len(obj):
+            raise ValueError("invalid ELF symbol table")
         data, length = sections[link][4:6]
         names = bytes(obj[data : data + length])
         for pos in range(offset, offset + size, step):
             key, info, _, idx, addr, n = struct.unpack_from("<IBBHQQ", obj, pos)
-            if info & 15 != 2 or not n or not 0 < idx < len(sections):
+            if info & 15 != 2 or not n:
                 continue
+            if idx == 0xFFFF:  # SHN_XINDEX
+                base_index, length = extended.get(table, (0, 0))
+                entry = 4 * ((pos - offset) // step)
+                if entry + 4 > length or base_index + length > len(obj):
+                    raise ValueError("missing or truncated extended ELF indexes")
+                idx = struct.unpack_from("<I", obj, base_index + entry)[0]
+                if not 0 < idx < len(sections):
+                    raise ValueError("invalid extended ELF index")
+            elif idx == 0 or idx >= 0xFF00:
+                # Undefined and reserved indexes are not section numbers.
+                continue
+            elif idx >= len(sections):
+                raise ValueError("invalid ELF section index")
             _, _, flags, base, data, extent, *_ = sections[idx]
             if not flags & 4 or (idx, addr) in seen:
                 continue

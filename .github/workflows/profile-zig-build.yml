@@ -225,7 +225,7 @@ jobs:
           profile="$(uname -sm)-zig$(zig version)-cpu-baseline-strip=$BUILD_STRIP-cli=$CLI_OPTIMIZE"
           profile+="-pdf=$SHARED_PDF_TEMPLATES,$SHARED_PDF_SESSIONS-images=$SHARED_IMAGE_OPERATIONS-lake=$SHARED_LAKE_EXECUTION"
           python3 scripts/report_zig_archive_costs.py zig/zig-out/lib/libantfly*.a \
-            --target "$BUILD_TARGET" --mode "$BUILD_OPTIMIZE" --profile "$profile" \
+            --target "$BUILD_TARGET" --mode "$BUILD_OPTIMIZE" --cli-mode "$CLI_OPTIMIZE" --profile "$profile" \
             --summary "$report/build.build.log" --memory "$report/build.memory.json" \
             --output "$report/archive-costs.json"
           python3 scripts/report_zig_archive_work.py "${artifacts[@]}" \

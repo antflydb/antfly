@@ -18,7 +18,6 @@
 
 import argparse
 import math
-import re
 import shutil
 import statistics
 import subprocess
@@ -27,6 +26,22 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def library_peak_mb(summary, mode):
+    # Use the archive reporter's decimal units and ignore cached steps.
+    sys.path.insert(0, str(ROOT.parent / "scripts"))
+    try:
+        from report_zig_archive_costs import compile_stats
+    finally:
+        sys.path.pop(0)
+    stats = compile_stats(summary, mode)
+    peaks = [
+        row["peak_rss_bytes"]
+        for name, row in stats.items()
+        if name.startswith("table-")
+    ]
+    return f"{max(peaks) / 1_000_000:g}" if peaks else "cached or unavailable"
 
 
 def build(mode, shared, functions=False):
@@ -62,8 +77,7 @@ def build(mode, shared, functions=False):
     if result.returncode:
         sys.exit(result.stdout)
     elapsed = time.monotonic() - start
-    peaks = re.findall(r"compile lib table-.*?success .*?MaxRSS:([0-9]+)M", result.stdout)
-    peak = max(map(int, peaks)) if peaks else "cached"
+    peak = library_peak_mb(result.stdout, mode)
     probe = "functions" if functions else "table"
     dest = ROOT / ".zig-cache" / f"{probe}-probe-{mode}-{name}"
     shutil.copy2(ROOT / "zig-out/bin/table-probe", dest)

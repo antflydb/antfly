@@ -33,10 +33,13 @@ COMPILE = re.compile(
 SECONDS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
 
 
-def compile_stats(summary, mode, owners=None):
+def compile_stats(summary, mode, owners=None, cli_mode="inherit"):
     stats = {}
     for name, opt, t, scale, rss, unit in COMPILE.findall(summary):
-        if opt != mode or (owners is not None and name not in owners):
+        expected = (
+            cli_mode if name == "antfly-runtime-cli" and cli_mode != "inherit" else mode
+        )
+        if opt != expected or (owners is not None and name not in owners):
             continue
         record = {
             "compile_seconds": float(t) * SECONDS[scale],
@@ -165,6 +168,11 @@ def main():
         required=True,
         help="Toolchain, strip setting, CPU, host and feature set",
     )
+    parser.add_argument(
+        "--cli-mode",
+        default="inherit",
+        choices=("inherit", "debug", "fast", "safe", "small"),
+    )
     parser.add_argument("--summary", type=Path, help="Zig --summary all output")
     parser.add_argument(
         "--memory",
@@ -181,7 +189,7 @@ def main():
         parser.error("duplicate archive name")
     try:
         stats = (
-            compile_stats(args.summary.read_text(), args.mode, paths)
+            compile_stats(args.summary.read_text(), args.mode, paths, args.cli_mode)
             if args.summary
             else {}
         )
@@ -200,6 +208,8 @@ def main():
         )
         result["unmeasured"] = sorted(paths.keys() - stats.keys())
         result["profile"] = [args.target, args.mode, args.profile]
+        if args.cli_mode not in ("inherit", args.mode):
+            result["profile"].append("cli=" + args.cli_mode)
         limits = {
             "archive_bytes": args.size_growth,
             "text_bytes": args.size_growth,

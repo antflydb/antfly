@@ -1145,7 +1145,10 @@ in time or RSS. Override them with `--size-growth`, `--time-growth` and
 `--rss-growth` in percent. Cached steps appear under `unmeasured`. Omit the
 summary on both runs for size-only comparisons. A measurement on just one side
 fails comparison. Pass `--memory build.memory.json` with the summary to include
-process samples. Suggested reservations use the larger peak plus 20%, rounded
+process samples. If the build uses `-Dcli-optimize=small`, pass `--cli-mode small`
+so the reporter matches the CLI archive to its own compilation mode. Zig 0.17
+truncates summary RSS to decimal units (for example, `1G` means a lower bound
+of 1,000,000,000 bytes). Suggested reservations use the larger peak plus 20%, rounded
 up to 256 bytes. Confirm with repeated native measurements before changing
 scheduler limits because compiler summaries round down and sampling misses spikes.
 

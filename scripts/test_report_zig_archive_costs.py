@@ -107,6 +107,44 @@ class ArchiveCosts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(code_ranges(b))
 
+    def test_extended_elf_section_indexes(self):
+        # A large function-sections object needs extended numbering for
+        # both its section count and the last function's section index.
+        data = elf()
+        table = len(data)
+        index = 0x10001
+        data.extend(bytes(64 * (index + 1)))
+        data[table : table + 320] = data[64:384]
+        struct.pack_into("<Q", data, 40, table)
+        struct.pack_into("<H", data, 60, 0)
+        struct.pack_into("<Q", data, table + 32, index + 1)
+        data[table + 64 * index :] = data[192:256]
+        struct.pack_into("<H", data, 408 + 48 + 6, 0xFFFF)
+        struct.pack_into("<III", data, 480, 0, 0, index)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large.o"
+            path.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "extended ELF"):
+                list(code_ranges(path))
+            struct.pack_into(
+                "<IIQQQQIIQQ", data, table + 128, 0, 18, 0, 0, 480, 12, 4, 0, 4, 4
+            )
+            path.write_bytes(data)
+            self.assertEqual(
+                [(k, n) for k, n, _ in code_ranges(path)], [("first", 4), ("end", 4)]
+            )
+
+    def test_cli_mode_override(self):
+        summary = (
+            "compile lib antfly-runtime-cli fast native success 1m MaxRSS:2G\n"
+            "compile lib storage debug native success 20s MaxRSS:500M\n"
+            "compile lib unrelated fast native success 2s MaxRSS:3G"
+        )
+        self.assertEqual(set(compile_stats(summary, "debug")), {"storage"})
+        stats = compile_stats(summary, "debug", cli_mode="fast")
+        self.assertEqual(set(stats), {"storage", "antfly-runtime-cli"})
+        self.assertEqual(stats["antfly-runtime-cli"]["peak_rss_bytes"], 2_000_000_000)
+
     def test_tables_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "tables.a"

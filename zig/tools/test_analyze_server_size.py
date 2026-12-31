@@ -21,13 +21,25 @@ from pathlib import Path
 
 if __package__:
     from . import analyze_server_size as sizes
-    from . import server_link_map
+    from . import measure_runtime_tables, server_link_map
 else:
     import analyze_server_size as sizes
+    import measure_runtime_tables
     import server_link_map
 
 
 class ServerSizeTests(unittest.TestCase):
+    def test_probe_memory_units_and_cache(self):
+        peak = measure_runtime_tables.library_peak_mb
+        cached = "compile lib table-user-0 debug native cached 12ms MaxRSS:5G"
+        self.assertEqual(peak(cached, "debug"), "cached or unavailable")
+        summary = (
+            cached + "\ncompile lib table-user-1 debug native success 2s MaxRSS:600M\n"
+            "compile lib table-owner debug native success 4s MaxRSS:1G\n"
+            "compile lib unrelated debug native success 3s MaxRSS:3G"
+        )
+        self.assertEqual(peak(summary, "debug"), "1000")
+
     def test_apple_live_ranges(self):
         lines = [
             "[ 1] /a path/libone.a(file.o)",
