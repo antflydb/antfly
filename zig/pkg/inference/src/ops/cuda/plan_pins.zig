@@ -26,9 +26,19 @@
 //! Tokens come from one process-wide counter, so another backend instance,
 //! even one made at the same address, never answers an old token.
 //!
-//! Only model constants pin: the root of the tensor's storage is a model
+//! Model constants pin: the root of the tensor's storage is a model
 //! constant (a `modelConstantOp` snapshot or a published projector weight)
 //! that no cache can retire or move, and the tensor covers all of it.
+//!
+//! So do the backend's own resident weights (`resident_weights`, the
+//! checkpoint matrices a model uploads at load: Whisper's), held by address
+//! without a view: they live in the map until the backend goes. A backend
+//! with lazily evicted weights pins none of them. `constantGeneration`
+//! changes with every change to the map (`resident_weights_generation`:
+//! inserts, evictions, the map replaced), which drops every program that
+//! named an entry; and a token answers only while its entry still holds the
+//! storage, type and size it was pinned with, so a change that missed the
+//! counter costs a re-record, not a wrong replay.
 
 const std = @import("std");
 const platform = @import("antfly_platform");
@@ -39,7 +49,36 @@ const CT = @import("../ops.zig").CT;
 
 pub const State = struct {
     held: std.AutoHashMapUnmanaged(u64, CT) = .empty,
+    /// Resident weights by token: the map's own entries, not views, with
+    /// what each held when it was pinned.
+    resident: std.AutoHashMapUnmanaged(u64, Resident) = .empty,
 };
+
+const Resident = struct {
+    /// `resident_weights_generation` at pin time: a changed map may have
+    /// freed the storage `entry` points into, so it is compared first.
+    generation: u64,
+    entry: *CudaTensor,
+    ptr: u64,
+    dtype: @TypeOf(@as(CudaTensor, undefined).dtype),
+    elem_count: usize,
+
+    fn holds(self: Resident, generation: u64) bool {
+        if (self.generation != generation) return false;
+        return self.entry.buffer.ptr == self.ptr and self.entry.dtype == self.dtype and self.entry.elem_count == self.elem_count;
+    }
+};
+
+/// `tensor` itself when it is one of the backend's resident weights that
+/// stays put until the backend goes, else null.
+fn residentWeight(self: *CudaCompute, tensor: *CudaTensor) ?*CudaTensor {
+    if (self.lazy_device_epochs.count() != 0) return null;
+    if (tensor.resident_parent != null or tensor.quant_type != null or tensor.tc_quant != null or tensor.buffer.ptr == 0 or
+        tensor.storage_retirement != null or tensor.cache_retirement_slot != null or tensor.physical_lease != null or tensor.paged_kv != null) return null;
+    var it = self.resident_weights.valueIterator();
+    while (it.next()) |entry| if (entry == tensor) return tensor;
+    return null;
+}
 
 var next_token: std.atomic.Value(u64) = .init(1);
 
@@ -78,6 +117,12 @@ fn refuse(tensor: *const CudaTensor, why: []const u8) ?*CudaTensor {
 pub fn pinInput(ctx: *anyopaque, tensor: CT) ?u64 {
     const self = compute(ctx);
     const source = cuda_compute.tensorFromCt(tensor);
+    if (!source.model_constant and source.resident_parent == null) if (residentWeight(self, source)) |weight| {
+        self.plan_pins.resident.ensureUnusedCapacity(self.allocator, 1) catch return null;
+        const token = next_token.fetchAdd(1, .monotonic);
+        self.plan_pins.resident.putAssumeCapacity(token, .{ .generation = self.resident_weights_generation, .entry = weight, .ptr = weight.buffer.ptr, .dtype = weight.dtype, .elem_count = weight.elem_count });
+        return token;
+    };
     const root = residentRoot(source) orelse return null;
     self.plan_pins.held.ensureUnusedCapacity(self.allocator, 1) catch return null;
     const view = cuda_compute.borrowModelConstant(self, root) catch return null;
@@ -96,17 +141,25 @@ pub fn pinInput(ctx: *anyopaque, tensor: CT) ?u64 {
 }
 
 pub fn pinnedInput(ctx: *anyopaque, token: u64) ?CT {
-    return compute(ctx).plan_pins.held.get(token);
+    const self = compute(ctx);
+    if (self.plan_pins.held.get(token)) |view| return view;
+    const resident = self.plan_pins.resident.get(token) orelse return null;
+    return if (resident.holds(self.resident_weights_generation)) @ptrCast(resident.entry) else null;
 }
 
 pub fn unpinInput(ctx: *anyopaque, token: u64) void {
     const self = compute(ctx);
+    if (self.plan_pins.resident.remove(token)) return;
     const removed = self.plan_pins.held.fetchRemove(token) orelse return;
     cuda_compute.freeTensor(self, removed.value);
 }
 
+/// The model constants' generation and the resident weight map's.
 pub fn constantGeneration(ctx: *anyopaque) u64 {
-    return compute(ctx).embedding_gemma2.constant_generation;
+    const self = compute(ctx);
+    var hash = std.hash.Wyhash.init(self.embedding_gemma2.constant_generation);
+    hash.update(std.mem.asBytes(&self.resident_weights_generation));
+    return hash.final();
 }
 
 /// Free every held view, before the constants they read go.
@@ -115,4 +168,6 @@ pub fn deinit(self: *CudaCompute) void {
     while (it.next()) |view| cuda_compute.freeTensor(self, view.*);
     self.plan_pins.held.deinit(self.allocator);
     self.plan_pins.held = .empty;
+    self.plan_pins.resident.deinit(self.allocator);
+    self.plan_pins.resident = .empty;
 }

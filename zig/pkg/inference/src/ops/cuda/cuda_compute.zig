@@ -4818,6 +4818,10 @@ pub const CudaCompute = struct {
     /// forward of wide appends kept one per visit live.
     op_scratch: [@typeInfo(OpScratch).@"enum".field_names.len]buffer_mod.DeviceBuffer = @splat(.{}),
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
+    /// Bumped by every change to `resident_weights` (`putResidentWeight`,
+    /// evictions, replacing or freeing the map): replay programs that hold
+    /// a resident weight by address drop when it changes (`plan_pins`).
+    resident_weights_generation: u64 = 0,
     packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
     lazy_host_store: ?*native_compute_mod.WeightStore = null,
@@ -8329,6 +8333,13 @@ pub const CudaCompute = struct {
         return self.insertOwnedWeight(owned_key, tensor, insertBf16WeightFromF32TensorBorrowedKey);
     }
 
+    /// Every insert into `resident_weights` goes through here, so a replay
+    /// program that pinned an entry's address sees the map change.
+    fn putResidentWeight(self: *CudaCompute, key: []const u8, value: CudaTensor) !void {
+        self.resident_weights_generation +%= 1;
+        try self.resident_weights.put(self.allocator, key, value);
+    }
+
     pub fn insertWeightFromTensor(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
         self.invalidateLightOnNormCatalog();
         return self.insertOwnedWeight(owned_key, tensor, insertWeightFromTensorBorrowedKey);
@@ -8358,7 +8369,7 @@ pub const CudaCompute = struct {
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .bf16,
             .shape = shape,
@@ -8394,7 +8405,7 @@ pub const CudaCompute = struct {
                 errdefer discardUnpublishedDeviceBuffer(self, &device);
                 try copyFromHostTracked(self, device, std.mem.sliceAsBytes(data));
                 try synchronizeAndDrainDeferredDeviceFrees(self);
-                try self.resident_weights.put(self.allocator, owned_key, .{
+                try self.putResidentWeight(owned_key, .{
                     .buffer = device,
                     .dtype = .f32,
                     .shape = shape,
@@ -8455,7 +8466,7 @@ pub const CudaCompute = struct {
                 }
             }
             try synchronizeAndDrainDeferredDeviceFrees(self);
-            try self.resident_weights.put(self.allocator, owned_key, .{
+            try self.putResidentWeight(owned_key, .{
                 .buffer = device,
                 .dtype = .u8,
                 .shape = shape,
@@ -8549,7 +8560,7 @@ pub const CudaCompute = struct {
         try copyFromHostTracked(self, device, packed_quant.bytes);
         // H2D is asynchronous: the host staging is freed on return.
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = .{},
             .dtype = .u8,
             .shape = shape,
@@ -8582,6 +8593,7 @@ pub const CudaCompute = struct {
         // dropped once copied, so the load never holds the table twice
         // (pinned copy plus faulted checkpoint pages: 1.8 GB more for E2B).
         copyReleasingMappedPages(mapped.host.bytes(), storage.raw_bytes, storage.raw_mmap_backed and releaseUploadedPages());
+        self.resident_weights_generation +%= 1;
         self.resident_weights.putAssumeCapacityNoClobber(owned_key, .{
             .buffer = mapped.view(),
             .dtype = .u8,
@@ -8805,6 +8817,7 @@ pub const CudaCompute = struct {
         }
         try synchronizeAndDrainDeferredDeviceFrees(self);
         self.invalidateLightOnNormCatalog();
+        self.resident_weights_generation +%= 1;
         self.resident_weights.deinit(self.allocator);
         self.resident_weights = entries;
         self.packed_dense_weight_storage = backing;
@@ -8908,6 +8921,7 @@ pub const CudaCompute = struct {
         try synchronizeAndDrainDeferredDeviceFrees(self);
         if (invalid != 0) return error.NonFiniteWeight;
         self.invalidateLightOnNormCatalog();
+        self.resident_weights_generation +%= 1;
         self.resident_weights.deinit(self.allocator);
         self.resident_weights = entries;
         self.packed_dense_weight_storage = backing;
@@ -8944,7 +8958,7 @@ pub const CudaCompute = struct {
         try self.copyDeciderUpload(device, tensor, false);
         try synchronizeAndDrainDeferredDeviceFrees(self);
         upload_pending = false;
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = tensor.dtype,
             .shape = shape,
@@ -8965,7 +8979,7 @@ pub const CudaCompute = struct {
         errdefer releaseDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, tensor.data);
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .bf16,
             .shape = shape,
@@ -8991,7 +9005,7 @@ pub const CudaCompute = struct {
         try copyFromHostTracked(self, device, tensor.data);
         try synchronizeAndDrainDeferredDeviceFrees(self);
         upload_pending = false;
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .f16,
             .shape = shape,
@@ -9314,7 +9328,7 @@ pub const CudaCompute = struct {
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .bf16,
             .shape = shape,
@@ -9336,7 +9350,7 @@ pub const CudaCompute = struct {
         var bf16_mirror = buffer_mod.DeviceBuffer{};
         errdefer discardUnpublishedDeviceBuffer(self, &bf16_mirror);
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .f32,
             .shape = shape,
@@ -9362,7 +9376,7 @@ pub const CudaCompute = struct {
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, tensor.data);
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .u8,
             .shape = shape,
@@ -9463,6 +9477,7 @@ pub fn deinitResidentWeights(self: *CudaCompute) void {
         freeCudaTensorStorageUncached(self, entry.value_ptr);
         self.allocator.free(entry.key_ptr.*);
     }
+    self.resident_weights_generation +%= 1;
     self.resident_weights.deinit(self.allocator);
     self.resident_weights = .empty;
     if (self.packed_dense_weight_storage.ptr != 0) {
@@ -17169,6 +17184,7 @@ fn evictLazyDeviceWeightsToBudget(self: *CudaCompute, protected_name: []const u8
             synchronized = true;
         }
         if (self.resident_weights.fetchRemove(victim_name)) |removed| {
+            self.resident_weights_generation +%= 1;
             var tensor = removed.value;
             const bytes = cudaTensorDeviceBytes(&tensor);
             freeCudaTensorStorageUncached(self, &tensor);
@@ -65976,6 +65992,66 @@ test "CUDA dense seq2seq F16 encoder attention replays in a planned forward with
     owned.debug_cuda_graph_capture_active = true;
     defer owned.debug_cuda_graph_capture_active = false;
     try std.testing.expectError(error.CudaGraphCaptureUnsafeMatmulPlan, cb.scaledDotProductAttentionQwen3VlVision(x, x, x, 1, 7, heads, 64));
+}
+
+test "CUDA forward replay pins the backend's resident weights, and a re-put or a grown weight map drops the program" {
+    // Whisper's checkpoint matrices are resident weights, not model
+    // constants: a forward that reads them still replays, bit for bit.
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    const cb = owned.computeBackend();
+    const twos = [_]f32{ 2, 2, 2, 2, 2, 2, 2, 2 };
+    var source = try tensor_mod.Tensor.initFloat32(a, "replay.w", &.{ 2, 4 }, &twos);
+    defer source.deinit();
+    try owned.insertWeightFromTensor(try a.dupe(u8, "replay.w"), &source);
+    const w = try cb.getWeight("replay.w");
+    var cache = T.plan_mod.Cache.init(a, .{});
+    defer cache.deinit();
+    var replays: u64 = 0;
+    for (0..10) |_| {
+        const outcome = try T.request(&cb, &cache, w, 1, 2, .{ .x = undefined, .w = undefined });
+        a.free(outcome.values);
+        try std.testing.expectEqual(@as(u64, 0), outcome.stats.replay_misses);
+        replays += outcome.stats.replays;
+    }
+    try std.testing.expect(replays >= 3);
+    // A re-put of a live key keeps the entry's address and the map's size,
+    // and still changes the generation: the next request misses once.
+    const pins = @import("plan_pins.zig");
+    const reput = pins.constantGeneration(owned);
+    try owned.putResidentWeight("replay.w", owned.resident_weights.get("replay.w").?);
+    try std.testing.expect(reput != pins.constantGeneration(owned));
+    {
+        var misses: u64 = 0;
+        for (0..4) |_| {
+            const outcome = try T.request(&cb, &cache, w, 1, 2, .{ .x = undefined, .w = undefined });
+            a.free(outcome.values);
+            misses += outcome.stats.replay_misses;
+        }
+        try std.testing.expectEqual(@as(u64, 1), misses);
+    }
+    // A map that grows moves its entries: the generation changes, the
+    // program goes, and requests still give the right rows (`request`).
+    const before = pins.constantGeneration(owned);
+    for (0..64) |i| {
+        var key_buffer: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buffer, "replay.pad.{d}", .{i});
+        var pad = try tensor_mod.Tensor.initFloat32(a, key, &.{1}, &.{1});
+        defer pad.deinit();
+        try owned.insertWeightFromTensor(try a.dupe(u8, key), &pad);
+    }
+    try std.testing.expect(before != pins.constantGeneration(owned));
+    const moved = try cb.getWeight("replay.w");
+    var misses: u64 = 0;
+    for (0..4) |_| {
+        const outcome = try T.request(&cb, &cache, moved, 1, 2, .{ .x = undefined, .w = undefined });
+        a.free(outcome.values);
+        misses += outcome.stats.replay_misses;
+    }
+    // The one program that named the old address is dropped, once.
+    try std.testing.expectEqual(@as(u64, 1), misses);
 }
 
 test "CUDA forward replay keeps no program for a forward with an eager call, and a declined optional entry falls back to the same rows" {
