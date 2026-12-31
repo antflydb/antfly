@@ -725,10 +725,10 @@ fn loadOneNativeDigestInventory(
         _ = std.fmt.hexToBytes(&digest, artifact.sha256) catch return error.InvalidNativeBackupManifest;
         const inserted = try result.entries.getOrPut(alloc, logical_path);
         if (inserted.found_existing) {
-            alloc.free(logical_path);
             if (inserted.value_ptr.size_bytes != artifact.size_bytes or
                 !std.mem.eql(u8, &inserted.value_ptr.sha256, &digest))
                 return error.InvalidNativeBackupManifest;
+            alloc.free(logical_path);
             continue;
         }
         inserted.value_ptr.* = .{ .size_bytes = artifact.size_bytes, .sha256 = digest };
@@ -1476,6 +1476,31 @@ test "AFB2 portable shard export verifies every deduplicated source and seals th
             else => return err,
         }
         try tmp.dir.writeFile(io, .{ .sub_path = entry.path, .data = contents });
+    }
+}
+
+test "AFB2 native digest inventory accepts repeated entries and rejects conflicting generations" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "store.bin", .data = "first" });
+    _ = try native_backup.finalizeCapture(alloc, io, root, 1, &.{});
+    var inventory = try loadNativeDigestInventory(alloc, io, root, &.{}, .none);
+    defer inventory.deinit(alloc);
+    const original = inventory.entries.get("store.bin") orelse return error.TestUnexpectedResult;
+    try loadOneNativeDigestInventory(alloc, io, root, "", &inventory, .none);
+
+    // A repeated root may change between reads. Neither an equal-length
+    // substitution nor a size mismatch may replace the first owned entry.
+    for ([_][]const u8{ "other", "longer" }) |replacement| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "store.bin", .data = replacement });
+        _ = try native_backup.finalizeCapture(alloc, io, root, 2, &.{});
+        try std.testing.expectError(error.InvalidNativeBackupManifest, loadOneNativeDigestInventory(alloc, io, root, "", &inventory, .none));
+        try std.testing.expectEqual(1, inventory.entries.count());
+        try std.testing.expectEqualDeep(original, inventory.entries.get("store.bin").?);
     }
 }
 

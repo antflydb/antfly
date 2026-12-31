@@ -2667,6 +2667,14 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         // downloads may need a turn for each file before row import can start.
         for (0..if (logical_vectors) 200 else 16) |_| {
             const page = try executeResident(request_arena.allocator(), &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{});
+            if (logical_vectors) {
+                // Both explicit and recovered manifest pins survive restart.
+                // The vector spool never needs a second inventory of its own.
+                const retained = @import("../api/restore_materialization.zig").retained_native_manifest;
+                try std.testing.expect(!try restoreFilePresent(alloc, env.io, work_root, "files/" ++ retained));
+                if (page.rows != 0)
+                    try std.testing.expect(try restoreFilePresent(alloc, env.io, cache_path, retained));
+            }
             if (page.rows != 0) break :blk page;
         }
         return error.TestUnexpectedResult;

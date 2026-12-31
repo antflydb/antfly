@@ -747,9 +747,16 @@ pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.B
         try save(alloc, io, checkpoint_path, checkpoint, cipher);
         return null;
     }
-    const files = try std.fs.path.join(alloc, &.{ root, "files" });
-    defer alloc.free(files);
-    try retainPinnedNativeManifest(alloc, io, root, files, source, cancellation);
+    // Only a physical decoder promotes files/ itself. A logical decoder
+    // keeps its vectors here across store and journal turns and retains
+    // the pinned manifest directly in the final publication candidate.
+    if (logical) {
+        try cancellation.check();
+    } else {
+        const files = try std.fs.path.join(alloc, &.{ root, "files" });
+        defer alloc.free(files);
+        try retainPinnedNativeManifest(alloc, io, root, files, source, cancellation);
+    }
     keep = true;
     return loaded;
 }
