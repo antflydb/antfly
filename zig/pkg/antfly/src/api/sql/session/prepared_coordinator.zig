@@ -1437,7 +1437,7 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
                 }
             }
             if (try drainUnadmitted(&source, server.alloc, seal, work)) {
-                _ = (try server.txn_sessions.recordExternalAdmissionRejection(server.alloc, txn_id, owner)) orelse return error.SqlTransactionNotActive;
+                _ = (try server.txn_sessions.recordExternalAdmissionRejectionControlled(server.alloc, txn_id, owner, context)) orelse return error.SqlTransactionNotActive;
                 return;
             }
             return error.MetadataMutationOutcomeUnknown;
@@ -1476,7 +1476,7 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
         }
         if (seal.identity.kind == .session_commit) {
             const reason = if (cut.receipts[0].status == .aborted) delivery.reason else null;
-            _ = (server.txn_sessions.recordExternalCommitReceiptWithReason(server.alloc, txn_id, cut.receipts[0], reason) catch |err| {
+            _ = (server.txn_sessions.recordExternalCommitReceiptControlled(server.alloc, txn_id, cut.receipts[0], reason, context) catch |err| {
                 diagnoseScopedFailure(.session_receipt, err, @errorReturnTrace());
                 return err;
             }) orelse return error.SqlTransactionNotActive;
@@ -1512,11 +1512,11 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
                 return error.MetadataMutationOutcomeUnknown;
             }
         } else {
-            _ = (try server.txn_sessions.recordExternalPreparationReceipt(server.alloc, txn_id, cut.receipts[0])) orelse return error.SqlTransactionNotActive;
+            _ = (try server.txn_sessions.recordExternalPreparationReceiptControlled(server.alloc, txn_id, cut.receipts[0], context)) orelse return error.SqlTransactionNotActive;
         }
         try source.acknowledgeObservedReceipt(a, seal.identity, observed);
     }
-    _ = (try server.txn_sessions.markExternalPreparationReceiptAcknowledged(server.alloc, txn_id)) orelse return error.SqlTransactionNotActive;
+    _ = (try server.txn_sessions.markExternalPreparationReceiptAcknowledgedControlled(server.alloc, txn_id, context)) orelse return error.SqlTransactionNotActive;
 }
 
 fn bindMaintenance(server: *http.ApiHttpServer, context: *local.api_operation.RequestContext) !bool {
@@ -2664,9 +2664,17 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
         session.transaction_id = null;
         return result;
     };
-    const delivered = try source.snapshot(scratch, .{ .receipt = operation_id });
+    // PREPARE has already crossed its native admission boundary. A lost
+    // observation or interrupted local adoption retains that exact seal.
+    const delivered = source.snapshot(scratch, .{ .receipt = operation_id }) catch |err| switch (err) {
+        error.Canceled, error.DeadlineExceeded => return error.SqlTransactionOutcomeUnknown,
+        else => return err,
+    };
     if (delivered.receipts.len != 1 or delivered.receipts[0].status != .prepared) return error.SqlTransactionOutcomeUnknown;
-    _ = (try server.txn_sessions.recordExternalPreparationReceipt(server.alloc, id, delivered.receipts[0])) orelse return error.SqlTransactionOutcomeUnknown;
+    _ = (server.txn_sessions.recordExternalPreparationReceiptControlled(server.alloc, id, delivered.receipts[0], root.context) catch |err| switch (err) {
+        error.Canceled, error.DeadlineExceeded => return error.SqlTransactionOutcomeUnknown,
+        else => return err,
+    }) orelse return error.SqlTransactionOutcomeUnknown;
     // SQL/HTTP connections reconcile from the durable distinct prepared state.
     // Metadata outbox ACK delivery is independently retryable maintenance.
     session.transaction_id = null;
