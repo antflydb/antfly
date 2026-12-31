@@ -1429,7 +1429,7 @@ test "LightOnOCR3 CUDA planned prompt chunks through the gated delta step give t
     };
 }
 
-test "CUDA recurrent state made for a planned prompt's write-back is the eager core's to continue" {
+test "LightOnOCR3 CUDA recurrent state made for a planned prompt's write-back keeps its buffers and geometry" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
