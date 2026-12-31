@@ -12728,18 +12728,59 @@ pub const MetadataHttpService = struct {
 
     const StatementActivationDriver = ActivationDriverFor(MetadataHttpService);
 
+    // Placement projection entries can arrive in any order. Index the private
+    // snapshot once per cut, preserving candidate preference within a group.
+    // A partially provisioned CREATE must not repeatedly probe and verify
+    // every earlier range while another range has no eligible voter yet.
+    const StatementPlacements = struct {
+        const Member = raft_reconciler.PlacementIntent;
+        members: []const Member = &.{},
+
+        fn index(members: []Member) @This() {
+            std.mem.sort(Member, members, {}, struct {
+                fn before(_: void, left: Member, right: Member) bool {
+                    return left.record.group_id < right.record.group_id;
+                }
+            }.before);
+            return .{ .members = members };
+        }
+
+        fn groupMembers(self: @This(), group: u64) []const Member {
+            const lo, const hi = std.sort.equalRange(Member, self.members, group, struct {
+                fn order(id: u64, member: Member) std.math.Order {
+                    return std.math.order(id, member.record.group_id);
+                }
+            }.order);
+            return self.members[lo..hi];
+        }
+
+        // A necessary condition only. Never infer a signer or quorum here.
+        // Discovery still validates the exact physical root, placement,
+        // mounted configuration, enrollment and signed challenge.
+        fn checkCoverage(self: @This(), stores: []const metadata_table_manager.StoreRecord, ranges: []const TimelineActivation.Range) !void {
+            for (ranges) |route| {
+                candidates: for (self.groupMembers(route.group)) |member| {
+                    if (!servingStatementMember(member, route.group)) continue;
+                    for (stores) |store| {
+                        if (store.store_id == member.store_id and store.node_id == member.record.local_node_id and store.live) break :candidates;
+                    }
+                } else return error.StatementOwnerDeferred;
+            }
+        }
+    };
+
     // One capture has a single logical challenge, placement snapshot and
     // leadership budget. A cold mounted voter can be busy while claiming
     // work. Finish probing the other ranges before revisiting only those
     // misses. No owner proof or installation receipt survives this capture.
-    fn captureStatementOwners(driver: anytype, name: []const u8, table_id: u64, challenge: [32]u8, placements: []const raft_reconciler.PlacementIntent, stores: []const metadata_table_manager.StoreRecord, ranges: []TimelineActivation.Range, creating: bool) !void {
+    fn captureStatementOwners(driver: anytype, name: []const u8, table_id: u64, challenge: [32]u8, placements: StatementPlacements, stores: []const metadata_table_manager.StoreRecord, ranges: []TimelineActivation.Range, creating: bool) !void {
         var missing = ranges.len;
         for (0..3) |_| {
             const before = missing;
             for (ranges) |*dest| {
                 if (dest.primary_root != 0) continue;
                 try driver.checkpoint();
-                const proof = driver.discoverOwner(name, table_id, dest.group, challenge, placements, stores, false, if (creating and ranges.len > 1) .create else .initial) catch |err| switch (err) {
+                const proof = driver.discoverOwner(name, table_id, dest.group, challenge, placements.groupMembers(dest.group), stores, false, if (creating and ranges.len > 1) .create else .initial) catch |err| switch (err) {
                     error.StatementOwnerDeferred => continue,
                     else => return err,
                 };
@@ -12777,6 +12818,41 @@ pub const MetadataHttpService = struct {
 
                 fn run(slot: *@This(), driver: *const Driver, plan: TimelineActivation.Intent, digest: [32]u8, route: TimelineActivation.Range) void {
                     slot.result = driver.installer.deliver(driver.installer.ptr, plan, digest, route, driver.request);
+                }
+
+                // Revisit only explicit backpressure on an immutable install.
+                // Successful receipts stay in this batch under the same term,
+                // digest and absolute deadline. Never retry an ambiguous
+                // transport failure, malformed position or denied sibling.
+                fn finishBatch(slots: []Delivery, driver: *const Driver, plan: TimelineActivation.Intent, digest: [32]u8, first: usize, replies: []TimelineActivation.Ack) !?anyerror {
+                    const routes = plan.ranges[first..][0..slots.len];
+                    const delays = [_]u64{ 2 * std.time.ns_per_ms, 8 * std.time.ns_per_ms };
+                    var turn: usize = 0;
+                    while (true) : (turn += 1) {
+                        const failure = try retryFailure(slots);
+                        for (slots, replies, routes) |*slot, *ack, route| {
+                            ack.* = slot.result catch continue;
+                            try ack.validatePosition(route);
+                        }
+                        if (failure != error.StorageBusy or turn >= delays.len or plan.ranges.len == 1) return failure;
+                        const budget = statementBudget(driver.request);
+                        const until = budget.deadline_ns orelse return failure;
+                        try driver.checkpoint();
+                        if (until -| budget.nowNs() <= delays[turn]) return failure;
+                        try budget.sleepNs(delays[turn]);
+                        for (slots, routes) |*slot, route| {
+                            _ = slot.result catch {
+                                try driver.checkpoint();
+                                slot.run(driver, plan, digest, route);
+                                // Re-evaluate terminal errors before making a
+                                // second call, including a cancellation in flight.
+                                if (try retryFailure(slots)) |err| if (err != error.StorageBusy) break;
+                                if (slot.result) |ack| try ack.validatePosition(route) else |_| {}
+                                continue;
+                            };
+                        }
+                        try driver.checkpoint();
+                    }
                 }
 
                 // A denial or malformed proof must win over a placement miss
@@ -12823,11 +12899,7 @@ pub const MetadataHttpService = struct {
                         try group.await(io);
                     }
                     try self.checkpoint();
-                    const failure = try Delivery.retryFailure(slots[0..count]);
-                    for (slots[0..count], replies[first..][0..count], plan.ranges[first..][0..count]) |*slot, *ack, route| {
-                        ack.* = slot.result catch continue;
-                        try ack.validatePosition(route);
-                    }
+                    const failure = try Delivery.finishBatch(slots[0..count], self, plan, digest, first, replies[first..][0..count]);
                     if (failure) |err| {
                         // Leave a busy installation to the next reconciliation.
                         // There is no evidence for rediscovering every owner.
@@ -12858,9 +12930,10 @@ pub const MetadataHttpService = struct {
                 defer store.freeStores(a, stores);
                 // Metadata validates every placement in one CAS. Repairing a
                 // single range cannot converge after a multi-owner election.
+                const roster = StatementPlacements.index(placements);
                 const observations = try a.alloc(TimelineActivation.OwnerProof.Observation, plan.ranges.len);
                 for (plan.ranges, observations) |route, *observation| {
-                    const found = try self.discoverOwner(table.name, plan.table, route.group, digest, placements, stores, route.quepaxa != null, .{ .selected = route }) orelse return false;
+                    const found = try self.discoverOwner(table.name, plan.table, route.group, digest, roster.groupMembers(route.group), stores, route.quepaxa != null, .{ .selected = route }) orelse return false;
                     var candidate = route;
                     candidate.placement = found.placement;
                     const selected = try MetadataHttpService.installationStore(stores, candidate);
@@ -13026,7 +13099,12 @@ pub const MetadataHttpService = struct {
                     dest.* = .{ .group = route.group, .shard = route.shard, .range = route.range, .bounds = route.bounds, .primary_root = 0, .placement = undefined };
                 }
                 if (base.digest) |logical| if (!std.meta.eql(logical, intent.logicalDigest())) return error.InvalidTableTransitionFence;
-                try captureStatementOwners(self, name, table_id, intent.logicalDigest(), placements, stores, ranges, pending == null);
+                const roster = StatementPlacements.index(placements);
+                if (pending == null and ranges.len > 1) {
+                    try self.checkpoint();
+                    try roster.checkCoverage(stores, ranges);
+                }
+                try captureStatementOwners(self, name, table_id, intent.logicalDigest(), roster, stores, ranges, pending == null);
                 _ = try intent.digest(a);
                 return intent;
             }
@@ -24355,6 +24433,85 @@ test "statement recovery verifies mounted voters in the entire durable cover" {
     }
 }
 
+test "statement recovery retries only the explicitly busy range in the original admission" {
+    const Service = MetadataHttpService;
+    const Activation = @import("storage/statement_activation.zig");
+    const Context = api_operation.RequestContext;
+    const Host = struct {
+        calls: usize = 0,
+        fail: ?anyerror = null,
+        term: u64 = 3,
+
+        fn statementLeaderTerm(self: *const @This(), ctx: Context) !u64 {
+            try ctx.ensureActive();
+            return self.term;
+        }
+
+        fn deliver(raw: *anyopaque, plan: Activation.Intent, digest: [32]u8, route: Activation.Range, ctx: Context) anyerror!Activation.Ack {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try ctx.ensureActive();
+            try std.testing.expectEqual(7, plan.table);
+            try std.testing.expectEqual(2, route.group);
+            try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(9)), &digest);
+            self.calls += 1;
+            if (self.fail) |err| return err;
+            return .{ .term = 1, .index = 6, .signature = .fixture(2) };
+        }
+    };
+    const Driver = Service.ActivationDriverFor(Host);
+    const Delivery = Driver.Delivery;
+    var host: Host = .{};
+    var canceled = std.atomic.Value(bool).init(false);
+    const driver: Driver = .{
+        .service = &host,
+        .term = 3,
+        .request = Service.statementRound(std.testing.io, .fromAtomic(&canceled)),
+        .installer = .{ .ptr = &host, .deliver = Host.deliver },
+    };
+    var routes: [2]Activation.Range = undefined;
+    for (&routes, 1..) |*route, i| route.* = .{
+        .group = i,
+        .range = i,
+        .shard = i,
+        .bounds = @splat(1),
+        .primary_root = i,
+        .placement = .{ .node = 1, .store = 1, .replica = 1, .version = 1, .root = 1 },
+    };
+    const plan: Activation.Intent = .{
+        .metadata_group = 1,
+        .incarnation = @splat(1),
+        .table = 7,
+        .generation = 1,
+        .definition = @splat(2),
+        .baseline = 1,
+        .ranges = &routes,
+    };
+    const ready: Delivery = .{ .result = Activation.Ack{ .term = 1, .index = 5, .signature = .fixture(1) } };
+    const busy: Delivery = .{ .result = error.StorageBusy };
+    var slots = [_]Delivery{ ready, busy };
+    var replies: [2]Activation.Ack = undefined;
+    try std.testing.expectEqual(@as(?anyerror, null), try Delivery.finishBatch(&slots, &driver, plan, @splat(9), 0, &replies));
+    try std.testing.expectEqual(1, host.calls);
+    try std.testing.expectEqual(5, replies[0].index);
+    try std.testing.expectEqual(6, replies[1].index);
+    host.calls = 0;
+    slots = .{ ready, .{ .result = error.Timeout } };
+    try std.testing.expectEqual(@as(?anyerror, error.Timeout), try Delivery.finishBatch(&slots, &driver, plan, @splat(9), 0, &replies));
+    slots = .{ .{ .result = error.Forbidden }, busy };
+    try std.testing.expectError(error.Forbidden, Delivery.finishBatch(&slots, &driver, plan, @splat(9), 0, &replies));
+    slots = .{ ready, busy };
+    host.term += 1;
+    try std.testing.expectError(error.NotLeader, Delivery.finishBatch(&slots, &driver, plan, @splat(9), 0, &replies));
+    host.term = 3;
+    canceled.store(true, .release);
+    try std.testing.expectError(error.Canceled, Delivery.finishBatch(&slots, &driver, plan, @splat(9), 0, &replies));
+    try std.testing.expectEqual(0, host.calls);
+    canceled.store(false, .release);
+    host.fail = error.StorageBusy;
+    try std.testing.expectEqual(@as(?anyerror, error.StorageBusy), try Delivery.finishBatch(&slots, &driver, plan, @splat(9), 0, &replies));
+    try std.testing.expectEqual(2, host.calls);
+}
+
 test "statement recovery never rebinds a rejected installation batch to another voter" {
     const Delivery = MetadataHttpService.StatementActivationDriver.Delivery;
     const moved = Delivery{ .result = error.InvalidTimelineOwner };
@@ -24566,6 +24723,36 @@ test "statement recovery fences every staged hybrid page on term, request and de
     }
 }
 
+test "statement recovery checks complete voter coverage before probing a multi-range CREATE" {
+    const Service = MetadataHttpService;
+    const activation = @import("storage/statement_activation.zig");
+    var members = [_]raft_reconciler.PlacementIntent{
+        .{ .record = .{ .group_id = 103, .replica_id = 1, .local_node_id = 5 }, .store_id = 15, .peer_node_ids = &.{5}, .serving_state = .serving },
+        .{ .record = .{ .group_id = 101, .replica_id = 2, .local_node_id = 7 }, .store_id = 17, .peer_node_ids = &.{ 5, 7 }, .serving_state = .serving },
+        .{ .record = .{ .group_id = 102, .replica_id = 1, .local_node_id = 5 }, .store_id = 15, .peer_node_ids = &.{5}, .serving_state = .serving },
+        .{ .record = .{ .group_id = 101, .replica_id = 1, .local_node_id = 5 }, .store_id = 15, .peer_node_ids = &.{ 5, 7 }, .serving_state = .serving },
+    };
+    const roster = Service.StatementPlacements.index(&members);
+    const first = roster.groupMembers(101);
+    try std.testing.expectEqual(2, first.len);
+    try std.testing.expectEqual(17, first[0].store_id);
+    try std.testing.expectEqual(15, first[1].store_id);
+    try std.testing.expectEqual(0, roster.groupMembers(104).len);
+    var stores = [_]metadata_table_manager.StoreRecord{.{ .store_id = 15, .node_id = 5 }};
+    var routes: [3]activation.Range = undefined;
+    for (&routes, 101..) |*route, id|
+        route.* = .{ .group = id, .shard = id, .range = id, .bounds = @splat(1), .primary_root = 0, .placement = undefined };
+    try roster.checkCoverage(&stores, &routes);
+    members[3].learner_node_ids = &.{5};
+    try std.testing.expectError(error.StatementOwnerDeferred, roster.checkCoverage(&stores, &routes));
+    members[3].learner_node_ids = &.{};
+    stores[0].live = false;
+    try std.testing.expectError(error.StatementOwnerDeferred, roster.checkCoverage(&stores, &routes));
+    stores[0].live = true;
+    stores[0].node_id = 7;
+    try std.testing.expectError(error.StatementOwnerDeferred, roster.checkCoverage(&stores, &routes));
+}
+
 test "statement recovery revisits only deferred mounted owners in one CREATE capture" {
     const Service = MetadataHttpService;
     const Activation = Service.TimelineActivation;
@@ -24602,7 +24789,7 @@ test "statement recovery revisits only deferred mounted owners in one CREATE cap
             for (&ranges, 1..) |*route, group| {
                 route.* = .{ .group = group, .shard = group, .range = group, .bounds = @splat(1), .primary_root = 0, .placement = undefined };
             }
-            try Service.captureStatementOwners(self, "events", 7, @splat(9), &.{}, &.{}, &ranges, true);
+            try Service.captureStatementOwners(self, "events", 7, @splat(9), .{}, &.{}, &ranges, true);
             for (ranges) |route| {
                 try std.testing.expectEqual(@as(u128, route.group), route.primary_root);
                 try std.testing.expectEqual(route.group, route.quepaxa.?.application);
