@@ -34,6 +34,7 @@ const Mock = struct {
     replication_large_payload: []const u8 = "",
     replication_stream_opens: usize = 0,
     replication_stream_closes: usize = 0,
+    replication_close_offset: ?usize = null,
     replication_polls: usize = 0,
     replication_feedbacks: usize = 0,
     replication_ack: u64 = 0,
@@ -303,6 +304,7 @@ const Mock = struct {
         const self: *Mock = @ptrCast(@alignCast(raw));
         std.debug.assert(self.replication_live_chunks == 0);
         self.replication_stream_closes += 1;
+        if (self.session) |session| self.replication_close_offset = session.writer.end;
     }
     fn replicationAuthorize(raw: *anyopaque, _: std.mem.Allocator, request: backend.Request, _: ?backend.replication_commands.Command) !void {
         const self: *Mock = @ptrCast(@alignCast(raw));
@@ -5952,6 +5954,24 @@ fn replicationStatus(writer: *std.Io.Writer, lsn: u64, reply: bool) !void {
     try frame(writer, 'd', &bytes);
 }
 const replication_test_limits: protocol.Limits = .{ .idle_timeout_ms = 1000, .startup_timeout_ms = 3000, .statement_timeout_ms = 3000, .replication_timeout_ms = 3000, .replication_keepalive_ms = 50, .replication_poll_ms = 5, .replication_callback_ms = 1000, .replication_write_ms = 1000 };
+test "pgwire CopyBoth closes the slot stream before sending CopyDone and command completion" {
+    const a = std.testing.allocator;
+    var input: std.Io.Writer.Allocating = .init(a);
+    defer input.deinit();
+    try startupOptions(&input.writer, "replication\x00database\x00");
+    try frame(&input.writer, 'Q', "START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p')\x00");
+    try frame(&input.writer, 'c', "");
+    try frame(&input.writer, 'X', "");
+    var mock: Mock = .{ .replication_enabled = true, .replication_stream_enabled = true };
+    var output = try run(&mock, input.written(), replication_test_limits);
+    defer output.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mock.replication_stream_closes);
+    const close = mock.replication_close_offset orelse return error.TestUnexpectedResult;
+    const completion = try tags(a, output.written()[close..]);
+    defer a.free(completion);
+    try std.testing.expectEqualStrings("cCCZ", completion);
+}
+
 test "pgwire CopyBoth sends committed messages accepts duplex feedback and preserves following commands" {
     for ([_]bool{ false, true }) |acknowledge| {
         var mock: Mock = .{ .replication_enabled = true, .replication_stream_enabled = true, .renewable_auth = true, .replication_defer_first_poll = true, .replication_defer_first_feedback = true };

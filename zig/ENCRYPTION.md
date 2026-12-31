@@ -4392,8 +4392,18 @@ managed cohorts, and QuePaxa catalog, agent, and data replicas, set
 `ANTFLY_STANDBY_TLS_KEY_EXCHANGE=require_hybrid` for the native standby's
 upstream WAL fetches. Both settings also accept `require_mlkem1024` and
 `require_mlkem1024_mldsa87`.
-Configure HTTPS for the peer URLs, metadata orchestration URLs and replication
-upstream. Terminate TLS at a trusted proxy with the required group. Data
+For a mixed deployment with HTTP metadata peers and strict HTTPS data
+servers, set `ANTFLY_RAFT_TLS_KEY_EXCHANGE=mlkem1024_mldsa87_on_tls` on
+the metadata nodes and configure their trust bundle. This profile permits
+explicit HTTP URLs. Every HTTPS call, including statement discovery and
+installation on the advertised data API, requires the same group and
+certificate profile as `require_mlkem1024_mldsa87`. Keep the data nodes
+on `require_mlkem1024_mldsa87`. Use the latter on every node when all
+links require TLS.
+
+For an all-TLS deployment, configure HTTPS for the peer URLs, metadata
+orchestration URLs and replication upstream. Terminate TLS at a trusted
+proxy with the required group. Data
 servers register the Raft or QuePaxa peer proxy address with
 `--raft-advertise-url`.
 For managed table provisioning and point reads and writes, advertise the

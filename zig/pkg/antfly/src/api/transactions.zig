@@ -941,6 +941,7 @@ pub const TerminalCommit = struct {
     repair_required: bool = false,
     coordinator_group_id: ?u64 = null,
     coordinator_table_name: ?[]u8 = null,
+    coordinator_lineage: ?[16]u8 = null,
     coordinator_acknowledged: bool = false,
     /// Exact decision version when supplied by a durable commit receipt.
     /// Omitted for existing records and producers that do not provide it.
@@ -956,6 +957,7 @@ pub const TerminalCommit = struct {
             .status = self.status,
             .repair_required = self.repair_required,
             .coordinator_group_id = self.coordinator_group_id,
+            .coordinator_lineage = self.coordinator_lineage,
             .coordinator_table_name = if (self.coordinator_table_name) |table_name| try alloc.dupe(u8, table_name) else null,
             .coordinator_acknowledged = self.coordinator_acknowledged,
             .commit_version = self.commit_version,
@@ -963,11 +965,26 @@ pub const TerminalCommit = struct {
     }
 };
 
+fn validateCoordinatorLineage(group: ?u64, lineage: ?[16]u8) !void {
+    if (lineage) |value| if ((group orelse 0) == 0 or std.mem.allEqual(u8, &value, 0))
+        return error.InvalidTransactionSessionRecord;
+}
+
+fn decodeCoordinatorLineage(group: ?u64, encoded: ?[]const u8) !?[16]u8 {
+    const text = encoded orelse return null;
+    if (text.len != 32) return error.InvalidTransactionSessionRecord;
+    var lineage: [16]u8 = undefined;
+    _ = std.fmt.hexToBytes(&lineage, text) catch return error.InvalidTransactionSessionRecord;
+    try validateCoordinatorLineage(group, lineage);
+    return lineage;
+}
+
 pub const PendingTerminalAcknowledgement = struct {
     txn_id: db_mod.types.TxnId,
     owner_node_id: u64,
     coordinator_group_id: u64,
     coordinator_table_name: []u8,
+    coordinator_lineage: ?[16]u8 = null,
 
     pub fn deinit(self: *PendingTerminalAcknowledgement, alloc: std.mem.Allocator) void {
         alloc.free(self.coordinator_table_name);
@@ -6812,15 +6829,23 @@ pub const SessionRegistry = struct {
         coordinator_group_id: ?u64,
         coordinator_table_name: ?[]const u8,
     ) !?void {
-        return self.recordTerminalCommitBound(alloc, txn_id, status, repair_required, coordinator_group_id, coordinator_table_name, null);
+        return self.recordTerminalCommitBound(alloc, txn_id, status, repair_required, coordinator_group_id, coordinator_table_name, null, null);
     }
 
     pub fn recordTerminalCommitForMutation(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, status: TerminalCommitStatus, repair_required: bool, coordinator_group_id: ?u64, coordinator_table_name: ?[]const u8) !?void {
-        return self.recordTerminalCommitBound(alloc, guard.id, status, repair_required, coordinator_group_id, coordinator_table_name, guard);
+        return self.recordTerminalCommitBound(alloc, guard.id, status, repair_required, coordinator_group_id, coordinator_table_name, null, guard);
     }
 
-    fn recordTerminalCommitBound(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, status: TerminalCommitStatus, repair_required: bool, coordinator_group_id: ?u64, coordinator_table_name: ?[]const u8, guard: ?Mutation) !?void {
+    pub fn recordTerminalResult(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, status: TerminalCommitStatus, repair_required: bool, result: distributed_txn.ExecuteResult, guard: ?Mutation) !?void {
+        if (guard) |bound| if (!std.meta.eql(bound.id, txn_id)) return error.InvalidTransactionSessionRecord;
+        if (result.coordinator_lineage != null and (result.participant_count < 2 or result.participant_count > 64))
+            return error.InvalidTransactionSessionRecord;
+        return self.recordTerminalCommitBound(alloc, txn_id, status, repair_required, result.coordinator_group_id, result.coordinator_table_name, result.coordinator_lineage, guard);
+    }
+
+    fn recordTerminalCommitBound(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, status: TerminalCommitStatus, repair_required: bool, coordinator_group_id: ?u64, coordinator_table_name: ?[]const u8, coordinator_lineage: ?[16]u8, guard: ?Mutation) !?void {
         if ((coordinator_group_id == null) != (coordinator_table_name == null)) return error.InvalidTransactionSessionRecord;
+        try validateCoordinatorLineage(coordinator_group_id, coordinator_lineage);
         const session_lock = self.sessionLock(txn_id);
         session_lock.lock();
         defer session_lock.unlock();
@@ -6839,6 +6864,7 @@ pub const SessionRegistry = struct {
                 coordinator_group_id != null;
             if (!fills_provisional_repair_handoff and
                 (terminal.coordinator_group_id != coordinator_group_id or
+                    !std.meta.eql(terminal.coordinator_lineage, coordinator_lineage) or
                     !optionalStringsEqual(terminal.coordinator_table_name, coordinator_table_name)))
             {
                 return error.TransactionCoordinatorMismatch;
@@ -6854,6 +6880,7 @@ pub const SessionRegistry = struct {
             .repair_required = repair_required,
             .coordinator_group_id = coordinator_group_id,
             .coordinator_table_name = owned_coordinator_table_name,
+            .coordinator_lineage = coordinator_lineage,
             .coordinator_acknowledged = coordinator_acknowledged,
             .commit_version = commit_version,
         };
@@ -7575,6 +7602,7 @@ pub const SessionRegistry = struct {
                 .owner_node_id = owner_node_id,
                 .coordinator_group_id = group_id,
                 .coordinator_table_name = try alloc.dupe(u8, table_name),
+                .coordinator_lineage = terminal.coordinator_lineage,
             } };
         }
         if (candidate.commit_body_digest == null or !candidate.commit_execution_started) return null;
@@ -12034,6 +12062,11 @@ fn encodeSessionRecordWithListingLimit(alloc: std.mem.Allocator, session: Sessio
         } else {
             try out.appendSlice(alloc, "null");
         }
+        if (terminal.coordinator_lineage) |lineage| {
+            try validateCoordinatorLineage(terminal.coordinator_group_id, lineage);
+            try out.appendSlice(alloc, ",\"coordinator_lineage\":");
+            try appendJsonString(alloc, &out, &std.fmt.bytesToHex(lineage, .lower));
+        }
         try out.appendSlice(alloc, ",\"coordinator_acknowledged\":");
         try out.appendSlice(alloc, if (terminal.coordinator_acknowledged) "true" else "false");
         try out.appendSlice(alloc, ",\"repair_required\":");
@@ -12156,6 +12189,7 @@ fn decodeOwnedSealedRecovery(alloc: std.mem.Allocator, id: db_mod.types.TxnId, b
             status: TerminalCommitStatus,
             coordinator_group_id: ?u64,
             coordinator_table_name: ?[]const u8,
+            coordinator_lineage: ?[]const u8 = null,
             coordinator_acknowledged: bool = false,
             repair_required: bool = false,
         } = null,
@@ -12193,6 +12227,7 @@ fn decodeOwnedSealedRecovery(alloc: std.mem.Allocator, id: db_mod.types.TxnId, b
         session.terminal_commit = .{
             .status = terminal.status,
             .coordinator_group_id = terminal.coordinator_group_id,
+            .coordinator_lineage = try decodeCoordinatorLineage(terminal.coordinator_group_id, terminal.coordinator_lineage),
             .coordinator_table_name = if (terminal.coordinator_table_name) |name| try alloc.dupe(u8, name) else null,
             .coordinator_acknowledged = terminal.coordinator_acknowledged,
             .repair_required = terminal.repair_required,
@@ -12527,12 +12562,17 @@ fn decodeSessionObject(alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, obj
                 .bool => |required| required,
                 else => return error.InvalidTransactionSessionRecord,
             } else false;
+            const lineage = try decodeCoordinatorLineage(coordinator_group_id, if (terminal_obj.get("coordinator_lineage")) |value| switch (value) {
+                .string => |text| text,
+                else => return error.InvalidTransactionSessionRecord,
+            } else null);
             const coordinator_table_name = if (coordinator_table_name_text) |value| try alloc.dupe(u8, value) else null;
             session.terminal_commit = .{
                 .status = status,
                 .repair_required = repair_required,
                 .coordinator_group_id = coordinator_group_id,
                 .coordinator_table_name = coordinator_table_name,
+                .coordinator_lineage = lineage,
                 .coordinator_acknowledged = coordinator_acknowledged,
                 .commit_version = if (terminal_obj.get("commit_version")) |value| switch (value) {
                     .null => null,
@@ -13176,13 +13216,13 @@ test "durable transaction sessions retain terminal commit coordinator handoff" {
         defer writer.deinit(std.testing.allocator);
         const session = try writer.begin(std.testing.allocator, .{ .sync_level = .write }, 7);
         txn_id = session.txn_id;
-        try std.testing.expect((try writer.recordTerminalCommitWithRepair(
+        try std.testing.expect((try writer.recordTerminalResult(
             std.testing.allocator,
             txn_id,
             .committed_visibility_pending,
             true,
-            7001,
-            "docs",
+            .{ .participant_count = 2, .coordinator_group_id = 7001, .coordinator_table_name = "docs", .coordinator_lineage = @splat(7) },
+            null,
         )) != null);
     }
 
@@ -13195,6 +13235,24 @@ test "durable transaction sessions retain terminal commit coordinator handoff" {
     try std.testing.expectEqual(@as(?u64, 7001), terminal.coordinator_group_id);
     try std.testing.expectEqualStrings("docs", terminal.coordinator_table_name.?);
     try std.testing.expect(!terminal.coordinator_acknowledged);
+    try std.testing.expectEqualDeep(@as([16]u8, @splat(7)), terminal.coordinator_lineage.?);
+    // Neither a one-table ACK nor an ACK for the same group on a new
+    // lineage can substitute for the decision kept across a cold reopen.
+    try std.testing.expectError(error.TransactionCoordinatorMismatch, reader.recordTerminalCommit(
+        std.testing.allocator,
+        txn_id,
+        .committed,
+        7001,
+        "docs",
+    ));
+    try std.testing.expectError(error.TransactionCoordinatorMismatch, reader.recordTerminalResult(
+        std.testing.allocator,
+        txn_id,
+        .committed,
+        false,
+        .{ .participant_count = 2, .coordinator_group_id = 7001, .coordinator_table_name = "docs", .coordinator_lineage = @splat(8) },
+        null,
+    ));
     try std.testing.expectError(error.TransactionCoordinatorMismatch, reader.recordTerminalCommit(
         std.testing.allocator,
         txn_id,
@@ -16115,12 +16173,22 @@ fn beginPrivateCommitFixture(registry: *SessionRegistry, alloc: std.mem.Allocato
 }
 
 test "distributed txn private COMMIT delivery retains exact cold decisions through failed adoption and ACK replay" {
+    try exercisePrivateDelivery(false);
+    try exercisePrivateDelivery(true);
+}
+
+fn exercisePrivateDelivery(mixed: bool) !void {
     const a = std.testing.allocator;
     const P = @import("../system_catalog/prepared_transactions.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const tables = [_]distributed_txn.TableCommitRequest{.{ .table_name = "docs", .writes = &.{} }};
-    const encoded = try encodeExecutionPlan(a, &tables);
+    const cohort = try P.mixedParticipantsForTest(@splat('1'));
+    const manifest: []const P.Participant = if (mixed) &cohort else &.{};
+    const tables: []const distributed_txn.TableCommitRequest = if (mixed)
+        &.{ .{ .table_name = cohort[0].table_name }, .{ .table_name = cohort[1].table_name } }
+    else
+        &.{.{ .table_name = "docs" }};
+    const encoded = try encodeExecutionPlan(a, tables);
     defer a.free(encoded);
     for ([_]bool{ false, true }, 0..) |aborted, number| {
         const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/private-delivery-{d}", .{ tmp.sub_path, number }, 0);
@@ -16136,12 +16204,16 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
             var sessions = SessionRegistry.init(&durable);
             defer sessions.deinit(a);
             if (phase == 0) {
-                const session = try beginPrivateCommitFixture(&sessions, a, if (aborted) .propose else .write);
+                const sync_level: db_mod.types.SyncLevel = if (aborted) .propose else .write;
+                const session = if (mixed) try sessions.begin(a, .{
+                    .sync_level = sync_level,
+                    .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write },
+                }, 7) else try beginPrivateCommitFixture(&sessions, a, sync_level);
                 txn_id = session.txn_id;
                 _ = (try sessions.createNamedSavepoint(a, try sessions.mutation(a, txn_id, ((try sessions.readInfo(txn_id)).?).version.owner), "before_commit")).?;
-                const identity: P.Identity = .{ .kind = .session_commit, .session = .{ .owner_node_id = 7, .connection_id = @splat('a') }, .gid = "", .database_id = 1, .principal = .bootstrap, .txn_id = txn_id, .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = session.begin_timestamp, .expires_at_unix_ns = session.begin_timestamp + 60 * std.time.ns_per_s, .plan_digest = try P.planDigest(encoded), .manifest_digest = try P.manifestDigest(a, &.{}, @splat('1')) };
-                const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = &.{} };
-                var plan = (try sessions.sealExternalExecutionPlan(a, txn_id, seal, &tables)).?;
+                const identity: P.Identity = .{ .kind = .session_commit, .session = .{ .owner_node_id = 7, .connection_id = if (mixed) null else @splat('a'), .mixed_statement = mixed }, .gid = "", .database_id = 1, .principal = .bootstrap, .txn_id = txn_id, .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = session.begin_timestamp, .expires_at_unix_ns = session.begin_timestamp + 60 * std.time.ns_per_s, .plan_digest = try P.planDigest(encoded), .manifest_digest = try P.manifestDigest(a, manifest, @splat('1')) };
+                const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = manifest };
+                var plan = (try sessions.sealExternalExecutionPlan(a, txn_id, seal, tables)).?;
                 defer plan.deinit();
                 expected_seal = (try sessions.externalPreparationSeal(a, txn_id)).?;
                 var pending = (try durable.loadInto(a, txn_id)).?;
@@ -16168,6 +16240,12 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
                         10 => wrong.decision.?.sync_level = .propose,
                         11 => wrong.decision.?.status = if (aborted) .committed else .aborted,
                         12 => {
+                            // A valid connection-scoped receipt must never
+                            // complete a mixed tenant session.
+                            if (mixed) {
+                                wrong.session.mixed_statement = false;
+                                wrong.session.connection_id = @splat('b');
+                            }
                             var incarnation: [16]u8 = undefined;
                             _ = try std.fmt.hexToBytes(&incarnation, &receipt.owner.metadata_incarnation);
                             wrong.lock_scope = .{ .backend = .{ .incarnation = incarnation, .id = @splat(8), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(7), .executor = @splat(6) } };

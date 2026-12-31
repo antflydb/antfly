@@ -103,7 +103,7 @@ pub const Policy = struct {
     wire: Wire = .catalog,
     route: enum { forwardable, assigned_worker } = .forwardable,
     pre_admission: enum { propagate, not_applied } = .propagate,
-    read_strategy: enum { ordinary, retirement, relation_boot, lock, writer_resume, successor_ready, successor_plan, write_validation } = .ordinary,
+    read_strategy: enum { ordinary, retirement, relation_boot, lock, writer_resume, successor_ready, successor_plan, write_preparation, write_validation } = .ordinary,
 
     // An exact receipt can be served at any linearizable cut. Ordinary
     // operations additionally require a host able to accept proposals.
@@ -143,6 +143,15 @@ pub const Policy = struct {
     // Restore RPCs carry an explicit assignment. Other workers take it
     // from the internal request context and cannot create an assignment.
     assignment: enum { none, publication, restore } = .none,
+
+    /// The remote catalog carries an authenticated command, but never
+    /// delegates the local maintenance pass that captured metadata_work.
+    pub fn requiresLocalAssignment(self: Policy) bool {
+        return switch (self.assignment) {
+            .none, .restore => false,
+            .publication => true,
+        };
+    }
 };
 
 pub fn definition(tag: Tag) Policy {
@@ -300,7 +309,7 @@ pub fn definition(tag: Tag) Policy {
         .graph_authority => .{ .access = .read, .grant = .service },
         .snapshot => .{ .access = .read, .grant = .service },
         .resolve => .{ .access = .read, .grant = .service },
-        .resolve_many => .{ .access = .read, .grant = .principal, .authority = .resolution_policy },
+        .resolve_many => .{ .read_strategy = .write_preparation, .access = .read, .grant = .principal, .authority = .resolution_policy },
         .sql_view_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .decoder = .view },
         .sql_prepared_read => .{ .access = .read, .grant = .admin },
         .transaction_session_read => .{ .access = .read, .grant = .admin, .protocol = .replicated_session_journal },
@@ -313,16 +322,31 @@ pub fn definition(tag: Tag) Policy {
         .sql_restore_reserve => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional },
         .sql_prepared_outcome => .{ .access = .read, .grant = .admin },
         .sql_authorization_read => .{ .access = .read, .grant = .admin },
-        .sql_authorization_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_authorization_outcome => .{ .access = .read, .grant = .admin },
         .sql_index_annotations => .{ .access = .read, .grant = .admin },
         .sql_collation_snapshot => .{ .access = .read, .grant = .admin },
         .sql_type_snapshot => .{ .access = .read, .grant = .admin },
         .sql_type_bindings => .{ .access = .read, .grant = .admin },
-        .sql_type_mutate => .{ .pre_admission = .not_applied, .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional },
+        // These journaled DDL handlers observe submission at the proposal.
+        // A failed decoder check or authority lookup can precede that point.
+        .sql_catalog_mutate,
+        .sql_type_mutate,
+        .sql_authorization_mutate,
+        .sql_cast_mutate,
+        .sql_routine_mutate,
+        .sql_native_index_mutate,
+        .sql_extension_mutate,
+        .sql_sequence_mutate,
+        => .{
+            .access = .mutation,
+            .grant = .admin,
+            .submission = .handler,
+            .pre_admission = .not_applied,
+            .decoder = if (tag == .sql_catalog_mutate) .sql_catalog else .transition,
+            .retry = .conditional,
+        },
         .sql_type_outcome => .{ .access = .read, .grant = .admin },
         .sql_cast_snapshot => .{ .access = .read, .grant = .admin, .snapshot_capability = true },
-        .sql_cast_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_cast_outcome => .{ .access = .read, .grant = .admin },
         .sql_routine_snapshot => .{ .access = .read, .grant = .admin, .snapshot_capability = true },
         .sql_publication_capture_work => .{ .access = .read, .grant = .admin, .setting_read = true, .worker = .publication, .authority = .publication },
@@ -330,21 +354,16 @@ pub fn definition(tag: Tag) Policy {
         .sql_publication_slot_control => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent, .authority = .publication },
         .sql_publication_collection_ack => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent, .assignment = .publication, .worker = .publication, .authority = .publication },
         .sql_catalog_prepare => .{ .access = .read, .grant = .admin, .retry = .conditional },
-        .sql_catalog_mutate => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .decoder = .sql_catalog },
         .sql_catalog_outcome => .{ .access = .read, .grant = .admin, .consistency = .linearizable_receipt },
         .sql_native_index_prepare => .{ .access = .read, .grant = .admin },
-        .sql_native_index_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_native_index_outcome => .{ .access = .read, .grant = .admin },
         .sql_extension_snapshot => .{ .access = .read, .grant = .admin, .retry = .conditional },
-        .sql_extension_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_extension_outcome => .{ .access = .read, .grant = .admin },
-        .sql_routine_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_routine_outcome => .{ .access = .read, .grant = .admin },
         .sql_sequence_admission_head => .{ .access = .read, .grant = .admin },
         .sql_column_sequence_handoffs => .{ .access = .read, .grant = .admin },
         .sql_sequence_prepare => .{ .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_sequence_snapshot => .{ .access = .read, .grant = .admin, .authority = .sequence_retirement },
-        .sql_sequence_mutate => .{ .pre_admission = .not_applied, .access = .mutation, .grant = .admin, .retry = .conditional },
         .sql_sequence_outcome => .{ .access = .read, .grant = .admin },
         .sql_sequence_counter_mutate => .{ .access = .mutation, .grant = .admin, .retry = .conditional, .projection = .independent },
         .sql_sequence_counter_outcome => .{ .access = .read, .grant = .admin },
@@ -367,10 +386,10 @@ pub fn definition(tag: Tag) Policy {
         .schema_validation_receipt_read => .{ .access = .read, .grant = .service, .setting_read = true, .authority = .schema_validation, .consistency = .linearizable_receipt },
         .schema_validation_status => .{ .access = .read, .grant = .admin, .authority = .schema_validation, .consistency = .linearizable_receipt },
         .schema_validation_submit => .{ .wire = .schema_validation, .access = .mutation, .grant = .admission, .setting_read = true, .submission = .handler, .retry = .conditional, .pre_admission = .not_applied, .decoder = .schema_validation, .worker = .maintenance, .authority = .schema_validation },
-        .sql_graph_preparation_read => .{ .access = .read, .grant = .admin, .setting_read = true },
+        .sql_graph_preparation_read => .{ .read_strategy = .write_preparation, .access = .read, .grant = .admin, .setting_read = true },
         .sql_graph_preparation_admit => .{ .access = .mutation, .grant = .admin, .submission = .handler, .retry = .conditional, .projection = .independent },
         .sql_graph_preparation_outcome => .{ .access = .read, .grant = .admin, .setting_read = true },
-        .sql_trigger_snapshot => .{ .access = .read, .grant = .admin },
+        .sql_trigger_snapshot => .{ .read_strategy = .write_preparation, .access = .read, .grant = .admin },
         .managed_raft_bootstrap_ticket => .{ .access = .read, .grant = .service, .token = .file_enrollment },
         .native_memory_drop => .{ .access = .native_drop, .grant = .admin, .submission = .handler, .retry = .conditional, .authority = .memory },
     };
@@ -611,6 +630,12 @@ test "every catalog operation declares its authority, execution and retry bounda
 }
 
 test "catalog delegation binds only the authority of the verified command" {
+    try std.testing.expect(definition(.sql_publication_advance).requiresLocalAssignment());
+    try std.testing.expect(definition(.sql_publication_collection_ack).requiresLocalAssignment());
+    try std.testing.expect(!definition(.sql_publication_capture_work).requiresLocalAssignment());
+    try std.testing.expect(!definition(.sql_publication_slot_control).requiresLocalAssignment());
+    try std.testing.expect(!definition(.restore_worker_apply).requiresLocalAssignment());
+
     const grant: Context = .{ .setting_admin = true };
     const fk: Call = .{ .fk_generation_table_locked = undefined };
     const index: Call = .{ .relational_index_owner_ack = undefined };
@@ -690,10 +715,6 @@ test "catalog delegation gates storage policy status before a replicated read" {
 }
 
 test "catalog routing preserves admission certainty and capability floors" {
-    const call: Call = .{ .sql_sequence_mutate = undefined };
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.NotLeader, false));
-    try std.testing.expectEqual(error.MetadataMutationNotApplied, call.routedMutationError(error.ConcurrencyUnavailable, false));
-    try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, call.routedMutationError(error.MetadataMutationOutcomeUnknown, true));
     const enroll: Call = .{ .store_root_enroll = undefined };
     try std.testing.expect(enroll.tracksSQLSubmission());
     try std.testing.expectEqual(error.MetadataMutationNotApplied, enroll.routedMutationError(error.NotLeader, false));
@@ -705,7 +726,18 @@ test "catalog routing preserves admission certainty and capability floors" {
     try std.testing.expectEqual(error.NotLeader, ordinary.routedMutationError(error.NotLeader, false));
     const raw: Call = .{ .schema_validation_submit = "" };
     try std.testing.expectEqual(.schema_validation, raw.wire());
-    for ([_]Call{ raw, call, enroll }) |operation| {
+    const journaled = [_]Call{
+        .{ .sql_catalog_mutate = undefined },
+        .{ .sql_sequence_mutate = undefined },
+        .{ .sql_native_index_mutate = undefined },
+        .{ .sql_extension_mutate = undefined },
+        .{ .sql_type_mutate = undefined },
+        .{ .sql_authorization_mutate = undefined },
+        .{ .sql_cast_mutate = undefined },
+        .{ .sql_routine_mutate = undefined },
+    };
+    for (journaled) |mutation_call| try std.testing.expect(mutation_call.tracksSQLSubmission());
+    for ([_]Call{ raw, enroll } ++ journaled) |operation| {
         for ([_]anyerror{ error.NotLeader, error.ConcurrencyUnavailable, error.DeadlineExceeded, error.Timeout }) |err| {
             try std.testing.expectEqual(error.MetadataMutationNotApplied, operation.routedMutationError(err, false));
             try std.testing.expectEqual(error.MetadataMutationOutcomeUnknown, operation.routedMutationError(err, true));

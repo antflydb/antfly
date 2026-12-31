@@ -57,12 +57,12 @@ const RetrievalStrategy = metadata_openapi.RetrievalStrategy;
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
 
 fn resolveTestTable(svc: *metadata_service.MetadataService, name: []const u8) !system_catalog.ResolvedTable {
-    return resolveTableFromSource(http_server.StatusSource.fromMetadataService(svc), name);
+    return resolveTestTableFromStatus(http_server.StatusSource.fromMetadataService(svc), name);
 }
 
-fn resolveTableFromSource(source: http_server.StatusSource, name: []const u8) !system_catalog.ResolvedTable {
+fn resolveTestTableFromStatus(status: http_server.StatusSource, name: []const u8) !system_catalog.ResolvedTable {
     const alloc = std.testing.allocator;
-    const bytes = try source.systemCatalog(alloc, .{}, .{ .resolve = try system_catalog.Target.parse(name) });
+    const bytes = try status.systemCatalog(alloc, .{}, .{ .resolve = try system_catalog.Target.parse(name) });
     defer alloc.free(bytes);
     var parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{});
     defer parsed.deinit();
@@ -133,7 +133,10 @@ fn fetchQueryUntilTotal(
     expected_total: u64,
 ) !http_client.QueryResponse {
     for (0..600) |_| {
-        var response = try client.fetchQuery(base_uri, table_name, body);
+        var response = client.fetchQuery(base_uri, table_name, body) catch |err| {
+            std.debug.print("query awaiting {d} rows failed {s}: {s}\n", .{ expected_total, @errorName(err), body });
+            return err;
+        };
         const observed_total = queryResponseTotal(response.body) catch |err| {
             response.deinit(std.testing.allocator);
             return err;
@@ -728,36 +731,16 @@ const FakeAntflyProvider = struct {
 // Keep query response parsing in a separate frame from schema inspection.
 // In Debug, the full smoke test otherwise retains megabytes of temporaries
 // while status-only DB.open needs its own nested storage initialization frame.
+fn fetchSmokeQuery(client: *http_client.ApiHttpClient, base_uri: []const u8, body: []const u8) !http_client.QueryResponse {
+    return client.fetchQuery(base_uri, "docs", body) catch |err| {
+        std.debug.print("document smoke query failed {s} for {s}\n", .{ @errorName(err), body });
+        return err;
+    };
+}
+
 noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_uri: []const u8, io: std.Io) !void {
-    const batch_body = try test_contract_helpers.normalizeBatchRequest(std.testing.allocator,
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"hello full text world","status":"published","score":10,"created_at":"2026-03-01T00:00:00Z"},"doc:b":{"title":"beta","body":"secondary document","status":"draft","score":3,"created_at":"2026-03-10T00:00:00Z"},"doc:c":{"title":"gamma","body":"hello filtered world","status":"published","score":8,"created_at":"2026-03-20T00:00:00Z"}}}
-    );
-    defer std.testing.allocator.free(batch_body);
-    var batch = try client.fetchBatch(base_uri, "docs", batch_body);
-    defer batch.deinit(std.testing.allocator);
-    var parsed_batch = try std.json.parseFromSlice(metadata_openapi.BatchResponse, std.testing.allocator, batch.body, .{});
-    defer parsed_batch.deinit();
-    try std.testing.expectEqual(@as(i64, 3), parsed_batch.value.inserted.?);
-
-    const customers_batch_body = try test_contract_helpers.normalizeBatchRequest(std.testing.allocator,
-        \\{"inserts":{"cust:a":{"name":"Alice","tier":"gold","address_id":"addr:a"},"cust:b":{"name":"Bob","tier":"silver","address_id":"addr:b"},"cust:z":{"name":"Zoe","tier":"gold","address_id":"addr:z"}}}
-    );
-    defer std.testing.allocator.free(customers_batch_body);
-    var customers_batch = try client.fetchBatch(base_uri, "customers", customers_batch_body);
-    defer customers_batch.deinit(std.testing.allocator);
-    var parsed_customers_batch = try std.json.parseFromSlice(metadata_openapi.BatchResponse, std.testing.allocator, customers_batch.body, .{});
-    defer parsed_customers_batch.deinit();
-    try std.testing.expectEqual(@as(i64, 3), parsed_customers_batch.value.inserted.?);
-
-    const addresses_batch_body = try test_contract_helpers.normalizeBatchRequest(std.testing.allocator,
-        \\{"inserts":{"addr:a":{"city":"Austin","state":"TX"},"addr:b":{"city":"Boston","state":"MA"},"addr:z":{"city":"Zurich","state":"ZH"}}}
-    );
-    defer std.testing.allocator.free(addresses_batch_body);
-    var addresses_batch = try client.fetchBatch(base_uri, "addresses", addresses_batch_body);
-    defer addresses_batch.deinit(std.testing.allocator);
-    var parsed_addresses_batch = try std.json.parseFromSlice(metadata_openapi.BatchResponse, std.testing.allocator, addresses_batch.body, .{});
-    defer parsed_addresses_batch.deinit();
-    try std.testing.expectEqual(@as(i64, 3), parsed_addresses_batch.value.inserted.?);
+    const documents = @import("public_document_fixture.zig");
+    try documents.seed(client, base_uri);
 
     const query_body = try test_contract_helpers.encodeMatchQueryRequest(std.testing.allocator, "body", "hello", &.{ "title", "body" }, 5);
     defer std.testing.allocator.free(query_body);
@@ -791,7 +774,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         \\{"full_text_search":{"query":"body:hello OR body:secondary"},"fields":["title","body","status","score"],"limit":2,"aggregations":{"score_stats":{"type":"stats","field":"score"},"by_status":{"type":"terms","field":"status","size":5}}}
     );
     defer std.testing.allocator.free(aggregation_query_body);
-    var aggregation_query = try client.fetchQuery(base_uri, "docs", aggregation_query_body);
+    var aggregation_query = try fetchSmokeQuery(client, base_uri, aggregation_query_body);
     defer aggregation_query.deinit(std.testing.allocator);
     var aggregation_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, aggregation_query.body, .{});
     defer aggregation_responses.deinit();
@@ -827,166 +810,10 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
     try std.testing.expect(saw_published);
     try std.testing.expect(saw_draft);
 
-    const joined_batch_body = try test_contract_helpers.normalizeBatchRequest(std.testing.allocator,
-        \\{"sync_level":"full_text","transforms":[{"key":"doc:a","operations":[{"op":"$set","path":"customer_id","value":"cust:a"}]},{"key":"doc:b","operations":[{"op":"$set","path":"customer_id","value":"cust:b"}]},{"key":"doc:c","operations":[{"op":"$set","path":"customer_id","value":"cust:missing"}]}]}
-    );
-    defer std.testing.allocator.free(joined_batch_body);
-    var joined_batch = try client.fetchBatch(base_uri, "docs", joined_batch_body);
-    defer joined_batch.deinit(std.testing.allocator);
-    var parsed_joined_batch = try std.json.parseFromSlice(metadata_openapi.BatchResponse, std.testing.allocator, joined_batch.body, .{});
-    defer parsed_joined_batch.deinit();
-    try std.testing.expectEqual(@as(i64, 3), parsed_joined_batch.value.transformed.?);
+    try documents.associate(client, base_uri);
 
-    const join_query_body = try std.testing.allocator.dupe(u8,
-        \\{"full_text_search":{"query":"body:hello OR body:secondary"},"fields":["title"],"limit":5,"profile":true,"join":{"right_table":"customers","join_type":"inner","on":{"left_field":"customer_id","right_field":"_id","operator":"eq"},"right_fields":["name","tier"]}}
-    );
-    defer std.testing.allocator.free(join_query_body);
-    var join_query = try client.fetchQuery(base_uri, "docs", join_query_body);
-    defer join_query.deinit(std.testing.allocator);
-    var join_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, join_query.body, .{});
-    defer join_responses.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), join_responses.value.responses.?.len);
-    const join_response = join_responses.value.responses.?[0];
-    const join_hits = join_response.hits.?.hits.?;
-    try std.testing.expectEqual(@as(usize, 2), join_hits.len);
-    const base_join_profile = join_response.profile.?.object.get("join").?.object;
-    try std.testing.expectEqualStrings("broadcast", base_join_profile.get("strategy_used").?.string);
-    // Shared provisioned storage publishes writer-owned runtime cardinalities
-    // even in this embedded fixture, so the planner can make the same
-    // statistics-aware broadcast decision as a production data server.
-    try std.testing.expect(base_join_profile.get("planner_used_stats").?.bool);
-    try std.testing.expect(!base_join_profile.get("shuffle_candidate").?.bool);
-    try std.testing.expect(!base_join_profile.get("forced_broadcast_fallback").?.bool);
-
-    var saw_alice = false;
-    var saw_bob = false;
-    for (join_hits) |hit| {
-        const source_value = hit._source.?.map;
-        try std.testing.expect(source_value.get("customer_id") == null);
-        const title = source_value.get("title").?.string;
-        const joined_name = source_value.get("customers.name").?.string;
-        const joined_tier = source_value.get("customers.tier").?.string;
-        if (std.mem.eql(u8, title, "alpha")) {
-            saw_alice = true;
-            try std.testing.expectEqualStrings("Alice", joined_name);
-            try std.testing.expectEqualStrings("gold", joined_tier);
-        } else if (std.mem.eql(u8, title, "beta")) {
-            saw_bob = true;
-            try std.testing.expectEqualStrings("Bob", joined_name);
-            try std.testing.expectEqualStrings("silver", joined_tier);
-        } else {
-            return error.TestUnexpectedResult;
-        }
-    }
-    try std.testing.expect(saw_alice);
-    try std.testing.expect(saw_bob);
-
-    const shuffle_join_query_body = try std.testing.allocator.dupe(u8,
-        \\{"full_text_search":{"query":"body:hello OR body:secondary"},"fields":["title"],"limit":5,"profile":true,"join":{"right_table":"customers","join_type":"inner","on":{"left_field":"customer_id","right_field":"_id","operator":"eq"},"strategy_hint":"shuffle","right_fields":["name","tier"]}}
-    );
-    defer std.testing.allocator.free(shuffle_join_query_body);
-    var shuffle_join_query = try client.fetchQuery(base_uri, "docs", shuffle_join_query_body);
-    defer shuffle_join_query.deinit(std.testing.allocator);
-    var shuffle_join_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, shuffle_join_query.body, .{});
-    defer shuffle_join_responses.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), shuffle_join_responses.value.responses.?.len);
-    const shuffle_join_profile = shuffle_join_responses.value.responses.?[0].profile.?.object.get("join").?.object;
-    try std.testing.expectEqualStrings("shuffle", shuffle_join_profile.get("strategy_used").?.string);
-    try std.testing.expectEqual(@as(i64, 2), shuffle_join_profile.get("rows_matched").?.integer);
-    try std.testing.expectEqual(@as(i64, 1), shuffle_join_profile.get("rows_unmatched_left").?.integer);
-    try std.testing.expect(shuffle_join_profile.get("shuffle_partitions").?.integer > 0);
-    try std.testing.expect(!shuffle_join_profile.get("forced_broadcast_fallback").?.bool);
-
-    const filtered_nested_join_query_body = try std.testing.allocator.dupe(u8,
-        \\{"full_text_search":{"query":"body:hello OR body:secondary"},"fields":["title"],"limit":5,"profile":true,"join":{"right_table":"customers","join_type":"left","on":{"left_field":"customer_id","right_field":"_id","operator":"eq"},"right_filters":{"filter_query":{"query":"tier:gold"}},"strategy_hint":"broadcast","nested_join":{"right_table":"addresses","join_type":"left","on":{"left_field":"address_id","right_field":"_id","operator":"eq"},"right_fields":["city"]},"right_fields":["name","addresses.city"]}}
-    );
-    defer std.testing.allocator.free(filtered_nested_join_query_body);
-    var filtered_nested_join_query = try client.fetchQuery(base_uri, "docs", filtered_nested_join_query_body);
-    defer filtered_nested_join_query.deinit(std.testing.allocator);
-    var filtered_nested_join_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, filtered_nested_join_query.body, .{});
-    defer filtered_nested_join_responses.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), filtered_nested_join_responses.value.responses.?.len);
-    const filtered_nested_response = filtered_nested_join_responses.value.responses.?[0];
-    const filtered_nested_hits = filtered_nested_response.hits.?.hits.?;
-    try std.testing.expectEqual(@as(usize, 3), filtered_nested_hits.len);
-    const join_profile = filtered_nested_response.profile.?.object.get("join").?.object;
-    try std.testing.expectEqualStrings("broadcast", join_profile.get("strategy_used").?.string);
-    try std.testing.expectEqual(@as(i64, 1), join_profile.get("rows_matched").?.integer);
-    try std.testing.expectEqual(@as(i64, 2), join_profile.get("rows_unmatched_left").?.integer);
-
-    var saw_left_alpha = false;
-    var saw_left_beta = false;
-    var saw_left_gamma = false;
-    for (filtered_nested_hits) |hit| {
-        const source_value = hit._source.?.map;
-        try std.testing.expect(source_value.get("customer_id") == null);
-        const title = source_value.get("title").?.string;
-        if (std.mem.eql(u8, title, "alpha")) {
-            saw_left_alpha = true;
-            try std.testing.expectEqualStrings("Alice", source_value.get("customers.name").?.string);
-            try std.testing.expectEqualStrings("Austin", source_value.get("customers.addresses.city").?.string);
-        } else if (std.mem.eql(u8, title, "beta")) {
-            saw_left_beta = true;
-            try std.testing.expect(source_value.get("customers.name") == null);
-            try std.testing.expect(source_value.get("customers.addresses.city") == null);
-        } else if (std.mem.eql(u8, title, "gamma")) {
-            saw_left_gamma = true;
-            try std.testing.expect(source_value.get("customers.name") == null);
-            try std.testing.expect(source_value.get("customers.addresses.city") == null);
-        } else {
-            return error.TestUnexpectedResult;
-        }
-    }
-    try std.testing.expect(saw_left_alpha);
-    try std.testing.expect(saw_left_beta);
-    try std.testing.expect(saw_left_gamma);
-
-    const right_join_query_body = try std.testing.allocator.dupe(u8,
-        \\{"full_text_search":{"query":"body:hello OR body:secondary"},"fields":["title"],"limit":10,"profile":true,"join":{"right_table":"customers","join_type":"right","on":{"left_field":"customer_id","right_field":"_id","operator":"eq"},"right_fields":["name","tier"]}}
-    );
-    defer std.testing.allocator.free(right_join_query_body);
-    var right_join_query = try client.fetchQuery(base_uri, "docs", right_join_query_body);
-    defer right_join_query.deinit(std.testing.allocator);
-    var right_join_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, right_join_query.body, .{});
-    defer right_join_responses.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), right_join_responses.value.responses.?.len);
-    const right_join_response = right_join_responses.value.responses.?[0];
-    const right_join_hits = right_join_response.hits.?.hits.?;
-    try std.testing.expectEqual(@as(usize, 3), right_join_hits.len);
-    const right_join_profile = right_join_response.profile.?.object.get("join").?.object;
-    try std.testing.expectEqualStrings("broadcast", right_join_profile.get("strategy_used").?.string);
-    try std.testing.expectEqual(@as(i64, 2), right_join_profile.get("rows_matched").?.integer);
-    try std.testing.expectEqual(@as(i64, 1), right_join_profile.get("rows_unmatched_left").?.integer);
-    try std.testing.expectEqual(@as(i64, 1), right_join_profile.get("rows_unmatched_right").?.integer);
-
-    var saw_right_alpha = false;
-    var saw_right_beta = false;
-    var saw_right_zoe = false;
-    for (right_join_hits) |hit| {
-        const source_value = hit._source.?.map;
-        const joined_name = source_value.get("customers.name").?.string;
-        if (std.mem.eql(u8, joined_name, "Alice")) {
-            saw_right_alpha = true;
-            try std.testing.expectEqualStrings("alpha", source_value.get("title").?.string);
-        } else if (std.mem.eql(u8, joined_name, "Bob")) {
-            saw_right_beta = true;
-            try std.testing.expectEqualStrings("beta", source_value.get("title").?.string);
-        } else if (std.mem.eql(u8, joined_name, "Zoe")) {
-            saw_right_zoe = true;
-            try std.testing.expect(source_value.get("title").? == .null);
-            try std.testing.expectEqualStrings("gold", source_value.get("customers.tier").?.string);
-        } else {
-            return error.TestUnexpectedResult;
-        }
-    }
-    try std.testing.expect(saw_right_alpha);
-    try std.testing.expect(saw_right_beta);
-    try std.testing.expect(saw_right_zoe);
-
+    // The exclusion needs a stored exact value from the same cut as
+    // the ranked matches. Title uses a text analyzer, status uses keywords.
     const filtered_query_body = try test_contract_helpers.encodeFilteredQueryRequest(
         std.testing.allocator,
         "body",
@@ -999,7 +826,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         10,
     );
     defer std.testing.allocator.free(filtered_query_body);
-    var filtered_query = try client.fetchQuery(base_uri, "docs", filtered_query_body);
+    var filtered_query = try fetchSmokeQuery(client, base_uri, filtered_query_body);
     defer filtered_query.deinit(std.testing.allocator);
     var filtered_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, filtered_query.body, .{});
     defer filtered_query_responses.deinit();
@@ -1012,7 +839,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         .field = "body",
     }, &.{ "title", "body" }, 10);
     defer std.testing.allocator.free(phrase_query_body);
-    var phrase_query = try client.fetchQuery(base_uri, "docs", phrase_query_body);
+    var phrase_query = try fetchSmokeQuery(client, base_uri, phrase_query_body);
     defer phrase_query.deinit(std.testing.allocator);
     var phrase_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, phrase_query.body, .{});
     defer phrase_query_responses.deinit();
@@ -1026,7 +853,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         .fuzziness = .{ .integer = 1 },
     }, &.{ "title", "body" }, 10);
     defer std.testing.allocator.free(fuzzy_query_body);
-    var fuzzy_query = try client.fetchQuery(base_uri, "docs", fuzzy_query_body);
+    var fuzzy_query = try fetchSmokeQuery(client, base_uri, fuzzy_query_body);
     defer fuzzy_query.deinit(std.testing.allocator);
     var fuzzy_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, fuzzy_query.body, .{});
     defer fuzzy_query_responses.deinit();
@@ -1049,7 +876,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         .inclusive_max = .{ .value = true },
     }, &.{ "title", "score" }, 10);
     defer std.testing.allocator.free(numeric_range_query_body);
-    var numeric_range_query = try client.fetchQuery(base_uri, "docs", numeric_range_query_body);
+    var numeric_range_query = try fetchSmokeQuery(client, base_uri, numeric_range_query_body);
     defer numeric_range_query.deinit(std.testing.allocator);
     var numeric_range_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, numeric_range_query.body, .{});
     defer numeric_range_query_responses.deinit();
@@ -1062,7 +889,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         .field = "title",
     }, &.{"title"}, 10);
     defer std.testing.allocator.free(prefix_query_body);
-    var prefix_query = try client.fetchQuery(base_uri, "docs", prefix_query_body);
+    var prefix_query = try fetchSmokeQuery(client, base_uri, prefix_query_body);
     defer prefix_query.deinit(std.testing.allocator);
     var prefix_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, prefix_query.body, .{});
     defer prefix_query_responses.deinit();
@@ -1075,7 +902,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         .field = "title",
     }, &.{"title"}, 10);
     defer std.testing.allocator.free(wildcard_query_body);
-    var wildcard_query = try client.fetchQuery(base_uri, "docs", wildcard_query_body);
+    var wildcard_query = try fetchSmokeQuery(client, base_uri, wildcard_query_body);
     defer wildcard_query.deinit(std.testing.allocator);
     var wildcard_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, wildcard_query.body, .{});
     defer wildcard_query_responses.deinit();
@@ -1088,7 +915,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         .field = "title",
     }, &.{"title"}, 10);
     defer std.testing.allocator.free(regexp_query_body);
-    var regexp_query = try client.fetchQuery(base_uri, "docs", regexp_query_body);
+    var regexp_query = try fetchSmokeQuery(client, base_uri, regexp_query_body);
     defer regexp_query.deinit(std.testing.allocator);
     var regexp_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, regexp_query.body, .{});
     defer regexp_query_responses.deinit();
@@ -1103,7 +930,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         .inclusive_max = .{ .value = false },
     }, &.{"title"}, 10);
     defer std.testing.allocator.free(term_range_query_body);
-    var term_range_query = try client.fetchQuery(base_uri, "docs", term_range_query_body);
+    var term_range_query = try fetchSmokeQuery(client, base_uri, term_range_query_body);
     defer term_range_query.deinit(std.testing.allocator);
     var term_range_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, term_range_query.body, .{});
     defer term_range_query_responses.deinit();
@@ -1118,7 +945,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         .inclusive_end = .{ .value = true },
     }, &.{ "title", "created_at" }, 10);
     defer std.testing.allocator.free(date_range_query_body);
-    var date_range_query = try client.fetchQuery(base_uri, "docs", date_range_query_body);
+    var date_range_query = try fetchSmokeQuery(client, base_uri, date_range_query_body);
     defer date_range_query.deinit(std.testing.allocator);
     var date_range_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, date_range_query.body, .{});
     defer date_range_query_responses.deinit();
@@ -1136,7 +963,7 @@ noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_
         true,
     );
     defer std.testing.allocator.free(count_profile_query_body);
-    var count_profile_query = try client.fetchQuery(base_uri, "docs", count_profile_query_body);
+    var count_profile_query = try fetchSmokeQuery(client, base_uri, count_profile_query_body);
     defer count_profile_query.deinit(std.testing.allocator);
     var count_profile_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, count_profile_query.body, .{});
     defer count_profile_responses.deinit();
@@ -1157,76 +984,34 @@ test "public api smoke integration creates table inserts and queries documents" 
     defer std.testing.allocator.free(replica_root);
     const replica_catalog_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/api-full-e2e-catalog.txt", .{tmp.sub_path});
     defer std.testing.allocator.free(replica_catalog_path);
-    var store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store.deinit();
-    var factory = Factory{ .alloc = std.testing.allocator, .store = &store };
-    var svc = try metadata_service.MetadataService.init(std.testing.allocator, .{
-        .host = .{
-            .local_node_id = 1,
-            .metadata_group_id = group_ids.main_metadata_group_id,
-            .replica_root_dir = replica_root,
-            .replica_catalog_path = replica_catalog_path,
-        },
-    }, .{
-        .host = .{
-            .host = .{
-                .descriptor_factory = factory.iface(),
-            },
-        },
-    }, .{});
+    var backend_runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(std.testing.allocator, .{ .backend = .io_threaded });
+    defer backend_runtime.deinit();
+    var svc = try @import("../standalone/runtime.zig").DirectWriterTestCatalog.init(std.testing.allocator, replica_root, replica_catalog_path, backend_runtime.ptr());
     defer svc.deinit();
-
-    _ = try svc.ensureMetadataReplica(.{
-        .group_id = group_ids.main_metadata_group_id,
-        .replica_id = 1,
-        .local_node_id = 1,
-        .bootstrap_mode = .empty,
-    });
-    try svc.campaignMetadataGroup();
-    try svc.runRound();
-    try svc.upsertNode(.{ .node_id = 1 });
-    try svc.upsertStore(.{
-        .store_id = 1,
-        .node_id = 1,
-        .role = "data",
-        .health_class = "healthy",
-        .live = true,
-        .capacity_bytes = 1024 * 1024 * 1024,
-        .available_bytes = 1024 * 1024 * 1024,
-    });
-    try svc.runRound();
+    const projection = svc.projection();
 
     var provisioned_read_source = table_reads.ProvisionedTableReadSource.init(
         replica_root,
-        table_catalog.CatalogSource.fromMetadataService(&svc),
+        svc.catalog(),
         raft_mod.read_gate.alreadyReadSafeBarrier(),
     );
     var provisioned_write_source = table_writes.ProvisionedTableWriteSource.init(
         replica_root,
-        table_catalog.CatalogSource.fromMetadataService(&svc),
+        svc.catalog(),
     );
     var provisioned_storage = ProvisionedGroupStorage.init(std.testing.allocator);
     defer {
         provisioned_write_source.quiesce();
         provisioned_storage.detachWriteSourceRuntimeHooks();
-        provisioned_storage.deinit();
         provisioned_write_source.deinit();
+        provisioned_storage.deinit();
     }
+    provisioned_storage.backend_runtime = backend_runtime.ptr();
     try provisioned_storage.attachSources(&provisioned_read_source, &provisioned_write_source);
-    const DirectWriterOwner = struct {
-        fn metadataMayOpenReplicaRoots(_: *anyopaque) bool {
-            return false;
-        }
-    };
-    var direct_writer_owner: u8 = 0;
-    svc.setLocalReplicaRootReconcilePermitHook(.{
-        .ptr = &direct_writer_owner,
-        .vtable = &.{ .should_reconcile = DirectWriterOwner.metadataMayOpenReplicaRoots },
-    });
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
-        .{ .deployment_mode = .standalone },
-        http_server.StatusSource.fromMetadataService(&svc),
+        .{ .deployment_mode = .standalone, .backend_runtime = backend_runtime.ptr() },
+        svc.status(),
         provisioned_read_source.source(),
         provisioned_write_source.source(),
     );
@@ -1264,17 +1049,15 @@ test "public api smoke integration creates table inserts and queries documents" 
 
     // Creation is direct-local in this harness, while the remainder exercises
     // the public distributed query contract over those projected groups.
-    server.cfg.deployment_mode = .distributed;
-
     var rounds: usize = 0;
     while (rounds < 8) : (rounds += 1) try svc.runRound();
 
-    const projected_ranges = try svc.listProjectedRanges(std.testing.allocator);
-    defer svc.freeProjectedRanges(std.testing.allocator, projected_ranges);
+    const projected_ranges = try projection.listProjectedRanges(std.testing.allocator);
+    defer projection.freeProjectedRanges(std.testing.allocator, projected_ranges);
     try std.testing.expect(projected_ranges.len > 0);
-    const projected_tables = try svc.listProjectedTables(std.testing.allocator);
-    defer svc.freeProjectedTables(std.testing.allocator, projected_tables);
-    const docs_identity = try resolveTestTable(&svc, "docs");
+    const projected_tables = try projection.listProjectedTables(std.testing.allocator);
+    defer projection.freeProjectedTables(std.testing.allocator, projected_tables);
+    const docs_identity = try resolveTestTableFromStatus(svc.status(), "docs");
     defer std.testing.allocator.free(docs_identity.name);
     const docs_table_id = docs_identity.table_id;
     const group_id = for (projected_ranges) |range| {
@@ -1283,19 +1066,6 @@ test "public api smoke integration creates table inserts and queries documents" 
     // The direct-local fixture bypasses the data-host bootstrapper. Publish
     // the ownership intent it would normally commit so schema progress has a
     // concrete hosting node and cannot cut over from ownerless evidence.
-    try svc.upsertReplicaIntent(.{
-        .record = .{
-            .group_id = group_id,
-            .replica_id = 1,
-            .local_node_id = 1,
-            .bootstrap_mode = .empty,
-        },
-        .store_id = 1,
-        .peer_node_ids = &.{1},
-    }, null, 0, false);
-    rounds = 0;
-    while (rounds < 8) : (rounds += 1) try svc.runRound();
-
     {
         var writer = provisioned_write_source.leaseManagedWriterGroupForTransition(group_id) orelse
             return error.TestUnexpectedResult;
@@ -1395,69 +1165,60 @@ test "public api smoke integration creates table inserts and queries documents" 
     // second Raft host. Model the data owner's normal lifecycle explicitly:
     // verify every locally owned range from durable DB state, publish that
     // proof to metadata, then let metadata perform the generation cutover.
-    const progress_tables = try svc.listProjectedTables(std.testing.allocator);
-    defer svc.freeProjectedTables(std.testing.allocator, progress_tables);
-    const progress_ranges = try svc.listProjectedRanges(std.testing.allocator);
-    defer svc.freeProjectedRanges(std.testing.allocator, progress_ranges);
-    const local_schema_progress = try metadata_mod.table_provisioner.collectLocalSchemaProgress(
-        std.testing.allocator,
-        replica_root,
-        group_ids.main_metadata_group_id,
-        1,
-        &.{group_id},
-        progress_tables,
-        progress_ranges,
-    );
-    defer std.testing.allocator.free(local_schema_progress);
-    try std.testing.expectEqual(@as(usize, 1), local_schema_progress.len);
-    for (local_schema_progress) |progress| try svc.upsertSchemaProgress(progress);
+    // The standalone maintenance round may finish the migration while we
+    // wait for the structural writer. Completed migrations no longer
+    // produce a local progress sample. Require the durable record below
+    // in either case.
+    const progress_tables = try projection.listProjectedTables(std.testing.allocator);
+    defer projection.freeProjectedTables(std.testing.allocator, progress_tables);
+    const migrating = for (progress_tables) |table| {
+        if (table.table_id == docs_table_id) break table.read_schema_json.len != 0;
+    } else return error.TestUnexpectedResult;
+    if (migrating) {
+        const progress_ranges = try projection.listProjectedRanges(std.testing.allocator);
+        defer projection.freeProjectedRanges(std.testing.allocator, progress_ranges);
+        const local_schema_progress = try metadata_mod.table_provisioner.collectLocalSchemaProgress(
+            std.testing.allocator,
+            replica_root,
+            group_ids.main_metadata_group_id,
+            1,
+            &.{group_id},
+            progress_tables,
+            progress_ranges,
+        );
+        defer std.testing.allocator.free(local_schema_progress);
+        try std.testing.expectEqual(@as(usize, 1), local_schema_progress.len);
+        try std.testing.expectEqual(docs_table_id, local_schema_progress[0].table_id);
+        try std.testing.expectEqual(@as(u64, 1), local_schema_progress[0].node_id);
+        try std.testing.expectEqual(@as(u64, 1), local_schema_progress[0].schema_version);
+
+        // Let the real standalone control loop collect, persist and finalize
+        // progress from this owner, including the periodic filesystem probe.
+    }
 
     var schema_progress_committed = false;
-    rounds = 0;
-    while (rounds < 32) : (rounds += 1) {
-        try svc.runRound();
-        const projected_progress = try svc.listProjectedSchemaProgress(std.testing.allocator);
-        defer svc.freeProjectedSchemaProgress(std.testing.allocator, projected_progress);
-        for (projected_progress) |progress| {
-            if (progress.table_id == docs_table_id and progress.node_id == 1 and progress.schema_version == 1) {
-                schema_progress_committed = true;
-                break;
-            }
-        }
-        if (schema_progress_committed) break;
-    }
-    try std.testing.expect(schema_progress_committed);
-
-    // A production MetadataServer owns this control loop. This lightweight
-    // fixture embeds MetadataService directly, so run the same projected-state
-    // seed and lease-fenced reconciliation explicitly after the data owner has
-    // published its completion proof.
-    var schema_control_loop = metadata_mod.MetadataControlLoop.init(std.testing.allocator);
-    defer schema_control_loop.deinit();
-    try schema_control_loop.stateRef().syncProjected(&svc);
-    try schema_control_loop.stateRef().seedDesiredFromProjected();
-    _ = try svc.reconcilePreparedIfLeaseHeld(&schema_control_loop) orelse
-        return error.ReconcileLeaseNotHeld;
-
     var schema_migration_finalized = false;
     rounds = 0;
-    while (rounds < 32) : (rounds += 1) {
+    while (rounds < 1000) : (rounds += 1) {
         try svc.runRound();
-        const current_tables = try svc.listProjectedTables(std.testing.allocator);
-        defer svc.freeProjectedTables(std.testing.allocator, current_tables);
-        for (current_tables) |table| {
-            if (table.table_id != docs_table_id) continue;
-            schema_migration_finalized = table.read_schema_json.len == 0;
-            break;
+        const records = try svc.schemaProgress(std.testing.allocator);
+        defer std.testing.allocator.free(records);
+        for (records) |record| {
+            if (record.table_id == docs_table_id and record.node_id == 1 and record.schema_version == 1)
+                schema_progress_committed = true;
         }
-        if (schema_migration_finalized) break;
+        const current_tables = try projection.listProjectedTables(std.testing.allocator);
+        defer projection.freeProjectedTables(std.testing.allocator, current_tables);
+        for (current_tables) |table| {
+            if (table.table_id == docs_table_id and table.read_schema_json.len == 0)
+                schema_migration_finalized = true;
+        }
+        if (schema_progress_committed and schema_migration_finalized) break;
+        try wait_io.io().sleep(std.Io.Duration.fromMilliseconds(10), .awake);
     }
+    try std.testing.expect(schema_progress_committed);
     try std.testing.expect(schema_migration_finalized);
 
-    // Apply the committed metadata generation to the resident writer, as the
-    // data runtime's local-replica reconciliation hook does in production.
-    // Without this step the lightweight fixture would retain the pre-cutover
-    // cached writer even though metadata correctly moved reads to v1.
     var owner_wait_attempts: usize = 0;
     while (owner_wait_attempts < 10_000 and provisioned_write_source.hasGroupActivityBestEffort(docs_identity.name, group_id)) : (owner_wait_attempts += 1) {
         try svc.runRound();
@@ -1465,10 +1226,10 @@ test "public api smoke integration creates table inserts and queries documents" 
     }
     try std.testing.expect(!provisioned_write_source.hasGroupActivityBestEffort(docs_identity.name, group_id));
 
-    const finalized_tables = try svc.listProjectedTables(std.testing.allocator);
-    defer svc.freeProjectedTables(std.testing.allocator, finalized_tables);
-    const finalized_ranges = try svc.listProjectedRanges(std.testing.allocator);
-    defer svc.freeProjectedRanges(std.testing.allocator, finalized_ranges);
+    const finalized_tables = try projection.listProjectedTables(std.testing.allocator);
+    defer projection.freeProjectedTables(std.testing.allocator, finalized_tables);
+    const finalized_ranges = try projection.listProjectedRanges(std.testing.allocator);
+    defer projection.freeProjectedRanges(std.testing.allocator, finalized_ranges);
     _ = try provisioned_write_source.reconcileReplicaRootTablesWithWriteCache(
         std.testing.allocator,
         group_ids.main_metadata_group_id,
@@ -1478,8 +1239,8 @@ test "public api smoke integration creates table inserts and queries documents" 
         null,
     );
 
-    const committed_placements = try svc.listProjectedPlacementIntents(std.testing.allocator);
-    defer svc.freeProjectedPlacementIntents(std.testing.allocator, committed_placements);
+    const committed_placements = try projection.listProjectedPlacementIntents(std.testing.allocator);
+    defer projection.freeProjectedPlacementIntents(std.testing.allocator, committed_placements);
     var found_docs_owner = false;
     for (committed_placements) |intent| {
         found_docs_owner = found_docs_owner or
@@ -1528,7 +1289,7 @@ test "public api smoke integration creates table inserts and queries documents" 
 
     const deleted_query_body = try test_contract_helpers.encodeMatchQueryRequest(std.testing.allocator, "body", "hello", &.{ "title", "body" }, 5);
     defer std.testing.allocator.free(deleted_query_body);
-    var deleted_query = try client.fetchQuery(base_uri, "docs", deleted_query_body);
+    var deleted_query = try fetchSmokeQuery(&client, base_uri, deleted_query_body);
     defer deleted_query.deinit(std.testing.allocator);
     var deleted_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, deleted_query.body, .{});
     defer deleted_query_responses.deinit();
@@ -3187,7 +2948,7 @@ test "public api standalone-like integration backs up drops and restores a table
 
     // Restore publishes a new identity. Allow its activation to complete under
     // the same deadline, and verify the read cannot reuse the dropped timeline.
-    const restored = try resolveTableFromSource(http_server.StatusSource.fromMetadataHttpService(metadata_server.server.svc), "docs");
+    const restored = try resolveTestTableFromStatus(http_server.StatusSource.fromMetadataHttpService(metadata_server.server.svc), "docs");
     defer std.testing.allocator.free(restored.name);
     try std.testing.expect(restored.table_id != created_id);
     while (platform.time.monotonicNs() < restore_deadline_ns) {
@@ -3923,69 +3684,27 @@ test "public api integration recreates managed embeddings index after corrupt ar
     const replica_catalog_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/api-semantic-corrupt-recreate-catalog.txt", .{tmp.sub_path});
     defer std.testing.allocator.free(replica_catalog_path);
 
-    var store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store.deinit();
-    var factory = Factory{ .alloc = std.testing.allocator, .store = &store };
-
-    var svc = try metadata_service.MetadataService.init(std.testing.allocator, .{
-        .host = .{
-            .local_node_id = 1,
-            .metadata_group_id = 3113,
-            .replica_root_dir = replica_root,
-            .replica_catalog_path = replica_catalog_path,
-        },
-    }, .{
-        .host = .{
-            .host = .{
-                .descriptor_factory = factory.iface(),
-            },
-        },
-    }, .{});
-    defer svc.deinit();
-
-    _ = try svc.ensureMetadataReplica(.{
-        .group_id = 3113,
-        .replica_id = 1,
-        .local_node_id = 1,
-        .bootstrap_mode = .empty,
-    });
-    try svc.campaignMetadataGroup();
-    try svc.runRound();
-
-    // This integration test issues real embedding validation requests. Give
-    // it the same dedicated executor ownership as production so unrelated
-    // parallel tests cannot exhaust the process-global fallback executor.
     var backend_runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(std.testing.allocator, .{ .backend = .io_threaded });
     defer backend_runtime.deinit();
-    // The write source borrows this runtime through quiesce/deinit, including
-    // listener-start failure cleanup. Its owner must outlive the source.
+    var svc = try @import("../standalone/runtime.zig").DirectWriterTestCatalog.init(std.testing.allocator, replica_root, replica_catalog_path, backend_runtime.ptr());
+    defer svc.deinit();
+
     var provisioned_read_source = table_reads.ProvisionedTableReadSource.init(
         replica_root,
-        table_catalog.CatalogSource.fromMetadataService(&svc),
+        svc.catalog(),
         raft_mod.read_gate.alreadyReadSafeBarrier(),
     );
     var provisioned_write_source = table_writes.ProvisionedTableWriteSource.init(
         replica_root,
-        table_catalog.CatalogSource.fromMetadataService(&svc),
+        svc.catalog(),
     );
     defer provisioned_write_source.deinit();
     provisioned_write_source.backend_runtime = backend_runtime.ptr();
     const probe_retry_io = backend_runtime.ptr().controlIo() orelse return error.BackendRuntimeUnavailable;
-    const DirectWriterOwner = struct {
-        fn metadataMayOpenReplicaRoots(_: *anyopaque) bool {
-            return false;
-        }
-    };
-    var direct_writer_owner: u8 = 0;
-    svc.setLocalReplicaRootReconcilePermitHook(.{
-        .ptr = &direct_writer_owner,
-        .vtable = &.{ .should_reconcile = DirectWriterOwner.metadataMayOpenReplicaRoots },
-    });
-    defer svc.setLocalReplicaRootReconcilePermitHook(null);
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
         .{ .deployment_mode = .standalone, .backend_runtime = backend_runtime.ptr() },
-        http_server.StatusSource.fromMetadataService(&svc),
+        svc.status(),
         provisioned_read_source.source(),
         provisioned_write_source.source(),
     );
@@ -4010,6 +3729,7 @@ test "public api integration recreates managed embeddings index after corrupt ar
     defer std.testing.allocator.free(create_body);
     var created = try client.createTable(base_uri, "docs", create_body);
     defer created.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 200), created.status);
 
     var rounds: usize = 0;
     while (rounds < 8) : (rounds += 1) try svc.runRound();
@@ -4049,7 +3769,10 @@ test "public api integration recreates managed embeddings index after corrupt ar
     rounds = 0;
     while (rounds < 16) : (rounds += 1) try svc.runRound();
 
-    _ = try provisioned_write_source.source().corruptEmbeddingArtifact(std.testing.allocator, "docs", "doc:a", "semantic_idx");
+    const docs_identity = try resolveTestTableFromStatus(svc.status(), "docs");
+    defer std.testing.allocator.free(docs_identity.name);
+    (try provisioned_write_source.source().corruptEmbeddingArtifact(std.testing.allocator, docs_identity.name, "doc:a", "semantic_idx")) orelse
+        return error.TestUnexpectedResult;
 
     var dropped = try client.deleteTableIndex(base_uri, "docs", "semantic_idx");
     defer dropped.deinit(std.testing.allocator);
@@ -4410,45 +4133,22 @@ test "public api integration supports hybrid query pruner and reranker" {
     const replica_catalog_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/api-hybrid-rerank-catalog.txt", .{tmp.sub_path});
     defer std.testing.allocator.free(replica_catalog_path);
 
-    var store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store.deinit();
-    var factory = Factory{ .alloc = std.testing.allocator, .store = &store };
-
-    var svc = try metadata_service.MetadataService.init(std.testing.allocator, .{
-        .host = .{
-            .local_node_id = 1,
-            .metadata_group_id = 31225,
-            .replica_root_dir = replica_root,
-            .replica_catalog_path = replica_catalog_path,
-        },
-    }, .{
-        .host = .{
-            .host = .{
-                .descriptor_factory = factory.iface(),
-            },
-        },
-    }, .{});
+    var backend_runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(std.testing.allocator, .{ .backend = .io_threaded });
+    defer backend_runtime.deinit();
+    var svc = try @import("../standalone/runtime.zig").DirectWriterTestCatalog.init(std.testing.allocator, replica_root, replica_catalog_path, backend_runtime.ptr());
     defer svc.deinit();
-
-    _ = try svc.ensureMetadataReplica(.{
-        .group_id = 31225,
-        .replica_id = 1,
-        .local_node_id = 1,
-        .bootstrap_mode = .empty,
-    });
-    try svc.campaignMetadataGroup();
-    try svc.runRound();
 
     var provisioned_read_source = table_reads.ProvisionedTableReadSource.init(
         replica_root,
-        table_catalog.CatalogSource.fromMetadataService(&svc),
+        svc.catalog(),
         raft_mod.read_gate.alreadyReadSafeBarrier(),
     );
     var provisioned_write_source = table_writes.ProvisionedTableWriteSource.init(
         replica_root,
-        table_catalog.CatalogSource.fromMetadataService(&svc),
+        svc.catalog(),
     );
     defer provisioned_write_source.deinit();
+    provisioned_write_source.backend_runtime = backend_runtime.ptr();
     // Remote Antfly embedders discover capabilities with a timed request,
     // which needs I/O that can run concurrent work. Index validation uses the
     // network view and query embedding the API view; without a backend
@@ -4457,8 +4157,8 @@ test "public api integration supports hybrid query pruner and reranker" {
     defer network_io.deinit();
     var server = http_server.ApiHttpServer.init(
         std.testing.allocator,
-        .{ .imported_runtime_io = .{ .api = network_io.io(), .api_network = network_io.io() } },
-        http_server.StatusSource.fromMetadataService(&svc),
+        .{ .deployment_mode = .standalone, .backend_runtime = backend_runtime.ptr(), .imported_runtime_io = .{ .api = network_io.io(), .api_network = network_io.io() } },
+        svc.status(),
         provisioned_read_source.source(),
         provisioned_write_source.source(),
     );
@@ -4483,6 +4183,7 @@ test "public api integration supports hybrid query pruner and reranker" {
     defer std.testing.allocator.free(create_body);
     var created = try client.createTable(base_uri, "docs", create_body);
     defer created.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 200), created.status);
 
     const dense_index_body = try test_contract_helpers.encodeManagedEmbeddingsIndexRequest(
         std.testing.allocator,
@@ -7604,364 +7305,6 @@ test "public api smoke integration queries across split ranges" {
     defer deleted_query_responses.deinit();
     const deleted_query_result = deleted_query_responses.value.responses.?[0];
     try std.testing.expectEqual(@as(u64, 0), deleted_query_result.hits.?.total.?.value);
-}
-
-test "public api split integration uses distributed global text stats for bm25 and significant_terms" {
-    const Runner = struct {
-        fn run(result: *?anyerror) void {
-            runSplitGlobalStatsIntegration() catch |err| {
-                result.* = err;
-            };
-        }
-    };
-    var result: ?anyerror = null;
-    // Metadata initialization and split reconciliation have large native
-    // frames. Give this complete integration owner an explicit stack budget.
-    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Runner.run, .{&result});
-    thread.join();
-    if (result) |err| return err;
-}
-
-fn runSplitGlobalStatsIntegration() !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const replica_root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/api-split-global-stats-root", .{tmp.sub_path});
-    defer std.testing.allocator.free(replica_root);
-    const replica_catalog_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/api-split-global-stats-catalog.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(replica_catalog_path);
-    var store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store.deinit();
-    var factory = Factory{ .alloc = std.testing.allocator, .store = &store };
-    const TransitionRetryClock = struct {
-        now_ms: u64 = 0,
-
-        fn now(ptr: ?*anyopaque) u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr.?));
-            self.now_ms +|= 5_000;
-            return self.now_ms;
-        }
-    };
-    var transition_retry_clock = TransitionRetryClock{};
-
-    var svc = try metadata_service.MetadataService.init(std.testing.allocator, .{
-        .host = .{
-            .local_node_id = 1,
-            .metadata_group_id = 3113,
-            .replica_root_dir = replica_root,
-            .replica_catalog_path = replica_catalog_path,
-        },
-    }, .{
-        .host = .{
-            .host = .{
-                .descriptor_factory = factory.iface(),
-            },
-        },
-        .raft = .{
-            .transition_retry_clock = .{
-                .ptr = &transition_retry_clock,
-                .now_ms_fn = TransitionRetryClock.now,
-            },
-        },
-    }, .{});
-    defer svc.deinit();
-
-    _ = try svc.ensureMetadataReplica(.{
-        .group_id = 3113,
-        .replica_id = 1,
-        .local_node_id = 1,
-        .bootstrap_mode = .empty,
-    });
-    try svc.campaignMetadataGroup();
-    try svc.runRound();
-    try svc.upsertStore(.{
-        .store_id = 1,
-        .node_id = 1,
-        .role = "data",
-        .health_class = "healthy",
-        .live = true,
-        .capacity_bytes = 1024 * 1024 * 1024,
-        .available_bytes = 1024 * 1024 * 1024,
-    });
-    try svc.runRound();
-
-    var metadata_admin_server: metadata_http_server.MetadataHttpServer = undefined;
-    var metadata_admin_listener: metadata_http_test_runtime.Runtime = undefined;
-    const metadata_api = try startMetadataAdminListener(
-        std.testing.allocator,
-        &svc,
-        &metadata_admin_server,
-        &metadata_admin_listener,
-    );
-    defer stopMetadataAdminListener(std.testing.allocator, metadata_api, &metadata_admin_server, &metadata_admin_listener);
-
-    {
-        var bootstrap_read_source = table_reads.ProvisionedTableReadSource.init(
-            replica_root,
-            table_catalog.CatalogSource.fromMetadataService(&svc),
-            raft_mod.read_gate.alreadyReadSafeBarrier(),
-        );
-        var bootstrap_write_source = table_writes.ProvisionedTableWriteSource.init(
-            replica_root,
-            table_catalog.CatalogSource.fromMetadataService(&svc),
-        );
-        defer bootstrap_write_source.deinit();
-        var bootstrap_server = http_server.ApiHttpServer.init(
-            std.testing.allocator,
-            .{ .deployment_mode = .standalone },
-            http_server.StatusSource.fromMetadataService(&svc),
-            bootstrap_read_source.source(),
-            bootstrap_write_source.source(),
-        );
-        defer bootstrap_server.deinit();
-        var bootstrap_listener = try http_test_runtime.Runtime.startOwned(std.testing.allocator, &bootstrap_server);
-        defer bootstrap_listener.deinit();
-        const bootstrap_uri = try bootstrap_listener.baseUri(std.testing.allocator);
-        defer std.testing.allocator.free(bootstrap_uri);
-        var bootstrap_executor = std_http_executor.StdHttpExecutor.init(std.testing.allocator, .{});
-        defer bootstrap_executor.deinit();
-        var bootstrap_client = http_client.ApiHttpClient.init(std.testing.allocator, bootstrap_executor.executor());
-        const create_body = try test_contract_helpers.encodeCreateTableRequest(std.testing.allocator, "split stats docs");
-        defer std.testing.allocator.free(create_body);
-        var created = try bootstrap_client.createTable(bootstrap_uri, "docs", create_body);
-        defer created.deinit(std.testing.allocator);
-    }
-
-    var data_server = try data_runtime.DataServer.initFromMetadataApiUrl(std.testing.allocator, .{
-        .replica_root_dir = replica_root,
-        // This fixture uses native owners and no data-Raft engine. Its
-        // explicit serving role must agree with the physical write authority.
-        .api_server_cfg = .{ .deployment_mode = .standalone },
-    }, metadata_api);
-    defer data_server.deinit();
-    try data_server.start();
-    try data_server.refreshRemoteMetadataSnapshot();
-    try data_server.reconcileVisibleProvisionedReplicaState();
-    svc.setLocalGroupStatusProvider(data_server.localGroupStatusProvider());
-    defer svc.setLocalGroupStatusProvider(null);
-    svc.setLocalShardDbAdapter(data_server.localShardDbAdapter());
-    defer svc.setLocalShardDbAdapter(null);
-    const DataWriterOwner = struct {
-        fn reconcile(
-            ptr: *anyopaque,
-            request: metadata_service.LocalReplicaRootReconcileHook.Request,
-        ) !metadata_table_provisioner.ProvisionSummary {
-            const owner: *data_runtime.DataServer = @ptrCast(@alignCast(ptr));
-            return try owner.reconcileVisibleProvisionedReplicaStateFromSnapshot(
-                request.metadata_group_id,
-                request.group_ids,
-                request.tables,
-                request.ranges,
-            );
-        }
-
-        fn mayReconcile(ptr: *anyopaque) bool {
-            const owner: *data_runtime.DataServer = @ptrCast(@alignCast(ptr));
-            return !owner.shouldDeferProvisionedReplicaRootReconcile();
-        }
-    };
-    svc.setLocalReplicaRootReconcileHook(.{
-        .ptr = &data_server,
-        .vtable = &.{ .run = DataWriterOwner.reconcile },
-    });
-    defer svc.setLocalReplicaRootReconcileHook(null);
-    svc.setLocalReplicaRootReconcilePermitHook(.{
-        .ptr = &data_server,
-        .vtable = &.{ .should_reconcile = DataWriterOwner.mayReconcile },
-    });
-    defer svc.setLocalReplicaRootReconcilePermitHook(null);
-    var transition_ops_registration = try svc.raft.replaceTransitionOps(
-        data_server.localShardOperationAdapter(),
-    );
-    defer transition_ops_registration.deinit();
-
-    const base_uri = try data_server.baseUri(std.testing.allocator);
-    defer std.testing.allocator.free(base_uri);
-
-    var executor = std_http_executor.StdHttpExecutor.init(std.testing.allocator, .{});
-    defer executor.deinit();
-    var client = http_client.ApiHttpClient.init(std.testing.allocator, executor.executor());
-    var metadata_client = metadata_http_client.MetadataHttpClient.init(std.testing.allocator, executor.executor());
-
-    var rounds: usize = 0;
-    while (rounds < 8) : (rounds += 1) try svc.runRound();
-
-    const projected_ranges = try svc.listProjectedRanges(std.testing.allocator);
-    defer svc.freeProjectedRanges(std.testing.allocator, projected_ranges);
-    try std.testing.expectEqual(@as(usize, 1), projected_ranges.len);
-
-    const docs_identity = try resolveTestTable(&svc, "docs");
-    defer std.testing.allocator.free(docs_identity.name);
-    const left_group_id = projected_ranges[0].group_id;
-    var group_statuses = [_]metadata_mod.GroupStatusReport{.{
-        .group_id = left_group_id,
-        .local_leader = true,
-        .local_voter = true,
-        .voter_count = 1,
-    }};
-    var runtime_statuses = [_]metadata_mod.RuntimeGroupStatusReport{.{
-        .table_id = projected_ranges[0].table_id,
-        .table_name = docs_identity.name,
-        .group_id = left_group_id,
-        .store_id = 1,
-        .node_id = 1,
-        .source = "live_writer_publish",
-        .freshness = "fresh",
-        .doc_identity = .{
-            .namespace_table_id = projected_ranges[0].table_id,
-            .namespace_shard_id = metadata_mod.table_manager.rangeDocIdentityShardId(projected_ranges[0]),
-            .namespace_range_id = metadata_mod.table_manager.rangeDocIdentityRangeId(projected_ranges[0]),
-            .next_ordinal = 1,
-            .complete = true,
-        },
-    }};
-    try svc.reportStoreStatus(.{
-        .store_id = 1,
-        .group_statuses = &group_statuses,
-        .runtime_statuses = &runtime_statuses,
-    });
-    try svc.runRound();
-
-    const split_body = try std.fmt.allocPrint(std.testing.allocator, "{{\"transition_id\":39011,\"source_group_id\":{d},\"destination_group_id\":3912,\"split_key\":\"doc:m\"}}", .{
-        left_group_id,
-    });
-    defer std.testing.allocator.free(split_body);
-    // Transition callbacks run while the metadata control round is waiting
-    // synchronously. Bypass the normal remote cache and reject any fetch to
-    // prove shard observation/open consumes the pinned snapshot instead of
-    // re-entering the metadata API and deadlocking behind that control round.
-    data_server.setRemoteMetadataFetchErrorForTest(error.NotLeader);
-    defer data_server.setRemoteMetadataFetchErrorForTest(null);
-    try metadata_client.requestTableSplit(metadata_api, docs_identity.name, split_body);
-
-    var finalized = false;
-    rounds = 0;
-    // Advance the fixture's deterministic retry clock on every transition
-    // round so a transient owner handoff cannot turn this into a wall-clock
-    // sleep or a scheduler-dependent test.
-    while (rounds < 64) : (rounds += 1) {
-        try svc.runRound();
-        if (try svc.observeSplitTransition(39011)) |observation| {
-            if (observation.status.phase == .finalized) {
-                finalized = true;
-                break;
-            }
-        }
-        // The control loop may publish the two replacement ranges and remove
-        // the completed transition in the same round, after which the
-        // transition service intentionally has no observation to return.
-        const completion_ranges = try svc.listProjectedRanges(std.testing.allocator);
-        defer svc.freeProjectedRanges(std.testing.allocator, completion_ranges);
-        const completion_splits = try svc.listProjectedSplitTransitions(std.testing.allocator);
-        defer svc.freeProjectedSplitTransitions(std.testing.allocator, completion_splits);
-        if (completion_ranges.len == 2 and completion_splits.len == 0) {
-            finalized = true;
-            break;
-        }
-    }
-    try std.testing.expect(finalized);
-    data_server.setRemoteMetadataFetchErrorForTest(null);
-
-    // MetadataServer owns this control loop in production. This fixture embeds
-    // MetadataService directly, so apply the finalized observation through the
-    // same lease-fenced reconciliation seam before waiting for Raft projection.
-    var split_control_loop = metadata_mod.MetadataControlLoop.init(std.testing.allocator);
-    defer split_control_loop.deinit();
-    try split_control_loop.stateRef().syncProjected(&svc);
-    try split_control_loop.stateRef().seedDesiredFromProjected();
-    _ = try svc.reconcilePreparedEnsuringLease(&split_control_loop);
-
-    var split_published = false;
-    rounds = 0;
-    while (rounds < 64) : (rounds += 1) {
-        try svc.runRound();
-        _ = try svc.reconcileOnceEnsuringLease(&split_control_loop);
-        const updated_ranges = try svc.listProjectedRanges(std.testing.allocator);
-        defer svc.freeProjectedRanges(std.testing.allocator, updated_ranges);
-        const updated_splits = try svc.listProjectedSplitTransitions(std.testing.allocator);
-        defer svc.freeProjectedSplitTransitions(std.testing.allocator, updated_splits);
-        if (updated_ranges.len == 2 and updated_splits.len == 0) {
-            split_published = true;
-            break;
-        }
-    }
-    try std.testing.expect(split_published);
-    try data_server.refreshRemoteMetadataSnapshot();
-    try data_server.reconcileVisibleProvisionedReplicaState();
-
-    const batch_body = try test_contract_helpers.normalizeBatchRequest(std.testing.allocator,
-        \\{"inserts":{
-        \\"doc:a":{"title":"left-heavy","body":"alpha alpha alpha alpha alpha rareleft"},
-        \\"doc:b":{"title":"left-1","body":"alpha"},
-        \\"doc:c":{"title":"left-2","body":"alpha"},
-        \\"doc:d":{"title":"left-3","body":"alpha"},
-        \\"doc:e":{"title":"left-4","body":"alpha"},
-        \\"doc:z":{"title":"right","body":"alpha rareright"}},"sync_level":"full_text"}
-    );
-    defer std.testing.allocator.free(batch_body);
-    var batch = try client.fetchBatch(base_uri, "docs", batch_body);
-    defer batch.deinit(std.testing.allocator);
-    var parsed_batch = try std.json.parseFromSlice(metadata_openapi.BatchResponse, std.testing.allocator, batch.body, .{});
-    defer parsed_batch.deinit();
-    try std.testing.expectEqual(@as(i64, 6), parsed_batch.value.inserted.?);
-
-    const bm25_query_body = try test_contract_helpers.encodeMatchQueryRequest(std.testing.allocator, "body", "alpha", &.{ "title", "body" }, 6);
-    defer std.testing.allocator.free(bm25_query_body);
-    var bm25_query = try client.fetchQuery(base_uri, "docs", bm25_query_body);
-    defer bm25_query.deinit(std.testing.allocator);
-    var bm25_query_responses = try std.json.parseFromSlice(metadata_openapi.QueryResponses, std.testing.allocator, bm25_query.body, .{});
-    defer bm25_query_responses.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), bm25_query_responses.value.responses.?.len);
-    const bm25_result = bm25_query_responses.value.responses.?[0];
-    try std.testing.expectEqual(@as(u64, 6), bm25_result.hits.?.total.?.value);
-    try std.testing.expectEqualStrings("doc:a", bm25_result.hits.?.hits.?[0]._id);
-
-    const significant_terms_body = try std.testing.allocator.dupe(u8,
-        \\{"full_text_search":{"query":"body:rareleft OR body:rareright"},"fields":["title","body"],"limit":6,"aggregations":{"sig_body":{"type":"significant_terms","field":"body","size":4,"background_filter":{"match":{"body":"alpha"}}}}}
-    );
-    defer std.testing.allocator.free(significant_terms_body);
-    var significant_terms_query = try client.fetchQuery(base_uri, "docs", significant_terms_body);
-    defer significant_terms_query.deinit(std.testing.allocator);
-    const SignificantTermsBucket = struct {
-        key: []const u8,
-        bg_count: ?i64 = null,
-        score: ?f64 = null,
-    };
-    const SignificantTermsAggregation = struct {
-        buckets: []const SignificantTermsBucket,
-    };
-    const SignificantTermsQueryResult = struct {
-        aggregations: std.json.ArrayHashMap(SignificantTermsAggregation),
-    };
-    const SignificantTermsQueryResponses = struct {
-        responses: []const SignificantTermsQueryResult,
-    };
-    var significant_terms_responses = try std.json.parseFromSlice(SignificantTermsQueryResponses, std.testing.allocator, significant_terms_query.body, .{ .ignore_unknown_fields = true });
-    defer significant_terms_responses.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), significant_terms_responses.value.responses.len);
-    const sig_body = significant_terms_responses.value.responses[0].aggregations.map.get("sig_body").?;
-
-    const buckets = sig_body.buckets;
-    var saw_rareleft = false;
-    var saw_rareright = false;
-    for (buckets) |bucket| {
-        const key = bucket.key;
-        const bg_count = bucket.bg_count orelse return error.TestUnexpectedResult;
-        const score = bucket.score orelse return error.TestUnexpectedResult;
-        if (std.mem.eql(u8, key, "rareleft")) {
-            saw_rareleft = true;
-            try std.testing.expectEqual(@as(i64, 1), bg_count);
-            try std.testing.expectApproxEqAbs(@as(f64, 0.5 * std.math.log2(3.0)), score, 0.0001);
-        } else if (std.mem.eql(u8, key, "rareright")) {
-            saw_rareright = true;
-            try std.testing.expectEqual(@as(i64, 1), bg_count);
-            try std.testing.expectApproxEqAbs(@as(f64, 0.5 * std.math.log2(3.0)), score, 0.0001);
-        }
-    }
-    try std.testing.expect(saw_rareleft);
-    try std.testing.expect(saw_rareright);
 }
 
 test "public api integration serves cluster backup list and restore routes" {

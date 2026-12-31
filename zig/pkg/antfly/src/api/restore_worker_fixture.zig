@@ -55,6 +55,8 @@ const Fixture = struct {
     runtime: *db.background_runtime.BackendRuntime,
     source: http.StatusSource = undefined,
     non_raft: bool = false,
+    write_gate: ?db.ReplicationWriteGate = null,
+    mirror: ?db.ReplicationAsyncEffectMirror = null,
     owner_count: usize = 3,
     population_mode: bool = false,
     population_names: [3][]const u8 = @splat(""),
@@ -225,6 +227,22 @@ const Fixture = struct {
         defer self.alloc.free(raw);
         return std.json.parseFromSliceLeaky(@import("online_merge_io.zig").contract.AdmissionFacts, self.facts_alloc.?, raw, .{ .allocate = .alloc_always });
     }
+    // Initial open and crash recovery must use the same namespace and
+    // receipt authority, including owners created during a rewrite.
+    fn openTarget(self: *Fixture, i: usize) !void {
+        std.debug.assert(!self.target_open[i]);
+        self.dbs[i].* = try db.DB.open(self.alloc, self.target_paths[i], .{
+            .backend_runtime = self.runtime,
+            .identity_namespace = self.scopes[i].target_namespace,
+            .online_source_authority = if (self.non_raft) .native else .raft,
+            .replication_write_gate = self.write_gate,
+            .primary_backend = .{ .lsm = .{} },
+            .start_optional_runtimes = false,
+            .start_index_workers = false,
+        });
+        self.target_open[i] = true;
+    }
+
     fn provisionRewrite(self: *Fixture, i: usize, scope: native.Scope) !void {
         if (self.target_open[i]) return;
         const encoded = (try self.source.getRestoreStaging(self.alloc, scope.plan_id, .{})).?;
@@ -235,8 +253,7 @@ const Fixture = struct {
             if (target.table.table_id == scope.target_namespace.table_id) break target;
         } else return error.RestoreStagingScopeChanged;
         self.scopes[i] = scope;
-        self.dbs[i].* = try db.DB.open(self.alloc, self.target_paths[i], .{ .backend_runtime = self.runtime, .identity_namespace = scope.target_namespace, .online_source_authority = if (self.non_raft) .native else .raft, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
-        self.target_open[i] = true;
+        try self.openTarget(i);
         if (self.population_mode) self.donors[i] = self.dbs[i];
         try self.dbs[i].setSchemaJson(self.alloc, target.table.schema_json);
         try self.dbs[i].reserveRestoreStagingScoped(self.alloc, scope);
@@ -435,7 +452,8 @@ const Fixture = struct {
             .begin => 0,
             .import_page => if (result.rows != 0 or result.phase == .imported) 2 else 0,
             .validate => if (result.phase == .validated) 4 else 0,
-            .install_generation_admissions, .install_native_empty => 0,
+            .install_generation_admissions => 32,
+            .install_native_empty => 0,
             .publish => 8,
             .cancel => 16,
             .status, .capture_initial => 0,
@@ -447,8 +465,9 @@ const Fixture = struct {
             // new owner or infer publication from its missing response.
             self.dbs[i].close();
             self.target_open[i] = false;
-            self.dbs[i].* = try db.DB.open(self.alloc, self.target_paths[i], .{ .backend_runtime = self.runtime, .identity_namespace = self.scopes[i].target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
-            self.target_open[i] = true;
+            try self.openTarget(i);
+            if (self.mirror != null and result.phase != .published and result.phase != .canceled)
+                try self.dbs[i].attachRestoreStagingReplicationMirror(self.mirror);
             if (self.owner_http != null) {
                 self.drop_owner_reply[i].store(true, .release);
                 return result;
@@ -500,7 +519,13 @@ const Fixture = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try self.dbs[try self.tableIndex(name)].resolveTransactionIntents(request.txn_id, request.status, request.commit_version);
     }
-    fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, request: distributed.TxnAcknowledgeManyRequest) !void {
+    fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, request: distributed.TxnAcknowledgeRequest) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (request.external_decision_owner != null) return error.InvalidTxnRequest;
+        const i = try self.destinationIndex(name, request.restore_staging_scope, request.restore_staging_plan_id, group);
+        try self.dbs[i].markTransactionParticipantResolved(request.txn_id, request.participant);
+    }
+    fn acknowledgeMany(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, request: distributed.TxnAcknowledgeManyRequest) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const owner_slot = try self.tableIndex(name);
         // The coordinator owns these acknowledgements, including on
@@ -525,7 +550,7 @@ const Fixture = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try cancel.check();
         self.sequence += 1;
-        return try distributed.executeMultiTableCommit(alloc, self.private_catalog.?.source(), .{ .ptr = self, .vtable = &.{ .begin_group = begin, .prepare_group = prepare, .resolve_group = resolve, .acknowledge_many_group = acknowledge, .status_group = status } }, @splat(self.sequence), @as(u64, self.sequence) * 1000, @as(u64, self.sequence) * 1000 + 1, requests, sync, null);
+        return try distributed.executeMultiTableCommit(alloc, self.private_catalog.?.source(), .{ .ptr = self, .vtable = &.{ .begin_group = begin, .prepare_group = prepare, .resolve_group = resolve, .status_group = status, .acknowledge_group = acknowledge, .acknowledge_many_group = acknowledgeMany } }, @splat(self.sequence), @as(u64, self.sequence) * 1000, @as(u64, self.sequence) * 1000 + 1, requests, sync, null);
     }
     fn bind(ptr: *anyopaque, _: ?*anyopaque, catalog: *catalog_mod.Catalog) !catalog_mod.ValidationPort.SourcePair {
         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -987,6 +1012,21 @@ fn publishSourceChildSchema(alloc: std.mem.Allocator, parent: *db.DB, source: *d
     try std.testing.expect((try parent.relationalTopologyStatus()).fence == null);
     try std.testing.expect((try source.relationalTopologyStatus()).fence == null);
 }
+pub fn runStandaloneMigration(comptime Driver: type, portable: bool) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fmt.allocPrint(alloc, "{s}/catalog", .{root});
+    defer alloc.free(path);
+    var runtime = try db.background_runtime.BackendRuntimeHandle.init(alloc, .{ .backend = .io_threaded });
+    defer runtime.deinit();
+    var catalog = try @import("../standalone/runtime.zig").DirectWriterTestCatalog.init(alloc, root, path, runtime.ptr());
+    defer catalog.deinit();
+    try runWithPolicy(Driver, false, catalog.status(), null, .{ .portable = portable, .migration = true, .restart_after_commit = true });
+}
+
 pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http.StatusSource, persistence: ?restore_jobs.ReplicatedPersistence, policy: Policy) !void {
     // These fixtures measure restore correctness and durability, rather than
     // allocator stack capture. Retain safety checks and explicit leak failure
@@ -1007,7 +1047,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     var raft = raft_engine.core.MemoryStorage.init(alloc);
     defer raft.deinit();
     var svc: metadata_service.MetadataService = undefined;
-    var fixture: Fixture = .{ .alloc = alloc, .raft = &raft, .runtime = &runtime, .non_raft = override != null, .restart_after_commit = policy.restart_after_commit, .owner_count = if (policy.table_restore) 1 else 3, .validation_route_gaps = policy.validation_route_gaps, .validation_refusals = policy.validation_refusals, .publication_reply_gap = .init(policy.remove_connection_after_publication) };
+    var fixture: Fixture = .{ .alloc = alloc, .raft = &raft, .runtime = &runtime, .non_raft = override != null, .write_gate = policy.gate, .mirror = policy.mirror, .restart_after_commit = policy.restart_after_commit, .owner_count = if (policy.table_restore) 1 else 3, .validation_route_gaps = policy.validation_route_gaps, .validation_refusals = policy.validation_refusals, .publication_reply_gap = .init(policy.remove_connection_after_publication) };
     var opened: usize = 0;
     defer for (fixture.dbs[0..opened], 0..) |target, i| {
         if (fixture.target_open[i]) target.close();
@@ -1025,7 +1065,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     fixture.node_config = &node_config;
     var server = http.ApiHttpServer.init(alloc, .{ .deployment_mode = if (fixture.non_raft) .standalone else .distributed, .backend_runtime = &api_runtime, .node_config = &node_config, .restore_owner = .{ .ptr = &fixture, .execute_fn = if (policy.remote_owner) Fixture.remoteOwner else Fixture.owner }, .restore_validation = .{ .status = source, .factory = .{ .ptr = &fixture, .bind = Fixture.bind }, .timings = if (policy.benchmark_rows > 1) &fixture.validation_timings else null }, .session_router = .{ .ptr = &fixture, .vtable = &.{ .local_node_id = Fixture.local, .local_status = Fixture.localStatus, .group_leader_node_id = Fixture.leader, .node_base_uri = Fixture.uri } } }, source, null, null);
     defer server.deinit();
-    var owner_server = http.ApiHttpServer.init(alloc, .{ .backend_runtime = &api_runtime, .node_config = &node_config, .restore_owner = .{ .ptr = &fixture, .execute_fn = Fixture.owner } }, source, null, null);
+    var owner_server = http.ApiHttpServer.init(alloc, .{ .deployment_mode = server.cfg.deployment_mode, .backend_runtime = &api_runtime, .node_config = &node_config, .restore_owner = .{ .ptr = &fixture, .execute_fn = Fixture.owner } }, source, null, null);
     owner_server.cfg.internal_service_secret = "restore-worker-test-secret-0123456789";
     owner_server.cfg.internal_service_issuer = "restore-worker-test";
     defer owner_server.deinit();
@@ -1051,7 +1091,8 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         try server.restore_job_store.attach(job_store);
     }
     const location = try std.fmt.allocPrint(a, "file://{s}", .{root});
-    const admitted = try server.restore_job_store.start(a, .{ .scope = if (policy.table_restore) .table else .cluster, .source_kind = .cluster_cohort, .table_name = if (policy.table_restore) "parent" else null, .backup_id = "daily", .location = location, .connection = "test-backups", .idempotency_namespace = "restore-worker-mixed", .table_names = if (policy.table_restore) null else &.{ "parent", "child", "docs" } });
+    const incarnation = (try source.status()).metadata_incarnation orelse return error.MetadataIncarnationUnavailable;
+    const admitted = try server.restore_job_store.start(a, .{ .expected_incarnation = incarnation, .scope = if (policy.table_restore) .table else .cluster, .source_kind = .cluster_cohort, .table_name = if (policy.table_restore) "parent" else null, .backup_id = "daily", .location = location, .connection = "test-backups", .idempotency_namespace = "restore-worker-mixed", .table_names = if (policy.table_restore) null else &.{ "parent", "child", "docs" } });
     const queued = try std.json.parseFromSlice(restore_jobs.JobState, a, admitted, .{});
     const running = (try server.restore_job_store.begin(a, queued.value.job_id)).?;
     const worker = try std.json.parseFromSlice(restore_jobs.JobState, a, running, .{});
@@ -1170,7 +1211,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         try std.testing.expectError(error.InvalidRestoreMigrationState, selected);
         break :rejected (try driver.buildPlan(a, plan_id, aggregate_digest, selected_sources, &.{}, &.{}, "fail_if_exists", .standalone)).plan.?;
     } else (try selected).plan.?;
-    plan.expected_incarnation = (try source.status()).metadata_incarnation orelse return error.MetadataIncarnationUnavailable;
+    plan.expected_incarnation = incarnation;
     plan.source_location = location;
     plan.source_connection = "test-backups";
     try plan.bindCohortAudiences(a, try driver.hasSingleTableCohortLineage(a, plan));
@@ -1200,12 +1241,11 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         const scope = try stages.ownerScope(a, job.value.plan, job.value.plan_digest, target, target.ranges[0]);
         fixture.scopes[i] = scope;
         fixture.cache_paths[i] = try std.fmt.allocPrint(a, "{s}/decoder-{d}", .{ root, i });
-        const database = try alloc.create(db.DB);
         fixture.target_paths[i] = try std.fmt.allocPrint(a, "{s}/target-{d}", .{ root, i });
-        database.* = try db.DB.open(alloc, fixture.target_paths[i], .{ .backend_runtime = &runtime, .identity_namespace = scope.target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false, .replication_write_gate = policy.gate });
+        const database = try alloc.create(db.DB);
         fixture.dbs[i] = database;
-        fixture.target_open[i] = true;
         opened += 1;
+        try fixture.openTarget(i);
         try database.setSchemaJson(alloc, target.table.schema_json);
         try database.reserveRestoreStagingScoped(alloc, scope);
         const bootstrap = try stages.ownerBootstrapForRangeIndex(alloc, job.value.plan, job.value.plan_digest, target, 0);
@@ -1227,6 +1267,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     const corpus_slice_budget = 120 + 8 * policy.benchmark_rows * fixture.owner_count;
     const slice_budget = @max(corpus_slice_budget, if (policy.restart_after_commit) @as(usize, 6000) else 120);
     var connection_removed = false;
+    errdefer std.debug.print("restore cohort failed table={} invalid_child={} drop_connection={} removed={} imports={d} validations={d} commits={d} publications={d}\n", .{ policy.table_restore, invalid_child, policy.remove_connection_after_publication, connection_removed, fixture.imports, fixture.validations, fixture.sequence, fixture.publications });
     for (0..slice_budget) |_| {
         if (policy.remove_connection_after_publication and !connection_removed) {
             const staged = (try source.getRestoreStaging(a, plan_id, .{})) orelse return error.RestoreStagingScopeChanged;
@@ -1252,8 +1293,8 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
             // validation progress rather than adding replicated job retries.
             try std.testing.expectEqual(worker.value.attempt_id, state.value.attempt_id);
             if (state.value.phase == .queued) {
-                std.debug.print("unexpected restore attempt restart during validation class={s} gaps={d} refusals={d}\n", .{ state.value.last_error orelse "none", fixture.validation_route_gaps, fixture.validation_refusals });
-                return error.ValidationAttemptRestarted;
+                std.debug.print("pinned restore requeued at owner phase={d} cursor={d} validation={d} gaps={d} refusals={d} reason={s}\n", .{ state.value.staging_owner_phase, state.value.staging_owner_cursor, state.value.staging_validation_phase, fixture.validation_route_gaps, fixture.validation_refusals, state.value.last_error orelse "" });
+                return error.StagedAttemptRequeued;
             }
         }
         if (state.value.phase == .succeeded) {
@@ -1279,7 +1320,10 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
             break;
         }
         if (state.value.phase == .failed) {
-            try std.testing.expect(invalid_child);
+            if (!invalid_child) {
+                std.debug.print("unexpected restore failure phase={s} reason={s}\n", .{ @tagName(state.value.staging_resolution), state.value.staging_failure });
+                return error.UnexpectedRestoreFailure;
+            }
             try std.testing.expectEqual(restore_jobs.StagingResolution.canceled, state.value.staging_resolution);
             try std.testing.expectEqualStrings("ConstraintActivationFailed", state.value.staging_failure);
             break;
@@ -1362,8 +1406,11 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     }
     defer source.freeAdminSnapshot(&published);
     if (policy.remote_owner) try std.testing.expect(fixture.remote_calls > fixture.owner_count);
-    if (policy.restart_after_commit) for (fixture.faults_seen[0..fixture.owner_count]) |seen| {
-        const expected: u8 = if (invalid_child) 1 | 2 | 16 else 1 | 2 | 4 | 8;
+    if (policy.restart_after_commit) for (fixture.faults_seen[0..fixture.owner_count], job.value.plan.targets) |seen, target| {
+        var expected: u8 = if (invalid_child) 1 | 2 | 16 else 1 | 2 | 4 | 8;
+        if (!invalid_child) for (target.source_generation_admissions) |range_proof| {
+            if (range_proof.entries.len != 0) expected |= 32;
+        };
         try std.testing.expectEqual(expected, seen);
     };
     if (invalid_child) {
@@ -1408,10 +1455,20 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
         try std.testing.expectEqualStrings("{\"id\":1,\"doubled\":2}", page.rows[0].json);
     };
     if (policy.migration) {
+        // A portable restore of the parent imports the child's FK proof.
+        // The lost install reply must recover the original native receipt.
+        if (policy.portable) {
+            try std.testing.expect(fixture.faults_seen[0] & 32 != 0);
+            const admission = (try fixture.dbs[0].restoreGenerationAdmissionReceipt()) orelse return error.RestoreSourceProofMissing;
+            const stamp = admission.native_position orelse return error.InvalidControlReceiptPosition;
+            try std.testing.expect(stamp.namespace.eql(fixture.scopes[0].target_namespace));
+            try std.testing.expect(stamp.sequence != 0);
+            try std.testing.expectEqual(@as(u64, 0), admission.applied_term);
+            try std.testing.expectEqual(@as(u64, 0), admission.applied_index);
+        }
         fixture.dbs[2].close();
         fixture.target_open[2] = false;
-        fixture.dbs[2].* = try db.DB.open(alloc, fixture.target_paths[2], .{ .backend_runtime = &runtime, .identity_namespace = fixture.scopes[2].target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
-        fixture.target_open[2] = true;
+        try fixture.openTarget(2);
         const target = fixture.dbs[2];
         var read_result = try target.search(alloc, .{ .index_name = "full_text_index_v0", .full_text = .{ .match = .{ .field = "name", .text = "mapping" } }, .limit = 1 });
         defer read_result.deinit();
@@ -1522,8 +1579,7 @@ pub fn runPopulation(comptime Driver: type, scenario: PopulationScenario) !void 
     fixture.cache_paths[0] = try std.fmt.allocPrint(a, "{s}/decoder", .{root});
     fixture.dbs[0] = try alloc.create(db.DB);
     allocated = 1;
-    fixture.dbs[0].* = try db.DB.open(alloc, fixture.target_paths[0], .{ .backend_runtime = &runtime, .identity_namespace = scope.target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
-    fixture.target_open[0] = true;
+    try fixture.openTarget(0);
     try fixture.dbs[0].setSchemaJson(alloc, target.table.schema_json);
     try fixture.dbs[0].reserveRestoreStagingScoped(alloc, scope);
     try fixture.dbs[0].installRestoreStagingBootstrap(alloc, try stages.ownerBootstrapForRangeIndex(alloc, plan, try plan.digest(a), target, 0));

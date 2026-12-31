@@ -58,6 +58,11 @@ pub const Request = union(enum) {
         version_floor: ?u64,
         deadline_ns: u64,
     },
+    timeline_merge_cohort: struct {
+        group: u64,
+        range: @import("../../../byte_range.zig").ByteRange,
+        query: @import("../../merge_contract.zig").TimelineMergeQuery,
+    },
     timeline_merge_progress: u64,
     split_vectors: @import("../../split_embeddings.zig").Capture,
     sql_relation_binding: void,

@@ -640,7 +640,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
     if (input.source) |source| {
         if (!std.mem.allEqual(u8, &input.scope.source_descriptor_digest, 0) and !std.mem.eql(u8, &try source.artifact.digest(alloc), &input.scope.source_descriptor_digest)) return error.RestoreStagingScopeChanged;
     }
-    var before = (try target.restoreStagingStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
+    var before = (try target.restoreStagingPublicationStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
     defer before.deinit();
     if (!std.mem.eql(u8, &before.value.scope.digest(), &input.scope.digest())) return error.RestoreStagingScopeChanged;
     if (input.published_receipt_only and before.value.phase != .published) return error.RestoreStagingInProgress;
@@ -911,7 +911,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
         .publish, .cancel => try env.proposer.propose(env.proposer.ptr, .{ .restore_staging = .{ .finish = .{ .scope = input.scope.digest(), .phase = desired.? } } }, context),
         .status, .capture_initial => unreachable,
     }
-    var after = (try target.restoreStagingStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
+    var after = (try target.restoreStagingPublicationStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
     defer after.deinit();
     if (after.value.phase == .published or after.value.phase == .canceled) {
         if (!std.mem.eql(u8, &after.value.scope.digest(), &input.scope.digest())) return error.RestoreStagingScopeChanged;
@@ -1325,7 +1325,23 @@ fn testRestoreCohortLineage(comptime query: bool) !void {
         target.local_execution.replication_async_batch_mirror = null;
         journal.close();
     }
-    target.local_execution.replication_async_batch_mirror = @import("hot_standby/db_commit.zig").bindMirror(&journal, .{});
+    const Wait = struct {
+        blocked: bool = false,
+
+        fn confirm(ptr: *anyopaque, active_ctx: *anyopaque, lsn: u64, _: primary_mod.SyncPolicy) !void {
+            const active: *primary_mod.Primary = @ptrCast(@alignCast(active_ctx));
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.blocked) return error.TestPublisherUnavailable;
+            try active.standbyStatusUpdate("restore", active.identity.timeline_id, lsn, lsn);
+        }
+    };
+    var wait = Wait{};
+    if (query) try journal.createSlot("restore", 0);
+    target.local_execution.replication_async_batch_mirror = @import("hot_standby/db_commit.zig").bindMirror(&journal, if (query) .{
+        .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"restore"}, .failure_policy = .block },
+        .sync_wait_ctx = &wait,
+        .sync_wait_fn = Wait.confirm,
+    } else .{});
     _ = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .begin }, .{});
     for (0..256) |_| {
         const page = try executeResident(alloc, &target, env, .{
@@ -1343,9 +1359,29 @@ fn testRestoreCohortLineage(comptime query: bool) !void {
     const publication_probe: Request = .{ .scope = scope, .action = .status, .published_receipt_only = true };
     try std.testing.expectError(error.RestoreStagingInProgress, executeResident(alloc, &target, env, publication_probe, .{}));
 
-    const published = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{});
+    const publication: Request = .{ .scope = scope, .action = .publish };
+    const before_publish = journal.lastLsn();
+    const publication_index = apply.index + 1;
+    if (query) {
+        // Withhold the configured acknowledgement after the publication
+        // commits locally and reaches the journal. No retry or status probe
+        // can release the coordinator while that obligation is outstanding.
+        wait.blocked = true;
+        defer wait.blocked = false;
+        try std.testing.expectError(error.TestPublisherUnavailable, executeResident(alloc, &target, env, publication, .{}));
+        var committed = (try target.restoreStagingStatus(alloc)).?;
+        defer committed.deinit();
+        try std.testing.expectEqual(staging.Phase.published, committed.value.phase);
+        try std.testing.expectEqual(before_publish + 1, journal.lastLsn());
+        try std.testing.expectError(error.TestPublisherUnavailable, executeResident(alloc, &target, env, publication_probe, .{}));
+        try std.testing.expectError(error.TestPublisherUnavailable, executeResident(alloc, &target, env, .{ .scope = scope, .action = .status }, .{}));
+        try std.testing.expectError(error.TestPublisherUnavailable, executeResident(alloc, &target, env, publication, .{}));
+    }
+    const published = try executeResident(alloc, &target, env, publication, .{});
     try std.testing.expectEqual(staging.Phase.published, published.phase);
+    try std.testing.expectEqual(before_publish + 1, journal.lastLsn());
     const proposal_count = apply.index;
+    try std.testing.expectEqual(publication_index, proposal_count);
     const observed = try executeResident(alloc, &target, env, publication_probe, .{});
     try std.testing.expectEqual(published.receipt, observed.receipt);
     try std.testing.expectEqual(published.rows, observed.rows);

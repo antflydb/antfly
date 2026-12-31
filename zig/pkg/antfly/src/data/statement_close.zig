@@ -42,6 +42,7 @@ pub const Admission = struct {
     // Captured under the mounted peer snapshot. submitAtPrefix checks
     // this exact predecessor again under the peer's mutation lock.
     mounted: ?Proof.QuePaxaCut = null,
+    local_statement: ?Proof.LocalStatement = null,
 
     /// Called with the current-term proof from statementBarrierLocked.
     /// The committed prefix may be ahead of application. The log tail is
@@ -65,7 +66,7 @@ pub const Admission = struct {
         const cut = current.quepaxa orelse return error.InvalidTimelinePosition;
         if (current.native != null or current.local_mount != null or current.local_catalog != null or
             current.term != 0 or current.incarnation != 0 or current.applied_index == 0 or
-            cut.configuration == 0 or cut.mount_generation == 0 or std.mem.allEqual(u8, &cut.prefix, 0))
+            cut.positionEpoch(current.applied_index) == null or cut.mount_generation == 0 or std.mem.allEqual(u8, &cut.prefix, 0))
             return error.InvalidTimelinePosition;
         return .{
             .group_id = group,
@@ -79,6 +80,7 @@ pub const Admission = struct {
             .activation = active,
             .maintenance_allowed = true,
             .mounted = cut,
+            .local_statement = current.local_statement,
         };
     }
 };
@@ -93,7 +95,31 @@ pub fn admitsProposal(
     progress: visibility.Progress,
     now: Admission,
 ) !bool {
-    if (progress.seal != null) return false;
+    return admitsAtCut(fence, before, binding, progress, now, false);
+}
+
+pub fn admitsOwnerControl(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+    command: @import("ordered_control.zig").Command,
+) !bool {
+    return admitsAtCut(fence, before, binding, progress, now, command == .history and command.history.permitsMergeDrain());
+}
+
+fn admitsAtCut(
+    fence: *const Fence,
+    before: Proof,
+    binding: visibility.Binding,
+    progress: visibility.Progress,
+    now: Admission,
+    history_drain: bool,
+) !bool {
+    if (progress.seal) |seal| {
+        if (!history_drain or seal.drain == null) return false;
+    }
     const timeline = fence.statement_timeline orelse return false;
     try fence.validate();
     if (fence.route.execution != .replicated) return false;
@@ -106,7 +132,8 @@ pub fn admitsProposal(
             before.applied_index != now.completed or cut.mount_generation == 0 or cut.configuration == 0 or
             !std.meta.eql(cut, before.quepaxa orelse return false) or
             !std.meta.eql(cut.incarnation, fence.metadata_incarnation orelse return false)) return false;
-        if (progress.position.index != now.completed or progress.position.term != cut.configuration) return error.InvalidTimelinePosition;
+        if (!std.meta.eql(before.local_statement, now.local_statement)) return false;
+        if (!before.matchesStatement(progress.position)) return error.InvalidTimelinePosition;
     } else {
         if (before.quepaxa != null or before.incarnation == 0 or before.term == 0 or before.local_mount == null) return false;
         try before.requireMount(now.mount);
@@ -2503,6 +2530,29 @@ pub fn checkAdmission() !void { // idle close requires a stable activated leader
     try std.testing.expectEqual(decision, (try eligibleThrough(&fence, voter, binding, progress, mounted, target)).?);
     try std.testing.expect(try eligibleThrough(&fence, proof, binding, progress, mounted, target) == null);
     try std.testing.expect(try admitsProposal(&fence, voter, binding, progress, mounted));
+    // A fresh mount serves its certified parent seal under the new
+    // configuration until the first successor command commits.
+    var inherited = voter;
+    inherited.quepaxa.?.parent_seal = voter.applied_index;
+    const successor_mount = try Admission.atPrefix(2, timeline, inherited);
+    var sealed = progress;
+    sealed.position.term -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, inherited, binding, sealed, successor_mount));
+    try std.testing.expect(!try admitsProposal(&fence, inherited, binding, sealed, mounted));
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, voter, binding, sealed, mounted));
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, inherited, binding, progress, successor_mount));
+    // A seal itself carries no statement. Only this local proof may
+    // admit the previous statement as the predecessor at the seal.
+    sealed.position.index -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, inherited, binding, sealed, successor_mount));
+    inherited.local_statement = .{ .term = sealed.position.term, .index = sealed.position.index, .through = inherited.applied_index };
+    const across_seal = try Admission.atPrefix(2, timeline, inherited);
+    try std.testing.expect(try admitsProposal(&fence, inherited, binding, sealed, across_seal));
+    try std.testing.expect(!try admitsProposal(&fence, inherited, binding, sealed, successor_mount));
+    sealed.position.index -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, admitsProposal(&fence, inherited, binding, sealed, across_seal));
+    inherited.applied_index += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, Admission.atPrefix(2, timeline, inherited));
     try std.testing.expect(!try admitsProposal(&fence, proof, binding, progress, mounted));
     try std.testing.expect(!try admitsProposal(&fence, voter, binding, progress, now));
     for (0..5) |i| {

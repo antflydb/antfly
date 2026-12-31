@@ -3759,6 +3759,12 @@ fn encodeOwnerQuery(
         // Exact-ID primary hydration has no scoring relation. Encoding its
         // implicit match-all as full_text_search would normalize into an
         // explicit text query, which the primary-only lookup gate rejects.
+    } else if (req.graph_metric_queries.len != 0 and req.graph_queries.len == 0 and
+        req.graph_retrievers.len == 0 and req.query == .match_all)
+    {
+        // Metric-only requests read the published graph. Synthesizing a
+        // scoring relation here makes the owner request a ranked text cut.
+        // Explicit text (including match_all) is encoded by the cases above.
     } else if ((dense_queries.len > 0 or sparse_queries.len > 0) and req.query == .match_all) {
         // The storage request defaults to match-all, but a vector-only query
         // has no text retrieval component. Serializing that default would make
@@ -3770,6 +3776,24 @@ fn encodeOwnerQuery(
 
     try out.append(alloc, '}');
     return try out.toOwnedSlice(alloc);
+}
+
+test "owner wire preserves the absence of text for a graph metric" {
+    const a = std.testing.allocator;
+    var req = db_mod.types.SearchRequest{
+        .graph_metric_queries = &.{.{ .name = "rank", .query = .{ .index_name = "edges", .metric_name = "rank" } }},
+        .query = .match_all,
+        .limit = 0,
+    };
+    for ([_]bool{ false, true }) |explicit| {
+        if (explicit) req.full_text = .{ .match_all = {} };
+        const wire = try encodeStorageKernelQueryRequest(a, req);
+        defer a.free(wire);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(explicit, parsed.value.object.contains("full_text_search"));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "\"rank\"") != null);
+    }
 }
 
 pub fn encodeStorageKernelQueryRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
@@ -8090,8 +8114,11 @@ pub fn primaryMembershipPage(req: db_mod.types.SearchRequest) bool {
 pub fn primaryStatementRows(req: db_mod.types.SearchRequest) bool {
     if (req.order_by.len != 0 and (req.order_by.len != 1 or req.order_by[0].desc or
         !std.mem.eql(u8, req.order_by[0].field, "_id"))) return false;
+    if (req.search_after.len != 0 and
+        (req.order_by.len != 1 or req.offset != 0 or req.limit == 0 or req.count_only or req.include_stored or
+            req.search_after.len != 1 or req.search_after[0] != .string)) return false;
     return req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
-        req.search_after.len == 0 and req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
+        req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
         (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.hierarchy_children == null and
         req.highlight == null and supportsPrimaryRowFilters(req) and req.query == .match_all and
         (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
@@ -8122,6 +8149,20 @@ test "local query contract recognizes an ID ordered graph-only statement across 
     try std.testing.expect(primaryMembershipPage(remote.req));
     try std.testing.expect(!remote.req.include_stored);
     try std.testing.expectEqualStrings("_id", remote.req.order_by[0].field);
+    var next = remote.req;
+    next.search_after = &.{.{ .string = "row-4096" }};
+    try std.testing.expect(primaryMembershipPage(next));
+    const after = try encodeQueryRequest(a, next);
+    defer a.free(after);
+    var page = try query_contract.parseQueryRequest(a, null, "docs", after);
+    defer page.deinit(a);
+    try std.testing.expect(primaryMembershipPage(page.req));
+    try std.testing.expectEqualStrings("row-4096", page.req.search_after[0].string);
+    next.search_after = &.{.{ .integer = 1 }};
+    try std.testing.expect(!primaryMembershipPage(next));
+    next.search_after = page.req.search_after;
+    next.order_by = &.{};
+    try std.testing.expect(!primaryMembershipPage(next));
     reservation.order_by = &.{.{ .field = "_id", .desc = true }};
     try std.testing.expect(!primaryMembershipPage(reservation));
     reservation.order_by = &.{};

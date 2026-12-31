@@ -339,6 +339,13 @@ pub fn requiresStatementTransaction(bytes: []const u8) bool {
         (requiresMarker(bytes, "admit") or requiresMarker(bytes, "cancel_admission"));
 }
 
+pub fn statementTransactionDecoder(bytes: []const u8) ?u16 {
+    const protocol = @import("topology_protocol.zig");
+    if (!requiresStatementTransaction(bytes)) return null;
+    if (requiresMarker(bytes, "@mixed-statement-kind") or requiresMarker(bytes, "mixed_statement")) return protocol.mixed_statement_version;
+    return protocol.statement_version;
+}
+
 pub fn sqlPreparedPublicationDecoder(bytes: []const u8) ?u16 {
     const protocol = @import("topology_protocol.zig");
     const required = if (requiresSqlPreparedPublicationAbortFence(bytes))
@@ -832,7 +839,7 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             return .none;
                         }
                         if (comptime std.mem.eql(u8, marker_name, "@catalog-resource-comments")) return if (std.mem.eql(u8, name, "action")) .literal else .none;
-                        if (comptime std.mem.eql(u8, marker_name, "@graph-commit-kind")) return if (std.mem.eql(u8, name, "kind")) .literal else .none;
+                        if (comptime std.mem.eql(u8, marker_name, "@graph-commit-kind") or std.mem.eql(u8, marker_name, "@mixed-statement-kind")) return if (std.mem.eql(u8, name, "kind")) .literal else .none;
                         if (comptime std.mem.eql(u8, marker_name, "@sql-role-defaults")) {
                             if (std.mem.eql(u8, name, "principal_instance") or std.mem.eql(u8, name, "role_defaults_only") or std.mem.eql(u8, name, "database_id")) return .present;
                             if (std.mem.eql(u8, name, "database")) return .empty_database;
@@ -880,7 +887,12 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                 };
                 if (marker == .present) return true;
                 if (marker == .literal and try scanner.peekNextTokenType() == .string) {
-                    const expected = comptime if (std.mem.eql(u8, marker_name, "@graph-commit-kind")) "graph_commit" else "comment";
+                    const expected = comptime if (std.mem.eql(u8, marker_name, "@graph-commit-kind"))
+                        "graph_commit"
+                    else if (std.mem.eql(u8, marker_name, "@mixed-statement-kind"))
+                        "mixed_statement"
+                    else
+                        "comment";
                     const value = try scanner.nextAllocMax(alloc, .alloc_if_needed, 1024);
                     const matches = switch (value) {
                         .string => |text| std.mem.eql(u8, text, expected),

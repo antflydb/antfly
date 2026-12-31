@@ -37,21 +37,37 @@ from conftest import DEFAULT_ANTFLY_BIN, internal_service_headers
 from e2e_scheduler import e2e_resource
 from test_scaling import MultiNodeScalingCluster, _insert_docs
 
+both_catalog_backends = pytest.mark.parametrize(
+    "catalog_cluster", ["raft", "quepaxa"], indirect=True
+)
+
 
 @pytest.fixture
 @e2e_resource("antfly_process")
 def catalog_cluster(request):
+    # Raft election and read-barrier counter checks use the original fixture.
+    # Application scenarios exercise the same three-voter layout on each engine.
+    backend = getattr(request, "param", None)
+    if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
+        pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
     binary = Path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN))).resolve()
     if not binary.exists():
         pytest.skip(f"antfly binary not built: {binary}")
     # Real disk syncs in CI can exceed a second. Use the production election
     # cadence for the large catalog workload, as the restore fixture does.
     cluster = MultiNodeScalingCluster(
-        str(binary), initial_data_node_count=3, tick_ms=None
+        str(binary),
+        backend=backend or "raft",
+        replication_factor=3 if backend else 1,
+        initial_data_node_count=3,
+        tick_ms=None,
     )
     setup_complete = False
     try:
-        wait_for_catalog_protocol(cluster)
+        if backend != "quepaxa":
+            wait_for_catalog_protocol(cluster)
+        if backend:
+            cluster.enroll_topology_voters(cluster.data_nodes)
         setup_complete = True
         yield cluster
     finally:
@@ -241,21 +257,44 @@ def test_catalog_protocol_activation_survives_leader_failure(catalog_cluster):
     assert all(p.poll() is None for p in c.data_procs)
 
 
+def register_large_inventory(cluster, count):
+    # Use the normalized wire representation of one group. The baseline
+    # authenticates all defaulted fields, including the numeric encodings.
+    report, cursor, voter = register_reporter(cluster, 1)
+    snapshot, _ = read_pages(
+        cluster, voter, retry_admission=True, control=False, number_lexemes=True
+    )
+    stored = next(s for s in snapshot["stores"] if s["store_id"] == 1000)
+    inventory = {}
+    for field in ("group_statuses", "runtime_statuses"):
+        (first,) = stored[field]
+        inventory[field] = [{**first, "group_id": 100000 + i} for i in range(count)]
+    manifest, chunks = plan_baseline(report, inventory, cursor["sequence"] + 1)
+    voter, progress, _ = post_baseline(cluster, manifest)
+    while not progress["activated"]:
+        position = progress["next_chunk"]
+        request = next_baseline_request(manifest, chunks, position)
+        voter, progress, _ = post_baseline(cluster, request)
+        assert progress["activated"] or progress["next_chunk"] > position
+    return voter
+
+
+@both_catalog_backends
 def test_large_inventory_uses_bounded_control_and_diagnostic_transfers(catalog_cluster):
     c = catalog_cluster
-    _, _, leader = register_reporter(c, 10000)
-    control, control_sizes = read_pages(c, leader, retry_admission=True, control=True)
+    voter = register_large_inventory(c, 10000)
+    control, control_sizes = read_pages(c, voter, retry_admission=True, control=True)
     assert sum(control_sizes) < 1024 * 1024
     assert all(not s["runtime_statuses"] for s in control["stores"])
     diagnostic, diagnostic_sizes = read_pages(
-        c, leader, retry_admission=True, control=False
+        c, voter, retry_admission=True, control=False
     )
     assert sum(diagnostic_sizes) > 4 * 1024 * 1024
     synthetic = next(s for s in diagnostic["stores"] if s["store_id"] == 1000)
     assert len(synthetic["runtime_statuses"]) == 10000
     # A retained large diagnostic view exhausts that lane's next worst-case
     # reservation. Control captures keep their separate admission budget.
-    snapshot_url = c.metadata_urls[leader] + "/internal/v1/snapshots/read"
+    snapshot_url = c.metadata_urls[voter] + "/internal/v1/snapshots/read"
     retained = post_snapshot_admitted(snapshot_url, {"control": False})
     retained.raise_for_status()
     try:
@@ -266,7 +305,7 @@ def test_large_inventory_uses_bounded_control_and_diagnostic_transfers(catalog_c
             timeout=5,
         )
         assert rejected.status_code == 503
-        _, sizes = read_pages(c, leader, retry_admission=True, control=True)
+        _, sizes = read_pages(c, voter, retry_admission=True, control=True)
         assert sum(sizes) < 1024 * 1024
     finally:
         released = requests.post(
@@ -306,8 +345,8 @@ def test_large_inventory_uses_bounded_control_and_diagnostic_transfers(catalog_c
         for i in range(12):
             name = f"large_{i}"
 
-            def verify_database(value):
-                assert value["name"] == name
+            def verify_database(value, expected=name):
+                assert value["name"] == expected
                 assert value["database_id"] > 0
                 assert value.get("settings_json", "{}") == "{}"
                 assert value.get("tablespace_name") is None
@@ -564,6 +603,7 @@ def test_report_baseline_fragments_large_group_and_batches_neighbors(
     assert all(proc.poll() is None for proc in c.data_procs)
 
 
+@both_catalog_backends
 def test_schema_progress_batches_validate_apply_and_replay(catalog_cluster):
     c = catalog_cluster
     path = "/internal/v1/schema-progress/batch"
@@ -600,6 +640,7 @@ def test_schema_progress_batches_validate_apply_and_replay(catalog_cluster):
     assert sorted(observed, key=lambda r: r["table_id"]) == records
 
 
+@both_catalog_backends
 def test_concurrent_tenant_schema_migrations_preserve_documents(catalog_cluster):
     c = catalog_cluster
     api = c.data_api_urls[0]
@@ -627,7 +668,7 @@ def test_concurrent_tenant_schema_migrations_preserve_documents(catalog_cluster)
 
     def migrate(table):
         response = requests.put(f"{api}/tables/{table}/schema", json=schema, timeout=30)
-        response.raise_for_status()
+        require_success(response)
         assert response.json()["schema"]["version"] == 1
 
     started = time.monotonic()
@@ -675,6 +716,7 @@ def test_concurrent_tenant_schema_migrations_preserve_documents(catalog_cluster)
         )
 
 
+@both_catalog_backends
 def test_skewed_schema_migrations_keep_foreground_traffic_available(catalog_cluster):
     """A large tenant migrates alongside small tenants and active reads/writes.
 
@@ -803,7 +845,7 @@ def test_skewed_schema_migrations_keep_foreground_traffic_available(catalog_clus
 
     def migrate(table):
         response = requests.put(f"{api}/tables/{table}/schema", json=schema, timeout=30)
-        response.raise_for_status()
+        require_success(response)
 
     workers = [
         threading.Thread(target=traffic, args=(i,)) for i in range(traffic_clients)

@@ -1759,6 +1759,17 @@ over `file://`, `s3://`, `gs://`, and `az://`:
   Go cluster contract
 - unsupported table layouts fail per-table instead of restoring
 
+Cluster backup admission and maintenance share a repository reservation.
+On remote storage, release writes a fresh vacancy marker conditional on the
+observed object revision. A later writer can claim that vacancy once.
+On a filesystem the publication lock protects the same transition.
+
+When a committed manifest belongs to a different attempt, reconciliation
+records the conflicting journal in quarantine before retiring its cleanup
+fence. A canceled pass can resume by verifying the quarantined journal.
+A legacy cleanup name can locate an attempt, but cannot authorize releasing
+a newer fence. An active publisher retains its lease until expiry.
+
 ## Object Store Backends
 
 Object-store backup locations are supported alongside `file://`, through a

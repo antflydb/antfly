@@ -37,6 +37,7 @@ from helpers import (
     ddl_publication_pending,
     ddl_statement_not_applied,
     execute_distributed_sql,
+    precommit_batch_retry_delay,
     retryable_precommit_read,
     wait_for_ddl_restore,
     wait_for_schema_validation,
@@ -152,6 +153,58 @@ def test_encrypted_row_policy_streams_across_shard_rosters(
     _exercise_published_policy(
         three_by_three_backup_cluster, spread=True, storage_mode=storage_mode
     )
+
+
+def _constraints_enforced(cluster, session, table):
+    # This is a read-only observation during placement, before the fault
+    # schedule starts. A single transport timeout is not a terminal outcome.
+    try:
+        response = session.get(
+            f"{cluster.data_api_urls[0]}/tables/{table}/constraints/status",
+            timeout=5,
+        )
+    except (requests.Timeout, requests.ConnectionError):
+        cluster.assert_processes_alive()
+        return False
+    if response.status_code == 200:
+        return response.json().get("state") == "enforced"
+    if response.status_code == 504:
+        cluster.assert_processes_alive()
+        return False
+    assert response.status_code in (404, 409, 503), response.text
+    return False
+
+
+def test_constraint_observation_checks_liveness_after_a_timeout(monkeypatch):
+    class Cluster:
+        data_api_urls = ("http://unused.invalid",)
+        checks = 0
+
+        def assert_processes_alive(self):
+            self.checks += 1
+
+    cluster = Cluster()
+    with requests.Session() as session:
+
+        def stalled(*_args, **_kwargs):
+            raise requests.ReadTimeout()
+
+        monkeypatch.setattr(session, "get", stalled)
+        assert not _constraints_enforced(cluster, session, "parent")
+        assert cluster.checks == 1
+
+        deadline = requests.Response()
+        deadline.status_code = 504
+        monkeypatch.setattr(session, "get", lambda *_args, **_kwargs: deadline)
+        assert not _constraints_enforced(cluster, session, "parent")
+        assert cluster.checks == 2
+
+        bad = requests.Response()
+        bad.status_code = 500
+        bad._content = b"unexpected server failure"
+        monkeypatch.setattr(session, "get", lambda *_args, **_kwargs: bad)
+        with pytest.raises(AssertionError, match="unexpected server failure"):
+            _constraints_enforced(cluster, session, "parent")
 
 
 def _exercise_published_policy(cluster, *, spread=False, storage_mode="relational"):
@@ -2776,17 +2829,10 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                 timeout_s=90,
             ), cluster.debug_logs()
 
-            def enforced(table=table):
-                response = session.get(
-                    f"{cluster.data_api_urls[0]}/tables/{table}/constraints/status",
-                    timeout=5,
-                )
-                if response.status_code == 200:
-                    return response.json().get("state") == "enforced"
-                assert response.status_code in (404, 409, 503), response.text
-                return False
-
-            assert wait_until(enforced, timeout_s=90), cluster.debug_logs()
+            assert wait_until(
+                lambda table=table: _constraints_enforced(cluster, session, table),
+                timeout_s=90,
+            ), cluster.debug_logs()
         backups._seed_cluster_docs_when_writable(
             cluster, session, parent, {"0:parent": {"id": 17}}
         )
@@ -2875,13 +2921,17 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                 )
                 with fault.lock:
                     decision_seen = bool(fault.committed_decisions)
-                if (
-                    decision_seen
-                    or result.status_code != 503
-                    or result.text.strip() != "write unavailable"
-                ):
+                if decision_seen:
                     return result
-                time.sleep(0.1)
+                delay = precommit_batch_retry_delay(result)
+                if (
+                    result.status_code == 503
+                    and result.text.strip() == "write unavailable"
+                ):
+                    delay = 0.1
+                if delay is None or delay >= deadline - time.monotonic():
+                    return result
+                time.sleep(delay)
             return result
 
         interrupted_node = None
@@ -3078,17 +3128,10 @@ def test_schema_rewrite_recovers_dependency_cohort(
                 f"{'parent' if table == parent else 'child'}.replicated_topology"
             )
 
-            def enforced(table=table):
-                response = session.get(
-                    f"{cluster.data_api_urls[0]}/tables/{table}/constraints/status",
-                    timeout=5,
-                )
-                return (
-                    response.status_code == 200
-                    and response.json().get("state") == "enforced"
-                )
-
-            assert wait_until(enforced, timeout_s=90), cluster.debug_logs()
+            assert wait_until(
+                lambda table=table: _constraints_enforced(cluster, session, table),
+                timeout_s=90,
+            ), cluster.debug_logs()
             timings.mark(
                 f"{'parent' if table == parent else 'child'}.constraints_enforced"
             )

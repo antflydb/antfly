@@ -823,6 +823,7 @@ def results(path, names, *, volume=False):
                 for stage, backend in zip(("source", "target"), route, strict=True):
                     cold[f"{stage}_{backend}_stores"] = 42
                     cold[f"{stage}_{backend}_catalog_stores"] = 6
+                    cold[f"{stage}_{backend}_auth_stores"] = 6
             properties = case.find("properties")
             if properties is None:
                 properties = ET.SubElement(case, "properties")
@@ -3006,6 +3007,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 f"target_{target}_stores": 42,
                 f"source_{source}_catalog_stores": 6,
                 f"target_{target}_catalog_stores": 6,
+                f"source_{source}_auth_stores": 6,
+                f"target_{target}_auth_stores": 6,
             }
     if focus == local.TENANT_FLEET_FOCUS:
         assert set(report["passed"]) == {
@@ -5052,6 +5055,8 @@ def test_replica_report_requires_distinct_rolling_voters_and_advancing_cuts(
         "readback",
         "migration",
         "catalog",
+        "missing_auth",
+        "partial_auth",
     ],
 )
 def test_protected_tenant_requires_authenticated_stores(tmp_path, route, fault):
@@ -5074,6 +5079,15 @@ def test_protected_tenant_requires_authenticated_stores(tmp_path, route, fault):
         case.find(
             f".//property[@name='tenant_cold_source_{source}_catalog_stores']"
         ).set("value", "5")
+    elif fault == "missing_auth":
+        props = case.find("properties")
+        props.remove(
+            props.find(f"./property[@name='tenant_cold_source_{source}_auth_stores']")
+        )
+    elif fault == "partial_auth":
+        case.find(f".//property[@name='tenant_cold_target_{backend}_auth_stores']").set(
+            "value", "5"
+        )
     else:
         field = {
             "remount": "remounts",

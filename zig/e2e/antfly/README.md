@@ -362,10 +362,12 @@ nine-row plaintext backup in memory and restores the encrypted stream
 and increment on the original backend.
 Each deployment has three metadata and three data voters. Each data
 voter has two shared directory keys and four keys per table for the
-grants, source and destination tables. The
-test authenticates all 42 data stores and six catalog stores on each
-side, moves the source keyrings out of their configured paths before
-restoring and checks that no store ID survives the transfer. The report
+grants, source and destination tables. On each side the test authenticates
+42 data stores, six catalog stores and six process-local account stores.
+It opens each account database with the deployment's independent auth
+keyring and checks the owner, directory receipt and account records.
+It takes the source keyrings offline before restoring and checks that
+no store ID survives the transfer. The report
 records the cold read count, process restarts, source access denial and
 verified store counts for each route.
 It records zero filesystem remounts.
@@ -545,6 +547,13 @@ Add new scenarios using pytest node IDs with `{engine}` in place of the
 fixture's `raft` or `quepaxa` parameter. A passing inventory still needs the
 separate fault, SQL semantics and durability suites.
 
+The paired [catalog scenarios](test_catalog_resilience.py) run on three
+metadata and three data voters with production election timing. They submit
+10,000 groups through the resumable reporting protocol, then check that
+control reads stay below 1 MiB while diagnostic reads retain all 10,000
+runtime reports. They also exercise schema progress replay, concurrent
+tenant migrations and foreground traffic during a skewed migration.
+
 For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
 library and add `--include-recovery` to the same command. This also runs
 [additional paired workflows](replication_recovery_matrix.txt) covering PDF region
@@ -563,6 +572,22 @@ successful catalog reply. The gateway must confirm the original physical
 binding or report an unknown outcome if the observation is unavailable.
 Neither case allows resubmission. Both recover the original table ID on a
 cold quorum without the responding metadata process.
+
+The recovery matrix also runs the distributed cases from the
+[shared conformance suite](test_replication_conformance.py). These check
+concurrent reads during a batch, duplicate increments across cold restart
+and replay of the original receipt after schema or graph changes. The
+[graph tests](test_graph.py) also remove a DAG index while a request is
+reserved. Retrying that request must leave the counter unchanged. Run the
+conformance file directly to include standalone restart, hot standby
+promotion and the QuePaxa windowed receipt case.
+
+The [sorted query tests](test_distributed_query_finalization.py) check
+page boundaries and recheck access after a reader loses its grant.
+The [statement merge tests](test_statement_merge.py) recover a cold
+quorum with the donor on either side. After a lost acknowledgment the
+test observes the merge without resubmitting it. The report requires
+successful batch and query requests on a data gateway for each engine.
 
 The [partition tests](test_relational_integrity_recovery.py) create an
 UNLOGGED child under either an UNLOGGED or a replicated parent. The fault
@@ -596,11 +621,17 @@ and verifies that neither the insert nor the delete took effect.
 The store-report tests in [catalog resilience](test_catalog_resilience.py)
 run separately because they use internal endpoints.
 
-Add `--include-loopback-s3` to the matrix command to require 16 more
+Add `--include-loopback-s3` to the matrix command to require 24 more
 [backup publication cases](test_backup_publication.py). Install `minio` and
 `aws` on `PATH`. Each case starts an empty bucket on a new loopback server
 with a temporary identity. The proxy loses a successful conditional decision
 or aggregate write reply, or returns 503 while the write is unavailable.
+The cleanup cases replace an orphaned lease between the gateway's read and
+conditional release. MinIO must reject the stale PUT with 412. A second
+gateway can then reclaim the replacement using its own ETag.
+The storage capacity cases reject the conditional attempt marker PUT with
+HTTP 507. The server must log `InsufficientStorage`. After the catalog
+restarts, only the successor's backup may appear in the repository.
 Both Raft and QuePaxa must reconcile native and portable backups after a
 cold catalog restart. The report records whether this group was required.
 For a targeted pytest run, set `ANTFLY_E2E_LOOPBACK_S3=1` and
@@ -640,8 +671,10 @@ apply to every added case. Check
 The optional `replication_coverage` pytest plugin lists the database operations
 in the root `openapi.yaml`. It records successful HTTP requests through
 the active data gateways and metadata endpoints in passing tests. The
-recovery matrix includes manual splits, size-triggered splits and requested
-merges on three-replica scaling clusters. Single-replica runs are excluded.
+recovery matrix covers manual and size-triggered splits, requested merges,
+scale-out with live or cold-restarted metadata, and node drain through final
+removal on three-replica clusters. It tracks the data listeners as membership
+changes. Single-replica runs are excluded.
 The managed relational pair moves metadata ownership with two DELETE tickets
 on one pgwire connection. One has been acknowledged and the other has only
 been prepared. The original connection must recover the first receipt and

@@ -700,6 +700,20 @@ pub const RemoteBackupStore = struct {
         content_type: []const u8,
         cancellation: CancellationToken,
     ) !bool {
+        return self.replaceReservation(alloc, suffix, .{ .owner = expected_owner }, body, content_type, cancellation);
+    }
+
+    const ReservationCondition = union(enum) { owner: []const u8, vacant };
+
+    fn replaceReservation(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        suffix: []const u8,
+        condition: ReservationCondition,
+        body: []const u8,
+        content_type: []const u8,
+        cancellation: CancellationToken,
+    ) !bool {
         try cancellation.check();
         const key = try self.keyAlloc(alloc, suffix);
         defer alloc.free(key);
@@ -713,8 +727,10 @@ pub const RemoteBackupStore = struct {
             else => return err,
         };
         defer current.deinit(self.client.allocator);
-        if (!std.mem.eql(u8, reservationOwner(current.body), expected_owner))
-            return false;
+        switch (condition) {
+            .owner => |expected| if (!std.mem.eql(u8, reservationOwner(current.body), expected)) return false,
+            .vacant => if (!isVacantReservation(current.body)) return false,
+        }
         const revision = current.metadata.writeRevision() orelse
             return error.BackupReservationIdentityUnavailable;
         try cancellation.check();
@@ -777,18 +793,59 @@ pub const RemoteBackupStore = struct {
         try self.deleteSuffixWithCancellation(alloc, suffix, cancellation);
     }
 
-    /// Delete a small mutable object only when its current contents still name
-    /// the expected owner. The provider revision closes the GET/delete race.
-    pub fn deleteSuffixIfOwned(
+    /// A single location-wide slot serializes cluster backup publication.
+    pub const cluster_reservation_name = ".antfly-cluster-reservation";
+    const vacant_prefix = "afbr-";
+    const vacant_expiry = "\n1\n";
+    pub const VacantReservation = [vacant_prefix.len + 32 + vacant_expiry.len]u8;
+
+    // Some S3 stores ignore If-Match on DELETE. Keep the slot and change
+    // its ETag on *every* release, so even a delayed acquire from an earlier
+    // vacancy loses its conditional PUT. Older readers see an expired lease
+    // with its own attempt ID and no journal.
+    pub fn vacantReservation(self: *RemoteBackupStore) !VacantReservation {
+        var nonce: [16]u8 = undefined;
+        try self.io.randomSecure(&nonce);
+        return vacant_prefix.* ++ std.fmt.bytesToHex(nonce, .lower) ++ vacant_expiry.*;
+    }
+
+    pub fn isVacantReservation(body: []const u8) bool {
+        if (body.len != @sizeOf(VacantReservation) or !std.mem.startsWith(u8, body, vacant_prefix) or
+            !std.mem.endsWith(u8, body, vacant_expiry)) return false;
+        for (body[vacant_prefix.len..][0..32]) |byte| switch (byte) {
+            '0'...'9', 'a'...'f' => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    pub fn reserveClusterSlot(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        body: []const u8,
+        cancellation: CancellationToken,
+    ) !void {
+        self.writeBytesIfAbsentWithCancellation(alloc, cluster_reservation_name, body, "text/plain", cancellation) catch |err| switch (err) {
+            error.BackupAlreadyExists => {
+                if (!try self.replaceReservation(alloc, cluster_reservation_name, .vacant, body, "text/plain", cancellation))
+                    return error.BackupAlreadyExists;
+            },
+            else => return err,
+        };
+    }
+
+    /// Replace the observed owner's lease with a fresh vacancy. A failed
+    /// precondition leaves the new owner in control.
+    pub fn releaseReservationIfOwned(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
         suffix: []const u8,
         expected_owner: []const u8,
     ) !bool {
-        return self.deleteSuffixIfOwnedWithCancellation(alloc, suffix, expected_owner, .none);
+        return self.releaseReservationIfOwnedWithCancellation(alloc, suffix, expected_owner, .none);
     }
 
-    pub fn deleteSuffixIfOwnedWithCancellation(
+    pub fn releaseReservationIfOwnedWithCancellation(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
         suffix: []const u8,
@@ -796,30 +853,8 @@ pub const RemoteBackupStore = struct {
         cancellation: CancellationToken,
     ) !bool {
         try cancellation.check();
-        const key = try self.keyAlloc(alloc, suffix);
-        defer alloc.free(key);
-        var result = self.client.getObject(self.bucket, key, .{
-            .range = .{ .offset = 0, .length = @intCast(expected_owner.len + 3) },
-            .skip_metadata_probe = true,
-            .cancellation = objectCancellationToken(cancellation),
-            .max_response_bytes = expected_owner.len + 3,
-        }) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
-        defer result.deinit(self.client.allocator);
-        const actual_owner = reservationOwner(result.body);
-        if (!std.mem.eql(u8, actual_owner, expected_owner)) return false;
-        const revision = result.metadata.writeRevision() orelse
-            return error.BackupReservationIdentityUnavailable;
-        try cancellation.check();
-        self.client.compareAndDelete(self.bucket, key, revision, .{
-            .cancellation = objectCancellationToken(cancellation),
-        }) catch |err| switch (err) {
-            error.FileNotFound, error.PreconditionFailed => return false,
-            else => return err,
-        };
-        return true;
+        const vacant = try self.vacantReservation();
+        return self.replaceBytesIfOwnedWithCancellation(alloc, suffix, expected_owner, &vacant, "text/plain", cancellation);
     }
 
     pub fn suffixOwnerMatches(
@@ -856,11 +891,12 @@ pub const RemoteBackupStore = struct {
             else => return err,
         };
         defer result.deinit(self.client.allocator);
+        if (std.mem.eql(u8, suffix, cluster_reservation_name) and isVacantReservation(result.body)) return null;
         return std.mem.eql(u8, reservationOwner(result.body), expected_owner);
     }
 
-    /// Atomically remove an expired lease and return its owner. The provider
-    /// revision protects a concurrent heartbeat or replacement from stale cleanup.
+    /// Atomically retire an expired lease and return its owner. The provider revision
+    /// protects a concurrent heartbeat or replacement from stale cleanup.
     pub fn takeExpiredReservation(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
@@ -882,6 +918,7 @@ pub const RemoteBackupStore = struct {
             else => return err,
         };
         defer current.deinit(self.client.allocator);
+        if (isVacantReservation(current.body)) return null;
         const lease = parseClusterBackupReservationLease(current.body) catch
             return null;
         if (expected_owner) |owner| {
@@ -897,7 +934,9 @@ pub const RemoteBackupStore = struct {
         const owned_attempt_id = try alloc.dupe(u8, lease.attempt_id);
         errdefer alloc.free(owned_attempt_id);
         try cancellation.check();
-        self.client.compareAndDelete(self.bucket, key, revision, .{
+        const vacant = try self.vacantReservation();
+        var released = self.client.compareAndPut(self.bucket, key, &vacant, revision, .{
+            .content_type = "text/plain",
             .cancellation = objectCancellationToken(cancellation),
         }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => {
@@ -906,6 +945,7 @@ pub const RemoteBackupStore = struct {
             },
             else => return err,
         };
+        defer released.deinit(self.client.allocator);
         return owned_attempt_id;
     }
 
@@ -975,11 +1015,13 @@ pub const RemoteBackupStore = struct {
         const lease = parseClusterBackupReservationLease(current.body) catch return .active;
         if (std.mem.eql(u8, lease.attempt_id, cleanup_owner)) return .claimed;
         const migrating = if (legacy_cleanup_owner) |legacy| std.mem.eql(u8, lease.attempt_id, legacy) else false;
-        if (!migrating and (!std.mem.eql(u8, lease.attempt_id, expected_owner) or
+        const vacant = std.mem.eql(u8, suffix, cluster_reservation_name) and isVacantReservation(current.body);
+        if (!migrating and !vacant and (!std.mem.eql(u8, lease.attempt_id, expected_owner) or
             !clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, now_unix_ns)))
             return .active;
         const revision = current.metadata.writeRevision() orelse
             return error.BackupReservationIdentityUnavailable;
+        try cancellation.check();
         var replaced = self.client.compareAndPut(self.bucket, key, replacement, revision, .{
             .content_type = "text/plain",
             .cancellation = objectCancellationToken(cancellation),

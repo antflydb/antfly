@@ -35,7 +35,7 @@ fn seed(database: *db_mod.DB, phase: []const u8, target: []const u8, sync: types
 fn capture(database: *db_mod.DB, names: []const []const u8) !db_mod.DB.RelationalStatementSnapshot {
     var fence = (try database.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
     defer fence.release();
-    return database.captureRelationalStatementSnapshotWithGraphs(names);
+    return database.captureRelationalStatementSnapshotWithIndexes(.{ .graphs = names });
 }
 
 test "retained graph statement cut preserves primary row and graph generation across mutation and index drop" {
@@ -78,6 +78,54 @@ test "retained graph statement cut preserves primary row and graph generation ac
         if (page.after == null) break;
     }
     try std.testing.expectEqual(@as(usize, 3), row_count);
+}
+
+test "retained graph statement cut expands a physical frontier on an activated owner" {
+    const query = @import("../query.zig");
+    const graph = @import("../../api/graph.zig");
+    const a = std.testing.allocator;
+    var directory = try directory_mod.TestDirectory.init("graph-statement-expand");
+    defer directory.cleanup();
+    var database = try db_mod.DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer database.close();
+    try database.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    try seed(&database, "before", "old", .full_index);
+    const active = database.getRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+    _ = try database.applyOrderedTimelineBaseline(.{
+        .owner = .{ .lineage = @splat(7), .incarnation = database.statementBinding().domain().? },
+        .term = 1,
+        .index = 1,
+        .predecessor = 0,
+    }, @import("../statement_timeline.zig").Time.tick(1), bounds);
+
+    var frontier = [_]graph.GraphFrontierItem{
+        .{ .id = 17, .key = @constCast("root") },
+        .{ .id = 19, .key = @constCast("new") },
+    };
+    const req = graph.GraphExpandRequest{
+        .name = @constCast("links"),
+        .index_name = @constCast("g"),
+        .frontier = &frontier,
+        .exclude_nodes = &.{},
+        .exclude_edges = &.{},
+        .params = .{ .direction = .out },
+    };
+    {
+        const entry = database.core.index_manager.graphIndex("g").?;
+        try std.testing.expect(entry.apply_mutex.tryLock());
+        defer entry.apply_mutex.unlock();
+        try std.testing.expectError(error.ReadUnavailable, query.executeStorageKernelGraphExpand(a, &database, "t", req));
+    }
+    var expanded = try query.executeStorageKernelGraphExpand(a, &database, "t", req);
+    defer expanded.deinit(a);
+    try std.testing.expectEqual(2, expanded.expansions.len);
+    const first = expanded.expansions[0];
+    try std.testing.expectEqual(17, first.frontier_id);
+    try std.testing.expectEqual(1, first.graph_result.nodes.len);
+    try std.testing.expectEqualStrings("old", first.graph_result.nodes[0].key);
+    try std.testing.expectEqual(19, expanded.expansions[1].frontier_id);
+    try std.testing.expectEqual(0, expanded.expansions[1].graph_result.nodes.len);
 }
 
 test "retained graph statement cut rejects replay lag and busy projection before publishing any rows" {

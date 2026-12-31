@@ -1541,6 +1541,7 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         const realm: [16]u8 = @splat(4);
         retained: bool,
         records: []const registry.Record = &.{},
+        unavailable: ?registry.Read = null,
         reads: usize = 0,
         mutations: usize = 0,
         observations: usize = 0,
@@ -1554,8 +1555,12 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
             const self: *@This() = @ptrCast(@alignCast(raw));
             switch (call) {
                 .sql_prepared_read => |lookup| {
-                    try std.testing.expect(lookup == .operation and std.mem.eql(u8, &id, &lookup.operation));
                     self.reads += 1;
+                    if (self.unavailable) |expected| {
+                        try std.testing.expectEqualDeep(expected, lookup);
+                        return error.ReadUnavailable;
+                    }
+                    try std.testing.expect(lookup == .operation and std.mem.eql(u8, &id, &lookup.operation));
                     if (self.reads != 1) return error.ReadUnavailable;
                     return std.json.Stringify.valueAlloc(alloc, registry.Snapshot{ .incarnation = realm, .head = 7, .active = @intCast(self.records.len), .records = self.records }, .{});
                 },
@@ -1610,6 +1615,30 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         .plan_digest = try registry.planDigest("[]"),
         .manifest_digest = try registry.manifestDigest(a, &parts, hex),
     };
+    // An unavailable initial registry read precedes admission on this
+    // invocation. An earlier attempt may already own a stable request.
+    for ([_]bool{ false, true }) |identified| {
+        var participants: local.api_local_table_writes.ParticipantPlan = .{};
+        const request: registry.GraphRequest = .{ .shard_group = 7, .request_id = 42, .fingerprint = @splat(3) };
+        const id = if (identified) request.operationId() else Probe.id;
+        const plan: constraints.Plan = .{ .dag = .{
+            .participants = &participants,
+            .reservation = if (identified) .{ .request = request, .incarnation = Probe.realm, .name = "docs", .table_id = 3 } else null,
+        } };
+        var probe: Probe = .{
+            .retained = false,
+            .unavailable = if (identified) .{ .graph_request = id } else .{ .operation = id },
+        };
+        server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog } };
+        var source: Registry = .{ .server = server, .context = .{}, .database_id = 1 };
+        var members = parts;
+        var cohort: distributed.ExternalPreparation = .{ .manifest = &members, .participant_ids = &.{}, .participants = .empty };
+        const expected = if (identified) error.StorageReadTemporarilyUnavailable else error.PreDispatchDecisionAdmissionUnavailable;
+        try std.testing.expectError(expected, commitStateless(&source, a, &.{}, .write, id, &cohort, plan));
+        try std.testing.expectEqual(1, probe.reads);
+        try std.testing.expectEqual(0, probe.mutations);
+        try std.testing.expect(source.stateless_admission == null);
+    }
     // Reuse of the operation ID is insufficient at both recovery sites.
     // A response lost during delivery must be fenced exactly like PREPARE.
     {
@@ -1918,13 +1947,28 @@ pub fn retirePopulationRead(server: *http.ApiHttpServer, user: ?http.Authenticat
 }
 
 fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool, guard: ?transactions.Mutation) !sql_session.CommitResult {
-    const frame = context.sql_command_fence orelse return error.InvalidLockScope;
+    return try completeSession(server, user, context, id, tables, abort, retire_read, guard, null) orelse error.InvalidLockScope;
+}
+
+const TenantCommit = @import("../execution/tenant_block.zig").Commit;
+
+/// Return null only if the manifest is homogeneous, before a session seal
+/// or a participant request. After sealing there is exactly one durable
+/// decision for the whole session, including the grant predicates.
+pub fn commitMixedTenant(context: local.api_operation.RequestContext, guard: transactions.Mutation, tables: []const distributed.TableCommitRequest, tenant: *const TenantCommit) !?sql_session.CommitResult {
+    if (context.native_service != null) return error.InvalidLockScope;
+    return completeSession(tenant.root.server, tenant.root.identity.*, context, guard.id, tables, false, false, guard, tenant);
+}
+
+fn completeSession(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool, guard: ?transactions.Mutation, tenant: ?*const TenantCommit) !?sql_session.CommitResult {
+    const frame = context.sql_command_fence;
+    if ((frame == null) != (tenant != null)) return error.InvalidLockScope;
     if (abort and tables.len != 0) return error.InvalidTxnRequest;
     if (server.txn_sessions.durable == null) return error.SqlPreparedDurabilityUnavailable;
     const info = server.txn_sessions.getInfo(id) orelse return error.SqlTransactionNotActive;
     var state = (try server.txn_sessions.getSqlState(server.alloc, id)) orelse return error.SqlTransactionNotActive;
     defer state.deinit(server.alloc);
-    const connection_id = state.connection_id orelse return error.SqlConnectionNotFound;
+    if ((state.connection_id == null) != (tenant != null)) return error.SqlConnectionNotFound;
     if (!abort and !state.volatile_payload_available) {
         diagnoseScopedFailure(.payload, error.SqlRelationRecoveryIncomplete, null);
         return error.SqlRelationRecoveryIncomplete;
@@ -1936,28 +1980,36 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     var current_user = user;
     var root: execution.Adapter = .{ .server = server, .identity = &current_user, .context = context, .database = state.metadata.database };
     var source: Registry = .{ .server = server, .context = context, .database_id = try databaseIdentity(&root, a) };
-    if (source.database_id != frame.database) return error.InvalidLockScope;
+    if (frame) |fence| if (source.database_id != fence.database) return error.InvalidLockScope;
     const captured_tables = try @import("../catalog/relation_lifetimes.zig").attachOwnerMinters(server, a, context, tables);
     var cohort = constraints.prepareParticipants(server, a, captured_tables, id, &context) catch |err| {
         diagnoseScopedFailure(.cohort, err, @errorReturnTrace());
         return err;
     };
     defer cohort.deinit(a);
-    @import("data_locks.zig").attachPreparation(server, a, context, id, &cohort) catch |err| {
-        diagnoseScopedFailure(.lock_cohort, err, @errorReturnTrace());
-        return err;
-    };
+    if (tenant != null) {
+        if (!try constraints.isMixedStatement(cohort.manifest)) return null;
+        if (state.metadata.catalog_generations.entries.items.len != 0 or state.metadata.notifications.commands.items.len != 0)
+            return error.InvalidLockScope;
+    } else {
+        @import("data_locks.zig").attachPreparation(server, a, context, id, &cohort) catch |err| {
+            diagnoseScopedFailure(.lock_cohort, err, @errorReturnTrace());
+            return err;
+        };
+    }
     var transport: ParticipantTransport = undefined;
     const participant_options = try preparationOptions(server, context);
     if (cohort.manifest.len != 0) try transport.init(server, participant_options.external_deadline_ns);
     // Ordinary COMMIT and ROLLBACK settle the already-owned command.
     // Explicit PREPARE TRANSACTION continues to require a catalog actor.
-    const actor = try @import("../recovery/authorization_recovery.zig").lockActor(server, user);
+    const actor = if (tenant) |held| try held.coordinatorActor(a, tables) else try @import("../recovery/authorization_recovery.zig").lockActor(server, user);
     source.actor = actor;
     var operation_id: [16]u8 = undefined;
     try server.embedding_provider_runtime.io.randomSecure(&operation_id);
     const cut = try source.snapshot(a, .{ .operation = operation_id });
-    if (cut.standalone != frame.standalone or !std.mem.eql(u8, &cut.incarnation, &frame.backend.incarnation)) return error.CatalogGenerationChanged;
+    if (frame) |fence| {
+        if (cut.standalone != fence.standalone or !std.mem.eql(u8, &cut.incarnation, &fence.backend.incarnation)) return error.CatalogGenerationChanged;
+    } else if (cut.standalone) return error.InvalidLockScope;
     if (!abort and !retire_read) try source.bindHistory(a, cut, id, info.begin_timestamp, &cohort);
     try source.bindPublication(a, cut, id, &cohort);
     const now = @import("antfly_platform").time.realtimeNs();
@@ -1967,6 +2019,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     var generation_cohort: ?Registry.GenerationRows.Cohort = null;
     defer if (generation_cohort) |*owned| owned.deinit();
     if (!abort and pending.entries.items.len != 0) {
+        const fence = frame orelse return error.InvalidLockScope;
         generation_session = (try server.txn_sessions.durable.?.loadIntoControlled(a, id, context)) orelse return error.SqlTransactionNotActive;
         for (pending.entries.items) |entry|
             try @import("../catalog/catalog_auth.zig").authorizeTarget(server, user, a, entry.target);
@@ -1977,7 +2030,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         defer a.free(bytes);
         const catalog = try record_reader.parseFromSliceLeaky(struct { revision: u64 }, a, bytes, .{ .ignore_unknown_fields = true });
         const staging_id = try Registry.CatalogStages.idForAttempt(@max(1, std.mem.readInt(u64, operation_id[0..8], .little)), 1);
-        const binding: registry.CatalogBinding = .{ .fence = frame.*, .transaction = id, .operation = operation_id, .intent_digest = pending.digest() };
+        const binding: registry.CatalogBinding = .{ .fence = fence.*, .transaction = id, .operation = operation_id, .intent_digest = pending.digest() };
         const routed: ?@import("../../generation_handoff_preview.zig").Routed = if (server.table_reads) |reads| .{ .reads = reads, .context = context_read } else null;
         const predecessors = if (routed) |*owner| owner.source() else null;
         generation_cohort = try Registry.GenerationRows.Cohort.initWithPredecessors(a, &generation_session.?, staging_id, binding, .{
@@ -1991,7 +2044,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
             .write_version = @max(1, now),
             .expires_at_ms = now / std.time.ns_per_ms +| 5 * std.time.ms_per_min,
         }, predecessors);
-        try generation_cohort.?.plan.validateCatalog(a, frame.group, pending);
+        try generation_cohort.?.plan.validateCatalog(a, fence.group, pending);
         for (generation_cohort.?.plan.targets) |target| for (tables) |table| {
             if (std.mem.eql(u8, table.table_name, target.table.name)) return error.InvalidTxnRequest;
         };
@@ -2001,6 +2054,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     else
         try transactions.encodeExecutionPlan(a, tables);
     const notification_plan: ?local.sql_ast.notifications.Plan = if (state.metadata.notifications.commands.items.len == 0) null else notification: {
+        const connection_id = state.connection_id orelse return error.SqlConnectionNotFound;
         var connection = try @import("connections.zig").loadWithCommand(server.txn_sessions.durable.?, a, connection_id, http.transactionPrincipal(user) orelse "", server.localSessionNodeId(), now / std.time.ns_per_ms, context.sql_command_fence);
         defer connection.deinit();
         break :notification .{ .connection = connection_id, .generation = connection.value.generation, .sender_pid = connection.value.notificationPid(), .commands = state.metadata.notifications.commands.items, .discard = abort };
@@ -2010,9 +2064,9 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .notification_plan = notification_plan,
         .kind = .session_commit,
         .history_completion = if (cohort.history) |history| history.plan.admission else null,
-        .lock_scope = .{ .backend = frame.backend, .command = frame.command },
+        .lock_scope = if (frame) |fence| .{ .backend = fence.backend, .command = fence.command } else null,
         .commit_sync_level = if (info.sync_level == .propose) .write else info.sync_level,
-        .session = .{ .owner_node_id = state.owner_node_id, .connection_id = connection_id, .standalone = cut.standalone },
+        .session = .{ .owner_node_id = state.owner_node_id, .connection_id = state.connection_id, .standalone = cut.standalone, .mixed_statement = tenant != null },
         .gid = "",
         .database_id = source.database_id,
         .native_service = context.native_service,

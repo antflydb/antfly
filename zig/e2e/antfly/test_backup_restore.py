@@ -3528,8 +3528,14 @@ class ThreeByThreeBackupCluster:
         shard_count: int = 3,
         replica_count: int | None = None,
         node_ids: Iterable[int] | None = None,
+        offline_data: tuple[int, ...] = (),
     ) -> tuple[int, set[int]] | None:
-        self.assert_processes_alive()
+        # Cold-quorum recovery intentionally leaves a minority down.
+        # Still require the complete voter roster on every metadata replica.
+        if offline_data:
+            self.assert_processes_alive(offline_data=offline_data)
+        else:
+            self.assert_processes_alive()
         if node_ids is None:
             node_ids = getattr(self, "data_node_ids", range(4, 7))
         expected_node_ids = set(node_ids)
@@ -4073,13 +4079,9 @@ class ThreeByThreeBackupCluster:
                 break
             observer = catalog
             if observer is None:
-                if self.backend == "quepaxa":
-                    observer = self.quepaxa_metadata_work_owner_once()
-                else:
-                    leader = self.metadata_leader_id_once(
-                        request_timeout_s=min(1.0, remaining)
-                    )
-                    observer = None if leader is None else leader - 1
+                observer = self.metadata_work_owner_once(
+                    request_timeout_s=min(1.0, remaining)
+                )
             remaining = deadline - time.monotonic()
             if observer is not None and remaining > 0:
                 try:
@@ -6098,6 +6100,7 @@ def _exercise_online_document_merge(
     restore_before_merge=False,
     after_accept=None,
     before_merge=None,
+    before_submit=None,
     expect_online=None,
     expect_statement=False,
     statement_transition_id: int | None = None,
@@ -6281,6 +6284,9 @@ def _exercise_online_document_merge(
             cluster.data_node_ids,
             transition_id=nomination["transition_id"],
         )
+    if before_submit is not None:
+        before_submit(table_id, donor, receiver)
+
     # A lost reply converges through the admitted pair or its exact successor.
 
     def submit_merge(remaining):
@@ -6455,7 +6461,9 @@ def _exercise_online_document_merge(
     if expect_statement:
         # Every catalog voter must publish exactly the same successor.
         merged = wait_until(
-            lambda: cluster.fully_replicated_topology(table_name, shard_count=2),
+            lambda: cluster.fully_replicated_topology(
+                table_name, shard_count=2, offline_data=offline_data
+            ),
             timeout_s=90,
         )
         assert merged == (table_id, remaining), cluster.debug_logs()

@@ -89,10 +89,10 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
         },
         .committed => |committed| {
             const status = sessions.terminalCommitStatusForOutcome(committed.propagation_pending, committed.visibility_pending, committed.visibility_retry_pending, committed.visibility_repair_required);
-            _ = (registry.recordTerminalCommitWithRepair(owned, id, status, committed.visibility_repair_required, committed.coordinator_group_id, committed.coordinator_table_name) catch return .{ .status = .committed_pending, .outcome = outcome }) orelse return .{ .status = .committed_pending, .outcome = outcome };
+            _ = (registry.recordTerminalResult(owned, id, status, committed.visibility_repair_required, committed, null) catch return .{ .status = .committed_pending, .outcome = outcome }) orelse return .{ .status = .committed_pending, .outcome = outcome };
             if (status == .committed) if (committed.coordinator_group_id) |group| {
                 const table = committed.coordinator_table_name orelse return .{ .status = .committed_pending, .outcome = outcome };
-                _ = (writer.acknowledgeTransactionCommit(alloc, id, group, table) catch return .{ .status = .committed_pending, .outcome = outcome }) orelse return .{ .status = .committed_pending, .outcome = outcome };
+                _ = (writer.acknowledgeTransactionCommitWithLineage(alloc, id, group, table, committed.coordinator_lineage) catch return .{ .status = .committed_pending, .outcome = outcome }) orelse return .{ .status = .committed_pending, .outcome = outcome };
                 _ = (registry.markTerminalCoordinatorAcknowledged(owned, id) catch return .{ .status = .committed_pending, .outcome = outcome }) orelse return .{ .status = .committed_pending, .outcome = outcome };
             };
             return .{ .status = if (committed.visibility_repair_required) .committed_repair_required else if (status == .committed) .committed else .committed_pending, .outcome = outcome };

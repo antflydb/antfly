@@ -37,6 +37,7 @@ test {
     _ = @import("quepaxa/handoff_client.zig");
     _ = @import("quepaxa/results.zig");
     _ = @import("data/quepaxa_table.zig");
+    _ = @import("data/statement_recovery.zig");
     _ = @import("data/quepaxa_replica.zig");
     _ = @import("data/quepaxa_successor_admission.zig");
     _ = @import("data/quepaxa_placement_retry.zig");
@@ -6290,6 +6291,30 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(written, try voter.replica.appliedIndex());
         try voter.expectRow(io, "{\"count\":2}");
 
+        // The direct path must honor both receipt namespaces without a
+        // separately sampled cut. Neither replay may advance the shard.
+        const previous_batching = peer.config.batch_read_probes;
+        peer.config.batch_read_probes = true;
+        defer peer.config.batch_read_probes = previous_batching;
+        for ([_]bool{ false, true }) |archived| {
+            var route = incoming[0];
+            var order = app.db.types.mutation_admission.Submission{ .id = if (archived) before_mount_id else first_order.id, .intent = .rows };
+            const operation = try identifiedAction(&route, if (archived) original.mutation.rows else action.mutation.rows, &order);
+            const rounds = peer.read_probes.rounds;
+            const applied_root = try host.submitMutation(route, null, operation.mutation);
+            try std.testing.expectEqual(rounds + 1, peer.read_probes.rounds);
+            try std.testing.expectEqual(advanced.observed.progress.binding.root, applied_root);
+            try order.requireRows();
+            try std.testing.expectEqual(written, try voter.replica.appliedIndex());
+        }
+        try std.testing.expectError(error.RequestConflict, host.submitMutation(earlier, null, changed.mutation));
+        try std.testing.expect(conflict.result == null);
+        var inappropriate = earlier;
+        inappropriate.participant = @splat(1);
+        try std.testing.expectError(error.InvalidTimelineVote, host.submitMutation(inappropriate, null, original.mutation));
+        try std.testing.expectEqual(written, try voter.replica.appliedIndex());
+        try voter.expectRow(io, "{\"count\":2}");
+
         // The losing attempt prepared against an absent receipt. Another
         // copy wins that exact slot, then DAG activation changes admission
         // before the loser reaches its conditional proposal.
@@ -6752,8 +6777,8 @@ const QuePaxaWorkHandoff = struct {
     fn run(io: std.Io, dir: std.Io.Dir, root: []const u8, drain_only: bool) !void {
         var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
         var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
-        // Both ordered installation and identified writes after return to
-        // Raft require a versioned authoritative point projection.
+        // Both ordered installation and identified public writes require
+        // a versioned point projection, including after a cold reopen.
         var catalog_fixture = Catalog{ .revision = 17, .snapshot = .{
             .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
             .tables = &tables,

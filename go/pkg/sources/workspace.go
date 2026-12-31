@@ -118,6 +118,61 @@ func (c *CollaborationConnector) calendarID(ctx context.Context, id string) (str
 	c.calendarSelections[id] = calendarSelection{id: entry.ID, role: entry.AccessRole, checkedAt: started}
 	return entry.ID, nil
 }
+
+func (c *CollaborationConnector) gmailRefs(ctx context.Context, config CollaborationConfig, account string) ([]collaborationRef, error) {
+	refs := []collaborationRef{}
+	// Verify every explicit label, including labels whose selection is empty.
+	for _, label := range config.LabelIDs {
+		var v map[string]any
+		if err := c.get(ctx, "gmail", "/labels/"+url.PathEscape(label), &v); err != nil {
+			return nil, err
+		}
+	}
+	page := ""
+	seen := map[string]bool{}
+	for {
+		q := url.Values{"maxResults": {"500"}, "includeSpamTrash": {"true"}}
+		if config.preview {
+			q.Set("maxResults", "1")
+		}
+		for _, label := range config.LabelIDs {
+			q.Add("labelIds", label)
+		}
+		if page != "" {
+			q.Set("pageToken", page)
+		}
+		var result struct {
+			Messages []struct {
+				ID string `json:"id"`
+			} `json:"messages"`
+			Next string `json:"nextPageToken"`
+		}
+		if err := c.get(ctx, "gmail", "/messages?"+q.Encode(), &result); err != nil {
+			return nil, err
+		}
+		for _, message := range result.Messages {
+			if !googleFileID(message.ID) {
+				return nil, ErrInventoryIncomplete
+			}
+			refs = append(refs, collaborationRef{Resource: "gmail", Container: account, ID: message.ID})
+			if config.preview {
+				return refs, nil
+			}
+			if len(refs) > maxCollaborationSourceObjects {
+				return nil, ErrInventoryIncomplete
+			}
+		}
+		page = result.Next
+		if page == "" {
+			break
+		}
+		if err := paginationToken(seen, page); err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
+}
+
 func (c *CollaborationConnector) workspaceRefs(ctx context.Context, config CollaborationConfig) ([]collaborationRef, error) {
 	refs := []collaborationRef{}
 	if config.Resource == "gmail" {
@@ -125,55 +180,7 @@ func (c *CollaborationConnector) workspaceRefs(ctx context.Context, config Colla
 		if err != nil {
 			return nil, err
 		}
-		// Verify every explicit label, including labels whose selection is empty.
-		for _, label := range config.LabelIDs {
-			var v map[string]any
-			if err := c.get(ctx, "gmail", "/labels/"+url.PathEscape(label), &v); err != nil {
-				return nil, err
-			}
-		}
-		page := ""
-		seen := map[string]bool{}
-		for {
-			q := url.Values{"maxResults": {"500"}, "includeSpamTrash": {"true"}}
-			if config.preview {
-				q.Set("maxResults", "1")
-			}
-			for _, label := range config.LabelIDs {
-				q.Add("labelIds", label)
-			}
-			if page != "" {
-				q.Set("pageToken", page)
-			}
-			var result struct {
-				Messages []struct {
-					ID string `json:"id"`
-				} `json:"messages"`
-				Next string `json:"nextPageToken"`
-			}
-			if err := c.get(ctx, "gmail", "/messages?"+q.Encode(), &result); err != nil {
-				return nil, err
-			}
-			for _, message := range result.Messages {
-				if !googleFileID(message.ID) {
-					return nil, ErrInventoryIncomplete
-				}
-				refs = append(refs, collaborationRef{Resource: "gmail", Container: account, ID: message.ID})
-				if config.preview {
-					return refs, nil
-				}
-				if len(refs) > maxCollaborationSourceObjects {
-					return nil, ErrInventoryIncomplete
-				}
-			}
-			page = result.Next
-			if page == "" {
-				break
-			}
-			if err := paginationToken(seen, page); err != nil {
-				return nil, err
-			}
-		}
+		return c.gmailRefs(ctx, config, account)
 	} else if config.Resource == "calendar" {
 		for _, selected := range config.CalendarIDs {
 			id, err := c.calendarID(ctx, selected)
@@ -236,6 +243,9 @@ func (c *CollaborationConnector) workspaceRefs(ctx context.Context, config Colla
 func (c *CollaborationConnector) gmailLoad(ctx context.Context, config CollaborationConfig, ref collaborationRef) (collaborationMaterial, error) {
 	var message gmailMessage
 	if err := c.get(ctx, "gmail", "/messages/"+url.PathEscape(ref.ID)+"?format=full", &message); err != nil {
+		if failure, ok := err.(*ProviderHTTPError); ok && failure.Provider == ProviderGoogleWorkspace && failure.Status == 404 {
+			return collaborationMaterial{}, &ParentChangeError{cause: failure, account: ref.Container, parent: ref.ID}
+		}
 		return collaborationMaterial{}, err
 	}
 	if message.ID != ref.ID {
@@ -249,7 +259,7 @@ func (c *CollaborationConnector) gmailLoad(ctx context.Context, config Collabora
 			}
 		}
 		if !found {
-			return collaborationMaterial{}, ErrInventoryIncomplete
+			return collaborationMaterial{}, &ParentChangeError{cause: ErrInventoryIncomplete, account: ref.Container, parent: ref.ID}
 		}
 	}
 	var text strings.Builder

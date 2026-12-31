@@ -468,12 +468,21 @@ def _drop_replication_slot_when_inactive(
 
 
 def _create_table_public(
-    stateful_api, table_name: str, payload: dict[str, Any]
-) -> None:
+    stateful_api, table_name: str, payload: dict[str, Any], *, trusted_principal=None
+) -> dict[str, Any]:
     # Exercise the same normalization and authorization path users call. When
     # routes target another table, this is also where the caller's durable
     # destination grant is sealed into the catalog definition.
-    response = stateful_api._request("POST", f"/tables/{table_name}", payload)
+    if trusted_principal is None:
+        response = stateful_api._request("POST", f"/tables/{table_name}", payload)
+    else:
+        response = requests.post(
+            f"{stateful_api.url}/tables/{table_name}",
+            json=payload,
+            headers={"X-Antfly-Trusted-Principal": trusted_principal},
+            allow_redirects=False,
+            timeout=30,
+        )
     if response.status_code not in (200, 201):
         body = response.text.strip()
         raise AssertionError(
@@ -481,6 +490,7 @@ def _create_table_public(
             f"{_server_logs(stateful_api)}\n"
             f"{_metadata_admin_snapshot(stateful_api)}"
         )
+    return response.json()
 
 
 def _create_table_via_metadata_admin(
@@ -573,6 +583,70 @@ def _cdc_artifact_config(artifacts, base_dir, *, deployment_mode):
     }
 
 
+def destination_grant(tmp_path, table, target):
+    """Issue a revocable grant that both independently bootstrapped roles can verify."""
+    import hmac
+    import secrets
+
+    from test_standalone_trusted_principal import _token
+
+    path = tmp_path / "cdc-policy.json"
+    secret = secrets.token_hex(32)
+    subject = "cloud_api_key:cdc-fixture"
+
+    def publish(allow):
+        now = int(time.time())
+        grants = [{"subject": subject, "expires": now + 300, "tables": [target]}]
+        body = json.dumps(
+            {
+                "issuer": "cloudaf",
+                "tenant": "instance",
+                "issued": now,
+                "expires": now + 300,
+                "excluded": [],
+                "grants": grants if allow else [],
+            }
+        )
+        signature = hmac.digest(
+            secret.encode(), b"antfly.destination-policy.v1\0" + body.encode(), "sha256"
+        )
+        tmp = path.with_suffix(".new")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "secrets": [
+                        {"key": "antfly.trusted_principal.secret", "value": secret},
+                        {"key": "antfly.trusted_principal.issuer", "value": "cloudaf"},
+                        {
+                            "key": "antfly.trusted_principal.destinations",
+                            "value": signature.hex() + "." + body,
+                        },
+                    ]
+                }
+            )
+        )
+        tmp.replace(path)
+
+    publish(True)
+    token = _token(
+        secret,
+        tenant="instance",
+        subject=subject,
+        tables=[table],
+        operations=["admin"],
+        destination_tables=[target],
+    )
+    return path, token, publish
+
+
+@pytest.fixture
+def routed_destination(tmp_path):
+    table = f"cdc_routed_after_close_{time.time_ns()}"
+    target = f"cdc_exact_cutover_docs_{time.time_ns()}"
+    path, token, _ = destination_grant(tmp_path, table, target)
+    return table, target, path, token
+
+
 @pytest.fixture(scope="function", params=["cluster", "standalone"])
 def cdc_stateful_api(request, pg_cdc_source, tmp_path):
     # Keep the provider fixture alive until after the managed server stops so
@@ -601,17 +675,31 @@ def cdc_stateful_api(request, pg_cdc_source, tmp_path):
                 text=True,
                 timeout=10,
             ).strip()
+            # Both roles must verify the durable destination grant. A shared
+            # login name alone does not give independent user stores the same key.
+            policy = {}
+            if "routed_destination" in request.fixturenames:
+                _, _, path, _ = request.getfixturevalue("routed_destination")
+                policy = {
+                    "secrets": {
+                        "sources": [{"name": "cdc", "type": "file", "path": str(path)}]
+                    }
+                }
             server = StatefulAntflyServer(
                 binary,
                 "127.0.0.1",
                 port,
+                auth_enabled=bool(policy),
+                data_config=policy or None,
+                metadata_auth_enabled=True,
                 metadata_config={
+                    **policy,
                     "pgwire": {
                         "replication_spool": {
                             "directory": str(spool),
                             "namespace": namespace,
                         }
-                    }
+                    },
                 },
             )
         base_url = server.url
@@ -620,12 +708,22 @@ def cdc_stateful_api(request, pg_cdc_source, tmp_path):
 
     base = with_api_root(base_url, default_root if default_root is not None else "")
 
-    if not wait_for_server(base, timeout=10):
+    authenticated = isinstance(server, StatefulAntflyServer) and server.auth_enabled
+    if not wait_for_server(base, timeout=10, allow_unauthorized=authenticated):
+        if server is not None:
+            server.stop()
+            pytest.fail(f"Local public API at {base} is not reachable")
         pytest.skip(f"Public API at {base} is not reachable")
 
-    session = requests.Session()
-    session.headers["Content-Type"] = "application/json"
-    session.headers["Connection"] = "close"
+    def open_session():
+        client = requests.Session()
+        client.headers["Content-Type"] = "application/json"
+        client.headers["Connection"] = "close"
+        if authenticated:
+            client.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        return client
+
+    session = open_session()
 
     class PublicApi:
         def __init__(self, session: requests.Session, base_url: str, server_ref):
@@ -700,21 +798,20 @@ def cdc_stateful_api(request, pg_cdc_source, tmp_path):
                 )
             self.s.close()
             server.restart()
-            if not wait_for_server(self.url, timeout=20):
+            if not wait_for_server(
+                self.url, timeout=20, allow_unauthorized=authenticated
+            ):
                 logs = server.debug_logs().strip()
                 raise AssertionError(
                     f"stateful server failed to restart at {self.url}\n{logs}"
                 )
-            new_session = requests.Session()
-            new_session.headers["Content-Type"] = "application/json"
-            new_session.headers["Connection"] = "close"
-            self.s = new_session
+            self.s = open_session()
 
     api = PublicApi(session, base, server)
     try:
         yield api
     finally:
-        session.close()
+        api.s.close()
         if server is not None:
             server.stop()
 
@@ -799,7 +896,13 @@ def test_stateful_postgres_cdc_snapshot_and_streaming(stateful_api, pg_cdc_sourc
             }
         ],
     }
-    _create_table_public(stateful_api, table_name, create_payload)
+    published = _create_table_public(stateful_api, table_name, create_payload)
+    assert published["name"] == table_name
+    if not _is_standalone(stateful_api):
+        assert published["statement_ready"] is True
+    [source] = published["replication_sources"]
+    assert source["slot_name"] == pg_cdc_source["slot_name"]
+    assert source["publication_name"] == pg_cdc_source["publication_name"]
 
     created = wait_until(
         lambda: _get_table_if_visible(stateful_api, table_name),
@@ -884,7 +987,42 @@ def test_stateful_postgres_cdc_snapshot_and_streaming(stateful_api, pg_cdc_sourc
         f"{_server_logs(stateful_api)}\n"
         f"{_metadata_replication_statuses(stateful_api)}"
     )
-    status_after_update = _metadata_status(stateful_api)
+    # Row visibility precedes the source checkpoint and its metadata
+    # projection. Wait for the table's record before sampling the counters.
+    matching_after_update = wait_until(
+        lambda: [
+            status
+            for status in _metadata_replication_status_records(stateful_api)
+            if int(status.get("table_id", 0)) == table_id
+            and int(status.get("source_ordinal", -1)) == 0
+            and status.get("last_source_commit_at_ms", 0) > 0
+        ],
+        timeout_s=30.0,
+        interval_s=0.1,
+    )
+    assert matching_after_update, (
+        "replication status did not expose source commit timestamps after streamed update\n"
+        f"{_metadata_replication_statuses(stateful_api)}\n{_server_logs(stateful_api)}"
+    )
+
+    def status_with_commit_timestamp():
+        status = _metadata_status(stateful_api)
+        if (
+            status.get(
+                "projected_replication_source_statuses_with_source_commit_timestamp", 0
+            )
+            >= 1
+        ):
+            return status
+        return None
+
+    status_after_update = wait_until(
+        status_with_commit_timestamp, timeout_s=30.0, interval_s=0.1
+    )
+    assert status_after_update is not None, (
+        "source commit timestamp did not reach the metadata counters\n"
+        f"{_metadata_status(stateful_api)!r}"
+    )
     assert (
         status_after_update.get("projected_replication_source_statuses_streaming", 0)
         >= 1
@@ -906,27 +1044,6 @@ def test_stateful_postgres_cdc_snapshot_and_streaming(stateful_api, pg_cdc_sourc
     assert status_after_update.get(
         "projected_replication_source_observed_lag_millis_max", 0
     ) >= status_after_update.get("projected_replication_source_lag_millis_max", 0)
-    assert (
-        status_after_update.get(
-            "projected_replication_source_statuses_with_source_commit_timestamp", 0
-        )
-        >= 1
-    )
-    matching_after_update = wait_until(
-        lambda: [
-            status
-            for status in _metadata_replication_status_records(stateful_api)
-            if int(status.get("table_id", 0)) == table_id
-            and int(status.get("source_ordinal", -1)) == 0
-            and status.get("last_source_commit_at_ms", 0) > 0
-        ],
-        timeout_s=30.0,
-        interval_s=0.1,
-    )
-    assert matching_after_update, (
-        "replication status did not expose source commit timestamps after streamed update\n"
-        f"{matching_after_update!r}"
-    )
     assert (
         status_after_update.get(
             "projected_replication_source_last_change_applied_at_ms_max", 0
@@ -1845,10 +1962,10 @@ def test_stateful_postgres_cdc_exact_cutover_isolates_preexisting_logical_slot(
 
 
 def test_stateful_postgres_cdc_required_exact_cutover_isolates_logical_name_collision(
-    stateful_api, pg_cdc_source
+    stateful_api, pg_cdc_source, routed_destination
 ):
     _require_cluster(stateful_api, "drives exact-cutover admin state")
-    table_name = f"cdc_exact_cutover_docs_{time.time_ns()}"
+    routed_table, table_name, _, token = routed_destination
     _run_psql(
         f"create publication {pg_cdc_source['publication_name']} for table {pg_cdc_source['table_name']};"
     )
@@ -1989,7 +2106,6 @@ def test_stateful_postgres_cdc_required_exact_cutover_isolates_logical_name_coll
 
     # The first source has now closed legacy producer intake on the target.
     # A second source must write its snapshot through its own scoped grant.
-    routed_table = f"cdc_routed_after_close_{time.time_ns()}"
     _create_table_public(
         stateful_api,
         routed_table,
@@ -2011,6 +2127,7 @@ def test_stateful_postgres_cdc_required_exact_cutover_isolates_logical_name_coll
                 }
             ],
         },
+        trusted_principal=token if stateful_api._server is not None else None,
     )
     routed_id = _metadata_table_id(stateful_api, routed_table)
     assert routed_id is not None
@@ -4578,11 +4695,24 @@ def _exercise_changefeed_pressure(
                 ):
                     time.sleep(min(delay, max(0, deadline - time.monotonic())))
                     continue
-                if response.status_code not in (503, 504):
+                if (
+                    response.status_code == 409
+                    and headers is not None
+                    and response.text != "write outcome unknown"
+                ):
+                    # The public identified-write route distinguishes a lost
+                    # result from an idempotency or transaction conflict.
+                    problem = response.json()
+                    if (
+                        problem.get("code") != "transaction_outcome_unknown"
+                        or problem.get("retryable") is not True
+                    ):
+                        break
+                elif response.status_code not in (503, 504):
                     break
                 if headers is None:
                     return reconcile(response.text)
-            # A generic gateway failure is ambiguous. Check this row's
+            # An ambiguous write can already be durable. Check this row's
             # marker first and retry only with the original shard identity.
             if _pressure_row_observation(client, table, index, 5) is None:
                 return True

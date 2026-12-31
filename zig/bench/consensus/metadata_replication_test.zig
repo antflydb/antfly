@@ -1052,7 +1052,18 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
 
     const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
     const Result = struct { schema_version: u32, stamp: ?antfly.metadata.api.CatalogMutationStamp };
+    // This is the first guarded replacement. A lagging voter must block
+    // activation, and the same request can proceed once it catches up.
+    const naming = antfly.metadata.topology_protocol.constraint_occupancy_decoder_version;
+    {
+        const last = &cluster.peers[2];
+        CatalogProbe.decoder(last, naming - 1);
+        defer CatalogProbe.decoder(last, antfly.metadata.topology_protocol.statement_version);
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, context, describe));
+        if (try first_store.topologyActivation(group)) |active| try std.testing.expect(active.version < naming);
+    }
     const description_json = try call(source.ptr, tmp, context, describe);
+    try std.testing.expect((try first_store.topologyActivation(group)).?.version >= naming);
     const described = try std.json.parseFromSliceLeaky(Result, tmp, description_json, .{});
     try std.testing.expectEqual(@as(u32, 0), described.schema_version);
     try std.testing.expectEqual((try first_store.latestCheckpoint(group)).?.commit_index, described.stamp.?.index);
@@ -2970,6 +2981,25 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         report.status_generation += 1;
         try Fixture.apply(&survivor, .{ .register_store = report });
     }
+    {
+        // Keep evidence for the active split, even though the control view
+        // must not copy the per-index diagnostics used by the admin view.
+        const read_control = admin.vtable.control_snapshot orelse return error.MissingControlSnapshot;
+        var control = try read_control(admin.ptr);
+        defer admin.freeAdminSnapshot(&control);
+        try std.testing.expectEqual(data_voters.len, control.stores.len);
+        for (control.stores) |store_record| {
+            try std.testing.expectEqual(0, store_record.runtime_statuses.len);
+            try std.testing.expectEqual(1, store_record.group_statuses.len);
+            try std.testing.expectEqual(source, store_record.group_statuses[0].group_id);
+        }
+        var detailed = try admin.adminSnapshot();
+        defer admin.freeAdminSnapshot(&detailed);
+        for (detailed.stores) |store_record| {
+            try std.testing.expectEqual(1, store_record.runtime_statuses.len);
+            try std.testing.expect(store_record.runtime_statuses[0].doc_identity.rebuild_required);
+        }
+    }
     const Data = struct {
         observed: bool = false,
         rolled_back: bool = false,
@@ -4682,6 +4712,10 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         const registration = try voter.mount(&genesis, &router);
         defer registration.unmount() catch unreachable;
         try std.testing.expect(!genesis.pending);
+        // No other quorum can serve if this sole voter drains. A failed
+        // attempt must clear its mark, including after a cold reopen.
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.peer.checkMaintenanceQuorum());
+        for (0..2) |_| try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.peer.beginMaintenanceDrain());
         if (mode == .provision) {
             try voter.catalog.activate();
             receipt = try proposeFirstDocumentUpsert(&voter.catalog, 1, table);
@@ -5151,6 +5185,9 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             .campaign_allowed = false,
         }, true);
         a.free(upgraded);
+        // Enrollment advances the registration floor beyond the initial
+        // split-vector probe when all voters support lifetime evidence.
+        try std.testing.expectEqual(wire.native_fk_lifetime_version, try client.storeRootActivatedVersion(leader_uri));
         // Once the proof decoder is active, an unenrolled root still has no
         // authority even when it supplies both signatures.
         var other_store = enrollment.identity;
@@ -5371,7 +5408,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const capabilities = try client.fetchCapabilities(follower_uri, null);
     try std.testing.expect(capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current));
     if (history == .paired_root) {
-        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
+        try std.testing.expectEqual(wire.native_fk_lifetime_version, try client.storeRootActivatedVersion(follower_uri));
+        try std.testing.expectEqual(registration_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
         var downgraded = signed_retirement_page;
         downgraded.mldsa87 = null;
         try std.testing.expectError(error.Forbidden, client.retirementPage(follower_uri, downgraded, 5000));
@@ -5478,7 +5516,18 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqualStrings("draining", admin.value.nodes[0].lifecycle);
     try std.testing.expect(admin.value.stores[0].drain_requested);
     try std.testing.expect(antfly.metadata.table_manager.storeRegistrationVisible(admin.value.stores, registration));
-    try std.testing.expectEqual(3, admin.value.stores[0].group_statuses[0].raft_term);
+    // Group 700 has a durable report but no catalog route. Control reads
+    // retain the registered store and omit its unrelated report. A diagnostic
+    // read at the same voter still returns the report in full.
+    try std.testing.expect(selected_range.group_id != group_facts[0].group_id);
+    try std.testing.expectEqual(0, admin.value.stores[0].group_statuses.len);
+    try std.testing.expectEqual(0, admin.value.stores[0].runtime_statuses.len);
+    var diagnostic = try client.fetchPagedSnapshot(follower_uri, false, false, null);
+    defer diagnostic.deinit();
+    try std.testing.expectEqual(1, diagnostic.value.stores.len);
+    try std.testing.expectEqual(1, diagnostic.value.stores[0].group_statuses.len);
+    try std.testing.expectEqual(700, diagnostic.value.stores[0].group_statuses[0].group_id);
+    try std.testing.expectEqual(3, diagnostic.value.stores[0].group_statuses[0].raft_term);
     try std.testing.expectEqualDeep(@as(?@TypeOf(replacement), replacement), try hosts[1].?.voter.catalog.store.reportCursor(group, registration.store_id));
     group_facts[0].raft_term = 4;
     try client.reportNodeHeartbeat(follower_uri, try std.json.Stringify.valueAlloc(tmp, report, .{}));

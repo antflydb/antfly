@@ -239,10 +239,7 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     try context.ensureActive();
     if (ddl.action == .drop and ddl.cascade and entry.value == .sequence)
         if (try beginRetirementIfNeeded(server, identity, context, allocators, request, cut.revision, receipt)) |outcome| return outcome;
-    const bytes = server.source.systemCatalog(a, private, .{ .sql_sequence_mutate = request }) catch |err| switch (err) {
-        error.MetadataMutationNotApplied => return err,
-        else => null,
-    };
+    const bytes = try recovery.journaledReply(server.source.systemCatalog(a, private, .{ .sql_sequence_mutate = request }));
     // A successful transport may still carry an exact known rejection. For
     // an ambiguous outcome, observe the same nonce once within the request
     // budget. The receipt identifies that operation even after a lost reply.

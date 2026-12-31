@@ -1144,11 +1144,21 @@ pub const SlotCommands = struct {
     ) !wire.Result {
         if (command != .drop_slot or original.mutation != .slot or original.mutation.slot != .drop) return error.InvalidChangefeed;
         var write = original;
+        var revision_retries: u8 = 0;
         while (true) {
             try request.check();
             return drop(metadata, alloc, command, write, context) catch |err| {
-                if (!command.drop_slot.wait or err != error.ReplicationSlotActive) return err;
-                try request.io.sleep(.fromMilliseconds(25), .awake);
+                // WAIT applies to active readers. Even a non-waiting DROP
+                // can race with final feedback, release or spool cleanup.
+                // Reauthorize only after a proven revision conflict.
+                const superseded = err == error.ReplicationSlotRevisionAdvanced;
+                if (superseded) {
+                    if (revision_retries == 3) return error.ChangefeedConflict;
+                    revision_retries += 1;
+                } else {
+                    if (!command.drop_slot.wait or err != error.ReplicationSlotActive) return err;
+                    try request.io.sleep(.fromMilliseconds(25), .awake);
+                }
                 try request.check();
                 try context.ensureActive();
                 var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -1161,6 +1171,7 @@ pub const SlotCommands = struct {
                 if (!std.meta.eql(current.id, original.id) or !std.meta.eql(current.authority, original.authority) or
                     !std.meta.eql(current.owner, original.owner) or !std.meta.eql(current.authorization, original.authorization) or
                     current.expected_epoch != original.expected_epoch or current.expected_revision < write.expected_revision or
+                    (superseded and current.expected_revision == write.expected_revision) or
                     !std.meta.eql(next.database, previous.database) or !std.mem.eql(u8, next.name, previous.name) or
                     next.now < previous.now) return error.ChangefeedConflict;
                 // Only these scalar values survive the refresh arena.
@@ -4188,6 +4199,7 @@ fn statementStopState(request: *const wire.Request, err: anyerror) ?StopState {
 const Job = struct {
     var stopped_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     var receipt_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+    var connection_change_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     var enrollment_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     adapter: *Adapter,
     alloc: std.mem.Allocator,
@@ -4204,6 +4216,9 @@ const Job = struct {
     compile_diagnostic: compiler.Diagnostic = .{},
     compile_diagnostic_valid: bool = false,
     managed_write_applied: bool = false,
+    // Keep the journal failure class for the rate-limited server log.
+    // The client still receives 40003 after a possible submission.
+    managed_finish_error: ?anyerror = null,
     managed_stage: enum { preparation, connection, admission, binding, receipt, execution, completion } = .preparation,
     done: std.Io.Event = .unset,
 
@@ -4420,11 +4435,15 @@ const Job = struct {
             if (managed_write) |request| {
                 // Report the failing boundary without logging statement text,
                 // credentials, parameters or a replayable ticket.
+                // A failed receipt read can be immediately followed by a
+                // different admission or completion conflict. Preserve that
+                // boundary even when routine read refusals are rate limited.
+                const gate = if (mapped == error.SqlConnectionChanged) &connection_change_diagnostic_gate else &receipt_diagnostic_gate;
                 if ((mapped == error.InvalidSqlBackendResponse or mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
                     mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable or mapped == error.SqlConnectionChanged or
                     mapped == error.SqlConnectionBusy or mapped == error.ActiveSqlTransaction) and
-                    receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
-                    std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
+                    gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(self.managed_finish_error orelse err) });
             }
             return mapped;
         };
@@ -4850,6 +4869,7 @@ const Job = struct {
                 self.managed_stage = .completion;
                 command_scope.finish() catch |err| {
                     if (request.action != .execute) return err;
+                    self.managed_finish_error = err;
                     // Admission recovered an existing commit. A failed session
                     // finish cannot turn it into a retryable pre-write error.
                     if (self.request.diagnostics) |diagnostic|
@@ -4940,7 +4960,11 @@ const Job = struct {
         const native_owner = if (result.output.native_rows != null) try result.state.arena.allocator().create(NativeResultCells) else null;
         if (native_owner) |owner| owner.* = .{ .output = result.output };
         native_adapter.releaseExecutionOwners();
-        command_scope.finish() catch return error.SqlMutationOutcomeUnknown;
+        command_scope.finish() catch |err| {
+            self.managed_stage = .completion;
+            self.managed_finish_error = err;
+            return error.SqlMutationOutcomeUnknown;
+        };
         command_finished = true;
         if (grant) |before| {
             if (cluster_slot) |slot| {

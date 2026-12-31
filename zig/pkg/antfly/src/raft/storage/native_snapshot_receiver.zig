@@ -155,7 +155,7 @@ pub fn prepareStream(alloc: std.mem.Allocator, io: std.Io, input: anytype, recei
             .cancellation = cancellation,
         };
     } else null;
-    try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null, receipt.replicated_leann, mount);
+    try db.DB.repairVerifiedPrimarySnapshotWithKeys(alloc, stage, expected.namespace, applied, receipt.root_generation, if (managed) |keys| keys.destination else null, receipt.replicated_leann, expected.origin, mount);
     // The first read only verifies the primary. Repair creates the new
     // journal, so the second open can require its authenticated envelope.
     opts.change_journal_backend = null;

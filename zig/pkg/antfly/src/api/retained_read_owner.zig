@@ -494,6 +494,7 @@ pub const Owner = struct {
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (connection == 0 or connection != value.connection) return error.RetainedReadScopeChanged;
         const req = value.query.req;
+        if (lists.len != @intFromBool(req.dense_queries.len == 0)) return error.InvalidRetainedReadQuery;
         if (value.unit_offset != batch.offset or req.hierarchy_group_level != .unit) return error.RetainedReadSequenceMismatch;
         const page = @min(req.limit, types.max_canonical_hierarchy_total_matches);
         const domain: usize = if (req.aggregations_json.len == 0) 0 else types.max_canonical_hierarchy_total_matches;
@@ -645,10 +646,10 @@ pub const Owner = struct {
     /// owner cut. The coordinator captures every owner while all fences are
     /// held, validates the cohort, then releases the fences before row work.
     pub fn captureSnapshot(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, deadline_ns: u64) !registry_mod.Token {
-        return self.captureSnapshotWithGraphs(scope, capture_token, connection, deadline_ns, &.{});
+        return self.captureSnapshotWithIndexes(scope, capture_token, connection, deadline_ns, .{});
     }
-    pub fn captureSnapshotWithGraphs(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, deadline_ns: u64, indexes: []const []const u8) !registry_mod.Token {
-        if (indexes.len > 64) return error.InvalidRetainedReadQuery;
+    pub fn captureSnapshotWithIndexes(self: Owner, scope: registry_mod.Scope, capture_token: registry_mod.Token, connection: u128, deadline_ns: u64, indexes: types.StatementIndexes) !registry_mod.Token {
+        if (indexes.graphs.len > 64) return error.InvalidRetainedReadQuery;
         var borrow = try self.borrowIssued(capture_token, scope, .capture);
         defer borrow.deinit();
         const capture_value: *Capture = @ptrCast(@alignCast(borrow.resource.ptr));
@@ -657,7 +658,7 @@ pub const Owner = struct {
         var admission = try Admission(.snapshot).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .snapshot = undefined });
         defer admission.deinit();
         const owned = admission.value;
-        owned.snapshot = try capture_value.fence.captureSnapshotWithGraphs(alloc, indexes);
+        owned.snapshot = try capture_value.fence.captureSnapshotWithIndexes(alloc, indexes);
         errdefer owned.snapshot.deinit();
         try capture_value.fence.validate();
         try borrow.validate(time.monotonicNs());
@@ -726,8 +727,7 @@ pub const Owner = struct {
         // Repeating quorum rounds per alias would inflate the apply-lock hold.
         try borrow.validate(time.monotonicNs());
         if (query.text_filter) |text| {
-            var expected: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(text.query, &expected, .{});
+            const expected = text.digest();
             if (owned.view.text_filter_digest == null or !std.mem.eql(u8, &expected, &owned.view.text_filter_digest.?)) return error.UnsupportedSqlExecution;
         } else if (query.tenant_vector) |vector| {
             if (!std.meta.eql(owned.view.text_filter_digest, @as(?[32]u8, vector.digest()))) return error.UnsupportedSqlExecution;
@@ -774,6 +774,10 @@ pub const Owner = struct {
     }
 
     pub fn openSnapshot(self: Owner, scope: registry_mod.Scope, snapshot_token: registry_mod.Token, connection: u128, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !registry_mod.Token {
+        return (try self.openSnapshotQualified(scope, snapshot_token, connection, from, to, input, deadline_ns)).token;
+    }
+
+    pub fn openSnapshotQualified(self: Owner, scope: registry_mod.Scope, snapshot_token: registry_mod.Token, connection: u128, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !Opened {
         var borrow = try self.borrowIssued(snapshot_token, scope, .snapshot);
         defer borrow.deinit();
         const retained: *Snapshot = @ptrCast(@alignCast(borrow.resource.ptr));
@@ -788,7 +792,8 @@ pub const Owner = struct {
             parsed = try record_reader.parseFromSlice(types.RelationalRowQuery, alloc, input.relational_query_json, .{ .allocate = .alloc_always, .parse_numbers = false });
             break :blk parsed.?.value;
         };
-        if (query.text_filter != null or query.tenant_vector != null) return error.UnsupportedSqlExecution;
+        if (query.tenant_vector != null) return error.UnsupportedSqlExecution;
+        if (query.text_filter) |text| if (text.format != .statement_pattern) return error.UnsupportedSqlExecution;
         if (query.schema_version) |version| if (version != scope.schema_version) return error.RetainedReadScopeChanged;
         if (query.index != null or query.auto_index) return error.SqlStatementSnapshotRequired;
         query.schema_version = scope.schema_version;
@@ -798,8 +803,11 @@ pub const Owner = struct {
         opts.execution_deadline_ns = deadline_ns;
         owned.view = try retained.snapshot.open(alloc, from, to, opts);
         errdefer owned.view.deinit();
+        if (query.text_filter) |text| {
+            if (!std.meta.eql(owned.view.text_filter_digest, @as(?[32]u8, text.digest()))) return error.UnsupportedSqlExecution;
+        }
         try borrow.validate(time.monotonicNs());
-        return try admission.publish();
+        return .{ .token = try admission.publish(), .text_filter_digest = owned.view.text_filter_digest, .required_indexes_digest = owned.view.required_indexes_digest };
     }
 
     pub fn openGraph(self: Owner, scope: registry_mod.Scope, snapshot_token: registry_mod.Token, connection: u128, table: []const u8, from: []const u8, to: []const u8, input: types.ScanOptions, deadline_ns: u64) !registry_mod.Token {

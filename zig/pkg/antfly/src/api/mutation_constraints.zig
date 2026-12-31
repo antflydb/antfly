@@ -125,18 +125,28 @@ pub fn commitPlannedMutation(
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var authority: ?Registry = if (registry_available) .{
+    // A plain identified document write may be authorized by a trusted
+    // principal with no SQL user incarnation. Its receipt still has to be
+    // checked against earlier graph reservations, including removed indexes.
+    // Only bind a registry actor when the request actually has graph work.
+    const recovery = @import("sql/recovery/authorization_recovery.zig");
+    var authority: ?Registry = if (registry_available and external) .{
         .server = server,
         .context = context,
         .database_id = 1,
-        .actor = try @import("sql/recovery/authorization_recovery.zig").actor(server, user),
+        .actor = try recovery.actor(server, user),
     } else null;
     const reservation: ?Reservation = if (context.batch_identity) |key| ordered: {
-        const observed: ?struct { request: registry.GraphRequest, incarnation: [16]u8 } = if (authority) |*source| lookup: {
+        var probe: Registry = .{ .server = server, .context = context, .database_id = 1 };
+        const observed: ?struct { request: registry.GraphRequest, incarnation: [16]u8 } = if (registry_available) lookup: {
+            const source = if (authority) |*active| active else &probe;
             const doc = try local.api_local_table_writes.identifyDocument(scratch, tables, sync, key);
             const identity: registry.GraphRequest = .{ .shard_group = key.group, .request_id = key.id, .fingerprint = doc.receipt.digest };
             const cut = source.snapshot(scratch, .{ .graph_request = identity.operationId() }) catch |err| return if (external) err else error.CommitDecisionUnknown;
-            if (try resumeIdentifiedGraph(source, scratch, identity, cut)) |outcome| return outcome;
+            if (cut.graph_receipt != null or cut.records.len != 0) {
+                if (!external) source.actor = try recovery.actor(server, user);
+                return try resumeIdentifiedGraph(source, scratch, identity, cut) orelse error.CommitDecisionUnknown;
+            }
             break :lookup .{ .request = identity, .incarnation = cut.incarnation };
         } else null;
         const result = writer.orderIdentified(scratch, tables, context, plan.intent()) catch |err| {
@@ -147,6 +157,10 @@ pub fn commitPlannedMutation(
             .complete => |outcome| return outcome,
             .reserved => |table_id| {
                 const prior = observed orelse return error.CommitDecisionUnknown;
+                if (!external) {
+                    probe.actor = try recovery.actor(server, user);
+                    authority = probe;
+                }
                 break :ordered .{ .request = prior.request, .incarnation = prior.incarnation, .table_id = table_id, .name = tables[0].table_name };
             },
         }
@@ -168,6 +182,41 @@ pub fn commitPlannedMutation(
     };
     defer cohort.deinit(scratch);
     return coordinator.commitStateless(source, scratch, tables, sync, id, &cohort, operation);
+}
+
+pub fn isMixedStatement(manifest: []const registry.Participant) !bool {
+    var marked: usize = 0;
+    for (manifest) |part| {
+        if (part.route.statement_timeline != null) {
+            marked += 1;
+        } else if (part.route.requires_statement_timeline) return error.IncompatibleTimeline;
+    }
+    return marked != 0 and marked != manifest.len;
+}
+
+/// Return null only before admission, when the ordinary coordinator owns
+/// the entire roster. A mixed roster needs the prepared registry to order
+/// all mutations while collecting time votes only from timeline ranges.
+pub fn commitMixedIfNeeded(
+    server: *http.ApiHttpServer,
+    a: A,
+    context: local.api_operation.RequestContext,
+    actor: registry.Actor,
+    tables: []const distributed.TableCommitRequest,
+) !?distributed.CommitOutcome {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var id: [16]u8 = undefined;
+    try server.embedding_provider_runtime.io.randomSecure(&id);
+    var cohort = prepareParticipants(server, scratch, tables, id, &context) catch |err|
+        return distributed.preDispatchRoutingError(err, .{});
+    defer cohort.deinit(scratch);
+    if (!try isMixedStatement(cohort.manifest)) return null;
+    try context.ensureActive();
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
+    return try coordinator.commitStateless(&source, scratch, tables, .write, id, &cohort, .mixed_statement) orelse
+        error.CommitDecisionUnknown;
 }
 
 pub fn prepareParticipants(server: *http.ApiHttpServer, a: A, tables: []const distributed.TableCommitRequest, id: [16]u8, context: *const local.api_operation.RequestContext) !distributed.ExternalPreparation {
@@ -218,11 +267,12 @@ const Reservation = struct {
 /// durability and recovery are common to every plan.
 pub const Plan = union(enum) {
     activation,
+    mixed_statement,
     dag: struct { participants: *ParticipantPlan, reservation: ?Reservation },
 
     fn claim(self: Plan) ?Reservation {
         return switch (self) {
-            .activation => null,
+            .activation, .mixed_statement => null,
             .dag => |graph| graph.reservation,
         };
     }
@@ -236,6 +286,7 @@ pub const Plan = union(enum) {
         var identity = base;
         switch (self) {
             .activation => identity.kind = .relational_activation,
+            .mixed_statement => identity.kind = .mixed_statement,
             .dag => |graph| {
                 identity.kind = .graph_commit;
                 if (graph.reservation) |held| identity.graph_request = held.request;
@@ -257,7 +308,7 @@ pub const Plan = union(enum) {
         }
         if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
         switch (self) {
-            .activation => {},
+            .activation, .mixed_statement => {},
             .dag => |graph| {
                 const owner: ?ParticipantPlan.Claim = if (graph.reservation) |held| .{ .table = held.table_id, .group = held.request.shard_group } else null;
                 graph.participants.validate(manifest, owner) catch |err| {
@@ -272,7 +323,7 @@ pub const Plan = union(enum) {
     pub fn bindsHistory(self: Plan) bool {
         return switch (self) {
             .activation => false,
-            .dag => true,
+            .dag, .mixed_statement => true,
         };
     }
 
@@ -438,6 +489,7 @@ test "mutation constraint plan only journals cycle rejection for a reserved iden
         try std.testing.expectEqual(10, activation.abortAction(err, 10).abort);
     }
     try std.testing.expectEqual(10, keyed.abortAction(error.IntentConflict, 10).abort);
+    try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, pending.afterAbort(aborted, 2, error.HttpConnectionClosing));
     try std.testing.expectError(error.GraphConstraintBusy, pending.afterAbort(aborted, 1, error.IntentConflict));
     try std.testing.expectError(error.IntentConflict, activation.afterAbort(aborted, 1, error.IntentConflict));
     try std.testing.expectError(error.TransactionPrepareAbortedUnavailable, keyed.afterAbort(aborted, 1, error.GraphCycle));

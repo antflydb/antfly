@@ -3711,7 +3711,9 @@ test "db graph ttl HA retirement preserves different replay progress" {
                 try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, current));
                 try std.testing.expect(last_lsn.load(.acquire) > after_lsn);
             }
-            try std.testing.expect(last_lsn.load(.acquire) > before_lsn);
+            try std.testing.expectEqual(before_lsn + 1, last_lsn.load(.acquire));
+            try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
+            try std.testing.expectEqual(before_lsn + 1, last_lsn.load(.acquire));
         }
         var expiration_record = (try stream.log.entryAt(alloc, last_lsn.load(.acquire))) orelse return error.TestUnexpectedResult;
         defer expiration_record.deinit(alloc);

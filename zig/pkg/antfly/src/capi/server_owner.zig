@@ -8122,8 +8122,21 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
             std.meta.eql(input.original_end, kernel_owner_abi.BorrowedBytes{});
         if (input.retained != 0) {
             if (!empty_bounds or !std.meta.eql(input.copy, kernel_owner_abi.StatementSuccessorRequest.Copy{})) return .invalid_argument;
+            const producer = input.producer;
+            if (producer.transition != 0) {
+                if (input.count != 1 or producer.table != binding.namespace.table_id or
+                    producer.donor_shard == binding.namespace.shard_id or producer.receiver_shard == binding.namespace.shard_id)
+                    return .invalid_argument;
+                break :blk .{ .merge_producer = .{
+                    .transition = producer.transition,
+                    .donor = .{ .table_id = producer.table, .shard_id = producer.donor_shard, .range_id = producer.donor_range },
+                    .receiver = .{ .table_id = producer.table, .shard_id = producer.receiver_shard, .range_id = producer.receiver_range },
+                } };
+            }
+            if (!std.meta.eql(producer, kernel_owner_abi.StatementSuccessorRequest.Producer{})) return .invalid_argument;
             break :blk .{ .retained = input.retained - 1 };
         }
+        if (!std.meta.eql(input.producer, kernel_owner_abi.StatementSuccessorRequest.Producer{})) return .invalid_argument;
         const copy = input.copy;
         if (input.count != 1 or copy.transition == 0 or copy.attempt == 0 or
             copy.source == 0 or copy.destination == 0 or copy.source == copy.destination) return .invalid_argument;
@@ -8168,7 +8181,11 @@ pub fn storageOwnerStatementSuccessor(owner: ?*anyopaque, input: *const kernel_o
 pub fn storageOwnerStatementParent(owner: ?*anyopaque, request: *const kernel_owner_abi.StatementProgressRequest, out: *kernel_owner_abi.StatementParentResult) callconv(.c) kernel_owner_abi.Status {
     out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if ((request.operation != .probe and request.operation != .replay_probe) or std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument;
+    switch (request.operation) {
+        .history_probe => if (!std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument,
+        .probe, .replay_probe => if (std.mem.allEqual(u8, &request.bounds, 0)) return .invalid_argument,
+        else => return .invalid_argument,
+    }
     return readStatementProgress(owner, request, &out.progress, out);
 }
 
@@ -8221,7 +8238,8 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
         return .ok;
     }
     const progress = switch (request.operation) {
-        .probe, .replay_probe => blk: {
+        .probe, .replay_probe, .history_probe => blk: {
+            if (request.operation == .history_probe and parent == null) return .invalid_argument;
             if (parent != null and request.operation == .probe) {
                 const point = handle.db.captureOrderedTimelineParent(.{ .lineage = request.lineage, .incarnation = domain }, request.bounds) catch |err| switch (err) {
                     // Distinguish transient apply admission from a durable
@@ -8270,6 +8288,7 @@ fn readStatementProgress(owner: ?*anyopaque, request: *const kernel_owner_abi.St
             receipt.plan = seal.plan;
             receipt.bounds = seal.bounds;
             receipt.copy = seal.copy;
+            if (seal.drain) |cut| cut.encode(&receipt.drain);
         }
     }
     result.term = progress.position.term;
@@ -11983,7 +12002,7 @@ pub const StorageRelationalRead = struct {
             if (query.index != null or query.auto_index) return error.SqlStatementSnapshotRequired;
             if (self.read.document) {
                 const session = try self.db.openDocumentReadSessionAtSnapshot(alloc, from, to, opts, &self.read);
-                return .{ .ptr = session, .vtable = &.{ .count_rows = StorageRelationalRead.countDocumentRows, .next = StorageRelationalRead.nextDocument, .close = StorageRelationalRead.closeDocument, .normalize = StorageRelationalRead.normalizeDocument, .range_proofs = StorageRelationalRead.documentRangeProofs } };
+                return .{ .text_filter_digest = session.textFilterDigest(), .required_indexes_digest = session.requiredIndexesDigest(), .ptr = session, .vtable = &.{ .count_rows = StorageRelationalRead.countDocumentRows, .next = StorageRelationalRead.nextDocument, .close = StorageRelationalRead.closeDocument, .normalize = StorageRelationalRead.normalizeDocument, .range_proofs = StorageRelationalRead.documentRangeProofs } };
             }
             const session = try self.db.openRelationalReadSessionAtSnapshot(alloc, from, to, opts, &self.read);
             return .{ .ptr = session, .vtable = &.{ .next = StorageRelationalRead.next, .close = StorageRelationalRead.close, .normalize = StorageRelationalRead.normalize, .range_proofs = StorageRelationalRead.rangeProofs } };
@@ -12033,14 +12052,14 @@ pub const StorageRelationalRead = struct {
         }
 
         pub fn captureSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !Snapshot {
-            return captureSnapshotWithGraphs(ptr, alloc, &.{});
+            return captureSnapshotWithIndexes(ptr, alloc, .{});
         }
-        pub fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !Snapshot {
+        pub fn captureSnapshotWithIndexes(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: db_mod.types.StatementIndexes) !Snapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try validate(ptr);
             const pinned = try alloc.create(Pinned);
             errdefer alloc.destroy(pinned);
-            var read = try self.db.captureRelationalStatementSnapshotWithGraphs(indexes);
+            var read = try self.db.captureRelationalStatementSnapshotWithIndexes(indexes);
             errdefer read.deinit();
             pinned.* = .{ .alloc = alloc, .db = self.db, .read = read };
             try validate(ptr);
@@ -12078,7 +12097,7 @@ pub const StorageRelationalRead = struct {
         capture.* = .{ .alloc = alloc, .db = &handle.db, .fence = fence, .cancellation = opts.cancellation, .deadline_ns = opts.execution_deadline_ns };
         try Capture.validate(capture);
         if (opts.ranked_fence_only) return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.rejectScan, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
-        return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.open, .capture_snapshot = Capture.captureSnapshot, .capture_snapshot_with_graphs = Capture.captureSnapshotWithGraphs, .capture_graph = Capture.captureGraph, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
+        return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.open, .capture_snapshot = Capture.captureSnapshot, .capture_snapshot_with_indexes = Capture.captureSnapshotWithIndexes, .capture_graph = Capture.captureGraph, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
     }
 
     pub fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, from: []const u8, to: []const u8, opts: db_mod.types.ScanOptions) !View {
@@ -13512,6 +13531,24 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
                 else => return storageOwnerStatusFromError(err),
             };
             antfly.capi_dependencies.storage_db_relational_integrity_json.write(result, &stream) catch |err| return storageOwnerStatusFromError(err);
+        },
+        .timeline_merge_cohort => |query| {
+            if (query.group == 0 or query.group != handle.storage_owner_group_id)
+                return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
+            const cohort = handle.db.timelineMergeCohort(alloc, query.group, query.range, query.query) catch |err| switch (err) {
+                error.UnsupportedTimelineEffect, error.CoordinatedConstraintTopologyUnsupported, error.RowPolicyTopologyUnsupported => null,
+                error.InvalidMergeCheckpoint,
+                error.InvalidMergePage,
+                error.InvalidDagAuthority,
+                error.GraphConstraintAlreadyExists,
+                error.GraphConstraintAttemptConflict,
+                error.GraphConstraintRevisionChanged,
+                => null,
+                error.MergeCopyFenced => return storageOwnerStatusFromError(error.InvalidTimelinePosition),
+                else => return storageOwnerStatusFromError(err),
+            };
+            defer if (cohort) |value| value.deinit(alloc);
+            antfly.capi_dependencies.storage_db_relational_integrity_json.writeCompact(cohort, &stream) catch |err| return storageOwnerStatusFromError(err);
         },
         .timeline_merge_progress => |group| {
             if (group == 0 or group != handle.storage_owner_group_id)

@@ -1718,7 +1718,8 @@ pub const HttpHost = struct {
     pub fn init(alloc: std.mem.Allocator, configured: HttpHostConfig, deps: HttpHostDeps) !HttpHost {
         var cfg = configured;
         cfg.executor = try peerHttpExecutorConfig(cfg.executor);
-        if (deps.request_executor != null and (cfg.executor.tls_key_exchange.requiresTls() or cfg.executor.tls_ca_file != null))
+        if (deps.request_executor != null and (cfg.executor.tls_key_exchange.requiresTls() or
+            cfg.executor.https_profile != .inherit or cfg.executor.tls_ca_file != null))
             return error.RaftTlsPolicyRequiresNativeExecutor;
         var worker_leases: [5]?backend_runtime_mod.BackendRuntime.WorkerLease = @splat(null);
         errdefer for (&worker_leases) |*slot| {
@@ -3468,7 +3469,17 @@ test "raft peer TLS policy protects the owned transport and isolated workers" {
     const alloc = std.testing.allocator;
     const ca_file = if (@import("builtin").os.tag == .windows) "C:\\antfly\\raft-ca.pem" else "/antfly/raft-ca.pem";
     try std.testing.expectEqual(.hybrid_on_tls, (try configurePeerTls(.{}, null, null)).tls_key_exchange);
+    const mixed = try configurePeerTls(.{}, "mlkem1024_mldsa87_on_tls", null);
+    try std.testing.expect(!mixed.tls_key_exchange.requiresTls());
+    try std.testing.expectEqual(.mlkem1024_mldsa87, mixed.https_profile);
+    const lane = @import("../replication/transport/mod.zig").forwardingConfig(mixed);
+    try std.testing.expectEqual(mixed.https_profile, lane.https_profile);
     const configured = try configurePeerTls(.{}, "require_mlkem1024", ca_file);
+    const strict_mixed = try configurePeerTls(configured, "mlkem1024_mldsa87_on_tls", null);
+    try std.testing.expect(strict_mixed.tls_key_exchange.requiresTls());
+    try std.testing.expectEqual(.mlkem1024_mldsa87, strict_mixed.https_profile);
+    try std.testing.expectEqualStrings(ca_file, strict_mixed.tls_ca_file.?);
+    try std.testing.expectEqual(strict_mixed.https_profile, (try configurePeerTls(strict_mixed, "compatible", null)).https_profile);
     try std.testing.expectError(error.InvalidRaftTlsKeyExchange, configurePeerTls(.{}, "invalid", null));
     try std.testing.expectError(error.InvalidCaFilePath, configurePeerTls(.{}, null, "relative.pem"));
     const floor = try configurePeerTls(configured, "compatible", null);
@@ -3487,6 +3498,11 @@ test "raft peer TLS policy protects the owned transport and isolated workers" {
             return error.UnexpectedRequest;
         }
     };
+    var mixed_cfg = cfg;
+    mixed_cfg.executor = mixed;
+    try std.testing.expectError(error.RaftTlsPolicyRequiresNativeExecutor, HttpHost.init(alloc, mixed_cfg, .{
+        .request_executor = .{ .ptr = undefined, .vtable = &.{ .execute = Injected.execute } },
+    }));
     try std.testing.expectError(error.RaftTlsPolicyRequiresNativeExecutor, HttpHost.init(alloc, cfg, .{
         .request_executor = .{ .ptr = undefined, .vtable = &.{ .execute = Injected.execute } },
     }));

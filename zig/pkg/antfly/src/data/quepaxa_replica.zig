@@ -155,6 +155,67 @@ test "QuePaxa slot admission distinguishes successor progress from writer retrie
     try std.testing.expectEqual(5, replay.attempts);
 }
 
+test "QuePaxa slot admission distinguishes sealed history from live placement across two handoffs" {
+    const activation = @import("../metadata/storage/statement_activation.zig");
+    const Config = activation.QuePaxaConfig;
+    const initial = try Config.init(1, 71, &.{ 1, 2, 3 });
+    const prior = try Config.init(2, 71, &.{ 2, 3, 4 });
+    const current = try Config.init(3, 71, &.{ 3, 4, 5 });
+    const cuts = [_]u64{ 6, 10 };
+    const History = struct {
+        fn epochAt(ptr: *const anyopaque, index: u64) !u64 {
+            const seals: *const [2]u64 = @ptrCast(@alignCast(ptr));
+            return qp.membership.originalEpoch(3, seals[1], seals, index);
+        }
+    };
+    const binding: TableApply.CheckpointBinding = .{
+        .owner = undefined,
+        .group = 7,
+        .table = 8,
+        .metadata_group = 9,
+        .incarnation = @splat(2),
+        .configuration = current.epoch,
+        .statement_config = current,
+        .member = .{ .node = 5, .store = 15, .replica = 25, .version = 3, .root = 35 },
+        .predecessor_history = .{ .log = &cuts, .epochAt = History.epochAt, .seal = 10, .predecessor = prior },
+    };
+    for (1..13) |slot| {
+        const epoch = qp.membership.originalEpoch(3, 10, &cuts, slot);
+        try binding.requireReplayPosition(epoch, slot);
+        for (1..5) |wrong| {
+            if (wrong == epoch) continue;
+            try std.testing.expectError(error.InvalidTimelineOwner, binding.requireReplayPosition(wrong, slot));
+        }
+    }
+    try std.testing.expectError(error.InvalidTimelinePosition, binding.requireReplayPosition(1, 0));
+    var ranges = [_]activation.Range{.{
+        .group = 7,
+        .shard = 1,
+        .range = 1,
+        .bounds = @splat(1),
+        .primary_root = 3,
+        .placement = binding.member,
+        .quepaxa = initial,
+    }};
+    const intent = activation.Intent{
+        .metadata_group = 9,
+        .incarnation = binding.incarnation,
+        .table = 8,
+        .generation = 1,
+        .definition = @splat(1),
+        .baseline = 1,
+        .ranges = &ranges,
+    };
+    try std.testing.expectEqual(initial, try binding.installationConfig(1, intent));
+    try std.testing.expectEqual(prior, try binding.installationConfig(2, intent));
+    try std.testing.expectEqual(current, try binding.installationConfig(3, intent));
+    ranges[0].quepaxa.?.application += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, binding.installationConfig(1, intent));
+    var fresh = binding;
+    fresh.predecessor_history = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, fresh.requireReplayPosition(1, 6));
+}
+
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
     test "QuePaxa inherited statement replay requires the verified successor log and ends before mount" {
@@ -1213,7 +1274,10 @@ pub fn Replica(comptime voters: usize) type {
             if (!std.meta.eql(cfg.parent orelse return error.WrongPredecessorHistory, cut) or
                 !std.meta.eql(try self.log.prefixHash(cut.index), cut.hash)) return error.WrongPredecessorHistory;
             binding.inherited = .{ .ptr = self, .require = requireInheritedEntry };
-            defer binding.inherited = null;
+            defer {
+                binding.inherited = null;
+                binding.predecessor_history = null;
+            }
             try replaySuccessor(self.alloc, io, &self.log, checkpoint, cfg.group, cut.index, max_entries, context);
         }
 
@@ -1468,6 +1532,21 @@ pub fn Replica(comptime voters: usize) type {
                 .incarnation = binding.metadata_incarnation,
                 .configuration = config.epoch,
                 .statement_config = try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(config.epoch, config.application, &config.members),
+                .predecessor_history = if (successor) |input| history: {
+                    // requirePredecessorPlan bound this WAL to the catalog
+                    // plan. Keep the log address, never a slice into a WAL
+                    // generation that compaction can replace.
+                    const Config = @import("../metadata/storage/statement_activation.zig").QuePaxaConfig;
+                    var nodes: [voters]u64 = undefined;
+                    if (input.plan.predecessor.len != nodes.len) return error.WrongReplicaPlacement;
+                    for (&nodes, input.plan.predecessor) |*id, previous| id.* = previous.node_id;
+                    break :history .{
+                        .log = &self.log,
+                        .epochAt = inheritedEpoch,
+                        .seal = input.cut.index,
+                        .predecessor = try Config.init(input.plan.predecessor_epoch, config.application, &nodes),
+                    };
+                } else null,
                 .member = .{ .node = local.node_id, .store = local.store_id, .replica = record.replica_id, .version = record.metadata_version, .root = local.root_incarnation },
             };
             self.machine = .{
@@ -2040,6 +2119,11 @@ pub fn Replica(comptime voters: usize) type {
             }
         }
 
+        fn inheritedEpoch(ptr: *const anyopaque, index: u64) !u64 {
+            const log: *const Log = @ptrCast(@alignCast(ptr));
+            return (try log.committedPosition(index)).epoch;
+        }
+
         fn validateProjection(self: *Self, projection: *ApplyStore) !void {
             const group = self.log.config.group;
             const complete = try self.checkpoint.appliedIndex(group);
@@ -2129,12 +2213,19 @@ pub fn Replica(comptime voters: usize) type {
 
         fn observeWalFreeBytes(ptr: *anyopaque) ?u64 {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            // Called only by WalStore.noteDiskFull on ENOSPC. An append
+            // can fail before reaching the LSM file writer.
+            var available: ?u64 = null;
+            defer std.log.warn("QuePaxa WAL full group_id={d} voter={d} available_bytes={?d}", .{
+                self.log.config.group, self.log.config.node, available,
+            });
             const fs = @import("antfly_platform").filesystem;
             if (!fs.capacity_supported) return null;
             const path = self.activeWalPath() orelse return null;
             defer self.alloc.free(path);
             const capacity = fs.capacity(path) catch return null;
-            return capacity.available_bytes;
+            available = capacity.available_bytes;
+            return available;
         }
 
         fn activeWalPath(self: *Self) ?[:0]u8 {

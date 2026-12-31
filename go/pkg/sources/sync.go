@@ -205,6 +205,12 @@ func NewSyncWriter(client SyncClient, table, sourceID string, providerIDs []stri
 	return NewSyncWriterWithIdentity(client, table, sourceID, "", items, authoritative)
 }
 
+// RecordKey returns the physical key a sync writer will use for this item.
+// It resolves the same native relative key for namespaced and legacy sources.
+func (item Item) RecordKey(sourceID, namespace string) (string, error) {
+	return IdentityKey(sourceID, namespace, relativeKeyFor(sourceID, item), item.ID)
+}
+
 // NewSyncWriterWithIdentity pins an inventory keyed by IdentityKey(sourceID,
 // namespace, item.RelativeKey (or its native-ID fallback), item.ID). With an
 // empty namespace this is exactly NewSyncWriter.
@@ -214,7 +220,7 @@ func NewSyncWriterWithIdentity(client SyncClient, table, sourceID, namespace str
 	}
 	w := &SyncWriter{client: client, table: table, sourceID: sourceID, namespace: namespace, bounds: recordRange(sourceID), inventory: map[string]bool{}, verified: map[string]bool{}, authoritative: authoritative}
 	for _, item := range items {
-		key, err := IdentityKey(sourceID, namespace, relativeKeyFor(sourceID, item), item.ID)
+		key, err := item.RecordKey(sourceID, namespace)
 		if err != nil {
 			return nil, err
 		}
@@ -225,6 +231,10 @@ func NewSyncWriterWithIdentity(client SyncClient, table, sourceID, namespace str
 	}
 	return w, nil
 }
+
+// A stored SHA-256 field is a claim about the bytes. Check both in the
+// same ID read before reusing a row or accepting a checkpoint.
+func publicationFields() []string { return append(sourceRowFields(), "content.text") }
 
 // Upsert verifies unchanged rows against a fresh complete normalized projection.
 // Only changed rows are submitted to scoped LinearMerge.
@@ -260,8 +270,8 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 	}
 	seen := map[string]bool{}
 	unchanged := map[string]bool{}
-	for page := (idReadPages{ids: ids, limit: len(ids)}); len(page.ids) > 0; {
-		_, hits, err := page.next(ctx, w.client.Query, w.table, sourceRowFields())
+	for page := (idReadPages{ids: ids, limit: 64}); len(page.ids) > 0; {
+		_, hits, err := page.next(ctx, w.client.Query, w.table, publicationFields())
 		if err != nil {
 			return MergeResult{}, fmt.Errorf("source merge preflight: %w", err)
 		}
@@ -281,7 +291,7 @@ func (w *SyncWriter) Upsert(ctx context.Context, documents map[string]Document) 
 			if err != nil {
 				return MergeResult{}, err
 			}
-			if a == b && sourceRowMatches(hit, w.sourceID) {
+			if a == b && before.Content == after.Content && sourceRowMatches(hit, w.sourceID) {
 				doc.IndexedAt = hit.Source.Document.IndexedAt
 				documents[hit.ID] = doc
 				unchanged[hit.ID] = true
@@ -363,7 +373,11 @@ func (w *SyncWriter) RestoreAdditivePublicationProofs(ctx context.Context, proof
 }
 
 func (w *SyncWriter) restorePublicationProofs(ctx context.Context, proofs map[string]string, additive bool) (bool, error) {
-	matched, err := w.matchPublicationProofsForMode(ctx, proofs, additive)
+	mode := matchProofs
+	if additive {
+		mode = matchAdditiveProofs
+	}
+	matched, err := w.readPublication(ctx, proofs, mode)
 	if err != nil || len(matched) == 0 || len(matched) != len(proofs) {
 		return false, err
 	}
@@ -383,11 +397,30 @@ func (w *SyncWriter) markPublicationVerified(proofs map[string]string) {
 }
 
 func (w *SyncWriter) matchPublicationProofs(ctx context.Context, proofs map[string]string) (map[string]string, error) {
-	return w.matchPublicationProofsForMode(ctx, proofs, false)
+	return w.readPublication(ctx, proofs, matchProofs)
 }
 
-func (w *SyncWriter) matchPublicationProofsForMode(ctx context.Context, proofs map[string]string, additive bool) (map[string]string, error) {
-	if (!w.authoritative && !additive) || w.failed || w.finished || len(proofs) == 0 || len(proofs) > len(w.inventory) {
+// ReadPublicationText reads at most 64 previously published text records by
+// physical key. The caller must bind proofs to the original pinned manifest
+// and recheck provider access. Missing or changed rows are omitted. Reading
+// never verifies the current inventory or grants authority to delete rows.
+func (w *SyncWriter) ReadPublicationText(ctx context.Context, proofs map[string]string) (map[string]string, error) {
+	if !w.authoritative || w.failed || w.finished || len(proofs) > 64 {
+		return nil, ErrInvalidInput
+	}
+	return w.readPublication(ctx, proofs, matchText)
+}
+
+type publicationRead uint8
+
+const (
+	matchProofs publicationRead = iota
+	matchAdditiveProofs
+	matchText
+)
+
+func (w *SyncWriter) readPublication(ctx context.Context, proofs map[string]string, mode publicationRead) (map[string]string, error) {
+	if (!w.authoritative && mode != matchAdditiveProofs) || w.failed || w.finished || len(proofs) == 0 || len(proofs) > len(w.inventory) {
 		return nil, nil
 	}
 	ids := make([]string, 0, len(proofs))
@@ -398,9 +431,11 @@ func (w *SyncWriter) matchPublicationProofsForMode(ctx context.Context, proofs m
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	fields := publicationFields()
+	remaining := maxPublisherResponseBytes
 	matched := make(map[string]string, len(proofs))
 	for page := (idReadPages{ids: ids, limit: 64}); len(page.ids) > 0; {
-		_, hits, err := page.next(ctx, w.client.Query, w.table, sourceRowFields())
+		_, hits, err := page.next(ctx, w.client.Query, w.table, fields)
 		if err != nil {
 			return nil, fmt.Errorf("source checkpoint verification: %w", err)
 		}
@@ -410,16 +445,30 @@ func (w *SyncWriter) matchPublicationProofsForMode(ctx context.Context, proofs m
 				return nil, fmt.Errorf("duplicate source publication proof identity")
 			}
 			seen[hit.ID] = true
-			if !sourceRowMatches(hit, w.sourceID) {
+			doc := hit.Source.Document
+			if !sourceRowMatches(hit, w.sourceID) || validateSourceIdentity(hit.ID, w.sourceID, w.namespace, doc) != nil {
 				continue
 			}
-			digest, err := projectionDigest(hit.Source.Document)
+			digest, err := projectionDigest(doc)
 			if err != nil {
 				return nil, err
 			}
-			if expected := proofs[hit.ID]; hex.EncodeToString(digest[:]) == expected {
-				matched[hit.ID] = expected
+			expected := proofs[hit.ID]
+			if hex.EncodeToString(digest[:]) != expected || validateDocumentContent(doc) != nil {
+				continue
 			}
+			if mode != matchText {
+				matched[hit.ID] = expected
+				continue
+			}
+			if doc.Kind != "text" {
+				continue
+			}
+			if len(doc.Content) > remaining {
+				return nil, &ResponseBudgetError{LimitBytes: maxPublisherResponseBytes}
+			}
+			remaining -= len(doc.Content)
+			matched[hit.ID] = doc.Content
 		}
 	}
 	return matched, nil

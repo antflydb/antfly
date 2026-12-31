@@ -708,6 +708,19 @@ pub fn StatementOwner(comptime Group: type) type {
             };
         }
 
+        pub fn prepareOnlineMergeSourceCheckpoints(self: *Owner, a: std.mem.Allocator, row: @import("transition_state.zig").MergeTransitionRecord, request: Request) !bool {
+            return @import("quepaxa_catalog_http.zig").prepareNativeSourceCheckpointTransfer(
+                self.group,
+                self.token,
+                a,
+                row,
+                self.internal_service_secret,
+                self.internal_service_issuer,
+                .transfer,
+                request,
+            );
+        }
+
         pub fn statementRounds(self: *Owner) *Service.SplitRounds {
             return &self.group.split_rounds;
         }

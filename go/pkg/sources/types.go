@@ -49,6 +49,12 @@ var ErrInvalidInput = errors.New("invalid source input")
 // separately from credential, revision and provider failures.
 var ErrSourceByteLimit = fmt.Errorf("%w: source exceeds byte limit", ErrInvalidInput)
 var ErrExtractorRequired = fmt.Errorf("%w: text extractor required", ErrInvalidInput)
+
+// ErrSourceSelectionChanged denies access to a retained inventory when a
+// complete listing by its verified owner no longer includes all parents.
+// A new inventory may be synchronized. The old grant must not be renewed.
+var ErrSourceSelectionChanged = fmt.Errorf("%w: retained message outside current selection", ErrInvalidInput)
+
 var ErrInventoryIncomplete = errors.New("source inventory incomplete; start a new full run")
 
 type SourceConfig = json.RawMessage
@@ -123,6 +129,39 @@ type Connector interface {
 	CheckAccess(context.Context, Request, Item) error
 	ValidateAbsentSources(context.Context, Request, []string) error
 }
+
+// ParentChangeError means the provider no longer returned the pinned parent
+// version. It preserves the underlying read failure. A missing parent still
+// requires a complete listing to distinguish scope changes from access failures.
+type ParentChangeError struct {
+	cause           error
+	account, parent string
+}
+
+// SelectionChangeError is returned only after validating the account and all
+// pinned identities against a complete, current listing. Its error text carries
+// no account or message IDs. It does not authorize the old publication.
+type SelectionChangeError struct {
+	account string
+	missing map[string]struct{}
+}
+
+func (*SelectionChangeError) Error() string { return ErrSourceSelectionChanged.Error() }
+func (*SelectionChangeError) Unwrap() error { return ErrSourceSelectionChanged }
+
+// Confirms reports whether this exact parent is absent from that account's
+// selection. Another message disappearing cannot explain this read failure.
+func (e *SelectionChangeError) Confirms(change *ParentChangeError) bool {
+	if change == nil || change.account == "" || change.account != e.account || change.parent == "" {
+		return false
+	}
+	_, ok := e.missing[change.parent]
+	return ok
+}
+
+func (e *ParentChangeError) Error() string { return e.cause.Error() }
+func (e *ParentChangeError) Unwrap() error { return e.cause }
+
 type RevisionChangedError struct{ Expected, Actual string }
 
 func (e *RevisionChangedError) Error() string {
