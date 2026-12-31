@@ -84,11 +84,12 @@ def posting_counts(pass_data):
     return posting
 
 
-def verified_layout(sample):
-    groups = sample.get("layout")
+def verified_layout(sample, *, by_position=False):
+    groups = sample.get("by_position" if by_position else "layout")
     if groups is None:
         return None
-    if not isinstance(groups, dict) or groups.keys() != {"pair", "triple"}:
+    names = {"first_quarter", "remainder"} if by_position else {"pair", "triple"}
+    if not isinstance(groups, dict) or groups.keys() != names:
         raise ValueError("incomplete posting layout")
     summed = {
         stage: dict.fromkeys(("bytes", "reads", "spans"), 0) for stage in DEVICE_STAGES
@@ -135,6 +136,10 @@ def verified_layout(sample):
     if (
         sum(g["requests"] for g in groups.values()) != sample["requests"]
         or summed != sample["stage_io"]
+        or (
+            by_position
+            and groups["first_quarter"]["requests"] != sample["requests"] // 4
+        )
     ):
         raise ValueError("inconsistent layout totals")
     return safe
@@ -292,6 +297,7 @@ def summarize_probe(probe):
                     k: p["io"][k] for k in ("reads", "bytes", "writes", "written")
                 },
                 layout=verified_layout(p),
+                by_position=verified_layout(p, by_position=True),
                 stage_io=stage_totals([p]),
                 lookup_stats=lookup_totals([p]),
                 posting_requests=posting_counts(p),
@@ -378,6 +384,11 @@ def comparison(probes):
         raise ValueError("different SST instrumentation")
     if len({stage_layout(p) for x in probes for p in x["passes"]}) != 1:
         raise ValueError("inconsistent stage sampling")
+    if (
+        len({p.get("by_position") is not None for x in probes for p in x["passes"]})
+        != 1
+    ):
+        raise ValueError("inconsistent position sampling")
     if (
         len({p.get("lookup_stats") is not None for x in probes for p in x["passes"]})
         != 1

@@ -2696,6 +2696,20 @@ Use one switch at a time against the unmodified policy.
   remaining budget keep their normal lookup. The experiment applies during
   parallel cold open and private source checkpoint preparation. A refresh
   can reuse an old reader without backfilling it.
+* With hash prefixes enabled, `ANTFLY_EXPERIMENT_SMALL_VECTOR_PREFIXES=1`
+  includes nonempty blocks below 256 rows at cold open. This tests whether
+  repeated misses on short immutable runs justify indexing them too.
+* With hash prefixes enabled, `ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES=1`
+  adds a private lookup column at cold open. It uses a 24-byte block header
+  and 14 bytes per row for a sequence delta, revision and payload CRC.
+  The builder verifies uniform key and digest strides, dimensions, scale
+  and a sequence span of at most 65,535. Blocks with tombstones, other
+  shapes or insufficient budget retain their ordinary lookup. Only a
+  singleton prefix can use the column. The reader still checks the hash,
+  exact key, sequence, requested revision and payload CRC. Repeated keys
+  and prefix collisions use the original version search. The column
+  shares the existing allocation budget and immutable block lease. Both
+  cold-open options leave checkpoint encoding unchanged.
 
 ### Locating cold reads
 
@@ -2709,8 +2723,9 @@ boundaries. The current meter separates the following intervals.
   planning adjacent reads and waiting for scan bandwidth
 * `ordered_postings` inside the admitted ordered-read operation
 * `traversal` for remaining routing, lookup and scoring work
+* `vector_location` while locating native vectors and preparing payload requests
 * `payload` inside exact batch reads, including calls outside reranking
-* `rerank` during external batch scoring, excluding those nested reads
+* `rerank` for the remaining external batch scoring work
 * `identity` and `projection` for hit resolution and document loading
 * `other` for the rest of the request
 
@@ -3134,7 +3149,7 @@ updates, with evidence of both cache churn and a planned full rewrite.
 
 The Linux test worker partitions the existing single-request
 `ANTFLY_BENCH_RETAINED_STAGE_IO=1` measurements at synchronous boundaries.
-Nested payload reads leave the rerank bucket while they run. Exiting a
+Nested location and payload work leaves the rerank bucket. Exiting a
 nested scope restores its parent. The observer checks that stage reads
 and bytes sum to the device totals. Older three-bucket receipts remain
 readable on their own. The comparator rejects mixed layouts.
@@ -3581,6 +3596,14 @@ comparison report for aggregate counts and stage I/O. Each
 before testing the threshold. Timers can nest. These optimistic bounds
 do not predict the effect of a change to the engine.
 
+With at least 40 selected requests, the layout observer also reports
+`by_position` for each pass. Compare reads per request in `first_quarter`
+(the first quarter rounded down) with `remainder` to distinguish initial
+faults from costs throughout the pass. Both groups must have at least
+ten samples and their device totals must reconcile with the whole pass.
+The cohort boundaries follow request order after subsampling. Compare
+the same positions across passes to control for differences in query mix.
+
 The older 2 GiB mapped replay recorded 213,531 reads in reranking outside
 the exact payload read calls, then 61 on repeat. That accounts for 63%
 of the 337,229 fewer reads on repeat. The mapping interval accounted
@@ -3589,6 +3612,32 @@ for just 1,066 fewer. The new worker separates `vector_location` from
 payload requests. Device charges during the interval can include other
 work. Historical receipts cannot distinguish these intervals. Compare
 only workers with the same stage counters.
+
+On a fresh process with the same archived tree and mapped postings, the
+split worker reproduced the archived order for all 408 queries and their
+repeat. The run used four CPUs, a 2 GiB process cgroup, a 512 MiB cache
+setting, 6,000 read IOPS, a stride of 12 and an eight-second idle period.
+Vector hash prefixes and I/O pressure detection were enabled, with
+transient admission off. This is a retained embedded diagnostic.
+
+| Interval | First pass reads | Repeat reads |
+|---|---:|---:|
+| Traversal | 274,924 | 187,609 |
+| Vector location and request preparation | 195,363 | 7 |
+| Other external reranking | 18,193 | 54 |
+| Exact batch payload | 61,663 | 62,833 |
+| All request stages | 657,724 | 336,439 |
+
+Location accounted for 91.5% of the new first pass's 213,556 external
+reranking reads outside the payload interval. The first 102 queries
+incurred 54,157 location reads and the remaining 306 incurred 141,206.
+Both replication groups incurred about three location reads per reranked
+candidate. Repeat location spans fell from 786 to 34. Repeated queries
+can skip lookup altogether, so the reduction alone cannot establish
+file residency. First and repeat p95 were 481 and 237 ms. At p99 they
+were 4,016 and 618 ms. Eleven first-pass requests exceeded 795 ms, and
+eight would still have exceeded it after subtracting all measured rerank
+time per request. Investigate traversal alongside lookup for that tail.
 
 In a local ARM64 Linux screen with four CPUs, a 3 GiB limit and no IOPS
 cap, all 11 passes agreed within each of four runs. At normal capacity

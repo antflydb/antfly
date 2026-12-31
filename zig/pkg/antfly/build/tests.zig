@@ -8843,8 +8843,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_vector_store_test_mod.addImport("antfly_regex", regex_mod);
     native_vector_store_test_mod.addImport("antfly_schema_openapi", options.antfly_imports.schema_openapi);
     antfly_imports.configureRuntimeContracts(native_vector_store_test_mod);
-    native_vector_store_test_mod.addImport("storage_engine_errors", antfly_imports.storage_boundary.engine_errors);
-    native_vector_store_test_mod.addImport("antfly_test_error_logs", antfly_imports.storage_boundary.test_error_logs);
+    antfly_imports.storage_boundary.configureSources(native_vector_store_test_mod, false, false);
     native_vector_store_test_mod.addImport("bloom", bloom_mod);
     native_vector_store_test_mod.addImport("antfly_vectorindex", vectorindex_mod);
     native_vector_store_test_mod.addImport("antfly-json", json_mod);
