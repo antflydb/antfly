@@ -3104,6 +3104,9 @@ const CachedCompatibility = struct {
     refs: std.atomic.Value(usize) = .init(1),
     signature: CompatibilitySignature,
     summary: CompatibilitySummary,
+    /// False for an explicit backend with no artifact it can load
+    /// (`compatibilitySummaryForBackend` returned null).
+    summary_present: bool = true,
     external_paths: [][]u8,
     external_paths_valid: bool,
 
@@ -3843,6 +3846,7 @@ fn inferenceFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
 }
 
 fn rejectExplicitBackendIncompatibility(
+    self: *Node,
     ctx: *httpx.Context,
     model_path: []const u8,
     choice: native_backend_choice.Choice,
@@ -3855,14 +3859,7 @@ fn rejectExplicitBackendIncompatibility(
         .cuda => .cuda,
         .xla, .webgpu => return null,
     };
-    var man = try manifest_mod.loadListingFromDir(ctx.allocator, model_path);
-    defer man.deinit();
-    const summary = try model_manager_mod.compatibilitySummaryForBackend(
-        ctx.allocator,
-        model_path,
-        &man,
-        backend,
-    ) orelse {
+    const summary = try self.cachedCompatibilitySummary(ctx.allocator, model_path, .{}, backend) orelse {
         return try ctx.status(400).json(.{
             .@"error" = "INCOMPATIBLE_MODEL",
             .message = "the selected backend has no compatible artifact in this model bundle",
@@ -5444,12 +5441,33 @@ pub const Node = struct {
     }
 
     fn compatibilitySummaryForDirWithControl(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, control: InferenceExecutionControl) !CompatibilitySummary {
+        return (try self.cachedCompatibilitySummary(allocator, model_path, control, null)).?;
+    }
+
+    /// The compatibility summary of `model_path` for the node's backend
+    /// candidates, or for one explicitly requested backend (null when that
+    /// backend has no artifact in the bundle). Either is computed once per
+    /// stable generation of the bundle's artifacts and then served from
+    /// `compatibility_cache` while the artifact signature matches: inspecting
+    /// a GGUF reads its whole metadata (a 262,144-entry vocabulary for Gemma
+    /// 4), which an explicit-backend request otherwise paid on every request
+    /// (3.4 of the 5.6 ms between parsing a request and its pipeline).
+    fn cachedCompatibilitySummary(self: *Node, allocator: std.mem.Allocator, model_path: []const u8, control: InferenceExecutionControl, explicit: ?backends_mod.BackendType) !?CompatibilitySummary {
         try control.check();
         var required_backend_scratch: [1]backends_mod.BackendType = undefined;
-        const compatibility_backends = try compatibilityBackendsForSessionManager(
+        const compatibility_backends: []const backends_mod.BackendType = if (explicit) |backend| blk: {
+            required_backend_scratch[0] = backend;
+            break :blk required_backend_scratch[0..1];
+        } else try compatibilityBackendsForSessionManager(
             &self.session_manager,
             &required_backend_scratch,
         );
+        // An explicit backend's summary is its own cache entry.
+        const cache_key = if (explicit) |backend|
+            try std.fmt.allocPrint(allocator, "{s}\x00backend={d}", .{ model_path, @backingInt(backend) })
+        else
+            model_path;
+        defer if (explicit != null) allocator.free(cache_key);
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*threaded| threaded.deinit();
         const io = self.inferenceIo(allocator, control.io, &owned_io);
@@ -5466,7 +5484,7 @@ pub const Node = struct {
             defer man.deinit();
 
             spinLock(&self.compatibility_cache_lock);
-            const cached = self.compatibility_cache.get(model_path);
+            const cached = self.compatibility_cache.get(cache_key);
             if (cached) |entry| entry.retain();
             self.compatibility_cache_lock.unlock();
             if (cached) |entry| {
@@ -5488,7 +5506,7 @@ pub const Node = struct {
                     entry.signature[0..],
                     bound_cached_signature[0..],
                 );
-                const cached_summary = entry.summary;
+                const cached_summary: ?CompatibilitySummary = if (entry.summary_present) entry.summary else null;
                 entry.release();
                 if (cache_hit) return cached_summary;
             }
@@ -5506,13 +5524,16 @@ pub const Node = struct {
             );
             const artifact_signature = compatibilitySignatureForBackends(raw_artifact_signature, compatibility_backends);
 
-            const summary = try model_manager_mod.compatibilitySummaryForBackendsWithControl(
-                allocator,
-                model_path,
-                &man,
-                compatibility_backends,
-                control,
-            );
+            const summary: ?CompatibilitySummary = if (explicit) |backend|
+                try model_manager_mod.compatibilitySummaryForBackend(allocator, model_path, &man, backend)
+            else
+                try model_manager_mod.compatibilitySummaryForBackendsWithControl(
+                    allocator,
+                    model_path,
+                    &man,
+                    compatibility_backends,
+                    control,
+                );
 
             var verification_manifest = try manifest_mod.loadListingFromDir(
                 allocator,
@@ -5544,16 +5565,17 @@ pub const Node = struct {
             const new_cached = try CachedCompatibility.create(
                 self.allocator,
                 artifact_signature,
-                summary,
+                summary orelse .{ .level = .incompatible, .code = .unsupported_backend, .message = "" },
                 &verification_dependencies,
             );
+            new_cached.summary_present = summary != null;
             var replaced: ?*CachedCompatibility = null;
             spinLock(&self.compatibility_cache_lock);
-            if (self.compatibility_cache.getPtr(model_path)) |cached_ptr| {
+            if (self.compatibility_cache.getPtr(cache_key)) |cached_ptr| {
                 replaced = cached_ptr.*;
                 cached_ptr.* = new_cached;
             } else {
-                const owned_path = self.allocator.dupe(u8, model_path) catch |err| {
+                const owned_path = self.allocator.dupe(u8, cache_key) catch |err| {
                     self.compatibility_cache_lock.unlock();
                     new_cached.release();
                     return err;
@@ -19119,6 +19141,7 @@ pub const Node = struct {
         const assessed_backends: []const backends_mod.BackendType = compatibilityBackendsForSessionManager(&self.session_manager, &assessed_backend_scratch) catch &.{};
         if (!cudaCompatibilityAlreadyAssessed(assessed_backends, backend_selection.native_choice, completed_compatibility_assessment)) {
             if (try rejectExplicitBackendIncompatibility(
+                self,
                 ctx,
                 model_path,
                 backend_selection.native_choice,
@@ -63787,6 +63810,34 @@ test "reader direct generation entry point preserves pinned residency and cleans
         try std.testing.expectEqual(@as(usize, 0), slots_after.active);
         try std.testing.expectEqual(@as(usize, 1), model.active_handles);
     }
+}
+
+test "an explicit backend's compatibility summary is cached per bundle generation" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const model_dir = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer allocator.free(model_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"bert\"}" });
+
+    var node = try Node.init(allocator, .{});
+    defer node.deinit();
+    // No artifact the backend can load: the summary is absent, and the
+    // absence is what the cache serves until the bundle changes.
+    try std.testing.expectEqual(@as(?CompatibilitySummary, null), try node.cachedCompatibilitySummary(allocator, model_dir, .{}, .native));
+    const key = try std.fmt.allocPrint(allocator, "{s}\x00backend={d}", .{ model_dir, @backingInt(backends_mod.BackendType.native) });
+    defer allocator.free(key);
+    const first = node.compatibility_cache.get(key) orelse return error.TestUnexpectedResult;
+    first.retain();
+    defer first.release();
+    try std.testing.expect(!first.summary_present);
+    try std.testing.expect(node.compatibility_cache.get(model_dir) == null);
+    try std.testing.expectEqual(@as(?CompatibilitySummary, null), try node.cachedCompatibilitySummary(allocator, model_dir, .{}, .native));
+    try std.testing.expect(node.compatibility_cache.get(key).? == first);
+    // A changed sidecar is a new generation: the entry is assessed again.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"roberta\"}" });
+    try std.testing.expectEqual(@as(?CompatibilitySummary, null), try node.cachedCompatibilitySummary(allocator, model_dir, .{}, .native));
+    try std.testing.expect(node.compatibility_cache.get(key).? != first);
 }
 
 test "warm generator admission metadata reuses only exact CUDA compatibility assessments" {
