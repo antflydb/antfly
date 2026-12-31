@@ -1128,7 +1128,9 @@ const AgentQueryRunner = struct {
         try runner.request_context.check();
         var job = GraphJob{ .server = runner.server, .access = access, .name = graph, .statement = null };
         try job.runAndWait();
-        if (job.failure) |err| return err;
+        // Elsewhere CatalogNotFound means the metadata catalog is unavailable.
+        // Here it names the caller's graph, which is a request error.
+        if (job.failure) |err| return if (err == error.CatalogNotFound) error.ReasonGraphNotFound else err;
         const description = job.description.?;
         defer std.heap.page_allocator.free(description);
         return arena.dupe(u8, description);
@@ -1141,7 +1143,8 @@ const AgentQueryRunner = struct {
         var job = GraphJob{ .server = runner.server, .access = access, .name = graph, .statement = query };
         try job.runAndWait();
         if (job.failure) |err| {
-            const rejection = graph_execution.agentRejection(err, job.diagnostic) orelse return err;
+            const rejection = graph_execution.agentRejection(err, job.diagnostic) orelse
+                return if (err == error.CatalogNotFound) error.ReasonGraphNotFound else err;
             return .{ .rejected = .{ .code = rejection.code, .message = rejection.message, .budget = rejection.budget } };
         }
         switch (job.executed.?) {
@@ -12388,7 +12391,7 @@ pub const AntflyApiHandler = struct {
                     try ctx.setHeader("Retry-After", "1");
                     return ctx.status(503).json(connections_api.generationCapacityFailure());
                 },
-                error.TableNotFound => {
+                error.TableNotFound, error.ReasonGraphNotFound => {
                     _ = ctx.status(404);
                     return ctx.text("not found");
                 },
