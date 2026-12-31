@@ -148,6 +148,7 @@ if [[ "$stage" == release ]]; then
         "storage.hot_standby adopted primary preserves its WAL suffix across receiver restarts"
         "storage.hot_standby adopted primary rejects a substituted slot store and restarts after rewrap"
         "storage.hot_standby adopted primary rejects an unbound or nonterminal transfer"
+        "storage.hot_standby lost switch receipt fences adoption until progress recovers"
         "storage.hot_standby unmarked writer suffix survives ambiguous recovery without progress repair"
         "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt"
         "relational index publication hybrid proof policy follows the accepted delivery through completion"
