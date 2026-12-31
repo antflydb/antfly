@@ -10984,6 +10984,22 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = entries });
             }
             try expectDeliveryAdmission(alloc, &clone, group, bytes, request.decoderVersion(), ApplyStore.validateRelationalIndexSourceCompletion);
+            // Keep the classical signature valid and strip only the required
+            // countersignature. Apply must leave this batch available for a
+            // fully signed completion, including after an ordered retry.
+            var stripped = request;
+            stripped.consumed.consumption_mldsa87 = null;
+            const stripped_bytes = try std.json.Stringify.valueAlloc(alloc, stripped, .{});
+            defer alloc.free(stripped_bytes);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, clone.validateRelationalIndexSourceCompletion(group, stripped_bytes));
+            {
+                var txn = try clone.store.beginWriteTxn();
+                defer txn.abort();
+                try clone.completeRelationalIndexSourceTxn(&txn, group, stripped_bytes);
+                var still_pending = try clone.parseRelationalIndexSourceCompletionTxn(&txn, group, bytes);
+                defer still_pending.deinit();
+                try std.testing.expect(still_pending.source_bytes != null);
+            }
             {
                 var read = try clone.store.beginReadTxn();
                 defer read.abort();
@@ -11046,6 +11062,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer alloc.free(entries);
             try clone.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 103, .entries_bytes = entries });
             try std.testing.expect(!(try clone.validateRelationalIndexSourceCompletion(group, bytes)).submit);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, clone.validateRelationalIndexSourceCompletion(group, stripped_bytes));
             const reply = try clone.relationalIndexSourceAcceptanceStatusJson(alloc, group, request.query);
             defer alloc.free(reply);
             var status = try record_reader.parseFromSlice(index_delivery.Status, alloc, reply, .{});
