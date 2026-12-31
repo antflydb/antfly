@@ -112,6 +112,7 @@ test_system_catalog.py::test_distributed_enrichment_removal_survives_cold_catalo
 test_system_catalog.py::test_distributed_session_binding_survives_name_reuse[activated-{engine}]
 test_system_catalog.py::test_distributed_session_binding_survives_name_reuse[first-use-{engine}]
 test_system_catalog.py::test_distributed_sql_extension_package_lifecycle[{engine}]
+test_system_catalog.py::test_distributed_sql_document_index_update_survives_cold_majority[{engine}]
 test_system_catalog.py::test_distributed_sql_native_indexes_survive_cold_majority[{engine}]
 test_system_catalog.py::test_distributed_document_truncate[{engine}]
 test_system_catalog.py::test_distributed_sql_scope_retirement[{engine}]

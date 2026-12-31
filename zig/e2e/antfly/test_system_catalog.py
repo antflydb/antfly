@@ -48,10 +48,10 @@ from helpers import (
     wait_until,
 )
 from test_backup_restore import (
-    _lifecycle_catalog_reads,
-    _native_relation_boot,
     _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
+    _lifecycle_catalog_reads,
+    _native_relation_boot,
     _quepaxa_backend,
     _replication_backends,
     _seed_cluster_docs_when_writable,
@@ -837,6 +837,217 @@ def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
         assert cluster.metadata_procs[0].poll() is not None
 
 
+def _wait_for_native_index(cluster, session, origins, table_path, name, kind):
+    def read_index(origin, name):
+        try:
+            response = session.get(f"{origin}{table_path}/indexes/{name}", timeout=5)
+        except (requests.ConnectionError, requests.Timeout):
+            return None
+        if response.status_code in (404, 409, 503, 504):
+            return None
+        response.raise_for_status()
+        return response.json()
+
+    latest = {}
+
+    def completed():
+        for origin in origins:
+            details = read_index(origin, name)
+            if details is None:
+                continue
+            assert details["config"]["type"] == kind, details
+            status = details.get("status") or {}
+            complete = (status.get("milestones") or {}).get("complete", {})
+            latest[origin] = {
+                "complete": complete,
+                "backfill_state": status.get("backfill_state"),
+                "target_revision": status.get("target_revision"),
+                "published_revision": status.get("published_revision"),
+            }
+            if complete.get("reached"):
+                assert not status.get("error"), status
+                assert not complete.get("blockers"), status
+                return status
+        return None
+
+    assert wait_until(completed, timeout_s=45), (
+        name,
+        latest,
+        cluster.debug_logs(),
+    )
+
+
+def _expect_native_text(
+    cluster, session, origin, table_path, text_index, field, word, expected
+):
+    def search():
+        try:
+            response = session.post(
+                origin + table_path + "/query",
+                json={
+                    "full_text_index": text_index,
+                    "full_text_search": {"match": word, "field": field},
+                    "fields": [field.split(".")[0]],
+                    "limit": 5,
+                },
+                timeout=5,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            # A missing read response supplies no evidence about
+            # visibility. Keep polling within the original budget.
+            return None
+        if response.status_code in (404, 409, 503, 504):
+            return None
+        response.raise_for_status()
+        hits = response.json()["responses"][0]["hits"]
+        return hits if hits["total"]["value"] else None
+
+    hits = wait_until(search, timeout_s=30)
+    assert hits, cluster.debug_logs()
+    assert hits["total"]["value"] == 1, hits
+    (hit,) = hits["hits"]
+    value = hit["_source"]
+    for key in field.split("."):
+        value = value[key]
+    assert value == expected, hits
+
+
+@both_replication_backends
+def test_distributed_sql_document_index_update_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    """SQL document updates carry a schema fence even without a row policy."""
+    cluster = three_by_three_backup_cluster
+    writer, reader, observer = cluster.data_api_urls
+    table = "sql_index_docs"
+    table_path = f"/tables/{table}"
+    index = "sql_index_state"
+    schema = {
+        "storage_mode": "document",
+        "default_type": "doc",
+        "document_schemas": {
+            "doc": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "metadata": {
+                            "type": "object",
+                            "properties": {
+                                "state": {
+                                    "type": "keyword",
+                                    "x-antfly-column-name": "status",
+                                }
+                            },
+                        },
+                    },
+                    "additionalProperties": True,
+                }
+            }
+        },
+    }
+
+    with requests.Session() as session:
+
+        def expect_state(origin, word, value):
+            _expect_native_text(
+                cluster,
+                session,
+                origin,
+                table_path,
+                index,
+                "metadata.state",
+                word,
+                value,
+            )
+            rows = _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                f"SELECT _id, status FROM {table} WHERE _id='doc-a'",
+                retry_precommit_read=True,
+            )
+            assert rows["rows"] == [["doc-a", value]], rows
+
+        _create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": schema}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {"doc-a": {"metadata": {"state": "Pending Changes"}}},
+            sync_level="full_text",
+        )
+        created = _execute_distributed_sql(
+            cluster,
+            session,
+            writer,
+            f"CREATE INDEX {index} ON {table} USING antfly_full_text(status)",
+        )
+        token = created["catalog_receipt"]["recovery_token"]
+        receipt = _committed_sql_catalog_receipt(cluster, session, reader, token)
+        _wait_for_native_index(
+            cluster, session, (reader, observer), table_path, index, "full_text"
+        )
+        expect_state(reader, "changes", "Pending Changes")
+        updated = _execute_distributed_sql(
+            cluster,
+            session,
+            writer,
+            f"UPDATE {table} SET status='Ready Again' WHERE _id='doc-a'",
+        )
+        assert updated["rows_affected"] == 1, updated
+        expect_state(observer, "ready", "Ready Again")
+
+        def expect_second_row(origin, expected):
+            result = _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                f"SELECT status FROM {table} WHERE _id='doc-b'",
+                retry_precommit_read=True,
+            )
+            assert result["rows"] == expected, result
+
+        inserted = _execute_distributed_sql(
+            cluster,
+            session,
+            writer,
+            f"INSERT INTO {table} (_id, status) VALUES ('doc-b', 'Pending Removal')",
+        )
+        assert inserted["rows_affected"] == 1, inserted
+        duplicate = _execute_distributed_sql(
+            cluster,
+            session,
+            reader,
+            f"INSERT INTO {table} (_id, status) VALUES ('doc-b', 'Rejected')",
+            allowed_error_code="23505",
+        )
+        assert duplicate.get("code") == "23505", duplicate
+        expect_second_row(observer, [["Pending Removal"]])
+        deleted = _execute_distributed_sql(
+            cluster, session, observer, f"DELETE FROM {table} WHERE _id='doc-b'"
+        )
+        assert deleted["rows_affected"] == 1, deleted
+        expect_second_row(reader, [])
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, token) == receipt
+        )
+        _wait_for_native_index(
+            cluster, session, (reader, observer), table_path, index, "full_text"
+        )
+        expect_state(reader, "ready", "Ready Again")
+        expect_second_row(observer, [])
+        assert cluster.metadata_procs[0].poll() is not None
+        assert cluster.data_procs[0].poll() is not None
+
+
 @both_replication_backends
 def test_distributed_sql_native_indexes_survive_cold_majority(
     three_by_three_backup_cluster,
@@ -859,74 +1070,13 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
                 cluster, session, origin, token
             )
 
-        def read_index(origin, name):
-            try:
-                response = session.get(
-                    f"{origin}{table_path}/indexes/{name}", timeout=5
-                )
-            except (requests.ConnectionError, requests.Timeout):
-                return None
-            if response.status_code in (404, 409, 503, 504):
-                return None
-            response.raise_for_status()
-            return response.json()
-
         def wait_for_backfill(origins, name, kind):
-            latest = {}
-
-            def completed():
-                for origin in origins:
-                    details = read_index(origin, name)
-                    if details is None:
-                        continue
-                    assert details["config"]["type"] == kind, details
-                    status = details.get("status") or {}
-                    complete = (status.get("milestones") or {}).get("complete", {})
-                    latest[origin] = {
-                        "complete": complete,
-                        "backfill_state": status.get("backfill_state"),
-                        "target_revision": status.get("target_revision"),
-                        "published_revision": status.get("published_revision"),
-                    }
-                    if complete.get("reached"):
-                        assert not status.get("error"), status
-                        assert not complete.get("blockers"), status
-                        return status
-                return None
-
-            assert wait_until(completed, timeout_s=45), (
-                name,
-                latest,
-                cluster.debug_logs(),
-            )
+            _wait_for_native_index(cluster, session, origins, table_path, name, kind)
 
         def expect_text(origin, word, title):
-            def search():
-                try:
-                    response = session.post(
-                        origin + table_path + "/query",
-                        json={
-                            "full_text_index": text_index,
-                            "full_text_search": {"match": word, "field": "title"},
-                            "fields": ["title"],
-                            "limit": 5,
-                        },
-                        timeout=5,
-                    )
-                except (requests.ConnectionError, requests.Timeout):
-                    # A missing read response supplies no evidence about
-                    # visibility. Keep polling within the original budget.
-                    return None
-                if response.status_code in (404, 409, 503, 504):
-                    return None
-                response.raise_for_status()
-                hits = response.json()["responses"][0]["hits"]
-                return hits if hits["total"]["value"] else None
-
-            hits = wait_until(search, timeout_s=30)
-            assert hits, cluster.debug_logs()
-            assert hits["total"]["value"] == 1, hits
-            assert [hit["_source"]["title"] for hit in hits["hits"]] == [title], hits
+            _expect_native_text(
+                cluster, session, origin, table_path, text_index, "title", word, title
+            )
 
         created = sql(
             writer,
@@ -962,6 +1112,17 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
         sql(writer, "UPDATE sql_index_rows SET title='amber journal' WHERE id=1")
         expect_text(reader, "journal", "amber journal")
 
+        # An unrelated column does not change either logical binding. The
+        # live owner must report both indexes complete on the new schema.
+        altered = sql(writer, "ALTER TABLE sql_index_rows ADD COLUMN unrelated BIGINT")
+        assert altered["command_tag"] == "ALTER TABLE", altered
+        sql(writer, "UPDATE sql_index_rows SET unrelated=7 WHERE id=1")
+        observed = sql(reader, "SELECT unrelated FROM sql_index_rows WHERE id=1")
+        assert observed["rows"] == [["7"]], observed
+        for name, kind in ((text_index, "full_text"), (gin_index, "algebraic")):
+            wait_for_backfill((reader, observer, writer), name, kind)
+        expect_text(observer, "journal", "amber journal")
+
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         for token, receipt in receipts.items():
@@ -974,9 +1135,9 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
         expect_text(observer, "journal", "amber journal")
         result = sql(
             observer,
-            """SELECT title FROM sql_index_rows WHERE details @> '{"kind":"paper"}'::jsonb""",
+            """SELECT title, unrelated FROM sql_index_rows WHERE details @> '{"kind":"paper"}'::jsonb""",
         )
-        assert result["rows"] == [["amber journal"]], result
+        assert result["rows"] == [["amber journal", "7"]], result
 
         for name in (text_index, gin_index):
             ddl(reader, f"DROP INDEX {name}")
