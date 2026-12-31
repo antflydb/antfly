@@ -16873,6 +16873,66 @@ test "Native full generation prefix reuse matches uncached cold warm and evicted
     try std.testing.expectEqualStrings("length", expected.?.finish_reason);
 }
 
+test "native shared requests take planned steps in the scheduler's turn with the unshared request's tokens" {
+    const a = std.testing.allocator;
+    const decoder_fixture = @import("../execution/testing/decoder.zig");
+    const tokenizer_json =
+        \\{"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"hello":1}},"pre_tokenizer":{"type":"Whitespace"},"decoder":{"type":"WordPiece","prefix":"##","cleanup":false},"added_tokens":[{"id":0,"content":"[UNK]","special":true}]}
+    ;
+    var tokenizer = try hf_tokenizer.HfTokenizer.loadFromBytes(a, tokenizer_json);
+    defer tokenizer.deinitSelf();
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    try decoder_fixture.populate(&model.store);
+    var model_config = decoder_fixture.config();
+    model_config.eos_token_id = -1;
+    try std.testing.expect(gpt_arch.plainKvServes(&model_config));
+    const storage_config = decoder_storage.poolPlan(.native, .f32, &model_config, .{});
+    var scheduler = runtime.scheduler.native_generate.NativeGenerateCoordinator.init(a);
+    defer scheduler.deinit();
+    var mutex: std.atomic.Mutex = .unlocked;
+    var expected: ?GenerationResult = null;
+    defer if (expected) |*result| result.deinit();
+    // Arm 0 owns the backend; arm 1 shares the model as a native server's
+    // isolated request does (execution lock, scheduler and lease).
+    for (0..2) |arm| {
+        var manager = runtime.kv.manager.KvManager.init(a);
+        defer manager.deinit();
+        const pool_id = try manager.addPool(decoder_storage.requestMetadataPool(storage_config));
+        var metadata = try runtime.kv.storage_runtime.KvStorageRuntime.init(a, storage_config);
+        defer metadata.deinit();
+        var state = NativeDecodeState.initPaged(a, &manager, pool_id, null);
+        defer state.deinit();
+        state.kv_storage = &metadata;
+        var lease = try scheduler.acquire(.{ .requested_units = 1, .prompt_bytes = 64, .prompt_tokens = 4, .max_tokens = 6 });
+        defer scheduler.release(lease);
+        var pipeline = model.pipeline(a, model_config);
+        pipeline.kv_dtype = .f32;
+        pipeline.io = std.testing.io;
+        pipeline.tokenizer = tokenizer.tokenizer();
+        pipeline.prompt_override = "hello hello hello hello";
+        pipeline.return_raw_token_ids = true;
+        pipeline.decode_state = &state;
+        if (arm == 1) {
+            pipeline.execution_lock = &mutex;
+            pipeline.scheduler = &scheduler;
+            pipeline.scheduler_lease = &lease;
+        }
+        try std.testing.expect(pipeline.plainKvEnabled());
+        var result = try pipeline.generate(&.{.{ .role = "user", .content = "hello" }}, .{ .max_tokens = 6, .temperature = 0 });
+        var result_owned = true;
+        defer if (result_owned) result.deinit();
+        try std.testing.expectEqual(@as(usize, 6), result.token_ids.?.len);
+        if (expected) |reference| {
+            try std.testing.expectEqualSlices(i32, reference.token_ids.?, result.token_ids.?);
+        } else {
+            expected = result;
+            result_owned = false;
+        }
+    }
+}
+
 test "generation audio PCM follows content part order and validates alignment" {
     const a = std.testing.allocator;
     const samples = [_]f32{0.001};
