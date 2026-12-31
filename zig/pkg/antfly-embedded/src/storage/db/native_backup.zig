@@ -196,8 +196,10 @@ pub const LoadedManifest = struct {
             if (@backingInt(reason) < @backingInt(invalid.reason)) invalid.reason = reason;
             return;
         }
+        const owned = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned);
         try self.invalid_projections.append(self.alloc, .{
-            .name = try self.alloc.dupe(u8, name),
+            .name = owned,
             .reason = reason,
         });
     }

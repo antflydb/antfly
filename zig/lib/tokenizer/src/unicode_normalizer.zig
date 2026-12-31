@@ -284,18 +284,11 @@ fn combiningClass(cp: u21) u8 {
     return if (lo < combining_table.len and combining_table[lo].cp == cp) combining_table[lo].value else 0;
 }
 
-const Unit = struct {
-    cp: u21,
-    class: u8,
-    order: usize,
-
-    fn less(_: void, a: Unit, b: Unit) bool {
-        return if (a.class != b.class) a.class < b.class else a.order < b.order;
-    }
-};
+const ordering = @import("antfly_grapheme").canonical_order;
+const Unit = ordering.Unit;
 
 fn decompose(allocator: std.mem.Allocator, cp: u21, units: *std.ArrayListUnmanaged(Unit)) std.mem.Allocator.Error!void {
-    if (cp < 128) return units.append(allocator, .{ .cp = cp, .class = 0, .order = units.items.len });
+    if (cp < 128) return units.append(allocator, .{ .cp = cp, .class = 0 });
     if (cp >= 0xac00 and cp < 0xac00 + 11172) {
         const index = cp - 0xac00;
         try decompose(allocator, 0x1100 + index / 588, units);
@@ -309,12 +302,12 @@ fn decompose(allocator: std.mem.Allocator, cp: u21, units: *std.ArrayListUnmanag
         const entry = decompositions_table[lo];
         try decompose(allocator, entry.first, units);
         if (entry.second != 0) try decompose(allocator, entry.second, units);
-    } else try units.append(allocator, .{ .cp = cp, .class = combiningClass(cp), .order = units.items.len });
+    } else try units.append(allocator, .{ .cp = cp, .class = combiningClass(cp) });
 }
 
 fn decomposeWordPiece(allocator: std.mem.Allocator, cp: u21, units: *std.ArrayListUnmanaged(Unit)) std.mem.Allocator.Error!void {
     if (inRanges(cp, &data.bert_decomposition_ignored)) {
-        try units.append(allocator, .{ .cp = cp, .class = 0, .order = units.items.len });
+        try units.append(allocator, .{ .cp = cp, .class = 0 });
         return;
     }
     const start = units.items.len;
@@ -353,14 +346,7 @@ fn decomposedUnits(allocator: std.mem.Allocator, text: []const u8, wordpiece: bo
     while (iter.nextCodepoint()) |cp| {
         if (wordpiece) try decomposeWordPiece(allocator, cp, &units) else try decompose(allocator, cp, &units);
     }
-    // Canonical ordering must be stable. An explicit original-order key lets
-    // the O(n log n) sort avoid quadratic insertion work on long mark runs.
-    var run: usize = 0;
-    for (units.items, 0..) |unit, i| if (unit.class == 0) {
-        std.mem.sort(Unit, units.items[run..i], {}, Unit.less);
-        run = i + 1;
-    };
-    std.mem.sort(Unit, units.items[run..], {}, Unit.less);
+    try ordering.orderCanonical(Unit, allocator, units.items);
     return units;
 }
 
@@ -628,7 +614,7 @@ pub const Bert = struct {
                         if (unit.class == 0) {
                             try appendCodepoint(allocator, &output, unit.cp);
                         } else {
-                            try marks.append(allocator, .{ .cp = unit.cp, .class = unit.class, .order = marks.items.len });
+                            try marks.append(allocator, unit);
                         }
                     }
                 } else {
@@ -647,7 +633,7 @@ pub const Bert = struct {
 };
 
 fn flushBertMarks(allocator: std.mem.Allocator, output: *std.ArrayListUnmanaged(u8), marks: *std.ArrayListUnmanaged(Unit)) !void {
-    std.mem.sort(Unit, marks.items, {}, Unit.less);
+    if (marks.items.len > 1) try ordering.orderMarks(Unit, allocator, marks.items);
     for (marks.items) |unit| try appendCodepoint(allocator, output, unit.cp);
     marks.clearRetainingCapacity();
 }
@@ -936,9 +922,6 @@ fn alignedCanonical(a: std.mem.Allocator, source: *const AlignedText, composing:
     const MappedUnit = struct {
         unit: Unit,
         span: [2]u32,
-        fn less(_: void, left: @This(), right: @This()) bool {
-            return Unit.less({}, left.unit, right.unit);
-        }
     };
     var units = std.ArrayListUnmanaged(MappedUnit).empty;
     defer units.deinit(a);
@@ -950,14 +933,9 @@ fn alignedCanonical(a: std.mem.Allocator, source: *const AlignedText, composing:
         const cp = iter.nextCodepoint().?;
         scratch.clearRetainingCapacity();
         try decomposeWordPiece(a, cp, &scratch);
-        for (scratch.items) |unit| try units.append(a, .{ .unit = .{ .cp = unit.cp, .class = unit.class, .order = units.items.len }, .span = source.sourceRange(start, iter.i) });
+        for (scratch.items) |unit| try units.append(a, .{ .unit = unit, .span = source.sourceRange(start, iter.i) });
     }
-    var run: usize = 0;
-    for (units.items, 0..) |mapped, i| if (mapped.unit.class == 0) {
-        std.mem.sort(MappedUnit, units.items[run..i], {}, MappedUnit.less);
-        run = i + 1;
-    };
-    std.mem.sort(MappedUnit, units.items[run..], {}, MappedUnit.less);
+    try ordering.orderCanonical(MappedUnit, a, units.items);
     var written: usize = 0;
     var starter: ?usize = null;
     var last_class: u8 = 0;
@@ -985,4 +963,33 @@ fn alignedCanonical(a: std.mem.Allocator, source: *const AlignedText, composing:
         } else try out.codepoint(a, mapped.unit.cp, mapped.span);
     }
     return out.finish(a);
+}
+
+test "canonical mark ordering preserves ties and byte spans across short and long runs" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 0, 1, 2, 31, 32, 33, 511 }) |len| {
+        const Mapped = struct { unit: Unit, span: [2]u32 };
+        var data_in: [513]Mapped = undefined;
+        for (data_in[0..len], 0..) |*item, i| {
+            item.* = .{
+                .unit = .{ .cp = @intCast(i), .class = if (i % 3 == 0) 230 else 202 },
+                .span = .{ @intCast(i), @intCast(i + 1) },
+            };
+        }
+        data_in[len] = .{ .unit = .{ .cp = 'a', .class = 0 }, .span = .{ 0, 1 } };
+        data_in[len + 1] = .{ .unit = .{ .cp = 1, .class = 1 }, .span = .{ 1, 2 } };
+        try ordering.orderCanonical(Mapped, a, data_in[0 .. len + 2]);
+        var at: usize = 0;
+        for ([_]u8{ 202, 230 }) |class| {
+            for (0..len) |i| {
+                if ((i % 3 == 0) != (class == 230)) continue;
+                const item = data_in[at];
+                try std.testing.expectEqual(i, item.unit.cp);
+                try std.testing.expectEqual(i, item.span[0]);
+                at += 1;
+            }
+        }
+        try std.testing.expectEqual('a', data_in[len].unit.cp);
+        try std.testing.expectEqual(1, data_in[len + 1].unit.cp);
+    }
 }
