@@ -268,6 +268,32 @@ def test_backup_dispatch_requires_the_actual_listener_to_recover_the_reply():
         roles[role] = [case]
 
 
+def test_recovery_pairs_native_owner_handoffs_on_data_sql():
+    import replication_matrix as matrix
+
+    prefix = "test_sql_boot_enrollment.py::"
+    cases = {
+        case
+        for case in matrix.scenarios(include_recovery=True)
+        if case.startswith(prefix)
+    }
+    for parent in ("replicated", "parent-only"):
+        for point in ("stage", "activated", "released"):
+            case = (
+                f"{prefix}test_encrypted_private_fk_owner_loss"
+                f"[{parent}-{point}-{{engine}}]"
+            )
+            assert case in cases
+    assert f"{prefix}test_encrypted_fk_distinct_owners[{{engine}}]" in cases
+    assert (
+        f"{prefix}test_enrolled_owner_becomes_encrypted_replacement_voter[{{engine}}]"
+        in cases
+    )
+    assert not any("before-stamp" in case for case in cases)  # Debug-only injection.
+    for case in cases:
+        assert matrix.RECOVERY_ROLES[case] == {"data": ("POST /db/v1/sql",)}
+
+
 def test_recovery_requires_the_configured_submission_and_recovery_listeners():
     import replication_matrix as matrix
 

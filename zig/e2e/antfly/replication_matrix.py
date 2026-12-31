@@ -128,7 +128,17 @@ _READ_DOCUMENT = f"GET {_TABLE}/documents/{{key}}"
 _ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
 _REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
 _CONFORMANCE = "test_replication_conformance.py::"
+_RECOVERY_CASES = (
+    (ROOT / "replication_recovery_matrix.txt").read_text(encoding="utf-8").splitlines()
+)
 RECOVERY_ROLES = {
+    # Owner recovery needs SQL on both data listeners. A successful
+    # constraint poll or a table create cannot establish this path.
+    **{
+        case: {"data": ("POST /db/v1/sql",)}
+        for case in _RECOVERY_CASES
+        if case.startswith("test_sql_boot_enrollment.py::")
+    },
     "test_joins.py::test_replicated_joins_preserve_multiplicity_after_cold_quorum[{engine}]": {
         "data": (_BATCH, f"POST {_TABLE}/query", _READ_DOCUMENT),
     },
@@ -290,11 +300,7 @@ def catalog_capability_failures(build):
 def scenarios(include_recovery=False, include_loopback_s3=False):
     cases = (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
     if include_recovery:
-        cases.extend(
-            (ROOT / "replication_recovery_matrix.txt")
-            .read_text(encoding="utf-8")
-            .splitlines()
-        )
+        cases.extend(_RECOVERY_CASES)
     if include_loopback_s3:
         cases.extend(
             "test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog"
