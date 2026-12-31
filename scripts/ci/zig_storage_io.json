@@ -83,6 +83,7 @@
     ["writeResponse", "writeStreamingAll"]
   ],
   "antfly-embedded/src/cmd/lite.zig": [
+    ["rotateFileKey", "renamePreserve"],
     ["publishRestoreFromSourceFileLocked", "openFileAbsolute", "openFile"],
     ["writeFileAtomically", "createFilePortable", "writer"],
     ["renameFilePath", "renameAbsolute", "rename"]

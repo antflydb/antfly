@@ -6070,6 +6070,32 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         self.assertIn("recovered.durableSequence()<sequence", verify)
         self.assertIn("trybackup_files.verifySourcePath(", verify)
 
+    def test_lite_rotation_requires_recovery_with_the_selected_recipient(self):
+        source = (ROOT / "antfly-embedded/src/cmd/lite.zig").read_text()
+        rotate = function_flow(source, "rotateFileKey")
+        ordered = (
+            "lockWriterPathWithIo(",
+            "backup_files.keyringStat(",
+            "ring.wrapping_key_id=recipient;",
+            "PrivateRestoreFile.create(",
+            "copyStableAfliteWithKeys(",
+            "max_copy_bytes,&budget)",
+            "tryverifyClosedRestore(",
+            "report.checkpoint_sequence,null,recipient);",
+            "trybackup_files.verifySourcePath(io,ring.path,keyring_stat);",
+            "trybudget.check();",
+            ".renamePreserve(staged.path,.cwd(),destination,io);",
+            "tryconfirmRestorePublicationDurability(io,destination);",
+        )
+        cursor = 0
+        for action in ordered:
+            cursor = rotate.index(action, cursor) + len(action)
+        self.assertEqual(rotate.count(".renamePreserve("), 1)
+        verify = function_flow(source, "verifyClosedRestore")
+        self.assertIn(
+            "if(recipient)|key_id|if(!std.mem.eql(u8,actual.key_id,key_id))", verify
+        )
+
     def test_private_manifest_replay_is_pinned_through_reauthorization(self):
         embedded = ROOT / "antfly-embedded/src"
         publication = (embedded / "api/backups.zig").read_text()
