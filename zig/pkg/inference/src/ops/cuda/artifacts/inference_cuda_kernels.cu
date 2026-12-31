@@ -7242,8 +7242,8 @@ static __device__ __forceinline__ unsigned int antfly_dw_row(const unsigned int 
 }
 extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_partial(const float *__restrict__ q, const unsigned short *__restrict__ k, const unsigned short *__restrict__ v,
     const unsigned int *__restrict__ pages, float *out, float *scratch, const unsigned int *__restrict__ steps, AntflyDecodeParams p) {
-    __shared__ float sq[512];
-    __shared__ float sp[128];
+    __shared__ float sq[1024];
+    __shared__ float sp[512];
     __shared__ unsigned int kr[128];
     __shared__ float lanes[8];
     const unsigned int chunk = blockIdx.x, h0 = blockIdx.y * p.group_heads, tid = threadIdx.x;
@@ -7261,7 +7261,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_pa
       const unsigned int kl = min(32u, max(2u, hd / 64u)); const unsigned int key_sub = lane / kl; const unsigned int sl = lane % kl; const unsigned int per = 32u / kl;
       for (unsigned int first = warp * per; first < n; first += 8u * per) {
         const unsigned int slot = first + key_sub;
-        float s[1]; for (unsigned int hh = 0u; hh < 1u; ++hh) {  s[hh] = 0.0f; }
+        float s[4]; for (unsigned int hh = 0u; hh < 4u; ++hh) {  s[hh] = 0.0f; }
         unsigned int kr_keep = 0u;
         if (slot < n) {
           const unsigned int kr_row = antfly_dw_row(pages, p, begin + slot); const unsigned int kb = kr_row * p.key_row + g * hd;
@@ -7277,8 +7277,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_pa
     }
 
     __syncthreads();
-    float cmx[1];
-    float csm[1];
+    float cmx[4];
+    float csm[4];
     for (unsigned int hh = 0u; hh < hg; ++hh) {
     float local_max = (-0x1.fffffep+127f);
     for (unsigned int slot = tid; slot < n; slot += 256u) {
@@ -7322,8 +7322,8 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_pa
     const unsigned int blk = tid / groups;
     const unsigned int grp = tid % groups;
     const unsigned int e0 = blk * 4u;
-    float acc[4];
-    for (unsigned int i = 0u; i < 4u; ++i) acc[i] = 0.0f;
+    float acc[16];
+    for (unsigned int i = 0u; i < 16u; ++i) acc[i] = 0.0f;
     unsigned int value_slot = grp;
     for (; value_slot + 3u * groups < n; value_slot += 4u * groups) {
         const unsigned int vb0 = kr[value_slot + 0u * groups] * p.value_row + g * hd + e0; const uint2 v4_0_raw = *reinterpret_cast<const uint2 *>(v + vb0); const float2 v4_0_lo = __half22float2(*reinterpret_cast<const __half2 *>(&v4_0_raw.x)); const float2 v4_0_hi = __half22float2(*reinterpret_cast<const __half2 *>(&v4_0_raw.y)); const float4 v4_0 = make_float4(v4_0_lo.x, v4_0_lo.y, v4_0_hi.x, v4_0_hi.y);

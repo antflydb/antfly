@@ -46,22 +46,22 @@
     "target": "sm_89",
     "baseline_image_sha256": "0cc41e211289f4415649458aa8fd5322221f8b567e98b682212f02eedd77850d",
     "candidate_image_path": "src/ops/cuda/artifacts/inference_cuda_kernels_sm89.cubin",
-    "candidate_image_sha256": "76bc08282863596a4d3b26f18be3feb576662aede6da52098f3a19732fce7f2d",
+    "candidate_image_sha256": "465c9c40e83facf07584ffc82220c279d2ba1db3696275d647dfad0f8404d123",
     "image_byte_identical": false,
     "compiler": "NVCC 13.5.79 native code (toolkit policy), native Linux ARM",
     "all_seven_targets_native_instructions_and_resources_identical": true,
     "note": "Original L4 (sm_89) benchmark timings against the then-production tile4_w8 E4B down leaf are preserved, not remeasured. The generated source changed only in its header (production_baseline now names the rows=1 production route antfly_linear_q4_0_q8_1_f32_row_w8) and the toolkit moved to CUDA 13.5.79; the per-program SASS instructions and resources match the qualified adc9e4d78d image on all seven native architectures (native_source_q8_1_fatbin.json) and on sm_89 (native_source_q8_1_sm89.json). sm_121, absent from the baseline image, is requalified by measurement against row_w8 on GB10 (bit-identical, 1.37x).",
     "current_image_binding": {
-      "image_sha256": "76bc08282863596a4d3b26f18be3feb576662aede6da52098f3a19732fce7f2d",
+      "image_sha256": "465c9c40e83facf07584ffc82220c279d2ba1db3696275d647dfad0f8404d123",
       "receipt_path": "src/ops/cuda/generated/evidence/native_source_q8_1_sm89.json",
-      "receipt_sha256": "f3995ab4dbf70dfd57faf367c5ff4a6e7d5fdf3bc545025037e4787e4dcb9c7f"
+      "receipt_sha256": "90d63927f63c24db2a280c28f4cc406a6c4bf357327e1816f36d47a4d6114bd8"
     },
     "seven_target_binding": {
       "image_path": "src/ops/cuda/artifacts/inference_cuda_kernels.fatbin",
-      "image_sha256": "50397743621b9c7901923a5eb7763e0118317472c76c60b651e895ecc554b15c",
+      "image_sha256": "f93ef49da8b902f3d2b44855792542770a79551bccb6472c0836f41aa1a90e95",
       "baseline_image_sha256": "09ea2626191cf7f2f2f785ba816a4bc7c4e8da605ace4b82d78277b5919282ea",
       "receipt_path": "src/ops/cuda/generated/evidence/native_source_q8_1_fatbin.json",
-      "receipt_sha256": "16cf0ab0470bebc0766c495ba6093ef6d88f9e7e88985b173fe1d2d4de587a2b"
+      "receipt_sha256": "e5b11c61cd996a556beff9333b114d21ef20fb6df3d7355dcadc32dcc0507df9"
     }
   }
 }
