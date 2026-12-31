@@ -503,6 +503,7 @@ def migration_evidence(name):
                 plan_blake3=plan.hex(),
                 interrupted_index=41,
                 installed_index=41,
+                republished_after_busy_index=None,
                 activation_index=43,
                 confirmed_bytes=4096,
                 image_id=image.hex(),

@@ -90,6 +90,8 @@ STORAGE_TESTS = (
     "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart",
     "statement lock denials preserve the exact outcome through receipt replay",
     "SQL pgwire native full rollback has bounded capacity independent of query preparation and execution",
+    "db context sources evaluate antfly filter trees with storage row filters",
+    "metadata raft apply store atomically fences table replacement during a range transition",
     "graph read ownership fences detached encrypted roots through final storage close",
     "graph read ownership drains before the manager and its resource budget disappear",
     "core close retires cached text readers before draining a recovery-fenced store",
@@ -573,6 +575,7 @@ def _validate_voters(expect, row, mode, backend):
             plan_blake3=valid_nonempty_pin,
             interrupted_index=_positive,
             installed_index=_positive,
+            republished_after_busy_index=lambda n: n is None or _positive(n),
             activation_index=_positive,
             image_id=valid_nonempty_pin,
             confirmed_bytes=_positive,
@@ -593,6 +596,15 @@ def _validate_voters(expect, row, mode, backend):
         )
         installed = cut["installed_index"]
         same_image = cut["resumed_sha256"] == cut["installed_sha256"]
+        busy = cut["republished_after_busy_index"]
+        # The first acknowledgement always binds the interrupted file. If
+        # another donor was busy after that acknowledgement, a new transfer
+        # at the original index may supply different authenticated bytes.
+        publication_matches = (
+            same_image == (original == installed)
+            if busy is None
+            else busy != original and original == installed
+        )
         pins = {
             cut["progress_sha256"],
             cut["interrupted_sha256"],
@@ -602,7 +614,7 @@ def _validate_voters(expect, row, mode, backend):
         if (
             hashlib.sha256(marker).hexdigest() != cut["progress_sha256"]
             or cut["resumed_sha256"] != cut["interrupted_sha256"]
-            or same_image != (original == installed)
+            or not publication_matches
             or cut["activation_index"] < max(original, installed)
             or len(pins) != (3 if same_image else 4)
             or cut["plan_blake3"] == row["cancelled_owners"]["plan_blake3"]

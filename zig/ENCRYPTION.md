@@ -13936,10 +13936,17 @@ The QuePaxa document and relational migration drills also interrupt a
 learner copy after a durable write. Version 4 of the migration evidence
 binds the learner receipt to the incoming voter, backup, plan, group,
 cut and confirmed byte count. The verifier reconstructs the `QPSPOOL1`
-progress record and checks its digest. Retrying the same cut must reuse
-the file and preserve its contents. A different donor may then supply a
-different cut. Activation has to cover both cuts and the progress file
-must be removed. A canceled plan cannot supply the completed receipt.
+progress record and checks its digest. The first retry of the interrupted
+copy must publish the exact partial file. The fixture checks the device,
+inode and content digest, then verifies that the progress record is gone.
+
+A different donor can supply another cut after that acknowledgment. If the
+alternate donor reports `TransitionDestinationProvisioningBusy`, the
+controller can return to the original cut with a fresh encrypted copy.
+The receipt records the busy donor's cut in `republished_after_busy_index`
+only in that case. The fixture checks the new file separately and keeps
+the original resume digest. Activation must cover both the interrupted
+and installed cuts. A canceled plan cannot supply the completed receipt.
 
 For a stopped QuePaxa data voter, collect the WAL selected by
 `quepaxa-voter-wal.v1`. The inventory pins the selector, generation ID,
@@ -14468,9 +14475,15 @@ With a surviving majority, quiesce writers and export the affected table
 to a new encrypted portable archive. Keep the recovery key separate from
 the failed cluster. Verify the archive and restore into an independently
 provisioned cluster using the original backend. Before routing traffic,
-check direct reads on each
-voter and index results after a cold restart. This procedure covers
-independent tables. Cross-table constraints require coordinated backup.
+check direct reads on each voter and index results after a cold restart.
+This procedure covers independent tables. Cross-table constraints
+require coordinated backup.
+
+The document drill replaces a row after detaching the lost volume. It
+checks the detached copy for the original body and checks the surviving
+stores, portable archive and recovered stores for both versions. The
+checks include the raw bodies and their Base64 encodings at each byte
+alignment. They supplement the authenticated recovery and index reads.
 
 For QuePaxa, take an initial backup with every voter online. The first
 backup may need to activate its decoder on each group. A majority can

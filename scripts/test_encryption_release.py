@@ -80,6 +80,7 @@ STANDBY = [
         "interrupted_sha256",
         "installed_sha256",
         "installed_index",
+        "republished_after_busy_index",
     ],
 )
 def test_migration_receipt_requires_the_confirmed_learner_cut(fault):
@@ -99,10 +100,32 @@ def test_migration_receipt_requires_the_confirmed_learner_cut(fault):
         "activation_index": 41,
         "confirmed_bytes": 4095,
         "installed_index": 41,
+        "republished_after_busy_index": 43,
         "same_file": 1,
         "progress_removed": False,
         "installed_sha256": cut["resumed_sha256"],
     }.get(fault, "2" * 64)
+    with pytest.raises(ValueError, match="learner"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+def test_migration_learner_republication_after_busy_alternate(mode):
+    node = next(k for k, pair in migration.NODES.items() if pair == ("quepaxa", mode))
+    report = migration_evidence(node)
+    cut = report["observations"]["learner_resume"]
+    # A fresh spool from a third donor can reproduce or change the ciphertext
+    # at the original index. The initial interrupted transfer must still match.
+    cut["republished_after_busy_index"] = 42
+    assert migration.validate(node, report) == report
+    cut["installed_sha256"] = "e" * 64
+    assert migration.validate(node, report) == report
+    for invalid in (None, True, 0, 42.0, 1 << 64, cut["interrupted_index"]):
+        cut["republished_after_busy_index"] = invalid
+        with pytest.raises(ValueError, match="learner"):
+            migration.validate(node, report)
+    cut["republished_after_busy_index"] = 42
+    cut["resumed_sha256"] = cut["installed_sha256"]
     with pytest.raises(ValueError, match="learner"):
         migration.validate(node, report)
 

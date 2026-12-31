@@ -84,6 +84,7 @@ class _InterruptedLearner:
         self.failure = self.blocker = self.saved = None
         self.installed_index = None
         self.resumed = False
+        self.busy_alternate_index = None
 
     def attach(self, stack, target):
         from test_managed_raft_upgrade import record_traffic
@@ -178,18 +179,27 @@ class _InterruptedLearner:
         assert status == 200, ("learner copy failed", self.group, index, status)
         acknowledged = json.loads(payload)["index"]
         assert type(acknowledged) is int and acknowledged == index
-        if index == self.saved[0]:
-            # Also cover an alternate donor returning busy after the private
-            # retry. Reoffering the original cut must preserve its identity.
+        if not self.resumed:
+            # The first acknowledgement must publish the interrupted spool
+            # itself, whether it came through the proxy or the private retry.
             installed = self.identity(self.destination)
             assert self.saved == (index, installed)
             self.reused_sha256 = installed[2].hex()
-            self.installed_sha256 = self.reused_sha256
         else:
-            assert self.resumed, "changed learner cut before original publication"
+            # The private retry consumed the partial and its marker. A later
+            # copy creates a fresh spool, even if a busy alternate made the
+            # controller return to the original cut with another donor.
+            if index == self.saved[0]:
+                assert self.busy_alternate_index is not None
             self._encrypted_cut(self.destination, index)
-            self.installed_sha256 = file_sha256(self.destination).hex()
+            installed = self.identity(self.destination)
+            assert installed[:2] != self.saved[1][:2]
+        self.installed_sha256 = installed[2].hex()
         assert not self.partial.exists() and not self.progress.exists()
+
+    @staticmethod
+    def _busy(status, payload):
+        return status == 503 and payload == b"TransitionDestinationProvisioningBusy"
 
     def _resume_interrupted(self):
         # The spool belongs to (plan, index). A different donor may prepare
@@ -217,20 +227,25 @@ class _InterruptedLearner:
                     allow_redirects=False,
                     timeout=remaining,
                 )
-                if (
-                    reply.status_code != 503
-                    or reply.content != b"TransitionDestinationProvisioningBusy"
-                ):
+                if not self._busy(reply.status_code, reply.content):
                     break
         self._published(self.saved[0], reply.status_code, reply.content)
         self.resumed = True
 
     def after_copy(self, path, status, payload):
         index = self.request.index
-        if index is None or status not in (200, 500):
+        if index is None:
             return
         with self.lock:
             if self.installed_index or self.failure:
+                return
+            if status not in (200, 500):
+                if (
+                    self._busy(status, payload)
+                    and self.resumed
+                    and index != self.saved[0]
+                ):
+                    self.busy_alternate_index = index
                 return
             try:
                 if self.saved is None:
@@ -269,6 +284,11 @@ class _InterruptedLearner:
             plan_blake3=self.digest.hex(),
             interrupted_index=self.saved[0],
             installed_index=self.installed_index,
+            republished_after_busy_index=(
+                self.busy_alternate_index
+                if self.installed_index == self.saved[0]
+                else None
+            ),
             activation_index=activation,
             image_id=self.image_id,
             confirmed_bytes=self.confirmed_bytes,

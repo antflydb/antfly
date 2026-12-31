@@ -373,6 +373,7 @@ def test_interrupted_learner_requires_the_same_confirmed_cut(tmp_path, fault):
         if fault is None:
             cut = probe.require_activation(ready)
             assert cut["interrupted_index"] == cut["installed_index"] == 16
+            assert cut["republished_after_busy_index"] is None
             assert (
                 cut["interrupted_sha256"]
                 == cut["resumed_sha256"]
@@ -403,8 +404,13 @@ def test_interrupted_learner_requires_the_same_confirmed_cut(tmp_path, fault):
         "stale_progress",
         "stale_image",
         "wrong_later_ack",
+        "busy_retry",
         "busy_original",
         "busy_recreated",
+        "busy_no_publication",
+        "busy_wrong_reason",
+        "busy_wrong_cut",
+        "busy_wrong_ack",
         "stale_activation",
     ],
 )
@@ -493,15 +499,26 @@ def test_learner_resumes_before_another_donor_advances(tmp_path, monkeypatch, fa
         # recorder permits the later donor's actual command to run.
         assert probe.resumed and probe.identity(probe.destination) == saved
         assert not probe.partial.exists() and not probe.progress.exists()
-        if fault in ("busy_original", "busy_recreated"):
-            # A busy alternate can leave the original cut installed. The
-            # next acknowledgement at 16 must identify that exact file.
-            probe.after_copy(route, 503, b"TransitionDestinationProvisioningBusy")
-            assert not probe.before_copy(route, original)
+        if fault and fault.startswith("busy_"):
+            busy = (
+                b"OtherFailure"
+                if fault == "busy_wrong_reason"
+                else b"TransitionDestinationProvisioningBusy"
+            )
+            probe.after_copy(route, 503, busy)
+            retry = later if fault == "busy_retry" else command(6, 16)
+            assert not probe.before_copy(route, retry)
+        if fault and fault.startswith("busy_") and fault != "busy_retry":
+            # The private retry consumed the interrupted partial. Another
+            # donor at 16 must create its own spool before acknowledging.
+            replacement = image(18 if fault == "busy_wrong_cut" else 16)
             if fault == "busy_recreated":
-                probe.partial.write_bytes(image(16))
+                replacement = replacement[:-32] + b"x" * 32
+            if fault != "busy_no_publication":
+                probe.partial.write_bytes(replacement)
                 probe.partial.replace(probe.destination)
-            ack = 16
+                assert probe.identity(probe.destination)[:2] != saved[:2]
+            ack = 18 if fault == "busy_wrong_ack" else 16
         else:
             probe.partial.write_bytes(image(16 if fault == "stale_image" else 18))
             probe.partial.replace(probe.destination)
@@ -509,14 +526,20 @@ def test_learner_resumes_before_another_donor_advances(tmp_path, monkeypatch, fa
         probe.after_copy(route, 200, json.dumps({"index": ack}).encode())
     activation = 17 if fault == "stale_activation" else 19
     ready = {"group": 42, "plan_digest": list(plan), "cut": {"index": activation}}
-    if fault == "busy_original":
+    if fault in ("busy_original", "busy_recreated"):
         cut = probe.require_activation(ready)
         assert cut["installed_index"] == cut["interrupted_index"] == 16
-        assert cut["installed_sha256"] == cut["resumed_sha256"] == saved[2].hex()
-    elif fault in (None, "busy"):
+        assert cut["republished_after_busy_index"] == 18
+        assert cut["resumed_sha256"] == cut["interrupted_sha256"] == saved[2].hex()
+        assert cut["installed_sha256"] == hashlib.sha256(replacement).hexdigest()
+        assert (cut["installed_sha256"] == cut["resumed_sha256"]) == (
+            fault == "busy_original"
+        )
+    elif fault in (None, "busy", "busy_retry"):
         cut = probe.require_activation(ready)
         assert cut["interrupted_index"] == 16
         assert cut["installed_index"] == 18
+        assert cut["republished_after_busy_index"] is None
         assert cut["activation_index"] == 19
         assert cut["resumed_sha256"] == cut["interrupted_sha256"] == saved[2].hex()
         assert cut["installed_sha256"] == hashlib.sha256(image(18)).hexdigest()

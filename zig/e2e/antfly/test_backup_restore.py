@@ -6765,6 +6765,33 @@ def _retained_row_markers(row, *, prefix_length=None):
     return markers
 
 
+def _handoff_body_markers(rows, *, retained=()):
+    # Capture the bodies by value. A later write can replace an entire
+    # document while its old generation is still present in a WAL or backup.
+    markers = list(retained)
+    for row in rows:
+        markers.extend(_retained_row_markers({"body": row["body"]}))
+    return list(dict.fromkeys(markers))
+
+
+def test_handoff_marker_history_survives_replacement(tmp_path):
+    rows = {"a": {"body": "previous_" + secrets.token_hex(24)}}
+    previous = rows["a"]["body"].encode()
+    detached = _handoff_body_markers(rows.values())
+    rows["a"] = {"body": "current_" + secrets.token_hex(24)}
+    current = rows["a"]["body"].encode()
+    survivors = _handoff_body_markers(rows.values(), retained=detached)
+    assert current not in detached
+    assert survivors == _handoff_body_markers(rows.values(), retained=survivors)
+    path = tmp_path / "retained-generation"
+    for value in (previous, current):
+        assert value in survivors
+        for offset in range(3):
+            path.write_bytes(base64.b64encode(bytes(offset) + value + b"suffix"))
+            assert contains_marker(path, survivors)
+            assert contains_marker(path, detached) == (value == previous)
+
+
 def test_retained_marker_scan_detects_embedded_rows(tmp_path):
     value = "indexed_" + secrets.token_hex(24)
     markers = _retained_row_markers({"body": value})
@@ -26476,6 +26503,74 @@ def _rejoin_migrated_relational_index(
     check((0, 1, 2))
 
 
+def _export_with_diagnostics(cluster, cli, *arguments):
+    # Keep the first outcome. A fresh request could race publication or
+    # submit a second export. Server logs live on disposable volumes.
+    offsets = {}
+    for log in (*cluster.metadata_log_paths, *cluster.data_log_paths):
+        try:
+            offsets[log] = log.stat().st_size
+        except FileNotFoundError:
+            pass  # The lost voter can already be detached.
+    result = cli("backup", *arguments, check=False)
+    if not result.returncode:
+        return
+    classes = set()
+    for path, offset in offsets.items():
+        try:
+            with path.open("rb") as log:
+                log.seek(max(offset, log.seek(0, os.SEEK_END) - 1024 * 1024))
+                tail = log.read(1024 * 1024)
+        except OSError:
+            continue
+        for match in re.finditer(
+            rb"(?:table backup (?:preflight )?failed phase=(?:manifest_lookup|execution) |"
+            rb"encrypted table backup failed |"
+            rb"backup cohort action failed action=[a-z_]+ phase=[a-z_]+ "
+            rb"owner_ordinal=\d+ group_id=\d+ revision=\d+ )"
+            rb"class=([A-Z][a-zA-Z0-9]{0,95})(?=\s|$)",
+            tail,
+        ):
+            classes.add(match[1].decode("ascii"))
+    status = re.search(rb"API error ([1-5]\d\d):", result.stderr)
+    code = int(status[1]) if status else None
+    pytest.fail(
+        f"antfly backup exited {result.returncode}, HTTP {code}, "
+        f"server error classes={sorted(classes)}"
+    )
+
+
+def test_export_diagnostics_keep_only_current_server_error_classes(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "backup.log"
+    path.write_bytes(b"table backup failed phase=execution class=Stale\n")
+    cluster = SimpleNamespace(
+        metadata_log_paths=[path], data_log_paths=[tmp_path / "detached"]
+    )
+    calls = []
+
+    def cli(command, *, check):
+        calls.append((command, check))
+        with path.open("ab") as log:
+            log.write(
+                b"table backup failed phase=execution class=ReadUnavailable row=private\n"
+                b"backup cohort action failed action=pin phase=pinning "
+                b"owner_ordinal=2 group_id=4 revision=3 class=Timeout\n"
+                b"encrypted table backup failed class=Timeout_private\n"
+                b"other class=Unrelated\n"
+            )
+        return SimpleNamespace(returncode=1, stderr=b"API error 500: private")
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _export_with_diagnostics(cluster, cli)
+    assert calls == [("backup", False)]
+    assert str(failure.value) == (
+        "antfly backup exited 1, HTTP 500, "
+        "server error classes=['ReadUnavailable', 'Timeout']"
+    )
+
+
 def _same_backend_table_recovery(
     work,
     monkeypatch,
@@ -26588,6 +26683,7 @@ def _same_backend_table_recovery(
         with ExitStack() as sources:
             rejected_rows = {}
             lost_stores = {}
+            retained_markers = []
             surviving_nodes = None
             data_volumes = None
             if lose_source_volume:
@@ -26650,8 +26746,9 @@ def _same_backend_table_recovery(
                         warm_root = Path(warm)
                         repo = warm_root / "repo"
                         repo.mkdir()
-                        cli(
-                            "backup",
+                        _export_with_diagnostics(
+                            source,
+                            cli,
                             "--table",
                             table,
                             "--connection",
@@ -26690,7 +26787,8 @@ def _same_backend_table_recovery(
                     ), (outgoing, source_topology[1], source.debug_logs())
                 lost = source.data_procs[2]
                 directories = []
-                lost_markers = [row["body"].encode() for row in documents.values()]
+                retained_markers = _handoff_body_markers(documents.values())
+                lost_markers = retained_markers.copy()
                 if indexes:
                     from voter_qualification import drain_and_audit_indexes
 
@@ -26770,6 +26868,9 @@ def _same_backend_table_recovery(
                     for path in root.rglob("*")
                     if path.is_file()
                 )
+                # Keep the raw positive control above separate from the
+                # plaintext and embedded-byte probes for the encrypted copy.
+                markers = _handoff_body_markers(documents.values())
                 if qualification:
                     qualification.evidence.record(
                         "plaintext",
@@ -26789,8 +26890,9 @@ def _same_backend_table_recovery(
                 keyring(writer, "writer")
                 keyring(recovery, "recovery")
                 original = work / "source.afe"
-                cli(
-                    "backup",
+                _export_with_diagnostics(
+                    source,
+                    cli,
                     "--table",
                     table,
                     "--connection",
@@ -26845,8 +26947,9 @@ def _same_backend_table_recovery(
                     assert not contains_marker(archive, markers + indexes.markers)
                 if source_encrypted:
                     # Check a stable source cut before discarding its keys.
-                    markers = [row["body"].encode() for row in documents.values()]
-                    markers += [base64.b64encode(value) for value in markers]
+                    markers = _handoff_body_markers(
+                        documents.values(), retained=retained_markers
+                    )
                     if indexes:
                         from voter_qualification import drain_and_audit_indexes
 
@@ -27125,15 +27228,10 @@ def _same_backend_table_recovery(
                 proc.wait(timeout=10)
             if encrypted_export:
                 shutil.rmtree(backup_dir)
-            values = [
-                row["body"].encode()
-                for row in (
-                    *documents.values(),
-                    *rejected_rows.values(),
-                    later_document,
-                )
-            ]
-            markers = values + [base64.b64encode(value) for value in values]
+            markers = _handoff_body_markers(
+                (*documents.values(), *rejected_rows.values(), later_document),
+                retained=retained_markers,
+            )
             if indexes:
                 markers.extend(indexes.markers)
             # Capture the original authenticated directory identities before
