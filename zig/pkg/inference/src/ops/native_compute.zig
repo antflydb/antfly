@@ -37916,23 +37916,23 @@ pub fn flashCausalAttentionHost(
     num_kv_heads: usize,
     head_dim: usize,
 ) ![]f32 {
-    return linalg.flashCausalAttentionHost(
-        allocator,
-        Q,
-        K,
-        V,
-        bias,
-        attn_or_mask,
-        sliding_window,
-        batch,
-        q_seq_len,
-        kv_seq_len,
-        query_position_offset,
-        kv_position_offset,
-        num_heads,
-        num_kv_heads,
-        head_dim,
-    );
+    // Query blocks spread over the spinning kernel pool, each on its own
+    // workspace with the serial schedule's arithmetic, so the output is the
+    // serial program's bit for bit (the Qwen3 reranker's attention was 799
+    // of 1,668 ms on one core, M4 Max).
+    const attention = linalg.attention;
+    const lanes = attention.flashCausalLanes(batch, q_seq_len, kv_seq_len, num_heads, head_dim);
+    const plan = try attention.FlashCausalWorkspace.init(q_seq_len, kv_seq_len, head_dim);
+    const output = try allocator.alloc(f32, try std.math.mul(usize, try std.math.mul(usize, batch, q_seq_len), try std.math.mul(usize, num_heads, head_dim)));
+    errdefer allocator.free(output);
+    // Each lane's slice starts on a 64-byte boundary.
+    const stride = std.mem.alignForward(usize, plan.floats, 16);
+    const scratch = try allocator.alignedAlloc(f32, .@"64", try std.math.mul(usize, stride, lanes));
+    defer allocator.free(scratch);
+    var workspaces: [attention.flash_causal_max_lanes][]align(64) f32 = undefined;
+    for (workspaces[0..lanes], 0..) |*workspace, lane| workspace.* = @alignCast(scratch[lane * stride ..][0..plan.floats]);
+    try attention.flashCausalAttentionHostIntoParallel(null, Q, K, V, bias, attn_or_mask, sliding_window, batch, q_seq_len, kv_seq_len, query_position_offset, kv_position_offset, num_heads, num_kv_heads, head_dim, output, workspaces[0..lanes]);
+    return output;
 }
 
 fn allowsFutureAttention(attn_or_mask: ?[]const u8, total_sequence_len: usize, query_pos: usize, key_pos: usize) bool {
