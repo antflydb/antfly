@@ -325,6 +325,225 @@ accounting.
 Grounding modes are selectable so they can be compared: catalog only, search,
 and full fact dump for small corpora.
 
+## API and User Experience
+
+Nobody should need to learn Datalog to benefit. Most users see only "answer,
+proof, or not proven". Rules are an opt-in for the few who want them.
+
+| Level | Who | What they touch |
+| --- | --- | --- |
+| 1. Ask | Application developers and end users | The retrieval agent, with one new tool |
+| 2. Inspect | Anyone debugging an answer | Fact search, predicate listing, proofs |
+| 3. Declare | Schema owners | Predicate properties on edge types |
+| 4. Author | Power users | Rules and constraints |
+
+All shapes below are proposals. Field names follow the shipped request types
+where one exists.
+
+### Where it lives
+
+The capability belongs to the graph API. There is no separate knowledge API.
+
+| Surface | What lives there |
+| --- | --- |
+| `/agents/retrieval` | Asking: the `reason` tool and the `proof` block |
+| `/graphs/{graphName}/...` | Facts, predicates, rules, violations, proofs on queries |
+| `/memory/v1/spaces/{space}/...` | Pattern recall, rule packs, `explain`, under memory's own access rules |
+
+Reasons:
+
+- A named graph already maps labels to tables and relationships to edge
+  types. That mapping is the fact view over rows and edges, so predicates,
+  rules and proofs are properties of it.
+- Derived relationships must be in the graph catalog for Cypher `MATCH` and
+  SQL `GRAPH_TABLE` to see them. A second API would mean a second catalog for
+  the same predicates.
+- A knowledge API implies one surface over everything Antfly stores, but
+  memory storage rejects generic access. It would either exclude memory or
+  breach that boundary.
+- It would add a third noun beside tables, graphs and memory with no clear
+  rule for which one holds a given fact.
+
+The three surfaces share one evaluator and one predicate type. The cost is
+that graph facts and memory facts are queried separately and meet only at the
+existing join endpoint. If cross-store rules become a demonstrated need, that
+is when to revisit a unified surface.
+
+A knowledge-base resource may still be useful later as a convenience: one
+declaration that creates the extraction configuration, tables, graph and
+default rules together. This is the one-block shorthand `AUTOSCHEMA.md` lists
+as open. It would compose the graph API and add no query surface.
+
+### Level 1: ask
+
+One new value, `reason`, in the retrieval agent's `ChatToolName` enum, and one
+new block in the result.
+
+```json
+POST /agents/retrieval
+{
+  "query": "Who owns the billing service?",
+  "tools": {"enabled_tools": ["reason", "semantic_search"]}
+}
+```
+
+```json
+{
+  "answer": "Dana Li",
+  "proof": {
+    "status": "proven",
+    "graph": "org",
+    "query": "MATCH (s:Service {name: 'billing'})-[:PART_OF]->(t)<-[:LEADS]-(p) RETURN p.name",
+    "bindings": [{"p.name": "Dana Li"}],
+    "facts": [
+      {
+        "predicate": "part_of",
+        "args": ["svc/billing", "team/payments"],
+        "source": {"document": "docs/org.md", "span": [120, 164]}
+      },
+      {
+        "predicate": "leads",
+        "args": ["person/dana", "team/payments"],
+        "source": {"document": "docs/org.md", "span": [310, 349]}
+      }
+    ]
+  }
+}
+```
+
+`proof.status` values:
+
+| Status | Meaning |
+| --- | --- |
+| `proven` | The query bound an answer; supporting facts are attached |
+| `not_proven` | Nothing bound; the answer came from ordinary retrieval with its usual citations |
+| `incomplete` | A budget was reached, so an empty result says nothing about absence |
+
+- `not_proven` and `incomplete` are successful responses, not errors.
+- Streaming responses emit the proof as its own event before the answer text,
+  so a client can render "proven" or "not proven" as soon as it is known.
+- A fact derived by a rule carries `rule` and `premises` in place of `source`,
+  and each premise is itself a fact with a source.
+- `reason` is opt-in until the evaluation gate passes. After that it is on by
+  default for tables with a graph index.
+
+### Level 2: inspect
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /graphs/{graphName}/facts/search` | Hybrid search over predicates and entities, returning facts with sources. This is the grounding step exposed directly |
+| `GET /graphs/{graphName}/predicates` | Each predicate with types, properties, fact counts and sample facts |
+| `POST /graphs/{graphName}/query` with `"proof": true` | The existing query endpoint, returning the same `facts` block per row |
+
+- Predicate listings include sample facts because a schema without examples
+  was the weakest grounding in the motivating study.
+- Fact search honors the caller's table grants per fact. A fact whose source
+  document the caller cannot read is not returned and cannot appear in a
+  proof.
+- The dashboard gains a proof view: the answer, the query, and each
+  supporting fact linking to its highlighted source span. A derived fact
+  expands into its rule and premises.
+
+### Level 3: declare
+
+Properties are added to the edge types users already configure
+(`EdgeTypeConfig` has `name`, `field` and `topology` today).
+
+```json
+{
+  "edge_types": [
+    {"name": "is_a", "properties": ["transitive"]},
+    {"name": "part_of", "inverse": "has_part"},
+    {"name": "alternative_to", "properties": ["symmetric"]}
+  ]
+}
+```
+
+- Cypher and SQL `GRAPH_TABLE` then see `has_part` and transitive `is_a` as
+  ordinary relationships. No query syntax changes.
+- Declaring a property stores nothing; it changes how queries are lowered.
+- A property that contradicts `topology` is rejected at admission, for
+  example `symmetric` on a `tree` or `dag` edge type.
+
+### Level 4: author
+
+Rules are a versioned resource of a graph.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /graphs/{graphName}/rules` | List rules with version and evaluation mode |
+| `PUT /graphs/{graphName}/rules/{ruleName}` | Create or replace a rule; `?dry_run=true` previews it |
+| `DELETE /graphs/{graphName}/rules/{ruleName}` | Remove a rule and its derived facts |
+| `GET /graphs/{graphName}/violations` | Current constraint violations with their proofs |
+
+```json
+PUT /graphs/org/rules/owner?dry_run=true
+{
+  "rule": "owner(Svc, P) :- part_of(Svc, Team), leads(P, Team), not departed(P).",
+  "mode": "query_time"
+}
+```
+
+A dry run changes nothing and returns:
+
+- validation errors with positions, in the form the query-builder repair loop
+  already consumes;
+- the plan the rule lowers to, or a statement that it needs the fixpoint
+  evaluator;
+- the number of facts it would derive, within a work budget;
+- up to ten sample derivations with proofs.
+
+`mode` is `query_time` or `materialized`. Rules proposed by schema induction
+enter the existing review queue carrying the same preview.
+
+Datalog is the language rules are written in. It is not a query surface:
+queries stay in Cypher and SQL. This keeps one fewer language to document,
+plan and secure, and can be revisited if users ask to query in it.
+
+### Memory
+
+- **Pattern recall.** `RecallRequest` gains an optional `pattern` beside its
+  existing filters. Each element is subject, predicate, value; a leading `?`
+  marks a variable.
+
+  ```json
+  POST /memory/v1/spaces/team-notes/recall
+  {
+    "pattern": [["?svc", "part_of", "?team"], ["?p", "leads", "?team"]],
+    "valid_at": 1769904000000
+  }
+  ```
+
+  Results are bindings, each with the assertions that satisfied it.
+- **Explain.** The existing `explain` endpoints return a rule node and its
+  premises for a rule-derived claim, in the graph they already return.
+- **Rule packs.** Part of space configuration beside predicates, versioned
+  with it.
+- **Violations.** Surface as disputes through the existing lifecycle, not as
+  a separate list.
+
+### Agents and SDKs
+
+- **MCP.** Two tools, `search_facts` and `prove`, on the main server and on
+  the memory agent server (scoped to one space).
+- **TypeScript AI SDK.** A `reason` tool beside `graph`, `sql`, `memory` and
+  `search` in `ts/packages/ai-sdk/src/tools/`.
+- **Other SDKs.** The Go, Python and Rust SDKs pick up the new fields through
+  `make generate`; hand-written wrappers expose `proof` on agent results.
+- **Tool description.** The text given to models says: search facts first,
+  write one query, and treat `not_proven` as "go retrieve", never as "the
+  answer is no".
+
+### Limits and errors
+
+| Case | Result |
+| --- | --- |
+| Query binds nothing | `200`, `status: not_proven` |
+| Depth, state or time budget reached | `200`, `status: incomplete`, with the limit named |
+| Query or rule fails validation | `400` with positions, suitable for model repair |
+| Rule set not stratifiable or badly typed | `400` at `PUT`, nothing stored |
+| Rule would close a cycle on a `dag` edge type | `409 graph_cycle`, as for stored edges |
+
 ## Phases
 
 | Phase | Deliverable | Needs a rule language |
@@ -378,8 +597,8 @@ explanation and maintenance needs, not by an expected accuracy gain.
    only for the traversals it is eligible for today?
 4. What is the replay policy for materialized results when a rule version
    changes: recompute, or record and re-apply as resolver decisions are?
-5. Should Datalog be a public query surface, or only the rule language with
-   Cypher and SQL as the query surfaces?
+5. Should memory pattern recall and graph queries share one pattern syntax, or
+   does memory keep the triple form while graphs use Cypher?
 6. How do cross-shard graphs bound fixpoint evaluation, given global
    cross-shard projections are still deferred in `GRAPH.md`?
 
