@@ -5467,6 +5467,7 @@ pub fn qwen3RerankerLogits(
         qwen3vl_reranker.yes_token_id >= config.vocab_size or
         qwen3vl_reranker.no_token_id >= config.vocab_size)
     {
+        std.log.err("qwen3_reranker_unsupported family={s} vocab_size={d}", .{ @tagName(config.family), config.vocab_size });
         return error.UnsupportedRerankerArchitecture;
     }
     const total = std.math.mul(usize, batch, seq_len) catch
@@ -5537,7 +5538,10 @@ pub fn qwen3VlRerankerLogits(
     batch: usize,
     seq_len: usize,
 ) ![]f32 {
-    if (config.family != .qwen3_vl) return error.UnsupportedRerankerArchitecture;
+    if (config.family != .qwen3_vl) {
+        std.log.err("qwen3_vl_reranker_unsupported family={s}", .{@tagName(config.family)});
+        return error.UnsupportedRerankerArchitecture;
+    }
     return qwen3RerankerLogits(
         cb,
         allocator,
