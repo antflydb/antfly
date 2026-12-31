@@ -10686,6 +10686,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = selectTestFilters(b, &.{
             "native backup origin",
             "db native snapshot exports self-contained generation",
+            "db native snapshot LEANN restore",
             "db republish managed primary",
             "db restore snapshot recreates logical store for durable lsm primary backend",
             "db native deferred restore",

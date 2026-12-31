@@ -1473,6 +1473,26 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
     // generic progress mirror. Only its primary travels to the recipient.
     const dense_tip = source.core.store.lastReplaySequence(0);
     try std.testing.expect(dense_tip > 0);
+    // An activated producer catalog requires a receiver-local projection
+    // seal even on a sibling index of externally supplied vectors. Keep
+    // the nonzero checkpoint that the primary transports without its graph.
+    try std.testing.expectEqual(dense_tip, try local.storage_db_derived_apply_state.loadAppliedSequence(a, source.core.store, "profiles"));
+    {
+        var txn = try source.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try local.storage_db_artifact_publication.stageAuthority(&txn, .{
+            .mode = .activate,
+            .namespace = local.storage_db_online_source_contract.namespaceBytes(source.core.identity_namespace),
+            .authority_epoch = 1,
+            .catalog_digest = @splat(2),
+            .producer_name = "",
+            .producer_generation = 0,
+            .sources = &.{},
+            .mutations = &.{},
+            .publication_digest = @splat(0),
+        });
+        try txn.commit();
+    }
     try local.storage_db_derived_apply_state.saveAppliedSequence(source.core.store, "dense", 0);
     try std.testing.expectEqual(@as(u64, 0), try local.storage_db_derived_apply_state.loadAppliedSequence(a, source.core.store, "dense"));
     var capture = try adapter.captureSnapshot(&source, 22, position);
@@ -1530,12 +1550,19 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
             const dense = voter.core.index_manager.denseIndex("dense").?.index;
             try std.testing.expectEqual(dense_tip, dense.experimentalPostingDurableAppliedSequence() orelse return error.MissingPostingCheckpoint);
             try std.testing.expectEqual(@as(u64, count), dense.stats().active_count);
-            const index = voter.core.index_manager.denseIndex("profiles").?.index;
+            const profiles = voter.core.index_manager.denseIndex("profiles").?;
+            const index = profiles.index;
             const graph = index.leann.?;
             try std.testing.expectEqual(replicated, graph.isReplicated());
             try std.testing.expectEqual(@as(u64, count), try graph.replaySourceCount());
             try std.testing.expectEqual(@as(u64, count), graph.liveCount());
             try std.testing.expect(!graph.waitingForBindings());
+            // Direct graph search below would also work without a seal.
+            // Check actual statement admission before fault injection.
+            if (!replicated or restart == 0) {
+                var pin = (try voter.core.index_manager.captureNamespaceDenseNow(profiles, dense_tip)) orelse return error.MissingRestoredLeannSeal;
+                defer pin.deinit();
+            }
             if (replicated) {
                 try std.testing.expectEqual(original.appliedRaftIndex(), graph.appliedRaftIndex());
                 try std.testing.expect(graph.graphCovers(graph.coverageTarget().?));
@@ -1559,6 +1586,7 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
                 try std.testing.expectEqual(@as(u64, count), graph.liveCount());
                 try std.testing.expectEqual(@as(u64, 0), try graph.replaySourceCount());
                 try std.testing.expect(graph.waitingForBindings());
+                try std.testing.expect(try voter.core.index_manager.captureNamespaceDenseNow(profiles, dense_tip) == null);
                 try std.testing.expect(try voter.denseArtifactRebuildMaintenanceNeeded(a));
                 try std.testing.expect(try voter.runDenseArtifactRebuildMaintenanceWithProgress(a, null, null));
                 try std.testing.expect(!try voter.denseArtifactRebuildMaintenanceNeeded(a));
