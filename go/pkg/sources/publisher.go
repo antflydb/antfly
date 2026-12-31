@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -103,17 +104,19 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		client = *p.Client
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	response, err := sendPublication(&client, request, path)
+	operation := tableOperation(path)
+	response, err := sendPublication(&client, request, operation)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
-	// Reject partial query results before losing the transport status.
-	query := method == http.MethodPost && strings.HasSuffix(path, "/query")
-	if response.StatusCode < 200 || response.StatusCode >= 300 || (query && response.StatusCode != http.StatusOK) {
+	// Only a complete response can supply results or prove index readiness.
+	query := method == http.MethodPost && operation == "query"
+	searchRead := query || method == http.MethodGet && strings.HasPrefix(operation, "indexes/")
+	if response.StatusCode < 200 || response.StatusCode >= 300 || (searchRead && response.StatusCode != http.StatusOK) {
 		failure := &PublishHTTPError{Status: response.StatusCode}
-		if (query || scope != nil) && (failure.Status == http.StatusTooManyRequests || failure.Status == http.StatusServiceUnavailable) {
-			failure.RetryAt = httpRetryAt(response.Header.Values("Retry-After"), time.Now())
+		if searchRead && transientReadStatus(failure.Status) {
+			failure.RetryAt = httpRetryDeadline(response.Header.Values("Retry-After"), time.Now())
 			// A negative retry decision takes precedence over a generic
 			// proxy cooldown. Do not retain the error body or its message.
 			var fields struct {
@@ -170,16 +173,40 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 	return data, nil
 }
 
-// A delay is advice for an independent request. Do not shorten a provider embargo.
+// User-facing hints and provider scheduling are limited to one day.
 func httpRetryAt(values []string, now time.Time) time.Time {
+	at := httpRetryDeadline(values, now)
+	if at.Sub(now) > 24*time.Hour {
+		return time.Time{}
+	}
+	return at
+}
+
+// Admission needs the full embargo. Discarding a large delay here would
+// allow a compatibility read to replay immediately.
+func httpRetryDeadline(values []string, now time.Time) time.Time {
 	if len(values) != 1 {
 		return time.Time{}
 	}
 	value := strings.Trim(values[0], " \t")
-	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil && seconds > 0 && seconds <= 86400 {
-		return now.Add(time.Duration(seconds) * time.Second)
+	if value == "" {
+		return time.Time{}
 	}
-	if at, err := http.ParseTime(value); err == nil && at.After(now) && at.Sub(now) <= 24*time.Hour {
+	if value[0] >= '0' && value[0] <= '9' {
+		for i := range len(value) {
+			if value[i] < '0' || value[i] > '9' {
+				return time.Time{}
+			}
+		}
+		// ParseUint saturates on overflow. Avoid wrapping the duration.
+		seconds, _ := strconv.ParseUint(value, 10, 64)
+		if seconds == 0 {
+			return time.Time{}
+		}
+		const maxSeconds = uint64(math.MaxInt64 / time.Second)
+		return now.Add(time.Duration(min(seconds, maxSeconds)) * time.Second)
+	}
+	if at, err := http.ParseTime(value); err == nil && at.After(now) {
 		return at
 	}
 	return time.Time{}
@@ -199,10 +226,8 @@ func (*candidateBudgetError) AntflyCandidateBudgetExceeded() bool { return true 
 // A new shard may still be electing its first owner. Only the public batch
 // precommit response proves the server admitted no mutation. Never replay a
 // transport failure, a generic 503, or an unknown transaction decision.
-func sendPublication(client *http.Client, request *http.Request, path string) (*http.Response, error) {
-	table, batch := strings.CutPrefix(path, "/tables/")
-	table, suffix := strings.CutSuffix(table, "/batch")
-	if !batch || !suffix || table == "" || strings.Contains(table, "/") || request.Method != http.MethodPost || request.GetBody == nil {
+func sendPublication(client *http.Client, request *http.Request, operation string) (*http.Response, error) {
+	if operation != "batch" || request.Method != http.MethodPost || request.GetBody == nil {
 		return client.Do(request)
 	}
 	ctx := request.Context()
@@ -303,6 +328,21 @@ func (e *PublishHTTPError) Error() string {
 	return fmt.Sprintf("Antfly publication returned HTTP %d", e.Status)
 }
 func tablePath(table string) string { return "/tables/" + url.PathEscape(table) }
+
+// Match the operation below the escaped table name. A table or index
+// named "query" must never select the read policy for a write.
+func tableOperation(path string) string {
+	rest, ok := strings.CutPrefix(path, "/tables/")
+	if !ok {
+		return ""
+	}
+	table, op, _ := strings.Cut(rest, "/")
+	if table == "" {
+		return ""
+	}
+	return op
+}
+
 func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
 	return p.EnsureProcessingTable(ctx, table, nil)
 }

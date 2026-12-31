@@ -87,6 +87,14 @@ func retrySourceRead(ctx context.Context, query json.RawMessage, read func(conte
 	}
 }
 
+func transientReadStatus(status int) bool {
+	switch status {
+	case 408, 425, 429, 500, 502, 503, 504:
+		return true
+	}
+	return false
+}
+
 func retryableSourceRead(err error) bool {
 	var permanent *permanentQueryError
 	if errors.As(err, &permanent) {
@@ -94,11 +102,7 @@ func retryableSourceRead(err error) bool {
 	}
 	var status *PublishHTTPError
 	if errors.As(err, &status) {
-		switch status.Status {
-		case 408, 425, 429, 500, 502, 503, 504:
-			return true
-		}
-		return false
+		return transientReadStatus(status.Status)
 	}
 	if errors.Is(err, context.Canceled) {
 		return false

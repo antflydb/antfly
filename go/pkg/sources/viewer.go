@@ -98,7 +98,7 @@ func (c *CollaborationConnector) DriveViewer(cfg CollaborationConfig) ViewerAuth
 						allowed[i] = true
 					case errors.Is(err, ErrInvalidInput), errors.As(err, &changed):
 					case IsRateLimited(err):
-						stop(&SearchFailure{Code: "throttled", RetryAfter: indexedCooldown(err, time.Now())})
+						stop(&SearchFailure{Code: "throttled", RetryAfter: indexedCooldown(err, 429, time.Now())})
 						return
 					case errors.As(err, &g) && (g.Status == 403 || g.Status == 404):
 					case errors.As(err, &m) && (m.Status == 403 || m.Status == 404):

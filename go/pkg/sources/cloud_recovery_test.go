@@ -176,6 +176,48 @@ func TestPublisherPublishedQueryNeverReplays(t *testing.T) {
 	}
 }
 
+func TestPublisherQueryNamedResourcesKeepWriteSemantics(t *testing.T) {
+	p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody}, nil
+	})}}
+	_, err := p.call(t.Context(), http.MethodPost, tablePath("query"), map[string]any{})
+	require.NoError(t, err)
+	require.NoError(t, p.CreateSearchIndex(t.Context(), "docs", "query", map[string]any{}))
+}
+
+func TestPublisherRequiresCompleteIndexObservation(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusPartialContent} {
+		calls := 0
+		p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: status, Body: sourceBrokenBody{}}, nil
+		})}}
+		raw, err := p.InspectSearchIndex(t.Context(), "docs", "text")
+		require.Empty(t, raw)
+		var failure *PublishHTTPError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, status, failure.Status)
+		require.Equal(t, 1, calls)
+	}
+}
+
+func TestPublisherCompatibilityReadRespectsLongEmbargo(t *testing.T) {
+	for _, delay := range []string{"86401", "4294967296", "184467440737095516160", time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat)} {
+		t.Run(delay, func(t *testing.T) {
+			calls := 0
+			p := &Publisher{Endpoint: "https://fixture.test", Client: &http.Client{Transport: collaborationTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": {delay}}, Body: http.NoBody}, nil
+			})}}
+			ctx := scopedSearchContext(t.Context(), Binding{ID: testSourceID}, false)
+			_, err := p.InspectSearchIndex(ctx, "docs", "text")
+			require.Error(t, err)
+			require.Equal(t, 1, calls)
+			require.Zero(t, indexedCooldown(err, indexedStatus(err), time.Now()))
+		})
+	}
+}
+
 func TestPublisherCompatibilityReadRetryPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string

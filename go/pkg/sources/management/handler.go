@@ -179,6 +179,43 @@ func RankedRequestID(ctx context.Context) (string, bool) {
 	return id, ok
 }
 
+func rankedRequestContext(ctx context.Context, header http.Header) context.Context {
+	const key = "X-Request-ID"
+	var id uuid.UUID
+	if values := header.Values(key); len(values) == 1 {
+		if parsed, err := uuid.Parse(values[0]); err == nil {
+			id = parsed
+		}
+	}
+	if id == uuid.Nil {
+		generated, err := uuid.NewRandom()
+		if err != nil {
+			header.Del(key)
+			return ctx
+		}
+		id = generated
+	}
+	value := id.String()
+	header.Set(key, value)
+	return context.WithValue(ctx, rankedRequestKey{}, value)
+}
+
+// Only a single matching transport failure can advise a new request.
+// Partial successes carry their own per-source hints in the body.
+func rankedRetryHeader(response RankedResponse, err error) string {
+	var failure *HTTPError
+	if len(response.Outcomes) != 1 || !errors.As(err, &failure) {
+		return ""
+	}
+	outcome := response.Outcomes[0]
+	if outcome.RetryAfter > 0 && outcome.RetryAfter <= 86400 &&
+		(failure.Status == http.StatusTooManyRequests && outcome.Status == "throttled" ||
+			failure.Status == http.StatusServiceUnavailable && outcome.Status == "unavailable") {
+		return strconv.Itoa(outcome.RetryAfter)
+	}
+	return ""
+}
+
 // Handler expects a base-relative path. The caller mounts and authenticates it.
 // Route validation and JSON/error semantics are shared by both hosting runtimes.
 func Handler(b Backend) http.Handler {
@@ -224,19 +261,13 @@ func Handler(b Backend) http.Handler {
 			} else {
 				var input RankedRequest
 				if err = Decode(w, r, &input); err == nil {
-					ctx := r.Context()
-					if id, parseErr := uuid.Parse(w.Header().Get("X-Request-ID")); parseErr == nil && id != uuid.Nil {
-						ctx = context.WithValue(ctx, rankedRequestKey{}, id.String())
-					} else if w.Header().Get("X-Request-ID") == "" {
-						if id, genErr := uuid.NewRandom(); genErr == nil {
-							w.Header().Set("X-Request-ID", id.String())
-							ctx = context.WithValue(ctx, rankedRequestKey{}, id.String())
-						}
-					}
+					ctx := rankedRequestContext(r.Context(), w.Header())
 					response, searchErr := backend.Federation().RankedSearch(ctx, input)
 					result, err = response, searchErr
-					if err != nil && len(response.Outcomes) == 1 && response.Outcomes[0].RetryAfter > 0 {
-						w.Header().Set("Retry-After", strconv.Itoa(response.Outcomes[0].RetryAfter))
+					if err != nil && len(input.Sources) == 1 {
+						if delay := rankedRetryHeader(response, err); delay != "" {
+							w.Header().Set("Retry-After", delay)
+						}
 					}
 				}
 			}

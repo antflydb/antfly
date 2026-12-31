@@ -263,7 +263,7 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 	}
 	for i, failure := range failures {
 		if failure != nil && out.Outcomes[i].Status == "ok" {
-			out.Outcomes[i] = management.RankedOutcome{SourceId: selected[i].Source.Id, Status: failure.Code, RetryAfter: failure.RetryAfter, ObservedAt: int(time.Now().Unix())}
+			out.Outcomes[i] = failure.outcome(selected[i].Source.Id)
 		}
 	}
 	if ctx.Err() != nil {
@@ -284,19 +284,7 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 		out.Truncated = out.Truncated || o.Truncated
 	}
 	if successful == 0 {
-		if len(out.Outcomes) == 1 {
-			switch out.Outcomes[0].Status {
-			case "needs_consent":
-				return out, management.Failure(403, "needs_consent")
-			case "unsupported":
-				return out, management.Failure(422, "unsupported")
-			case "throttled":
-				return out, management.Failure(429, "throttled")
-			case "access_changed":
-				return out, management.Failure(409, "access_changed")
-			}
-		}
-		return out, management.Failure(503, "all_sources_failed")
+		return failedRankedSearch(out.Outcomes)
 	}
 	hits := mergeRanks(pages)
 	out.Truncated = out.Truncated || len(hits) > r.Limit
@@ -305,6 +293,27 @@ func (f Federation) RankedSearch(ctx context.Context, r management.RankedRequest
 		return f.infer(ctx, r, selected, pages, out)
 	}
 	return out, nil
+}
+
+func (e *SearchFailure) outcome(id string) management.RankedOutcome {
+	return management.RankedOutcome{SourceId: id, Status: e.Code, RetryAfter: rankedRetryAfter(e), ObservedAt: int(time.Now().Unix())}
+}
+
+func failedRankedSearch(outcomes []management.RankedOutcome) (management.RankedResponse, error) {
+	out := management.RankedResponse{Outcomes: outcomes, Partial: true}
+	if len(outcomes) == 1 {
+		switch outcomes[0].Status {
+		case "needs_consent":
+			return out, management.Failure(403, "needs_consent")
+		case "unsupported":
+			return out, management.Failure(422, "unsupported")
+		case "throttled":
+			return out, management.Failure(429, "throttled")
+		case "access_changed":
+			return out, management.Failure(409, "access_changed")
+		}
+	}
+	return out, management.Failure(503, "all_sources_failed")
 }
 
 // Keep the same source fanout bound during retrieval and reauthorization.
@@ -382,11 +391,11 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	o.ObservedAt = int(time.Now().Unix())
 	if err != nil || ctx.Err() != nil {
 		var failure *SearchFailure
-		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			o.Status = "timeout"
 		} else if errors.As(err, &failure) {
 			switch failure.Code {
-			case "throttled", "needs_consent", "unsupported", "unavailable":
+			case "throttled", "needs_consent", "unsupported", "unavailable", "timeout":
 				o.Status = failure.Code
 				o.RetryAfter = rankedRetryAfter(failure)
 			}

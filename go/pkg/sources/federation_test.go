@@ -718,7 +718,7 @@ func TestRankedPublishedCooldown(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	defer slog.SetDefault(previous)
 	const serverID = "80728b24-4126-4499-b375-da6991c87bc3"
-	_, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
 	require.NoError(t, err)
 	until := time.Now().Add(time.Minute).Unix()
 	b := Binding{ID: testSourceID, Alias: "private-source", Table: "privatetable", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
@@ -730,6 +730,15 @@ func TestRankedPublishedCooldown(t *testing.T) {
 		calls.Add(1)
 		if r.Method != "POST" || r.Header.Get("X-Antfly-Source-ID") != testSourceID {
 			w.WriteHeader(400)
+			return
+		}
+		if status.Load() == http.StatusOK {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":      200,
+				"consistency": map[string]any{"mode": "published", "index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "read_revision": 3},
+				"freshness":   map[string]any{"target_revision": 4, "caught_up": false},
+				"hits":        map[string]any{"private": "malformed"},
+			})
 			return
 		}
 		w.Header().Set("Retry-After", "1")
@@ -769,6 +778,28 @@ func TestRankedPublishedCooldown(t *testing.T) {
 			want = "1"
 		}
 		require.Equal(t, want, w.Header().Get("Retry-After"))
+	}
+	// Failure to decode the hit page happens after proof validation.
+	status.Store(http.StatusOK)
+	for _, ids := range [][]string{{serverID}, {"private"}, {"00000000-0000-0000-0000-000000000000"}, {serverID, "private"}} {
+		logs.Reset()
+		w := httptest.NewRecorder()
+		for _, id := range ids {
+			w.Header().Add("X-Request-ID", id)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/search", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		management.Handler(backend).ServeHTTP(w, req)
+		require.Equal(t, 503, w.Code)
+		require.Len(t, w.Header().Values("X-Request-ID"), 1)
+		id := w.Header().Get("X-Request-ID")
+		require.Regexp(t, "^[0-9a-f-]{36}$", id)
+		require.NotEqual(t, "00000000-0000-0000-0000-000000000000", id)
+		var event map[string]any
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &event))
+		require.Equal(t, id, event["request_id"])
+		require.Equal(t, "ranked_response", event["phase"])
+		require.NotContains(t, logs.String(), "private")
 	}
 	// The same indexed error is an HTTP 429 for a single source and a
 	// per-source outcome when a live provider succeeds.
@@ -821,6 +852,7 @@ func TestRankedRetryAfterRequiresEligibleOutcome(t *testing.T) {
 		{"throttled", -1, 0},
 		{"needs_consent", 30, 0},
 		{"unsupported", 30, 0},
+		{"timeout", 30, 0},
 	} {
 		err := fmt.Errorf("provider: %w", &SearchFailure{Code: tc.code, RetryAfter: tc.delay})
 		target := fixtureTarget("live", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
@@ -864,6 +896,7 @@ func (c hostedCooldown) AntflyRetryability() (bool, bool) { return c.retryable, 
 
 func TestRankedHostedCooldown(t *testing.T) {
 	now := time.Now()
+	cooldown := func(err error) int { return indexedCooldown(err, indexedStatus(err), now) }
 	for _, tt := range []struct {
 		delay        time.Duration
 		retry, known bool
@@ -877,20 +910,20 @@ func TestRankedHostedCooldown(t *testing.T) {
 		{48 * time.Hour, true, true, 0},
 	} {
 		err := fmt.Errorf("upstream: %w", hostedCooldown{now.Add(tt.delay), tt.retry, tt.known})
-		require.Equal(t, tt.want, indexedCooldown(err, now))
+		require.Equal(t, tt.want, cooldown(err))
 	}
-	require.Zero(t, indexedCooldown(&PublishHTTPError{Status: 403, RetryAt: now.Add(time.Hour)}, now))
-	require.Zero(t, indexedCooldown(errors.New("Retry-After: 120"), now))
+	require.Zero(t, cooldown(&PublishHTTPError{Status: 403, RetryAt: now.Add(time.Hour)}))
+	require.Zero(t, cooldown(errors.New("Retry-After: 120")))
 	until := now.Add(time.Second)
 	for _, code := range []int{401, 403, 404} {
 		for _, err := range []error{&GoogleHTTPError{Status: code, RetryAt: until}, &ProviderHTTPError{Status: code, RetryAt: until}, hostedStatus{hostedCooldown{until, true, true}, code}} {
-			require.Zero(t, indexedCooldown(fmt.Errorf("upstream: %w", err), now))
+			require.Zero(t, cooldown(fmt.Errorf("upstream: %w", err)))
 		}
 	}
-	require.Equal(t, 1, indexedCooldown(hostedStatus{hostedCooldown{until, false, false}, 503}, now))
-	require.Equal(t, 1, indexedCooldown(&GoogleHTTPError{Status: 403, Reason: "rateLimitExceeded", RetryAt: until}, now))
+	require.Equal(t, 1, cooldown(hostedStatus{hostedCooldown{until, false, false}, 503}))
+	require.Equal(t, 1, cooldown(&GoogleHTTPError{Status: 403, Reason: "rateLimitExceeded", RetryAt: until}))
 	require.Equal(t, 429, indexedStatus(&PublishHTTPError{Status: 429}))
-	require.Zero(t, indexedCooldown(&PublishHTTPError{Status: 429}, now))
+	require.Zero(t, cooldown(&PublishHTTPError{Status: 429}))
 }
 
 func TestGrepafDistributedPublishedRead(t *testing.T) {
@@ -1046,12 +1079,15 @@ func TestRankedGrantRevokedDuringViewerRecheck(t *testing.T) {
 	for _, tc := range []struct {
 		name, task                       string
 		revokeAt, decisions, generations int32
+		viewerFailure                    *SearchFailure
 	}{
-		{"delivery", "", 2, 0, 0},
-		{"before_decision", "answer", 2, 0, 0},
-		{"before_generation", "answer", 3, 1, 0},
-		{"after_generation", "answer", 4, 1, 1},
-		{"unchanged", "answer", 0, 1, 1},
+		{"delivery", "", 2, 0, 0, nil},
+		{"before_decision", "answer", 2, 0, 0, nil},
+		{"before_generation", "answer", 3, 1, 0, nil},
+		{"after_generation", "answer", 4, 1, 1, nil},
+		{"unchanged", "answer", 0, 1, 1, nil},
+		{"throttled_after_decision", "answer", 3, 1, 0, &SearchFailure{Code: "throttled", RetryAfter: 30}},
+		{"unavailable_after_generation", "answer", 4, 1, 1, &SearchFailure{Code: "unavailable", RetryAfter: 60}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var revoked atomic.Bool
@@ -1089,6 +1125,9 @@ func TestRankedGrantRevokedDuringViewerRecheck(t *testing.T) {
 				// The file remains readable while the containing source loses
 				// its grant during a provider call. The first call admits the hit.
 				if checks.Add(1) == tc.revokeAt {
+					if tc.viewerFailure != nil {
+						return nil, tc.viewerFailure
+					}
 					revoked.Store(true)
 				}
 				return []bool{true}, nil
@@ -1103,6 +1142,9 @@ func TestRankedGrantRevokedDuringViewerRecheck(t *testing.T) {
 					return []SearchTarget{ViewerIndexedTarget(rec, client, "grant", viewer)}, nil
 				},
 			}
+			if tc.viewerFailure != nil {
+				f.RequiredSource = ""
+			}
 			catalog, err := f.RankedCatalog(t.Context(), 10, "")
 			require.NoError(t, err)
 			out, err := f.RankedSearch(t.Context(), management.RankedRequest{Revision: catalog.Revision, Sources: []string{testSourceID}, Text: "private", Task: tc.task})
@@ -1115,15 +1157,27 @@ func TestRankedGrantRevokedDuringViewerRecheck(t *testing.T) {
 				require.Len(t, out.Hits, 1)
 				return
 			}
-			require.True(t, revoked.Load())
 			require.Equal(t, tc.revokeAt, checks.Load())
+			require.Empty(t, out.Hits)
+			require.Empty(t, out.Answer)
+			if tc.viewerFailure != nil {
+				if tc.viewerFailure.Code == "throttled" {
+					require.Equal(t, management.Failure(429, "throttled"), err)
+				} else {
+					require.Equal(t, management.Failure(503, "all_sources_failed"), err)
+				}
+				require.Len(t, out.Outcomes, 1)
+				require.Equal(t, tc.viewerFailure.Code, out.Outcomes[0].Status)
+				require.Equal(t, tc.viewerFailure.RetryAfter, out.Outcomes[0].RetryAfter)
+				require.Empty(t, out.Outcomes[0].Freshness)
+				return
+			}
+			require.True(t, revoked.Load())
 			if tc.revokeAt == 2 {
 				require.Equal(t, management.Failure(403, "required_source_failed"), err)
 			} else {
 				require.Equal(t, management.Failure(409, "access_changed"), err)
 			}
-			require.Empty(t, out.Hits)
-			require.Empty(t, out.Answer)
 			require.Empty(t, out.Outcomes)
 		})
 	}
