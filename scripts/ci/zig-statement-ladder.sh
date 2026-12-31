@@ -156,6 +156,10 @@ if [[ "$stage" == release ]]; then
         "native backup origin releases the encoded protected manifest before restore"
         "native backup origin releases a repair name if growing the repair list fails"
         "restore materialization streams a pinned manifest and preserves the last verified copy on interruption"
+        "db native snapshot LEANN restore rejects source movement before sealing the receiver cut"
+        "AFB2 native digest inventory accepts repeated entries and rejects conflicting generations"
+        "restore owner verified decoder stages vectors from a pinned logical archive as ciphertext"
+        "restore owner verified decoder resumes an in-flight legacy logical archive with external vectors"
         "storage.hot_standby unmarked writer suffix survives ambiguous recovery without progress repair"
         "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt"
         "relational index publication hybrid proof policy follows the accepted delivery through completion"
@@ -310,6 +314,7 @@ if [[ "$stage" == release ]]; then
         "db sparse vector index routes knn search with durable lsm primary backend"
         "sparse incarnation pinned search retains postings and ordinal bounds across update and delete"
         "sparse incarnation pinned search reports failed posting and identity reads"
+        "LEANN statement reader advances one owned record key across pages and rejects misplaced records"
         "LEANN statement reader keeps its primary across delete and releases the last file pin"
         "storage.db snapshot admission retries a selected extraction field during a projection upgrade"
         "statement repair LEANN record commits its position without publishing a document revision"
@@ -1098,6 +1103,7 @@ require_tests_passed "$reports/component.log" \
     "QuePaxa two mounted groups recover a decision after coordinator replacement" \
     "QuePaxa shard work transfers between voters after a durable statement drain" \
     "QuePaxa inherited statement replay requires the verified successor log and ends before mount" \
+    "QuePaxa inherited statement replay binds a replaced voter ordinal to its certified installation" \
     "QuePaxa successor work reasserts only the unsealed close at its exact parent cut" \
     "statement proof decoder cannot be inferred from an activated storage marker" \
     "docstore statement timeline native mount verifies the donor and moves sealed receipts across pages" \

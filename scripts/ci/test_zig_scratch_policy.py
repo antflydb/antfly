@@ -11688,7 +11688,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     # Includes hierarchy, vector routing, graph anchor grants
                     # and role or grant loss at the group handoff, plus the
                     # graph fusion and page projection request fixtures.
-                    ("table_reads.zig", "consumerTests"): 42,
+                    # Includes the pre-admission readiness fallback and its
+                    # terminal denial case on a single request.
+                    ("table_reads.zig", "consumerTests"): 43,
                     ("internal_group_operations.zig", "consumerTests"): 1,
                     ("table_reads.zig", "implementationTests"): 25,
                     ("table_reads.zig", "checkFoldOwnership"): 1,
