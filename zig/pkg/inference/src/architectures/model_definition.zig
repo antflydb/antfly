@@ -941,12 +941,21 @@ pub fn overlayGptStructuralConfig(target: *gpt_mod.Config, source: gpt_mod.Confi
     if (source.final_logit_softcapping != 0.0) target.final_logit_softcapping = source.final_logit_softcapping;
 }
 
+/// GGUF dimensions without trailing unit dimensions: llama.cpp 1.2's
+/// gguf-py writes a `[2048, 151936]` table as `[2048, 151936, 1, 1]`.
+fn logicalDims(dimensions: []const u64) []const u64 {
+    var len = dimensions.len;
+    while (len > 2 and dimensions[len - 1] == 1) len -= 1;
+    return dimensions[0..len];
+}
+
 pub fn refineGptConfigFromGgufTensorInfo(config: *gpt_mod.Config, file: *const gguf_mod.format.File) void {
     refineGemma4AttentionKEqualVFromGgufTensors(config, file);
     if (findGgufTensor(file, "token_embd.weight")) |tensor| {
-        if (tensor.dimensions.len >= 2) {
-            config.vocab_size = @intCast(tensor.dimensions[tensor.dimensions.len - 1]);
-            config.hidden_size = @intCast(tensor.dimensions[tensor.dimensions.len - 2]);
+        const dims = logicalDims(tensor.dimensions);
+        if (dims.len >= 2) {
+            config.vocab_size = @intCast(dims[dims.len - 1]);
+            config.hidden_size = @intCast(dims[dims.len - 2]);
         }
         // No separate output.weight → lm_head reuses embedding weights.
         if (findGgufTensor(file, "output.weight") == null) {
@@ -955,9 +964,10 @@ pub fn refineGptConfigFromGgufTensorInfo(config: *gpt_mod.Config, file: *const g
         return;
     }
     if (findGgufTensor(file, "tok_embeddings.weight")) |tensor| {
-        if (tensor.dimensions.len >= 2) {
-            config.vocab_size = @intCast(tensor.dimensions[tensor.dimensions.len - 1]);
-            config.hidden_size = @intCast(tensor.dimensions[tensor.dimensions.len - 2]);
+        const dims = logicalDims(tensor.dimensions);
+        if (dims.len >= 2) {
+            config.vocab_size = @intCast(dims[dims.len - 1]);
+            config.hidden_size = @intCast(dims[dims.len - 2]);
         }
         if (findGgufTensor(file, "output.weight") == null) {
             config.weight_tying = true;
@@ -965,9 +975,10 @@ pub fn refineGptConfigFromGgufTensorInfo(config: *gpt_mod.Config, file: *const g
         return;
     }
     if (findGgufTensor(file, "output.weight")) |tensor| {
-        if (tensor.dimensions.len >= 2) {
-            config.vocab_size = @intCast(tensor.dimensions[tensor.dimensions.len - 1]);
-            config.hidden_size = @intCast(tensor.dimensions[tensor.dimensions.len - 2]);
+        const dims = logicalDims(tensor.dimensions);
+        if (dims.len >= 2) {
+            config.vocab_size = @intCast(dims[dims.len - 1]);
+            config.hidden_size = @intCast(dims[dims.len - 2]);
         }
     }
 }
@@ -991,6 +1002,24 @@ fn findGgufTensor(file: *const gguf_mod.format.File, name: []const u8) ?*const g
         if (std.mem.eql(u8, tensor.name, name)) return tensor;
     }
     return null;
+}
+
+test "GPT GGUF config refinement ignores trailing unit dimensions of the embedding table" {
+    var dims = [_]u64{ 2048, 151936, 1, 1 };
+    var tensors = [_]gguf_mod.format.TensorInfo{
+        .{ .name = "token_embd.weight", .dimensions = &dims, .tensor_type = .{ .known = .Q8_0 }, .offset = 0, .data_offset = 0 },
+    };
+    const file = gguf_mod.format.File{
+        .header = .{ .version = 3, .tensor_count = tensors.len, .metadata_count = 0 },
+        .metadata = &.{},
+        .tensors = &tensors,
+        .alignment = 32,
+        .data_region_offset = 64,
+    };
+    var config = gpt_mod.Config{ .family = .qwen3_vl };
+    refineGptConfigFromGgufTensorInfo(&config, &file);
+    try std.testing.expectEqual(@as(u32, 151936), config.vocab_size);
+    try std.testing.expectEqual(@as(u32, 2048), config.hidden_size);
 }
 
 test "gemma4 gguf explicit shared-tail k weights do not disable shared kv" {
