@@ -24,6 +24,22 @@ Python suite. The CLI also verified a frozen v0.3.12 root signature for
 status only and rejected enrollment, altered signatures and changed
 identities before contacting the loopback metadata service.
 
+### Local recovery checks after #2300
+
+The same `330ff341ff1e` CLI passed both Raft migrations in 499.52
+seconds and all four controller takeover cases in 186.86 seconds. Each
+case verified its own remount on encrypted APFS (arm64, Darwin 27.0.0).
+The migration check accounts for data left by a canceled restore by
+matching the original assignment, storage owner and cold inventory.
+For takeover, the data voters pause at the first verified dispatch
+after the controller claims the request.
+
+Raft and QuePaxa each passed the live 65-group statement paging
+case in a combined 152.02 seconds. This exercises a page boundary.
+The separate 4,096-range tests below measure proof size and recovery.
+The earlier CLI predates the changes to staged WAL publication and
+graph authorization on this branch.
+
 ### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
@@ -48,14 +64,17 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-130 engine regressions. They include separate 4,096-range proof recovery
+162 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
 publication, owner rediscovery, voter fallback, cancellation evidence,
 common public filters across aggregates, interrupted QuePaxa learner
 transfers, graph filters with row grants and active table replacement
-fences. The scale fixture bounds preparation validation to 256 KiB of
+fences. The gates also cover voter journal and checkpoint publication,
+rewrap cleanup, graph denials at cutover, canceled point reads and
+native restore evidence across cold reopen.
+The scale fixture bounds preparation validation to 256 KiB of
 scratch at 4,096 ranges. This limit applies to checking for duplicate
 groups and storage domains. The encoded commands, proof pages and retained
 signatures have separate budgets.

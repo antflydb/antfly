@@ -78,7 +78,9 @@ with the old primary offline and checks the original acknowledgement,
 promotion fence, rows and index. The subsequent archive inventory still
 includes both roles.
 
-The report must include six verified cases and six verified remounts.
+The migration report must include six verified cases and six verified
+remounts. The controller takeover report independently requires four
+verified remounts, one for each voter backend and storage model.
 A mounted volume alone cannot establish recovery. The [release check](../scripts/recovery/encryption_release.py)
 also requires migration, controller takeover and standby checks to use
 the same filesystem profile, kernel and architecture.
