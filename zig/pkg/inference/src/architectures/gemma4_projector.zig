@@ -2787,13 +2787,6 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     } else countTrue(subsampled.valid_mask);
     if (valid_count == 0) return error.EmptyEmbeddingInput;
 
-    const projector_scope: ?ProjectorAudioParameters.Cuda.ProjectorAudioScope = if (comptime @import("build_options").enable_cuda)
-        if (!planned_audio and cb.kind() == .cuda and store.gguf != null and store.owner != null and !cohort) ProjectorAudioParameters.Cuda.beginProjectorAudio(cb) else null
-    else
-        null;
-    defer if (comptime @import("build_options").enable_cuda) {
-        if (projector_scope) |scope| scope.close();
-    };
     var layer_inputs = try AudioLayerInputs.initCached(cb, allocator, store, cfg, subsampled.valid_mask, subsampled.segments);
     defer layer_inputs.deinit(cb);
 
@@ -2861,8 +2854,6 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     } else null;
     const planned = if (planned_audio)
         null
-    else if (projector_scope != null)
-        try tryProjectorAudioExecution(cb, allocator, store, cfg, hidden, &layer_inputs, features.frames)
     else if (cb.kind() == .metal and cohort) null else try tryAudioExecutionRange(cb, allocator, store, cfg, hidden, &layer_inputs, 0, cfg.block_count, defer_audio_arena, admitted_recipe);
     if (planned) |next| {
         cb.free(hidden);
@@ -5780,10 +5771,6 @@ const AudioLayerInputs = struct {
         if (store == null and per_dim_scales.len != cfg.block_count) return error.InvalidTensorShape;
         const projector_identity = if (store) |weights| identity: {
             if (comptime @import("build_options").enable_cuda) {
-                if (weights.gguf != null and weights.owner != null and cb.isDirect(.cuda) and ProjectorAudioParameters.Cuda.projectorAudioPolicy(cb) != null) {
-                    const compute: *ProjectorAudioParameters.Cuda = @ptrCast(@alignCast(cb.ptr));
-                    if (compute.projector_audio_prepared) break :identity weights.owner.?.cache_identity;
-                }
                 // A store whose projector weights are CUDA model constants
                 // keeps these tables beside them, so a request does not
                 // compute and upload them again (a planned forward replays
@@ -6132,7 +6119,6 @@ const GroupedAudioDeclaration = struct {
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     query: *const fn (*anyopaque, grouped_audio_block.Physical) anyerror!?usize,
-    projector: ?*ProjectorAudioParameters = null,
     recipe: AudioCacheRecipe,
     segments: []const usize,
     rows: usize,
@@ -6184,17 +6170,10 @@ const GroupedAudioDeclaration = struct {
         } }));
     }
 
-    fn projectionScratch(self: *GroupedAudioDeclaration, logical: []const u8, geometry: AudioProjectionGeometry, column_major: bool, activation_mirror: bool) !usize {
+    fn projectionScratch(self: *GroupedAudioDeclaration, logical: []const u8, geometry: AudioProjectionGeometry, column_major: bool) !usize {
         var name_buffer: [128]u8 = undefined;
         const logical_weight = try fmt(&name_buffer, "{s}.weight", .{logical});
         var resolved: [256]u8 = undefined;
-        if (comptime @import("build_options").enable_cuda) {
-            if (self.projector) |projector| {
-                const borrowed = (try projector.existing(logical_weight)) orelse try projectorLinearWeightCt(self.cb, self.allocator, projector.store, logical_weight, geometry.width, geometry.columns);
-                const weight = try projector.bind(logical_weight, borrowed);
-                return (try projector.compute.projectorAudioLinearScratch(weight, self.rows, geometry.width, geometry.columns, activation_mirror)) orelse error.UnsupportedGroupedAudioWorkspace;
-            }
-        }
         const name = try hf_weights.resolve(&resolved, logical_weight);
         return self.scratch(.{ .linear = .{ .name = name, .rows = self.rows, .width = geometry.width, .columns = geometry.columns, .source_bf16 = self.recipe.source_bf16, .column_major = column_major } });
     }
@@ -6204,7 +6183,7 @@ const GroupedAudioDeclaration = struct {
         const logical = try groupedProjectionName(&buffer, self.layer, kind, second);
         if (try loadResidentScalarClampSpec(self.cb, logical) == .unsupported) return error.UnsupportedGroupedAudioWorkspace;
         const geometry = groupedProjectionGeometry(self.recipe.hidden, self.recipe.intermediate, kind);
-        return self.allocate(geometry.columns, try self.projectionScratch(logical, geometry, kind == .convolution_out, false));
+        return self.allocate(geometry.columns, try self.projectionScratch(logical, geometry, kind == .convolution_out));
     }
 
     pub fn unary(self: *GroupedAudioDeclaration, kind: grouped_audio_block.Unary, input: Value) !Value {
@@ -6294,14 +6273,9 @@ const F32AudioDeclaration = struct {
     fn normalizeStage(self: *F32AudioDeclaration, kind: grouped_audio_block.Norm, second: bool) !Value {
         var logical: [128]u8 = undefined;
         var resolved: [256]u8 = undefined;
-        const norm_name = try groupedNormName(&logical, self.plan.layer, audioNormWeightKind(kind, self.plan.projector != null), second);
+        const norm_name = try groupedNormName(&logical, self.plan.layer, kind, second);
         const width = self.plan.recipe.hidden;
-        const bytes = if (self.plan.projector) |projector| physical: {
-            if (comptime !@import("build_options").enable_cuda) unreachable;
-            const borrowed = (try projector.existing(norm_name)) orelse try projectorVectorWeightCt(self.plan.cb, self.plan.allocator, projector.store, norm_name, width);
-            const weight = try projector.bind(norm_name, borrowed);
-            break :physical (try projector.compute.projectorAudioNormMirror(weight, width)) orelse return error.UnsupportedGroupedAudioWorkspace;
-        } else try self.plan.scratch(.{ .f32_norm = .{ .name = try hf_weights.resolve(&resolved, norm_name), .rows = self.plan.rows, .width = width } });
+        const bytes = try self.plan.scratch(.{ .f32_norm = .{ .name = try hf_weights.resolve(&resolved, norm_name), .rows = self.plan.rows, .width = width } });
         var result = try self.make(width);
         if (bytes != 0) result.mirror = try self.plan.addSlot(.{ .allocate = bytes });
         return result;
@@ -6310,7 +6284,6 @@ const F32AudioDeclaration = struct {
     fn bounds(self: *F32AudioDeclaration, kind: grouped_audio_block.Projection, second: bool) !ClampSpec {
         var logical: [128]u8 = undefined;
         const prefix = try groupedProjectionName(&logical, self.plan.layer, kind, second);
-        if (self.plan.projector) |projector| return (try projector.store.owner.?.clampSpec(prefix)) orelse error.UnsupportedGroupedAudioWorkspace;
         return switch (try loadResidentScalarClampSpec(self.plan.cb, prefix)) {
             .spec => |spec| spec,
             .unsupported => error.UnsupportedGroupedAudioWorkspace,
@@ -6323,21 +6296,7 @@ const F32AudioDeclaration = struct {
         const geometry = groupedProjectionGeometry(recipe.hidden, recipe.intermediate, kind);
         var logical: [128]u8 = undefined;
         const prefix = try groupedProjectionName(&logical, self.plan.layer, kind, second);
-        const scratch_bytes = try self.plan.projectionScratch(prefix, geometry, false, input.mirror != null and !spec.clipsInput());
-        if (kind == .ffn_up and self.plan.projector != null) {
-            // GGUF applies SiLU after the clipped projection has returned.
-            const up = up: {
-                const clipped = if (spec.clipsInput()) try self.make(input.width) else null;
-                defer if (clipped) |value| self.release(value);
-                const projected = try self.plan.allocate(geometry.columns, scratch_bytes);
-                if (!spec.clipsOutput()) break :up projected;
-                const bounded = try self.make(projected.width);
-                self.release(projected);
-                break :up bounded;
-            };
-            defer self.release(up);
-            return self.make(up.width);
-        }
+        const scratch_bytes = try self.plan.projectionScratch(prefix, geometry, false);
         const clipped_input = if (spec.clipsInput()) try self.make(input.width) else null;
         defer if (clipped_input) |value| self.release(value);
         const projected = try self.plan.allocate(geometry.columns, scratch_bytes);
@@ -6554,145 +6513,6 @@ fn runAudioLayers(cb: *const ComputeBackend, a: std.mem.Allocator, store: *Proje
     }
     return state;
 }
-/// Weight handles in ProjectorWeights normally expire with the request. Before
-/// recording the full tower, replace each transient handle with its model-owned
-/// snapshot, or keep the original alias when its allocation is already retained.
-const ProjectorAudioParameters = struct {
-    const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-    store: *ProjectorWeights,
-    compute: *Cuda,
-    signature: std.hash.Wyhash,
-    policy: u64,
-
-    fn snapshotKey(self: *const ProjectorAudioParameters, buffer: []u8, name: []const u8) ![]const u8 {
-        return std.fmt.bufPrint(buffer, "projector.weight.{d}:audio:{x}:{s}", .{ self.store.owner.?.cache_identity, self.policy, name });
-    }
-
-    fn existing(self: *ProjectorAudioParameters, name: []const u8) !?CT {
-        if (self.store.entries.get(name)) |value| return value;
-        var key_storage: [256]u8 = undefined;
-        const key = try self.snapshotKey(&key_storage, name);
-        const value = (try self.store.cb.modelConstant(key, null)) orelse return null;
-        errdefer self.store.cb.free(value);
-        const owned_name = try self.store.allocator.dupe(u8, name);
-        errdefer self.store.allocator.free(owned_name);
-        try self.store.entries.putNoClobber(self.store.allocator, owned_name, value);
-        return value;
-    }
-
-    fn bind(self: *ProjectorAudioParameters, name: []const u8, borrowed: CT) !CT {
-        if (!Cuda.projectorAudioSnapshotSupported(borrowed)) return error.UnsupportedGroupedAudioWorkspace;
-        var value = borrowed;
-        if (self.compute.projectorAudioParameter(value) == null) {
-            var key_storage: [256]u8 = undefined;
-            const key = try self.snapshotKey(&key_storage, name);
-            const retained = (try self.store.cb.modelConstant(key, null)) orelse
-                (try self.store.cb.modelConstant(key, borrowed)) orelse return error.UnsupportedGroupedAudioWorkspace;
-            errdefer self.store.cb.free(retained);
-            if (self.compute.projectorAudioParameter(retained) == null) return error.UnsupportedGroupedAudioWorkspace;
-            const slot = self.store.entries.getPtr(name) orelse return error.InvalidTensorShape;
-            std.debug.assert(slot.* == borrowed);
-            slot.* = retained;
-            self.store.cb.free(borrowed);
-            value = retained;
-        }
-        std.hash.autoHash(&self.signature, self.compute.projectorAudioParameter(value).?);
-        return value;
-    }
-};
-
-fn tryProjectorAudioExecution(cb: *const ComputeBackend, a: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, inputs: *AudioLayerInputs, frames: usize) !?CT {
-    if (comptime !@import("build_options").enable_cuda) return null;
-    const Cuda = ProjectorAudioParameters.Cuda;
-    const policy = Cuda.projectorAudioPolicy(cb) orelse return null;
-    const owner = store.owner orelse return null;
-    if (owner.cache_identity == 0 or cfg.direct_unified or cfg.source_scalar_storage != .full_f32 or
-        cfg.block_count != 12 or cfg.audio_hidden != 1024 or cfg.intermediate_size != 4096 or cfg.head_count != 8 or
-        (cfg.text_hidden != 1536 and cfg.text_hidden != 2560) or cfg.attention_context_right != 0 or inputs.segments.len != 0 or
-        inputs.scales.len != cfg.block_count or !std.meta.eql(audioHostOps(), AudioHostOps{}) or
-        platform.env.getenv("ANTFLY_GEMMA4_AUDIO_CAPTURE_STAGES") != null or platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") != null or
-        cb.vtable.clippedLinear != null or cb.vtable.clampSilu != null or !cb.supportsAudioExecution()) return null;
-    var recipe = audioCacheConfig(cfg);
-    recipe.frames[0] = frames;
-    recipe.count = 1;
-    recipe.graph_allowed = true;
-    recipe.host_ops_empty = true;
-    if (try recipe.rows() != inputs.valid_mask.len) return null;
-
-    var parameters = ProjectorAudioParameters{ .store = store, .compute = @ptrCast(@alignCast(cb.ptr)), .policy = policy, .signature = std.hash.Wyhash.init(policy) };
-    std.hash.autoHash(&parameters.signature, owner.cache_identity);
-    std.hash.autoHash(&parameters.signature, cfg.output_hidden);
-    var model = parameters.signature;
-    std.hash.autoHash(&model, .{ recipe.key(&.{}, 0, cfg.block_count), inputs.valid_mask.len });
-    recipe.projector_model = model.final();
-    var values: [2 + audio_schedule.ExecutionInputs.scale_count]CT = undefined;
-    values[0] = hidden;
-    values[1] = inputs.valid_ct;
-    @memcpy(values[2..], inputs.scales);
-    if (try parameters.compute.projectorAudioReplay(recipe, &values)) |hit| {
-        const Replay = struct {
-            fn noCallback(_: *anyopaque, _: []const CT) !CT {
-                return error.AudioPlanChanged;
-            }
-        };
-        var fast = recipe;
-        fast.replay_only = true;
-        fast.projector_signature = hit.signature;
-        fast.workspace = .{ .fingerprint = hit.fingerprint, .events = &.{}, .published_slot = 0 };
-        if (try cb.audioExecutionWithArenaFunding(fast.key(&.{}, 0, cfg.block_count), &values, store, Replay.noCallback, false, .{ .recipe = &fast, .segments = &.{}, .rows = inputs.valid_mask.len })) |output| return output;
-    }
-    var relatives: [audio_schedule.ExecutionInputs.scale_count]CT = undefined;
-    var count: usize = 0;
-    defer for (relatives[0..count]) |value| cb.free(value);
-    for (0..cfg.block_count) |layer| {
-        try cb.checkExecutionControl();
-        var buffer: [128]u8 = undefined;
-        const name = try AudioCacheRecipe.depthwiseWeightName(&buffer, layer);
-        const depthwise = (try parameters.existing(name)) orelse try depthwiseConvWeightCt(cb, a, store, name, cfg.conv_kernel_size, cfg.audio_hidden);
-        _ = parameters.bind(name, depthwise) catch |err| switch (err) {
-            error.UnsupportedGroupedAudioWorkspace => return null,
-            else => return err,
-        };
-        var key_storage: [256]u8 = undefined;
-        const key = try std.fmt.bufPrint(&key_storage, "projector.weight.{d}:audio-relative:{x}:{d}:{d}", .{ owner.cache_identity, policy, cfg.attention_context_left, layer });
-        relatives[count] = (try cb.modelConstant(key, null)) orelse prepare: {
-            const source = (try audioRelativeKey(cb, a, store, cfg, inputs.rel_in, layer, false)).?;
-            defer cb.free(source);
-            break :prepare (try cb.modelConstant(key, source)) orelse return null;
-        };
-        count += 1;
-        std.hash.autoHash(&parameters.signature, parameters.compute.projectorAudioParameter(relatives[layer]) orelse return null);
-    }
-    var declaration = GroupedAudioDeclaration{ .cb = cb, .allocator = a, .query = cb.vtable.regions.audio_execution.workspaceBytes orelse return null, .recipe = recipe, .rows = inputs.valid_mask.len, .segments = &.{}, .projector = &parameters };
-    const workspace = declaration.compileLayers() catch |err| switch (err) {
-        error.UnsupportedGroupedAudioWorkspace => return null,
-        else => return err,
-    };
-    defer a.free(workspace.events);
-    recipe.workspace = workspace;
-    recipe.projector_signature = parameters.signature.final();
-    if (recipe.projector_signature == 0) return null;
-    const Run = struct {
-        cb: *const ComputeBackend,
-        a: std.mem.Allocator,
-        store: *ProjectorWeights,
-        cfg: AudioConfig,
-        layer_inputs: AudioLayerInputs,
-        fn call(raw: *anyopaque, bindings: []const CT) !CT {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            var actual = self.layer_inputs;
-            actual.valid_ct = bindings[1];
-            var scales: [audio_schedule.ExecutionInputs.scale_count]CT = undefined;
-            @memcpy(&scales, bindings[2..]);
-            actual.scales = &scales;
-            return runAudioLayers(self.cb, self.a, self.store, self.cfg, bindings[0], &actual, 0, self.cfg.block_count);
-        }
-    };
-    var run = Run{ .cb = cb, .a = a, .store = store, .cfg = cfg, .layer_inputs = inputs.* };
-    run.layer_inputs.relative_keys = &relatives;
-    return cb.audioExecutionWithArenaFunding(recipe.key(&.{}, 0, cfg.block_count), &values, &run, Run.call, false, .{ .recipe = &recipe, .segments = &.{}, .rows = inputs.valid_mask.len });
-}
-
 fn tryAudioExecutionRange(cb: *const ComputeBackend, a: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, inputs: *AudioLayerInputs, start: usize, end: usize, defer_arena: bool, admitted_recipe: ?*const AudioCacheRecipe) !?CT {
     if (!audioExecutionEligible(cb, store, cfg, inputs)) return null;
     if (cb.kind() == .cuda and inputs.segments.len == 0 and admitted_recipe == null) return null;
@@ -10320,54 +10140,51 @@ fn qualifyReleasedProjectorAudio(comptime checkpoint: []const u8, width: usize) 
     var initialized: usize = 0;
     defer for (reference[0..initialized]) |values| a.free(values);
     {
-        const eager = try AudioTestEnv.set("ANTFLY_INFERENCE_CUDA_PROJECTOR_AUDIO_GRAPH", "0");
-        defer eager.deinit();
+        // The eager layers are the reference.
+        projector.planned_audio = false;
+        defer projector.planned_audio = null;
         for (inputs, &reference) |input, *values| {
             values.* = try Output.read(&cb, a, projector, input);
             initialized += 1;
         }
     }
     try std.testing.expect(reference[0].len == reference[1].len and !std.mem.eql(f32, reference[0], reference[1]));
-    const prepared = try AudioTestEnv.set("ANTFLY_INFERENCE_CUDA_PROJECTOR_AUDIO_GRAPH", "1");
-    defer prepared.deinit();
-    var captured = false;
-    var replayed = [_]bool{ false, false };
-    for (0..8) |iteration| {
+    // The default planned forward, alternating inputs of one shape, gives the
+    // eager rows on every request. Replay is not asserted here: with a
+    // request reset before each request (as the generation receiver does)
+    // two kernel arguments of the frame alternate between two addresses per
+    // request, so its recordings never agree and it neither relaunches nor
+    // replays (plan-execution.md, "Forward replay", not done). The counters
+    // are printed for that work.
+    const plans = audioLayerPlans();
+    // `ANTFLY_INFERENCE_PLAN_STATS=1` shows the plan's and frames' reasons.
+    if (platform.env.getenvBool("ANTFLY_INFERENCE_PLAN_STATS")) std.testing.log_level = .info;
+    var replays: u64 = 0;
+    var relaunched: u64 = 0;
+    for (0..10) |iteration| {
         const variant = iteration % 2;
-        var observation: @import("../execution/runtime_observation.zig").KernelScope = .{};
-        const values = observed: {
-            observation.begin();
-            defer _ = observation.finish();
-            break :observed try Output.read(&cb, a, projector, inputs[variant]);
-        };
+        const values = try Output.read(&cb, a, projector, inputs[variant]);
         defer a.free(values);
         try std.testing.expectEqualSlices(f32, reference[variant], values);
-        if (observation.cuda_audio_workspace) |report| {
-            try std.testing.expectEqual(.declared, report.plan_origin);
-            try std.testing.expect(report.planned_events > 0 and report.planned_arena_bytes <= report.bound_arena_bytes);
-            if (compute.cublaslt != null and compute.gemma4.projector_precision != .standard and !compute.gemma4.projector_lossless_f16)
-                try std.testing.expect(report.declared_operation_scratch_intervals > 0);
-            captured = captured or report.route == .recorded_and_launched;
-            if (report.route == .replayed) replayed[variant] = true;
+        platform.sync.lockYielding(&plans.lock);
+        for (plans.idle.items) |entry| {
+            replays += entry.plan.stats.replays;
+            relaunched += entry.plan.stats.relaunched;
         }
-        if (captured and replayed[0] and replayed[1]) {
-            const quota = domain.controller.snapshot();
-            try std.testing.expect(quota.backend_scratch_bytes > 0 and quota.host_scratch_bytes > 0);
-            compute.deinit();
-            owned = false;
-            try std.testing.expectEqualDeep(@import("../runtime/tier/memory.zig").AdmissionAmounts{}, domain.controller.snapshot());
-            return;
-        }
+        plans.lock.unlock();
     }
-    return error.ReleasedProjectorAudioGraphNotReplayed;
+    std.debug.print("released audio: {d} replays, {d} relaunched frames over 10 requests\n", .{ replays, relaunched });
+    compute.deinit();
+    owned = false;
+    try std.testing.expectEqualDeep(@import("../runtime/tier/memory.zig").AdmissionAmounts{}, domain.controller.snapshot());
 }
 
-test "CUDA released GGUF conformer audio E2B captures and replays changed prompt inputs" {
+test "CUDA released GGUF conformer audio E2B planned forward gives the eager rows over changed prompt inputs" {
     try built_architectures.skipUnless(.gpt);
     try qualifyReleasedProjectorAudio("E2B", 1536);
 }
 
-test "CUDA released GGUF conformer audio E4B captures and replays changed prompt inputs" {
+test "CUDA released GGUF conformer audio E4B planned forward gives the eager rows over changed prompt inputs" {
     try built_architectures.skipUnless(.gpt);
     try qualifyReleasedProjectorAudio("E4B", 2560);
 }
