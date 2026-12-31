@@ -827,9 +827,11 @@ def test_rotated_generation_reopens_with_successor_only(
     elif fault == "field":
         expected["field_key_id"] = "changed"
 
-    def verify(command, timeout, *, request, memory_bytes):
+    cutoff = time.monotonic() + 10
+
+    def verify(command, timeout, *, request, memory_bytes, deadline):
         assert memory_bytes == 2**25
-        assert timeout > 0
+        assert deadline == cutoff and 0 < timeout <= 10
         if command[2] == "verify-raft-cohort-selection":
             return selected
         if command[2] == "verify-raft-rotation-capture":
@@ -850,7 +852,7 @@ def test_rotated_generation_reopens_with_successor_only(
             ("disk", "field", "transfer"),
             expected,
             dict(memory_bytes=2**25, max_bytes=2**28),
-            time.monotonic() + 10,
+            cutoff,
         )
 
     if fault:

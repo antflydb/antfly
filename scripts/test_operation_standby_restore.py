@@ -27,8 +27,8 @@ import pytest
 
 import test_operation_replica as replicated
 import test_operation_standby_rewrap as roles
-from recovery import operation_standby_restore as standby, operations
-from recovery.evidence import canonical_json_sha256 as digest
+from recovery import operation_control, operation_standby_restore as standby, operations
+from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256 as digest
 from test_operation_managed import advance_to
 
 harness = replicated.harness
@@ -89,7 +89,9 @@ def case(tmp_path, monkeypatch, harness):
         rows={"one": {"body": "SENSITIVE-ROW"}}, index="by_body", matched=["one"]
     )
 
-    def native(args, timeout, *, memory_bytes):
+    def native(args, timeout, *, memory_bytes, deadline):
+        assert deadline == operation_control.current().deadline
+        assert operation_control.current().disposable_readers
         assert memory_bytes in (4 << 20, 64 << 20)
         assert args[1:3] == ["storage", "verify-directory-key"]
         assert args[5] in rings and 0 < timeout <= 10
@@ -407,6 +409,31 @@ def test_cold_gate_requires_original_primary_process_and_verified_placement(
         h.turn()
     assert len(h.jobs) == 1
     assert h.turn("status")["phase"] == "retire"
+
+
+def test_setup_preserves_parent_limits_through_workload_commitment(case, monkeypatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    deadline = clock[0] + 3
+    archive = Path(case.plan["spec"]["archive_keyring"])
+    workload = standby._workload
+
+    def late(expected, max_rows):
+        assert max_rows == 1
+        assert operation_control.current().deadline == deadline
+        commitment = workload(expected, max_rows)
+        clock[0] = deadline
+        return commitment
+
+    monkeypatch.setattr(standby, "_workload", late)
+    with (
+        pytest.raises(RecoveryDeadlineExceeded),
+        operation_control.admitted(deadline, dict(case.plan["limits"], max_rows=1)),
+    ):
+        standby.standby_restore_destination(
+            case.args[0], case.args[2], case.rings, archive, case.expected
+        )
+        pytest.fail("setup returned a late commitment before the parent closed")
 
 
 @pytest.mark.parametrize("other", ["workflow", "archive"])

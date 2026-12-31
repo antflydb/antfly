@@ -1608,6 +1608,51 @@ def test_sdk_dispatch_cannot_extend_parent_budget(monkeypatch):
         table.rewrap_key.assert_not_called()
 
 
+def test_native_operation_reports_forward_absolute_deadline_and_memory_limit():
+    """A relative timeout alone can restart the clock after staging or setup."""
+    import ast
+    from pathlib import Path
+
+    reports = {"native_report", "run_command"}
+    found = set()
+    for path in (Path(__file__).parent / "recovery").glob("operation*.py"):
+        tree = ast.parse(path.read_text())
+        imports = {
+            item.asname or item.name: item.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            and node.module in ("native", "recovery.native")
+            for item in node.names
+        }
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                name = imports.get(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+            else:
+                continue
+            if name not in reports:
+                continue
+            found.add(name)
+            options = {kw.arg: kw.value for kw in node.keywords}
+            required = {"deadline"}
+            # Writers with discarded output have no report buffer to bound.
+            output = options.get("stdout")
+            if name == "native_report" or (
+                output is not None
+                and not (isinstance(output, ast.Attribute) and output.attr == "DEVNULL")
+            ):
+                required.add("memory_bytes")
+            for key in required:
+                value = options.get(key)
+                assert value is not None and not (
+                    isinstance(value, ast.Constant) and value.value is None
+                ), f"missing {key} for {name} at {path.name}:{node.lineno}"
+    assert found == reports
+
+
 def test_managed_mutations_share_the_lifecycle_dispatchers():
     """Public commands and fleet adapters cannot add an independent SDK writer."""
     import ast

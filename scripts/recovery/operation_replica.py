@@ -208,6 +208,7 @@ def _envelopes(cluster, groups, roots, deadline, memory_bytes):
                 report = native_report(
                     verification_command(binary[-1][0], directory, owner, ring[-1][0]),
                     remaining_seconds(deadline),
+                    deadline=deadline,
                     memory_bytes=memory_bytes,
                 )
                 dependency = EnvelopeDependency.directory_receipt(
