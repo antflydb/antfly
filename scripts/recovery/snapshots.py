@@ -1182,6 +1182,11 @@ def verify_mounted_files(
     for root, paths in inventory.raft_snapshots.items():
         workspace.reserve(root, extra_names=len(paths))
         scan.directory_listings.extend(raft_transfer.directory_pins(root, paths))
+    listed = {
+        path
+        for path, pin in scan.directory_listings
+        if isinstance(pin, DirectoryListing)
+    }
     payloads = inventory.payloads
     checkpoints = MountedCheckpoints(
         inventory.checkpoints, max_entries, workspace.reserve
@@ -1305,15 +1310,11 @@ def verify_mounted_files(
                 raise ValueError("repeated mounted file")
         identities[identity] = scope
         if directory:
-            # The HTTP store is independent of the voter snapshot listings
-            # above. Pin even an empty store or an absent default root until
-            # publication, including on filesystems with coarse timestamps.
-            transport_names = (
-                set()
-                if path.name == "snapshots" and path not in inventory.raft_snapshots
-                else None
-            )
-            missing_transport = path in scan.roots and path.name != "snapshots"
+            # A partial transfer can appear inside a voter, generation or
+            # detached archive without changing coarse directory metadata.
+            # Pin exactly the names we classify, including empty directories.
+            # Reuse stronger audited listings and the existing child charges.
+            names = None if path in listed else set()
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 if file_generation(os.fstat(fd)) != generation:
@@ -1321,27 +1322,24 @@ def verify_mounted_files(
                 with os.scandir(fd) as entries:
                     for entry in entries:
                         child = path / entry.name
-                        if transport_names is not None:
-                            transport_names.add(entry.name)
-                        if entry.name == "snapshots":
-                            missing_transport = False
                         # A newly discovered sibling can contain a separately
                         # pinned root, e.g. one sealed generation. Its own
                         # pending entry preserves the approved mount and owner.
                         if child in scan.roots:
-                            continue
-                        if len(observed) + len(pending) >= max_entries:
-                            raise ValueError("mounted snapshot scan limit exceeded")
-                        workspace.reserve(child)
-                        pending.append((child, scope, aggregate))
+                            operation_control.check()
+                        else:
+                            if len(observed) + len(pending) >= max_entries:
+                                raise ValueError("mounted snapshot scan limit exceeded")
+                            workspace.reserve(child)
+                            pending.append((child, scope, aggregate))
+                        if names is not None:
+                            names.add(child.name)
             finally:
                 os.close(fd)
-            if transport_names is not None:
+            if names is not None:
                 scan.directory_listings.append(
-                    (path, DirectoryListing(frozenset(transport_names)))
+                    (path, DirectoryListing(frozenset(names)))
                 )
-            if missing_transport and path / "snapshots" not in inventory.raft_snapshots:
-                scan.directory_listings.append((path / "snapshots", None))
             continue
         # Raft may hard-link snapshots within one restore. All names of
         # each restored inode must be accounted for by that same restore.
