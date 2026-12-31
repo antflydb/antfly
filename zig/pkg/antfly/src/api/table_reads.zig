@@ -17342,37 +17342,16 @@ fn groupedWorkerReadRequest(arena: std.mem.Allocator, public: db_mod.types.Searc
     // The whole-cover carrier plans its own inputs after widening the
     // scoring window. Preserve the original public mask until then.
     if (usesRetainedQueryCarrier(public)) return public;
-    var req = try groupedRerankerReadRequest(arena, public);
+    var req = public;
+    if (try @import("context_index_access.zig").groupedParentProjection(arena, &public)) |parent| {
+        req.fields = parent.fields;
+        req.include_all_fields = parent.include_all_fields;
+    }
     if (!req.hierarchy_omit_implicit_source_ancestor_document or !req.include_stored or
         !req.defer_stored_projection or canDeferDistributedDocuments(req)) return req;
     const plan = try hierarchy_navigation.DeferredFields.init(arena, req.fields, req.include_all_fields, true);
     req.fields = if (plan.include_all) &.{"*"} else plan.fields;
     req.include_all_fields = false;
-    return req;
-}
-
-// A shard may apply its source projection before transporting a group. Fetch
-// the parent input for coordinator-owned reranking alongside the output fields.
-// The caller's original projection still defines the public response.
-fn groupedRerankerReadRequest(arena: std.mem.Allocator, public: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
-    const cfg = public.reranker orelse return public;
-    if (!public.hierarchy_grouped_matches or public.include_all_fields) return public;
-    var req = public;
-    // A template can use any field. An exclusion mask also starts from the
-    // complete source, so adding a positive selector would change its meaning.
-    const has_exclusions = for (public.fields) |field| {
-        if (std.mem.startsWith(u8, field, "-")) break true;
-    } else false;
-    if (cfg.template.len != 0 or has_exclusions) {
-        req.include_all_fields = true;
-        req.fields = &.{};
-    } else {
-        for (public.fields) |field| if (std.mem.eql(u8, field, cfg.field)) return public;
-        const fields = try arena.alloc([]const u8, public.fields.len + 1);
-        @memcpy(fields[0..public.fields.len], public.fields);
-        fields[public.fields.len] = cfg.field;
-        req.fields = fields;
-    }
     return req;
 }
 
