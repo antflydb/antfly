@@ -891,27 +891,10 @@ test "storage.lite. redo differential oracle: redo log vs legacy commit path" {
 // seeded operation stream this file's own generator produces.
 // ---------------------------------------------------------------------
 
-fn makeCrashRunner(comptime use_redo_log: bool, comptime seed: u64, comptime steps: usize) *const fn (allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(crash_consistency.Checkpoint)) anyerror!void {
+fn makeCrashRunner(comptime use_redo_log: bool, comptime seed: u64, comptime steps: usize) *const fn (allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *crash_consistency.Checkpoints) anyerror!void {
     const impl = struct {
-        fn run(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *std.ArrayListUnmanaged(crash_consistency.Checkpoint)) anyerror!void {
-            // `checkpoints` (and the `Expectation`s it holds, keyed off this
-            // run's generated strings) are read by the caller's own
-            // `checkInvariants` *after* this function returns -- every
-            // existing scenario in this file sidesteps that lifetime by
-            // using compile-time string literals for every `Expectation`
-            // field (see e.g. `runPrimarySingleDoc`). This scenario's keys
-            // and values are generated at runtime, so they need an
-            // allocator that outlives this call; a `defer`-torn-down arena
-            // over the per-call `allocator` segfaults the caller's later
-            // read (confirmed live while qualifying this oracle -- `0x55..`
-            // poison, `finalAcknowledgedState` reading a freed `exp.key`).
-            // `page_allocator` deliberately leaks this small, bounded
-            // scratch instead (a few KB per sweep run) rather than
-            // dangling it; it is never routed through `std.testing.
-            // allocator`, so it does not trip this test's leak check.
-            var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            const arena = arena_state.allocator();
-
+        fn run(allocator: Allocator, path: []const u8, io: std.Io, checkpoints: *crash_consistency.Checkpoints) anyerror!void {
+            const arena = checkpoints.arena.allocator();
             var prng = std.Random.DefaultPrng.init(seed);
             const random = prng.random();
             var keyspace = Keyspace{ .arena = arena };
@@ -934,18 +917,17 @@ fn makeCrashRunner(comptime use_redo_log: bool, comptime seed: u64, comptime ste
                 try native.NativeFile.createWithRedoLog(allocator, io, path, .{}, native.NativeFile.default_redo_log_capacity_bytes)
             else
                 try native.NativeFile.createWithIo(allocator, io, path, .{});
-            defer file.close();
+            var opened = true;
+            defer if (opened) file.close();
 
             var last_value: std.StringHashMapUnmanaged([]const u8) = .empty;
 
             var step: usize = 0;
             while (step < steps) : (step += 1) {
                 const op = try generateOp(arena, random, &keyspace);
-                // Only document put/delete/batch ops carry an `Expectation`
-                // the existing checker can verify (catalog/vacuum/checkpoint/
-                // reopen have no equivalent in `checkCheckpointsViaNative`'s
-                // document-keyed model); apply those as before but append no
-                // checkpoint for them.
+                // Record an empty in-flight entry for maintenance. Otherwise
+                // a crash in vacuum, checkpoint or reopen would incorrectly
+                // exempt the preceding acknowledged write from durability.
                 switch (op) {
                     .put, .put_large => {
                         const kv: PutRef = switch (op) {
@@ -954,13 +936,13 @@ fn makeCrashRunner(comptime use_redo_log: bool, comptime seed: u64, comptime ste
                             else => unreachable,
                         };
                         const before = last_value.get(kv.key);
-                        try checkpoints.append(allocator, .{ .expectations = try arena.dupe(crash_consistency.Expectation, &.{.{ .key = kv.key, .before = before, .after = kv.value }}) });
+                        try checkpoints.append(.{ .expectations = try arena.dupe(crash_consistency.Expectation, &.{.{ .key = kv.key, .before = before, .after = kv.value }}) });
                         try file.putDocument(kv.key, kv.value);
                         try last_value.put(arena, kv.key, kv.value);
                     },
                     .delete => |d| {
                         const before = last_value.get(d.key);
-                        try checkpoints.append(allocator, .{ .expectations = try arena.dupe(crash_consistency.Expectation, &.{.{ .key = d.key, .before = before, .after = null }}) });
+                        try checkpoints.append(.{ .expectations = try arena.dupe(crash_consistency.Expectation, &.{.{ .key = d.key, .before = before, .after = null }}) });
                         try file.deleteDocument(d.key);
                         _ = last_value.remove(d.key);
                     },
@@ -971,17 +953,32 @@ fn makeCrashRunner(comptime use_redo_log: bool, comptime seed: u64, comptime ste
                             exp.* = .{ .key = item.key, .before = last_value.get(item.key), .after = item.value };
                             mutation.* = if (item.value) |v| .{ .key = item.key, .value = v } else .{ .key = item.key, .is_delete = true };
                         }
-                        try checkpoints.append(allocator, .{ .expectations = exps });
+                        try checkpoints.append(.{ .expectations = exps });
                         try file.putDocumentBatch(mutations);
                         for (items) |item| {
                             if (item.value) |v| try last_value.put(arena, item.key, v) else _ = last_value.remove(item.key);
                         }
                     },
-                    .checkpoint => if (file.redo != null) try file.checkpointRedoLog(),
-                    .vacuum => _ = try file.vacuum(),
+                    .checkpoint => if (file.redo != null) {
+                        try checkpoints.append(.{ .expectations = &.{} });
+                        try file.checkpointRedoLog();
+                    },
+                    .vacuum => {
+                        try checkpoints.append(.{ .expectations = &.{} });
+                        _ = file.vacuum() catch |err| {
+                            // Injecting a directory sync failure after the
+                            // rename logs once and surfaces the uncertain
+                            // durability outcome. Keep all other errors visible.
+                            if (err == error.OutcomeUnknown) @import("antfly_test_error_logs").expectErrorLogs(1);
+                            return err;
+                        };
+                    },
                     .reopen => {
+                        try checkpoints.append(.{ .expectations = &.{} });
                         file.close();
+                        opened = false;
                         file = try native.NativeFile.openWithIo(allocator, io, path, .{});
+                        opened = true;
                     },
                     .catalog_put, .catalog_delete => {}, // no document-keyed expectation; skip for this checker.
                 }
