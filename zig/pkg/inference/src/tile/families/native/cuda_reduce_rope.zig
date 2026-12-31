@@ -214,3 +214,43 @@ test "static source rotary export has one parseable native entry after original 
     try std.testing.expect(std.mem.startsWith(u8, programs[0], "#include "));
     try std.testing.expect(std.mem.indexOf(u8, programs[0], "antfly_rotary_axis_bf16_values_f32(") != null);
 }
+
+pub const rotary_training = struct {
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\// Token-major <-> head-major. Transposing the repetition of a KV head
+        \\// sums over its query group. The transpose of a rotary pair negates sine.
+        \\extern "C" __global__ void {{rotary_grouped_heads_f32}}(const float *x,float *y,
+        \\        const unsigned *pos,int n,int heads,int repeat,int dim,int rotary,
+        \\        float theta,int height,int width,int inverse,int narrow) {
+        \\    int i=blockIdx.x*blockDim.x+threadIdx.x;
+        \\    if(i>=n*heads*dim) return;
+        \\    int d=i%dim,h=(i/dim)%heads,t=i/(dim*heads);
+        \\    int pair=d%(rotary ? rotary/2 : 1), shift=d<rotary/2 ? rotary/2 : -rotary/2;
+        \\    float u=0,v=0;
+        \\    if(inverse) {
+        \\        for(int j=0;j<repeat;j++) {
+        \\            int k=((h*repeat+j)*n+t)*dim+d;
+        \\            u+=x[k];
+        \\            if(d<rotary) v+=x[k+shift];
+        \\        }
+        \\    } else {
+        \\        u=x[i];
+        \\        if(d<rotary) v=x[i+shift];
+        \\    }
+        \\    if(d<rotary) {
+        \\        int axis=height<0 ? pair/(rotary/4) :
+        \\          (pair%3==1 && pair<3*height ? 1 : pair%3==2 && pair<3*width ? 2 : 0);
+        \\        int freq=height<0 ? pair%(rotary/4) : pair;
+        \\        float angle=pos[axis*n+t]*powf(theta,-(height<0 ? 4.f : 2.f)*freq/rotary);
+        \\        float partner=(shift>0)^inverse ? -v : v;
+        \\        if(narrow && height>=0) {
+        \\            u=bf16(bf16(u)*bf16(cosf(angle)))+bf16(bf16(partner)*bf16(sinf(angle)));
+        \\        } else u=u*cosf(angle)+partner*sinf(angle);
+        \\    }
+        \\    if(narrow) u=bf16(u);
+        \\    if(inverse) y[i]=u;
+        \\    else for(int j=0;j<repeat;j++) y[((h*repeat+j)*n+t)*dim+d]=u;
+        \\}
+        \\
+    , @import("../../cuda_standalone.zig").bidirectional_delta_training_entries);
+};

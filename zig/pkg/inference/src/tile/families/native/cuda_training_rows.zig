@@ -352,3 +352,72 @@ pub const source_12 =
 pub const exponent = struct {
     pub const source_0 = @import("antfly_tile").routed_block_scaled_projection.ordered_exp;
 };
+
+pub const arithmetic = struct {
+    pub const source_0 =
+        \\#include "../../gpu/depthwise_program.h"
+        \\#include <math.h>
+        \\#include <cuda_bf16.h>
+        \\#include <cuda_fp16.h>
+        \\
+        \\// Activations and their adjoints retain the existing F32 workspace layout.
+        \\// Narrow only at the graph's BF16 boundaries, never inside reductions.
+        \\static __device__ float bf16(float x) {
+        \\    return __bfloat162float(__float2bfloat16_rn(x));
+        \\}
+        \\
+        \\static __device__ float sigmoid(float x) { return 1.f/(1.f+expf(-x)); }
+        \\// Match the CUDA BF16 sigmoid adjoint, including the intermediate
+        \\// subtraction and product. Reassociating these changes rounded gradients.
+        \\static __device__ float sigmoid_grad_bf16(float seed, float output) {
+        \\    return bf16(bf16(seed*bf16(1.f-output))*output);
+        \\}
+        \\static __device__ float silu_grad(float x) {
+        \\    float g = sigmoid(x);
+        \\    return g * (1 + x * (1 - g));
+        \\}
+        \\static __device__ float warp_sum(float x) {
+        \\    for (int i=16;i;i/=2) x += __shfl_xor_sync(0xffffffff,x,i);
+        \\    return x;
+        \\}
+        \\static __device__ float total(float x) {
+        \\    __shared__ float sums[32];
+        \\    int i=threadIdx.x;
+        \\    x=warp_sum(x);
+        \\    __syncthreads();
+        \\    if (!(i%32)) sums[i/32]=x;
+        \\    __syncthreads();
+        \\    return warp_sum(i%32 < blockDim.x/32 ? sums[i%32] : 0.f);
+        \\}
+        \\
+    ;
+};
+
+pub const softmax = struct {
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\extern "C" __global__ void {{softmax_rows_scaled_f32_vjp}}(float *x,const float *p,int n,float scale) {
+        \\    __shared__ float maxima[256];
+        \\    int lane=threadIdx.x;
+        \\    x+=blockIdx.x*n;
+        \\    if(p) p+=blockIdx.x*n;
+        \\    float sum=0;
+        \\    if(!p) {
+        \\        float m=-INFINITY;
+        \\        for(int i=lane;i<n;i+=256) m=fmaxf(m,x[i]);
+        \\        maxima[lane]=m;
+        \\        for(int k=128;k;k/=2) {
+        \\            __syncthreads();
+        \\            if(lane<k) maxima[lane]=fmaxf(maxima[lane],maxima[lane+k]);
+        \\        }
+        \\        __syncthreads();
+        \\        for(int i=lane;i<n;i+=256) {
+        \\            x[i]=expf((x[i]-maxima[0])*scale);
+        \\            sum+=x[i];
+        \\        }
+        \\    } else for(int i=lane;i<n;i+=256) sum+=x[i]*p[i];
+        \\    sum=total(sum);
+        \\    for(int i=lane;i<n;i+=256) x[i]=p ? scale*p[i]*(x[i]-sum) : x[i]/sum;
+        \\}
+        \\
+    , @import("../../cuda_standalone.zig").bidirectional_delta_training_entries);
+};

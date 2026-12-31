@@ -53,6 +53,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/gated_delta_recurrent.cu", .data = gpu.license_header ++ @import("antfly_tile").gated_delta_recurrence.cuda_source },
     .{ .path = "src/ops/cuda/kernels/block_scaled_weight_decode_bf16.cuh", .data = gpu.license_header ++ @import("antfly_tile").block_scaled_weight_decode.cuda_header },
     .{ .path = "src/ops/cuda/prototypes/block_scaled_weight_decode_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").block_scaled_weight_decode.cuda_source },
+    .{ .path = "src/ops/cuda/kernels/online_attention_bf16.cuh", .data = gpu.license_header ++ @import("antfly_tile").native_attention.OnlineBf16.cudaHeader(@import("cuda_standalone.zig").Bf16HeadMajorAttention) },
     .{ .path = "src/ops/cuda/prototypes/causal_relative_gqa_training.cu", .data = gpu.license_header ++ @import("antfly_tile").causal_relative_gqa_training.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/dense_bf16_matvec.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_bf16_matvec.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/routed_block_scaled_matvec.cu", .data = gpu.license_header ++ @import("antfly_tile").routed_block_scaled_matvec.cuda_source },
@@ -214,7 +215,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     var stale: usize = 0;
-    for ([_][]const u8{ @import("region.zig").metal_kernels_m, @import("region.zig").cuda_bundle }) |path| {
+    for ([_][]const u8{ @import("region.zig").metal_kernels_m, @import("region.zig").cuda_bundle, @import("region.zig").cuda_training }) |path| {
         const contents = try cwd.readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
         try @import("native_sources.zig").audit(contents);
     }

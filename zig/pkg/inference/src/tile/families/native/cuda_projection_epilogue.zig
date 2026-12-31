@@ -155,3 +155,59 @@ pub const gated_training = struct {
         \\
     , .{ .silu = plan.silu, .add = plan.add, .residual = plan.residual });
 };
+
+pub const activation_training = struct {
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\// SiLU product, sigmoid product, tanh GELU and erf GELU respectively.
+        \\extern "C" __global__ void {{activation_product_f32_vjp}}(const float *x,const float *y,
+        \\        const float *dy,float *dx,float *other,int n,int op,int narrow,int float_gate) {
+        \\    int i=blockIdx.x*blockDim.x+threadIdx.x;
+        \\    if(i>=n) return;
+        \\    float v=x[i], a, da;
+        \\    if(op<2) {
+        \\        float s=sigmoid(v);
+        \\        a=op ? s : v*s;
+        \\        da=op ? s*(1-s) : silu_grad(v);
+        \\        if(narrow) {
+        \\            // The recurrent gate applies SiLU in F32. The MLP and
+        \\            // sigmoid gates expose a BF16 activation before multiplication.
+        \\            if(!float_gate) a=bf16(a);
+        \\            if(dy) {
+        \\                other[i]=bf16(dy[i]*a);
+        \\                float seed=dy[i]*y[i];
+        \\                if(!float_gate) seed=bf16(seed);
+        \\                dx[i]=op ? sigmoid_grad_bf16(seed,a) : bf16(seed*da);
+        \\            } else dx[i]=bf16(a*y[i]);
+        \\            return;
+        \\        }
+        \\        if(dy) other[i]=dy[i]*a;
+        \\        a*=y[i];
+        \\        da*=y[i];
+        \\    } else if(op==2) {
+        \\        float t=tanhf(0.7978845608f*v*(1+0.044715f*v*v));
+        \\        a=v*0.5f*(1+t);
+        \\        da=0.5f*(1+t+v*(1-t*t)*0.7978845608f*(1+3*0.044715f*v*v));
+        \\    } else {
+        \\        float c=0.5f*(1+erff(v*0.7071067812f));
+        \\        a=v*c;
+        \\        da=c+v*0.3989422804f*expf(-0.5f*v*v);
+        \\    }
+        \\    float result=dy ? dy[i]*da : a;
+        \\    dx[i]=narrow ? bf16(result) : result;
+        \\}
+        \\
+    , @import("../../cuda_standalone.zig").bidirectional_delta_training_entries);
+};
+
+pub const low_rank = struct {
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\extern "C" __global__ void {{add_low_rank_bf16}}(const void *base,float *delta,float scale,int dtype,int n) {
+        \\    int i=blockIdx.x*blockDim.x+threadIdx.x;
+        \\    if(i>=n) return;
+        \\    float w=dtype==0 ? ((const float*)base)[i] : dtype==1 ?
+        \\        __half2float(((const half*)base)[i]) : __bfloat162float(((const __nv_bfloat16*)base)[i]);
+        \\    delta[i]=__bfloat162float(__float2bfloat16(w+scale*delta[i]));
+        \\}
+        \\
+    , @import("../../cuda_standalone.zig").bidirectional_delta_training_entries);
+};

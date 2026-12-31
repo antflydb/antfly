@@ -21,7 +21,8 @@ const Context = @import("context.zig").CudaContext;
 const Buffer = @import("buffer.zig").DeviceBuffer;
 const Blas = @import("cublaslt.zig").CublasLt;
 const Packed = @import("block_scaled_projection_training.zig");
-const Program = @import("bidirectional_delta_training.zig").Program;
+const delta_training = @import("bidirectional_delta_training.zig");
+const Program = delta_training.Program;
 const Allocator = std.mem.Allocator;
 pub const Row = struct {
     v: Buffer,
@@ -100,6 +101,7 @@ pub const Engine = struct {
         gradient_reuses: usize = 0,
         projection_calls: usize = 0,
         retained_scan_vjps: usize = 0,
+        chunked_scan_vjps: usize = 0,
         readbacks: usize = 0,
         readback_bytes: usize = 0,
         routed_groups: usize = 0,
@@ -838,7 +840,7 @@ const Scan = struct {
         const width: u32 = @intCast(d.x.n / n);
         if (width % 128 != 0 or width <= 128 * vh or n == 0 or n > 1024 or d.b.n != n * vh or d.w.len != width * 4 or d.bias.len != vh) return error.InvalidShape;
         const kh = (width / 128 - vh) / 2;
-        if (kh == 0 or vh % kh != 0 or (2 * kh + vh) * 128 != width) return error.InvalidShape;
+        if (kh == 0 or vh % kh != 0 or vh / kh > delta_training.Adjoint.max_group or (2 * kh + vh) * 128 != width) return error.InvalidShape;
         const count = n * vh;
         const m = n * width;
         const y = count * 128;
@@ -860,14 +862,18 @@ const Scan = struct {
                 else => return error.InvalidTrainingGraph,
             };
         } else {
-            const tmp = try Layout(6).init(.{ m * 4, y * 4, count * 4, count * 4, m * 4, n * (vh / kh) * 128 * 128 * 4 });
+            // Bound both schedules by the old single-key state allocation.
+            // Internal boundaries let the replay stripe cover several keys.
+            const budget = @as(usize, n) * (vh / kh) * delta_training.Adjoint.matrix_bytes;
+            const layout_vjp = try delta_training.DeltaScan.plan(ctx, n, kh, vh, budget);
+            const tmp = try Layout(6).init(.{ m * 4, y * 4, count * 4, count * 4, m * 4, layout_vjp.bytes });
             const grad, const dg, const da, const db, const dx, const ds = try tmp.bind(try e.reserve(tmp.bytes, false));
             const dc = try d.o.grad();
             for (e.scan.backward()) |step| switch (step.op) {
-                .delta_scan_vjp => for (0..kh) |i| {
-                    const first: u32 = @intCast(i * (vh / kh));
-                    try e.launch(.delta128_value_adjoint_f32, vh / kh * 128, 32, .{ qkv.ptr, gates.ptr, dc.ptr, ds.ptr, grad.ptr, n, kh, vh, first });
-                    try e.launch(.delta128_key_adjoint_f32, 128, 128, .{ qkv.ptr, gates.ptr, dc.ptr, residual.ptr, ds.ptr, grad.ptr, dg.ptr, n, kh, vh, first });
+                .delta_scan_vjp => {
+                    const reverse_scan = delta_training.DeltaScan{ .qkv = qkv.ptr, .gates = gates.ptr, .seed = dc.ptr, .residual = residual.ptr, .grad = grad.ptr, .decay_grad = dg.ptr };
+                    try reverse_scan.backward(&e.program, ctx, layout_vjp, ds);
+                    if (layout_vjp.edges != 0) e.metrics.chunked_scan_vjps += 1;
                 },
                 .delta_gates_vjp => try e.launch(.delta128_gate_adjoint_f32, count, 128, .{ a.ptr, log.ptr, bias.ptr, gates.ptr, residual.ptr, dg.ptr, grad.ptr, da.ptr, db.ptr, kh, vh, wide }),
                 .depthwise_l2_vjp => {

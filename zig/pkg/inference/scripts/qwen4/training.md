@@ -193,6 +193,51 @@ recomputes the interior once on a private tape during backward. The
 joint plan replays 27 vision and 40 decoder blocks per update. Both
 modes discard the interiors of evaluation blocks.
 
+#### Grouped recurrent backward on GB10
+
+For sequences of at least 64 tokens on SM121, the shared D128 CUDA plan
+replays short chunks from saved boundary states. Each Qwen4 key head
+has two value heads. A warp replays ten tokens for the pair and sums
+their query and key gradients in head order before the channel reduction.
+The number of keys processed together fits the previous one-key scratch
+allocation. Shorter sequences and other devices use the generated striped
+schedule. The `chunked_scan_vjps` counter reports how many of the
+`retained_scan_vjps` calls took the chunked path.
+
+On a GB10, the rank-4 joint run used the same eight document images,
+all 704 targets and `--expert-schedule ordered_tiles` for both binaries.
+Each arm trained for nine updates. Timings cover the intervals between
+update reports after the first update, excluding loading and publication.
+With retained activations, the two baseline runs bracketed the two
+candidate runs. Median update time fell from 874 to 662 ms and p95
+from 880 to 668 ms. Both peaked at 27.57 GiB of tracked device memory.
+After the shared decoder integration, a repeat with the same GPU code
+measured 951 and 683 ms. Other CUDA processes ran during the first
+baseline of that repeat.
+All 270 recurrent backward calls per candidate run used chunk replay.
+The adapters and optimizer checkpoints matched byte for byte.
+
+With checkpointing the same comparison measured 1,159 and 923 ms per
+update, with a 23.13 GiB peak for both. A second CUDA process was present
+during the first baseline and candidate runs. A repeat measured 1,213
+and 959 ms, with contention during the last baseline. Treat these as
+shared-device timings. Across both comparisons, runs with no other
+observed CUDA process measured 1,160–1,162 ms for the baseline and
+923–968 ms for the candidate. Both schedules matched the retained
+adapters and optimizer state byte for byte.
+
+On GB10 the generated schedules for one, two and three value heads per
+key matched the striped gradients byte for byte on complete and partial
+tiles, including a short final stripe. Independent finite differences
+cover the input and both gate projections.
+
+CUDA 13.0 assembled all 59 entries without spills for SM80, SM89, SM90,
+SM100, SM110, SM120 and SM121. The 11 kernels moved into generated
+regions kept their original instructions on all seven targets. Only the
+two existing single-head scan and replay entries changed instructions.
+The four new entries cover the two grouped schedules. On SM121 the
+two-head boundary scan uses 64 registers per thread and replay uses 142.
+
 The following resource counts are for the original device implementation.
 The generated token-major attention family uses 16×16 tiles. On SM121
 CUDA 13.0 reported 35 registers for each contraction. The grouped norm

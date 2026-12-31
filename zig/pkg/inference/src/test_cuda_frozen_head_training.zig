@@ -569,16 +569,18 @@ fn project(g: []const f32, phase: usize) f64 {
     for (g, 0..) |v, i| s += @as(f64, v) * direction(i, phase);
     return s;
 }
-const Path = enum { causal, vision, scan };
+const Path = enum { causal, vision, scan, long_scan };
 fn directional(engine: *native.Engine, path: Path, step: f32, which: usize) !f64 {
     defer engine.finishInvocation();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var t = native.Tape{ .a = arena.allocator(), .e = engine, .record = step == 0 };
-    const x = try perturb(&t, if (path == .scan) 5 * 512 else 5 * 8, 7, if (which == 0) step else 0);
-    const y = try perturb(&t, if (path == .scan) 10 else 5 * 4, 13, if (which == 1) step else 0);
+    const scan = path == .scan or path == .long_scan;
+    const n: usize = if (path == .long_scan) 65 else 5;
+    const x = try perturb(&t, if (scan) n * 512 else 5 * 8, 7, if (which == 0) step else 0);
+    const y = try perturb(&t, if (scan) 2 * n else 5 * 4, 13, if (which == 1) step else 0);
     const z = try perturb(&t, y.n, 31, if (which == 2) step else 0);
-    const o = if (path == .scan) blk: {
+    const o = if (scan) blk: {
         const w = try t.zeros(2048);
         for (w, 0..) |*v, i| v.* = 0.12 * @as(f32, @floatFromInt(1 + i % 4));
         break :blk try t.delta(x, y, z, w, &.{ -1.1, -0.4 }, &.{ 0.3, 0.1 });
@@ -614,14 +616,78 @@ test "CUDA frozen vocabulary LoRA native attention and recurrent adjoints match 
     defer engine.deinit();
     try engine.init();
     const eps = 0.001;
-    for ([_]Path{ .causal, .vision, .scan }) |path| for (0..3) |index| {
+    for ([_]Path{ .causal, .vision, .scan, .long_scan }) |path| for (0..3) |index| {
         const g = try directional(&engine, path, 0, index);
         const ref = (try directional(&engine, path, eps, index) - try directional(&engine, path, -eps, index)) / (2 * eps);
         errdefer std.debug.print("path={s} input={d} analytic={d} reference={d}\n", .{ @tagName(path), index, g, ref });
         try std.testing.expectApproxEqAbs(ref, g, 0.002 + 0.002 * @abs(ref));
     };
-    try std.testing.expectEqual(3, engine.metrics.retained_scan_vjps);
+    try std.testing.expectEqual(6, engine.metrics.retained_scan_vjps);
+    const sm121 = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
+    try std.testing.expectEqual(@as(usize, if (sm121) 3 else 0), engine.metrics.chunked_scan_vjps);
     try std.testing.expectEqual(6, engine.metrics.attention_vjps);
+}
+
+test "CUDA frozen vocabulary LoRA grouped delta replay matches striped gradients across short final tiles and stripes" {
+    const backend = @import("ops/cuda/bidirectional_delta_training.zig");
+    const layout = backend.Adjoint.layout;
+    try std.testing.expectError(error.InvalidShape, layout(true, 70, 1, 4, 0));
+    try std.testing.expectError(error.InvalidShape, layout(true, 70, 2, 3, 0));
+    try std.testing.expectError(error.InvalidShape, layout(true, 0, 1, 1, 0));
+    try std.testing.expectEqual(0, (try layout(true, 63, 1, 2, 0)).edges);
+
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    var engine = native.Engine{ .a = std.testing.allocator, .ctx = &ctx, .blas = &blas };
+    defer engine.deinit();
+    try engine.init();
+    const keys = 3;
+    for ([_]usize{ 1, 2, 2, 3 }, [_]usize{ 84, 64, 70, 71 }) |group, n| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        defer engine.finishInvocation();
+        var t = native.Tape{ .a = arena.allocator(), .e = &engine, .record = false };
+        const heads = keys * group;
+        const width = (2 * keys + heads) * 128;
+        const count = n * heads * 128;
+        const qkv = try t.zeros(n * width);
+        for (qkv, 0..) |*v, i| v.* = 0.06 * direction(i, 11);
+        const gates = try t.zeros(n * heads * 2);
+        for (gates, 0..) |*v, i| v.* = 0.51 + 0.48 * direction(i, 19);
+        const residual = try t.row(count);
+        const grad = try t.row(qkv.len);
+        const decay = try t.row(count);
+        const scan = backend.DeltaScan{
+            .qkv = (try t.input(qkv)).v.ptr,
+            .gates = (try t.input(gates)).v.ptr,
+            .seed = (try perturb(&t, count, 13, 0)).v.ptr,
+            .residual = residual.v.ptr,
+            .grad = grad.v.ptr,
+            .decay_grad = decay.v.ptr,
+        };
+        // The original innovation kernel supplies the striped oracle's
+        // residual independently of the boundary scan.
+        const core = try t.row(count);
+        var args: struct { u64, u64, u64, u64, u32, u32, u32 } = .{ scan.qkv, scan.gates, core.v.ptr, scan.residual, @intCast(n), keys, @intCast(heads) };
+        var refs = @import("ops/cuda/launch_abi.zig").fields(&args);
+        try engine.program.launch(&ctx, .delta128_innovation_f32, @intCast(heads * 128), 1, 32, &refs);
+        const serial = try layout(false, n, keys, heads, 0);
+        const one = try layout(true, n, keys, heads, 0);
+        const tiled = try layout(true, n, keys, heads, 2 * one.bytes);
+        try std.testing.expectEqual(2, tiled.stripe);
+        try std.testing.expect(tiled.edges > 0 and tiled.bytes < serial.bytes);
+        const scratch = try t.row(serial.bytes / 4);
+        try scan.backward(&engine.program, &ctx, serial, scratch.v);
+        const expected = .{ try t.read(residual.v), try t.read(grad.v), try t.read(decay.v) };
+        inline for (.{ residual, grad, decay }) |dst| try fill(&t, dst.v, std.math.nan(f32));
+        try scan.backward(&engine.program, &ctx, tiled, try scratch.v.borrowRange(0, tiled.bytes));
+        inline for (.{ residual, grad, decay }, 0..) |dst, i| {
+            const actual = try t.read(dst.v);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[i]), std.mem.sliceAsBytes(actual));
+        }
+    }
 }
 
 test "CUDA frozen vocabulary LoRA native linear differentiates input and both factors" {

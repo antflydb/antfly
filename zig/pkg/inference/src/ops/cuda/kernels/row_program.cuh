@@ -212,6 +212,7 @@ __device__ __forceinline__ void antfly_row_contiguous_rms(
     antfly_row_contiguous_rms_at<Read, ReciprocalMean, false>((size_t)row * width, width, blockDim.x, eps, shared, inv, load, weight, store);
 }
 
+// tile-codegen:begin attention.online_bf16_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // A BF16 attention value GEMM consumes unnormalized softmax weights in BF16;
 // its normalization denominator remains F32. Keep this storage boundary typed
 // and shared by scalar/tail and tensor-core traversals.
@@ -249,3 +250,4 @@ __device__ __forceinline__ void antfly_attention_mma_bf16_k8(float (&c)[4], unsi
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b0));
 }
+// tile-codegen:end attention.online_bf16_rows family

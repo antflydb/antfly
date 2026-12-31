@@ -627,23 +627,71 @@ pub const DeltaTensor = struct {
     }
 };
 
-/// Checkpointed D128 reverse pass with one independent key per value head.
+/// D128 reverse scan. Each warp replays one key channel and folds the
+/// contributions of *all* its value heads before the 128-channel reduction.
+/// Shorten the tile for larger groups to bound per-lane state in registers.
 pub const DeltaAdjoint = struct {
     pub const dim = DeltaChunk.dim;
-    pub const rows = 14;
     pub const channels = 8;
     pub const threads = 32;
-    pub const scan = "antfly_delta_f32_d128_t14_c8_boundaries_update4";
-    pub const replay = "antfly_delta_f32_d128_t14_update4_warp_replay";
+    pub const matrix_bytes = dim * dim * @sizeOf(f32);
+    pub const Schedule = struct {
+        group: usize,
+        rows: usize,
+        scan: [:0]const u8,
+        replay: [:0]const u8,
 
-    // Each edge carries one state and one adjoint. Count internal
-    // boundaries only, including the edge before a partial final tile.
-    pub fn boundaries(n: usize) usize {
-        return (n - 1) / rows;
-    }
+        fn init(comptime group: usize, comptime rows: usize) Schedule {
+            const prefix = std.fmt.comptimePrint("antfly_delta_f32_d{d}_t{d}", .{ dim, rows }) ++
+                if (group == 1) "" else std.fmt.comptimePrint("_g{d}", .{group});
+            return .{
+                .group = group,
+                .rows = rows,
+                .scan = prefix ++ std.fmt.comptimePrint("_c{d}_boundaries_update4", .{channels}),
+                .replay = prefix ++ "_update4_warp_replay",
+            };
+        }
+    };
+    pub const single = Schedule.init(1, 14);
+    pub const pair = Schedule.init(2, 10);
+    pub const triple = Schedule.init(3, 7);
+    pub const max_group = triple.group;
 
-    pub fn useReplay(sm121: bool, n: usize, keys: usize, values: usize) bool {
-        return sm121 and n >= DeltaChunk.rows and keys == values;
+    /// A stripe owns whole keys. Its boundary pairs precede the packed
+    /// innovations, including those for a short last tile. The serial
+    /// schedule stores the per-token state adjoints in the same lease.
+    pub const Layout = struct {
+        rows: usize,
+        keys: usize,
+        group: usize,
+        stripe: usize,
+        edges: usize,
+        bytes: usize,
+
+        pub fn updateOffset(l: Layout) usize {
+            return l.stripe * l.group * l.edges * 2 * matrix_bytes;
+        }
+    };
+
+    pub fn layout(sm121: bool, n: usize, keys: usize, values: usize, budget: usize) !Layout {
+        if (n == 0 or keys == 0 or values == 0 or values % keys != 0) return error.InvalidShape;
+        const group = values / keys;
+        const schedule = switch (group) {
+            1 => single,
+            2 => pair,
+            3 => triple,
+            else => return error.InvalidShape,
+        };
+        // Both launch schedules address QKV as a signed, flat int index.
+        if (values > std.math.maxInt(i32) / dim / 3 or n > std.math.maxInt(i32) / dim / (2 * keys + values)) return error.InvalidShape;
+        const edges = if (sm121 and n >= DeltaChunk.rows) (n - 1) / schedule.rows else 0;
+        const per_value = if (edges != 0)
+            2 * edges * matrix_bytes + n * dim * @sizeOf(f32)
+        else
+            n * matrix_bytes;
+        const per_key = try std.math.mul(usize, group, per_value);
+        const stripe = @min(keys, @max(1, budget / per_key));
+        return .{ .rows = n, .keys = keys, .group = group, .stripe = stripe, .edges = edges, .bytes = stripe * per_key };
     }
 };
 
@@ -701,8 +749,12 @@ pub const bidirectional_delta_training_entries = .{
     .delta128_value_adjoint_f32 = "delta128_value_adjoint_f32",
     .delta128_key_adjoint_f32 = "delta128_key_adjoint_f32",
     .delta128_gate_adjoint_f32 = "delta128_gate_adjoint_f32",
-    .delta_boundaries = DeltaAdjoint.scan,
-    .delta_replay = DeltaAdjoint.replay,
+    .delta_boundaries = DeltaAdjoint.single.scan,
+    .delta_replay = DeltaAdjoint.single.replay,
+    .delta_boundaries_pair = DeltaAdjoint.pair.scan,
+    .delta_replay_pair = DeltaAdjoint.pair.replay,
+    .delta_boundaries_triple = DeltaAdjoint.triple.scan,
+    .delta_replay_triple = DeltaAdjoint.triple.replay,
     .delta_tensor_system = DeltaTensor.system,
     .delta_tensor_forward = DeltaTensor.forward,
     .delta_tensor_reverse = DeltaTensor.reverse,

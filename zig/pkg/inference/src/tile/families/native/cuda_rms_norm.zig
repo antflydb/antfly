@@ -345,3 +345,71 @@ pub const affine_training = struct {
         \\
     , .{ .entry = @import("../../cuda_standalone.zig").bidirectional_delta_training_entries.affine_vec4 });
 };
+
+pub const scalar_training = struct {
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\// Row norm and its input adjoint. Scale and offset are frozen.
+        \\extern "C" __global__ void {{row_norm_f32_vjp}}(const float *x,const float *w,const float *b,
+        \\        const float *dy,float *out,int width,float epsilon,float offset,
+        \\        int narrow,int narrow_normalized) {
+        \\    int row=(blockIdx.x*gridDim.y+blockIdx.y)*width;
+        \\    w+=blockIdx.y*width;
+        \\    float mean=0, sq=0, dot=0, sum=0;
+        \\    if(b) {
+        \\        for(int i=threadIdx.x;i<width;i+=blockDim.x) mean+=x[row+i];
+        \\        mean=total(mean)/width;
+        \\    }
+        \\    for(int i=threadIdx.x;i<width;i+=blockDim.x) {
+        \\        float v=x[row+i]-mean;
+        \\        sq+=v*v;
+        \\        if(dy) {
+        \\            float d=dy[row+i]*(w[i]+offset);
+        \\            if(narrow_normalized) d=bf16(d);
+        \\            sum+=d;
+        \\            dot+=d*v;
+        \\        }
+        \\    }
+        \\    float inv=rsqrtf(total(sq)/width+epsilon);
+        \\    if(dy) {
+        \\        dot=total(dot)*inv*inv/width;
+        \\        sum=b ? total(sum)/width : 0;
+        \\    }
+        \\    for(int i=threadIdx.x;i<width;i+=blockDim.x) {
+        \\        float v=x[row+i]-mean;
+        \\        float result;
+        \\        if(dy) {
+        \\            float d=dy[row+i]*(w[i]+offset);
+        \\            result=inv*((narrow_normalized ? bf16(d) : d)-sum-v*dot);
+        \\        } else {
+        \\            float normalized=v*inv;
+        \\            result=(narrow_normalized ? bf16(normalized) : normalized)*(w[i]+offset)+(b ? b[i] : 0.f);
+        \\        }
+        \\        out[row+i]=narrow ? bf16(result) : result;
+        \\    }
+        \\}
+        \\
+    , @import("../../cuda_standalone.zig").bidirectional_delta_training_entries);
+};
+
+pub const depthwise_training = struct {
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\// Four causal taps. Q and K use L2 normalization, only Q gets 1/sqrt(128).
+        \\extern "C" __global__ void {{causal_depthwise4_l2_f32_vjp}}(const float *x,const float *w,
+        \\        float *qkv,float *g,int kh,int vh,int narrow) {
+        \\    int head=blockIdx.x%(2*kh+vh), t=blockIdx.x/(2*kh+vh);
+        \\    int width=(2*kh+vh)*128,c=head*128+threadIdx.x,i=t*width+c;
+        \\    float v=antfly_causal_depthwise<true,false,false,false,4>(x,w,nullptr,t,c,width,4u,0u);
+        \\    if(narrow) v=bf16(v);
+        \\    float z=v*sigmoid(v), dz=g ? g[i] : 0;
+        \\    if(narrow) z=bf16(z);
+        \\    if(head<2*kh) {
+        \\        float inv=rsqrtf(total(z*z)+1e-6f), s=head<kh ? 0.08838834764831845f : 1.f;
+        \\        if(g) dz=(dz-z*inv*inv*total(dz*z))*inv*s;
+        \\        z*=inv*s;
+        \\    }
+        \\    if(g) g[i]=narrow ? bf16(bf16(dz)*silu_grad(v)) : dz*silu_grad(v);
+        \\    else qkv[i]=z;
+        \\}
+        \\
+    , @import("../../cuda_standalone.zig").bidirectional_delta_training_entries);
+};

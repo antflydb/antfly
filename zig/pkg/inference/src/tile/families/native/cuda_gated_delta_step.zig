@@ -30,6 +30,31 @@ pub const chunk = struct {
     const state = f.operand("previous").times(f.operand("decay")).plus(f.operand("update"));
     const tensor = @import("../../cuda_standalone.zig").DeltaTensor;
     const adjoint = @import("../../cuda_standalone.zig").DeltaAdjoint;
+    fn adjointEntries(comptime spec: adjoint.Schedule) []const u8 {
+        return program.render(
+            \\extern "C" __global__ void {{scan}}(
+            \\    const float* __restrict__ qkv, const float2* __restrict__ gates, const float* __restrict__ dy,
+            \\    float* __restrict__ error, float* __restrict__ grad, float* __restrict__ boundary, float4* __restrict__ updates, int n, int heads, int start) {
+            \\    if ((blockIdx.x / (D/C)) & 1) scan<true,{{group}},{{tile}}>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
+            \\    else scan<false,{{group}},{{tile}}>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
+            \\}
+            \\
+            \\extern "C" __global__ void {{replay}}(
+            \\    const float* __restrict__ qkv, const float2* __restrict__ gates,
+            \\    const float* __restrict__ dy, const float4* __restrict__ updates,
+            \\    const float* __restrict__ boundary, float* __restrict__ grad, float* __restrict__ dg,
+            \\    int n, int heads, int start) {
+            \\    replay<{{group}},{{tile}}>(qkv,gates,dy,updates,boundary,grad,dg,n,heads,start);
+            \\}
+            \\
+        , .{
+            .group = fmt("{d}", .{spec.group}),
+            .tile = fmt("{d}", .{spec.rows}),
+            .scan = spec.scan,
+            .replay = spec.replay,
+        });
+    }
+
     pub const source_0 = program.render(
         \\namespace delta_chunk {
         \\constexpr unsigned T = {{rows}}, D = {{dim}};
@@ -141,19 +166,19 @@ pub const chunk = struct {
         .state = state.renderNative(.{}, .{ .previous = "state[j]", .decay = "decay", .update = "delta[j]" }, null),
     }) ++ program.render(
         \\namespace delta_adjoint {
-        \\constexpr int D = {{dim}}, T = {{tile}};
+        \\constexpr int D = {{dim}};
         \\constexpr int C = {{channels}};
-        \\static_assert(D == 128 && T == 14 && C == 8);
+        \\static_assert(D == 128 && C == 8);
         \\
         \\// Independent scans over eight adjacent value channels. The backward scan requires
         \\// only the output cotangent, not the forward trajectory. Their warp
         \\// reductions retain the four-term lane order of the tokenwise scan.
-        \\template <bool reverse> static __device__ __forceinline__ void scan(
+        \\template <bool reverse, int G, int T> static __device__ __forceinline__ void scan(
         \\    const float* __restrict__ qkv, const float2* __restrict__ gates, const float* __restrict__ dy,
         \\    float* __restrict__ error, float* __restrict__ grad, float* __restrict__ boundary, float4* __restrict__ updates, int n, int heads, int start) {
         \\    const int lane = threadIdx.x, c = (blockIdx.x % (D/C))*C;
         \\    const int local = (blockIdx.x / (D/C)) / 2, h = start + local;
-        \\    const int slices = (n-1)/T;
+        \\    const int slices = (n-1)/T, keys = heads/G;
         \\    float states[C][4] = {};
         \\    #pragma unroll 1
         \\    for (int step = 0; step < n; ++step) {
@@ -165,7 +190,7 @@ pub const chunk = struct {
         \\        for (int idx = 0; idx < C; ++idx) {
         \\            const int channel = c+idx;
         \\            float* s = states[idx];
-        \\            const int q = (t*3*heads+h)*D, k = q+heads*D;
+        \\            const int q = (t*(2*keys+heads)+h/G)*D, k = q+keys*D;
         \\            const float2 g = gates[i];
         \\            float sum = 0;
         \\            #pragma unroll
@@ -186,7 +211,8 @@ pub const chunk = struct {
         \\        for (int idx = 0; idx < C; ++idx) {
         \\            const int channel = c+idx;
         \\            float* s = states[idx];
-        \\            const int k = (t*3*heads+heads+h)*D, v = k+heads*D+channel;
+        \\            const int row = t*(2*keys+heads);
+        \\            const int k = (row+keys+h/G)*D, v = (row+2*keys+h)*D+channel;
         \\            const float2 g = gates[i];
         \\            const float dot = dots[idx];
         \\            const float value = reverse ? dot*g.y : qkv[v]-dot;
@@ -216,13 +242,6 @@ pub const chunk = struct {
         \\    }
         \\}
         \\
-        \\extern "C" __global__ void {{scan}}(
-        \\    const float* __restrict__ qkv, const float2* __restrict__ gates, const float* __restrict__ dy,
-        \\    float* __restrict__ error, float* __restrict__ grad, float* __restrict__ boundary, float4* __restrict__ updates, int n, int heads, int start) {
-        \\    if ((blockIdx.x / (D/C)) & 1) scan<true>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
-        \\    else scan<false>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
-        \\}
-        \\
         \\// Compute one full 128-channel reduction per warp. Four values per lane
         \\// implement the first two XOR stages. The final two stages fold across
         \\// the four original warps after their partials have been rounded.
@@ -235,84 +254,96 @@ pub const chunk = struct {
         \\    x += __shfl_xor_sync(0xffffffff,x,16);
         \\    return x+__shfl_xor_sync(0xffffffff,x,8);
         \\}
-        \\extern "C" __global__ void {{replay}}(
+        \\template <int G, int T> static __device__ __forceinline__ void replay(
         \\    const float* __restrict__ qkv, const float2* __restrict__ gates,
         \\    const float* __restrict__ dy, const float4* __restrict__ updates,
         \\    const float* __restrict__ boundary, float* __restrict__ grad, float* __restrict__ dg,
         \\    int n, int heads, int start) {
         \\    const int slices = (n-1)/T, r = blockIdx.x % D, lane = threadIdx.x;
         \\    const int tile = (blockIdx.x / D) % (slices+1);
-        \\    const int local = (blockIdx.x / D) / (slices+1), h = start+local;
-        \\    const int slot = 2*(local*slices+tile);
-        \\    const float4* stripe = updates+local*n*(D/4);
-        \\    // Each eight-lane subgroup represents an original 32-lane warp.
-        \\    // Its lane i reconstructs i, i+8, i+16 and i+24 in that order.
+        \\    const int local = (blockIdx.x / D) / (slices+1);
+        \\    const int keys = heads/G, key_head = start/G+local, width = 2*keys+heads;
+        \\    // Each lane holds channels i, i+8, i+16, i+24 of the original warp.
+        \\    // Keep independent state and decay gradients for each value head.
         \\    const int base = (lane/8)*32+lane%8;
-        \\    // The uniform full-tile predicate lets the compiler skip per-row
-        \\    // bounds checks on both walks. Only the final partial tile needs them.
         \\    const bool complete = tile < n/T;
-        \\    float s[4], ds[4], previous[T][4];
+        \\    float s[G][4], ds[G][4], previous[T][G][4];
         \\    #pragma unroll
-        \\    for (int z = 0; z < 4; ++z) {
-        \\        const int c = base+8*z;
-        \\        s[z] = tile ? boundary[((slot-2)*D+c)*D+r] : 0.f;
-        \\        ds[z] = tile < slices ? boundary[((slot+1)*D+c)*D+r] : 0.f;
+        \\    for (int g = 0; g < G; ++g) {
+        \\        const int slot = 2*((local*G+g)*slices+tile);
+        \\        #pragma unroll
+        \\        for (int z = 0; z < 4; ++z) {
+        \\            const int c = base+8*z;
+        \\            s[g][z] = tile ? boundary[((slot-2)*D+c)*D+r] : 0.f;
+        \\            ds[g][z] = tile < slices ? boundary[((slot+1)*D+c)*D+r] : 0.f;
+        \\        }
         \\    }
         \\    #pragma unroll
         \\    for (int j = 0; j < T; ++j) {
-        \\        const int t = tile*T+j, i=t*heads+h;
+        \\        const int t = tile*T+j;
         \\        if (complete || t < n) {
-        \\            const float2 g=gates[i];
-        \\            const float4 v=stripe[t*(D/4)+lane];
-        \\            const float update[4]={v.x,v.y,v.z,v.w};
-        \\            const float key=qkv[(t*3*heads+heads+h)*D+r];
+        \\            const float key = qkv[(t*width+keys+key_head)*D+r];
         \\            #pragma unroll
-        \\            for (int z = 0; z < 4; ++z) {
-        \\                previous[j][z] = s[z];
-        \\                s[z] = g.x*s[z]+key*update[z];
+        \\            for (int g = 0; g < G; ++g) {
+        \\                const int head = local*G+g;
+        \\                const float decay = gates[t*heads+start+head].x;
+        \\                const float4 v = updates[(head*n+t)*(D/4)+lane];
+        \\                const float u[4] = {v.x,v.y,v.z,v.w};
+        \\                #pragma unroll
+        \\                for (int z = 0; z < 4; ++z) {
+        \\                    previous[j][g][z] = s[g][z];
+        \\                    s[g][z] = decay*s[g][z]+key*u[z];
+        \\                }
         \\            }
         \\        }
         \\    }
         \\    #pragma unroll
         \\    for (int j = T-1; j >= 0; --j) {
-        \\        const int t = tile*T+j, i=t*heads+h;
+        \\        const int t = tile*T+j;
         \\        if (complete || t < n) {
-        \\            const float2 g=gates[i];
-        \\            const float4 v=stripe[t*(D/4)+lane];
-        \\            const float update[4]={v.x,v.y,v.z,v.w};
-        \\            const int q=(t*3*heads+h)*D+r;
-        \\            const float key=qkv[q+heads*D];
-        \\            float dq[4], dk[4], da[4];
+        \\            const int q = (t*width+key_head)*D+r;
+        \\            const float key = qkv[q+keys*D];
+        \\            float dq[4] = {}, dk[4] = {};
+        \\            // Match the striped schedule: accumulate heads in increasing
+        \\            // order per channel, then apply the XOR tree once per key.
         \\            #pragma unroll
-        \\            for (int z = 0; z < 4; ++z) {
-        \\                const int c=base+8*z;
-        \\                const float seed=dy[i*D+c], dv=grad[(t*3*heads+2*heads+h)*D+c];
-        \\                const float u=update[z], prev=previous[j][z];
-        \\                ds[z]+=seed*qkv[q];
-        \\                dq[z]=s[z]*seed;
-        \\                dk[z]=ds[z]*u-dv*g.x*prev;
-        \\                da[z]=(ds[z]-key*dv)*prev;
-        \\                ds[z]=g.x*(ds[z]-key*dv);
-        \\                s[z]=prev;
+        \\            for (int g = 0; g < G; ++g) {
+        \\                const int head = local*G+g, h = start+head, i = t*heads+h;
+        \\                const float decay = gates[i].x;
+        \\                const float4 v = updates[(head*n+t)*(D/4)+lane];
+        \\                const float u[4] = {v.x,v.y,v.z,v.w};
+        \\                float da[4];
+        \\                #pragma unroll
+        \\                for (int z = 0; z < 4; ++z) {
+        \\                    const int c = base+8*z;
+        \\                    const float seed = dy[i*D+c], dv = grad[(t*width+2*keys+h)*D+c];
+        \\                    const float prev = previous[j][g][z];
+        \\                    const float d = ds[g][z]+seed*qkv[q];
+        \\                    dq[z] += s[g][z]*seed;
+        \\                    dk[z] += d*u[z]-dv*decay*prev;
+        \\                    da[z] = (d-key*dv)*prev;
+        \\                    ds[g][z] = decay*(d-key*dv);
+        \\                    s[g][z] = prev;
+        \\                }
+        \\                const float d = fold(da);
+        \\                if (lane == 0) dg[i*D+r] = d;
         \\            }
-        \\            const float a=fold(dq), b=fold(dk), d=fold(da);
+        \\            const float a = fold(dq), b = fold(dk);
         \\            if (lane == 0) {
-        \\                grad[q]=a;
-        \\                grad[q+heads*D]=b;
-        \\                dg[i*D+r]=d;
+        \\                grad[q] = a;
+        \\                grad[q+keys*D] = b;
         \\            }
         \\        }
         \\    }
         \\}
-        \\} // namespace delta_adjoint
         \\
     , .{
         .dim = fmt("{d}", .{adjoint.dim}),
-        .tile = fmt("{d}", .{adjoint.rows}),
         .channels = fmt("{d}", .{adjoint.channels}),
-        .scan = adjoint.scan,
-        .replay = adjoint.replay,
-    }) ++ program.render(
+    }) ++ adjointEntries(adjoint.single) ++ adjointEntries(adjoint.pair) ++ adjointEntries(adjoint.triple) ++
+        \\} // namespace delta_adjoint
+        \\
+    ++ program.render(
         \\namespace delta_tile {
         \\constexpr int T={{rows}}, D={{dim}}, N=T/16, K=D/16;
         \\static_assert(T == 64 && D == 2*T);
@@ -803,5 +834,127 @@ pub const chunk = struct {
         .pairs = tensor.pairs,
         .finish = tensor.finish,
         .gates = tensor.gates,
+    });
+};
+
+pub const striped = struct {
+    const catalog = @import("../../cuda_standalone.zig");
+    const entries = catalog.bidirectional_delta_training_entries;
+    pub const source_0 = @import("../../native_program.zig").render(
+        \\extern "C" __global__ void {{delta_gates_f32}}(const float *a,const float *b,const float *log_a,
+        \\        const float *bias,float2 *gates,int vh,int n,int narrow) {
+        \\    int i=blockIdx.x*blockDim.x+threadIdx.x;
+        \\    if(i>=n) return;
+        \\    float v=a[i]+bias[i%vh];
+        \\    float beta=sigmoid(b[i]);
+        \\    gates[i]=make_float2(expf(-expf(log_a[i%vh])*(v>20 ? v : log1pf(expf(v)))),narrow ? bf16(beta) : beta);
+        \\}
+        \\
+        \\// One warp per value channel. S = decay*Sprev + k*u, u = beta*(v - decay*k.Sprev).
+        \\// Retain the prediction error, never the state trajectory, on the forward pass.
+        \\extern "C" __global__ void {{delta128_innovation_f32}}(const float *qkv,const float2 *gates,
+        \\        float *core,float *residual,int n,int kh,int vh) {
+        \\    int h=blockIdx.x/128,c=blockIdx.x%128,lane=threadIdx.x;
+        \\    float s[4]={};
+        \\    for(int t=0;t<n;t++) {
+        \\        int i=t*vh+h, base=t*(2*kh+vh)*128;
+        \\        const float *q=qkv+base+h/(vh/kh)*128, *k=q+128*kh;
+        \\        float2 g=gates[i];
+        \\        float pred=0;
+        \\        #pragma unroll
+        \\        for(int j=0;j<4;j++) {
+        \\            s[j]*=g.x;
+        \\            pred+=s[j]*k[lane+32*j];
+        \\        }
+        \\        float e=qkv[base+(2*kh+h)*128+c]-warp_sum(pred);
+        \\        float y=0;
+        \\        #pragma unroll
+        \\        for(int j=0;j<4;j++) {
+        \\            s[j]+=k[lane+32*j]*(g.y*e);
+        \\            y+=s[j]*q[lane+32*j];
+        \\        }
+        \\        y=warp_sum(y);
+        \\        if(!lane) {
+        \\            core[i*128+c]=y;
+        \\            residual[i*128+c]=e;
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\// Reverse scan independent of S. Only this scan's dS is materialized,
+        \\// for a bounded stripe of heads. The forward scan below reconstructs S.
+        \\extern "C" __global__ void {{delta128_value_adjoint_f32}}(const float *qkv,const float2 *gates,
+        \\        const float *dy,float *ds,float *grad,int n,int kh,int vh,int start) {
+        \\    int h=start+blockIdx.x/128,c=blockIdx.x%128,lane=threadIdx.x;
+        \\    float s[4]={};
+        \\    for(int t=n-1;t>=0;t--) {
+        \\        int i=t*vh+h,base=t*(2*kh+vh)*128;
+        \\        const float *q=qkv+base+h/(vh/kh)*128,*k=q+128*kh;
+        \\        float2 g=gates[i];
+        \\        float du=0;
+        \\        #pragma unroll
+        \\        for(int j=0;j<4;j++) {
+        \\            int r=lane+32*j;
+        \\            s[j]+=dy[i*128+c]*q[r];
+        \\            ds[((size_t)t*gridDim.x+blockIdx.x)*128+r]=s[j];
+        \\            du+=s[j]*k[r];
+        \\        }
+        \\        float dv=warp_sum(du)*g.y;
+        \\        if(!lane) grad[base+(2*kh+h)*128+c]=dv;
+        \\        #pragma unroll
+        \\        for(int j=0;j<4;j++) s[j]=g.x*(s[j]-k[lane+32*j]*dv);
+        \\    }
+        \\}
+        \\
+        \\// A block per key channel reduces value channels in a fixed order. Repeated
+        \\// heads are reduced locally, so no gradient uses a floating point atomic.
+        \\extern "C" __global__ void {{delta128_key_adjoint_f32}}(const float *qkv,const float2 *gates,
+        \\        const float *dy,const float *e,const float *ds,float *grad,float *dg,int n,int kh,int vh,int start) {
+        \\    int key=blockIdx.x/128,r=blockIdx.x%128,c=threadIdx.x,group=vh/kh;
+        \\    float state[{{groups}}]={};
+        \\    for(int t=0;t<n;t++) {
+        \\        int base=t*(2*kh+vh)*128, qi=base+(start/group+key)*128+r;
+        \\        float k=qkv[qi+kh*128],dq=0,dk=0;
+        \\        for(int j=0;j<group;j++) {
+        \\            int h=start+key*group+j,i=t*vh+h;
+        \\            float2 g=gates[i];
+        \\            float u=g.y*e[i*128+c];
+        \\            float dv=grad[base+(2*kh+h)*128+c];
+        \\            float d=ds[(((size_t)t*gridDim.x*group+(h-start)*128+c)*128)+r];
+        \\            float decay_grad=total((d-k*dv)*state[j]);
+        \\            if(!c) dg[i*128+r]=decay_grad;
+        \\            dk+=d*u-dv*g.x*state[j];
+        \\            state[j]=g.x*state[j]+k*u;
+        \\            dq+=state[j]*dy[i*128+c];
+        \\        }
+        \\        dq=total(dq);
+        \\        dk=total(dk);
+        \\        if(!c) {
+        \\            grad[qi]=dq;
+        \\            grad[qi+kh*128]=dk;
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\extern "C" __global__ void {{delta128_gate_adjoint_f32}}(const float *a,const float *log_a,
+        \\        const float *bias,const float2 *gates,const float *e,const float *dg,
+        \\        const float *grad,float *da,float *db,int kh,int vh,int narrow) {
+        \\    int i=blockIdx.x, h=i%vh, t=i/vh, c=threadIdx.x;
+        \\    float2 g=gates[i];
+        \\    float dv=grad[(t*(2*kh+vh)+2*kh+h)*128+c];
+        \\    float product=total(dv*e[i*128+c]);
+        \\    float b=narrow && g.y>0 ? sigmoid_grad_bf16(bf16(product/g.y),g.y) : product*(1-g.y);
+        \\    float v=a[i]+bias[h];
+        \\    float x=total(dg[i*128+c])*g.x*(-expf(log_a[h]))*(v>20 ? 1.f : sigmoid(v));
+        \\    if(!c) { da[i]=narrow ? bf16(x) : x; db[i]=narrow ? bf16(b) : b; }
+        \\}
+        \\
+    , .{
+        .delta_gates_f32 = entries.delta_gates_f32,
+        .delta128_innovation_f32 = entries.delta128_innovation_f32,
+        .delta128_value_adjoint_f32 = entries.delta128_value_adjoint_f32,
+        .delta128_key_adjoint_f32 = entries.delta128_key_adjoint_f32,
+        .delta128_gate_adjoint_f32 = entries.delta128_gate_adjoint_f32,
+        .groups = @import("std").fmt.comptimePrint("{d}", .{catalog.DeltaAdjoint.max_group}),
     });
 };

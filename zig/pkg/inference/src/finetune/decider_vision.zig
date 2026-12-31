@@ -1501,23 +1501,27 @@ test "Decider CUDA hybrid adjoints match directional differences for repeated he
     const n = 6;
     const v = 3;
     const k = 1;
-    const w = (2 * k + v) * 128;
-    const p = Frame.Delta{ .n = n, .kh = k, .vh = v, .mixed = try testData(&f, n * w, 1), .z = try testData(&f, n * v * 128, 2), .a = try testData(&f, n * v, 3), .b = try testData(&f, n * v, 4), .conv = try testData(&f, w * 4, 5), .log_a = try testData(&f, v, 6), .bias = try testData(&f, v, 7), .w = try testData(&f, 128, 8), .eps = 1e-6 };
-    const dy = try testData(&f, n * v * 128, 9);
-    const gradients = (try f.delta(p, dy)).grad;
     const eps = 0.002;
-    inline for (.{ "mixed", "z", "b", "a" }, 0..) |field, i| {
-        const base = @field(p, field);
-        const tangent = try testData(&f, kernels.count(base), 13 + i);
-        var pair: [2]f64 = undefined;
-        for ([_]f32{ eps, -eps }, 0..) |sign, j| {
-            var probe = p;
-            @field(probe, field) = try f.add(base, try f.scale(tangent, sign));
-            pair[j] = try inner(&f, (try f.delta(probe, null)).output, dy);
+    // Exercise the striped and chunked reverse passes with three values
+    // per key, including a partial replay tile in the longer sequence.
+    for ([_]usize{ n, 65 }) |tokens| {
+        const w = (2 * k + v) * 128;
+        const p = Frame.Delta{ .n = tokens, .kh = k, .vh = v, .mixed = try testData(&f, tokens * w, 1), .z = try testData(&f, tokens * v * 128, 2), .a = try testData(&f, tokens * v, 3), .b = try testData(&f, tokens * v, 4), .conv = try testData(&f, w * 4, 5), .log_a = try testData(&f, v, 6), .bias = try testData(&f, v, 7), .w = try testData(&f, 128, 8), .eps = 1e-6 };
+        const dy = try testData(&f, tokens * v * 128, 9);
+        const gradients = (try f.delta(p, dy)).grad;
+        inline for (.{ "mixed", "z", "b", "a" }, 0..) |field, i| {
+            const base = @field(p, field);
+            const tangent = try testData(&f, kernels.count(base), 13 + i);
+            var pair: [2]f64 = undefined;
+            for ([_]f32{ eps, -eps }, 0..) |sign, j| {
+                var probe = p;
+                @field(probe, field) = try f.add(base, try f.scale(tangent, sign));
+                pair[j] = try inner(&f, (try f.delta(probe, null)).output, dy);
+            }
+            const numeric = (pair[0] - pair[1]) / (2 * eps);
+            const analytic = try inner(&f, gradients[i], tangent);
+            try std.testing.expectApproxEqAbs(numeric, analytic, 0.001 + 0.003 * @abs(numeric));
         }
-        const numeric = (pair[0] - pair[1]) / (2 * eps);
-        const analytic = try inner(&f, gradients[i], tangent);
-        try std.testing.expectApproxEqAbs(numeric, analytic, 0.001 + 0.003 * @abs(numeric));
     }
     const pos = [_]u32{ 0, 1, 2, 3, 4, 5, 0, 1, 1, 2, 3, 4, 0, 1, 2, 1, 3, 4 };
     const att = Frame.Attention{ .n = n, .heads = v, .kv = k, .dim = 16, .rotary = 12, .theta = 10000, .height = 2, .width = 2, .pos = try positions(&f, &pos) };

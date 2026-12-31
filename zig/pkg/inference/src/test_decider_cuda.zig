@@ -13,21 +13,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-test "Decider CUDA delta adjoint replay admits only qualified expanded heads" {
+test "Decider CUDA delta adjoint replay respects expanded and grouped head schedules" {
     try built_architectures.skipUnless(.gpt);
     const testing = @import("std").testing;
     const schedule = @import("tile/cuda_standalone.zig").DeltaAdjoint;
-    try testing.expect(!schedule.useReplay(false, 131, 32, 32));
-    try testing.expect(!schedule.useReplay(true, 131, 16, 32));
-    try testing.expect(!schedule.useReplay(true, 63, 32, 32));
-    try testing.expect(schedule.useReplay(true, 64, 32, 32));
-    try testing.expect(schedule.useReplay(true, 1461, 48, 48));
+    const budget = 256 << 20;
+    try testing.expectEqual(0, (try schedule.layout(false, 131, 32, 32, budget)).edges);
+    try testing.expectEqual(0, (try schedule.layout(true, 63, 32, 32, budget)).edges);
     try testing.expectEqual(8, schedule.channels);
     try testing.expectEqual(0, schedule.dim % schedule.channels);
-    try testing.expectEqual(4, schedule.boundaries(64));
-    try testing.expectEqual(4, schedule.boundaries(70));
-    try testing.expectEqual(5, schedule.boundaries(71));
-    try testing.expectEqual(104, schedule.boundaries(1461));
+    try testing.expectEqual(4, (try schedule.layout(true, 64, 32, 32, budget)).edges);
+    try testing.expectEqual(4, (try schedule.layout(true, 70, 32, 32, budget)).edges);
+    try testing.expectEqual(5, (try schedule.layout(true, 71, 32, 32, budget)).edges);
+    try testing.expectEqual(104, (try schedule.layout(true, 1461, 48, 48, budget)).edges);
+    const pair = try schedule.layout(true, 131, 16, 32, budget);
+    try testing.expectEqual(13, pair.edges);
+    try testing.expectEqual(pair.bytes, pair.updateOffset() + 131 * 32 * 128 * @sizeOf(f32));
+    const triple = try schedule.layout(true, 1461, 16, 48, budget);
+    try testing.expectEqual(208, triple.edges);
+    try testing.expect(triple.stripe < triple.keys and triple.bytes <= budget);
 }
 
 test "Decider CUDA BF16 delta fragment schedule accounts for tails and caps replay scratch" {

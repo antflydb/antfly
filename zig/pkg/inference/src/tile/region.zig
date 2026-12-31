@@ -31,6 +31,7 @@ pub const Region = struct { path: []const u8, begin: []const u8, end: []const u8
 
 pub const metal_kernels_m = "src/backends/metal_kernels.m";
 pub const cuda_bundle = "src/ops/cuda/artifacts/inference_cuda_kernels.cu";
+pub const cuda_training = "src/ops/cuda/prototypes/bidirectional_delta_training.cu";
 /// Indent of the C-string lines inside metal_kernels.m.
 pub const metal_indent = "           ";
 

@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// tile-codegen:begin training.arithmetic_f32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../../gpu/depthwise_program.h"
 #include <math.h>
 #include <cuda_bf16.h>
@@ -47,7 +48,9 @@ static __device__ float total(float x) {
     __syncthreads();
     return warp_sum(i%32 < blockDim.x/32 ? sums[i%32] : 0.f);
 }
+// tile-codegen:end training.arithmetic_f32 family
 
+// tile-codegen:begin normalization.rows_f32_vjp family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Row norm and its input adjoint. Scale and offset are frozen.
 extern "C" __global__ void row_norm_f32_vjp(const float *x,const float *w,const float *b,
         const float *dy,float *out,int width,float epsilon,float offset,
@@ -87,7 +90,9 @@ extern "C" __global__ void row_norm_f32_vjp(const float *x,const float *w,const 
         out[row+i]=narrow ? bf16(result) : result;
     }
 }
+// tile-codegen:end normalization.rows_f32_vjp family
 
+// tile-codegen:begin projection.product_f32_vjp family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // SiLU product, sigmoid product, tanh GELU and erf GELU respectively.
 extern "C" __global__ void activation_product_f32_vjp(const float *x,const float *y,
         const float *dy,float *dx,float *other,int n,int op,int narrow,int float_gate) {
@@ -125,7 +130,9 @@ extern "C" __global__ void activation_product_f32_vjp(const float *x,const float
     float result=dy ? dy[i]*da : a;
     dx[i]=narrow ? bf16(result) : result;
 }
+// tile-codegen:end projection.product_f32_vjp family
 
+// tile-codegen:begin projection.low_rank_bf16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void add_low_rank_bf16(const void *base,float *delta,float scale,int dtype,int n) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n) return;
@@ -133,7 +140,9 @@ extern "C" __global__ void add_low_rank_bf16(const void *base,float *delta,float
         __half2float(((const half*)base)[i]) : __bfloat162float(((const __nv_bfloat16*)base)[i]);
     delta[i]=__bfloat162float(__float2bfloat16(w+scale*delta[i]));
 }
+// tile-codegen:end projection.low_rank_bf16 family
 
+// tile-codegen:begin reduce.rotary.grouped_f32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Token-major <-> head-major. Transposing the repetition of a KV head
 // sums over its query group. The transpose of a rotary pair negates sine.
 extern "C" __global__ void rotary_grouped_heads_f32(const float *x,float *y,
@@ -168,7 +177,9 @@ extern "C" __global__ void rotary_grouped_heads_f32(const float *x,float *y,
     if(inverse) y[i]=u;
     else for(int j=0;j<repeat;j++) y[((h*repeat+j)*n+t)*dim+d]=u;
 }
+// tile-codegen:end reduce.rotary.grouped_f32 family
 
+// tile-codegen:begin attention.scaled_rows_f32_vjp family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void softmax_rows_scaled_f32_vjp(float *x,const float *p,int n,float scale) {
     __shared__ float maxima[256];
     int lane=threadIdx.x;
@@ -192,7 +203,9 @@ extern "C" __global__ void softmax_rows_scaled_f32_vjp(float *x,const float *p,i
     sum=total(sum);
     for(int i=lane;i<n;i+=256) x[i]=p ? scale*p[i]*(x[i]-sum) : x[i]/sum;
 }
+// tile-codegen:end attention.scaled_rows_f32_vjp family
 
+// tile-codegen:begin normalization.depthwise4_l2_f32_vjp family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Four causal taps. Q and K use L2 normalization, only Q gets 1/sqrt(128).
 extern "C" __global__ void causal_depthwise4_l2_f32_vjp(const float *x,const float *w,
         float *qkv,float *g,int kh,int vh,int narrow) {
@@ -210,6 +223,9 @@ extern "C" __global__ void causal_depthwise4_l2_f32_vjp(const float *x,const flo
     if(g) g[i]=narrow ? bf16(bf16(dz)*silu_grad(v)) : dz*silu_grad(v);
     else qkv[i]=z;
 }
+// tile-codegen:end normalization.depthwise4_l2_f32_vjp family
+
+// tile-codegen:begin recurrence.delta_striped_f32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void delta_gates_f32(const float *a,const float *b,const float *log_a,
         const float *bias,float2 *gates,int vh,int n,int narrow) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -317,6 +333,7 @@ extern "C" __global__ void delta128_gate_adjoint_f32(const float *a,const float 
     float x=total(dg[i*128+c])*g.x*(-expf(log_a[h]))*(v>20 ? 1.f : sigmoid(v));
     if(!c) { da[i]=narrow ? bf16(x) : x; db[i]=narrow ? bf16(b) : b; }
 }
+// tile-codegen:end recurrence.delta_striped_f32 family
 
 // tile-codegen:begin attention.hsd_bf16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/online_attention_bf16.cuh"
@@ -705,19 +722,19 @@ extern "C" __global__ void antfly_delta_f32_d128_t64_update(
 }
 } // namespace delta_chunk
 namespace delta_adjoint {
-constexpr int D = 128, T = 14;
+constexpr int D = 128;
 constexpr int C = 8;
-static_assert(D == 128 && T == 14 && C == 8);
+static_assert(D == 128 && C == 8);
 
 // Independent scans over eight adjacent value channels. The backward scan requires
 // only the output cotangent, not the forward trajectory. Their warp
 // reductions retain the four-term lane order of the tokenwise scan.
-template <bool reverse> static __device__ __forceinline__ void scan(
+template <bool reverse, int G, int T> static __device__ __forceinline__ void scan(
     const float* __restrict__ qkv, const float2* __restrict__ gates, const float* __restrict__ dy,
     float* __restrict__ error, float* __restrict__ grad, float* __restrict__ boundary, float4* __restrict__ updates, int n, int heads, int start) {
     const int lane = threadIdx.x, c = (blockIdx.x % (D/C))*C;
     const int local = (blockIdx.x / (D/C)) / 2, h = start + local;
-    const int slices = (n-1)/T;
+    const int slices = (n-1)/T, keys = heads/G;
     float states[C][4] = {};
     #pragma unroll 1
     for (int step = 0; step < n; ++step) {
@@ -729,7 +746,7 @@ template <bool reverse> static __device__ __forceinline__ void scan(
         for (int idx = 0; idx < C; ++idx) {
             const int channel = c+idx;
             float* s = states[idx];
-            const int q = (t*3*heads+h)*D, k = q+heads*D;
+            const int q = (t*(2*keys+heads)+h/G)*D, k = q+keys*D;
             const float2 g = gates[i];
             float sum = 0;
             #pragma unroll
@@ -750,7 +767,8 @@ template <bool reverse> static __device__ __forceinline__ void scan(
         for (int idx = 0; idx < C; ++idx) {
             const int channel = c+idx;
             float* s = states[idx];
-            const int k = (t*3*heads+heads+h)*D, v = k+heads*D+channel;
+            const int row = t*(2*keys+heads);
+            const int k = (row+keys+h/G)*D, v = (row+2*keys+h)*D+channel;
             const float2 g = gates[i];
             const float dot = dots[idx];
             const float value = reverse ? dot*g.y : qkv[v]-dot;
@@ -780,13 +798,6 @@ template <bool reverse> static __device__ __forceinline__ void scan(
     }
 }
 
-extern "C" __global__ void antfly_delta_f32_d128_t14_c8_boundaries_update4(
-    const float* __restrict__ qkv, const float2* __restrict__ gates, const float* __restrict__ dy,
-    float* __restrict__ error, float* __restrict__ grad, float* __restrict__ boundary, float4* __restrict__ updates, int n, int heads, int start) {
-    if ((blockIdx.x / (D/C)) & 1) scan<true>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
-    else scan<false>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
-}
-
 // Compute one full 128-channel reduction per warp. Four values per lane
 // implement the first two XOR stages. The final two stages fold across
 // the four original warps after their partials have been rounded.
@@ -799,74 +810,129 @@ static __device__ __forceinline__ float fold(const float (&v)[4]) {
     x += __shfl_xor_sync(0xffffffff,x,16);
     return x+__shfl_xor_sync(0xffffffff,x,8);
 }
-extern "C" __global__ void antfly_delta_f32_d128_t14_update4_warp_replay(
+template <int G, int T> static __device__ __forceinline__ void replay(
     const float* __restrict__ qkv, const float2* __restrict__ gates,
     const float* __restrict__ dy, const float4* __restrict__ updates,
     const float* __restrict__ boundary, float* __restrict__ grad, float* __restrict__ dg,
     int n, int heads, int start) {
     const int slices = (n-1)/T, r = blockIdx.x % D, lane = threadIdx.x;
     const int tile = (blockIdx.x / D) % (slices+1);
-    const int local = (blockIdx.x / D) / (slices+1), h = start+local;
-    const int slot = 2*(local*slices+tile);
-    const float4* stripe = updates+local*n*(D/4);
-    // Each eight-lane subgroup represents an original 32-lane warp.
-    // Its lane i reconstructs i, i+8, i+16 and i+24 in that order.
+    const int local = (blockIdx.x / D) / (slices+1);
+    const int keys = heads/G, key_head = start/G+local, width = 2*keys+heads;
+    // Each lane holds channels i, i+8, i+16, i+24 of the original warp.
+    // Keep independent state and decay gradients for each value head.
     const int base = (lane/8)*32+lane%8;
-    // The uniform full-tile predicate lets the compiler skip per-row
-    // bounds checks on both walks. Only the final partial tile needs them.
     const bool complete = tile < n/T;
-    float s[4], ds[4], previous[T][4];
+    float s[G][4], ds[G][4], previous[T][G][4];
     #pragma unroll
-    for (int z = 0; z < 4; ++z) {
-        const int c = base+8*z;
-        s[z] = tile ? boundary[((slot-2)*D+c)*D+r] : 0.f;
-        ds[z] = tile < slices ? boundary[((slot+1)*D+c)*D+r] : 0.f;
+    for (int g = 0; g < G; ++g) {
+        const int slot = 2*((local*G+g)*slices+tile);
+        #pragma unroll
+        for (int z = 0; z < 4; ++z) {
+            const int c = base+8*z;
+            s[g][z] = tile ? boundary[((slot-2)*D+c)*D+r] : 0.f;
+            ds[g][z] = tile < slices ? boundary[((slot+1)*D+c)*D+r] : 0.f;
+        }
     }
     #pragma unroll
     for (int j = 0; j < T; ++j) {
-        const int t = tile*T+j, i=t*heads+h;
+        const int t = tile*T+j;
         if (complete || t < n) {
-            const float2 g=gates[i];
-            const float4 v=stripe[t*(D/4)+lane];
-            const float update[4]={v.x,v.y,v.z,v.w};
-            const float key=qkv[(t*3*heads+heads+h)*D+r];
+            const float key = qkv[(t*width+keys+key_head)*D+r];
             #pragma unroll
-            for (int z = 0; z < 4; ++z) {
-                previous[j][z] = s[z];
-                s[z] = g.x*s[z]+key*update[z];
+            for (int g = 0; g < G; ++g) {
+                const int head = local*G+g;
+                const float decay = gates[t*heads+start+head].x;
+                const float4 v = updates[(head*n+t)*(D/4)+lane];
+                const float u[4] = {v.x,v.y,v.z,v.w};
+                #pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    previous[j][g][z] = s[g][z];
+                    s[g][z] = decay*s[g][z]+key*u[z];
+                }
             }
         }
     }
     #pragma unroll
     for (int j = T-1; j >= 0; --j) {
-        const int t = tile*T+j, i=t*heads+h;
+        const int t = tile*T+j;
         if (complete || t < n) {
-            const float2 g=gates[i];
-            const float4 v=stripe[t*(D/4)+lane];
-            const float update[4]={v.x,v.y,v.z,v.w};
-            const int q=(t*3*heads+h)*D+r;
-            const float key=qkv[q+heads*D];
-            float dq[4], dk[4], da[4];
+            const int q = (t*width+key_head)*D+r;
+            const float key = qkv[q+keys*D];
+            float dq[4] = {}, dk[4] = {};
+            // Match the striped schedule: accumulate heads in increasing
+            // order per channel, then apply the XOR tree once per key.
             #pragma unroll
-            for (int z = 0; z < 4; ++z) {
-                const int c=base+8*z;
-                const float seed=dy[i*D+c], dv=grad[(t*3*heads+2*heads+h)*D+c];
-                const float u=update[z], prev=previous[j][z];
-                ds[z]+=seed*qkv[q];
-                dq[z]=s[z]*seed;
-                dk[z]=ds[z]*u-dv*g.x*prev;
-                da[z]=(ds[z]-key*dv)*prev;
-                ds[z]=g.x*(ds[z]-key*dv);
-                s[z]=prev;
+            for (int g = 0; g < G; ++g) {
+                const int head = local*G+g, h = start+head, i = t*heads+h;
+                const float decay = gates[i].x;
+                const float4 v = updates[(head*n+t)*(D/4)+lane];
+                const float u[4] = {v.x,v.y,v.z,v.w};
+                float da[4];
+                #pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    const int c = base+8*z;
+                    const float seed = dy[i*D+c], dv = grad[(t*width+2*keys+h)*D+c];
+                    const float prev = previous[j][g][z];
+                    const float d = ds[g][z]+seed*qkv[q];
+                    dq[z] += s[g][z]*seed;
+                    dk[z] += d*u[z]-dv*decay*prev;
+                    da[z] = (d-key*dv)*prev;
+                    ds[g][z] = decay*(d-key*dv);
+                    s[g][z] = prev;
+                }
+                const float d = fold(da);
+                if (lane == 0) dg[i*D+r] = d;
             }
-            const float a=fold(dq), b=fold(dk), d=fold(da);
+            const float a = fold(dq), b = fold(dk);
             if (lane == 0) {
-                grad[q]=a;
-                grad[q+heads*D]=b;
-                dg[i*D+r]=d;
+                grad[q] = a;
+                grad[q+keys*D] = b;
             }
         }
     }
+}
+extern "C" __global__ void antfly_delta_f32_d128_t14_c8_boundaries_update4(
+    const float* __restrict__ qkv, const float2* __restrict__ gates, const float* __restrict__ dy,
+    float* __restrict__ error, float* __restrict__ grad, float* __restrict__ boundary, float4* __restrict__ updates, int n, int heads, int start) {
+    if ((blockIdx.x / (D/C)) & 1) scan<true,1,14>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
+    else scan<false,1,14>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
+}
+
+extern "C" __global__ void antfly_delta_f32_d128_t14_update4_warp_replay(
+    const float* __restrict__ qkv, const float2* __restrict__ gates,
+    const float* __restrict__ dy, const float4* __restrict__ updates,
+    const float* __restrict__ boundary, float* __restrict__ grad, float* __restrict__ dg,
+    int n, int heads, int start) {
+    replay<1,14>(qkv,gates,dy,updates,boundary,grad,dg,n,heads,start);
+}
+extern "C" __global__ void antfly_delta_f32_d128_t10_g2_c8_boundaries_update4(
+    const float* __restrict__ qkv, const float2* __restrict__ gates, const float* __restrict__ dy,
+    float* __restrict__ error, float* __restrict__ grad, float* __restrict__ boundary, float4* __restrict__ updates, int n, int heads, int start) {
+    if ((blockIdx.x / (D/C)) & 1) scan<true,2,10>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
+    else scan<false,2,10>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
+}
+
+extern "C" __global__ void antfly_delta_f32_d128_t10_g2_update4_warp_replay(
+    const float* __restrict__ qkv, const float2* __restrict__ gates,
+    const float* __restrict__ dy, const float4* __restrict__ updates,
+    const float* __restrict__ boundary, float* __restrict__ grad, float* __restrict__ dg,
+    int n, int heads, int start) {
+    replay<2,10>(qkv,gates,dy,updates,boundary,grad,dg,n,heads,start);
+}
+extern "C" __global__ void antfly_delta_f32_d128_t7_g3_c8_boundaries_update4(
+    const float* __restrict__ qkv, const float2* __restrict__ gates, const float* __restrict__ dy,
+    float* __restrict__ error, float* __restrict__ grad, float* __restrict__ boundary, float4* __restrict__ updates, int n, int heads, int start) {
+    if ((blockIdx.x / (D/C)) & 1) scan<true,3,7>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
+    else scan<false,3,7>(qkv,gates,dy,error,grad,boundary,updates,n,heads,start);
+}
+
+extern "C" __global__ void antfly_delta_f32_d128_t7_g3_update4_warp_replay(
+    const float* __restrict__ qkv, const float2* __restrict__ gates,
+    const float* __restrict__ dy, const float4* __restrict__ updates,
+    const float* __restrict__ boundary, float* __restrict__ grad, float* __restrict__ dg,
+    int n, int heads, int start) {
+    replay<3,7>(qkv,gates,dy,updates,boundary,grad,dg,n,heads,start);
 }
 } // namespace delta_adjoint
 namespace delta_tile {

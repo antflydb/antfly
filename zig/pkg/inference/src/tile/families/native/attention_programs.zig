@@ -122,6 +122,10 @@ pub const cuda_vision_online = struct {
     pub const source_1 = cuda_tensor_online.source_1;
 };
 
+pub const cuda_online_bf16_rows = struct {
+    pub const source_0 = tile.native_attention.OnlineBf16.cuda_rows;
+};
+
 /// Supply the same physical dimensions to the launch and the generated
 /// specialization. Scaling applies to the completed dot before online softmax.
 pub const cuda_hsd_bf16 = struct {

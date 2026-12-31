@@ -27,7 +27,9 @@ const OnlineAttention = catalog.Bf16HeadMajorAttention;
 const VectorRowNorm = catalog.VectorRowNorm;
 const Chunk = catalog.DeltaChunk;
 pub const DeltaTensor = catalog.DeltaTensor;
-const Adjoint = catalog.DeltaAdjoint;
+pub const Adjoint = catalog.DeltaAdjoint;
+const Buffer = @import("buffer.zig").DeviceBuffer;
+const CudaContext = @import("context.zig").CudaContext;
 const CT = ops.CT;
 const tensor = cuda.tensorFromCt;
 pub const Program = embedded.EmbeddedModule(struct {
@@ -129,6 +131,57 @@ fn check(x: CT, n: usize) !void {
     if (count(x) != n or n == 0 or n > std.math.maxInt(i32) or tensor(x).buffer.len < n * 4) return error.InvalidShape;
 }
 
+/// Both training executors consume the same D128 schedule. The retained
+/// tape already has the residual, while a checkpointed block may recompute
+/// it. In either case the two scans and the replay share one scratch lease.
+pub const DeltaScan = struct {
+    qkv: u64,
+    gates: u64,
+    seed: u64,
+    residual: u64,
+    grad: u64,
+    decay_grad: u64,
+
+    pub fn plan(ctx: *const CudaContext, n: usize, keys: usize, values: usize, budget: usize) !Adjoint.Layout {
+        const info = ctx.info;
+        return Adjoint.layout(info.compute_major == 12 and info.compute_minor == 1, n, keys, values, budget);
+    }
+
+    pub fn backward(s: DeltaScan, program: *const Program, ctx: *CudaContext, layout: Adjoint.Layout, scratch: Buffer) !void {
+        if (scratch.len < layout.bytes) return error.InvalidShape;
+        const rows = try size(layout.rows);
+        const keys = try size(layout.keys);
+        const values = try size(layout.keys * layout.group);
+        const dim = Adjoint.dim;
+        var start: usize = 0;
+        while (start < layout.keys) : (start += layout.stripe) {
+            const heads = @min(layout.keys - start, layout.stripe);
+            const channels = heads * layout.group * dim;
+            const first = try size(start * layout.group);
+            if (layout.edges == 0) {
+                try launchRows(program, ctx, .delta128_value_adjoint_f32, channels, Adjoint.threads, .{ s.qkv, s.gates, s.seed, scratch.ptr, s.grad, rows, keys, values, first });
+                try launchRows(program, ctx, .delta128_key_adjoint_f32, heads * dim, dim, .{ s.qkv, s.gates, s.seed, s.residual, scratch.ptr, s.grad, s.decay_grad, rows, keys, values, first });
+                continue;
+            }
+            const scan, const replay = switch (layout.group) {
+                1 => .{ Program.Entry.delta_boundaries, Program.Entry.delta_replay },
+                2 => .{ Program.Entry.delta_boundaries_pair, Program.Entry.delta_replay_pair },
+                3 => .{ Program.Entry.delta_boundaries_triple, Program.Entry.delta_replay_triple },
+                else => return error.InvalidShape,
+            };
+            const updates = try scratch.borrowRange(layout.updateOffset(), layout.rows * channels * @sizeOf(f32));
+            try launchRows(program, ctx, scan, 2 * (channels / Adjoint.channels), Adjoint.threads, .{ s.qkv, s.gates, s.seed, s.residual, s.grad, scratch.ptr, updates.ptr, rows, values, first });
+            try launchRows(program, ctx, replay, (layout.edges + 1) * heads * dim, Adjoint.threads, .{ s.qkv, s.gates, s.seed, updates.ptr, scratch.ptr, s.grad, s.decay_grad, rows, values, first });
+        }
+    }
+};
+
+fn launchRows(program: *const Program, ctx: *CudaContext, entry: Program.Entry, grid: usize, threads: u32, values: anytype) !void {
+    var args = values;
+    var refs = @import("launch_abi.zig").fields(&args);
+    try program.launch(ctx, entry, try size(grid), 1, threads, &refs);
+}
+
 pub const Frame = struct {
     d: *Device,
     owned: std.ArrayList(CT) = .empty,
@@ -155,13 +208,7 @@ pub const Frame = struct {
         return f.own((try f.d.cb.allocUninitF32Shape(&.{ @intCast(r), @intCast(c) })) orelse return error.UnsupportedOperation);
     }
     fn launch(f: *Frame, entry: Program.Entry, grid: usize, threads: u32, values: anytype) !void {
-        var args = values;
-        var refs: [values.len]?*anyopaque = undefined;
-        inline for (0..values.len) |i| {
-            comptime if (@sizeOf(@TypeOf(values[i])) != 4 and @sizeOf(@TypeOf(values[i])) != 8) @compileError("unexpected CUDA ABI");
-            refs[i] = @ptrCast(&args[i]);
-        }
-        try f.d.compute.delta_training.launch(&f.d.compute.ctx, entry, try size(grid), 1, threads, &refs);
+        try launchRows(&f.d.compute.delta_training, &f.d.compute.ctx, entry, grid, threads, values);
     }
     pub fn reshape(f: *Frame, x: CT, r: usize, c: usize) !CT {
         return f.own((try f.d.cb.reshape2d(x, r, c)) orelse return error.InvalidShape);
@@ -1165,52 +1212,13 @@ pub const Frame = struct {
             try f.launch(.causal_depthwise4_l2_f32_vjp, grid, 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(grad), keys, values, f.narrow() });
         }
     }
-    // The chunked forward already provides the output. Reconstruct the
-    // prediction error together with dV, keeping only internal boundaries
-    // of the two independent scans. The next stripe reuses the same buffer.
-    fn replayDelta(f: *Frame, n: usize, heads: usize, qkv: CT, gates: CT, dc: CT, residual: CT, grad: CT, dg: CT) !void {
-        const slices = Adjoint.boundaries(n);
-        const dim = Adjoint.dim;
-        // The two scans publish internal edges, followed by one packed
-        // update per token and head. All three planes share one lease.
-        const per_head = try replayHeadBytes(n);
-        const stripe = @min(heads, @max(1, replay_bytes / per_head));
-        const boundary = try f.alloc(stripe, per_head / @sizeOf(f32));
-        defer f.release(boundary);
-        const updates = try tensor(boundary).buffer.borrowRange(stripe * 2 * slices * matrix_bytes, stripe * n * dim * @sizeOf(f32));
-        const rows = try size(n);
-        const values = try size(heads);
-        var start: usize = 0;
-        while (start < heads) : (start += stripe) {
-            const channels = @min(heads - start, stripe) * dim;
-            try f.launch(.delta_boundaries, 2 * (channels / Adjoint.channels), Adjoint.threads, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(residual), ptr(grad), ptr(boundary), updates.ptr, rows, values, try size(start) });
-            try f.launch(.delta_replay, (slices + 1) * channels, Adjoint.threads, .{ ptr(qkv), ptr(gates), ptr(dc), updates.ptr, ptr(boundary), ptr(grad), ptr(dg), rows, values, try size(start) });
-        }
-    }
-
-    const matrix_bytes = @sizeOf(f32) * Adjoint.dim * Adjoint.dim;
     pub const replay_bytes = 256 * 1024 * 1024;
 
-    fn replayHeadBytes(n: usize) !usize {
-        const edges = try std.math.mul(usize, Adjoint.boundaries(n), 2 * matrix_bytes);
-        const updates = try std.math.mul(usize, n, Adjoint.dim * @sizeOf(f32));
-        return std.math.add(usize, edges, updates);
-    }
-
-    // A short scan needs fewer than the full stripe's worth of state
-    // matrices. Budget the actual boundary payload before assigning
-    // any of the remaining space to per-request checkpoints. Long
-    // scans and the unstriped fallback retain their original schedules.
+    // Only a single-stripe replay leaves slack for saved checkpoints.
     pub fn spareReplayBytes(n: usize, heads: usize) usize {
-        if (heads == 0 or !Adjoint.useReplay(true, n, heads, heads)) return 0;
-        const per_head = replayHeadBytes(n) catch return 0;
-        if (per_head > replay_bytes / heads) return 0;
-        return replay_bytes - per_head * heads;
-    }
-
-    fn deltaStripe(heads: usize, matrices: usize) usize {
-        const capacity = replay_bytes / matrix_bytes;
-        return @min(heads, @max(1, capacity / matrices));
+        const scan = Adjoint.layout(true, n, heads, heads, replay_bytes) catch return 0;
+        if (scan.edges == 0 or scan.stripe != heads or scan.bytes > replay_bytes) return 0;
+        return replay_bytes - scan.bytes;
     }
 
     pub const DeltaResult = union(enum) { output: CT, grad: [4]CT };
@@ -1343,7 +1351,7 @@ pub const Frame = struct {
         const n = p.n;
         const kh = p.kh;
         const vh = p.vh;
-        if (kh == 0 or vh == 0 or vh % kh != 0 or vh / kh > 3) return error.InvalidShape;
+        if (n == 0 or kh == 0 or vh == 0 or vh % kh != 0 or vh / kh > Adjoint.max_group) return error.InvalidShape;
         const width = (2 * kh + vh) * 128;
         try check(p.a, n * vh);
         try check(p.b, n * vh);
@@ -1359,9 +1367,8 @@ pub const Frame = struct {
         const precise = f.d.bf16_decoder and f.narrow() != 0;
         const copies = if (precise and dy != null) vh / kh else 1;
         const scan_keys = kh * copies;
-        const info = f.d.compute.ctx.info;
-        // The checkpointed schedule expects independent (expanded) heads.
-        const replay = precise and dy != null and Adjoint.useReplay(info.compute_major == 12 and info.compute_minor == 1, n, scan_keys, vh);
+        const scan = try DeltaScan.plan(&f.d.compute.ctx, n, scan_keys, vh, replay_bytes);
+        const replay = dy != null and scan.edges != 0;
         const scan_width = (2 * scan_keys + vh) * 128;
         const qkv = try f.alloc(n, scan_width);
         const gates = try f.alloc(n * vh, 2);
@@ -1370,7 +1377,7 @@ pub const Frame = struct {
                 if (t.core.* != null) return error.InvalidTrainingGraph;
                 break :blk null;
             }
-            if (!replay) return error.InvalidTrainingGraph;
+            if (!precise or !replay) return error.InvalidTrainingGraph;
             const value = t.core.* orelse return error.InvalidTrainingGraph;
             break :blk try f.expanded(value, n * vh, 128);
         } else null;
@@ -1398,9 +1405,9 @@ pub const Frame = struct {
                 try f.launch(.delta_gates_f32, blocks(n * vh), 256, .{ ptr(p.a), ptr(p.b), ptr(p.log_a), ptr(p.bias), ptr(gates), values, try size(n * vh), f.narrow() });
             },
             .delta_scan => {
-                // Replay defers the prediction error until the output
-                // cotangent is available. The chunk scan supplies core.
-                if (residual != null and !replay)
+                // The wide schedule always needs the forward core. Only
+                // the chunked BF16 forward can defer the innovation.
+                if (residual != null and (!precise or !replay))
                     try f.launch(.delta128_innovation_f32, vh * 128, 32, .{ ptr(qkv), ptr(gates), ptr(core), ptr(residual), rows, keys, values });
                 if (borrowed == null) {
                     if (prefix) |s| try f.chunkDelta(p, qkv, gates, s, core, keys);
@@ -1431,19 +1438,10 @@ pub const Frame = struct {
                 // adjoint before the next stripe reuses the state workspace.
                 grad = try f.alloc(n, scan_width);
                 dg = try f.alloc(n * vh, 128);
-                if (replay) {
-                    try f.replayDelta(n, vh, qkv, gates, dc, residual.?, grad, dg);
-                    continue;
-                }
-                const group = vh / scan_keys;
-                const stripe = deltaStripe(scan_keys, n * group);
-                const ds = try f.alloc(n * stripe * group, 128 * 128);
-                var start: usize = 0;
-                while (start < scan_keys) : (start += stripe) {
-                    const heads = @min(scan_keys - start, stripe);
-                    try f.launch(.delta128_value_adjoint_f32, heads * group * 128, 32, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(ds), ptr(grad), rows, keys, values, try size(start * group) });
-                    try f.launch(.delta128_key_adjoint_f32, heads * 128, 128, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(residual), ptr(ds), ptr(grad), ptr(dg), rows, keys, values, try size(start * group) });
-                }
+                const scratch = try f.alloc(1, scan.bytes / @sizeOf(f32));
+                defer f.release(scratch);
+                const reverse = DeltaScan{ .qkv = ptr(qkv), .gates = ptr(gates), .seed = ptr(dc), .residual = ptr(residual.?), .grad = ptr(grad), .decay_grad = ptr(dg) };
+                try reverse.backward(&f.d.compute.delta_training, &f.d.compute.ctx, scan, tensor(scratch).buffer);
             },
             .delta_gates_vjp => {
                 // The scan workspace is dead before the gate and convolution gradients.
