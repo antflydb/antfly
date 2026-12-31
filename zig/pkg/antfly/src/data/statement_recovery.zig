@@ -378,14 +378,18 @@ test "retained read client search cohort bounds cold admission without retrying 
     for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Canceled, error.TopologyChanged, error.RowPolicyDenied, error.ConnectionResetByPeer }) |failure| {
         try std.testing.expectError(failure, budget.delay(beforeMountedProposal(failure), 0));
     }
-    // Only a quorum read known to precede the proposal may wait for
-    // admission. At delivery the same failure cannot exclude dispatch.
+    // A partitioned voter must yield to the caller without spending
+    // either local wait budget. After dispatch the outcome stays unknown.
+    const isolated = beforeMountedProposal(error.QuorumUnavailable);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(isolated, 0));
+    try std.testing.expectEqual(error.GroupLeaderUnavailable, mountedAdmissionFailure(true, isolated));
+    try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, mountedAdmissionFailure(false, isolated));
     try std.testing.expectError(error.QuorumUnavailable, budget.delay(error.QuorumUnavailable, 0));
     try std.testing.expectError(error.QuorumUnavailable, mountedDelivery(error.QuorumUnavailable));
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(error.StorageReadTemporarilyUnavailable, 0));
     var now: u64 = 0;
     for ([_]u64{ 1, 2, 4, 8, 16, 25, 25 }) |pause| {
-        const failure = if (now == 0) error.QuorumUnavailable else error.StorageReadTemporarilyUnavailable;
+        const failure = if (now == 0) error.TableNotMounted else error.StorageReadTemporarilyUnavailable;
         try std.testing.expectEqual(pause * ms, try budget.delay(beforeMountedProposal(failure), now));
         now += pause * ms;
     }
