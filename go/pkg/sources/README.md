@@ -284,6 +284,20 @@ Ownership of up to 1,000,000 potentially written rows is retained across interru
 inventories; active inventory limits still apply. Reconciliation
 checks deletion visibility before publishing a searchable catalog.
 
+Hosted workers can use `SyncWriter.ReadPublicationText` to recover unchanged text
+from an earlier generation. Bind each `Item.RecordKey` and proof to the old
+inventory, owner, account and acquisition settings. Verify the current provider
+selection before reading and again before publication. The reader returns at
+most 64 rows and 8 MiB of text, checking the stored identity, projection and
+actual text together. Missing or changed rows must be fetched from the provider.
+The read never renews a grant, marks the new inventory verified or permits
+deletion. Checkpoint restoration also rejects text that disagrees with its digest.
+
+For Gmail, a failed message read alone does not prove that the selection has
+changed. A `SelectionChangeError` requires a live listing of the same account
+and labels. Use `Confirms` to check each missing parent, including attachments.
+An unrelated deletion cannot confirm a 404. Never publish the incomplete run.
+
 Gmail persists history IDs and Calendar persists per-calendar sync tokens after a
 successful publication. Expired cursors trigger a complete rebuild. Successful
 inventory pages are checkpointed privately so rate-limited backfills can resume;
