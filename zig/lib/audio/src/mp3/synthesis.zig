@@ -110,7 +110,11 @@ pub fn synthesizeFrame(
 // Synthesis consumes one complete granule. Callers validate the dimensions
 // and retain all filter history. No allocation or Zig errors cross units.
 const root = @import("root");
-const shared = @hasDecl(root, "antfly_shared_audio") and root.antfly_shared_audio;
+// Linux Fast measured a 3% penalty across the archive boundary. The
+// comparison probe opts in explicitly to keep measuring both variants.
+const builtin = @import("builtin");
+pub const share_native = builtin.os.tag != .linux or builtin.mode != .fast;
+const shared = if (@hasDecl(root, "antfly_shared_mp3")) root.antfly_shared_mp3 else share_native and @hasDecl(root, "antfly_shared_audio") and root.antfly_shared_audio;
 const History = [15 * 64]f32;
 const frame_samples = 32 * 18;
 const Granule = [frame_samples]f32;

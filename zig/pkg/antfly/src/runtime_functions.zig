@@ -31,7 +31,7 @@ pub fn provide() void {
     if (share_audio) {
         const audio = @import("inference_audio");
         audio.aacplus.provideNativeDecoder();
-        audio.mp3.synthesis.provideNativeSynthesis();
+        if (audio.mp3.synthesis.share_native) audio.mp3.synthesis.provideNativeSynthesis();
     }
     if (!enabled) return;
     @import("antfly_local_sources").common_stable_sort.provideNativeSorts();

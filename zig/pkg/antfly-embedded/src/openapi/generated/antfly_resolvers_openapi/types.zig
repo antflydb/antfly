@@ -1629,7 +1629,7 @@ fn openApiBucket(name: []const u8, mask: usize) usize {
 }
 
 fn OpenApiSlots(comptime count: usize) type {
-    return if (count < 16 or count > 255) void else []const u8;
+    return if (count < 64 or count > 255) void else []const u8;
 }
 
 fn openApiSlots(comptime metadata: anytype) OpenApiSlots(metadata.len) {

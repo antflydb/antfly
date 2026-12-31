@@ -16,7 +16,7 @@
 const std = @import("std");
 const options = @import("options");
 const synthesis = @import("audio/src/mp3/synthesis.zig");
-pub const antfly_shared_audio = options.shared and options.id != 0;
+pub const antfly_shared_mp3 = options.shared and options.id != 0;
 
 fn run(n: u32) callconv(.c) usize {
     var state: synthesis.QmfState = .{};

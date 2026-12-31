@@ -603,7 +603,8 @@ Standalone audio builds and other targets keep their local implementation.
 Run `python3 tools/measure_runtime_tables.py --mp3` for the corresponding
 mono and stereo synthesis comparison. This probe feeds synthetic subband
 values through independent filter histories and checks both PCM and final
-history. The same native units that share AAC also share MP3 synthesis.
+history. The same native units that share AAC also share MP3 synthesis
+except in Linux Fast builds, where local calls measured 3% faster.
 Callers check dimensions before passing fixed-size sample arrays.
 
 The following measurements predate compile-time stripping of the server.
