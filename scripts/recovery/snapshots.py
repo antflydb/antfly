@@ -24,8 +24,13 @@ from collections import Counter, OrderedDict
 from itertools import chain
 from pathlib import Path
 
-from recovery import managed_generations, quepaxa_siblings, raft_transfer
-from recovery.generations import current_generations
+from recovery import (
+    managed_generations,
+    operation_control,
+    quepaxa_siblings,
+    raft_transfer,
+)
+from recovery.generations import DirectoryListing, current_generations
 from recovery.standby_inventory import (
     PLAINTEXT_METADATA,
     SEED_NAMES,
@@ -82,6 +87,7 @@ from recovery.retained_inventory import (
     RESTORE_SOURCE,
     match_history_pin,
     primary_spool_member,
+    require_settled_raft_transport,
     restore_primary_envelopes,
     restore_source_envelopes,
     restore_spool_inventory,
@@ -335,7 +341,7 @@ PAYLOAD_FILES = (
 class MountedCheckpoints:
     """Reproduce the native checkpoint commitment without loading keys or run bodies."""
 
-    def __init__(self, checkpoints, max_entries):
+    def __init__(self, checkpoints, max_entries, reserve):
         self.cuts = checkpoints
         self.members = {}
         self.remaining_runs = {}
@@ -344,13 +350,17 @@ class MountedCheckpoints:
                 audit.get("run_ids"), audit.get("run_cipher_counts")
             )
             runs = root / "runs"
+            reserve(envelope)
+            reserve(root / "manifest.bin")
             self.remaining_runs[runs] = len(ids)
             self.members[envelope] = None
             self.members[root / "manifest.bin"] = None
             for run in ids:
                 if len(self.members) >= max_entries:
                     raise ValueError("mounted snapshot scan limit exceeded")
-                self.members[runs / f"{run}.tbl"] = None
+                member = runs / f"{run}.tbl"
+                reserve(member)
+                self.members[member] = None
 
     def check_layout(self, path, directory):
         if path in self.cuts and not directory:
@@ -403,6 +413,7 @@ class MountedCheckpoints:
             digest.update(wrapped)
             digest.update(manifest)
             for run in audit["run_ids"]:
+                operation_control.check()
                 digest.update(run.to_bytes(8, "little"))
                 digest.update(self.members[root / "runs" / f"{run}.tbl"])
             if digest.hexdigest() != item["sha256"]:
@@ -995,6 +1006,7 @@ def check_mounts(local_scopes, restored):
         roots = tuple(map(Path, policy["directory_envelope_roots"]))
         directory_roots.update(roots)
         for path in chain(paths, roots, map(Path, policy["repository_roots"])):
+            operation_control.check()
             if path.anchor != "/" or ".." in path.parts or "\x00" in str(path):
                 raise ValueError("ambiguous snapshot audit path")
             owner = owners.setdefault(path, scope)
@@ -1005,6 +1017,7 @@ def check_mounts(local_scopes, restored):
     # A scope may contain many files under one coverage root. Compare paths
     # across scopes, including individual files outside any directory root.
     for path, scope in owners.items():
+        operation_control.check()
         for parent in path.parents:
             owner = owners.get(parent)
             if owner is None or (scope not in restored and owner not in restored):
@@ -1014,6 +1027,30 @@ def check_mounts(local_scopes, restored):
             ):
                 raise ValueError("overlapping restored audit paths")
     return owners
+
+
+class _MountWorkspace:
+    """Bound discovery itself, including names with no inventory payload."""
+
+    def __init__(self):
+        operation_control.check()
+        budget = operation_control.current()
+        # Leave room for decoded controls, digest buffers and the final report.
+        self.remaining = budget.memory_bytes // 4 if budget else None
+
+    def reserve(self, path, *, extra_names=0):
+        operation_control.check()
+        if self.remaining is None:
+            return
+        # Charge before queueing a child. The fixed allowance covers the
+        # generation, identity and digest indexes and listing references.
+        # Include a wide-character path and its component pointers. Extra
+        # names in a pinned Raft listing reuse existing Path.name strings.
+        self.remaining -= (
+            2048 + 4 * len(str(path)) + 16 * len(path.parts) + 128 * extra_names
+        )
+        if self.remaining < 0:
+            raise ValueError("mounted snapshot scan exceeds memory budget")
 
 
 class MountedGenerations:
@@ -1027,21 +1064,30 @@ class MountedGenerations:
 
     def check(self):
         try:
-            if any(path.resolve(strict=True) != path for path in self.roots):
-                raise ValueError("mounted snapshot changed during verification")
+            for path in self.roots:
+                operation_control.check()
+                if path.resolve(strict=True) != path:
+                    raise ValueError("mounted snapshot changed during verification")
             for path, generation in self.observed.items():
+                operation_control.check()
                 if file_generation(path.lstat()) != generation:
                     raise ValueError("mounted snapshot changed during verification")
-            if not current_generations(self.directory_listings):
+            if not current_generations(
+                self.directory_listings, check=operation_control.check
+            ):
                 raise ValueError("mounted snapshot changed during verification")
             # Reacquiring an existing owner lock need not change its metadata.
             for path in self.idle_locks:
+                operation_control.check()
                 managed_generations.require_idle(path, self.observed[path])
+            operation_control.check()
+        except InterruptedError:
+            raise
         except (OSError, RuntimeError) as error:
             raise ValueError("mounted snapshot changed during verification") from error
 
 
-def _discover_table_siblings(pending, max_entries):
+def _discover_table_siblings(pending, max_entries, reserve):
     # Match table_sibling_snapshot's narrow audit. Staged exchanges, frozen
     # images and restore sources can each retain the last predecessor key.
     # Pin the listing without walking independently inventoried voter WALs.
@@ -1057,11 +1103,13 @@ def _discover_table_siblings(pending, max_entries):
         group = table.parent
         if len(listings) + len(pending) >= max_entries:
             raise ValueError("mounted snapshot scan limit exceeded")
+        reserve(group)
         fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             listings[group] = file_generation(os.fstat(fd))
             with os.scandir(fd) as entries:
                 for child in entries:
+                    operation_control.check()
                     if not child.name.startswith("table-db."):
                         continue
                     path = group / child.name
@@ -1072,6 +1120,7 @@ def _discover_table_siblings(pending, max_entries):
                         continue
                     if len(listings) + len(pending) >= max_entries:
                         raise ValueError("mounted snapshot scan limit exceeded")
+                    reserve(path)
                     pending.append((path, owner, None))
         finally:
             os.close(fd)
@@ -1082,14 +1131,18 @@ def verify_mounted_files(
     owners, restored, envelopes, *, inventory=None, max_entries=2**21, generations=None
 ):
     """Verify quiescent local copies on one host, including unlisted children."""
-    pending = [
-        (path, owner, None)
-        for path, owner in owners.items()
-        if not any(parent in owners for parent in path.parents)
-    ]
-    if len(pending) > max_entries:
-        raise ValueError("mounted snapshot scan limit exceeded")
+    workspace = _MountWorkspace()
+    pending = []
+    for path, owner in owners.items():
+        operation_control.check()
+        if any(parent in owners for parent in path.parents):
+            continue
+        if len(pending) >= max_entries:
+            raise ValueError("mounted snapshot scan limit exceeded")
+        workspace.reserve(path)
+        pending.append((path, owner, None))
     for path, _, _ in pending:
+        operation_control.check()
         try:
             resolved = path.resolve(strict=True)
         except RuntimeError as error:
@@ -1101,7 +1154,7 @@ def verify_mounted_files(
         raise ValueError("mounted snapshot generations already in use")
     scan.roots = frozenset(path for path, _, _ in pending)
     observed = scan.observed
-    listings = _discover_table_siblings(pending, max_entries)
+    listings = _discover_table_siblings(pending, max_entries, workspace.reserve)
     max_entries -= len(listings)
     restore_sources = {}
     identities = {}
@@ -1122,12 +1175,22 @@ def verify_mounted_files(
         if (root := quepaxa_siblings.voter(path)) in scan.roots
     }
     for group in {root.parent for root in voters}:
-        pins, max_entries = quepaxa_siblings.observe(group, voters, max_entries)
+        pins, max_entries = quepaxa_siblings.observe(
+            group, voters, max_entries, reserve=workspace.reserve
+        )
         scan.directory_listings.extend(pins)
     for root, paths in inventory.raft_snapshots.items():
+        workspace.reserve(root, extra_names=len(paths))
         scan.directory_listings.extend(raft_transfer.directory_pins(root, paths))
+    listed = {
+        path
+        for path, pin in scan.directory_listings
+        if isinstance(pin, DirectoryListing)
+    }
     payloads = inventory.payloads
-    checkpoints = MountedCheckpoints(inventory.checkpoints, max_entries)
+    checkpoints = MountedCheckpoints(
+        inventory.checkpoints, max_entries, workspace.reserve
+    )
     aggregates = []
     trees = {}
     for path, (verifier, item, audit) in inventory.trees.items():
@@ -1140,6 +1203,7 @@ def verify_mounted_files(
     aggregate_only = object()
     checked = checked_local = checked_payloads = local_payloads = 0
     while pending:
+        operation_control.check()
         path, scope, aggregate = pending.pop()
         if len(observed) >= max_entries:
             raise ValueError("mounted snapshot scan limit exceeded")
@@ -1178,6 +1242,7 @@ def verify_mounted_files(
             raise ValueError("invalid mounted repository directory")
         if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected mounted snapshot member")
+        require_settled_raft_transport(path, None if directory else generation)
         if not isinstance(aggregate, MountedArtifact) and path.name in {
             "artifact.key",
             "artifact.key.lock",
@@ -1245,6 +1310,11 @@ def verify_mounted_files(
                 raise ValueError("repeated mounted file")
         identities[identity] = scope
         if directory:
+            # A partial transfer can appear inside a voter, generation or
+            # detached archive without changing coarse directory metadata.
+            # Pin exactly the names we classify, including empty directories.
+            # Reuse stronger audited listings and the existing child charges.
+            names = None if path in listed else set()
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 if file_generation(os.fstat(fd)) != generation:
@@ -1256,12 +1326,20 @@ def verify_mounted_files(
                         # pinned root, e.g. one sealed generation. Its own
                         # pending entry preserves the approved mount and owner.
                         if child in scan.roots:
-                            continue
-                        if len(observed) + len(pending) >= max_entries:
-                            raise ValueError("mounted snapshot scan limit exceeded")
-                        pending.append((child, scope, aggregate))
+                            operation_control.check()
+                        else:
+                            if len(observed) + len(pending) >= max_entries:
+                                raise ValueError("mounted snapshot scan limit exceeded")
+                            workspace.reserve(child)
+                            pending.append((child, scope, aggregate))
+                        if names is not None:
+                            names.add(child.name)
             finally:
                 os.close(fd)
+            if names is not None:
+                scan.directory_listings.append(
+                    (path, DirectoryListing(frozenset(names)))
+                )
             continue
         # Raft may hard-link snapshots within one restore. All names of
         # each restored inode must be accounted for by that same restore.
@@ -1317,6 +1395,7 @@ def verify_mounted_files(
                 checkpoints.members[path] = digest
             if aggregate is not None:
                 aggregate.observe(path, info.st_size, digest)
+    operation_control.check()
     require_return_coverage(
         observed, {a.root for a in aggregates if isinstance(a, MountedReturnBundle)}
     )
@@ -1371,6 +1450,7 @@ def verify_mounted_files(
     # metadata pass after assembling all receipts and key indices.
     if generations is None:
         scan.check()
+    operation_control.check()
     return {
         "checked_entries": len(observed),
         "verified_envelopes": checked,

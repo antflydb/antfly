@@ -95,4 +95,5 @@ test "index alias metadata HTTP discovery" {
 // Activation coverage must be explicit in the focused worker target.
 test "statement recovery discovery" {
     _ = service;
+    _ = @import("metadata/quepaxa_catalog_runtime.zig");
 }

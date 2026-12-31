@@ -24,6 +24,7 @@ import re
 from dataclasses import dataclass, field
 from functools import partial
 
+from .evidence import canonical_json_sha256
 from .key_dependency import valid_nonempty_pin
 from .quepaxa_journals import confirmed_learner_progress
 
@@ -47,6 +48,7 @@ COMMON = frozenset(
         "rewrap",
         "reader_rewrap",
         "retirement",
+        "post_recovery",
         "indexes",
         "artifacts",
         "journals",
@@ -84,8 +86,39 @@ PROOF_TESTS = {
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen",
+    "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn",
+    "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt",
+    "relational index publication hybrid proof policy follows the accepted delivery through completion",
+    "schema validation publication durable ledger atomic ACKs decisions evidence and cold recovery",
+    "schema validation publication fences new admission but preserves exact replay after SQL command expiry",
+    "native index owner adapter executes fresh permission stages and recovers reserved LSM receipts after restart",
+    "catalog maintenance bounds reconciliation to committed initial placements under one assignment and deadline",
+    "db dense index can reference existing whole-doc embedding enrichment",
+    "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges",
+    "file snapshot admission preserves unowned staging files and their quota on failed opens",
+    "file snapshot store rejects replaced protected artifacts through chunk commit and retry",
+    "active chunked fetch lease fences committed artifact expiry",
+    "QuePaxa slot admission rejects replaced successor snapshots through replay and cleanup",
+    "QuePaxa voter snapshot keeps only confirmed bytes when the last reply is canceled",
+    "lite rotations reopen the selected recipient before publication and preserve uncertain commits",
+    "managed checkpoint activation operator budgets input and rejects cancellation before journal mutation",
+    "managed checkpoint activation owner refuses expired requests without sending or retrying",
+    "db shared embedding enrichment serves both protected indexes after a cold open",
+    "db async replay truncation retains durable enrichment debt",
+    "backup export deadline is restricted to local archive output",
+    "restore input staging checkpoint preserves cancellation and deadline status across the private bridge",
+    "encrypted backup stream transforms stop between frames and retry from immutable input",
+    "AFB2 native and portable exports stop between blob chunks and retry the same source",
+    "lite portable import cancellation and encrypted restore deadlines discard staging and allow retry",
+    "lite promote helper stages backup then submits normal restore request",
+    "lite restore staging stops before manifest publication and keeps committed receipts",
+    "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion",
+    "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail",
+    "multi raft pending snapshot keeps its payload through a leader change",
     "QuePaxa learner resumes interrupted copy only for the same plan and cut",
     "relational integrity restore staging enrolls only a complete released cohort under the current catalog",
+    "relational integrity restore staging replays the sealed reservation on a lagging released Raft voter",
     "db ordered timeline SQL range activation is a durable control without row time",
     "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart",
     "statement lock denials preserve the exact outcome through receipt replay",
@@ -108,10 +141,39 @@ STORAGE_TESTS = (
     "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry",
     "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls",
     "vector block reuse binds retained readers staged blocks and WAL to the storage owner",
+    "vector block same-owner refresh preserves encrypted read-only authority and scratch",
+    "IndexManager encrypted dense capture releases rejected fresh and refreshed generations",
 )
 # A live reader alone cannot establish which issuer or access path was
 # used. Require the corresponding direct admission and rejection tests too.
 AUTHORIZATION_TESTS = (
+    "provisioned routed searches check cancellation and lookup timeout even without a standby gate",
+    "provisioned routed searches and document reads preserve standby authority through handoff",
+    "provisioned routed searches stop streaming document scans at standby revocation",
+    "managed relational range stream budgets predicate bytes and the complete encoded open",
+    "owner descriptor admission blocks same-root publication until encrypted cursors close",
+    "SQL prepared native retirement resumes a lost rollback only for the sealed command",
+    "distributed txn private COMMIT interrupted rejection retains the sealed purpose for cold recovery",
+    "metadata raft apply store statement frontier caches only an exact pinned preparation",
+    "native reporter enrollment requires an independent physical binding and survives a crash before registration",
+    "relational index publication native reporter CAS is durable atomic and cannot enroll its key",
+    "relational index publication native reporter registration binds identity and CAS preimage",
+    "relational index publication native reporter retirement bounds every commit and resumes partial inventories through snapshot and cold reopen",
+    "relational index publication native restart observation is read only and isolates report namespaces",
+    "standalone native startup activates actual root and fresh reporter after interrupted predecessor without adopting it",
+    "storage.db snapshot admission rechecks privacy before delivering a cold dense result",
+    "storage.db snapshot admission rechecks privacy before delivering ranked text and highlights",
+    "storage.db snapshot admission rechecks privacy before delivering profiled fallback pages",
+    "storage.db snapshot admission replays an ordered cursor from a retained timeline",
+    "SQL prepared transaction named lock participant survives bounded cold handoff and resolution without its source",
+    "api http mandatory row filters admit vector query text producers before dispatch",
+    "auth row filter search scopes bind the combined grouped reranker projection",
+    "SQL prepared native retirement bounds release work to one confirmed unadmitted command",
+    "SQL managed hash join costs live grouped ordering slots through shared CTE replay",
+    "SQL managed ordered aggregates retain protected lateral fractions across pages",
+    "retained read client search cohort drains a statement owner after standby graph ranked and cursor handoffs",
+    "decision provider cancellation during post-quota revalidation prevents dispatch and retry",
+    "decision functions candidate filtering sorting and aggregates reuse a named binding",
     "relational statement retries unavailable capture with fresh remote ownership before evaluation",
     "SQL managed direct candidates require a common public filter on every global aggregate",
     "managed relational range stream retries only fresh unstarted probes under caller control",
@@ -125,18 +187,32 @@ AUTHORIZATION_TESTS = (
     "distributed reachable pins owner pages across cycles, exclusions and incoming edges",
     "metadata route authority client bounds and strictly decodes statement grants and split deliveries",
     "statement recovery never rebinds a rejected installation batch to another voter",
+    "statement recovery checks complete voter coverage before probing a multi-range CREATE",
+    "statement recovery retries only the explicitly busy range in the original admission",
+    "remote metadata source statement discovery confirms the full pending table and reloads the local root",
+    "retained read client SQL owner rediscovery requires an acknowledged unpublished admission rejection",
+    "retained read client SQL admission visits each voter once without replaying transport errors",
+    "retained read client SQL snapshot admission limits acquisition without shortening the retained lease",
+    "SQL managed hash join pagination forwards bound outputs without widening user wildcards",
+    "SQL managed hash join preserves explicit private JSON record fields through materialization",
     "metadata raft apply store statement frontier requires both enrolled keys and the exact witness",
     "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term",
     "SQL owner minter selection binds activation and capture to each relation in an authenticated transaction",
     # The grants check covers every referenced input. Projection and join
     # costing can change physical reads only after that admission succeeds.
     "SQL relation access authorizes each alias before projecting live managed fields",
+    "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages",
+    "SQL derived demand keeps set output separate from correlated lexical inputs",
+    "SQL derived demand preserves existence after set comparisons grouping and paging",
+    "protected owner-local statement pins reject retained read owner disconnect during page encoding",
+    "retained read owner checks lease through graph and cursor reply encoding",
     "SQL relation access keeps only live ordered projections and every private sort input",
     "SQL relation access resolves protected grouping keys before authorizing aggregate consumers",
     "SQL relation access retains managed input provenance across expression and operator boundaries",
     "managed read resource requirements follow nested producers and reset at every bind",
     "SQL relation access narrows a nullable managed leaf from a preserved mixed join",
     "SQL managed hash join skips decryption on public misses without exporting build keys",
+    "SQL managed hash join preserves selected row order across private scalar projections",
     "SQL managed hash join weighs physical bounds, private frames and authenticated spill",
     "SQL managed hash join explains structural cost without private field names or policy material",
     "SQL derived demand prunes unused expressions and preserves shared positional domains",
@@ -197,7 +273,7 @@ class Evidence:
             raise ValueError(f"missing encryption observations {missing}")
         _validate(self.backend, self.mode, self.observations)
         return {
-            "version": 4,
+            "version": 5,
             "backend": self.backend,
             "mode": self.mode,
             "observations": self.observations,
@@ -233,6 +309,7 @@ def _migration_pins(row):
         yield "standby envelope", row["independent_keys"]["standby_scope_id"]
         yield "reader token", row["reader_replay"]["page_sha256"]
         yield "reader image", row["reader_replay"]["expected_sha256"]
+        yield "standby recovery inventory", row["post_recovery"]["inventory_sha256"]
         return
 
     yield "enrollment", row["enrollment"]["store_ids_sha256"]
@@ -241,6 +318,20 @@ def _migration_pins(row):
     for step in ("reader_rewrap", "reader_rejoin"):
         yield "reader image", row[step]["before_sha256"]
         yield "reader image", row[step]["fresh_sha256"]
+    for name, audit in row["post_recovery"]["inventories"].items():
+        yield "post-recovery inventory", audit["inventory_sha256"]
+        yield "post-recovery envelopes", audit["envelopes_sha256"]
+        if name != "retained-4":  # The detached copy shares the donor's IDs.
+            yield "post-recovery stores", audit["store_ids_sha256"]
+    if departure := row["post_recovery"].get("raft_departure"):
+        for field in (
+            "root_sha256",
+            "data_sha256",
+            "wal_sha256",
+            "session_sha256",
+            "session_inventory_sha256",
+        ):
+            yield "Raft departure", departure[field]
     if cancelled := row.get("cancelled_owners"):
         # The staging plan commits to this restore's source artifacts, even
         # though cancellation prevented the target from being published.
@@ -429,6 +520,8 @@ def _validate(backend, mode, row):
     else:
         _validate_voters(expect, row, mode, backend)
     _validate_readers(expect, row, backend, mode)
+    if not standby:
+        _validate_recovered_voters(expect, row, backend)
 
 
 def _validate_readers(expect, row, backend, mode):
@@ -536,6 +629,12 @@ def _validate_voters(expect, row, mode, backend):
         scope="session_table_journal",
         stores=3 * stores,
         voters=3,
+        groups=lambda g: (
+            type(g) is list
+            and len(g) == 3
+            and all(_positive(n) and n < 1 << 63 for n in g)
+            and g == sorted(set(g))
+        ),
         store_ids_sha256=valid_nonempty_pin,
     )
     retained_stores = 0
@@ -553,9 +652,11 @@ def _validate_voters(expect, row, mode, backend):
         scope=row["enrollment"]["scope"],
         stores=row["enrollment"]["stores"],
         store_ids_sha256=row["enrollment"]["store_ids_sha256"],
+        voter_envelopes_sha256=valid_nonempty_pin,
         cancelled_stores=3 * retained_stores,
         predecessor="migration",
         successor="successor",
+        **({"raft_departure_sha256": valid_nonempty_pin} if backend == "raft" else {}),
     )
     expect(
         "retained",
@@ -567,7 +668,12 @@ def _validate_voters(expect, row, mode, backend):
     primed = row["checkpoints"]["priming_rows"]
     if primed % 3 or (backend == "raft" and primed < 6):
         raise ValueError("missing checkpoint priming range")
-    expect("retirement", blocked_before_rewrap=_positive, verified_copies=_positive)
+    expect(
+        "retirement",
+        blocked_before_rewrap=_positive,
+        verified_copies=_positive,
+        rewrapped_sha256=valid_nonempty_pin,
+    )
     # Even an unlogged directory has both its envelope and mode marker.
     if (
         row["retirement"]["verified_copies"]
@@ -585,6 +691,7 @@ def _validate_voters(expect, row, mode, backend):
         indexed_rows=row["restart"]["rows"] + 1,
         local_index_groups=row["journals"]["groups"] if mode == "document" else 0,
         sha256=valid_nonempty_pin,
+        primary_sha256=valid_nonempty_pin,
     )
     expect(
         "rejoin",
@@ -597,13 +704,14 @@ def _validate_voters(expect, row, mode, backend):
         missed_indexed=3,
         retired_body_absent=True,
         sha256=row["replacement"]["sha256"],
+        primary_sha256=row["replacement"]["primary_sha256"],
     )
     if "learner_resume" in CAPABILITIES[backend]:
         expect(
             "learner_resume",
             receiver=row["replacement"]["incoming"],
             # The high bit is reserved for system groups in common/group_ids.zig.
-            group=lambda n: _positive(n) and n < 1 << 63,
+            group=lambda n: _positive(n) and n in row["enrollment"]["groups"],
             backup_sha256=row["backup"]["sha256"],
             plan_blake3=valid_nonempty_pin,
             interrupted_index=_positive,
@@ -658,6 +766,98 @@ def _validate_voters(expect, row, mode, backend):
     extras = row["rejoin"]["rows"] - row["restart"]["rows"] - row["rejoin"]["missed"]
     if extras != primed:
         raise ValueError("rejoin did not verify the complete restored workload")
+
+
+def _validate_recovered_voters(expect, row, backend):
+    # A departed voter remains a separate retirement obligation. The
+    # detached copy of voter 4 has its own envelopes but the same store IDs.
+    incoming = row["rejoin"]["node"]
+    original = {4, 5, 6}
+    serving = original - {row["replacement"]["departing"]} | {incoming}
+    placement = sorted(
+        [group, node] for group in row["enrollment"]["groups"] for node in serving
+    )
+    names = {str(node) for node in original | {incoming}} | {"retained-4"}
+    expect(
+        "post_recovery",
+        scope=row["rewrap"]["scope"],
+        key_reference=row["rewrap"]["predecessor"],
+        successor=row["rewrap"]["successor"],
+        status="verified_clear",
+        key_retirement_authorized=False,
+        retained_sha256=row["retained"]["sha256"],
+        cold_reopen_sha256=row["rejoin"]["sha256"],
+        released_sha256=row["reader_rejoin"]["released_sha256"],
+        placement=lambda p: (
+            p == placement and all(_positive(n) for pair in p for n in pair)
+        ),
+        inventories=lambda audits: isinstance(audits, dict) and audits.keys() == names,
+        **(
+            {"raft_departure": lambda value: isinstance(value, dict)}
+            if backend == "raft"
+            else {}
+        ),
+    )
+    audits = row["post_recovery"]["inventories"]
+    for name, audit in audits.items():
+        stores = (
+            row["enrollment"]["stores"] // len(original)
+            if name == str(incoming)
+            else row["retained"]["dependencies"]
+        )
+        if not isinstance(audit, dict):
+            raise ValueError("invalid post-recovery inventory")
+        step = f"post_recovery.{name}"
+        _expect(
+            {step: audit},
+            step,
+            stores=stores,
+            verified_copies=lambda n: _positive(n) and n >= 2 * stores,
+            store_ids_sha256=valid_nonempty_pin,
+            envelopes_sha256=valid_nonempty_pin,
+            inventory_sha256=valid_nonempty_pin,
+        )
+    detached = audits["retained-4"]
+    old = {str(n): audits[str(n)]["envelopes_sha256"] for n in original}
+    if (
+        canonical_json_sha256(old) != row["rewrap"]["voter_envelopes_sha256"]
+        or detached["store_ids_sha256"] != audits["4"]["store_ids_sha256"]
+        or detached["envelopes_sha256"] != row["retirement"]["rewrapped_sha256"]
+        or detached["verified_copies"] != row["retirement"]["verified_copies"]
+        or audits[str(incoming)]["envelopes_sha256"] != row["rejoin"]["primary_sha256"]
+        or len({a["store_ids_sha256"] for a in audits.values()}) != 4
+        or len({a["envelopes_sha256"] for a in audits.values()}) != 5
+        or len({a["inventory_sha256"] for a in audits.values()}) != 5
+    ):
+        raise ValueError("mismatched post-recovery primary inventories")
+    if backend == "raft":
+        # The full outgoing image is a stopped archive. Its live source must
+        # have retired the same groups and retained its session and apply keys.
+        node = row["replacement"]["departing"]
+        departure = row["post_recovery"]["raft_departure"]
+        binding = dict(
+            node=node,
+            primary_sha256=audits[str(node)]["envelopes_sha256"],
+            root_sha256=valid_nonempty_pin,
+            data_sha256=valid_nonempty_pin,
+            wal_sha256=valid_nonempty_pin,
+            session_sha256=valid_nonempty_pin,
+        )
+        groups = row["enrollment"]["groups"]
+        _expect(
+            row["post_recovery"],
+            "raft_departure",
+            **binding,
+            removed_groups=lambda g: g == groups and all(_positive(n) for n in g),
+            session_copies=lambda n: _positive(n) and n >= 2,
+            session_inventory_sha256=valid_nonempty_pin,
+        )
+        if canonical_json_sha256({key: departure[key] for key in binding}) != row[
+            "rewrap"
+        ]["raft_departure_sha256"] or departure["session_inventory_sha256"] in {
+            a["inventory_sha256"] for a in audits.values()
+        }:
+            raise ValueError("mismatched post-recovery Raft departure")
 
 
 def _validate_standby(expect, row, mode):
@@ -755,4 +955,18 @@ def _validate_standby(expect, row, mode):
         live_stores_rewrapped=live_stores,
         retained_seeds=row["archives"]["copies"],
         omitted_seeds_rejected=True,
+    )
+    expect(
+        "post_recovery",
+        scope=row["rewrap"]["scope"],
+        key_reference=row["retirement"]["live_key_reference"],
+        status=row["retirement"]["live_key_status"],
+        key_retirement_authorized=False,
+        primary_scope_id=keys["primary_scope_id"],
+        standby_scope_id=keys["standby_scope_id"],
+        verified_copies=row["retained"]["dependencies"],
+        inventory_sha256=valid_nonempty_pin,
+        archive_sha256=row["archives"]["sha256"],
+        fence_sha256=row["fencing"]["fence_sha256"],
+        durable_lsn=row["restart"]["durable_lsn"],
     )

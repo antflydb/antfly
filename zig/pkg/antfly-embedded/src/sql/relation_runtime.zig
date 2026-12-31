@@ -184,12 +184,24 @@ const Replay = @import("replay_rows.zig").Replay;
 
 const costs = @import("cost_model.zig");
 
+/// A materialized CTE replays its producer's positional layout. Its aliases
+/// share the union of their demand, including sorting inputs, while discarded
+/// expressions occupy NULL slots and consume no private payload bytes.
+fn retainedDemand(node: *const binding.Node) ?[]const bool {
+    const owner = if (node.operation == .materialized_ref) node.operation.materialized_ref else node;
+    return switch (owner.operation) {
+        .scan => |scan| scan.demanded,
+        .query => |query| query.output_needed,
+        else => null,
+    };
+}
+
 /// Compute demand per alias. Opening fewer columns never narrows the
 /// authorization revision or makes a derived dynamic filter public.
 pub fn scanProtection(node: *const binding.Node, scans: []const catalog.StatementScan) costs.Protection {
     const scan = node.operation.scan;
     var physical = costs.Protection.fromTable(scans[scan.index].table);
-    const demanded = scan.demanded orelse return physical;
+    const demanded = retainedDemand(node) orelse return physical;
     physical.private_cells = 0;
     for (node.columns, demanded) |column, required| {
         if (required and column.private_sources != 0) physical.private_cells += 1;
@@ -930,6 +942,111 @@ test "SQL JOIN USING merges shared keys and preserves qualified inputs" {
     }
 }
 
+const DerivedResult = struct { sql: []const u8, expected: []const i64 };
+
+fn checkDerivedResults(cases: []const DerivedResult) !void {
+    const a = std.testing.allocator;
+    var backend: SetTestBackend = .{};
+    for (cases) |case| {
+        errdefer std.debug.print("derived query failed for {s}\n", .{case.sql});
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, backend.backend(), &compiled, &.{}, .{ .page_rows = 1 });
+        defer result.deinit();
+        try std.testing.expectEqual(case.expected.len, result.output.rows.len);
+        for (result.output.rows, case.expected) |row, expected| {
+            try std.testing.expectEqual(1, row.len);
+            try std.testing.expect(row[0] == .string);
+            try std.testing.expectEqual(expected, try std.fmt.parseInt(i64, row[0].string, 10));
+        }
+    }
+}
+
+test "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages" {
+    try checkDerivedResults(&.{
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT k FROM (VALUES (1),(2),(1)) s(k)) d", .expected = &.{2} },
+        .{ .sql = "SELECT n FROM (SELECT DISTINCT k FROM (VALUES (1),(2),(1)) s(k)) AS d(n) ORDER BY n", .expected = &.{ 1, 2 } },
+        .{ .sql = "WITH source(k) AS (VALUES (1),(2),(1)), d AS MATERIALIZED (SELECT DISTINCT k FROM source) SELECT count(*) FROM d", .expected = &.{2} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT a,b FROM (VALUES (1,1),(1,2),(1,1),(2,NULL),(2,NULL)) s(a,b)) d", .expected = &.{3} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT * FROM (VALUES (1,1),(1,2),(1,1)) s(a,b)) d", .expected = &.{2} },
+        .{ .sql = "SELECT k FROM (SELECT DISTINCT v+1 AS k FROM (VALUES (1),(2),(1),(3)) t(v) ORDER BY k DESC LIMIT 2 OFFSET 1) d ORDER BY k", .expected = &.{ 2, 3 } },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT v FROM (VALUES (1),(2),(1)) s(v) UNION ALL SELECT 3) d", .expected = &.{3} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT v FROM (VALUES (1),(2),(1)) s(v) INTERSECT ALL SELECT 1) d", .expected = &.{1} },
+        .{ .sql = "SELECT b FROM (SELECT DISTINCT ON (a) b FROM (VALUES (1,3),(2,5),(1,4)) s(a,b) ORDER BY a,b DESC) d ORDER BY b", .expected = &.{ 4, 5 } },
+        .{ .sql = "SELECT n FROM (SELECT DISTINCT count(*) AS n FROM (VALUES (1),(2),(1),(3)) s(k) GROUP BY k) d ORDER BY n", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT a.k FROM (VALUES (1),(1),(2)) a(k) JOIN (VALUES (1),(2)) b(k) ON a.k=b.k) d", .expected = &.{2} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT k FROM (VALUES (1),(1),(2)) s(k) WHERE k < 1) d", .expected = &.{0} },
+        .{ .sql = "SELECT count(*) FROM (SELECT DISTINCT k FROM (VALUES (1),(1),(2)) s(k) WHERE k > 1) d", .expected = &.{1} },
+    });
+}
+
+test "SQL derived demand checks scalar cardinality after DISTINCT and pagination" {
+    try checkDerivedResults(&.{
+        .{ .sql = "SELECT (SELECT DISTINCT d.v FROM (VALUES (3),(3)) d(v) WHERE d.v=3)", .expected = &.{3} },
+        .{ .sql = "SELECT (SELECT DISTINCT d.v FROM (VALUES (1),(1),(2),(2)) d(v) WHERE d.v=r.k) FROM (VALUES (1),(2)) r(k) ORDER BY r.k", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT coalesce((SELECT DISTINCT d.v FROM (VALUES (3),(3)) d(v) WHERE d.v>3),-1)", .expected = &.{-1} },
+        .{ .sql = "SELECT (SELECT DISTINCT d.v FROM (VALUES (1),(1),(2)) d(v) ORDER BY d.v LIMIT 1 OFFSET 1)", .expected = &.{2} },
+        .{ .sql = "SELECT (SELECT DISTINCT count(*) FROM (VALUES (1),(1),(2),(2)) d(v) GROUP BY d.v)", .expected = &.{2} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE EXISTS (SELECT DISTINCT 1/(d.v-d.v) FROM (VALUES (1),(1)) d(v) WHERE d.v=r.k)", .expected = &.{1} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE EXISTS (SELECT DISTINCT d.v FROM (VALUES (1),(1),(2)) d(v) WHERE d.v=r.k OFFSET 1)", .expected = &.{} },
+    });
+    var backend: SetTestBackend = .{};
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "SELECT (SELECT DISTINCT d.v FROM (VALUES (3),(3),(4)) d(v) WHERE d.v>0)",
+        "SELECT (SELECT d.v FROM (VALUES (3),(3)) d(v) WHERE d.v=3)",
+    }) |sql| {
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        try std.testing.expectError(error.SqlCardinalityViolation, @import("runtime.zig").execute(a, backend.backend(), &compiled, &.{}, .{ .page_rows = 1 }));
+    }
+}
+
+test "SQL derived demand keeps DISTINCT membership keys in the correct outer scope" {
+    try checkDerivedResults(&.{
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k IN (SELECT DISTINCT d.v FROM (VALUES (1),(1),(3)) d(v)) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k NOT IN (SELECT DISTINCT d.v FROM (VALUES (1),(1),(NULL)) d(v))", .expected = &.{} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k > ANY (SELECT DISTINCT d.v FROM (VALUES (1),(1)) d(v)) ORDER BY k", .expected = &.{ 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k = ANY (SELECT DISTINCT d.v FROM (VALUES (1),(1),(3)) d(v) WHERE d.v=r.k) ORDER BY k", .expected = &.{ 1, 3 } },
+        // Only the hidden key refers to the outer scope. No predicate or
+        // output reference can tell the planner that it needs an Apply.
+        .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE k = ANY (SELECT DISTINCT ON (r.k) d.v FROM (VALUES (2),(2)) d(v))", .expected = &.{2} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2)) r(k) WHERE (k,k) IN (SELECT DISTINCT ON (r.k) d.v,d.w FROM (VALUES (2,2),(2,2)) d(v,w))", .expected = &.{2} },
+    });
+}
+
+test "SQL derived demand keeps set output separate from correlated lexical inputs" {
+    try checkDerivedResults(&.{
+        .{ .sql = "SELECT k FROM (VALUES (1,11),(2,12),(3,13)) r(k,z) WHERE k IN (SELECT v FROM (VALUES (1),(2)) s(v) UNION ALL SELECT 3) ORDER BY k", .expected = &.{ 1, 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k IN (SELECT v FROM (VALUES (1),(2)) s(v) EXCEPT SELECT 2) ORDER BY k", .expected = &.{1} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k IN (SELECT v FROM (VALUES (1),(2)) s(v) INTERSECT SELECT r.k) ORDER BY k", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k IN (SELECT k FROM (VALUES (1),(2)) s(k) EXCEPT SELECT r.k) ORDER BY k", .expected = &.{} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k NOT IN (SELECT v FROM (VALUES (1),(2)) s(v) UNION ALL SELECT NULL) ORDER BY k", .expected = &.{} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k IN (SELECT 8 UNION SELECT r.k) ORDER BY k", .expected = &.{ 1, 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k IN (SELECT 1 UNION SELECT r.k + 1) ORDER BY k", .expected = &.{1} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE k > ALL (SELECT v FROM (VALUES (1),(2)) s(v) UNION SELECT 2) ORDER BY k", .expected = &.{3} },
+    });
+}
+
+test "SQL derived demand preserves existence after set comparisons grouping and paging" {
+    try checkDerivedResults(&.{
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT 1/(v-v) FROM (VALUES (1),(1),(NULL)) s(v) WHERE v<>r.k) ORDER BY k", .expected = &.{ 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE NOT EXISTS (SELECT 1 FROM (VALUES (1,1),(2,3),(3,NULL)) s(v,w) WHERE s.v=r.k AND s.w<>r.k) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT 1 FROM (VALUES (1),(3)) s(v) WHERE s.v>r.k-1 AND s.v<r.k+1) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT r.k FROM (VALUES (1),(3)) s(v) WHERE v=r.k) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT v FROM (VALUES (1),(2)) s(v) INTERSECT SELECT r.k) ORDER BY k", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE NOT EXISTS (SELECT r.k EXCEPT SELECT v FROM (VALUES (1),(2)) s(v)) ORDER BY k", .expected = &.{ 1, 2 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT v FROM (VALUES (1),(2)) s(v) UNION ALL SELECT r.k) ORDER BY k", .expected = &.{ 1, 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT count(*) FROM (VALUES (1)) s(v) WHERE v=r.k) ORDER BY k", .expected = &.{ 1, 2, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT count(*) FROM (VALUES (1),(1),(2)) s(v) WHERE v=r.k HAVING count(*)>1)", .expected = &.{1} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT v FROM (VALUES (1),(1),(2)) s(v) WHERE v=r.k ORDER BY v LIMIT 1 OFFSET 1)", .expected = &.{1} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (WITH q(v) AS (VALUES (1),(3)) SELECT v FROM q WHERE v=r.k) ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT 1 LIMIT 0)", .expected = &.{} },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE CASE WHEN k=1 THEN true ELSE EXISTS (SELECT v FROM (VALUES (1),(3)) s(v) WHERE v=r.k LIMIT 1) END ORDER BY k", .expected = &.{ 1, 3 } },
+        .{ .sql = "SELECT k FROM (VALUES (1),(2),(3)) r(k) WHERE EXISTS (SELECT 1/(v-v) FROM (VALUES (1),(2)) s(v) WHERE v=r.k LIMIT 1) ORDER BY k", .expected = &.{ 1, 2 } },
+    });
+}
+
 test "SQL set operations preserve multiplicities precedence and output ordering" {
     const runtime = @import("runtime.zig");
     const compiler = @import("compiler.zig");
@@ -1472,12 +1589,9 @@ fn Engine(comptime Context: type) type {
         fn rowWidth(self: *Self, node: *const binding.Node, protection: costs.Protection) u64 {
             var width: u64 = 0;
             var private_bytes: u64 = 0;
+            const demand = retainedDemand(node);
             for (node.columns, 0..) |column, i| {
-                if (node.operation == .scan) {
-                    if (node.operation.scan.demanded) |required| if (!required[i]) continue;
-                } else if (node.operation == .query) {
-                    if (node.operation.query.output_needed) |required| if (!required[i]) continue;
-                }
+                if (demand) |required| if (!required[i]) continue;
                 const statistics = self.columnStatistics(node, i);
                 const bytes: u64 = if (statistics != null and statistics.?.average_bytes != null) statistics.?.average_bytes.? else switch (column.type) {
                     .boolean => @as(u64, 1),
@@ -1499,10 +1613,9 @@ fn Engine(comptime Context: type) type {
                 // A computed value retains private bytes but carries no
                 // additional authenticated frame after the physical scan.
                 var private_cells: u64 = 0;
+                const demand = retainedDemand(node);
                 for (node.columns, 0..) |column, i| {
-                    if (node.operation == .query) {
-                        if (node.operation.query.output_needed) |required| if (!required[i]) continue;
-                    }
+                    if (demand) |required| if (!required[i]) continue;
                     if (column.private_sources != 0) private_cells += 1;
                 }
                 return .{ .managed = private_cells != 0 or node.private_rows != 0, .private_cells = private_cells };
@@ -1772,13 +1885,25 @@ fn Engine(comptime Context: type) type {
                         // for direct streaming concatenation; ordinary recursive
                         // joins still probe the delta and build invariant data.
                         const outer_attachment = (join.kind == .inner or join.kind == .cross) and join.membership == null and join.condition == null and join.left_keys.len == 0 and join.right_keys.len == 0 and (join.left.operation == .outer_ref or join.right.operation == .outer_ref);
-                        if (engine.allow_runtime_filters and !outer_attachment and recursive_id == null and !apply_mode and !join.correlation and join.membership == null and binding.JoinPlanning.hasPairedHashKey(join)) {
+                        if (engine.allow_runtime_filters and !join.left.selection_order and !outer_attachment and recursive_id == null and !apply_mode and !join.correlation and join.membership == null and binding.JoinPlanning.hasPairedHashKey(join)) {
                             if (engine.context.backend.distributed_join) |remote| {
                                 self.remote_join = try remote.open(remote.ptr, alloc, node, engine.context.binding.relation.?.scans, engine.cursors, engine.context.parameters, engine.context.backend.distributed_context);
                                 if (self.remote_join != null) return self;
                             }
                         }
-                        self.flipped_join = if (outer_attachment) join.left.operation == .outer_ref else if (join.membership != null) false else if (apply_mode and outerMask(node) != 0) outerMask(join.left) == 0 and outerMask(join.right) != 0 else if (recursive_id) |id| !dependsOn(join.left, id) and dependsOn(join.right, id) else try engine.preferLeftBuild(join);
+                        // A staged ORDER BY (possibly with LIMIT/OFFSET) is
+                        // final. Hash build costs, correlation and recursion
+                        // cannot move that sequence onto the build side.
+                        self.flipped_join = if (join.left.selection_order or join.membership != null)
+                            false
+                        else if (outer_attachment)
+                            join.left.operation == .outer_ref
+                        else if (apply_mode and outerMask(node) != 0)
+                            outerMask(join.left) == 0 and outerMask(join.right) != 0
+                        else if (recursive_id) |id|
+                            !dependsOn(join.left, id) and dependsOn(join.right, id)
+                        else
+                            try engine.preferLeftBuild(join);
                         self.left = try createContext(engine, if (self.flipped_join) join.right else join.left, recursive_id, apply_mode);
                         self.right = try createContext(engine, if (self.flipped_join) join.left else join.right, recursive_id, apply_mode);
                     },
@@ -3444,7 +3569,9 @@ fn Engine(comptime Context: type) type {
                         // split the bounded workspace across multiple workers.
                         // Partitioning a residual-only comparison cannot reduce
                         // the build and would also spool the streaming probe.
-                        if (paired and !protected and !shared and self.engine.context.spill != null) {
+                        // Partitioning also destroys probe order. The normal
+                        // hash spill keeps the left stream in selection order.
+                        if (paired and !protected and !shared and !join.left.selection_order and self.engine.context.spill != null) {
                             if (self.partition_join) |owner| {
                                 try owner.addBatch(true, batch, keys_, 0);
                             } else {
@@ -5088,6 +5215,70 @@ const MixedJoinFixture = struct {
     }
 };
 
+test "SQL managed hash join costs live grouped ordering slots through shared CTE replay" {
+    const a = std.testing.allocator;
+    const groups = "SELECT x.v, count(x.k) AS hits, max(length(x.k)) AS unused FROM reports x GROUP BY x.v ORDER BY ";
+    const mixed = " g JOIN codes y ON g.v=y.v";
+    const Case = struct { sql: []const u8, retained: bool, shared: bool = false };
+    for ([_]Case{
+        // A projected-away sort value is still retained by the grouped
+        // producer. A lexical reference alone never resurrects the input.
+        .{ .sql = "SELECT g.v FROM (" ++ groups ++ "hits DESC)" ++ mixed, .retained = true },
+        .{ .sql = "SELECT g.v FROM (" ++ groups ++ "1)" ++ mixed, .retained = false },
+        .{ .sql = "WITH t AS MATERIALIZED (" ++ groups ++ "2) SELECT g.v FROM t" ++ mixed, .retained = true },
+        .{ .sql = "WITH t AS MATERIALIZED (" ++ groups ++ "1) SELECT g.v FROM t" ++ mixed, .retained = false },
+        // Both aliases replay the producer's union of demand, even when
+        // only the second consumer needs the private count.
+        .{ .sql = "WITH t AS MATERIALIZED (" ++ groups ++ "1) SELECT y.hits FROM t g JOIN t y ON g.v=y.v", .retained = true, .shared = true },
+    }) |case| {
+        errdefer std.debug.print("grouped private demand case {s}\n", .{case.sql});
+        var fixture: MixedJoinFixture = .{};
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const bound = try describe.bind(arena.allocator(), fixture.backend(), &compiled, &.{});
+        const owner = try Source(@import("runtime.zig").Context).create(.{ .alloc = a, .arena = arena.allocator(), .backend = fixture.backend(), .binding = bound, .parameters = &.{}, .limits = .{} });
+        defer owner.close();
+        const relation = bound.relation.?;
+        const join = relation.root.operation.join;
+        const producer = if (join.left.operation == .materialized_ref) join.left.operation.materialized_ref else join.left;
+        const query = producer.operation.query;
+        try std.testing.expectEqualSlices(bool, &.{ true, case.retained, false }, query.output_needed.?);
+        try std.testing.expectEqual(case.retained, scanCarriesPrivateValues(query.source, relation.scans));
+        const estimate = owner.engine.buildInput(join.left);
+        try std.testing.expectEqual(@as(u64, @intFromBool(case.retained)), estimate.input.protection.private_cells);
+        try std.testing.expectEqual(0, estimate.input.protection.framing());
+        try std.testing.expectEqual(owner.engine.buildInput(producer).width, estimate.width);
+        if (case.shared) {
+            try std.testing.expect(join.right.operation.materialized_ref == producer);
+            try std.testing.expectEqual(estimate.width, owner.engine.buildInput(join.right).width);
+        }
+    }
+}
+
+test "SQL managed ordered aggregates retain protected lateral fractions across pages" {
+    const a = std.testing.allocator;
+    const sql =
+        \\SELECT x.v, (SELECT percentile_disc(CASE WHEN x.k IS NULL THEN 0.0 ELSE 1.0 END)
+        \\             WITHIN GROUP (ORDER BY y.v) FROM codes y) AS picked
+        \\FROM reports x ORDER BY x.v
+    ;
+    var compiled = try @import("compiler.zig").compile(a, sql, .{});
+    defer compiled.deinit();
+    for ([_]u32{ 1, 4 }) |page| {
+        var fixture: MixedJoinFixture = .{};
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = page });
+        defer result.deinit();
+        const expected = [_][]const u8{ "3", "3", "0", "3" };
+        try std.testing.expectEqual(expected.len, result.output.rows.len);
+        for (result.output.rows, expected) |row, picked| {
+            try std.testing.expectEqual(2, row.len);
+            try std.testing.expectEqualStrings(picked, row[1].string);
+        }
+    }
+}
+
 test "SQL managed hash join skips decryption on public misses without exporting build keys" {
     const a = std.testing.allocator;
     const Case = struct {
@@ -5257,6 +5448,81 @@ test "SQL managed transparent aliases retain private build costs and stop at vie
     try std.testing.expect(binding.scanColumn(&guarded, 1) == null);
     try std.testing.expect(owner.engine.publicLineage(&guarded, 1) == null);
     try std.testing.expect(owner.engine.columnStatistics(&guarded, 1) == null);
+}
+
+test "SQL managed hash join preserves selected row order across private scalar projections" {
+    const a = std.testing.allocator;
+    // The inner inputs look much wider than the selected left side.
+    // Choosing the smaller build would group the already sorted outer
+    // stream by the inner keys, including across projection attachments.
+    for ([_]u32{ 1, 4 }) |page| {
+        var fixture: MixedJoinFixture = .{};
+        fixture.inputs[0].upper = 4;
+        fixture.inputs[1].estimate = 512;
+        fixture.inputs[2].estimate = 512;
+        const sql =
+            \\SELECT x.v, (SELECT COUNT(*) FROM reports a WHERE a.k=x.k),
+            \\       (SELECT COUNT(*) FROM reports b WHERE b.k=x.k)
+            \\FROM reports x ORDER BY x.v DESC LIMIT 3 OFFSET 1
+        ;
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = page });
+        defer result.deinit();
+        const expected = [_][2][]const u8{ .{ "2", "0" }, .{ "1", "2" }, .{ "0", "2" } };
+        try std.testing.expectEqual(3, result.output.columns.len);
+        try std.testing.expectEqual(expected.len, result.output.rows.len);
+        for (result.output.rows, expected) |row, pair| {
+            try std.testing.expectEqual(3, row.len);
+            try std.testing.expectEqualStrings(pair[0], row[0].string);
+            try std.testing.expectEqualStrings(pair[1], row[1].string);
+            try std.testing.expectEqualStrings(pair[1], row[2].string);
+        }
+    }
+}
+
+test "SQL managed hash join pagination forwards bound outputs without widening user wildcards" {
+    const a = std.testing.allocator;
+    const Case = struct { sql: []const u8, width: usize };
+    for ([_]Case{
+        .{ .sql = "SELECT x.v, (SELECT COUNT(*) FROM reports a WHERE a.k=x.k) AS n FROM reports x LIMIT 1 OFFSET 1", .width = 2 },
+        .{ .sql = "(SELECT x.v,x.k FROM reports x) ORDER BY 1 DESC LIMIT 1 OFFSET 2", .width = 2 },
+        // The child owns wildcard expansion. Neither a wrapper nor a name
+        // matching a generated alias grants access to private wildcard fields.
+        .{ .sql = "(SELECT d.* FROM (SELECT x.v,x.k FROM reports x) d) ORDER BY 1 DESC LIMIT 1 OFFSET 2", .width = 1 },
+        .{ .sql = "SELECT * FROM (SELECT x.v,x.k FROM reports x) \"$offset_output\" ORDER BY 1 DESC LIMIT 1 OFFSET 2", .width = 1 },
+    }) |case| {
+        errdefer std.debug.print("managed pagination case {s}\n", .{case.sql});
+        var fixture: MixedJoinFixture = .{};
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = 1 });
+        defer result.deinit();
+        try std.testing.expectEqual(case.width, result.output.columns.len);
+        try std.testing.expectEqual(1, result.output.rows.len);
+        try std.testing.expectEqual(case.width, result.output.rows[0].len);
+    }
+}
+
+test "SQL managed hash join preserves explicit private JSON record fields through materialization" {
+    const a = std.testing.allocator;
+    const fields = "SELECT x.v,r.k FROM reports x JOIN jsonb_to_record(jsonb_build_object('k',x.k)) AS r(k TEXT) ON x.k=r.k";
+    const Case = struct { sql: []const u8, width: usize };
+    for ([_]Case{
+        .{ .sql = fields ++ " ORDER BY x.v LIMIT 1", .width = 2 },
+        .{ .sql = "SELECT * FROM (" ++ fields ++ ") d ORDER BY v LIMIT 1", .width = 1 },
+    }) |case| {
+        var fixture: MixedJoinFixture = .{};
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = 1 });
+        defer result.deinit();
+        try std.testing.expectEqual(case.width, result.output.columns.len);
+        try std.testing.expectEqual(1, result.output.rows.len);
+        try std.testing.expectEqual(case.width, result.output.rows[0].len);
+        try std.testing.expectEqualStrings("0", result.output.rows[0][0].string);
+        if (case.width == 2) try std.testing.expectEqualStrings("tie", result.output.rows[0][1].string);
+    }
 }
 
 test "SQL managed nested build costs distinguish physical bounds from residual estimates" {

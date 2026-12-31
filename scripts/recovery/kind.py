@@ -56,10 +56,12 @@ from recovery.kind_receipts import (
     auth_receipt,
     checked_controls,
     data_groups,
+    drill_identities,
     verify_receipts,
     verify_data_placement,
 )
 from recovery.native import validate_directory_control
+from recovery.kind_wal import initial_wal_digest
 
 
 # Local synthetic fixtures only. Each sealed copy has a 12-byte nonce and 16-byte tag.
@@ -122,7 +124,7 @@ def _logged_control_function(cli):
     return "\n".join(lines)
 
 
-def rotation_scripts(cli, targets):
+def rotation_scripts(cli, targets, *, wal_pins=None):
     """Exercise a process boundary after the first durable envelope change.
 
     Preserve the entire predecessor inventory separately. The replacement
@@ -132,6 +134,12 @@ def rotation_scripts(cli, targets):
     if not targets:
         raise ValueError("empty rotation")
     prepare = ["set -eu", _logged_control_function(cli)]
+    guard = []
+    if wal_pins is not None:
+        guard = ["kind_check_pins"]
+        prepare.extend([wal_pins.stopped_guard(targets), *guard])
+    elif any(role == "wal" and path.startswith("group-") for role, path, _ in targets):
+        raise ValueError("missing kind data WAL pins")
     preflight = prepare.copy()
     resume = []
     for i, (role, suffix, owner) in enumerate(targets):
@@ -179,6 +187,7 @@ def rotation_scripts(cli, targets):
             [
                 f"if rejection=$({old} 2>&1); then",
                 before_check + " >/dev/null",
+                *guard,
                 rewrap,
                 "else",
                 *rejected,
@@ -197,9 +206,9 @@ def rotation_scripts(cli, targets):
     # The first write runs in a different pod from the original inventory.
     # It must independently check the old roster on its own mounts.
     return (
-        "\n".join(prepare),
-        "\n".join([*prepare, *first]),
-        "\n".join(preflight + resume),
+        "\n".join([*prepare, *guard]),
+        "\n".join([*prepare, *guard, *first, *guard]),
+        "\n".join([*preflight, *guard, *resume, *guard]),
     )
 
 
@@ -561,6 +570,65 @@ def volume_capture_digest(identity, row):
     )
 
 
+def volume_reopen(voter, rotations, auth_sha256):
+    """Commit the exact directory digests checked in the cold voter's pod."""
+    stores = {
+        row["store"]: row["envelope_sha256"]
+        for row in rotations
+        if row["voter"] == voter
+    }
+    if not stores:
+        raise ValueError("missing kind volume reopen inventory")
+    return dict(
+        version=1,
+        envelopes=1 + len(stores),
+        envelopes_sha256=canonical_json_sha256(
+            ["antfly/kind-volume-reopen/v1", voter, auth_sha256, stores]
+        ),
+    )
+
+
+def volume_restore_digest(report, row):
+    """Join the authenticated source to its replacement and recovery cut."""
+    voter = str(row["voter"])
+    # Catalog members have no shard cursors. The capture already binds each
+    # voter's rotation, store identities, original PVC, placement and binary.
+    return canonical_json_sha256(
+        [
+            "antfly/kind-volume-restore/v1",
+            row["capture_sha256"],
+            row["voter"],
+            row["restored_uid"],
+            row["restored_volume"],
+            row["restored_volume_uid"],
+            row["restored_path_sha256"],
+            row["restored_auth_sha256"],
+            row["reopened"],
+            report["restored_checkpoints"].get(voter),
+            report["post_restore_checkpoints"].get(voter),
+        ]
+    )
+
+
+_VOLUME_FIELDS = {
+    "voter",
+    "source_uid",
+    "source_volume",
+    "source_volume_uid",
+    "source_path_sha256",
+    "archive_bytes",
+    "sha256",
+    "capture_sha256",
+    "restored_uid",
+    "restored_volume",
+    "restored_volume_uid",
+    "restored_path_sha256",
+    "restored_auth_sha256",
+    "reopened",
+    "restore_sha256",
+}
+
+
 def _verify_volumes(report, claims, auth, incarnation):
     copies = report["volumes"]
     if not isinstance(copies, list) or len(copies) != len(claims):
@@ -580,6 +648,7 @@ def _verify_volumes(report, claims, auth, incarnation):
         ]
     )
     string_set([binary_digest(row["sha256"]) for row in copies])
+    rotations = report["rotations"] + report["catalog_rotations"]
     for row in copies:
         voter = row["voter"]
         if type(voter) is not int or claims.get(voter) != row["source_uid"]:
@@ -596,10 +665,20 @@ def _verify_volumes(report, claims, auth, incarnation):
         identity = volume_binding(incarnation, report, row)
         if row.get("capture_sha256") != volume_capture_digest(identity, row):
             raise ValueError("volume capture differs from rotated voter")
+        reopened = row.get("reopened")
+        if (
+            row.keys() != _VOLUME_FIELDS
+            or not isinstance(reopened, dict)
+            or type(reopened.get("version")) is not int
+            or type(reopened.get("envelopes")) is not int
+            or reopened != volume_reopen(voter, rotations, auth[voter])
+            or row["restore_sha256"] != volume_restore_digest(report, row)
+        ):
+            raise ValueError("volume restore differs from reopened voter")
     _count(
         report,
         "restored_envelopes",
-        len(report["rotations"]) + len(report["catalog_rotations"]) + len(auth),
+        len(rotations) + len(auth),
     )
     _count(report, "post_restore_writes", len(data_groups(report)))
 
@@ -624,8 +703,8 @@ def _verify_fleet(report, audit):
     _count(report, "offline_writes", 3 * width)
     # The fixture commits once before rotation and twice per data voter
     # (catalog voter for the catalog-only drill), then once after recovery.
-    for index, (check, voter) in enumerate(
-        zip(report["rolling_checks"], order, strict=True)
+    for index, (check, restart, voter) in enumerate(
+        zip(report["rolling_checks"], report["rotation_restarts"], order, strict=True)
     ):
         _count(check, "voter", voter)
         committed = 1 + 2 * min(index + 1, 3)
@@ -636,7 +715,10 @@ def _verify_fleet(report, audit):
             _count(check, "local_rows_per_voter", committed * width)
         if voter in (4, 5, 6):
             progress.restart(check.get("data_checkpoints"), voter)
-        elif "data_checkpoints" in check:
+            before = check["data_checkpoints"]["before"][str(voter)]
+            if restart.get("initial_wals_sha256") != initial_wal_digest(before):
+                raise ValueError("kind WAL pins differ from pre-rotation checkpoints")
+        elif "data_checkpoints" in check or "initial_wals_sha256" in restart:
             raise ValueError("unexpected catalog restart data checkpoints")
     _count(cold, "tables", 7 if catalog else 1)
     if catalog:
@@ -810,6 +892,7 @@ def qualify_suite(receipts, expected, *, cluster, shards, max_age):
         )
     results = {}
     pins = []
+    identities = set()
     for path, digest in receipts:
         source = _load_report(Path(path), binary_digest(digest))
         audit = (
@@ -825,6 +908,10 @@ def qualify_suite(receipts, expected, *, cluster, shards, max_age):
             if audit in ("kind-data-rotation", "kind-volume-recovery")
             else None,
         )
+        for role, identity in drill_identities(source.document):
+            if (role, identity) in identities:
+                raise ValueError(f"reused {role} across kind drills")
+            identities.add((role, identity))
         pins.extend(source.pins)
 
     # The four files are independent inputs. Recheck the earliest observation

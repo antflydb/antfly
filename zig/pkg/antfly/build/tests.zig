@@ -286,6 +286,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "encrypted vector WAL idle publication",
             "encrypted vector WAL rollover",
             "vector block reuse binds retained readers",
+            "vector block same-owner refresh",
+            "IndexManager encrypted dense capture releases",
             "backup rotates only oversized vector WALs",
             "vector block rebuild fence survives encrypted",
             "vector block startup recognizes only its own unpublished files",
@@ -550,7 +552,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("raft-metadata-snapshot-compat-test", "Verify Raft snapshot retry receipts and historic watermark decoding").dependOn(&metadata_snapshot_compat_run.step);
     const native_reporter_recovery_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],
-        .filters = &.{ "native reporter", "system catalog baseline", "system catalog schema reader baseline", "runtime status report GC" },
+        .filters = &.{ "native reporter", "native restart observation", "system catalog baseline", "system catalog schema reader baseline", "runtime status report GC" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const native_reporter_recovery_run = addFilteredTestRunArtifact(b, native_reporter_recovery_tests);
@@ -1422,7 +1424,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_command_producer_tests = b.addTest(.{
         .name = "sql-command-producer-tests",
         .root_module = api_http_runtime_test_mod,
-        .filters = &.{ "pgwire notification", "SQL pgwire enrollment", "SQL pgwire DISCARD", "SQL command producer native", "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup", "SQL execution lease borrowing", "HTTP connection", "HTTP sequence sessions", "SQL connection admission", "durable SQL session rejects duplicate savepoint ids", "durable SQL connection execution projection", "distributed txn session preserves numeric tokens" },
+        .filters = &.{ "pgwire notification", "SQL pgwire enrollment", "SQL pgwire DISCARD", "SQL command producer native", "SQL prepared native retirement", "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup", "SQL execution lease borrowing", "HTTP connection", "HTTP sequence sessions", "SQL connection admission", "durable SQL session rejects duplicate savepoint ids", "durable SQL connection execution projection", "distributed txn session preserves numeric tokens" },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 28 else 7) * 1024 * 1024 * 1024,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -1454,6 +1456,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL command producer native orphaned connections retire through native fences without evaluating SQL",
         "SQL command producer native closure survives a delayed renewal after its outbox was superseded",
         "SQL command producer native retired sources preserve independent connection begin and terminal reconciliation",
+        "SQL prepared native retirement resumes a lost rollback only for the sealed command",
+        "SQL prepared native retirement bounds release work to one confirmed unadmitted command",
         "SQL command producer native scoped COMMIT survives every metadata delivery boundary and cold adoption",
         "SQL command producer native scoped rollback retains its durable abort and releases only transaction locks",
         "SQL command producer native scoped rollback checks the routed connection before releasing the command",
@@ -4006,6 +4010,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "statement SQL corpus",
         "Cypher context footprint",
         "ranked generated source",
+        "api http mandatory row filters admit vector query text producers before dispatch",
         "ranked private worker admits every selected producer",
         "context host preserves physical source identity",
         "context host withholds changed statement images",
@@ -4131,7 +4136,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-api-catalog-authority-test", "Run configured remote catalog publication authority regression")
         .dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, catalog_authority_tests, &.{"unconfigured remote catalog authority skips background work without borrowing internal credentials"}).step);
-    const cypher_transport_filters = &.{ "retained read client scopes graph RPC", "graph admission batches", "sql graph overlay", "api http client preserves group query capability errors", "row policy publication Raft codec carries immutable owner-fetched bytes privately", "relational row query errors preserve exact remote reasons and HTTP classes", "relational row query remote transaction prepare preserves scalar validation failures", "distributed txn internal operations preserve every semantic participant rejection", "distributed shortest path", "graph privacy availability retains retryable HTTP outcomes" };
+    const cypher_transport_filters = &.{ "retained read client scopes graph RPC", "retained graph RPCs borrow cancellation", "graph admission batches", "graph admission propagates the statement cancellation", "Cypher SEARCH checks graph authority", "sql graph overlay", "api http client preserves group query capability errors", "row policy publication Raft codec carries immutable owner-fetched bytes privately", "relational row query errors preserve exact remote reasons and HTTP classes", "relational row query remote transaction prepare preserves scalar validation failures", "distributed txn internal operations preserve every semantic participant rejection", "distributed shortest path", "graph privacy availability retains retryable HTTP outcomes" };
     const cypher_transport_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
         .filters = cypher_transport_filters,
@@ -4243,6 +4248,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed directory key enrollment reopens after crash",
             "managed directory key binds the owner and preserves store identity",
             "db republish managed primary enrolls a one-pass plaintext checkpoint",
+            "directory native checkpoint credentials",
+            "directory native checkpoint inventory",
             "index generation manifest",
             "index repair state",
             "secret record storage key envelope",

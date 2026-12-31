@@ -140,11 +140,15 @@ def check():
         check_interrupted()
 
 
-def request_timeout(seconds, deadline=None):
-    """Recompute the allowance for each request in a multi-call observation."""
+def request_timeout(seconds=None, deadline=None):
+    """Recompute the caller's remaining allowance, optionally capped per request."""
     check_interrupted()
     if budget := current():
         deadline = budget.limit("deadline", deadline)
+    if seconds is None:
+        if deadline is None:
+            raise ValueError("missing request deadline")
+        return remaining_seconds(deadline)
     return seconds if deadline is None else min(seconds, remaining_seconds(deadline))
 
 

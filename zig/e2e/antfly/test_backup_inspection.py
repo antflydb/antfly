@@ -248,12 +248,18 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
             (("z" * 64,), b"InvalidArguments"),
             ((digest[:-1],), b"InvalidArguments"),
             ((digest, "--source-sha256", digest), b"DuplicateArgument"),
+            ((digest, "--deadline-ms", "0"), b"InvalidArguments"),
+            ((digest, "--deadline-ms", "+1"), b"InvalidArguments"),
+            (
+                (digest, "--deadline-ms", "10", "--deadline-ms", "20"),
+                b"DuplicateArgument",
+            ),
         ):
             refused = backup(*args, "--source-sha256", *flags, check=False)
             assert refused.returncode != 0 and error in refused.stderr, refused.stderr
             assert not destination.exists()
             assert not list(tmp_path.glob("*.partial-*"))
-        backup(*args, "--source-sha256", digest.upper())
+        backup(*args, "--source-sha256", digest.upper(), "--deadline-ms", "30000")
         assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
 
     transform("encrypt", fixture, original)

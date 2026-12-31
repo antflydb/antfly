@@ -366,7 +366,7 @@ pub const Coordinator = struct {
         try self.context.ensureActive();
         const lease = try self.execution(id);
         defer if (lease) |held| held.release();
-        const info = (try server.txn_sessions.readInfo(id)) orelse return error.SqlTransactionNotActive;
+        const info = (try server.txn_sessions.readMutationInfoControlled(guard, self.context)) orelse return error.SqlTransactionNotActive;
         if (info.version.owner != server.localSessionNodeId()) return error.SessionLeaseLost;
         if (info.terminal_abort) return .{ .outcome = .aborted, .reconciliation_id = id };
         // The owner must know the completion reference before any COMMIT
@@ -378,7 +378,7 @@ pub const Coordinator = struct {
             if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, self.context, guard, &.{}, true);
             return self.retire(guard, info.version, false);
         };
-        var request = (if (self.context.sql_command_fence) |fence| try server.txn_sessions.cloneScopedSqlCommitRequest(alloc, id, self.sync_level, fence) else server.txn_sessions.cloneOwnedCommitRequest(alloc, guard, null) catch |err| switch (err) {
+        var request = (if (self.context.sql_command_fence != null) try server.txn_sessions.cloneScopedSqlCommitRequest(alloc, guard, self.sync_level, self.context) else server.txn_sessions.cloneOwnedCommitRequest(alloc, guard, null, self.context) catch |err| switch (err) {
             error.SessionWriteOutcomeUnknown => return .{ .outcome = .unknown, .reconciliation_id = id },
             else => return err,
         }) orelse {
@@ -386,7 +386,7 @@ pub const Coordinator = struct {
             return self.retire(guard, info.version, true);
         };
         defer request.deinit(alloc);
-        const frozen = server.txn_sessions.getInfo(id) orelse return error.SqlTransactionNotActive;
+        const frozen = (try server.txn_sessions.readMutationInfoControlled(guard, self.context)) orelse return error.SqlTransactionNotActive;
         var authorization_arena = std.heap.ArenaAllocator.init(alloc);
         defer authorization_arena.deinit();
         if (self.tenant_commit) |tenant| try tenant.bind(authorization_arena.allocator());
@@ -401,7 +401,7 @@ pub const Coordinator = struct {
         else
             tables_view.tables;
         try server.validateCommitTablesAgainstSchema(self.context, tables);
-        if (try server.validateCommitReadSet(request)) |conflict| {
+        if (try server.validateCommitReadSetControlled(request, commit_context)) |conflict| {
             if (self.context.sql_command_fence != null) {
                 var outcome = try @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, &.{}, true);
                 if (outcome.outcome == .aborted and conflict.reason == .unique_constraint_violation) outcome.constraint_failure = .unique_constraint_violation;
@@ -524,6 +524,13 @@ pub const Adapter = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
+    pub fn admissionFor(owner_handle: sql.Owner, id: sql.Id) !transactions.Mutation {
+        if (owner_handle.vtable != &vtable) return error.SqlTransactionNotActive;
+        const admitted = cast(owner_handle.ptr).admitted orelse return error.SqlTransactionNotActive;
+        if (!std.mem.eql(u8, &admitted.id, &id)) return error.SessionLeaseLost;
+        return admitted;
+    }
+
     fn cast(ptr: *anyopaque) *Adapter {
         return @ptrCast(@alignCast(ptr));
     }
@@ -559,7 +566,7 @@ pub const Adapter = struct {
             .expected_revision = self.connection_revision orelse return error.SqlConnectionChanged,
             .txn_id = txn_id,
         } }) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
-        const info = self.registry.beginControlled(self.alloc, .{ .prepared_completion_only = self.begin_prepared_completion_only, .sql = .{
+        const opened = self.registry.beginAdmittedControlled(self.alloc, .{ .prepared_completion_only = self.begin_prepared_completion_only, .sql = .{
             .database = scope.database,
             .namespace = scope.namespace,
             .isolation = options.isolation,
@@ -574,6 +581,7 @@ pub const Adapter = struct {
             if (err == error.SessionLimitExceeded) return error.SqlWriteCapacityUnavailable;
             return err;
         };
+        const info = opened.info;
         if (self.connection_id) |connection| self.connectionMutation(scope, .{ .bind = .{ .id = connection, .txn_id = info.txn_id } }) catch |err| {
             // No transaction ID has escaped to the caller. A proven local
             // rollback permits release; otherwise retain the beginning fence
@@ -581,7 +589,7 @@ pub const Adapter = struct {
             self.registry.rollbackConnectionBeforeExecution(info.txn_id, connection, info.version, .beginning) catch {};
             return err;
         };
-        self.admitted = null;
+        self.admitted = opened.guard;
         return .{ .id = info.txn_id, .state = .active, .isolation = options.isolation, .mode = options.mode, .started_at = try clock.Instant.fromUnixMicroseconds(@divFloor(@as(i128, info.begin_timestamp), 1000)), .write_version = try @import("../../distributed_txn.zig").commitVersion(info.begin_timestamp) };
     }
 

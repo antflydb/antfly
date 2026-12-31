@@ -253,6 +253,38 @@ pub fn isInstall(bytes: []const u8) bool {
     return @import("../common/data_raft_protocol.zig").isStatementInstall(bytes);
 }
 
+/// An initial installation is decoded against the proposed log position
+/// before taking the Raft mutex. Own the encoder's only buffer, so the
+/// locked append cannot be given a different payload after validation.
+/// Fresh metadata and voter authority remain mandatory at admission.
+/// Apply and recovery independently decode the committed entry.
+pub const PreparedInstall = struct {
+    group: u64,
+    position: Position,
+    digest: [32]u8,
+    bytes: []const u8,
+
+    pub fn init(a: std.mem.Allocator, group: u64, position: Position, intent: Intent, digest: [32]u8, target: Target, predecessor: u64) !PreparedInstall {
+        const bytes = try encodeInstall(a, intent, digest, target, predecessor);
+        errdefer a.free(bytes);
+        const installation = try decodeInstall(a, group, position, bytes);
+        defer installation.deinit();
+        if (installation.replacement != null or !std.meta.eql(installation.authorization, digest))
+            return error.InvalidTableTransitionFence;
+        return .{ .group = group, .position = position, .digest = digest, .bytes = bytes };
+    }
+
+    pub fn require(self: *const PreparedInstall, group: u64, position: Position, digest: [32]u8) ![]const u8 {
+        if (self.group != group or !std.meta.eql(self.position, position) or !std.meta.eql(self.digest, digest))
+            return error.InvalidTableTransitionFence;
+        return self.bytes;
+    }
+
+    pub fn deinit(self: *const PreparedInstall, a: std.mem.Allocator) void {
+        a.free(self.bytes);
+    }
+};
+
 pub fn encodeInstall(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, target: Target, predecessor: u64) ![]u8 {
     try target.validate();
     _ = try Record.preparationBounds(a, intent, accepted, target);

@@ -419,7 +419,8 @@ class ProtectedTable:
         or publication. A missing or rolled-back copy then fails closed.
         Optional timeout_ms (1 to 4294967295) and max_batch_bytes (1 to
         2097152 pending key and ciphertext bytes) apply to this call only.
-        Omit both limits when cancelling.
+        Cancellation accepts only timeout_ms. If cleanup is deferred, retry
+        with the same operation and keys to finish verifying and removing the file.
         """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
@@ -437,7 +438,7 @@ class ProtectedTable:
         if (
             type(stage_only) is not bool
             or type(cancel) is not bool
-            or (cancel and (stage_only or verified_successor is not None or limits))
+            or (cancel and (stage_only or verified_successor is not None or max_batch_bytes is not None))
         ):
             raise ValueError("invalid staged rekey action")
         if limits:

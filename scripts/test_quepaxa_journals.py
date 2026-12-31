@@ -22,11 +22,16 @@ from pathlib import Path
 
 import pytest
 
+from recovery.quepaxa_compaction import verify_compaction
 from recovery.quepaxa_journals import (
     TRANSFER_NAMES,
     check_result_journals,
     confirmed_learner_progress,
+    live_checkpoint,
+    live_generation_checkpoint,
+    require_transfer_coverage,
     resolve_generation,
+    stopped_generation_checkpoint,
     transfer_member,
 )
 from recovery.replica_directories import Directory
@@ -146,6 +151,73 @@ def test_initial_voter_ignores_unpublished_candidate(voter, monkeypatch):
     assert initial.selector_sha256 is initial.generation_id is initial.snapshot is None
 
 
+def test_transfer_coverage_counts_packages_without_learner_identifiers(voter):
+    (voter / ("node-1234-learner-" + "ab" * 32 + ".snapshot")).write_bytes(b"package")
+    (voter / "node-1234-learner.partial").write_bytes(b"stage")
+    with pytest.raises(ValueError, match="QuePaxa snapshot package") as error:
+        require_transfer_coverage(walk(voter), [voter / "quepaxa-handoff-archive.v1"])
+    message = str(error.value)
+    assert "(unexpected=2, unexpected_partial=1, missing=1)" in message
+    assert "1234" not in message and "ab" * 32 not in message
+
+
+@pytest.mark.parametrize(
+    "fault,diagnostic",
+    [
+        ("initial", "initial_wal=True"),
+        ("stage", "unselected_generations=1"),
+        ("other_wal", "unselected_generations=1, extra_keys=1"),
+        ("extra", "extra_keys=16"),
+        ("required", "missing_dependencies=1"),
+        ("raft", "raft_snapshot_members=1"),
+        ("selected_key", "missing_key=True"),
+        ("source", "wrong_source=True"),
+    ],
+)
+def test_compaction_rejects_unaccounted_members_before_replay(voter, fault, diagnostic):
+    # Resolution may ignore a private stage. Retirement must account for the
+    # complete stopped root, even before a staged WAL acquires its envelope.
+    selected = select(voter, selector_bytes(b"QWG3"))
+    source = selected / "wal/directory.key"
+    if fault != "selected_key":
+        source.write_bytes(b"envelope")
+    if fault != "initial":
+        (voter / "wal").rmdir()
+    if fault in ("stage", "other_wal"):
+        candidate = voter / ("quepaxa-wal-" + "ab" * 16)
+        candidate.mkdir()
+        if fault == "other_wal":
+            (candidate / "wal").mkdir()
+            (candidate / "wal/directory.key").write_bytes(b"staged")
+    if fault == "extra":
+        for i in range(16):
+            extra = voter / f"private-volume-{i}"
+            extra.mkdir()
+            (extra / "directory.key").write_bytes(b"secret")
+    if fault == "required":
+        other = voter / "private-volume/wal"
+        other.mkdir(parents=True)
+        (other / "wal.protection").write_bytes(b"marker")
+    if fault == "raft":
+        (voter / "snapshots").mkdir()
+        (voter / "snapshots/private-volume").write_bytes(b"snapshot")
+    if fault == "source":
+        source = selected / "private-volume/directory.key"
+    copy = {
+        "owner": "quepaxa-wal/" + "ce" * 32 + "/2/13/1/4",
+        "quepaxa_generation": {"id": "01" * 16},
+    }
+    observed = []
+    with pytest.raises(ValueError, match="unexpected QuePaxa generation") as error:
+        verify_compaction(copy, "unused", source, observed, 0, pytest.fail)
+    assert not observed
+    message = str(error.value)
+    assert diagnostic in message
+    assert len(message) < 256
+    assert "private-volume" not in message and str(voter) not in message
+    assert "ab" * 16 not in message and "01" * 16 not in message
+
+
 @pytest.mark.parametrize(
     "magic,mode",
     [(b"QWG1", "root"), (b"QWG2", "install_snapshot"), (b"QWG3", "copied")],
@@ -190,6 +262,9 @@ def test_selected_snapshot_may_precede_committed_cut(voter, magic):
     ],
 )
 def test_invalid_generation_never_reverts_to_original(voter, fault, monkeypatch):
+    from test_collect_quepaxa_data_inventory import write_results
+
+    write_results(voter, b"QPC2")
     raw = selector_bytes()
     if fault == "short":
         raw = raw[:-1]
@@ -212,6 +287,38 @@ def test_invalid_generation_never_reverts_to_original(voter, fault, monkeypatch)
     select(voter, raw)
     with pytest.raises(ValueError, match="QuePaxa"):
         resolve_generation(voter, walk(voter))
+    with pytest.raises(ValueError, match="QuePaxa"):
+        live_checkpoint(voter, 13, {})
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "symlink", "unsettled", "older", "snapshot", "cut"]
+)
+def test_live_checkpoint_requires_settled_selected_cursor(voter, fault):
+    from test_collect_quepaxa_data_inventory import write_results
+
+    write_results(voter, b"QPC2")
+    # The fixture's applied index is 20 with prefix h. It can legitimately
+    # lag the committed cut but must agree with every overlapping anchor.
+    cut = 20 if fault == "cut" else 21
+    snapshot = {"older": 21, "snapshot": 20}.get(fault, 17)
+    selected = select(
+        voter,
+        selector_bytes(
+            b"QWG3",
+            cut_index=cut,
+            cut_hash=b"x" * 32,
+            snapshot_index=snapshot,
+            snapshot_hash=b"x" * 32,
+        ),
+    )
+    path = selected / "quepaxa-applied.v1"
+    if fault == "symlink":
+        path.symlink_to(voter / path.name)
+    elif fault != "missing":
+        write_results(selected, b"QPR2" if fault == "unsettled" else b"QPC6")
+    with pytest.raises((ValueError, FileNotFoundError)):
+        live_checkpoint(voter, 13, {})
 
 
 @pytest.mark.parametrize("member", ["selector", "generation", "wal", "snapshot"])
@@ -276,6 +383,13 @@ def test_result_verification_follows_published_cursor(voter, magic):
     directory, other = (voter, selected) if magic == b"QWG1" else (selected, voter)
     write_results(directory)
     (other / "quepaxa-applied.v1").write_bytes(b"stale")
+    pins = walk(voter)
+    expected = (
+        resolve_generation(voter, pins),
+        (directory / "quepaxa-applied.v1").read_bytes(),
+    )
+    assert live_generation_checkpoint(voter, 13, {}) == expected
+    assert stopped_generation_checkpoint(voter, 13, pins) == expected
     owner = SHARDS[1].wal_owner(4, SCOPE.encode().hex())
     target = Directory("wal", str((selected / "wal").relative_to(voter)), owner)
     check_result_journals(voter, walk(voter), [target])
@@ -284,6 +398,45 @@ def test_result_verification_follows_published_cursor(voter, magic):
     (directory / "quepaxa-results-prefix.v1").unlink()
     with pytest.raises(ValueError, match="missing"):
         check_result_journals(voter, walk(voter), [target])
+
+
+def test_stopped_generation_cursor_cannot_switch_to_a_newer_checkpoint(voter):
+    from test_collect_quepaxa_data_inventory import write_results
+
+    selected = select(voter, selector_bytes(b"QWG3"))
+    write_results(selected)
+    pins = walk(voter)
+    path = selected / "quepaxa-applied.v1"
+    path.rename(voter.parent / "previous")
+    write_results(selected, b"QPC6")
+    # Live reads can follow normal application progress within this WAL.
+    assert live_generation_checkpoint(voter, 13, {})[1] == path.read_bytes()
+    with pytest.raises(ValueError, match="changed"):
+        stopped_generation_checkpoint(voter, 13, pins)
+
+
+@pytest.mark.parametrize(
+    "group,app,epoch", [(13, 92, 2), (12, 92, 2), (13, 91, 2), (13, 92, 1)]
+)
+def test_stopped_generation_checks_unselected_successor_identity(
+    voter, group, app, epoch
+):
+    from test_collect_quepaxa_data_inventory import write_results
+
+    if epoch == 2:
+        voter = voter.rename(voter.with_name("node-4-quepaxa-epoch-2"))
+    write_results(voter)
+    package = voter / "quepaxa-compaction-snapshot.v1"
+    package.write_bytes(
+        b"AFQASNP4" + struct.pack(">QQQ", group, app, 20) + b"h" * 32 + bytes(25)
+    )
+    if (group, app, epoch) != (13, 92, 2):
+        with pytest.raises(ValueError, match="successor snapshot identity"):
+            stopped_generation_checkpoint(voter, 13, walk(voter))
+    else:
+        selected, raw = stopped_generation_checkpoint(voter, 13, walk(voter))
+        assert selected.snapshot == package and selected.checkpoint == "successor"
+        assert raw == (voter / "quepaxa-applied.v1").read_bytes()
 
 
 def test_copied_archive_must_cover_snapshot(voter):
@@ -329,10 +482,14 @@ def test_installed_snapshot_claim_binds_package_tag(voter, fault):
     )
     package = selected / "quepaxa-compaction-snapshot.v1"
     package.write_bytes(bytes(120) if fault == "truncated" else bytes(100) + b"d" * 32)
-    with pytest.raises(
-        ValueError,
-        match="truncated QuePaxa installation package"
+    message = (
+        "truncated QuePaxa installation package"
         if fault == "truncated"
-        else "installed snapshot claim",
-    ):
+        else "installed snapshot claim"
+    )
+    with pytest.raises(ValueError, match=message):
         check_result_journals(voter, walk(voter), [target])
+    with pytest.raises(ValueError, match=message):
+        live_checkpoint(voter, 13, {})
+    with pytest.raises(ValueError, match=message):
+        stopped_generation_checkpoint(voter, 13, walk(voter))

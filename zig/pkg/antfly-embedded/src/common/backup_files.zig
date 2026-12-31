@@ -130,6 +130,47 @@ pub const Publication = struct {
     }
 };
 
+/// One monotonic deadline covers the complete local operation, including
+/// source inspection, streaming, recovery checks and private-file sync.
+/// Tokens borrow this value and must not outlive their owning operation.
+pub const LocalBudget = struct {
+    io: std.Io,
+    deadline_ns: ?i96,
+
+    pub fn parseMillis(bytes: []const u8) !u64 {
+        if (bytes.len == 0) return error.InvalidArguments;
+        for (bytes) |c| if (!std.ascii.isDigit(c)) return error.InvalidArguments;
+        const millis = std.fmt.parseInt(u64, bytes, 10) catch return error.InvalidArguments;
+        if (millis == 0) return error.InvalidArguments;
+        return millis;
+    }
+
+    pub fn init(io: std.Io, deadline_ms: ?u64) !LocalBudget {
+        try io.checkCancel();
+        const millis = deadline_ms orelse return .{ .io = io, .deadline_ns = null };
+        if (millis == 0) return error.InvalidArguments;
+        const duration = @as(i96, millis) * std.time.ns_per_ms;
+        const end = std.math.add(i96, std.Io.Clock.awake.now(io).nanoseconds, duration) catch return error.InvalidArguments;
+        return .{ .io = io, .deadline_ns = end };
+    }
+
+    pub fn check(self: *const LocalBudget) !void {
+        try self.io.checkCancel();
+        if (self.deadline_ns) |end| {
+            if (std.Io.Clock.awake.now(self.io).nanoseconds >= end) return error.DeadlineExceeded;
+        }
+    }
+
+    fn checkpoint(ptr: *const anyopaque) !void {
+        const self: *const LocalBudget = @ptrCast(@alignCast(ptr));
+        try self.check();
+    }
+
+    pub fn token(self: *const LocalBudget) Publication.CancellationToken {
+        return .{ .ptr = self, .check_fn = checkpoint };
+    }
+};
+
 pub const Cipher = codec.Cipher;
 
 pub const default_input_limit = 64 * 1024 * 1024 * 1024;
@@ -936,7 +977,13 @@ pub const ArchiveTransform = union(enum) {
 /// Pin the exact input bytes consumed by the codec, including the AFE
 /// envelope during rotation. No additional pass or plaintext file is needed.
 pub fn transformArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, operation: ArchiveTransform, source_sha256: ?[32]u8) !void {
-    const selection: Selection = .{ .source_sha256 = source_sha256 };
+    const budget = try LocalBudget.init(io, null);
+    return transformArchiveControlled(alloc, io, input, output, keyring_path, operation, source_sha256, budget.token());
+}
+
+pub fn transformArchiveControlled(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, operation: ArchiveTransform, source_sha256: ?[32]u8, cancellation: Publication.CancellationToken) !void {
+    try cancellation.check();
+    var selection: Selection = .{ .source_sha256 = source_sha256, .cancellation = cancellation };
     if (operation != .encrypt) return writeArchive(alloc, io, input, output, keyring_path, operation, selection);
     const cwd = Dir.cwd();
     const companion_path = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{input});
@@ -950,17 +997,18 @@ pub fn transformArchive(alloc: Allocator, io: std.Io, input: []const u8, output:
         alloc.free(bytes);
     };
     if (manifest) |bytes| if (bytes.len == 0) return error.InvalidBackupManifest;
-    try writeArchive(alloc, io, input, output, keyring_path, operation, .{ .manifest = manifest orelse "", .source_sha256 = source_sha256 });
+    selection.manifest = manifest orelse "";
+    try writeArchive(alloc, io, input, output, keyring_path, operation, selection);
 }
 
 pub const Integrity = struct { size: u64, sha256: []const u8 };
 
 pub fn encryptArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity) !void {
-    return encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest, expected, null);
+    return encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest, expected, null, null);
 }
 
-pub fn encryptArchiveWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity, cipher: ?Cipher) !void {
-    try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = cipher }, .{ .manifest = manifest, .expected = expected });
+pub fn encryptArchiveWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity, cipher: ?Cipher, cancellation: ?Publication.CancellationToken) !void {
+    try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = cipher }, .{ .manifest = manifest, .expected = expected, .cancellation = cancellation });
 }
 
 pub fn rewrap(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
@@ -979,9 +1027,13 @@ const Selection = struct {
     manifest: []const u8 = "",
     expected: ?Integrity = null,
     source_sha256: ?[32]u8 = null,
+    cancellation: ?Publication.CancellationToken = null,
 };
 
 fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, operation: ArchiveTransform, selection: Selection) !void {
+    const budget = try LocalBudget.init(io, null);
+    const cancellation = selection.cancellation orelse budget.token();
+    try cancellation.check();
     const cwd = Dir.cwd();
     var source = try cwd.openFile(io, input, .{});
     defer source.close(io);
@@ -1024,13 +1076,13 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     var destination_key = switch (operation) {
         .rewrap => |new_path| blk: {
             var new: Keyring = .{ .alloc = alloc, .io = io, .path = new_path };
-            break :blk try codec.rewrap(alloc, io, ring.provider(), new.provider(), stream, &writer.interface, default_input_limit);
+            break :blk try codec.rewrapControlled(alloc, io, ring.provider(), new.provider(), stream, &writer.interface, default_input_limit, cancellation);
         },
         .rekey => |options| blk: {
             var new: Keyring = .{ .alloc = alloc, .io = io, .path = options.new_keyring };
-            break :blk try codec.rekeyWithCipher(alloc, io, ring.provider(), new.provider(), stream, &writer.interface, default_input_limit, options.cipher);
+            break :blk try codec.rekeyWithCipherControlled(alloc, io, ring.provider(), new.provider(), stream, &writer.interface, default_input_limit, options.cipher, cancellation);
         },
-        .encrypt => |cipher| try codec.sealWithCipher(alloc, io, ring.provider(), cipher, selection.manifest, stream, &writer.interface),
+        .encrypt => |cipher| try codec.sealWithCipherControlled(alloc, io, ring.provider(), cipher, selection.manifest, stream, &writer.interface, cancellation),
     };
     defer destination_key.deinit();
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
@@ -1043,7 +1095,7 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     try verifySourcePath(io, input, stat);
     try verifySourcePath(io, keyring_path, ring_stat);
     if (destination_ring) |path| try verifySourcePath(io, path, destination_stat.?);
-    try staged.publish(io);
+    try staged.publishChecked(io, cancellation, null);
 }
 
 /// Pin this value before begin. The sealer and optional digest write
@@ -1064,7 +1116,7 @@ pub const ArchiveOutput = struct {
         },
     };
 
-    const Validate = *const fn (Allocator, std.Io, std.Io.File) anyerror!void;
+    const Validate = *const fn (Allocator, std.Io, std.Io.File, Token) anyerror!void;
 
     pub const Digest = union(enum) {
         none,
@@ -1168,7 +1220,7 @@ pub const ArchiveOutput = struct {
         if (self.staged.replacement_inputs != null) {
             try cancellation.check();
             const generation = try self.staged.file.stat(self.io);
-            if (self.validate) |validate| try validate(self.alloc, self.io, self.staged.file);
+            if (self.validate) |validate| try validate(self.alloc, self.io, self.staged.file, cancellation);
             try self.staged.replaceChecked(self.io, generation, cancellation);
         } else {
             const companion: ?Publication.Companion = if (self.options.companion) |bytes_| .{ .alloc = self.alloc, .bytes = bytes_ } else null;
@@ -1255,10 +1307,6 @@ const StagedOutput = struct {
         fs_paths.syncDirectoryHandlePortable(io, self.parent) catch return error.DurabilityOutcomeUnknown;
     }
 
-    fn publish(self: *StagedOutput, io: std.Io) !void {
-        try self.publishChecked(io, .none, null);
-    }
-
     fn publishChecked(self: *StagedOutput, io: std.Io, cancellation: Publication.CancellationToken, companion: ?Publication.Companion) !void {
         if (self.replacement_inputs != null) return error.InvalidArgument;
         try cancellation.check();
@@ -1286,6 +1334,86 @@ const StagedOutput = struct {
         self.* = undefined;
     }
 };
+
+test "encrypted backup stream uses a single positive local deadline" {
+    const io = std.testing.io;
+    for ([_][]const u8{ "", "0", "000", "-1", "+1", "1_0", "1 ", "18446744073709551616" }) |invalid| {
+        try std.testing.expectError(error.InvalidArguments, LocalBudget.parseMillis(invalid));
+    }
+    try std.testing.expectError(error.InvalidArguments, LocalBudget.init(io, 0));
+    const unlimited = try LocalBudget.init(io, null);
+    try unlimited.token().check();
+    const large = try LocalBudget.init(io, try LocalBudget.parseMillis("18446744073709551615"));
+    try large.check();
+    const expired: LocalBudget = .{ .io = io, .deadline_ns = std.Io.Clock.awake.now(io).nanoseconds };
+    try std.testing.expectError(error.DeadlineExceeded, expired.token().check());
+    try std.testing.expectError(error.DeadlineExceeded, transformArchiveControlled(std.testing.allocator, io, "missing", "unused", "missing", .{ .encrypt = null }, null, expired.token()));
+}
+
+test "encrypted backup stream transforms stop between frames and retry from immutable input" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "old", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "new", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const old_path = try tmp.dir.realPathFileAlloc(io, "old", a);
+    defer a.free(old_path);
+    const new_path = try tmp.dir.realPathFileAlloc(io, "new", a);
+    defer a.free(new_path);
+    const payload_len = 1024 * 1024;
+    const bytes = try a.alloc(u8, payload_len);
+    defer a.free(bytes);
+    @memset(bytes, 9);
+    @memcpy(bytes[0..8], "ANTFLYB\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain.afb", .data = bytes });
+    const plain = try tmp.dir.realPathFileAlloc(io, "plain.afb", a);
+    defer a.free(plain);
+    const sealed = try std.fmt.allocPrint(a, "{s}.afe", .{plain});
+    defer a.free(sealed);
+    const Stop = struct {
+        dir: Dir,
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            var iter = self.dir.iterate();
+            while (try iter.next(std.testing.io)) |entry| {
+                if (std.mem.indexOf(u8, entry.name, ".partial-") == null) continue;
+                const size = (try self.dir.statFile(std.testing.io, entry.name, .{})).size;
+                if (size >= 128 * 1024 and size < payload_len) return error.Canceled;
+            }
+        }
+    };
+    const stop: Stop = .{ .dir = tmp.dir };
+    const copy = try std.fmt.allocPrint(a, "{s}.copy", .{plain});
+    defer a.free(copy);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const pin: Integrity = .{ .size = payload_len, .sha256 = &std.fmt.bytesToHex(digest, .lower) };
+    try std.testing.expectError(error.Canceled, copyPlainArchive(a, io, plain, copy, pin, "{}", .{ .ptr = &stop, .check_fn = Stop.check }));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, copy, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "plain.afb.copy.manifest.json", .{}));
+    try copyPlainArchive(a, io, plain, copy, pin, "{}", .none);
+    const operations = [_]ArchiveTransform{ .{ .encrypt = null }, .{ .rewrap = new_path }, .{ .rekey = .{ .new_keyring = new_path, .cipher = null } } };
+    for (operations) |op| {
+        const input = if (op == .encrypt) plain else sealed;
+        const output = try std.fmt.allocPrint(a, "{s}.{s}", .{ plain, if (op == .encrypt) "afe" else @tagName(op) });
+        defer a.free(output);
+        try std.testing.expectError(error.Canceled, transformArchiveControlled(a, io, input, output, old_path, op, null, .{ .ptr = &stop, .check_fn = Stop.check }));
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, output, .{}));
+        var iter = tmp.dir.iterate();
+        while (try iter.next(io)) |entry| {
+            try std.testing.expect(std.mem.indexOf(u8, entry.name, ".partial-") == null);
+        }
+        try transformArchive(a, io, input, output, old_path, op, null);
+        const verified = try verify(a, io, output, if (op == .encrypt) old_path else new_path, 2 * payload_len, 2 * payload_len);
+        defer verified.archive.deinit(a);
+        try std.testing.expectEqual(payload_len, verified.archive.payload_bytes);
+    }
+}
 
 test "encrypted backup stream publishes its registered key and exact wire digest" {
     const a = std.testing.allocator;
@@ -1343,16 +1471,28 @@ test "encrypted backup stream keeps the archive as the commit point for a plain 
     const expected: Integrity = .{ .size = payload.len, .sha256 = &std.fmt.bytesToHex(digest, .lower) };
     var wrong = expected;
     wrong.sha256 = &@as([64]u8, @splat('0'));
-    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, copyPlainArchive(a, io, src, dst, wrong, manifest));
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, copyPlainArchive(a, io, src, dst, wrong, manifest, .none));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, name, .{}));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{\"shards\":{}}" });
-    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest));
+    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest, .none));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "export.afb", .{}));
     try tmp.dir.deleteFile(io, name);
-    // Recreate a crash after companion sync but before linking the archive.
-    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = manifest });
-    try copyPlainArchive(a, io, src, dst, expected, manifest);
-    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest));
+    // Expiry after companion sync must permit retry without ever publishing partial data.
+    const Stop = struct {
+        fn check(ptr: *const anyopaque) !void {
+            const dir: *const Dir = @ptrCast(@alignCast(ptr));
+            _ = dir.statFile(std.testing.io, name, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            return error.DeadlineExceeded;
+        }
+    };
+    try std.testing.expectError(error.DeadlineExceeded, copyPlainArchive(a, io, src, dst, expected, manifest, .{ .ptr = &tmp.dir, .check_fn = Stop.check }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "export.afb", .{}));
+    _ = try tmp.dir.statFile(io, name, .{});
+    try copyPlainArchive(a, io, src, dst, expected, manifest, .none);
+    try std.testing.expectError(error.PathAlreadyExists, copyPlainArchive(a, io, src, dst, expected, manifest, .none));
     const restored = try tmp.dir.readFileAlloc(io, "export.afb", a, .limited(payload.len + 1));
     defer a.free(restored);
     try std.testing.expectEqualSlices(u8, payload, restored);
@@ -1456,7 +1596,7 @@ test "encrypted backup stream cleanup leaves an unrelated file at a replaced sta
             if (replace) {
                 try std.testing.expectError(error.SourceFileChanged, stage.replaceVerified(io, verified));
             } else {
-                try std.testing.expectError(error.SourceFileChanged, stage.publish(io));
+                try std.testing.expectError(error.SourceFileChanged, stage.publishChecked(io, .none, null));
             }
             break :blk try a.dupe(u8, name);
         };
@@ -1470,9 +1610,17 @@ test "encrypted backup stream cleanup leaves an unrelated file at a replaced sta
 
 pub const IndexedUse = union(enum) {
     /// Acquire and own the shared lock. Descriptor-only imports have no path.
-    portable_import: struct { path: ?[]const u8 = null, expected: ?codec.IndexedFile.CiphertextIdentity = null },
+    portable_import: struct {
+        path: ?[]const u8 = null,
+        expected: ?codec.IndexedFile.CiphertextIdentity = null,
+        cancellation: Publication.CancellationToken = .none,
+    },
     /// The caller holds the shared lock through deinit.
-    restore_locked: struct { path: []const u8, expected: ?codec.IndexedFile.CiphertextIdentity },
+    restore_locked: struct {
+        path: []const u8,
+        expected: ?codec.IndexedFile.CiphertextIdentity,
+        cancellation: Publication.CancellationToken,
+    },
     inspect_locked: struct { path: []const u8, cancellation: @import("antfly_cancellation").CancellationToken },
 };
 
@@ -1488,19 +1636,21 @@ pub fn openIndexed(alloc: Allocator, io: std.Io, file: std.Io.File, keyring_path
     }, key);
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key };
     var view = switch (use) {
-        .portable_import => |options| try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain, options.expected),
-        .restore_locked => |options| try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, .none, options.expected),
+        .portable_import => |options| try codec.IndexedFile.initForPortableImport(alloc, io, file, ring.provider(), max_wire, max_plain, options.expected, options.cancellation),
+        .restore_locked => |options| try codec.IndexedFile.initUnderSharedLock(alloc, io, file, ring.provider(), max_wire, max_plain, options.cancellation, options.expected),
         .inspect_locked => |options| try codec.IndexedFile.initForKeyInspection(alloc, io, file, ring.provider(), max_wire, max_plain, options.cancellation),
     };
     errdefer view.deinit();
     view.binding = binding;
+    if (use == .restore_locked) view.import_cancellation = use.restore_locked.cancellation;
     try view.checkUnchanged();
     return view;
 }
 
 /// Stream a portable repository object into the requested AFB export.
 /// The manifest is the last prerequisite for linking the archive.
-pub fn copyPlainArchive(alloc: Allocator, io: std.Io, input: []const u8, destination: []const u8, expected: Integrity, manifest: []const u8) !void {
+pub fn copyPlainArchive(alloc: Allocator, io: std.Io, input: []const u8, destination: []const u8, expected: Integrity, manifest: []const u8, cancellation: Publication.CancellationToken) !void {
+    try cancellation.check();
     var source = try Dir.cwd().openFile(io, input, .{ .allow_directory = false });
     defer source.close(io);
     const stat = try source.stat(io);
@@ -1510,10 +1660,18 @@ pub fn copyPlainArchive(alloc: Allocator, io: std.Io, input: []const u8, destina
     const writer = try output.begin(alloc, io, destination, .plaintext, &buffer, .{
         .digest = .{ .verify = .{ .bytes = expected.size, .sha256 = expected.sha256 } },
         .companion = manifest,
+        .cancellation = cancellation,
     });
     defer output.deinit();
     var reader = source.reader(io, &.{});
-    try reader.interface.streamExact64(writer, stat.size);
+    var remaining = stat.size;
+    while (remaining > 0) {
+        try cancellation.check();
+        const n = @min(remaining, buffer.len);
+        try reader.interface.streamExact64(writer, n);
+        remaining -= n;
+    }
+    try cancellation.check();
     try verifySourcePath(io, input, stat);
     _ = try output.commit();
 }

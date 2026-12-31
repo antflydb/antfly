@@ -764,10 +764,8 @@ def test_file_rewrap_retry_after_reclaim_requires_completed_receipt(
     assert table.rewrap_key.call_count == 2
 
 
-@pytest.mark.parametrize("role", ["active", "retired"])
-def test_fleet_inspection_rejects_unaccounted_key_claims(rewrap_table, role):
-    from recovery import managed
-
+@pytest.fixture
+def inspected_table(rewrap_table):
     active = rewrap_table.key_dependencies.return_value
     retired = deepcopy(active)
     retired["file_wrapping_key_id"] = "previous"
@@ -792,12 +790,114 @@ def test_fleet_inspection_rejects_unaccounted_key_claims(rewrap_table, role):
     files = rewrap_table.file_inventory.return_value["file_generations"]
     files[0]["version"] = "bb" * 16
     files.append(dict(role="retired", presence="file", version=None))
+    return rewrap_table
+
+
+@pytest.mark.parametrize("role", ["active", "retired"])
+def test_fleet_inspection_rejects_unaccounted_key_claims(inspected_table, role):
+    from recovery import managed
+
+    active = inspected_table.key_dependencies.return_value
+    retired = inspected_table.retired_key_dependencies.return_value
     secret = secrets.token_bytes(32)
-    observed = managed._collect("docs", rewrap_table, secret, {})
-    assert observed["retired"][0]["key_dependencies"] == pair
+    observed = managed._collect("docs", inspected_table, secret, {})
+    assert observed["retired"][0]["key_dependencies"] == retired["key_dependencies"]
+    inspected_table.retired_key_dependencies.assert_called_once_with(
+        None, operator_secret=secret
+    )
     (active if role == "active" else retired)["wrapping_key_id"] = "unaccounted"
     with pytest.raises(ValueError, match="unexpected key claim"):
-        managed._collect("docs", rewrap_table, secret, {})
+        managed._collect("docs", inspected_table, secret, {})
+
+
+@pytest.mark.parametrize(
+    ("deadline", "parent"), [(102, None), (None, 102), (103, 102), (102, 103)]
+)
+def test_fleet_inspection_shares_remaining_time_across_retained_and_cancelled_files(
+    inspected_table, lifecycle_clock, deadline, parent
+):
+    from recovery import managed, operation_control
+
+    table = inspected_table
+    secret = secrets.token_bytes(32)
+    previous = table.policy.return_value["retired_generations"]["files"]
+    version = "ee" * 16
+    previous.append(
+        dict(previous[0], version=bytes.fromhex(version), cancelled_rewrap=True)
+    )
+    table.file_inventory.return_value["file_generations"].append(
+        dict(role="cancelled", presence="file", version=version)
+    )
+
+    def inventory(**kwargs):
+        lifecycle_clock.return_value += 0.125
+        return table.file_inventory.return_value
+
+    def retained(*args, **kwargs):
+        lifecycle_clock.return_value += 0.375
+        return table.retired_key_dependencies.return_value
+
+    table.file_inventory.side_effect = inventory
+    table.retired_key_dependencies.side_effect = retained
+    limits = dict(max_rows=8, max_bytes=1 << 20, memory_bytes=4 << 20, concurrency=1)
+    with operation_control.admitted(parent, limits) if parent else nullcontext():
+        observed = managed._collect("docs", table, secret, {}, deadline)
+    assert [row["role"] for row in observed["retired"]] == ["retired", "cancelled"]
+    assert table.retired_key_dependencies.call_args_list == [
+        mock_call(None, operator_secret=secret, timeout_ms=1875),
+        mock_call(version, operator_secret=secret, timeout_ms=1500),
+    ]
+
+
+@pytest.mark.parametrize("expired_read", range(1, 8))
+def test_fleet_inspection_expiry_stops_at_the_last_admitted_read(
+    inspected_table, lifecycle_clock, expired_read
+):
+    from recovery import managed
+
+    reads = []
+
+    def observe(name):
+        reads.append(name)
+        if len(reads) == expired_read:
+            lifecycle_clock.return_value = 101.0
+        return getattr(inspected_table, name).return_value
+
+    inventory = ["key_dependencies", "policy", "file_inventory"]
+    sequence = [*inventory, "retired_key_dependencies", *inventory]
+    for name in set(sequence):
+        getattr(inspected_table, name).side_effect = lambda *args, name=name, **kwargs: (
+            observe(name)
+        )
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        managed._collect("docs", inspected_table, secrets.token_bytes(32), {}, 101)
+    assert reads == sequence[:expired_read]
+
+
+@pytest.mark.parametrize("cut", [1, 2])
+def test_fleet_inspection_checks_deadline_between_reservation_and_table_listing(
+    tmp_path, monkeypatch, lifecycle_clock, rewrap_table, cut
+):
+    from recovery import managed
+
+    tables = tmp_path / "embedded/tables"
+    tables.mkdir(parents=True)
+    (tables / "2.aflite").touch()
+    af, db = Mock(), Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    db.protected_table.return_value = rewrap_table
+    db.list_tables.return_value = ["docs"]
+
+    def reservations(**kwargs):
+        if db.pending_plaintext_migrations.call_count == cut:
+            lifecycle_clock.return_value = 101.0
+        return []
+
+    db.pending_plaintext_migrations.side_effect = reservations
+    with pytest.raises(VerificationError, match="deadline exceeded"):
+        managed.inspect(tmp_path, {}, secrets.token_bytes(32), deadline=101)
+    assert db.list_tables.call_count == cut - 1
 
 
 def test_published_rewrap_fence_blocks_fleet_inventory(rewrap_table):
@@ -1504,7 +1604,7 @@ def test_cancel_before_first_rotation_receipt_binds_reservation(
     table.rekey_field.assert_called_once()
 
 
-def test_rotate_checkpoint_and_cancel(tmp_path):
+def test_rotate_checkpoint_and_cancel(tmp_path, lifecycle_clock):
     db = Mock()
     table = db.protected_table.return_value
     secret = secrets.token_bytes(32)
@@ -1544,7 +1644,9 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         cancelled=True, complete=False, rows_copied=0, cleanup="deferred"
     )
     with pytest.raises(ValueError, match="deferred"):
-        run(cancel=True)
+        run(cancel=True, deadline=lifecycle_clock() + 1.125)
+    cleanup = table.rekey_field.call_args.kwargs
+    assert cleanup["timeout_ms"] == 1125 and "max_batch_bytes" not in cleanup
     with pytest.raises(ValueError, match="explicit cancellation"):
         run()
     with pytest.raises(ValueError, match="explicit cancellation"):

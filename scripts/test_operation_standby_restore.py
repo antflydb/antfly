@@ -250,6 +250,13 @@ def test_preseed_restores_lost_submission_after_pagination(case, operation):
     replicated.check_lost_reply_after_pagination(case)
 
 
+@pytest.mark.parametrize("operation", ["migrate", "restore"])
+def test_preseed_rechecks_setup_authority_after_dispatch_sync(
+    case, monkeypatch, operation
+):
+    replicated.check_expired_admission(case, monkeypatch, operation)
+
+
 def test_primary_budget_checked_before_claim(case):
     replicated.check_staging_limits(case)
 
@@ -409,6 +416,55 @@ def test_cold_gate_requires_original_primary_process_and_verified_placement(
         h.turn()
     assert len(h.jobs) == 1
     assert h.turn("status")["phase"] == "retire"
+
+
+@pytest.mark.parametrize("boundary", ["placement", "probe"])
+def test_withdrawn_preseed_inspection_stops_before_more_reads(
+    case, monkeypatch, boundary
+):
+    h = case
+    _submitted(h)
+    h.succeed()
+    deadline = time.monotonic_ns() + 5_000_000_000
+    challenge = dict(
+        phase="publish", deadline=deadline, job_id=h.job["job_id"], cursor=None
+    )
+    stopped = False
+    sampled = standby._placement
+
+    def withdraw():
+        nonlocal stopped
+        stopped = True
+
+    def placement(*args):
+        result = sampled(*args)
+        if boundary == "placement":
+            withdraw()
+        return result
+
+    def commitment(value):
+        if value == h.expected:
+            assert not stopped, "withdrawn data cannot become recovery evidence"
+        return digest(value)
+
+    monkeypatch.setattr(standby, "_placement", placement)
+    if boundary == "probe":
+        h.during = withdraw
+        monkeypatch.setattr(standby, "digest", commitment)
+    with (
+        pytest.raises(InterruptedError, match="withdrawn"),
+        operation_control.admitted(
+            deadline / 1e9,
+            h.plan["limits"],
+            disposable_readers=True,
+            cancelled=lambda: stopped,
+        ),
+    ):
+        standby._capture(*h.args, challenge)
+        pytest.fail("accepted a withdrawn observation")
+    assert h.probes == ([] if boundary == "placement" else [100])
+    assert h.turn("status")["phase"] == "publish"
+    assert len(h.jobs) == 1
 
 
 def test_setup_preserves_parent_limits_through_workload_commitment(case, monkeypatch):

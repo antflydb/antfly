@@ -67,6 +67,7 @@ from .operations import Step, require
 from .operation_observer import Observer, plan_digest
 from .operation_observer import SAMPLE_NS as _SAMPLE_NS, mailbox as _mailbox  # noqa: F401
 from .quepaxa import DataProgress, Shard, applied_checkpoint
+from .quepaxa_journals import live_checkpoint
 from .rolling import group_quorums
 from .replica_directories import data_auth_path
 
@@ -182,6 +183,7 @@ def capture_voters(
     group_quorums(dict(groups=groups), set(processes["data"]))
     roots = {}
     checkpoints = {}
+    selections = {}
     if epochs is None:
         epochs = {group: 1 for group in groups} if backend == "quepaxa" else {}
     for node in cluster.data_node_ids:
@@ -192,10 +194,12 @@ def capture_voters(
             for group, config in groups.items():
                 if str(node) in config["voters"]:
                     wal = path / Shard.wal_path(int(group), node, epochs[group])
-                    cursor = wal.parent / "quepaxa-applied.v1"
-                    rows[group] = read_bytes(pin_file(cursor), limit=132).hex()
+                    rows[group] = live_checkpoint(
+                        wal.parent, int(group), selections
+                    ).hex()
             checkpoints[str(node)] = rows
 
+    operation_control.check()
     cancelled = cancelled_authority() if cancelled_authority else None
     snapshots = cluster.metadata_snapshots(
         request_timeout_s=operation_control.request_timeout(timeout),
@@ -249,6 +253,7 @@ def capture_voters(
         catalog = [r["metadata_raft_applied_index"] for r in statuses]
     else:
         require(callable(quepaxa_samples), "missing QuePaxa catalog observer")
+        operation_control.check()
         catalog = list(
             roster.quepaxa_catalog_cut(
                 quepaxa_samples(cluster, incarnation),
@@ -256,6 +261,11 @@ def capture_voters(
                 incarnation,
                 generation,
             )
+        )
+        operation_control.check()
+        require(
+            current_generations(selections.items()),
+            "changed QuePaxa checkpoint generation during observation",
         )
     require(
         _processes(cluster, offline) == processes, "voter changed during observation"
@@ -700,6 +710,7 @@ class _Admission:
         self.first = True
         self.floor = data.get("cut", adapter.spec["before"])
         self.sample = None
+        self.expires_ns = 0
         self.data = data
         if ctx.phase == "retire":
             # Reconstruct the final stopped observation from the signed
@@ -715,6 +726,7 @@ class _Admission:
 
     def check(self):
         ctx, spec = self.ctx, self.adapter.spec
+        self.expires_ns = 0
         deadline = min(int(ctx.deadline * 1e9), time.monotonic_ns() + _SAMPLE_NS)
         sample = _OBSERVER.sample(
             self.adapter,
@@ -760,7 +772,11 @@ class _Admission:
             "voter root or admission input changed",
         )
         ctx.check()
-        if time.monotonic_ns() >= deadline:
+        self.expires_ns = deadline
+        self.require_fresh()
+
+    def require_fresh(self):
+        if time.monotonic_ns() >= self.expires_ns:
             raise TimeoutError("expired voter observation")
 
 
@@ -826,7 +842,9 @@ class StoppedPlan:
             dependencies |= keyring_ids(plan["independent_auth"]["keyring"], rings)
         self.dependencies = sorted(dependencies)
 
-    def inspect(self, ctx, data, *, permit, extra=(), locked_root=None):
+    def inspect(
+        self, ctx, data, *, permit, extra=(), locked_root=None, before_rewrap=None
+    ):
         """Reconcile a lost reply before admitting another bounded batch."""
         s = self.spec
         data.setdefault("files", 0)
@@ -891,6 +909,7 @@ class StoppedPlan:
                 arguments,
                 check_current=ctx.check,
                 admit_batch=admit_batch,
+                before_rewrap=before_rewrap,
                 deadline=ctx.deadline,
                 memory_bytes=ctx.memory_bytes,
                 plan_limit=self.size,
@@ -1109,7 +1128,11 @@ class VoterRewrapAdapter:
     @contextmanager
     def admit(self, ctx, data):
         self.check_limits(max_bytes=ctx.max_bytes, memory_bytes=ctx.memory_bytes)
-        yield _Admission(self, ctx, data)
+        self._guard = _Admission(self, ctx, data)
+        try:
+            yield self._guard
+        finally:
+            self._guard = None
 
     def _rejoin_inputs(self):
         """Yield every immutable control needed after the cold restart."""
@@ -1189,7 +1212,13 @@ class VoterRewrapAdapter:
                 self._check_rejoin_budget(ctx, pending)
             return self.budget.batch(limit, data["cut"])
 
-        receipt, _ = self.stopped.inspect(ctx, data, permit=permit, extra=self.extra)
+        receipt, _ = self.stopped.inspect(
+            ctx,
+            data,
+            permit=permit,
+            extra=self.extra,
+            before_rewrap=self._guard.require_fresh,
+        )
         return dict(receipt, placement_sha256=self.membership, voter=self.spec["voter"])
 
     def validate(self, ctx, data):

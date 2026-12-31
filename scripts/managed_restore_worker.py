@@ -56,8 +56,17 @@ def checked_proof(probe, field):
     return proof
 
 
+def _read_projection(read, proof, key, *, decrypt=False):
+    """Stop between grants, even when the previous read was a denial."""
+    operation_control.check()
+    try:
+        return read(proof, key, decrypt=decrypt)
+    finally:
+        operation_control.check()
+
+
 def check_public_projection(read, proof, probe):
-    visible, hidden = read(proof, probe["key"])
+    visible, hidden = _read_projection(read, proof, probe["key"])
     if hidden is not None or recovery_json_sha256(visible) != probe["public_sha256"]:
         raise ValueError("recovered public projection differs from expected digest")
 
@@ -70,7 +79,7 @@ def check_decrypt_grant_projection(read, proof, probe):
     from antfly_embedded.errors import InvalidArgumentError
 
     try:
-        read(proof, probe["key"])
+        _read_projection(read, proof, probe["key"])
     except InvalidArgumentError as exc:
         if exc.message != "Forbidden":
             raise
@@ -94,7 +103,7 @@ def check_managed_recovery_rows(db, probes):
                 raise ValueError("expected independent public and decrypt proofs")
             check_public_projection(read, public, probe)
             try:
-                read(public, probe["key"], decrypt=True)
+                _read_projection(read, public, probe["key"], decrypt=True)
             except InvalidArgumentError as exc:
                 # An expired proof or an unavailable wrapping key cannot
                 # establish that the live public grant denied decryption.
@@ -104,7 +113,7 @@ def check_managed_recovery_rows(db, probes):
             else:
                 raise ValueError("public recovery grant allowed decryption")
         check_decrypt_grant_projection(read, proof, probe)
-        decrypted, private = read(proof, probe["key"], decrypt=True)
+        decrypted, private = _read_projection(read, proof, probe["key"], decrypt=True)
         if expected_columns is None:
             if private is not None:
                 raise ValueError("unexpected private columns in document probe")
@@ -174,7 +183,9 @@ def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sh
         raise ValueError("restore input exceeds byte budget")
     operation_control.check()
     with af.open(database, **mount) as db:
+        operation_control.check()
         db.configure_protected_tables(options, signing_secret=operator)
+        operation_control.check()
         initial_tables = set(db.list_tables())
         if initial_tables.intersection([*tables, *ordinary_tables]):
             raise ValueError("expected explicitly named tables")
@@ -191,7 +202,9 @@ def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sh
     pins = check_directory_access(af, database, mount) if checks else ()
     operation_control.check()
     with af.open(database, mode=af.OpenMode.READONLY, **mount) as db:
+        operation_control.check()
         db.configure_protected_tables(options, signing_secret=operator)
+        operation_control.check()
         if set(db.list_tables()) != initial_tables.union(tables, ordinary_tables):
             raise ValueError("restored table inventory differs")
         for name in ordinary_tables:
@@ -199,9 +212,11 @@ def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sh
             operation_control.check()
             with db.open_table(name):
                 pass
+        operation_control.check()
         report = verify_restored_tables(
             db, tables, operator, checks[0]["probes"] if checks else None
         )
+    operation_control.check()
     if checks:
         if not current_generations(pins):
             raise ValueError("managed directory changed during cold recovery")
@@ -213,10 +228,10 @@ def verify_restored_tables(db, tables, operator, probes):
     dependencies = []
     for name in tables:
         operation_control.check()
+        table = db.protected_table(name)
+        operation_control.check()
         dependencies.append(
-            db.protected_table(name).key_dependencies(
-                operator_secret=operator, include_descriptors=True
-            )
+            table.key_dependencies(operator_secret=operator, include_descriptors=True)
         )
     if probes is not None:
         check_managed_recovery_rows(db, probes)
@@ -224,7 +239,9 @@ def verify_restored_tables(db, tables, operator, probes):
         # read cannot establish continuing custody of either wrapping key.
         for name, expected in zip(tables, dependencies, strict=True):
             operation_control.check()
-            confirm_active_dependencies(db.protected_table(name), operator, expected)
+            table = db.protected_table(name)
+            operation_control.check()
+            confirm_active_dependencies(table, operator, expected)
         return {"tables": dependencies, "verified_probe_count": len(probes)}
     return dependencies
 

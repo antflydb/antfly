@@ -1166,16 +1166,14 @@ fn validateProjectionInventory(capture_target_sequence: u64, projections: []cons
 
 fn validatePrimary(primary: Primary) !void {
     if (primary.origin) |origin| try origin.validate();
-    const supported = (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream") and
-        primary.artifact_version == 2) or
-        (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            (primary.artifact_version == 1 or wal_checkpoint.isAesVersion(primary.artifact_version)));
-    if (!supported or primary.source_backend.len == 0 or
-        (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            !std.mem.eql(u8, primary.source_backend, "lsm")))
-    {
-        return error.InvalidNativeBackupManifest;
+    if (primary.source_backend.len == 0) return error.InvalidNativeBackupManifest;
+    if (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream")) {
+        if (primary.artifact_version != 2) return error.InvalidNativeBackupManifest;
+        return;
     }
+    if (!std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") or
+        !std.mem.eql(u8, primary.source_backend, "lsm")) return error.InvalidNativeBackupManifest;
+    _ = try wal_checkpoint.credentialForVersion(primary.artifact_version);
 }
 
 pub fn isLogical(manifest: *const Manifest) bool {
@@ -1214,6 +1212,25 @@ fn validatePrimaryInventory(manifest: *const Manifest) !void {
         }
         if (!physical or !validLsmCheckpointArtifactPath(artifact.path))
             return error.InvalidNativeBackupManifest;
+    }
+}
+
+test "directory native checkpoint credentials reject unknown physical versions before mounting" {
+    const mount: @import("protection.zig").Mount = .{ .primary = null };
+    const io = std.testing.io;
+    const plain = try mount.checkpoint(io, 1);
+    try std.testing.expect(plain.directory_key == null and plain.wal_protection == null);
+    try std.testing.expect(plain.backend.read_only and !plain.backend.create_if_missing);
+    for ([_]u32{ 2, wal_checkpoint.directory_aes_version }) |v|
+        try std.testing.expectError(error.LsmWalKeyRequired, mount.checkpoint(io, v));
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, mount.checkpoint(io, wal_checkpoint.managed_aes_version));
+    for ([_]u32{ 0, 3, 4, 5, 8, std.math.maxInt(u32) }) |v| {
+        try std.testing.expectError(error.InvalidNativeBackupManifest, mount.checkpoint(io, v));
+        try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimary(.{
+            .source_backend = "lsm",
+            .artifact_format = "antfly-lsm-checkpoint",
+            .artifact_version = v,
+        }));
     }
 }
 

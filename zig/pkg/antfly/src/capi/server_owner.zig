@@ -3218,7 +3218,7 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_split_basis, .statement_split_parents, .statement_split_base, .statement_fresh_page, .statement_activation_matches, .statement_page_matches, .statement_preparation_matches, .statement_signer_pin, .statement_owner_proof, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
+                .statement_split_basis, .statement_split_parents, .statement_split_base, .statement_fresh_page, .statement_activation_matches, .statement_page_matches, .statement_preparation_for_install, .statement_preparation_matches, .statement_signer_pin, .statement_owner_proof, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
@@ -3285,6 +3285,10 @@ pub fn metadataApplyStoreProjection(
                                 else => break :blk storageOwnerStatusFromError(err),
                             };
                             break :blk metadataProjectionJson(alloc, out_json, Status.verified);
+                        },
+                        .statement_preparation_for_install => |selection| {
+                            const bytes = handle.store.getStatementPreparationForInstall(a, group_id, selection, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionBytes(alloc, out_json, bytes orelse "");
                         },
                         .statement_preparation_matches => |check| {
                             const matches = handle.store.statementPreparationMatches(group_id, check, budget) catch |err| break :blk storageOwnerStatusFromError(err);
@@ -5336,7 +5340,7 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
             request.public_primary_key_count != 0 or request.private_count == 0)) or
         request.public_primary_key_count > ManagedRangeTable.RangeOptions.max_public_keys or
         (request.public_primary_key_count != 0 and request.public_primary_keys == null) or
-        request.condition_count > 256 or (request.condition_count != 0 and request.conditions == null)) return .invalid_argument;
+        request.condition_count > ManagedRangeTable.RangeOptions.max_conditions or (request.condition_count != 0 and request.conditions == null)) return .invalid_argument;
     const parent: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
     var columns: [max_fields][]const u8 = undefined;
     const requested = columns[0..request.private_count];
@@ -5358,11 +5362,13 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
     };
     if (!ManagedRangeTable.RangeOptions.validPublicKeys(public_keys)) return .invalid_argument;
     const Condition = ManagedRangeTable.RangeOptions.Condition;
-    var conditions: [256]Condition = undefined;
+    var budget: ManagedRangeTable.RangeOptions.PredicateBudget = .{};
+    var conditions: [ManagedRangeTable.RangeOptions.max_conditions]Condition = undefined;
     const filters = conditions[0..request.condition_count];
     if (request.conditions) |input| for (input[0..filters.len], filters) |condition, *out| {
         if (condition.column.len == 0 or !validRangeBytes(condition.column, 1024) or
-            !validRangeBytes(condition.collation, 1024) or !validRangeBytes(condition.text, 256 * 1024)) return .invalid_argument;
+            !validRangeBytes(condition.collation, 1024) or !validRangeBytes(condition.text, budget.remaining) or
+            !budget.charge(condition.column.len, condition.collation.len, condition.text.len)) return .invalid_argument;
         out.* = .{
             .column = condition.column.slice(),
             .collation = if (condition.collation.len != 0) condition.collation.slice() else null,

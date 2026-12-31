@@ -16,15 +16,19 @@
 import hashlib
 import json
 import os
+import time
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 import verify_key_retirement_evidence as verifier
+from recovery import operation_control
 from recovery import retirement as evidence
 from recovery import retained_dependencies as retained_model
 from recovery import snapshots as snapshot_audit
-from recovery.evidence import canonical_json_sha256
+from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
 
 def manifest_trust():
@@ -2311,6 +2315,32 @@ def test_payload_reference_still_conflicts_with_a_destroyed_mount(tmp_path):
     }
 
 
+def test_payload_envelope_must_belong_to_the_covered_directory_walk(tmp_path):
+    root = tmp_path / "stopped"
+    path = root / "retained/wal/directory.key"
+    item = dict(
+        format="directory_wal_segment",
+        path="detached/segment",
+        envelope=str(path),
+        sha256="01" * 32,
+    )
+    bindings = dict(
+        snapshot_audit.retained_path_bindings(
+            tmp_path, item, {"envelope_sha256": "02" * 32}, "03" * 32
+        )
+    )
+    walk = ("directory_walk", root)
+    bindings[walk] = frozenset({root / "live/directory.key"})
+    assert set(evidence.inventory_walk_conflicts(bindings, set())) == {
+        walk,
+        ("retained_envelope", path, "03" * 32),
+    }
+    # An independent payload audit can precede a rewrap at this location.
+    bindings[walk] |= {path}
+    bindings[("retained_path", path)] = "04" * 32
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+
+
 def test_archive_walk_reconciles_other_approved_scopes(tmp_path):
     root = tmp_path / "cold"
     first = ("retained_path", root / "daily.afe")
@@ -2349,6 +2379,13 @@ def _assert_wal_files_survive_reconciliation(base, entry, report, files):
     [
         ("raft", "node-4/snapshots/state-28-3.snap.tmp-123"),
         ("raft", "node-4/snapshots/retained/interrupted.afe"),
+        ("raft", "node-4/transport/17-1-4-27-2.v2.part"),
+        ("raft", "node-4/transport/managed-79-" + "ab" * 32 + ".v2"),
+        ("raft", "node-4/transport/cohort-v1-" + "cd" * 32 + ".v2.part/offline.afe"),
+        ("raft", "node-4/retained/directory.key"),
+        ("raft", "node-4/retained/directory.key/offline.afe"),
+        ("quepaxa", "node-5/wal/directory.key"),
+        ("quepaxa", "node-5-quepaxa-epoch-3/wal/directory.key/offline.afe"),
         ("quepaxa", "node-4/quepaxa-snapshot-download.v1.partial"),
         ("quepaxa", "node-4/quepaxa-learner-source.v1.partial/backup.afe"),
         ("quepaxa", "node-4/quepaxa-voter-wal.v1"),
@@ -2360,7 +2397,7 @@ def _assert_wal_files_survive_reconciliation(base, entry, report, files):
         ("quepaxa", "node-4-quepaxa-epoch-3/wal/quepaxa-handoff-archive.v1"),
     ],
 )
-@pytest.mark.parametrize("kind", ["afe", "archives"])
+@pytest.mark.parametrize("kind", ["afe", "archives", "empty_archives"])
 def test_complete_voter_walk_rejects_unlisted_detached_transfer(
     directory_walk_plan, tmp_path, backend, member, kind
 ):
@@ -2400,12 +2437,24 @@ def test_complete_voter_walk_rejects_unlisted_detached_transfer(
     local["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
 
     def reconcile(path):
+        if kind == "empty_archives":
+            # A directory at a reserved transfer name is an interruption
+            # even when the only recovered file lives on another disk.
+            empty = path
+            empty.mkdir(parents=True, exist_ok=True)
+            path = tmp_path / "offline.afe"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"retained payload")
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
         copy = dict(ref="offline", format="afe", path=str(path), sha256=sha)
-        root = path.parent if kind == "archives" else path
-        mirror["retained_roots"] = {str(root): dict(kind=kind, refs=["offline"])}
+        if kind == "empty_archives":
+            mirror["retained_roots"] = {
+                str(empty): dict(kind="archives", refs=[]),
+                str(path): dict(kind="afe", refs=["offline"]),
+            }
+        else:
+            root = path.parent if kind == "archives" else path
+            mirror["retained_roots"] = {str(root): dict(kind=kind, refs=["offline"])}
         raw = json.dumps(dict(version=1, copies=[copy])).encode()
         (tmp_path / mirror["inventory"]).write_bytes(raw)
         mirror["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
@@ -2435,6 +2484,26 @@ def test_complete_voter_walk_rejects_unlisted_detached_transfer(
     assert result["status"] == evidence.UNVERIFIED, result["scopes"]
     assert set(result["fleet"]["unverified_scopes"]) == {"local", "mirror"}
     assert "dependency_manifest" not in result
+
+    if backend == "raft" and kind == "empty_archives" and "/snapshots/" in member:
+        # Recovery plans use the per-WAL index for payloads. It must also
+        # retain namespace evidence, including a voter with no current cut.
+        bindings = dict(
+            evidence.match_local_inventory(
+                inventory.read_bytes(),
+                reports["local"],
+                inventory_dir=tmp_path,
+                raft_packages=evidence.RaftSnapshotIndex(),
+            )
+        )
+        root = voter / "snapshots"
+        walk = ("archive_walk", group / member)
+        assert set(
+            evidence.inventory_walk_conflicts({**bindings, walk: frozenset()}, set())
+        ) == {walk, ("raft_voter_snapshots", root)}
+        for directory in (root, root / "retained"):
+            allowed = {**bindings, ("archive_walk", directory): frozenset()}
+            assert not list(evidence.inventory_walk_conflicts(allowed, set()))
 
 
 @pytest.mark.parametrize(
@@ -13245,6 +13314,70 @@ def test_mounted_snapshot_rechecks_generation_after_key_read(
     assert "dependency_manifest" not in result
 
 
+def test_raft_transport_reserves_only_transfer_names_in_covered_trees(tmp_path):
+    root = tmp_path / "disk"
+    walk = ("directory_walk", root)
+    bindings = {walk: frozenset()}
+    for name in (
+        "group-17/node-4/quepaxa-results.v2",
+        "snapshots/state-2-1.snap",
+        "archive/cohort-v11-image.v2",
+        "archive/managed-790-image.v2",
+        "archive/17-1-4-27.v2",
+        "archive/notes.v2",
+    ):
+        path = root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"QRA4" + bytes(96))
+        bindings[("retained_path", path)] = "ad" * 32
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+    evidence.verify_mounted_files({root: "restored"}, {"restored"}, {})
+
+    # The detached transport directory has no voter to supply a WAL root.
+    interrupted = root / "snapshots" / "custom.v2.part"
+    interrupted.mkdir()
+    archive = ("archive_walk", interrupted)
+    assert set(
+        evidence.inventory_walk_conflicts({**bindings, archive: frozenset()}, set())
+    ) == {walk, archive}
+    with pytest.raises(ValueError, match="unresolved Raft snapshot transfer"):
+        evidence.verify_mounted_files({root: "restored"}, {"restored"}, {})
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "replica/snapshots/17-1-4-27-2.v2",
+        "restored-compute-4/snapshots/locator.v2",
+        "restored-ebs/custom/cohort-v1-" + "ab" * 32 + ".v2",
+        "restored-compute-4/custom/locator.v2",
+    ],
+)
+def test_mounted_raft_transport_blocks_retirement_until_removed(
+    mounted_plan, tmp_path, relative
+):
+    _, reconcile = mounted_plan
+    committed = tmp_path / relative
+    committed.parent.mkdir(parents=True)
+    part = committed.with_suffix(".v2.part")
+    part.touch()
+
+    def blocked():
+        result = reconcile()
+        outcome = result["fleet"]["snapshot_recovery"]
+        assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+        assert "unresolved Raft snapshot transfer" in outcome["reason"]
+        assert "dependency_manifest" not in result
+
+    blocked()
+    part.write_bytes((0x80000000 + 4096).to_bytes(4, "little") + b"AFSNAP2\x00")
+    blocked()
+    part.rename(committed)
+    blocked()
+    committed.unlink()
+    assert reconcile()["status"] == evidence.CLEAR
+
+
 @pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
 def test_mounted_raft_snapshot_requires_audit_for_every_name(
     mounted_plan, mixed_snapshots, tmp_path, provider
@@ -13286,7 +13419,17 @@ def test_mounted_raft_snapshot_requires_audit_for_every_name(
         extra.unlink()
 
 
-@pytest.mark.parametrize("cut", ["absent", "no-links", "retained", "staging"])
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "absent",
+        "no-links",
+        "retained",
+        "staging",
+        "transport-absent",
+        "transport-empty",
+    ],
+)
 def test_mounted_raft_snapshot_keeps_listing_through_publication(
     tmp_path, monkeypatch, cut
 ):
@@ -13294,14 +13437,18 @@ def test_mounted_raft_snapshot_keeps_listing_through_publication(
     snapshots = root / "snapshots"
     retained = snapshots / "retained"
     pins = evidence.SnapshotPaths()
-    if cut != "absent":
+    transport = cut.startswith("transport-")
+    if cut == "transport-empty":
+        snapshots.mkdir()
+    elif not transport and cut != "absent":
         snapshots.mkdir()
         current = snapshots / "state-4-1.snap"
         current.write_bytes(b"snapshot")
         pins.payloads[current] = hashlib.sha256(current.read_bytes()).hexdigest()
         if cut != "no-links":
             retained.mkdir()
-    pins.register_raft_snapshots([snapshots], pins.payloads)
+    if not transport:
+        pins.register_raft_snapshots([snapshots], pins.payloads)
     scan = evidence.MountedGenerations()
     evidence.verify_mounted_files(
         {root: "voter"}, {"voter"}, {}, inventory=pins, generations=scan
@@ -13317,12 +13464,16 @@ def test_mounted_raft_snapshot_keeps_listing_through_publication(
 
     monkeypatch.setattr(snapshot_audit, "file_generation", coarse)
     monkeypatch.setattr("recovery.generations.file_generation", coarse)
-    retained.mkdir(parents=True, exist_ok=True)
-    extra = (
-        snapshots / "state-8-2.snap.tmp-31"
-        if cut == "staging"
-        else retained / ("ab" * 32 + ".snap")
-    )
+    if transport:
+        snapshots.mkdir(exist_ok=True)
+        extra = snapshots / "17-1-4-27-2.v2.part"
+    else:
+        retained.mkdir(parents=True, exist_ok=True)
+        extra = (
+            snapshots / "state-8-2.snap.tmp-31"
+            if cut == "staging"
+            else retained / ("ab" * 32 + ".snap")
+        )
     extra.write_bytes(b"arrived after the walk")
     with pytest.raises(ValueError, match="mounted snapshot changed"):
         scan.check()
@@ -13398,6 +13549,91 @@ def test_mounted_snapshot_bounds_directory_walk(tmp_path):
     with pytest.raises(ValueError, match="scan limit"):
         evidence.verify_mounted_files(*args, max_entries=1)
     assert evidence.verify_mounted_files(*args, max_entries=2)["checked_entries"] == 2
+
+
+@pytest.mark.parametrize("phase", ["discovery", "restat", "listing"])
+@pytest.mark.parametrize("stop", ["cancel", "deadline"])
+def test_mounted_metadata_walk_stops_and_retries(tmp_path, monkeypatch, phase, stop):
+    root = tmp_path.resolve() / "snapshots"
+    root.mkdir()
+    for i in range(12):
+        (root / f"member-{i}").touch()
+    args = ({root: "restored"}, {"restored"}, {})
+    pins = evidence.MountedGenerations()
+    evidence.verify_mounted_files(*args, generations=pins)
+    visits = 0
+    deadline = time.monotonic() + 60
+    limits = dict(memory_bytes=4 << 20, max_bytes=1 << 20, max_rows=1, concurrency=1)
+    scandir = os.scandir
+    generation = snapshot_audit.file_generation
+
+    def visited(entries):
+        nonlocal visits
+        for entry in entries:
+            visits += 1
+            yield entry
+
+    @contextmanager
+    def listing(directory):
+        with scandir(directory) as entries:
+            yield visited(entries)
+
+    def restat(info):
+        nonlocal visits
+        visits += 1
+        return generation(info)
+
+    def monotonic():
+        return deadline if visits >= 3 and stop == "deadline" else time.monotonic()
+
+    expected = InterruptedError if stop == "cancel" else RecoveryDeadlineExceeded
+    with monkeypatch.context() as patch:
+        patch.setattr("recovery.evidence.time", SimpleNamespace(monotonic=monotonic))
+        if phase == "restat":
+            patch.setattr(snapshot_audit, "file_generation", restat)
+        else:
+            patch.setattr(os, "scandir", listing)
+        with (
+            pytest.raises(expected),
+            operation_control.admitted(
+                deadline, limits, cancelled=lambda: visits >= 3 and stop == "cancel"
+            ),
+        ):
+            if phase == "discovery":
+                evidence.verify_mounted_files(*args)
+            else:
+                pins.check()
+    assert visits == 3
+    pins.check()
+    assert evidence.verify_mounted_files(*args)["checked_entries"] == 13
+
+
+@pytest.mark.parametrize("voter_siblings", [False, True])
+def test_mounted_metadata_budget_includes_unlisted_names(tmp_path, voter_siblings):
+    group = tmp_path.resolve() / "group-42"
+    group.mkdir()
+    for i in range(512):
+        (group / f"marker-{i}").touch()
+    root = group
+    envelopes = {}
+    if voter_siblings:
+        root = group / "node-1"
+        key = root / "wal/directory.key"
+        key.parent.mkdir(parents=True)
+        key.write_bytes(b"verified")
+        envelopes[key] = hashlib.sha256(key.read_bytes()).hexdigest()
+    args = ({root: "restored"}, {"restored"}, envelopes)
+    limits = dict(memory_bytes=4 << 20, max_bytes=1 << 20, max_rows=1, concurrency=1)
+    with (
+        operation_control.admitted(time.monotonic() + 60, limits),
+        pytest.raises(ValueError, match="mounted snapshot scan exceeds memory budget"),
+    ):
+        evidence.verify_mounted_files(*args)
+    with operation_control.admitted(
+        time.monotonic() + 60, dict(limits, memory_bytes=16 << 20)
+    ):
+        result = evidence.verify_mounted_files(*args)
+    assert result["checked_entries"] == (3 if voter_siblings else 513)
 
 
 @pytest.fixture
@@ -23702,7 +23938,9 @@ def test_tenant_reads_exact_preflight_generation(
     assert "dependency_manifest" not in result
 
 
-def _standby_seed_scope(backup_plan, tmp_path, name, fmt, fault=None):
+def _standby_seed_scope(
+    backup_plan, tmp_path, name, fmt, fault=None, *, kind="capture"
+):
     metadata = fmt == "metadata_seed"
     validated = "metadata_validated" if metadata else "credentials_validated"
     plan, reports, *_ = backup_plan
@@ -23711,11 +23949,12 @@ def _standby_seed_scope(backup_plan, tmp_path, name, fmt, fault=None):
     entry["scope"] = {"directory_envelope_roots": [], "repository_roots": []}
     item = dict(ref="seed", format=fmt, generation="ha-1", topology_sha256="8f" * 32)
     entry["retained_roots"] = {
-        str(tmp_path.resolve()): {"kind": "capture", "refs": ["seed"]}
+        str(tmp_path.resolve()): {"kind": kind, "refs": ["seed"]}
     }
     seed = (
         tmp_path.resolve()
-        / "generations/ha-1/content"
+        / "generations/ha-1"
+        / ("content" if kind == "capture" else "")
         / ("standalone-metadata.afe" if metadata else "auth/auth-seed.afe")
     )
     inventory = tmp_path / entry["inventory"]
@@ -23726,7 +23965,7 @@ def _standby_seed_scope(backup_plan, tmp_path, name, fmt, fault=None):
                 "version": 1,
                 "copies": [dict(**item, path=str(seed), sha256=digest, size_bytes=256)],
                 "standby_roots": {
-                    str(tmp_path.resolve()): {"kind": "capture", "seed_count": 1}
+                    str(tmp_path.resolve()): {"kind": kind, "seed_count": 1}
                 },
             }
         )
@@ -23854,6 +24093,100 @@ def test_fleet_requires_one_topology_for_standby_seed_pair(
     assert result["status"] == evidence.UNVERIFIED
     assert set(result["fleet"]["unverified_scopes"]) == {"auth", "metadata"}
     assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize(
+    "kind,location,pending",
+    [
+        ("capture", ".capturing-next/content", True),
+        ("capture", "generations/.gc-old/content", True),
+        ("activation", "generations/.installing-next", True),
+        ("activation", "live-generations/.installing-next/metadata", True),
+        ("activation", "generations/.gc-old", True),
+        ("activation", "live-generations/.gc-old/metadata", True),
+        ("capture", "detached/.capturing-next/content", False),
+        ("capture", "generations/ha-1/content/.gc-old", False),
+        ("capture", "live-generations/.installing-next", False),
+        ("activation", "live-generations/ha-1/.installing-next", False),
+        ("activation", "generations/.installingnext", False),
+    ],
+)
+def test_fleet_reconciles_detached_copy_against_standby_root(
+    backup_plan, tmp_path, kind, location, pending
+):
+    plan, reports, voters, backups, _, publish, now = backup_plan
+    standby, reports["standby"] = _standby_seed_scope(
+        backup_plan, tmp_path, "standby", "auth_seed", kind=kind
+    )
+    # Both audits have valid pins. One has independently recovered a detached
+    # backup, while the standby audit observed a settled generation tree.
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    path = tmp_path / local["inventory"]
+    document = json.loads(path.read_bytes())
+    offline = next(row for row in document["copies"] if row["ref"] == "offline")
+    offline["path"] = str(tmp_path / location / "offline.afe")
+    roots = _fixture_roots(tmp_path, daily="afe", offline="afe")
+    roots[offline["path"]] = roots.pop(str(tmp_path / "offline.afe"))
+    local["retained_roots"] = roots
+    path.write_text(json.dumps(document))
+    pin = hashlib.sha256(path.read_bytes()).hexdigest()
+    local["inventory_sha256"] = reports["local"]["inventory_sha256"] = pin
+    for item in (*voters, *backups["copies"]):
+        item["inventory_sha256"] = pin
+    plan["scopes"].append(standby)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    previous = next(k for k in result["fleet"]["keys"] if k["key"] == "previous")
+    assert previous["dependencies"] == [
+        {"scope_id": "standby", "ref": "seed", "format": "auth_seed"}
+    ]
+    if pending:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert set(result["fleet"]["unverified_scopes"]) == {"standby", "local"}
+        assert {k["status"] for k in result["fleet"]["keys"]} == {evidence.UNVERIFIED}
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.DEPENDENCY, result
+        assert result["fleet"]["unverified_scopes"] == []
+        assert "dependency_manifest" in result
+
+
+def test_fleet_rejects_even_an_empty_archive_under_pending_standby_capture(
+    backup_plan, tmp_path
+):
+    plan, reports, _, _, _, publish, now = backup_plan
+    standby, reports["standby"] = _standby_seed_scope(
+        backup_plan, tmp_path, "standby", "auth_seed"
+    )
+    # No resource uses the retiring key. Verify the interruption alone blocks
+    # retirement regardless of which inventory arrived first.
+    seed = reports["standby"]["copies"][0]
+    seed["wrapping_key_id"] = seed["key_dependency"]["key_reference"] = "new"
+    plan["scopes"].insert(0, standby)
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    roots = local["retained_roots"] = _fixture_roots(
+        tmp_path, daily="afe", offline="afe"
+    )
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    # An empty archive walk still proves the directory itself exists.
+    archive = tmp_path / ".capturing-next/archives"
+    archive.mkdir(parents=True)
+    roots[str(archive)] = {"kind": "archives", "refs": []}
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert set(result["fleet"]["unverified_scopes"]) == {"standby", "local"}
+    assert "dependency_manifest" not in result
+
+
+def test_standby_interruption_distinguishes_destroyed_and_retained_envelopes(tmp_path):
+    root = ("retained_root_role", tmp_path)
+    location = tmp_path / "live-generations/.installing-next/old/directory.key"
+    member = ("retained_envelope", location, "03" * 32)
+    bindings = {root: "activation", member: "02" * 32}
+    assert set(evidence.inventory_walk_conflicts(bindings, set())) == {root, member}
+    # A verified absence under the same prefix is consistent with a settled tree.
+    absent = ("retained_absence", location)
+    bindings = {root: "activation", absent: None}
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
 
 
 @pytest.mark.parametrize("change", ["absent", "empty", "activation", "root", "ref"])

@@ -17,8 +17,10 @@
 
 import hashlib
 import json
+import shlex
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -50,6 +52,137 @@ def test_proof_job_checks_both_backends_without_issuing_release_evidence():
             )
     with pytest.raises(ValueError, match="unsuccessful encryption component"):
         gate.activation_checks(complete.replace("5/5", "4/5").splitlines())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "separate-builds",
+        "separate-runners",
+        "different-module",
+        "interrupted-runner",
+        "runner-truncated",
+        "wrong-count",
+        "skipped",
+        "duplicate",
+        "conflicting-rerun",
+    ],
+)
+def test_activation_measurements_require_one_complete_runner(change):
+    checks = _engine_results()
+    raft, quepaxa = (checks.pop(test) for test in migration.PROOF_TESTS.values())
+    summary = "Build Summary: 7/7 steps succeeded\n"
+    counts = "2 passed; 0 skipped; 0 failed; 0 leaked.\n"
+    pair = raft + quepaxa
+    broken = {
+        "separate-builds": raft + summary + quepaxa,
+        "separate-runners": raft.replace("1/2 ", "1/1 ")
+        + quepaxa.replace("2/2 ", "1/1 "),
+        "different-module": raft + quepaxa.replace("metadata.storage.", "other."),
+        "interrupted-runner": raft + "1/1 other.test.ordinary...OK\n" + quepaxa,
+        "runner-truncated": pair.removesuffix(counts),
+        "wrong-count": pair.replace(
+            counts, "1 passed; 0 skipped; 0 failed; 0 leaked.\n"
+        ),
+        "skipped": pair.replace(counts, "2 passed; 1 skipped; 0 failed; 0 leaked.\n"),
+        "duplicate": pair + pair,
+        "conflicting-rerun": pair
+        + summary
+        + pair.replace(
+            "partial_snapshot_bytes=32014455", "partial_snapshot_bytes=32014531"
+        ),
+    }[change]
+    with pytest.raises(ValueError):
+        gate.activation_checks((broken + summary).splitlines())
+    with pytest.raises(ValueError):
+        gate.engine_checks(("".join(checks.values()) + broken + summary).splitlines())
+
+
+def test_activation_checks_distinguish_the_proof_job_from_component_overlap():
+    checks = _engine_results()
+    pair = "".join(checks[test] for test in migration.PROOF_TESTS.values())
+    summary = "Build Summary: 75/75 steps succeeded\n"
+    with pytest.raises(ValueError):
+        gate.activation_checks(((pair + summary) * 2).splitlines())
+    # Shared declarations are executed by several targets in the release
+    # ladder. Each occurrence still needs its own completed passing outcome.
+    ordinary = checks[migration.AUTHORIZATION_TESTS[0]]
+    complete = "".join(checks.values()) + ordinary + summary
+    assert gate.engine_checks(complete.splitlines())["engine_checks"] == sorted(checks)
+    with pytest.raises(ValueError):
+        gate.engine_checks(
+            (complete + ordinary.replace("OK", "SKIP") + summary).splitlines()
+        )
+
+
+def test_release_requires_named_engine_results_in_the_statement_ladder():
+    # Compare the arguments that must pass, not incidental mentions in help,
+    # filters or a separate build. A selected executable can still skip a case.
+    script = Path(__file__).with_name("ci") / "zig-statement-ladder.sh"
+    ladder = script.read_text().replace("\\\n", " ")
+    release = ladder.split("release_checks+=(", 1)[1].split("\n    )", 1)[0]
+
+    def assertions(log):
+        prefix = f'require_tests_passed "$reports/{log}.log" '
+        (args,) = [
+            line.strip().removeprefix(prefix)
+            for line in ladder.splitlines()
+            if line.strip().startswith(prefix)
+        ]
+        return args
+
+    component = assertions("component")
+    expansion = '${release_checks[@]+"${release_checks[@]}"}'
+    assert component.count(expansion) == 1
+    names = shlex.split(component.replace(expansion, release))
+    # The release log includes the independent CLI and Raft recovery runs.
+    combined = next(
+        line
+        for line in ladder.splitlines()
+        if line.strip().startswith('cat "$reports/cli.log"')
+        and line.endswith('>> "$reports/component.log"')
+    )
+    for log in ("cli", "recovery"):
+        assert f'"$reports/{log}.log"' in combined
+        names.extend(shlex.split(assertions(log)))
+    required = (
+        *migration.PROOF_TESTS.values(),
+        *migration.READER_TESTS.values(),
+        *migration.STORAGE_TESTS,
+        *migration.AUTHORIZATION_TESTS,
+    )
+    assert len(required) == len(set(required))
+    assert {
+        name: names.count(name) for name in required if names.count(name) != 1
+    } == {}
+
+
+def test_private_projection_order_requires_the_planner_target_in_ci_and_release():
+    # The API managed-relation target uses a different test root. Its
+    # successes cannot substitute for a skipped embedded planner invocation.
+    required = "SQL managed hash join preserves selected row order across private scalar projections"
+    assert required in migration.AUTHORIZATION_TESTS
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/zig-tests.yml").read_text()
+    ci = workflow.split("zig build antfly-sql-managed-relation-test ", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "sql-protected-plan-test" in ci.split()
+    ladder = (root / "scripts/ci/zig-statement-ladder.sh").read_text()
+    assert f'"{required}"' in ladder
+    assert any(
+        line.strip().startswith('"${build[@]}" sql-protected-plan-test "${flags[@]}"')
+        and 'tee -a "$reports/component.log"' in line
+        for line in ladder.splitlines()
+    )
+    checks = _engine_results()
+    planner = checks.pop(required)
+    summary = "Build Summary: 5/5 steps succeeded\n"
+    components = "".join(checks.values()) + summary
+    with pytest.raises(ValueError, match=required):
+        gate.engine_checks(components.splitlines())
+    combined = components + planner + summary
+    assert required in gate.engine_checks(combined.splitlines())["engine_checks"]
 
 
 VOTERS = [
@@ -136,6 +269,12 @@ def test_migration_receipt_requires_a_learner_data_group(mode):
     report = migration_evidence(node)
     cut = report["observations"]["learner_resume"]
     cut["group"] = (1 << 63) - 1
+    with pytest.raises(ValueError, match=r"learner_resume\.group"):
+        migration.validate(node, report)
+    facts = report["observations"]
+    facts["enrollment"]["groups"][-1] = cut["group"]
+    for pair in facts["post_recovery"]["placement"][-3:]:
+        pair[0] = cut["group"]
     assert migration.validate(node, report) == report
     cut["group"] = 1 << 63
     with pytest.raises(ValueError, match=r"learner_resume\.group"):
@@ -189,6 +328,7 @@ def test_migration_receipt_rejects_learner_reuse_across_workloads(copied):
         (STANDBY, "independent_keys", "standby_scope_id", "standby envelope"),
         (STANDBY, "reader_replay", "page_sha256", "reader token"),
         (STANDBY, "reader_replay", "expected_sha256", "reader image"),
+        (STANDBY, "post_recovery", "inventory_sha256", "standby recovery inventory"),
     ],
 )
 def test_migration_matrix_rejects_copied_artifact_and_reader_pins(
@@ -213,6 +353,20 @@ def test_migration_matrix_rejects_copied_artifact_and_reader_pins(
         migration.validate_migrations(subset, selection=subset)
 
 
+@pytest.mark.parametrize("field", ["inventory_sha256", "store_ids_sha256"])
+def test_migration_matrix_rejects_reused_post_rejoin_root(field):
+    source, target = VOTERS[0], VOTERS[-1]
+    records = {node: migration_evidence(node) for node in (source, target)}
+    first, second = (
+        report["observations"]["post_recovery"]["inventories"]
+        for report in records.values()
+    )
+    second["5"][field] = first["6"][field]
+    migration.validate(target, records[target])
+    with pytest.raises(ValueError, match="reused post-recovery"):
+        migration.validate_migrations(records, selection=records)
+
+
 @pytest.mark.parametrize("node", migration.NODES)
 def test_migration_reader_image_cannot_stand_in_for_a_checkpoint(node):
     report = migration_evidence(node)
@@ -220,6 +374,7 @@ def test_migration_reader_image_cannot_stand_in_for_a_checkpoint(node):
     if node in STANDBY:
         image = facts["reader_replay"]["resumed_sha256"]
         facts["archives"]["sha256"] = image
+        facts["post_recovery"]["archive_sha256"] = image
     else:
         image = facts["reader_rejoin"]["released_sha256"]
     facts["checkpoints"]["sha256"] = image
@@ -335,6 +490,156 @@ def test_resume_preserves_native_restore_job_and_backend_attempt(node):
 
 
 @pytest.mark.parametrize("node", VOTERS)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_survivor",
+        "missing_departed",
+        "missing_receiver",
+        "missing_detached",
+        "wrong_roster",
+        "other_group",
+        "copied_votes",
+        "substituted_survivor",
+        "substituted_receiver",
+        "other_detached_store",
+        "old_detached_envelope",
+        "missing_control",
+        "wrong_scope",
+        "wrong_predecessor",
+        "other_reader",
+        "other_checkpoint",
+        "other_history",
+        "retirement_authorized",
+    ],
+)
+def test_post_rejoin_requires_every_approved_physical_copy(node, fault):
+    report = migration_evidence(node)
+    post = report["observations"]["post_recovery"]
+    audits = post["inventories"]
+    changed = "e" * 64
+    if fault.startswith("missing_") and fault != "missing_control":
+        del audits[
+            {
+                "missing_survivor": "5",
+                "missing_departed": "6",
+                "missing_receiver": "7",
+                "missing_detached": "retained-4",
+            }[fault]
+        ]
+    elif fault == "wrong_roster":
+        post["placement"][-1][1] = 6
+    elif fault == "other_group":
+        post["placement"][0][0] = 999
+    elif fault == "copied_votes":
+        audits["5"]["inventory_sha256"] = audits["6"]["inventory_sha256"]
+    elif fault == "substituted_survivor":
+        audits["5"]["envelopes_sha256"] = changed
+    elif fault == "substituted_receiver":
+        audits["7"]["envelopes_sha256"] = changed
+    elif fault == "other_detached_store":
+        audits["retained-4"]["store_ids_sha256"] = audits["5"]["store_ids_sha256"]
+    elif fault == "old_detached_envelope":
+        audits["retained-4"]["envelopes_sha256"] = audits["4"]["envelopes_sha256"]
+    elif fault == "missing_control":
+        audits["6"]["verified_copies"] = 2 * audits["6"]["stores"] - 1
+    else:
+        field, value = {
+            "wrong_scope": ("scope", "consensus"),
+            "wrong_predecessor": ("key_reference", "archive"),
+            "other_reader": ("released_sha256", changed),
+            "other_checkpoint": ("cold_reopen_sha256", changed),
+            "other_history": ("retained_sha256", changed),
+            "retirement_authorized": ("key_retirement_authorized", True),
+        }[fault]
+        post[field] = value
+    with pytest.raises(ValueError, match="post.recovery"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize(
+    "node", [node for node in VOTERS if migration.NODES[node][0] == "raft"]
+)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-disk",
+        "missing-archive-pin",
+        "copied-inventory",
+        "node",
+        "primary_sha256",
+        "root_sha256",
+        "data_sha256",
+        "wal_sha256",
+        "session_sha256",
+        "session_copies",
+        "removed_groups",
+    ],
+)
+def test_raft_departure_requires_the_original_disk_and_archive(node, fault):
+    report = migration_evidence(node)
+    facts = report["observations"]
+    post = facts["post_recovery"]
+    stopped = post["raft_departure"]
+    if fault == "missing-disk":
+        del post["raft_departure"]
+    elif fault == "missing-archive-pin":
+        del facts["rewrap"]["raft_departure_sha256"]
+    elif fault == "copied-inventory":
+        stopped["session_inventory_sha256"] = post["inventories"]["6"][
+            "inventory_sha256"
+        ]
+    else:
+        stopped[fault] = {
+            "node": 4,
+            "primary_sha256": post["inventories"]["4"]["envelopes_sha256"],
+            "session_copies": 1,
+            "removed_groups": facts["enrollment"]["groups"][:-1],
+        }.get(fault, "e" * 64)
+    with pytest.raises(
+        ValueError, match="raft_departure|Raft departure|post_recovery|rewrap"
+    ):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize(
+    "node", [node for node in VOTERS if migration.NODES[node][0] == "quepaxa"]
+)
+def test_quepaxa_history_cannot_use_a_drained_raft_receipt(node):
+    report = migration_evidence(node)
+    donor = next(n for n in VOTERS if migration.NODES[n][0] == "raft")
+    report["observations"]["post_recovery"]["raft_departure"] = migration_evidence(
+        donor
+    )["observations"]["post_recovery"]["raft_departure"]
+    with pytest.raises(ValueError, match="post_recovery"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", STANDBY)
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("scope", "session_table_journal"),
+        ("status", "retirement_dependency"),
+        ("key_reference", "metadata"),
+        ("primary_scope_id", "f" * 32),
+        ("standby_scope_id", "f" * 32),
+        ("archive_sha256", "f" * 64),
+        ("inventory_sha256", "0" * 64),
+        ("fence_sha256", "f" * 64),
+        ("durable_lsn", 5),
+        ("verified_copies", 7),
+        ("key_retirement_authorized", True),
+    ],
+)
+def test_post_promotion_reconciles_the_live_key_only(node, field, value):
+    report = migration_evidence(node)
+    report["observations"]["post_recovery"][field] = value
+    with pytest.raises(ValueError, match="post_recovery"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("node", VOTERS)
 def test_cold_recovery_requires_all_voters_and_retained_controls(node):
     report = migration_evidence(node)
     facts = report["observations"]
@@ -374,6 +679,7 @@ def test_cold_standby_requires_both_fences_and_both_live_root_inventories(node):
     facts["journals"]["files"] = 5
     for count in range(8, 13):
         facts["retained"]["dependencies"] = count
+        facts["post_recovery"]["verified_copies"] = count
         migration.validate(node, report)
     for count in (7, 13):
         facts["retained"]["dependencies"] = count
@@ -407,6 +713,7 @@ def test_standby_receipts_follow_one_promotion_with_a_representable_lsn(node):
         for step in ("reader_fencing", "promotion"):
             facts[step]["switch_lsn"] = lsn + 1
         facts["restart"]["durable_lsn"] = lsn + 1
+        facts["post_recovery"]["durable_lsn"] = lsn + 1
         if lsn == 2**64 - 2:
             migration.validate(node, report)
         else:
@@ -606,6 +913,7 @@ def test_release_audit_rechecks_identical_byte_replacements(
         ("float-size", "inconsistent release inputs"),
         ("wrong-observation", r"invalid encryption observation resume\.job_id"),
         ("wrong-driver", "mismatched package evidence"),
+        ("reused-enrollment", "reused QuePaxa enrollment inventory"),
         ("float-version", "inconsistent release inputs"),
     ],
 )
@@ -644,6 +952,11 @@ def test_release_audit_revalidates_pinned_evidence(release, change, reason):
         report["rolling_enrollment"]["sha256"]["hosted_catalog_recovery"] = report[
             "sha256"
         ]["components"]
+    elif change == "reused-enrollment":
+        stores = report["rolling_enrollment"]["quepaxa_enrollment"]
+        field = "active_store_inventory_sha256"
+        copied = stores["quepaxa-document-full"][field]
+        stores["quepaxa-relational-full"][field] = copied
     elif change == "float-version":
         report["version"] = 1.0
     # Re-pin after mutation so the digest gate cannot hide semantic failures.

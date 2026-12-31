@@ -20,6 +20,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import encryption_qualification as migration
-from . import loopback_storage
+from . import loopback_storage, quepaxa_qualification
 from .authority import digest_pinned, pin_file
 from .evidence import canonical_json_sha256, file_generation, unique_fields
 from .key_dependency import valid_nonempty_pin
@@ -56,6 +57,7 @@ MANAGED_SQL_CHECKS = {
         for role in MANAGED_COLUMN_ROLES
     },
     MANAGED_RANGE_CASE: [
+        "bounded-filtered-point",
         f"wide-sparse-{MANAGED_SQL_ROWS}",
         "leader-failover",
         "mixed-mapping-grants",
@@ -158,6 +160,13 @@ DISCONNECT_CASES = {
     for backend in ("raft", "quepaxa")
 }
 REPLICA_FOCUS = "encrypted-replica-recovery"
+PAGE_FOCUS = "encrypted-statement-pages"
+PAGE_TEST = "test_encrypted_statement_pages"
+PAGE_WIDTH = 64
+PAGE_CASES = {
+    f"{PAGE_TEST}.py::{PAGE_TEST}[{backend}]": backend
+    for backend in ("raft", "quepaxa")
+}
 STATEMENT_FOCUS = "encrypted-statement-recovery"
 STATEMENT_TEST = "test_encrypted_statement_recovery_preserves_superseded_receipt"
 PENDING_TEST = "test_encrypted_pending_increment_retains_original_acknowledgement"
@@ -319,6 +328,7 @@ RELEASE_VOLUME_FOCUSES = (
     TRANSFER_UPGRADE_FOCUS,
 )
 RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS, DIRECTORY_UPGRADE_FOCUS)
+RELEASED_CLI_VERSION = "0.3.12"
 # The embedded upgrade consumes a frozen export, not a separate writer binary.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
 EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
@@ -690,6 +700,20 @@ RELEASE_TRANSFERS = {
         for kind in ("document", "relational")
     },
 }
+REPLICA_ARCHIVE_TESTS = {
+    "test_encrypted_lost_volume_recovery": (
+        "raft-document",
+        "raft-relational",
+        "quepaxa-restore-document",
+        "quepaxa-restore-relational",
+    ),
+    "test_encrypted_replica_handoff": (
+        "document-raft",
+        "document-quepaxa",
+        "relational-raft",
+        "relational-quepaxa",
+    ),
+}
 TENANT_STORAGE_ROUTES = {
     "raft-protected": ("raft", "raft"),
     "quepaxa-protected": ("quepaxa", "quepaxa"),
@@ -925,6 +949,7 @@ FOCUSED = {
             migration.TAKEOVER_TEST: tuple(migration.TAKEOVER_CASES)
         }
     },
+    PAGE_FOCUS: {PAGE_TEST: {PAGE_TEST: tuple(PAGE_CASES.values())}},
     STATEMENT_FOCUS: {
         "test_replication_conformance": {
             STATEMENT_TEST: tuple(STATEMENT_PROFILES),
@@ -998,17 +1023,13 @@ FOCUSED = {
             "test_encrypted_quepaxa_rolling_catalog_rotation": (None,),
             "test_encrypted_commit_disconnect_cold_receipt": ("raft", "quepaxa"),
             "test_quepaxa_encrypted_frozen_replacement": ("full-history", "checkpoint"),
+            quepaxa_qualification.TEST: quepaxa_qualification.MODES,
             "test_raft_encrypted_frozen_generation": (None,),
             "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter": (None,),
             "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
             "test_raft_encrypted_checkpoint_catches_up_offline_voter": ("3", "5"),
             "test_raft_encrypted_directory_checkpoint_with_clear_wal": (None,),
-            "test_encrypted_lost_volume_recovery": (
-                "raft-document",
-                "raft-relational",
-                "quepaxa-restore-document",
-                "quepaxa-restore-relational",
-            ),
+            **REPLICA_ARCHIVE_TESTS,
             "test_encrypted_chained_replacement": (
                 "raft",
                 "raft-mixed",
@@ -1045,12 +1066,6 @@ FOCUSED = {
                 "drain-chunked",
                 "outage-generated",
                 "outage-chunked",
-            ),
-            "test_encrypted_replica_handoff": (
-                "document-raft",
-                "document-quepaxa",
-                "relational-raft",
-                "relational-quepaxa",
             ),
         },
     },
@@ -1262,7 +1277,10 @@ RELEASE_TRANSFER_CASES = {
     for variant, profile in variants.items()
 }
 ARCHIVE_REMOUNT_CASES = (
-    expected_cases(FOCUSED[NATIVE_FOCUS]) | RELEASE_TRANSFER_CASES.keys()
+    expected_cases(FOCUSED[NATIVE_FOCUS])
+    | RELEASE_TRANSFER_CASES.keys()
+    | expected_cases(FOCUSED[INDEX_UPGRADE_FOCUS])
+    | expected_cases({"test_backup_restore": REPLICA_ARCHIVE_TESTS})
 )
 STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
     FOCUSED[STANDBY_UPGRADE_FOCUS]
@@ -2361,6 +2379,50 @@ def quepaxa_successors(case, restore, unmatched):
     return report
 
 
+def statement_pages(case, name, unmatched):
+    """Bind the first published read to the physical order and six key checks."""
+    message = f"invalid statement page evidence for {name}"
+    props = case.findall("./properties/property[@name='statement_pages']")
+    if len(props) != 1:
+        raise ValueError(message)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(message) from exc
+    if (
+        not isinstance(row, dict)
+        or row.keys() != {"backend", "table", "instant", "groups", "boundary"}
+        or row["backend"] != PAGE_CASES[name]
+        or type(row["instant"]) is not int
+        or not 0 < row["instant"] < 1 << 128
+        or not isinstance(groups := row["groups"], list)
+        or len(groups) != PAGE_WIDTH + 1
+        or any(
+            type(k) is not int or not 0 < k < 1 << 64 for k in [row["table"], *groups]
+        )
+        or len(set(groups)) != len(groups)
+        or not isinstance(boundary := row["boundary"], list)
+        or len(boundary) != 6
+    ):
+        raise ValueError(message)
+    expected = [(node, group) for node in (4, 5, 6) for group in groups[-2:]]
+    stores = set()
+    for item, pair in zip(boundary, expected, strict=True):
+        if (
+            not isinstance(item, list)
+            or len(item) != 3
+            or any(type(k) is not int for k in item[:2])
+            or tuple(item[:2]) != pair
+            or not isinstance(item[2], str)
+            or not re.fullmatch("[0-9a-f]{32}", item[2])
+            or item[2] in stores
+        ):
+            raise ValueError(message)
+        stores.add(item[2])
+    unmatched.remove(props[0])
+    return row
+
+
 def _checkpoint_record(case, catalog, family, positions, vectors):
     """Read one catalog-bound case property with exact unsigned positions."""
     message = f"invalid managed checkpoint {family} evidence for {catalog}"
@@ -2505,6 +2567,7 @@ CASE_EVIDENCE = {
     "managed_sql_grant": "managed SQL grant",
     "reclaim_quorum": "retirement quorum",
     "maintenance_job_recovery": "maintenance job recovery",
+    quepaxa_qualification.FIELD: "QuePaxa compaction recovery",
     "mixed_index_recovery": "mixed index recovery",
     "quepaxa_restore": "QuePaxa restore",
     "quepaxa_statement_grants": "QuePaxa statement grant",
@@ -2512,6 +2575,7 @@ CASE_EVIDENCE = {
     "managed_checkpoint_supersession": "managed checkpoint supersession",
     "secondary_index_recovery": "secondary index",
     "statement_recovery": "statement recovery",
+    "statement_pages": "statement page",
     "cold_data_account": "cold data account recovery",
     "query_revocation": "query revocation",
     "remote_document_grant": "remote document grant",
@@ -2693,6 +2757,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 pending["replica_takeover"],
                 f"missing or invalid controller takeover evidence: {name}",
             )
+        if name in PAGE_CASES:
+            timings.setdefault("statement_pages", {})[name] = statement_pages(
+                case, name, pending["statement_pages"]
+            )
         if name in STATEMENT_CASES:
             facts = case.findall("./properties/property[@name='statement_recovery']")
             if [p.get("value") for p in facts] != [STATEMENT_CASES[name]]:
@@ -2773,6 +2841,23 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             ):
                 raise ValueError("reused maintenance job recovery store inventory")
             jobs[name] = receipt
+        if name in quepaxa_qualification.CASES:
+            field = quepaxa_qualification.FIELD
+            received = timings.setdefault(field, {})
+            receipt = quepaxa_qualification.validate(
+                release_observation(
+                    case, field, pending[field], quepaxa_qualification.ERROR
+                ),
+                quepaxa_qualification.CASES[name],
+            )
+            prior = {
+                voter["generation_sha256"]
+                for previous in received.values()
+                for voter in previous["voters"]
+            }
+            if any(v["generation_sha256"] in prior for v in receipt["voters"]):
+                raise ValueError("reused QuePaxa compaction recovery generation")
+            received[name] = receipt
         if name in MIXED_INDEX_CASES:
             timings.setdefault("mixed_index_recovery", {})[name] = mixed_index_recovery(
                 case, name, pending["mixed_index_recovery"]
@@ -3038,6 +3123,8 @@ def report_run(scope, tools, builds, started, cases, timings):
         "sha256": {name: digest for name, (_, digest) in builds.items()},
         "passed": cases,
     }
+    if "released" in builds:
+        report["released_cli_version"] = RELEASED_CLI_VERSION
     signed = {k: timings[k] for k in CUTOVER_METRICS if k in timings}
     if signed:
         report["signed_recovery"] = signed
@@ -3045,11 +3132,32 @@ def report_run(scope, tools, builds, started, cases, timings):
     return report
 
 
-def check_released_writer(builds, released_sha256):
+def check_released_writer(path, builds, released_sha256, *, env=None):
+    """Probe only the independently pinned executable used for this upgrade."""
     if builds["antfly"][1] == builds["released"][1]:
         raise ValueError("released writer is a copy of the candidate")
     if builds["released"][1] != released_sha256:
         raise ValueError("released writer does not match the pinned SHA-256")
+    generation = builds["released"][0]
+    if file_generation(path.stat()) != generation:
+        raise ValueError("released writer changed before version check")
+    try:
+        probe = subprocess.run(
+            [str(path), "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("could not verify released writer version") from exc
+    if file_generation(path.stat()) != generation:
+        raise ValueError("released writer changed during version check")
+    banner = f"antfly {RELEASED_CLI_VERSION} (zig runtime)".encode()
+    if probe.stdout.splitlines() != [banner]:
+        raise ValueError(f"released writer must be Antfly v{RELEASED_CLI_VERSION}")
 
 
 def manifest_library(path):
@@ -3159,6 +3267,7 @@ def qualify_focused(
         migration.FOCUS,
         migration.TAKEOVER_FOCUS,
         STATEMENT_FOCUS,
+        PAGE_FOCUS,
         SECONDARY_FOCUS,
         RESTORE_FOCUS,
         SESSION_FOCUS,
@@ -3176,6 +3285,8 @@ def qualify_focused(
         TENANT_VOLUME_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
+    if focus == PAGE_FOCUS:
+        env["ANTFLY_QUALIFY_STATEMENT_PAGES"] = "1"
     if focus in EMBEDDED_FOCUSES:
         env.update(
             ANTFLY_LIBRARY=str(tools["embedded"]),
@@ -3191,7 +3302,7 @@ def qualify_focused(
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
     if focus in RELEASE_FOCUSES:
-        check_released_writer(builds, released_sha256)
+        check_released_writer(tools["released"], builds, released_sha256, env=env)
         env.update(
             ANTFLY_RELEASED_RAFT_BIN=str(tools["released"]),
             ANTFLY_RELEASED_RAFT_SHA256=released_sha256,
@@ -3245,14 +3356,16 @@ def qualify_focused(
         }
         if focus in (
             migration.FOCUS,
-            NATIVE_FOCUS,
-            TRANSFER_UPGRADE_FOCUS,
             STANDBY_FOCUS,
             STANDBY_UPGRADE_FOCUS,
             PEER_DISK_FOCUS,
             DATA_ACCOUNT_FOCUS,
         ):
             report["volume_recovery"]["verified_remounts"] = len(cases)
+        elif remounts := len(ARCHIVE_REMOUNT_CASES.intersection(cases)):
+            # Replica recovery also includes mounted-only cases. Count only
+            # the selected cases that supplied a destination remount receipt.
+            report["volume_recovery"]["verified_remounts"] = remounts
         elif focus == TENANT_VOLUME_FOCUS:
             observations = [
                 report[f"{source}_to_{target}_tenant_recovery"]
@@ -3296,7 +3409,6 @@ def qualify(
         ),
     )
     env.update(
-        ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
         ANTFLY_E2E_QUEPAXA="1",
         ANTFLY_S3_TEST_TLS_PROXY=str(tools["proxy"]),
         ANTFLY_ISSUER_PROXY=str(tools["proxy"]),
@@ -3308,7 +3420,11 @@ def qualify(
         tools["embedded"] = embedded_library.resolve(strict=True)
         embedded_matrix = SDK_RECOVERY
     builds = {name: fingerprint(path) for name, path in tools.items()}
-    check_released_writer(builds, released_sha256)
+    check_released_writer(tools["released"], builds, released_sha256, env=env)
+    env.update(
+        ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
+        ANTFLY_RELEASED_LAKE_SHA256=released_sha256,
+    )
     started = datetime.now(UTC)
     # These projects have different conftest modules and must run separately.
     cases, timings = run_suite(E2E, SERVER, env)
@@ -3352,7 +3468,11 @@ def main():
         help="Use a separately fingerprinted Antfly SQL client for go-sdk-ingress only",
     )
     parser.add_argument("--proxy", type=Path)
-    parser.add_argument("--released", type=Path)
+    parser.add_argument(
+        "--released",
+        type=Path,
+        help=f"Plaintext writer from the Antfly v{RELEASED_CLI_VERSION} release",
+    )
     parser.add_argument(
         "--released-sha256",
         help="Trusted digest of the extracted plaintext writer",

@@ -37,14 +37,19 @@ def control_name(name):
 
 
 def controls(path):
-    """Transfer files and selectors cannot themselves contain detached copies."""
+    """An envelope, transfer file or selector cannot contain detached copies."""
     for depth, name in enumerate(reversed(path.parts)):
-        if control_name(name):
+        if name == "directory.key" or control_name(name):
             yield path.parents[depth - 1] if depth else path
 
 
 def control_group(path):
     """Trace the same reserved sibling directories that observe() visits."""
+    if path.name == "directory.key":
+        # A directory walk owns every envelope. A sibling walk only owns
+        # canonical voter WAL envelopes, exactly as in observe().
+        root = voter(path)
+        return root.parent if root is not None else None
     directory = path.parent
     while replica_wal_path(directory) or replica_wal_path(directory / "wal"):
         directory = directory.parent
@@ -116,8 +121,10 @@ def walks(base, copies, roots):
     return claims
 
 
-def observe(group, voters, limit=MAX_ROOT_FILES):
+def observe(group, voters, limit=MAX_ROOT_FILES, *, reserve=None):
     """Pin names outside the covered voters, including a pre-WAL incoming epoch."""
+    if reserve is not None:
+        reserve(group)
     pending = [group]
     pins = []
     while pending:
@@ -132,8 +139,10 @@ def observe(group, voters, limit=MAX_ROOT_FILES):
                     raise ValueError("QuePaxa sibling scan limit exceeded")
                 limit -= 1
                 name = entry.name
-                names.add(name)
                 child = directory / name
+                if reserve is not None:
+                    reserve(child)
+                names.add(name)
                 if control_name(name) or voter(child):
                     raise ValueError("unlisted QuePaxa transfer or WAL")
                 if directory == group:

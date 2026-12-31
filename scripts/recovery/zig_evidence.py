@@ -23,22 +23,33 @@ import re
 import sys
 from pathlib import Path
 
-_HEADER = re.compile(r"^[1-9][0-9]*/[1-9][0-9]* ")
+_HEADER = re.compile(r"^(?P<index>[1-9][0-9]*)/(?P<total>[1-9][0-9]*) ")
 _SUMMARY = re.compile(r"Build Summary: ([1-9][0-9]*)/([1-9][0-9]*) steps succeeded")
 _COUNTS = re.compile(
-    r"[0-9]+ passed; [0-9]+ skipped; ([0-9]+) failed; ([0-9]+) leaked\."
+    r"(?P<passed>[0-9]+) passed; (?P<skipped>[0-9]+) skipped; "
+    r"(?P<failed>[0-9]+) failed; (?P<leaked>[0-9]+) leaked\."
 )
 _FAILED = re.compile(
     r"^error: (?:[1-9][0-9]* compilation error|process exited|the following build command failed)"
 )
 
 
-def require_passes(lines, names, *, observe=None):
-    """Return exact, completed declarations, including tests with warnings."""
+def require_passes(lines, names, *, observe=None, exact_suite=()):
+    """Return completed declarations and optionally require one intact runner.
+
+    Shared tests may execute under multiple targets. An exact suite instead
+    owns one invocation per containing build, including its outcome counts.
+    """
     required = tuple(names)
     expected = set(required)
     if not expected or "" in expected or len(required) != len(expected):
         raise ValueError("empty or repeated Zig test requirement")
+    suite = frozenset(exact_suite)
+    if not suite <= expected:
+        raise ValueError("unknown Zig suite test")
+    started = set()
+    completed = False
+    owner = None
     missing = expected.copy()
     current = None
     pending = False
@@ -50,11 +61,26 @@ def require_passes(lines, names, *, observe=None):
             summary = _SUMMARY.fullmatch(line)
             if not summary or summary[1] != summary[2] or current is not None:
                 raise ValueError("unsuccessful encryption component build")
+            if started:
+                raise ValueError("missing engine evidence for complete Zig suite")
+            completed = False
             pending = False
             continue
         counts = _COUNTS.fullmatch(line)
-        if (counts and (counts[1] != "0" or counts[2] != "0")) or _FAILED.match(line):
+        if (
+            counts and (counts["failed"] != "0" or counts["leaked"] != "0")
+        ) or _FAILED.match(line):
             raise ValueError("failed encryption component")
+        if counts and started:
+            if (
+                current is not None
+                or started != suite
+                or counts["passed"] != str(len(suite))
+                or counts["skipped"] != "0"
+            ):
+                raise ValueError("missing engine evidence for complete Zig suite")
+            started.clear()
+            completed = True
         if header := _HEADER.match(line):
             if current is not None:
                 raise ValueError(f"missing engine test outcome {current}")
@@ -63,7 +89,21 @@ def require_passes(lines, names, *, observe=None):
             # longer test name or diagnostic text cannot select a test.
             prefix, marker, line = line[header.end() :].partition("...")
             module, test, name = ("." + prefix).partition(".test.")
-            if not marker or not test or " " in module or name not in expected:
+            if not marker or not test or " " in module:
+                name = None
+            if started or name in suite:
+                if completed or name in started:
+                    raise ValueError("duplicate engine evidence for Zig suite")
+                if (
+                    name not in suite
+                    or header["index"] != str(len(started) + 1)
+                    or header["total"] != str(len(suite))
+                    or (started and module != owner)
+                ):
+                    raise ValueError("missing engine evidence for contiguous Zig suite")
+                started.add(name)
+                owner = module
+            if name not in expected:
                 continue
             current = name
         if current is not None:

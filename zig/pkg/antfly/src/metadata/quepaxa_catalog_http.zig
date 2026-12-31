@@ -2454,9 +2454,9 @@ pub fn maintenanceHost(group: anytype, stop: ?*std.atomic.Value(bool)) maintenan
             return catalog(raw).reconcileRelations(prefer_gc, @import("antfly_platform").time.monotonicNs(), request);
         }
 
-        fn placement(raw: *anyopaque, cursor: ?u64, request: operation.RequestContext) !?u64 {
+        fn placement(raw: *anyopaque, cursor: ?u64, request: operation.RequestContext) !@import("quepaxa_initial_placement.zig").Progress {
             const mounted = catalog(raw);
-            return mounted.reconcileInitialPlacements(cursor, mounted.initial_placement_backend, request);
+            return mounted.reconcileInitialPlacementStep(cursor, mounted.initial_placement_backend, request);
         }
 
         fn prepareSource(raw: *anyopaque, owner: WorkToken, after: *u96, request: operation.RequestContext) !void {

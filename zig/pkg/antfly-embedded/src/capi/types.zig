@@ -446,6 +446,9 @@ fn classifyError(err: anyerror) ErrorCode {
         error.ProtectedReadLimitExceeded,
         error.UndefinedColumn,
         error.UnknownColumn,
+        error.InvalidSqlSyntax,
+        error.InvalidSqlParameters,
+        error.SqlTypeMismatch,
         error.LiteFileKeyRequired,
         error.InvalidLiteWriteCipherPolicy,
         error.LiteWriteCipherPolicyMismatch,
@@ -464,6 +467,8 @@ fn classifyError(err: anyerror) ErrorCode {
         error.SqlWorkingMemoryLimitExceeded,
         error.RelationalRowResultTooLarge,
         error.SqlArraySubscriptError,
+        error.SqlCardinalityViolation,
+        error.SqlDivisionByZero,
         error.SqlInvalidTextRepresentation,
         error.RelationalExpressionOverflow,
         error.RelationalExpressionDivisionByZero,
@@ -602,6 +607,8 @@ fn classifyError(err: anyerror) ErrorCode {
         error.FileLocksUnsupported,
         error.HardLinkedDatabase,
         error.GenerationFileLocksUnsupported,
+        error.UnsupportedSqlShape,
+        error.UnsupportedSqlExecution,
         error.RowPolicyAuthenticationRequired,
         error.RowPolicyAuthorityUnavailable,
         error.RowPolicyDenied,
@@ -666,6 +673,15 @@ test "run until idle no-progress error maps to a dedicated stalled ABI code, not
         "ANTFLY_INTERNAL",
         std.mem.span(errorCodeName(@backingInt(ErrorCode.internal))),
     );
+}
+
+test "managed SQL parameter and capability errors keep their public ABI classes" {
+    inline for (.{ error.InvalidSqlSyntax, error.InvalidSqlParameters, error.SqlTypeMismatch, error.SqlCardinalityViolation, error.SqlDivisionByZero }) |err| {
+        try std.testing.expectEqual(ErrorCode.invalid_argument, mapError(err));
+        try std.testing.expectEqualStrings(@errorName(err), std.mem.span(lastErrorDetail()));
+    }
+    inline for (.{ error.UnsupportedSqlExecution, error.UnsupportedSqlShape }) |err|
+        try std.testing.expectEqual(ErrorCode.unsupported, mapError(err));
 }
 
 test "embedded SQL work and result limits surface a bounded request error" {

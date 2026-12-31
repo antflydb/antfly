@@ -410,18 +410,19 @@ const ImplicitTransaction = struct {
         }
     }
 
-    fn retirePopulationRead(self: *ImplicitTransaction) !void {
+    fn retireReadLocks(self: *ImplicitTransaction) !void {
         if (self.phase == .dormant or self.phase == .done) return;
         if (self.phase != .active or self.mutation) return error.SqlTransactionOutcomeUnknown;
         const id = self.owned_transaction_id orelse return error.SqlTransactionOutcomeUnknown;
         if (self.session.transaction_id == null or !std.mem.eql(u8, &self.session.transaction_id.?, &id)) return error.SqlTransactionOutcomeUnknown;
+        const guard = try @import("../session/session.zig").Adapter.admissionFor(self.session.owner, id);
         // Keep nontransactional sequence state at its existing explicit flush
         // boundary, before detaching this read-only transaction attachment.
         try @import("sequence_execution.zig").flush(self.root);
         const previous_outcome = self.root.outcome_transaction_id;
         self.root.outcome_transaction_id = std.fmt.bytesToHex(id, .lower);
         self.phase = .deciding;
-        const completed = @import("../session/prepared_coordinator.zig").retirePopulationRead(self.root.server, self.root.identity.*, self.coordinator.context, id) catch |err| {
+        const completed = @import("../session/prepared_coordinator.zig").retireReadLocks(self.root.server, self.root.identity.*, self.coordinator.context, guard) catch |err| {
             var state = self.root.server.txn_sessions.getSqlState(self.root.server.alloc, id) catch return error.SqlTransactionOutcomeUnknown;
             defer if (state) |*value| value.deinit(self.root.server.alloc);
             if (state) |value| if (!value.execution_started and value.terminal == null and !value.terminal_prepare and !value.terminal_abort) {
@@ -432,16 +433,16 @@ const ImplicitTransaction = struct {
         // Only canonical cancellation + complete native release can detach.
         // A lost reply retains this exact read purpose and never seals output.
         if (completed.outcome != .aborted) return error.SqlTransactionOutcomeUnknown;
-        try self.finishRetiredPopulationRead(id, previous_outcome);
+        try self.finishRetiredRead(id, previous_outcome);
     }
 
-    fn finishRetiredPopulationRead(self: *ImplicitTransaction, id: [16]u8, previous_outcome: ?[32]u8) !void {
+    fn finishRetiredRead(self: *ImplicitTransaction, id: [16]u8, previous_outcome: ?[32]u8) !void {
         try rollbackOwnedSession(self.session, id);
         self.session.transaction_id = null;
         self.phase = .done;
         self.completed_outcome = .aborted;
-        // This was internal read custody. The DDL receipt remains the public
-        // outcome; an unknown read above deliberately retains its own ID.
+        // Only the internal lock transaction was retired. The parent SQL
+        // command still owns its original result and delivery receipt.
         self.root.outcome_transaction_id = previous_outcome;
     }
 
@@ -806,7 +807,7 @@ pub const Adapter = struct {
     /// Borrowed only while an autocommit read is executing. Bound routines,
     /// operators and casts reach the same provider as direct SQL calls.
     implicit_advisory: ?*ImplicitTransaction = null,
-    population_source_completion: ?*PopulationReadCompletion = null,
+    read_lock_completion: ?*ReadLockCompletion = null,
     data_lock_owner: ?*@import("../session/table_lock_execution.zig").Owner = null,
     lock_provider: @import("antfly_local_sources").sql_locking.Provider = .{
         .ptr = undefined,
@@ -1294,7 +1295,7 @@ pub const Adapter = struct {
                 .owned_transaction_id = session.transaction_id,
                 .mutation = true,
             };
-            self.admitted_mutation = owner.admitted orelse try self.server.txn_sessions.mutation(self.server.alloc, session.transaction_id.?, self.server.localSessionNodeId());
+            self.admitted_mutation = try @import("../session/session.zig").Adapter.admissionFor(session.owner, session.transaction_id.?);
             var result = self.executeTransaction(alloc, compiled, parameters, limits, guarded_backend, .{
                 .session = &session,
                 .implicit = if (implicit_guarded) &implicit_scope else null,
@@ -1557,18 +1558,27 @@ pub const Adapter = struct {
     }
 
     fn executeImplicit(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, statement_backend: catalog.Backend, advisory_scope: *ImplicitTransaction) !@import("antfly_local_sources").sql_runtime.Result {
+        // ACCESS SHARE can start a lazy transaction even for a plain SELECT.
+        // Keep its native locks through evaluation and delivery. An actual
+        // transactional effect, even in a bound routine, disables retirement.
+        const prior = self.read_lock_completion;
+        const implicit_select = compiled.statement == .select and prior == null and self.connection_id != null and
+            self.context.sql_command_fence != null and self.active_transaction == null and advisory_scope.phase == .dormant;
+        var read: ReadLockCompletion = .{ .root = self, .scope = advisory_scope, .eligible = .init(implicit_select) };
+        if (implicit_select) self.read_lock_completion = &read;
+        defer self.read_lock_completion = prior;
         if (self.read_delivery) |delivery| if (self.session_id == null and compiled.statement == .select) {
             if (try @import("antfly_local_sources").sql_read_stream.Stream.openOwned(try @import("memory_owner.zig").create(self.server.alloc, alloc, self.server.shared_resource_manager orelse &self.server.local_resource_manager), statement_backend, compiled, parameters, limits)) |stream| {
                 defer stream.close();
                 var result = try delivery.deliver(delivery.ptr, alloc, stream);
                 errdefer result.deinit();
-                try advisory_scope.finish();
+                try read.finishStatement(advisory_scope);
                 return result;
             }
         };
         var result = try @import("antfly_local_sources").sql_runtime.executeOwned(try @import("memory_owner.zig").create(self.server.alloc, alloc, self.server.shared_resource_manager orelse &self.server.local_resource_manager), statement_backend, compiled, parameters, limits);
         errdefer result.deinit();
-        try advisory_scope.finish();
+        try read.finishStatement(advisory_scope);
         return result;
     }
 
@@ -1646,14 +1656,14 @@ pub const Adapter = struct {
     }
     fn lockingTransactionMode(self: *Adapter, read_only_allowed: bool) ![16]u8 {
         const id = if (self.active_transaction) |active| active else if (self.implicit_advisory) |scope| try scope.transaction() else return error.SqlTransactionNotActive;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         if (!read_only_allowed and state.metadata.mode == .read_only) return error.SqlReadOnlyTransaction;
         return id;
     }
     pub fn lockingReadCommitted(self: *Adapter) !bool {
         const id = self.effectTransaction() orelse return error.SqlTransactionNotActive;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         return state.metadata.isolation == .read_committed;
     }
@@ -1761,10 +1771,22 @@ pub const Adapter = struct {
         return if (generation) |version| .{ .generation_set = version, .commands = commands.items } else null;
     }
 
-    const PopulationReadCompletion = struct {
+    const ReadLockCompletion = struct {
         root: *Adapter,
         scope: ?*ImplicitTransaction,
         eligible: std.atomic.Value(bool),
+
+        fn finishStatement(self: *@This(), scope: *ImplicitTransaction) !void {
+            if (self.eligible.load(.acquire) and scope.phase == .active) {
+                const id = scope.owned_transaction_id orelse return error.SqlTransactionOutcomeUnknown;
+                if (self.root.data_lock_owner) |owner| {
+                    if (owner.onlyAccessShare(id)) try complete(self);
+                }
+            }
+            // A retired lock scope is already done. Otherwise use the normal
+            // coordinator, including every write or non-table lock effect.
+            try scope.finish();
+        }
 
         fn complete(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1776,22 +1798,24 @@ pub const Adapter = struct {
             const id = scope.owned_transaction_id orelse return error.SqlTransactionOutcomeUnknown;
             if (scope.session.transaction_id == null or !std.mem.eql(u8, &scope.session.transaction_id.?, &id)) return error.SqlTransactionOutcomeUnknown;
             const durable = self.root.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            var state = (try durable.loadInto(self.root.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+            var state = (try durable.loadIntoControlled(self.root.server.alloc, id, self.root.context)) orelse return error.SqlTransactionNotActive;
             defer state.deinit(self.root.server.alloc);
             if (!std.mem.eql(u8, &state.txn_id, &id) or !std.meta.eql(state.connection_id, self.root.connection_id)) return error.SqlTransactionOutcomeUnknown;
             // A lazy table-lock-only read has no row/effect capsule. Never
             // commit unrelated staged effects early merely because it SELECTed.
-            if (!try populationReadOnly(self.root.server.alloc, state)) return;
-            try scope.retirePopulationRead();
+            if (!try hasOnlyReadLocks(self.root.server.alloc, state)) return;
+            try scope.retireReadLocks();
         }
     };
 
-    pub fn populationReadOnly(a: std.mem.Allocator, state: @import("../../transactions.zig").Session) !bool {
+    pub fn hasOnlyReadLocks(a: std.mem.Allocator, state: @import("../../transactions.zig").Session) !bool {
         if (state.staged != null or state.volatile_payload != null or !state.volatile_payload_available or state.commit_execution_started or
             state.commit_body_digest != null or state.execution_plan != null or state.external_preparation != null or
             state.external_preparation_prepared or state.terminal_abort or state.terminal_commit != null or state.savepoints.count() != 0) return false;
         const metadata = state.sql orelse return false;
-        if (metadata.failed or metadata.notifications.commands.items.len != 0 or !std.meta.eql(metadata.search_path_active, metadata.search_path_committed)) return false;
+        if (metadata.failed or metadata.isolation != .read_committed or state.native_sql_cut != null or
+            metadata.catalog_generations.entries.items.len != 0 or metadata.notifications.commands.items.len != 0 or
+            !std.meta.eql(metadata.search_path_active, metadata.search_path_committed)) return false;
         // Existing connection baselines are allowed. Compare values, not their
         // independently owned JSON string/slice addresses.
         const active = try std.json.Stringify.valueAlloc(a, state.setting_active.items, .{});
@@ -1804,8 +1828,8 @@ pub const Adapter = struct {
     /// Actual effect providers call this only when invoked (including through
     /// routines and untaken syntax is irrelevant). Their original execution
     /// and outer completion remain unchanged; only early read completion stops.
-    pub fn notePopulationTransactionalEffect(self: *Adapter) void {
-        if (self.population_source_completion) |completion| completion.eligible.store(false, .release);
+    pub fn noteTransactionalEffect(self: *Adapter) void {
+        if (self.read_lock_completion) |completion| completion.eligible.store(false, .release);
     }
 
     fn ddl(ptr: *anyopaque, allocators: catalog.DdlAllocators, input: catalog.Ddl) !catalog.DdlOutcome {
@@ -1832,13 +1856,13 @@ pub const Adapter = struct {
         if (input == .catalog_ddl and (input.catalog_ddl.kind == .function or input.catalog_ddl.kind == .procedure or input.catalog_ddl.kind == .operator or input.catalog_ddl.kind == .aggregate))
             return @import("../catalog/routine_ddl.zig").execute(self, allocators, input.catalog_ddl);
         if (input == .populate) {
-            if (self.population_source_completion) |outer| outer.eligible.store(false, .release);
+            if (self.read_lock_completion) |outer| outer.eligible.store(false, .release);
             const scope = self.implicit_advisory;
-            var completion: PopulationReadCompletion = .{ .root = self, .scope = scope, .eligible = .init(self.population_source_completion == null and self.active_transaction == null and (scope == null or scope.?.phase == .dormant)) };
-            const prior = self.population_source_completion;
-            self.population_source_completion = &completion;
-            defer self.population_source_completion = prior;
-            var source: @import("population_delivery.zig").SourceCompletion = .{ .owner = &completion, .complete = PopulationReadCompletion.complete };
+            var completion: ReadLockCompletion = .{ .root = self, .scope = scope, .eligible = .init(self.read_lock_completion == null and self.active_transaction == null and (scope == null or scope.?.phase == .dormant)) };
+            const prior = self.read_lock_completion;
+            self.read_lock_completion = &completion;
+            defer self.read_lock_completion = prior;
+            var source: @import("population_delivery.zig").SourceCompletion = .{ .owner = &completion, .complete = ReadLockCompletion.complete };
             const bound = try source.bind(input.populate);
             if (bound.intent.operation == .refresh_materialized_view)
                 return @import("population.zig").executeRefresh(self, allocators, bound);
@@ -2466,7 +2490,7 @@ pub const Adapter = struct {
     /// Mixed native writes need a lake participant in distributed prepare;
     /// they cannot safely use this read-only validation protocol.
     pub fn validateAcceptedSerializable(self: *Adapter, a: std.mem.Allocator, id: db_types.TxnId) !void {
-        var state = (try self.server.txn_sessions.getSqlState(a, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(a, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(a);
         if (state.metadata.isolation != .serializable or !state.metadata.accepted_lake_reads) return;
         if (state.metadata.mode != .read_only) return error.UnsupportedSqlExecution;
@@ -4896,7 +4920,7 @@ pub const Adapter = struct {
             return @import("managed_relation.zig").mutatePoint(self, alloc, table, raw_input);
         }
         if (table.partition_family != null) return self.insertPartitions(alloc, scratch, table, raw_input);
-        if (raw_input.len != 0) self.notePopulationTransactionalEffect();
+        if (raw_input.len != 0) self.noteTransactionalEffect();
         try self.verify(alloc, table);
         try self.requireUnprotectedMutation(alloc, table);
         // Normalize final images before enforcing ingress row filters, even
@@ -5657,7 +5681,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
         session.transaction_id = id;
         scope.phase = .deciding;
         root.outcome_transaction_id = receipt;
-        try scope.finishRetiredPopulationRead(id, previous_outcome);
+        try scope.finishRetiredRead(id, previous_outcome);
         try std.testing.expectEqual(previous_outcome, root.outcome_transaction_id);
         try std.testing.expect(session.transaction_id == null and scope.phase == .done);
         try std.testing.expectEqual(sql.CommitOutcome.aborted, scope.completed_outcome.?);
@@ -5668,7 +5692,7 @@ test "SQL implicit lock cleanup preserves uncertain receipts and never contradic
     session.transaction_id = id;
     scope.phase = .deciding;
     root.outcome_transaction_id = receipt;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, scope.finishRetiredPopulationRead(id, null));
+    try std.testing.expectError(error.InjectedSessionStoreFailure, scope.finishRetiredRead(id, null));
     try std.testing.expectEqual(@as(?sql.Id, id), session.transaction_id);
     try std.testing.expectEqual(.deciding, scope.phase);
     try std.testing.expectEqualSlices(u8, &receipt, &root.outcome_transaction_id.?);
@@ -8404,35 +8428,38 @@ test "SQL implicit lock cleanup population read completion excludes demanded and
     defer arena.deinit();
     const scratch = arena.allocator();
     var state: @import("../../transactions.zig").Session = .{ .txn_id = @splat(1), .owner_node_id = 0, .begin_timestamp = 1, .last_touched_timestamp = 1, .sync_level = .write, .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } };
-    try std.testing.expect(try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(try Adapter.hasOnlyReadLocks(a, state));
+    state.sql.?.isolation = .repeatable_read;
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
+    state.sql.?.isolation = .read_committed;
     state.staged = .{};
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     state.staged = null;
     state.commit_execution_started = true;
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     state.commit_execution_started = false;
     state.external_preparation = @constCast("sealed-owner");
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     state.external_preparation = null;
     try state.sql.?.notifications.commands.append(scratch, .unlisten_all);
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     state.sql.?.notifications.commands.clearRetainingCapacity();
     const baseline: setting_catalog.OverlayEntry = .{ .identity = .{ .id = 7, .generation = 2 }, .value = .{ .string = "captured-value" } };
     try state.setting_active.append(scratch, baseline);
     var copied = baseline;
     copied.value.string = try scratch.dupe(u8, baseline.value.string);
     try state.setting_committed.append(scratch, copied);
-    try std.testing.expect(try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(try Adapter.hasOnlyReadLocks(a, state));
     state.setting_active.items[0].value.string = "changed";
-    try std.testing.expect(!try Adapter.populationReadOnly(a, state));
+    try std.testing.expect(!try Adapter.hasOnlyReadLocks(a, state));
     var root: Adapter = undefined;
-    root.population_source_completion = null;
-    // A requested effect outside population keeps all existing behavior.
-    root.notePopulationTransactionalEffect();
-    var owner: Adapter.PopulationReadCompletion = .{ .root = &root, .scope = null, .eligible = .init(true) };
-    root.population_source_completion = &owner;
+    root.read_lock_completion = null;
+    // A requested effect outside a read completion keeps its existing behavior.
+    root.noteTransactionalEffect();
+    var owner: Adapter.ReadLockCompletion = .{ .root = &root, .scope = null, .eligible = .init(true) };
+    root.read_lock_completion = &owner;
     try std.testing.expect(owner.eligible.load(.acquire));
-    root.notePopulationTransactionalEffect();
+    root.noteTransactionalEffect();
     try std.testing.expect(!owner.eligible.load(.acquire));
 }
 

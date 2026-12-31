@@ -97,17 +97,12 @@ pub const Policy = enum {
 /// This interface cannot issue a live admission.
 pub const ReleasedProof = enum {
     acknowledged_fk_retirement,
-    index_publication,
 
     pub fn verifierForReplay(comptime self: ReleasedProof, activated: u16, public: ?*const keys.PqPublicKey) !?*const keys.PqPublicKey {
         switch (self) {
             .acknowledged_fk_retirement => {
                 if (!Policy.initial_fk_retirement.active(activated)) return null;
                 return public;
-            },
-            .index_publication => {
-                if (!Policy.index_publication.active(activated)) return null;
-                return public orelse error.StoreRootEnrollmentChanged;
             },
         }
     }
@@ -327,19 +322,19 @@ pub fn deliveryCommitment(comptime family: Family, legacy: Digest, encoded: ?[]c
     return result;
 }
 
-/// Compare a previously verified signature to current enrollment. A null
-/// verifier means classical-only, never permission to trust a carried key.
+/// A signature and its independently enrolled verifier are both mandatory.
 pub fn requireVerifier(encoded: ?[]const u8, trusted: ?*const keys.PqPublicKey) !void {
-    if ((encoded == null) != (trusted == null)) return error.InvalidHybridProof;
-    const bytes = encoded orelse return;
+    const verifier = trusted orelse return error.InvalidHybridProof;
+    const bytes = encoded orelse return error.InvalidHybridProof;
     if (bytes.len != encoded_len) return error.InvalidHybridProof;
     const raw = try decode(bytes[0..encoded_len]);
-    if (!std.mem.eql(u8, trusted.?, raw[0..public_end])) return error.InvalidHybridProof;
+    if (!std.mem.eql(u8, verifier, raw[0..public_end])) return error.InvalidHybridProof;
 }
 
 pub fn requireBinding(binding: ?Binding, trusted: ?*const keys.PqPublicKey) !void {
-    if ((binding == null) != (trusted == null)) return error.InvalidHybridProof;
-    if (binding) |present| if (!std.mem.eql(u8, &present.key_id, &keys.pqKeyId(trusted.?))) return error.InvalidHybridProof;
+    const verifier = trusted orelse return error.InvalidHybridProof;
+    const present = binding orelse return error.InvalidHybridProof;
+    if (!std.mem.eql(u8, &present.key_id, &keys.pqKeyId(verifier))) return error.InvalidHybridProof;
 }
 
 /// Resolve only the original root, even when the store has a newer reporter.
@@ -376,36 +371,12 @@ pub fn retainedRootVerifier(a: std.mem.Allocator, reader: anytype, group: u64, c
     return retainedVerifier(reader, group, confirmed);
 }
 
-/// Released record layouts that predate countersignatures. Each adapter
-/// reads presence from the corresponding record after its canonical proof
-/// and lineage checks. A missing key for a signed record is always an error.
-pub const ReleasedRecord = struct {
-    /// The complete owner scan may reuse a value copy of the enrollment
-    /// inside its pinned transaction. Never cache a borrowed verifier.
-    pub fn indexOwnerVerifier(reader: anytype, group: u64, confirmed: enrollment.Identity, signed: *const @import("relational_index/publication.zig").SignedReceipt) !?*const keys.PqPublicKey {
-        if (!confirmed.matchesClaim(signed.proof.identity)) return error.InvalidCatalogRecord;
-        if (signed.mldsa87 == null) return null;
-        return try retainedVerifier(reader, group, confirmed);
-    }
-
-    pub fn indexDeliveryVerifier(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity, encoded: ?[]const u8) !?*const keys.PqPublicKey {
-        const confirmed = try retainedEnrollment(a, reader, group, claim);
-        if (encoded == null) return null;
-        return try retainedVerifier(reader, group, confirmed);
-    }
-
-    pub fn schemaVerifier(a: std.mem.Allocator, reader: anytype, group: u64, receipt: anytype) !?*const keys.PqPublicKey {
-        const confirmed = try retainedEnrollment(a, reader, group, receipt.proof.identity);
-        if (receipt.schema_validation_mldsa87 == null) return null;
-        return try retainedVerifier(reader, group, confirmed);
-    }
-
-    pub fn managedFileVerifier(a: std.mem.Allocator, reader: anytype, group: u64, entry: *const @import("managed_table_file.zig").Entry) !?*const keys.PqPublicKey {
-        const confirmed = try retainedEnrollment(a, reader, group, entry.plan.identity);
-        if (!entry.hasHybridInstallation() and !entry.hasHybridRotationProofs()) return null;
-        return try retainedVerifier(reader, group, confirmed);
-    }
-};
+/// A complete owner scan can reuse the confirmed identity within its
+/// pinned transaction. Fetch the verifier after every intervening read.
+pub fn retainedOwnerVerifier(reader: anytype, group: u64, confirmed: enrollment.Identity, claim: enrollment.Identity) !*const keys.PqPublicKey {
+    if (!confirmed.matchesClaim(claim)) return error.InvalidCatalogRecord;
+    return retainedVerifier(reader, group, confirmed);
+}
 
 /// Require the exact verifier of an already confirmed physical identity.
 /// Callers own their activation floor and map missing rows to format errors.
@@ -435,11 +406,9 @@ test "relational index publication and other enrolled proof policies preserve du
         try std.testing.expect(try pinned.requiredVerifier(key) == key);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, pinned.requiredVerifier(null));
     }
-    const index = Policy.index_publication.version();
     const retirement = Policy.initial_fk_retirement.version();
-    try std.testing.expect(try ReleasedProof.index_publication.verifierForReplay(index - 1, key) == null);
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, ReleasedProof.index_publication.verifierForReplay(index, null));
-    try std.testing.expect(try ReleasedProof.index_publication.verifierForReplay(index, key) == key);
+    try std.testing.expectError(error.InvalidHybridProof, requireVerifier(null, null));
+    try std.testing.expectError(error.InvalidHybridProof, requireBinding(null, null));
     try std.testing.expect(try ReleasedProof.acknowledged_fk_retirement.verifierForReplay(retirement - 1, key) == null);
     try std.testing.expect(try ReleasedProof.acknowledged_fk_retirement.verifierForReplay(retirement, null) == null);
     try std.testing.expect(try ReleasedProof.acknowledged_fk_retirement.verifierForReplay(retirement, key) == key);
@@ -558,31 +527,23 @@ test "relational index publication hybrid proof recovery uses only the retained 
         .verifier = null,
     };
     const claim = identity.legacy();
-    try std.testing.expect(try ReleasedRecord.indexDeliveryVerifier(a, &reader, 1, claim, null) == null);
+    try std.testing.expectEqualDeep(identity, try retainedEnrollment(a, &reader, 1, claim));
     try std.testing.expectEqual(0, reader.verifier_reads);
-    try std.testing.expectError(error.InvalidCatalogRecord, ReleasedRecord.indexDeliveryVerifier(a, &reader, 1, claim, ""));
     try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim));
     reader.verifier = &public;
     const signer: keys.PqIdentity = .{ .seed = @splat(58), .root_incarnation = 7, .key_id = identity.pq_key_id.? };
     const encoded = try sign(.index_owner_ack, &signer, @splat(3), @splat(4));
     const binding = try verify(.index_owner_ack, &encoded, @splat(3), @splat(4));
     try requireBinding(binding, try retainedRootVerifier(a, &reader, 1, claim));
-    try requireVerifier(&encoded, try ReleasedRecord.indexDeliveryVerifier(a, &reader, 1, claim, &encoded));
-    const Receipt = @import("relational_index/publication.zig").SignedReceipt;
-    var owner: Receipt = undefined;
-    owner.proof.identity = claim;
-    owner.mldsa87 = null;
-    try std.testing.expect(try ReleasedRecord.indexOwnerVerifier(&reader, 1, identity, &owner) == null);
-    owner.proof.identity.root_incarnation += 1;
-    try std.testing.expectError(error.InvalidCatalogRecord, ReleasedRecord.indexOwnerVerifier(&reader, 1, identity, &owner));
-    owner.proof.identity = claim;
-    owner.mldsa87 = binding;
-    try requireBinding(binding, try ReleasedRecord.indexOwnerVerifier(&reader, 1, identity, &owner));
+    try requireVerifier(&encoded, try retainedRootVerifier(a, &reader, 1, claim));
+    var other = claim;
+    other.root_incarnation += 1;
+    try std.testing.expectError(error.InvalidCatalogRecord, retainedOwnerVerifier(&reader, 1, identity, other));
+    try requireBinding(binding, try retainedOwnerVerifier(&reader, 1, identity, claim));
     const replacement = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(59))).public_key.toBytes();
     reader.verifier = &replacement;
     try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim));
-    try std.testing.expectError(error.InvalidCatalogRecord, ReleasedRecord.indexOwnerVerifier(&reader, 1, identity, &owner));
-    try std.testing.expectError(error.InvalidCatalogRecord, ReleasedRecord.indexDeliveryVerifier(a, &reader, 1, claim, &encoded));
+    try std.testing.expectError(error.InvalidCatalogRecord, retainedOwnerVerifier(&reader, 1, identity, claim));
     reader.verifier = &public;
     var successor = identity;
     successor.root_incarnation += 1;
@@ -590,9 +551,8 @@ test "relational index publication hybrid proof recovery uses only the retained 
     defer a.free(newer);
     reader.record = newer;
     try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim));
-    try std.testing.expectError(error.InvalidCatalogRecord, ReleasedRecord.indexDeliveryVerifier(a, &reader, 1, claim, null));
     reader.record = null;
-    try std.testing.expectError(error.InvalidCatalogRecord, ReleasedRecord.indexDeliveryVerifier(a, &reader, 1, claim, null));
+    try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, claim));
 
     // A snapshot can repeat the same invalid identity in both the claim
     // and its enrollment. Reject it before consulting the PQ key row.
@@ -603,6 +563,5 @@ test "relational index publication hybrid proof recovery uses only the retained 
     defer a.free(malformed);
     reader.record = malformed;
     try std.testing.expectError(error.InvalidCatalogRecord, retainedRootVerifier(a, &reader, 1, invalid.legacy()));
-    try std.testing.expectError(error.InvalidCatalogRecord, ReleasedRecord.indexDeliveryVerifier(a, &reader, 1, invalid.legacy(), null));
     try std.testing.expectEqual(reads, reader.verifier_reads);
 }

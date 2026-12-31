@@ -35,9 +35,13 @@ import {
   UnsupportedError,
   VersionConflictError,
 } from "../src/errors.js";
+import type {
+  ProtectedCopyLimits,
+  ProtectedMigrationWindow,
+  ProtectedRekeyRequest,
+} from "../src/index.js";
 import type { SliceArg } from "../src/marshal.js";
 import type { NativeLibrary } from "../src/native.js";
-import type { ProtectedMigrationWindow, ProtectedRekeyRequest } from "../src/protected.js";
 import { Profile, Storage } from "../src/types.js";
 import { describeWithLibrary } from "./helpers.js";
 import { bytes, issuer } from "./protected-issuer.js";
@@ -112,7 +116,16 @@ it("never falls back to an unbounded import when the page symbol is absent", asy
 it("preserves uint64 migration cursors and rejects a missing verification result", async () => {
   const pin = "a".repeat(64);
   const operation_id = "1".repeat(32);
-  const window = { operation_id, after_rows: 9007199254740993n, max_rows: 1 };
+  const copy_limits = {
+    timeout_ms: 0xffffffff,
+    max_batch_bytes: 2 ** 21,
+  } satisfies ProtectedCopyLimits;
+  const window = {
+    operation_id,
+    after_rows: 9007199254740993n,
+    max_rows: 1,
+    copy_limits,
+  } satisfies ProtectedMigrationWindow;
   const secret = Buffer.alloc(32, 42);
   const inputs: Buffer[] = [];
   const reply = Buffer.from(
@@ -123,6 +136,7 @@ it("preserves uint64 migration cursors and rejects a missing verification result
   const invoke = vi.fn((...args: unknown[]) => {
     const owned = (args.slice(2, 7) as SliceArg[]).map((slice) => slice.ptr as Buffer);
     expect(owned[4]?.toString()).toContain('"after_rows":9007199254740993');
+    expect(JSON.parse(owned[4]?.toString() ?? "")).toHaveProperty("copy_limits", copy_limits);
     inputs.push(...owned);
     Object.assign(args[7] as object, { ptr: koffi.address(output), len: output.length });
     const done = args.at(-1) as (error: null, result: number) => void;
@@ -341,7 +355,8 @@ describeWithLibrary("protected tables", () => {
       file_key_id: "next",
       field_key_id: "next",
       max_rows: 1,
-    };
+      copy_limits: { timeout_ms: 60_000, max_batch_bytes: 64 * 1024 },
+    } satisfies ProtectedRekeyRequest;
     const first = { ...request, stage_only: true, after_rows: 0n } satisfies ProtectedRekeyRequest;
     // Lose the first reply and resume with only the original window.
     await table.rekeyField(secret, first);
@@ -386,8 +401,9 @@ describeWithLibrary("protected tables", () => {
     expect(progress).toMatchObject({ complete: true, ...verified_successor });
     expect(await table.rekeyField(secret, publish)).toEqual(progress);
     await table.verifyRetiredFile(secret, "");
-    await expect(table.reclaimRetiredFile(secret, "", Buffer.alloc(32))).rejects.toThrow();
-    await table.verifyRetiredFile(secret, "");
+    const timed = { timeout_ms: 60_000 };
+    await expect(table.reclaimRetiredFile(secret, "", Buffer.alloc(32), timed)).rejects.toThrow();
+    await table.verifyRetiredFile(secret, "", timed);
     const retired = (await table.policy()).retired_generations;
     expect(retired?.files).toHaveLength(1);
     const previous = retired?.files[0];
@@ -397,16 +413,20 @@ describeWithLibrary("protected tables", () => {
     expect(pair.file_envelope_sha256).toBe(Buffer.from(digest).toString("hex"));
     await expect(table.retiredKeyDependencies(randomBytes(32))).rejects.toThrow();
     await expect(table.retiredKeyDependencies(secret)).resolves.toEqual(wrapped);
+    await expect(table.retiredKeyDependencies(secret, "", timed)).resolves.toEqual(wrapped);
     expect(await table.reclaimRetiredFile(secret, "", digest)).toBe(true);
     await expect(table.retiredKeyDependencies(secret)).rejects.toThrow();
-    expect(await table.reclaimRetiredFile(secret, "", digest)).toBe(false);
+    expect(await table.reclaimRetiredFile(secret, "", digest, timed)).toBe(false);
     await db.close();
     table = (await open()).protectedTable("reports");
     const read = (await issuer(table, secret))("read", ["reader", "doctor"]);
     expect((await table.get(read, "c", true)).value).toEqual(doc);
   });
 
-  it("replays bounded plaintext staging across reopen and publishes only a verified file", async () => {
+  it.each([
+    "source",
+    "reservation",
+  ])("publishes verified bounded plaintext after reopen using %s", async (mode) => {
     const { dir, open, secret } = fixture();
     const source = join(dir, "input.aflite");
     const input = await create(source);
@@ -428,7 +448,8 @@ describeWithLibrary("protected tables", () => {
       operation_id: randomBytes(16).toString("hex"),
       after_rows: 0n,
       max_rows: 1,
-    };
+      copy_limits: { max_batch_bytes: 64 * 1024 },
+    } satisfies ProtectedMigrationWindow;
     await expect(stage({ ...window, max_rows: 257 })).rejects.toThrow();
     await expect(stage({ ...window, after_rows: 1n })).rejects.toThrow();
     const first = await stage(window);
@@ -450,10 +471,26 @@ describeWithLibrary("protected tables", () => {
     expect(verified).toEqual({ ...first, rows: 3, resumed_rows: 2, verified: true });
     rmSync(source);
     expect(await stage(finalWindow)).toEqual(verified);
-    expect(await table.migratePlaintext(secret, schema, source, pin)).toMatchObject({
+    const [reservation] = await db.pendingProtectedMigrations(secret);
+    if (!reservation) throw new Error("Missing verified candidate");
+    expect(reservation).toMatchObject({
+      state: "verified",
+      operation_id: window.operation_id,
       file_id: first.file_id,
       rows: 3,
     });
+    const check = { publish: false, timeout_ms: 60_000 };
+    await expect(
+      table.finishPlaintext(secret, schema, { ...reservation, rows: 2 }, check)
+    ).rejects.toThrow();
+    const verifiedFile = await table.finishPlaintext(secret, schema, reservation, check);
+    expect(verifiedFile).toMatchObject({ file_id: first.file_id, rows: 3, source_sha256: pin });
+    expect(await db.pendingProtectedMigrations(secret)).toEqual([reservation]);
+    const published =
+      mode === "source"
+        ? await table.migratePlaintext(secret, schema, source, pin)
+        : await table.finishPlaintext(secret, schema, reservation, { ...check, publish: true });
+    expect(published).toEqual(verifiedFile);
     expect(await db.pendingProtectedMigrations(secret)).toEqual([]);
     const read = (await issuer(table, secret))("read", ["reader", "doctor"]);
     for (const key of keys) expect((await table.get(read, key, true)).value.notes).toBe(key);

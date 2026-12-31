@@ -199,7 +199,7 @@ def case(tmp_path, monkeypatch, request):
 
     monkeypatch.setattr(archive, "_native", native)
 
-    def turn(action="advance", *, expected=None):
+    def turn(action="advance", *, expected=None, check_current=lambda: None):
         return operations.run(
             plan,
             slot,
@@ -208,6 +208,7 @@ def case(tmp_path, monkeypatch, request):
             action=action,
             deadline=time.monotonic() + 5,
             expected=expected,
+            check_current=check_current,
         )
 
     def until(phase):
@@ -698,11 +699,7 @@ def test_command_reader_bounds_output_and_time(tmp_path):
         read("import time; time.sleep(3)", seconds=0.2)
 
 
-@pytest.mark.parametrize(
-    "scenario", ["linked", "cancel", "external", "unknown", "extra_link", "corrupt"]
-)
-def test_interrupted_native_link_can_only_finish_exact_verified_pair(case, scenario):
-    h = case
+def _leave_interrupted_link(h, scenario="linked"):
     h.until("execute")
 
     def cut(phase, action, stage):
@@ -721,9 +718,17 @@ def test_interrupted_native_link_can_only_finish_exact_verified_pair(case, scena
         raise InterruptedError("unacknowledged link")
 
     h.fault = cut
-    with pytest.raises(operations.OperationFailed):
+    with pytest.raises(operations.OperationFailed, match="interrupted"):
         h.turn()
     h.fault = lambda *args: None
+
+
+@pytest.mark.parametrize(
+    "scenario", ["linked", "cancel", "external", "unknown", "extra_link", "corrupt"]
+)
+def test_interrupted_native_link_can_only_finish_exact_verified_pair(case, scenario):
+    h = case
+    _leave_interrupted_link(h, scenario)
     (candidate,) = h.mutations
     before = candidate.stat()
     if scenario == "linked":
@@ -739,6 +744,101 @@ def test_interrupted_native_link_can_only_finish_exact_verified_pair(case, scena
             h.turn()
     assert h.alias.is_file() and h.alias.samefile(candidate)
     assert candidate.stat().st_ino == before.st_ino and not h.target.exists()
+
+
+@pytest.mark.parametrize("phase", ["execute", "publish"])
+@pytest.mark.parametrize("failure", ["deadline", "interrupted", "rejected"])
+def test_archive_rechecks_authority_after_last_file_probe(
+    case, monkeypatch, phase, failure
+):
+    h = case
+    if phase == "execute":
+        _leave_interrupted_link(h)
+    else:
+        h.until("publish")
+    (candidate,) = h.mutations
+    inode = candidate.stat().st_ino
+    observed = archive._file
+    now = time.monotonic()
+    stopped = False
+
+    def check_current():
+        if stopped and failure == "interrupted":
+            raise InterruptedError("operator withdrew the request")
+
+    def final_probe(path, **kwargs):
+        nonlocal stopped
+        token = observed(path, **kwargs)
+        if phase == "publish":
+            # Wait until the verified cut and the durable rename intent
+            # both exist. The last directory scan can outlive the turn.
+            if (
+                path != candidate
+                or operations._DISPATCH
+                not in json.loads(h.slot.read_bytes())["state"]["data"]
+            ):
+                return token
+        elif path != h.alias or h.calls[-1] != ("execute", "inspect", "successor"):
+            return token
+        if not stopped and failure == "rejected":
+            h.successor_keyring.write_bytes(h.successor_keyring.read_bytes() + b"\n")
+        stopped = True
+        return token
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "_file", final_probe)
+        patch.setattr(
+            time,
+            "monotonic",
+            lambda: now + (6 if stopped and failure == "deadline" else 0),
+        )
+        with pytest.raises(operations.OperationFailed, match=failure) as failed:
+            h.turn(check_current=check_current)
+    assert stopped and failed.value.report["phase"] == phase
+    assert failed.value.report["claimed"]
+    assert not h.target.exists() and candidate.stat().st_ino == inode
+    if phase == "execute":
+        assert h.alias.samefile(candidate)
+    if failure == "rejected":
+        with pytest.raises(operations.OperationFailed, match="rejected"):
+            h.turn()
+        assert not h.target.exists()
+        return
+    assert h.turn("pause")["paused"] and h.turn("resume")["claimed"]
+    done = h.until("complete")
+    assert len(h.mutations) == 1 and h.target.stat().st_ino == inode
+    assert done["evidence"]["retire"]["successor_only"]
+    assert not done["evidence"]["retire"]["key_retirement_authorized"]
+
+
+def test_archive_interrupted_cleanup_syncs_before_honoring_withdrawal(
+    case, monkeypatch
+):
+    h = case
+    _leave_interrupted_link(h)
+    (candidate,) = h.mutations
+    root = h.out.stat()
+    flush = os.fsync
+    synced = False
+
+    def sync(fd):
+        nonlocal synced
+        flush(fd)
+        if os.path.samestat(root, os.fstat(fd)) and not h.alias.exists():
+            synced = True
+
+    def stop_after_unlink():
+        if not h.alias.exists():
+            raise InterruptedError("withdrawn after unlink")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", sync)
+        with pytest.raises(operations.OperationFailed, match="interrupted"):
+            h.turn(check_current=stop_after_unlink)
+    assert synced and candidate.stat().st_nlink == 1 and not h.target.exists()
+    inode = candidate.stat().st_ino
+    h.until("complete")
+    assert h.mutations == [candidate] and h.target.stat().st_ino == inode
 
 
 def test_writer_inherits_only_the_destination_lease(tmp_path):

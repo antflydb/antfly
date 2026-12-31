@@ -20,16 +20,224 @@ import json
 import struct
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 from blake3 import blake3
 
 import encryption_qualification as migration
-from recovery.evidence import canonical_json_sha256
+from recovery import operation_control
+from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
 
-@pytest.mark.parametrize("mode", ["observe", "submit", "abort"])
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
+    tmp_path, monkeypatch, backend
+):
+    import zlib
+    from pathlib import Path
+
+    import voter_qualification as voter
+
+    # Use the production stopped-root collector and fixture files. Only the
+    # native authentication and offline fleet subprocess are substituted.
+    root = tmp_path / "data-7-replicas"
+    root.mkdir()
+    identity = b"AFROOTI1" + struct.pack("<I", 1) + bytes(range(16))
+    (root / "root_identity.checkpoint").write_bytes(
+        identity + struct.pack("<I", zlib.crc32(identity))
+    )
+    binary = tmp_path / "fixture"
+    binary.touch()
+    ring = tmp_path / "successor"
+    ring.touch()
+    target = SimpleNamespace(backend=backend, cli_binary=binary)
+    group = root / "group-42"
+    table = group / "table-db"
+    session = root / "api-transaction-sessions"
+    journal = table / "change_journal"
+    enrolled = {}
+    for index, path in enumerate((session, table, journal), 1):
+        (path / "wal").mkdir(parents=True)
+        (path / "wal.protection").write_bytes(bytes(64))
+        (path / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+        envelope = path / "directory.key"
+        envelope.write_bytes(bytes([index]))
+        enrolled[str(path.relative_to(root))] = dict(
+            store_id=f"{index:032x}", sha256=voter.file_sha256(envelope).hex()
+        )
+    (group / "table-directory-key.enrolled").touch()
+    (journal / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
+    # This key belongs to a separate consensus audit.
+    consensus = group / "node-7/wal"
+    consensus.mkdir(parents=True)
+    (consensus / "directory.key").write_bytes(b"separate")
+    current = voter._PrimaryCut(root, (42,), enrolled)
+    mismatch = False
+
+    def audit(cluster, copies, roots, successor, key_id, *, predecessor):
+        assert cluster is target and set(roots) == {session, table}
+        assert successor == ring and key_id == "migration" and predecessor
+        items = []
+        for item in copies:
+            path = Path(item["path"])
+            assert not path.is_relative_to(consensus)
+            assert item["sha256"] == voter.file_sha256(path).hex()
+            receipt = dict(ref=item["ref"])
+            if item["format"] == "directory_key":
+                name = str(path.parent.relative_to(root))
+                receipt.update(
+                    wrapping_key_id="successor",
+                    expected_sha256=item["sha256"],
+                    object_id="e" * 32 if mismatch else enrolled[name]["store_id"],
+                )
+            items.append(receipt)
+        return "manifest", dict(
+            copies=items, inventory_sha256=canonical_json_sha256(copies)
+        )
+
+    monkeypatch.setattr(voter.backup, "_audit_rotated_copies", audit)
+    monkeypatch.setattr(voter, "qualify_directory_inventory", lambda *a, **kw: None)
+    before = current.audit(target, ring)
+    assert before["stores"] == 3 and before["verified_copies"] >= 6
+    (table / "wal/index").write_bytes(struct.pack("<16xQQ36x", 2, 1))
+    after = current.audit(target, ring)
+    assert before["envelopes_sha256"] == after["envelopes_sha256"]
+    assert before["inventory_sha256"] != after["inventory_sha256"]
+    mismatch = True
+    with pytest.raises(AssertionError):
+        current.audit(target, ring)
+    mismatch = False
+    (group / "table-db.restore-stage-a-1").mkdir()
+    with pytest.raises(voter.stopped.InvalidRotation, match="separate staged"):
+        current.audit(target, ring)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    (
+        None,
+        "reused-group",
+        "hidden-archive",
+        "pending-cleanup",
+        "pending-intent",
+        "quarantine",
+        "substituted-disk",
+        "changed-session",
+        "changed-data",
+        "changed-wal",
+        "extra-archive",
+    ),
+)
+def test_raft_departure_reconciles_retained_image_and_drained_disk(
+    tmp_path, monkeypatch, fault
+):
+    import shutil
+    import zlib
+
+    import voter_qualification as voter
+
+    root = tmp_path / "data-6-replicas"
+    root.mkdir()
+    identity = b"AFROOTI1" + struct.pack("<I", 1) + bytes(range(16))
+    identity += struct.pack("<I", zlib.crc32(identity))
+    (root / "root_identity.checkpoint").write_bytes(identity)
+    binary = tmp_path / "cli"
+    binary.touch()
+    ring = tmp_path / "successor"
+    ring.touch()
+    target = SimpleNamespace(backend="raft", cli_binary=binary)
+    session = root / "api-transaction-sessions"
+    group = root / "group-42"
+    table = group / "table-db"
+    journal = table / "change_journal"
+    data = root / "data-apply-groups/group-42"
+    wal = group / "node-6/raft-log/state-wal"
+    files = {}
+    stores = {}
+    for index, path in enumerate(
+        (session, table, journal, root / "data-apply-store", data, wal), 1
+    ):
+        path.mkdir(parents=True)
+        envelope = path / "directory.key"
+        envelope.write_bytes(bytes([index]))
+        files[envelope] = voter.file_sha256(envelope)
+        if path in (session, table, journal):
+            stores[str(path.relative_to(root))] = dict(
+                store_id=f"{index:032x}", sha256=files[envelope].hex()
+            )
+    (group / "table-directory-key.enrolled").touch()
+    (session / "wal").mkdir()
+    (session / "wal.protection").write_bytes(bytes(64))
+    (session / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+    cut = voter._PrimaryCut(root, (42,), stores)
+    destination = tmp_path / "departing-voter"
+    departure = voter._RaftDeparture.retain(6, cut, destination, files)
+    assert departure.archive.digest == cut.digest
+    assert not voter._retirement_settled(root)
+    trash = root / ".antfly-drop-trash"
+    trash.mkdir()
+    moved = group.rename(trash / "retired-replica-group-42-1")
+    assert not voter._retirement_settled(root)
+    if fault != "pending-cleanup":
+        shutil.rmtree(moved)
+        assert voter._retirement_settled(root)
+    if fault in ("pending-intent", "quarantine"):
+        name = (
+            ".antfly-replica-retirement"
+            if fault == "pending-intent"
+            else ".antfly-recovery-quarantine"
+        )
+        (root / name).mkdir()
+        (root / name / "batch").touch()
+    elif fault == "reused-group":
+        shutil.copytree(destination / group.name, group)
+    elif fault == "hidden-archive":
+        shutil.copytree(destination / group.name, root / "stash/copy")
+    elif fault == "substituted-disk":
+        (root / "root_identity.checkpoint").write_bytes(identity[:-1] + b"x")
+    elif fault == "changed-session":
+        (session / "directory.key").write_bytes(b"other")
+    elif fault == "changed-data":
+        (data / "directory.key").write_bytes(b"other")
+    elif fault == "changed-wal":
+        (destination / wal.relative_to(root) / "directory.key").write_bytes(b"other")
+    elif fault == "extra-archive":
+        shutil.copytree(session, destination / "extra")
+
+    def audit(cluster, successor, copies):
+        assert cluster is target and successor == ring
+        result = []
+        for item in copies:
+            receipt = dict(ref=item["ref"])
+            if item["format"] == "directory_key":
+                assert item["path"] == str(session / "directory.key")
+                receipt.update(
+                    wrapping_key_id="successor",
+                    expected_sha256=item["sha256"],
+                    object_id=stores[session.name]["store_id"],
+                )
+            result.append(receipt)
+        return copies, dict(
+            copies=result, inventory_sha256=canonical_json_sha256(copies)
+        )
+
+    monkeypatch.setattr(voter, "_audit_successor", audit)
+    if fault is not None:
+        with pytest.raises((ValueError, AssertionError)):
+            departure.audit(target, ring)
+        return
+    result = departure.audit(target, ring)
+    assert departure.binding.items() <= result.items()
+    assert result["removed_groups"] == [42] and result["session_copies"] >= 2
+    assert result["session_sha256"] == stores[session.name]["sha256"]
+    (session / "wal/index").write_bytes(struct.pack("<16xQQ36x", 2, 1))
+    reread = departure.audit(target, ring)
+    assert reread["session_inventory_sha256"] != result["session_inventory_sha256"]
+
+
+@pytest.mark.parametrize("mode", ["observe", "submit", "abort", "expired", "retry"])
 def test_restore_voters_pause_only_at_native_dispatch(tmp_path, mode):
     import os
     import sys
@@ -42,16 +250,27 @@ def test_restore_voters_pause_only_at_native_dispatch(tmp_path, mode):
         "from recovery.operations import Cursor, OperationFailed",
         """
 from recovery.operations import Cursor, OperationFailed
-from recovery.operation_replica import ReplicaRestoreAdapter
-def record(adapter, ctx, *args, read_only):
-    assert read_only is (args[0] == "verify")
-    Path("observed" if read_only else "published").touch()
-    return {}
-ReplicaRestoreAdapter._cli = record
+from recovery.operations import Context, ObservationUnavailable
+import time
 def observe(args):
-    ReplicaRestoreAdapter._cli(None, None, "verify", read_only=True)
-    if args[0] == "submit":
-        return ReplicaRestoreAdapter._cli(None, None, "restore", read_only=False)
+    Path("observed").touch()
+    if args[0] == "observe":
+        return {}
+    def fresh():
+        if Path("expired").exists():
+            raise ObservationUnavailable("expired restore admission")
+    retry = args[0] == "retry"
+    def persist(member, rows):
+        assert not retry and member == "restore-job" and rows is None
+        Path("intent").touch(exist_ok=False)
+    ctx = Context(
+        operation_id="restore-job", phase="publish", deadline=time.monotonic()+10,
+        max_rows=1, memory_bytes=1024, max_bytes=1024, check_current=fresh,
+        evidence={}, retry=retry, dispatch_member="restore-job" if retry else None,
+        save_dispatch=persist,
+    )
+    ctx.before_dispatch()
+    Path("published").touch()
     return {}
 encryption_operation.run = observe
 """,
@@ -63,12 +282,16 @@ encryption_operation.run = observe
         "-c",
         worker,
         SCRIPTS,
-        "observe" if mode == "observe" else "submit",
+        mode,
     ]
     pauses = []
+    if mode == "retry":
+        (tmp_path / "intent").touch()
 
     def pause():
-        assert (tmp_path / "observed").exists()
+        assert (tmp_path / "observed").exists() and (tmp_path / "intent").exists()
+        if mode == "expired":
+            (tmp_path / "expired").touch()
         assert not (tmp_path / "published").exists()
         pauses.append(True)
         if mode == "abort":
@@ -79,9 +302,12 @@ encryption_operation.run = observe
             _run_controller(command, os.environ.copy(), pause)
     else:
         result = _run_controller(command, os.environ.copy(), pause)
-        assert result.returncode == 0, result.stderr
+        if mode == "expired":
+            assert result.returncode == 1 and b"ObservationUnavailable" in result.stdout
+        else:
+            assert result.returncode == 0, result.stderr
     assert pauses == ([] if mode == "observe" else [True])
-    assert (tmp_path / "published").exists() == (mode == "submit")
+    assert (tmp_path / "published").exists() == (mode in {"submit", "retry"})
 
 
 @pytest.mark.parametrize("mode", migration.MODES)
@@ -152,14 +378,10 @@ def test_migration_index_probes_check_the_served_cut(monkeypatch, mode, fault):
         assert requests == ["current", "missed", "old"]
 
 
-def test_migration_index_probes_share_one_deadline(monkeypatch):
+@pytest.mark.parametrize("parent", [False, True])
+def test_migration_index_probes_share_one_deadline(monkeypatch, parent):
     requested = []
-
-    def remaining(deadline):
-        assert deadline == 1234
-        if len(requested) == 2:
-            raise TimeoutError("late index result")
-        return 2 - len(requested)
+    monkeypatch.setattr(migration.time, "monotonic", lambda: 1232 + len(requested))
 
     def post(url, **options):
         assert url == "receiver/table/rows/query"
@@ -171,17 +393,65 @@ def test_migration_index_probes_share_one_deadline(monkeypatch):
             text=json.dumps({"_id": body, "row": {"body": body}}),
         )
 
-    monkeypatch.setattr(migration, "remaining_seconds", remaining)
-    with pytest.raises(TimeoutError, match="late index result"):
+    limits = dict(max_rows=2, max_bytes=2048, memory_bytes=4 << 20, concurrency=1)
+    turn = operation_control.admitted(1234, limits) if parent else nullcontext()
+    with pytest.raises(RecoveryDeadlineExceeded), turn:
         migration.assert_index_rows(
             post,
             "receiver/table",
             {key: {"body": key} for key in ("first", "second")},
             schema_version=1,
             text_index=None,
-            deadline=1234,
+            deadline=1240 if parent else 1234,
         )
+        pytest.fail("accepted late index result")
     assert requested == [("first", 2), ("second", 1)]
+
+
+@pytest.mark.parametrize("boundary", ["point", "schema", "index", "retry"])
+def test_preseed_probe_withdrawal_stops_before_next_request(monkeypatch, boundary):
+    import standby_migration as seed
+
+    calls = []
+    rows = {k: {"body": k} for k in ("first", "second")}
+    workload = migration.Workload("relational", rows=rows)
+    node = SimpleNamespace(url="primary", _check=lambda reply: reply)
+    monkeypatch.setattr(migration.time, "monotonic", lambda: 100 + len(calls))
+    monkeypatch.setattr(
+        migration.time, "sleep", lambda _: pytest.fail("retry after withdrawal")
+    )
+
+    def get(url, *, timeout):
+        assert timeout == 2
+        calls.append(url)
+        if boundary == "point":
+            return rows["first"]
+        return {"schema": {"version": 1}}
+
+    def post(url, *, timeout, **options):
+        assert timeout == 1
+        calls.append(url)
+        if boundary == "retry":
+            raise migration.requests.Timeout()
+        return SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            text=json.dumps({"_id": "first", "row": rows["first"]}),
+        )
+
+    monkeypatch.setattr(seed, "requests", SimpleNamespace(get=get, post=post))
+    stop = 1 if boundary in ("point", "schema") else 2
+    limits = dict(max_rows=2, max_bytes=2048, memory_bytes=4 << 20, concurrency=1)
+    with (
+        pytest.raises(InterruptedError, match="withdrawn"),
+        operation_control.admitted(102, limits, cancelled=lambda: len(calls) == stop),
+    ):
+        if boundary == "point":
+            seed._assert_rows(node, workload, deadline=110)
+        else:
+            seed._assert_index(node, workload, deadline=110)
+        pytest.fail("accepted withdrawn probe")
+    assert len(calls) == stop
 
 
 @pytest.mark.parametrize("fault", [None, "missing", "stale", "unresolved", "redirect"])
@@ -574,6 +844,38 @@ def test_voter_sql_diagnostic_only_discloses_recognized_categories(message, cate
     assert str(failure) == f"document capture HTTP 409 SQLSTATE 55000{detail}"
 
 
+def test_voter_cancellation_reports_only_new_complete_stage_markers(tmp_path):
+    from retained_statement_qualification import _StatementFailure, _log_positions
+
+    log = tmp_path / "log"
+    log.write_bytes(b"warning: managed_read_failure stage=owner class=Timeout\n")
+    start = tuple(_log_positions([log]))
+    with log.open("ab") as stream:
+        stream.write(b"warning: managed_read_failure stage=endpoint class=Timeout\n")
+        stream.write(b"managed_read_failure stage=admission class=DeadlineExceeded\r\n")
+        stream.write(b"managed_read_failure stage=private class=Timeout\n")
+        stream.write(b"managed_read_failure stage=page class=Private\n")
+        stream.write(b"query=managed_read_failure stage=page class=Canceled\n")
+        stream.write(b"managed_read_failure stage=owner class=Timeout sql=private\n")
+        stream.write(b"managed_read_failure stage=owner class=Timeout")
+    response = SimpleNamespace(
+        status_code=400,
+        elapsed=timedelta(milliseconds=5123),
+        json=lambda: {
+            "code": "57014",
+            "message": "The SQL operation was canceled or its deadline expired. private",
+            "transaction_status": "private",
+            "retryable": True,
+        },
+    )
+    failure = _StatementFailure("document", "capture", response, start)
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "document capture HTTP 400 SQLSTATE 57014 (elapsed_ms=5123, "
+        "observed=admission/DeadlineExceeded, observed=endpoint/Timeout)"
+    )
+
+
 @pytest.mark.parametrize(
     "message,category",
     [
@@ -610,6 +912,84 @@ def test_voter_uncertain_outcome_is_terminal_and_sanitized(message, category):
     assert not failure.retry_capture
     detail = f" ({category})" if category else ""
     assert str(failure) == f"document capture HTTP 409 SQLSTATE 40003{detail}"
+
+
+def test_released_statement_reports_only_bounded_implicit_stages(tmp_path):
+    from datetime import timedelta
+
+    from retained_statement_qualification import _StatementFailure, _log_positions
+
+    response = SimpleNamespace(
+        elapsed=timedelta(milliseconds=753),
+        status_code=409,
+        json=lambda: {
+            "code": "40003",
+            "message": "private",
+            "transaction_status": "idle",
+            "retryable": True,
+        },
+    )
+    log = tmp_path / "log"
+    marker = b"implicit SQL failure stage="
+    log.write_bytes(marker + b"commit phase=active mutation=false err=Stale\n")
+    start = tuple(_log_positions([log]))
+    with log.open("ab") as file:
+        file.write(
+            marker + b"commit phase=deciding mutation=false err=DeadlineExceeded\n"
+        )
+        file.write(
+            marker + b"commit phase=deciding mutation=false err=Private sql=value\n"
+        )
+        file.write(marker + b"Other phase=deciding mutation=false err=Private\n")
+        file.write(marker + b"commit phase=secret mutation=false err=Private\n")
+        file.write(marker + b"commit phase=deciding mutation=false err=Incomplete")
+    failure = _StatementFailure("document", "released", response, start)
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "document released HTTP 409 SQLSTATE 40003 (transaction=idle, elapsed_ms=753)"
+        " (observed=implicit/commit/deciding/false/DeadlineExceeded)"
+    )
+
+
+def test_unconfirmed_scoped_admission_requires_a_known_stage_and_complete_error(
+    tmp_path,
+):
+    from retained_statement_qualification import _StatementFailure, _log_positions
+
+    response = SimpleNamespace(
+        status_code=409,
+        json=lambda: {"code": "40003", "retryable": True},
+    )
+    marker = b"scoped SQL admission failure stage="
+    path = tmp_path / "log"
+    path.write_bytes(marker + b"admit err=TooOld\n")
+    start = tuple(_log_positions([path]))
+    with path.open("ab") as stream:
+        stream.write(marker + b"session err=DeadlineExceeded\r\n")
+        stream.write(marker + b"session err=DeadlineExceeded\n")
+        stream.write(marker + b"session_scope err=LockOwnerBusy\n")
+        stream.write(
+            marker + b"session_reject_native err=MetadataMutationOutcomeUnknown\n"
+        )
+        stream.write(marker + b"session_reject_native err=Forbidden sql=private\n")
+        stream.write(marker + b"arbitrary err=Private\n")
+        stream.write(marker + b"admit err=Private sql=secret\n")
+        stream.write(b"prefix=" + marker + b"admit err=Private\n")
+        stream.write(b"SQL participant preparation failed phase=private\n")
+        stream.write(b"SQL participant preparation failed phase=begin extra\n")
+        stream.write(b"SQL participant preparation failed phase=locks\n")
+        stream.write(b"SQL native lock recovery failed phase=lookup resolving=false\n")
+        stream.write(b"SQL native lock recovery failed phase=lookup resolving=secret\n")
+        stream.write(marker + b"admit err=Incomplete")
+    failure = _StatementFailure("document", "released", response, start)
+    assert not failure.retry_capture
+    assert str(failure) == (
+        "document released HTTP 409 SQLSTATE 40003 "
+        "(observed=scoped/session/DeadlineExceeded, "
+        "observed=scoped/session_reject_native/MetadataMutationOutcomeUnknown, "
+        "observed=scoped/session_scope/LockOwnerBusy, "
+        "observed=lock/lookup/false, observed=participant/locks)"
+    )
 
 
 def test_unconfirmed_diagnostics_pair_only_new_complete_local_errors(tmp_path):
@@ -848,6 +1228,7 @@ def test_voter_initial_capture_retry_ends_before_transition(
         "lost_cut",
         "stale_receiver",
         "leaked_cut",
+        "released_canceled",
         "closed",
         "restart",
         "budget",
@@ -912,6 +1293,15 @@ def test_retained_voter_statement_preserves_one_cut_and_releases_it(
                 return reply(**active)
             if "ROLLBACK" in calls:
                 calls.append("released")
+                if fault == "released_canceled":
+                    return reply(
+                        400,
+                        code="57014",
+                        message="The SQL operation was canceled or its deadline expired. "
+                        "Reduce the operation's work or choose a suitable deadline.",
+                        retryable=True,
+                        **idle,
+                    )
                 image = old if fault == "leaked_cut" else new
                 status = idle
             elif "fresh" in calls:
@@ -985,6 +1375,12 @@ def test_retained_voter_statement_preserves_one_cut_and_releases_it(
             ]
         if fault == "restart":
             assert str(failed.value) == f"{mode} retained HTTP 409 SQLSTATE 40001"
+        if fault == "released_canceled":
+            assert str(failed.value) == (
+                f"{mode} released HTTP 400 SQLSTATE 57014 (operation, transaction=idle)"
+            )
+            assert calls[-5:] == ["fresh", "pinned", "ROLLBACK", "released", "close"]
+            assert calls.count("released") == 1
     else:
         run()
         observed = evidence.observations[step]
@@ -1028,6 +1424,56 @@ def _reader_reply(status=200, **body):
     return SimpleNamespace(
         status_code=status, json=lambda: body, text=json.dumps(body), headers={}
     )
+
+
+def test_remote_raft_readers_require_consistent_leadership_before_dispatch():
+    from retained_statement_qualification import raft_reader_authority
+
+    def report(leader=8, term=12):
+        return {
+            "stores": [
+                dict(
+                    store_id=node,
+                    group_statuses=[
+                        dict(
+                            group_id=7,
+                            local_voter=True,
+                            local_leader=node == leader,
+                            raft_term=term,
+                            raft_applied_index=9,
+                        )
+                    ],
+                )
+                for node in (8, 9, 10)
+            ],
+            "merged_group_statuses": [
+                dict(group_id=7, leader_store_id=leader, leader_known=True)
+            ],
+        }
+
+    def read(other):
+        return raft_reader_authority([report(), other, report()], 7, {8, 9, 10})
+
+    assert read(report()) == (8, 12)
+    for other in (None, report(leader=9), report(term=11)):
+        assert read(other) is None
+    for change in (
+        dict(local_voter=False),
+        dict(local_leader=True),
+        dict(raft_term=13),
+        dict(raft_applied_index=0),
+        dict(transition_pending=True),
+        dict(joint_consensus=True),
+    ):
+        stale = report()
+        stale["stores"][1]["group_statuses"][0].update(change)
+        assert read(stale) is None
+    stale = report()
+    stale["merged_group_statuses"][0]["leader_store_id"] = 9
+    assert read(stale) is None
+    stale = report()
+    stale["stores"][1]["store_id"] = 8
+    assert read(stale) is None
 
 
 @pytest.mark.parametrize(
@@ -1149,7 +1595,16 @@ def test_remote_fresh_read_waits_for_owners_without_replaying_sql(
 @pytest.mark.parametrize("mode", migration.MODES)
 @pytest.mark.parametrize(
     "fault",
-    [None, "refreshed", "served", "unauthenticated", "wrong_code", "leak", "stale"],
+    [
+        None,
+        "refreshed",
+        "served",
+        "unauthenticated",
+        "wrong_code",
+        "leak",
+        "stale",
+        "uncertain",
+    ],
 )
 def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     monkeypatch, mode, fault
@@ -1204,6 +1659,8 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
         assert method == "POST" and path == "/sql"
         assert "connection_id" not in options["json"]
         calls.append("control")
+        if fault == "uncertain":
+            return _reader_reply(409, code="40003", message=case.later["body"])
         return _reader_reply(rows=rows(case if fault == "stale" else updated))
 
     session = SimpleNamespace(post=post, delete=close, headers={})
@@ -1213,7 +1670,7 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     api = SimpleNamespace(
         url="owner", request_raw=admin, post=lambda *args: calls.append("regrant")
     )
-    with pytest.raises(AssertionError) if fault else nullcontext():
+    with pytest.raises(AssertionError) if fault else nullcontext() as failure:
         with readers.revocable_statement(
             api, "/permissions", case, updated, {"encoded": "test"}
         ):
@@ -1221,8 +1678,11 @@ def test_held_sql_grant_withdrawal_requires_the_open_transaction(
     expected = ["open", "read", "overwrite", "read"]
     if fault != "refreshed":
         expected += ["withdraw", "denied"]
-        if fault in (None, "stale"):
+        if fault in (None, "stale", "uncertain"):
             expected.append("control")
+        if fault == "uncertain":
+            assert "admin_control HTTP 409 SQLSTATE 40003" in str(failure.value)
+            assert case.later["body"] not in str(failure.value)
         expected.append("regrant")
     assert calls == [*expected, "rollback", "close"]
 
@@ -1576,6 +2036,8 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
         "early_clear",
         "stale",
         "other_store",
+        "other_standby",
+        "other_inventory",
         "missing_seed",
         "stale_key",
         "lost_ref",
@@ -1591,6 +2053,8 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
     store.mkdir()
     envelope = store / "directory.key"
     envelope.write_bytes(b"working")
+    manifest = tmp_path / "manifest"
+    manifest.write_bytes(b"retained archive and live stores")
     key = standby._LIVE_PRIMARY
     original = dict(
         store_id="same-primary",
@@ -1611,14 +2075,21 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
                     continue
                 stale = not blocked and fault == "stale_key" and ref == "wal"
                 wrapping = key if stale else name
+                member = envelope
+                object_id = original["store_id"]
+                if ref == "standby":
+                    member = roots[1] / "directory.key"
+                    object_id = "different" if fault == "other_standby" else "standby"
+                if not blocked and fault == "other_store":
+                    object_id = "replacement"
                 rows.append(
                     dict(
                         ref=ref,
-                        format="directory_key" if ref == "primary" else "control",
-                        object_id="replacement"
-                        if not blocked and fault == "other_store"
-                        else original["store_id"],
-                        expected_sha256=standby.file_sha256(envelope).hex(),
+                        format="directory_key"
+                        if ref in ("primary", "standby")
+                        else "control",
+                        object_id=object_id,
+                        expected_sha256=standby.file_sha256(member).hex(),
                         wrapping_key_id=wrapping,
                         key_dependency=dict(key_reference=wrapping),
                         status="requires_key" if dependency else "verified_other_key",
@@ -1629,6 +2100,9 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
             stdout=json.dumps(
                 dict(
                     status="retirement_dependency" if dependency else "verified_clear",
+                    inventory_sha256="c" * 64
+                    if fault == "other_inventory"
+                    else standby.file_sha256(manifest).hex(),
                     copies=rows,
                 )
             ),
@@ -1665,6 +2139,8 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
                 activation
                 / "live-generations/gen1/metadata/local-state/metadata-apply-store"
             )
+            roots[1].mkdir(parents=True)
+            (roots[1] / "directory.key").write_bytes(b"standby envelope")
             retained_roots = standby.standby_seed_roots(
                 tmp_path / "archive", roots[1], "gen1"
             )
@@ -1691,12 +2167,13 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
                 "binary",
                 roots,
                 "ring",
-                "manifest",
+                manifest,
                 original,
                 expected,
                 envelope_pin=pin,
                 profiles=None if blocked else "profiles",
                 retained_roots=retained_roots,
+                standby_scope=None if blocked else "standby",
             )
 
         if fault == "early_clear" or (fault and not blocked):

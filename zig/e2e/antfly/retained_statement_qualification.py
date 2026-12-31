@@ -21,6 +21,7 @@ import re
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -123,15 +124,109 @@ def _unconfirmed_errors(positions):
         rb"cause=([A-Z][A-Za-z0-9_]{0,79}) "
         rb"finish=(none|[A-Z][A-Za-z0-9_]{0,79}) entered=(true|false)\r?\n"
     )
+    implicit = re.compile(
+        rb"(?m)^implicit SQL failure stage=(statement|commit|abort|abort_inspect|abort_rollback) "
+        rb"phase=(active|deciding|done|owned) mutation=(true|false) "
+        rb"err=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
+    )
+    scoped = re.compile(
+        rb"(?m)^scoped SQL admission failure stage="
+        rb"(payload|cohort|lock_cohort|admit|prepare|recover|session|session_receipt|"
+        rb"session_scope|session_outbox_ack|session_native_recover|session_index_scope|"
+        rb"session_load|session_read|session_reject_cancel|session_reject_release|session_reject_native|"
+        rb"predecessor_resolve|predecessor_lock_release|command|seal) "
+        rb"err=([A-Z][A-Za-z0-9_]{0,79})\r?\n"
+    )
+    preparation = re.compile(
+        rb"(?m)^SQL participant preparation failed phase="
+        rb"(admission|begin|locks|vote|ordinary_vote|observe_vote|capture_plan|capacity_request|"
+        rb"capacity_reserve|capacity_verify|capacity_record|capture_vote|capture_receipt|prepared)\r?\n"
+    )
+    lock = re.compile(
+        rb"(?m)^SQL native lock recovery failed phase="
+        rb"(proof|lookup|release|metadata_read|metadata_retire) resolving=(true|false)\r?\n"
+    )
     observations = set()
+    phases = set()
     for block in _recent_log_blocks(positions):
+        for phase in preparation.findall(block):
+            phases.add(b"observed=participant/" + phase)
+        for phase, resolving in lock.findall(block):
+            phases.add(b"observed=lock/" + phase + b"/" + resolving)
+        for stage, phase, mutation, error in implicit.findall(block):
+            observations.add(
+                b"observed=implicit/" + b"/".join((stage, phase, mutation, error))
+            )
+        for stage, error in scoped.findall(block):
+            observations.add(b"observed=scoped/" + stage + b"/" + error)
         for cause, cleanup in marker.findall(block):
             observations.add(b"statement=" + cause + b" cleanup=" + cleanup)
         for cause, finish, entered in command.findall(block):
             observations.add(
                 b"cause=" + cause + b" finish=" + finish + b" entered=" + entered
             )
-    return ", ".join(value.decode("ascii") for value in sorted(observations)[:3])
+    # Preserve the specific failed release step even when command, implicit
+    # scope and session layers also reported the same terminal failure.
+    details = sorted(
+        observations,
+        key=lambda value: (not value.startswith(b"observed=scoped/session_"), value),
+    )[:4]
+    details = sorted(details) + sorted(phases)[:2]
+    return ", ".join(value.decode("ascii") for value in details)
+
+
+def _request_detail(response, payload):
+    details = []
+    status = payload.get("transaction_status")
+    if status in ("idle", "in_transaction", "failed"):
+        details.append(f"transaction={status}")
+    elapsed = getattr(response, "elapsed", None)
+    if isinstance(elapsed, timedelta) and elapsed >= timedelta(0):
+        details.append(f"elapsed_ms={elapsed // timedelta(milliseconds=1)}")
+    return details
+
+
+def _cancellation_detail(response, payload, positions):
+    # 57014 combines cancellation and several deadline boundaries. Record
+    # the client's time to headers without inferring a cause from duration.
+    details = []
+    message = payload.get("message")
+    for text, hint, label in (
+        (
+            "The SQL operation was canceled or its deadline expired.",
+            " Reduce the operation's work or choose a suitable deadline.",
+            "operation",
+        ),
+        (
+            "The statement's deadline expired before it committed; nothing was applied.",
+            " Retry with a longer deadline.",
+            "before_commit",
+        ),
+        (
+            "Request deadline exceeded before forwarding to the SQL owner.",
+            "",
+            "forward",
+        ),
+    ):
+        if message in (text, text + hint):
+            details.append(label)
+            break
+    details.extend(_request_detail(response, payload))
+    # These local Debug markers may also belong to concurrent work. Never
+    # disclose raw response text, identifiers, statements or log lines.
+    marker = re.compile(
+        rb"(?m)^(?:warning: )?managed_read_failure "
+        rb"stage=(capture|confirm|native|owner|page|admission|endpoint) "
+        rb"class=(Canceled|Cancelled|QueryCanceled|DeadlineExceeded|Timeout)\r?\n"
+    )
+    seen = {
+        match
+        for block in _recent_log_blocks(positions)
+        for match in marker.findall(block)
+    }
+    for stage, error in sorted(seen)[:3]:
+        details.append(f"observed={stage.decode('ascii')}/{error.decode('ascii')}")
+    return f" ({', '.join(details)})" if details else ""
 
 
 class _StatementFailure(AssertionError):
@@ -152,6 +247,8 @@ class _StatementFailure(AssertionError):
             and _initial_read_refusal(payload)
         )
         detail = ""
+        if code == "57014":
+            detail = _cancellation_detail(response, payload, positions)
         if code == "XX000" and (cause := _execution_errors(positions)):
             detail = f" ({cause})"
         if code == "53300":
@@ -197,6 +294,8 @@ class _StatementFailure(AssertionError):
                 if message == text or (hint and message == f"{text} {hint}"):
                     detail = f" ({label})"
                     break
+            if context := _request_detail(response, payload):
+                detail += f" ({', '.join(context)})"
             if errors := _unconfirmed_errors(positions):
                 detail += f" ({errors})"
         if code == "40001":
@@ -483,14 +582,14 @@ def bearer_reader(client, credential):
 
 
 @contextmanager
-def revocable_statement(api, permissions, case, updated, credential):
+def revocable_statement(api, permissions, case, updated, credential, *, logs=()):
     """Hold the pre-write view, then remove its read grant without deleting the key."""
     query = f'SELECT "body" FROM "{case.table}"'
     original = sorted([row["body"]] for row in case.rows.values())
     assert case.rows != updated.rows
     with (
         bearer_reader(api, credential) as reader,
-        _sql_connection(reader.session, reader.api_url, case, set(), set()) as (
+        _sql_connection(reader.session, reader.api_url, case, set(), set(), logs) as (
             execute,
             repeatable_read,
         ),
@@ -509,6 +608,7 @@ def revocable_statement(api, permissions, case, updated, credential):
             # The same open connection and bearer must be denied while the
             # independent admin can still read the replacement image.
             execute(query, "withdrawn")
+            positions = tuple(_log_positions(logs))
             control = api.request_raw(
                 "POST",
                 "/sql",
@@ -516,6 +616,8 @@ def revocable_statement(api, permissions, case, updated, credential):
                 timeout=30,
                 allow_redirects=False,
             )
+            if control.status_code != 200:
+                raise _StatementFailure(case.mode, "admin_control", control, positions)
             allowed(updated, control)
         finally:
             api.post(permissions, grant(case))
@@ -660,6 +762,51 @@ class StandbyPage:
             former_status=former.status_code,
             promoted_status=self.assert_promoted_unavailable(backend),
         )
+
+
+def raft_reader_authority(snapshots, group, owners):
+    """Require the named voters and all catalog replicas to agree before dispatch."""
+    if not snapshots or not owners:
+        return None
+    agreed = None
+    for snapshot in snapshots:
+        if snapshot is None:
+            return None
+        reports = [
+            (int(store["store_id"]), status)
+            for store in snapshot["stores"]
+            for status in store.get("group_statuses", ())
+            if int(status["group_id"]) == group and status.get("local_voter")
+        ]
+        if len(reports) != len(owners) or {node for node, _ in reports} != owners:
+            return None
+        leaders = [node for node, state in reports if state.get("local_leader")]
+        terms = {int(state.get("raft_term", 0)) for _, state in reports}
+        if len(leaders) != 1 or len(terms) != 1 or 0 in terms:
+            return None
+        if any(
+            int(state.get("raft_applied_index", 0)) <= 0
+            or state.get("joint_consensus")
+            or state.get("transition_pending")
+            for _, state in reports
+        ):
+            return None
+        merged = [
+            item
+            for item in snapshot["merged_group_statuses"]
+            if int(item["group_id"]) == group
+        ]
+        if (
+            len(merged) != 1
+            or not merged[0].get("leader_known")
+            or int(merged[0]["leader_store_id"]) != leaders[0]
+        ):
+            return None
+        current = (leaders[0], terms.pop())
+        if agreed is not None and current != agreed:
+            return None
+        agreed = current
+    return agreed
 
 
 def cases():

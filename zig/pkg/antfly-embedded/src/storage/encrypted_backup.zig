@@ -23,6 +23,7 @@ const Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
 const tag_length = Gcm.tag_length;
 const Allocator = std.mem.Allocator;
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 pub const magic = "ANTFLYE\n";
 pub const cipher_prefix_bytes = magic.len + 2;
@@ -292,8 +293,12 @@ pub const Sealer = struct {
         defer std.crypto.secureZero(u8, &key);
         try io.randomSecure(&key);
         const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
-        const wrapped = try (KeyEnvelope{ .provider = provider, .identity = expected orelse keyIdentity(&id) }).wrapTracked(alloc, io, &key);
+        const envelope: KeyEnvelope = .{ .provider = provider, .identity = expected orelse keyIdentity(&id) };
+        const wrapped = try envelope.wrapTracked(alloc, io, &key);
         defer alloc.free(wrapped.encoded);
+        // Rotation must prove the replacement can recover the exact data
+        // key. Initial exports can run under a separate wrap-only writer.
+        if (source == .rekey) try envelope.verifyIssued(wrapped, &key);
         var registration = try wrapped.dependency.register(alloc);
         errdefer registration.deinit();
         const buffer = try alloc.alloc(u8, chunk_bytes);
@@ -363,9 +368,23 @@ pub fn seal(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest
 /// File publishers retain the returned dependency until publication or
 /// abandonment. It describes the exact envelope issued for this stream.
 pub fn sealWithCipher(alloc: Allocator, io: std.Io, provider: record.KeyProvider, cipher: ?Cipher, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !record.KeyDependency.Registration {
+    return sealWithCipherControlled(alloc, io, provider, cipher, manifest, input, out, .none);
+}
+
+pub fn sealWithCipherControlled(alloc: Allocator, io: std.Io, provider: record.KeyProvider, cipher: ?Cipher, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer, cancellation: CancellationToken) !record.KeyDependency.Registration {
+    try cancellation.check();
     var sealer = try Sealer.initWithCipher(alloc, io, provider, cipher, manifest, out);
     defer sealer.deinit(alloc);
-    _ = try input.streamRemaining(&sealer.interface);
+    // Preserve the reader's direct streaming path. Bound work between
+    // checkpoints even for memory-mapped inputs or very large buffers.
+    while (true) {
+        try cancellation.check();
+        _ = input.stream(&sealer.interface, .limited(chunk_bytes)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+    }
+    try cancellation.check();
     try sealer.finish();
     return (try sealer.completedDependency()).register(alloc);
 }
@@ -375,18 +394,29 @@ pub fn open(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reade
     defer header.deinit(alloc);
     var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
     errdefer manifest.deinit(alloc);
-    _ = try transferFrames(alloc, &header, input, .{ .open = staging }, max_plaintext_bytes - manifest.bytes.len);
+    _ = try transferFrames(alloc, &header, input, .{ .open = staging }, max_plaintext_bytes - manifest.bytes.len, .none);
     return manifest;
 }
 
 /// Rewrap the stream key and retain the source frame bytes verbatim. The
 /// caller publishes the new file only after the entire source authenticates.
 pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !record.KeyDependency.Registration {
+    return rewrapControlled(alloc, io, old, new, input, staged, max_plaintext_bytes, .none);
+}
+
+pub fn rewrapControlled(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64, cancellation: CancellationToken) !record.KeyDependency.Registration {
+    try cancellation.check();
     var header = try Header.read(alloc, old, input, null);
     defer header.deinit(alloc);
+    try cancellation.check();
     _ = try writeCipher(header.cipher);
-    const wrapped = try (KeyEnvelope{ .provider = new, .identity = header.registration.value.identity }).wrapTracked(alloc, io, header.key.bytes[0..@sizeOf(record.DataKey)]);
+    const envelope: KeyEnvelope = .{ .provider = new, .identity = header.registration.value.identity };
+    const key = header.key.bytes[0..@sizeOf(record.DataKey)];
+    const wrapped = try envelope.wrapTracked(alloc, io, key);
     defer alloc.free(wrapped.encoded);
+    try cancellation.check();
+    try envelope.verifyIssued(wrapped, key);
+    try cancellation.check();
     try staged.writeAll(&header.prefix);
     try writeKeyEnvelope(staged, wrapped.encoded);
     const manifest_len = blk: {
@@ -394,7 +424,8 @@ pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record
         defer manifest.deinit(alloc);
         break :blk manifest.bytes.len;
     };
-    _ = try transferFrames(alloc, &header, input, .{ .rewrap = staged }, max_plaintext_bytes - manifest_len);
+    _ = try transferFrames(alloc, &header, input, .{ .rewrap = staged }, max_plaintext_bytes - manifest_len, cancellation);
+    try cancellation.check();
     return wrapped.dependency.register(alloc);
 }
 
@@ -404,17 +435,24 @@ pub fn rekey(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.
 }
 
 pub fn rekeyWithCipher(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64, cipher: ?Cipher) !record.KeyDependency.Registration {
+    return rekeyWithCipherControlled(alloc, io, old, new, input, staged, max_plaintext_bytes, cipher, .none);
+}
+
+pub fn rekeyWithCipherControlled(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64, cipher: ?Cipher, cancellation: CancellationToken) !record.KeyDependency.Registration {
+    try cancellation.check();
     var header = try Header.read(alloc, old, input, null);
     defer header.deinit(alloc);
     var remaining = max_plaintext_bytes;
     var destination = blk: {
         var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
         defer manifest.deinit(alloc);
+        try cancellation.check();
         remaining -= manifest.bytes.len;
         break :blk try Sealer.initWithOptions(alloc, io, new, null, cipher orelse header.cipher, .{ .rekey = manifest.bytes }, staged);
     };
     defer destination.deinit(alloc);
-    _ = try transferFrames(alloc, &header, input, .{ .rekey = &destination }, remaining);
+    _ = try transferFrames(alloc, &header, input, .{ .rekey = &destination }, remaining, cancellation);
+    try cancellation.check();
     try destination.finish();
     return (try destination.completedDependency()).register(alloc);
 }
@@ -504,7 +542,7 @@ pub fn verifyScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.
     };
     var prefix: PayloadPrefix = .{};
     defer std.crypto.secureZero(u8, &prefix.bytes);
-    const payload_bytes = try transferFrames(alloc, &header, input, .{ .inspect = &prefix }, max_plaintext_bytes - manifest_len);
+    const payload_bytes = try transferFrames(alloc, &header, input, .{ .inspect = &prefix }, max_plaintext_bytes - manifest_len, .none);
     return Verification.fromVerified(alloc, &header, manifest_len, payload_bytes, prefix.format());
 }
 
@@ -751,7 +789,7 @@ const FrameCursor = struct {
     }
 };
 
-fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader, output: Output, max_payload_bytes: u64) !u64 {
+fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader, output: Output, max_payload_bytes: u64, cancellation: CancellationToken) !u64 {
     // A borrowed rekey buffer is wiped by Sealer.deinit on every exit.
     const buffer = if (output == .rekey) output.rekey.interface.buffer else try alloc.alloc(u8, chunk_bytes);
     defer if (output != .rekey) {
@@ -761,7 +799,9 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
     var cursor: FrameCursor = .{ .remaining = max_payload_bytes };
     var epoch: GcmEpoch = .{};
     defer epoch.clear();
-    while (try cursor.next(header, &epoch, input, buffer, output)) |bytes| {
+    while (true) {
+        try cancellation.check();
+        const bytes = try cursor.next(header, &epoch, input, buffer, output) orelse break;
         switch (output) {
             .open => |writer| try writer.writeAll(bytes),
             .rekey => |destination| destination.interface.end += bytes.len,
@@ -800,6 +840,7 @@ pub const IndexedFile = struct {
     file: std.Io.File,
     initial_stat: std.Io.File.Stat,
     owns_lock: bool = false,
+    import_cancellation: CancellationToken = .none,
     binding: ?@import("../common/backup_generation.zig").Binding = null,
     header: Header,
     manifest: record.SecretBytes,
@@ -813,25 +854,29 @@ pub const IndexedFile = struct {
     resident: ?record.SecretBytes = null,
 
     pub fn init(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64) !IndexedFile {
-        return initLocked(alloc, io, file, provider, max_wire, max_plain, .{});
+        return initLocked(alloc, io, file, provider, max_wire, max_plain, .none, .{});
     }
 
     /// Restore uses the full-body SHA-256 only to validate a companion
     /// manifest. Without a companion, frame authentication, the terminal
     /// marker and the sparse reread pins still cover the entire stream.
-    pub fn initForPortableImport(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, expected: ?CiphertextIdentity) !IndexedFile {
-        return initLocked(alloc, io, file, provider, max_wire, max_plain, .{
+    /// The caller retains the cancellation owner through deinit, including
+    /// authenticated rereads of groups that did not fit in the resident cache.
+    pub fn initForPortableImport(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, expected: ?CiphertextIdentity, cancellation: CancellationToken) !IndexedFile {
+        return initLocked(alloc, io, file, provider, max_wire, max_plain, cancellation, .{
             .cache = .retain_small_body,
             .digest_without_manifest = false,
             .expected_ciphertext = expected,
         });
     }
 
-    fn initLocked(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, options: ScanOptions) !IndexedFile {
+    fn initLocked(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: CancellationToken, options: ScanOptions) !IndexedFile {
+        try cancellation.check();
         if (!try file.tryLock(io, .shared)) return error.WriterLocked;
         errdefer file.unlock(io);
-        var result = try scan(alloc, io, file, provider, max_wire, max_plain, .none, options);
+        var result = try scan(alloc, io, file, provider, max_wire, max_plain, cancellation, options);
         result.owns_lock = true;
+        result.import_cancellation = cancellation;
         return result;
     }
 
@@ -881,6 +926,7 @@ pub const IndexedFile = struct {
         const input = if (options.expected_ciphertext != null or options.capture_ciphertext) &hashed.reader else &reader.interface;
         var header = try Header.read(alloc, provider, input, null);
         errdefer header.deinit(alloc);
+        try cancellation.check();
         var manifest = try readManifest(alloc, &header, input, null, max_plain);
         errdefer manifest.deinit(alloc);
         const frame_buffer = try alloc.alloc(u8, chunk_bytes);
@@ -940,6 +986,7 @@ pub const IndexedFile = struct {
             }
         }
         if (reader.logicalPos() != stat.size) return error.SourceFileChanged;
+        try cancellation.check();
         try self.checkUnchanged();
         if (options.expected_ciphertext) |expected| {
             if (!std.crypto.timing_safe.eql([32]u8, expected.sha256, hashed.hasher.finalResult()))
@@ -982,6 +1029,7 @@ pub const IndexedFile = struct {
     }
 
     pub fn checkUnchanged(self: *const IndexedFile) !void {
+        try self.import_cancellation.check();
         try self.checkDescriptor();
         if (self.binding) |*binding| try binding.check(self.io, self.initial_stat);
     }
@@ -1012,6 +1060,7 @@ pub const IndexedFile = struct {
     }
 
     pub fn readAt(self: *IndexedFile, out: []u8, offset: u64) !usize {
+        try self.import_cancellation.check();
         const n: usize = @intCast(@min(out.len, self.size -| offset));
         if (n == 0) return 0;
         if (self.resident) |body| {
@@ -1028,6 +1077,7 @@ pub const IndexedFile = struct {
         }
         var written: usize = 0;
         while (written < n) : (low += 1) {
+            if (written != 0) try self.import_cancellation.check();
             try self.loadGroup(low);
             const group = groups[low];
             const start: usize = @intCast(offset + written - group.logical);
@@ -1084,9 +1134,28 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         }
         var wrong = identity;
         wrong.sha256[0] ^= 1;
-        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, wrong));
+        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, wrong, .none));
+        if (!small) {
+            const Probe = struct {
+                calls: usize = 0,
+                fn checkpoint(ptr: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                    self.calls += 1;
+                    // Expire after checks for the descriptor and header,
+                    // during the authenticated scan of the larger archive.
+                    if (self.calls == 5) return error.DeadlineExceeded;
+                }
+            };
+            var probe: Probe = .{};
+            try std.testing.expectError(error.DeadlineExceeded, IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, identity, .{ .ptr = &probe, .check_fn = Probe.checkpoint }));
+            const other = try tmp.dir.openFile(io, "input", .{ .mode = .read_write });
+            defer other.close(io);
+            try std.testing.expect(try other.tryLock(io, .exclusive));
+            other.unlock(io);
+        }
         for ([_]?IndexedFile.CiphertextIdentity{ null, identity }) |pin| {
-            var view = try IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, pin);
+            var cancelled = std.atomic.Value(bool).init(false);
+            var view = try IndexedFile.initForPortableImport(a, io, file, keys.provider(), wire_size, max_plain, pin, .fromAtomic(&cancelled));
             defer view.deinit();
             try std.testing.expect(view.dependency().eql(try sealer.completedDependency()));
             try std.testing.expect(view.ciphertext_identity == null);
@@ -1098,6 +1167,10 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
             }
             try std.testing.expectEqual(small, view.resident != null);
             var restored: [32]u8 = undefined;
+            cancelled.store(true, .release);
+            try std.testing.expectError(error.Canceled, view.readAt(&restored, len - restored.len));
+            try std.testing.expectError(error.Canceled, view.checkUnchanged());
+            cancelled.store(false, .release);
             try std.testing.expectEqual(restored.len, try view.readAt(&restored, len - restored.len));
             try std.testing.expectEqualSlices(u8, payload[len - restored.len ..], &restored);
         }
@@ -1280,6 +1353,26 @@ test "encrypted backup rewrap with AES local recovery key preserves the archived
     defer issued.deinit();
     var rotated_buffer: [4096]u8 = undefined;
     var rotated = std.Io.Writer.fixed(&rotated_buffer);
+    // Exporters may be wrap-only. A rotation worker must recover the
+    // replacement it just issued before it can copy any archive bytes.
+    const Denied = struct {
+        fn unwrap(_: *anyopaque, _: record.Identity, _: []const u8, _: []const u8, _: *record.DataKey) !void {
+            return error.Unavailable;
+        }
+    };
+    var wrap_only = new.provider();
+    var callbacks = wrap_only.vtable.*;
+    callbacks.unwrap = Denied.unwrap;
+    wrap_only.vtable = &callbacks;
+    for ([_]bool{ false, true }) |replace_data| {
+        var before = std.Io.Reader.fixed(original.buffered());
+        if (replace_data) {
+            try std.testing.expectError(error.Unavailable, rekey(a, io, old.provider(), wrap_only, &before, &rotated, 4096));
+        } else {
+            try std.testing.expectError(error.Unavailable, rewrap(a, io, old.provider(), wrap_only, &before, &rotated, 4096));
+        }
+        try std.testing.expectEqual(0, rotated.end);
+    }
     var source = std.Io.Reader.fixed(original.buffered());
     var replacement = try rewrap(a, io, old.provider(), new.provider(), &source, &rotated, 4096);
     defer replacement.deinit();

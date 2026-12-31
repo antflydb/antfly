@@ -50,21 +50,23 @@ from recovery.operations import Cursor, OperationFailed
 # native files must outlive the process that received the staging reply.
 if sys.argv[-2] == "--fixture-restore-dispatch":
     import socket
-    from recovery.operation_replica import ReplicaRestoreAdapter
+    from recovery.operations import Context
     gate = socket.socket(fileno=int(sys.argv.pop()))
     sys.argv.pop()
-    cli = ReplicaRestoreAdapter._cli
-    def dispatch(adapter, ctx, *args, read_only):
-        if not read_only and args and args[0] == "restore":
-            # Production has already observed the live quorum, checked the
-            # verified manifest and persisted the idempotent dispatch intent.
+    before_dispatch = Context.before_dispatch
+    def dispatch(ctx, **limits):
+        # This worker only runs the restore controller. Its publication
+        # hook executes after scratch setup and journals the exact request.
+        before_dispatch(ctx, **limits)
+        if ctx.phase == "publish":
             with gate:
                 gate.settimeout(10)
                 gate.sendall(b"R")
                 if gate.recv(1) != b"H":
                     raise RuntimeError("restore fixture unavailable")
-        return cli(adapter, ctx, *args, read_only=read_only)
-    ReplicaRestoreAdapter._cli = dispatch
+            # The pause consumes time within the original quorum sample.
+            ctx.check()
+    Context.before_dispatch = dispatch
 if sys.argv[-1] == "--fixture-lose-stage":
     sys.argv.pop()
     write = Cursor.save
@@ -135,7 +137,7 @@ class StagedOperation:
         self,
         *,
         backend,
-        root,
+        controller,
         binary,
         source,
         recovery,
@@ -149,12 +151,16 @@ class StagedOperation:
     ):
         operation_id = secrets.token_hex(16)
         repository = repository.resolve(strict=True) / operation_id
-        home = root / ("restore-controller-" + operation_id)
+        home = controller / ("restore-controller-" + operation_id)
         home.mkdir(mode=0o700)
         state, observer = home / "state", home / "observer"
         for path in (state, observer, repository):
             path.mkdir(mode=0o700)
-        assert repository.stat().st_dev == source.stat().st_dev == root.stat().st_dev
+        # Keep the journal, signing keys and live observer together, off
+        # the data mount. The archive and all staging stay on that mount.
+        assert controller.is_mount()
+        assert repository.stat().st_dev == source.stat().st_dev != state.stat().st_dev
+        assert state.stat().st_dev == controller.stat().st_dev
         controller_secret, observer_secret = (
             home / "controller.key",
             home / "observer.key",
@@ -362,6 +368,7 @@ class ReplicaOperation(StagedOperation):
         table,
         *,
         quepaxa_samples,
+        controller,
     ):
         self.target, self.session = target, session
         self.quepaxa_samples = quepaxa_samples
@@ -377,7 +384,7 @@ class ReplicaOperation(StagedOperation):
         assert location.scheme == "file" and not location.netloc
         super().__init__(
             backend=target.backend,
-            root=target.root,
+            controller=controller,
             binary=target.cli_binary,
             source=source,
             recovery=recovery,

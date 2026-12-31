@@ -67,14 +67,15 @@ pub const SnapshotResume = struct {
     }
 
     fn load(self: SnapshotResume, io: std.Io) !?State {
-        const file = self.dir.openFile(io, self.name, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+        const marker = snapshot_files.Published.openFile(io, self.dir, self.name, null, error.InvalidApplicationSnapshot) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
-        defer file.close(io);
+        defer marker.file.close(io);
         var encoded: [encoded_size]u8 = undefined;
-        if (try file.length(io) != encoded.len or try file.readPositionalAll(io, &encoded, 0) != encoded.len or
-            !std.mem.eql(u8, encoded[0..8], magic) or !std.mem.eql(u8, encoded[8..40], &self.scope)) return null;
+        const complete = marker.before.size == encoded.len and try marker.file.readPositionalAll(io, &encoded, 0) == encoded.len;
+        try marker.requireCurrent(io, self.dir);
+        if (!complete or !std.mem.eql(u8, encoded[0..8], magic) or !std.mem.eql(u8, encoded[8..40], &self.scope)) return null;
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(encoded[0..88], &digest, .{});
         if (!std.mem.eql(u8, &digest, encoded[88..])) return null;
@@ -308,16 +309,17 @@ pub fn Client(comptime Log: type) type {
             try self.context.ensureActive();
             const partial = SnapshotResume.voter_partial;
             const progress = SnapshotResume.voter(root, enrollment, index, prefix);
-            {
-                const file = try snapshot_files.create(io, root, partial, .preserve);
-                defer file.close(io);
-                if (!try self.downloadVoterSnapshotWith(a, io, file, index, progress)) return error.ApplicationSnapshotUnavailable;
-                try file.sync(io);
-            }
+            const file = try snapshot_files.create(io, root, partial, .preserve);
+            defer file.close(io);
+            if (!try self.downloadVoterSnapshotWith(a, io, file, index, progress)) return error.ApplicationSnapshotUnavailable;
+            const selected = try snapshot_files.pinStaging(io, root, partial, file);
+            try file.sync(io);
             try self.context.ensureActive();
             // This only stages bytes. The host authenticates the whole image
             // against the recovered history before syncing the WAL selector.
+            try selected.requireCurrent(io, root);
             try std.Io.Dir.renamePreserve(root, partial, generation, name, io);
+            _ = try snapshot_files.rebindStaging(io, selected, generation, name);
             try progress.clear(io);
         }
 
@@ -945,6 +947,7 @@ test "QuePaxa voter snapshot keeps only confirmed bytes when the last reply is c
         const limit = 1024;
         calls: usize = 0,
         stopped: std.atomic.Value(bool) = .init(false),
+        replace: ?std.Io.Dir = null,
 
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -955,7 +958,11 @@ test "QuePaxa voter snapshot keeps only confirmed bytes when the last reply is c
             try std.testing.expectEqual(@as(u64, if (self.calls == 0) 0 else magic.len), chunk.offset);
             if (chunk.offset != 0) try std.testing.expectEqual(image, chunk.image_id.?);
             self.calls += 1;
-            if (self.calls == 2) self.stopped.store(true, .release);
+            if (self.calls == 2) {
+                if (self.replace) |dir| {
+                    try dir.rename("retry", dir, SnapshotResume.voter_partial, std.testing.io);
+                } else self.stopped.store(true, .release);
+            }
             return .{ .status = 200, .body = try Wire.encode(a, &key, limit, .{
                 .from = frame.to,
                 .to = frame.from,
@@ -1005,6 +1012,18 @@ test "QuePaxa voter snapshot keeps only confirmed bytes when the last reply is c
     try std.testing.expectEqual(@as(u64, Donor.magic.len + Donor.image.len), (try tmp.dir.statFile(io, name, .{})).size);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, SnapshotResume.voter_partial, .{}));
     try std.testing.expect(try marker.load(io) == null);
+    if (@import("builtin").os.tag != .windows) {
+        // The final authenticated frame was written to the original open
+        // file. A different spool now owns the resumable name.
+        donor = .{ .replace = tmp.dir };
+        const retry = try snapshot_files.create(io, tmp.dir, "retry", .exclusive);
+        defer retry.close(io);
+        try retry.setLength(io, Donor.magic.len + Donor.image.len);
+        try std.testing.expectError(error.SourceFileChanged, client.stageVoterSnapshot(a, io, tmp.dir, tmp.dir, "other", enrollment, 11, prefix));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "other", .{}));
+        _ = try snapshot_files.pinStaging(io, tmp.dir, SnapshotResume.voter_partial, retry);
+        try std.testing.expect(try marker.load(io) != null);
+    }
 }
 
 test "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes" {

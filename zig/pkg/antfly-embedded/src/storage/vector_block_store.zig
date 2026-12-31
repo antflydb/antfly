@@ -757,17 +757,11 @@ pub const Store = struct {
         return openReaders(alloc, storage, root_dir, .{}, true, null);
     }
 
-    /// Opens the latest CURRENT/WAL while sharing unchanged immutable mmap
-    /// leases from the same storage owner. Matching both the owner and the
-    /// content descriptor avoids O(corpus) key-index revalidation after each
-    /// small WAL commit without borrowing another generation's authority.
-    pub fn openWithBlocksReusing(
-        alloc: Allocator,
-        storage: lsm_backend.Storage,
-        root_dir: []const u8,
-        previous: *const Opened,
-    ) !Opened {
-        return openReaders(alloc, storage, root_dir, previous.store.protection(), false, previous);
+    /// Refresh CURRENT/WAL on the same mount. Its provider, root, protection
+    /// and access mode travel together. A different mount must supply its own
+    /// binding to openReaders, where candidate blocks are revalidated.
+    pub fn openWithBlocksReusing(alloc: Allocator, previous: *const Opened) !Opened {
+        return openReaders(alloc, previous.store.storage, previous.store.root_dir, previous.store.protection(), previous.store.read_only, previous);
     }
 
     pub fn openReaders(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, binding: Protection, read_only: bool, previous: ?*const Opened) !Opened {
@@ -8045,7 +8039,7 @@ test "vector block store publishes base and replays committed WAL" {
     try std.testing.expectEqualSlices(f32, &.{ 3.0, 4.0 }, latest.vectorView().?);
     try std.testing.expectEqualSlices(f32, &.{ 3.0, 4.0 }, (try opened.get("artifact-a", 3, 2)).vector.vectorView().?);
     {
-        var reused = try Store.openWithBlocksReusing(alloc, memory.storage(), "/vector-block-store", &opened);
+        var reused = try Store.openWithBlocksReusing(alloc, &opened);
         defer reused.deinit();
         try std.testing.expect(reused.blocks[0].shared == opened.blocks[0].shared);
         try std.testing.expectEqualSlices(f32, &.{ 3.0, 4.0 }, (try reused.get("artifact-a", 3, 2)).vector.vectorView().?);
@@ -10887,6 +10881,42 @@ test "vector block rebuild fence survives encrypted and ordinary cold opens" {
     }
 }
 
+test "vector block same-owner refresh preserves encrypted read-only authority and scratch" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var reader = lease: {
+        const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(base);
+        const root = try std.fs.path.join(a, &.{ base, "blocks" });
+        defer a.free(root);
+        var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(41), @splat(17));
+        defer owner.deinit();
+        owner.index_format = .graph;
+        const binding: Protection = .{ .directory = &owner, .protected_scratch = true };
+        var writer = try Store.openWriter(a, native.storage(), root, binding);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 7, .{});
+        break :lease try Store.openReaders(a, native.storage(), root, binding, true, null);
+    };
+    defer reader.deinit();
+    var refreshed = try Store.openWithBlocksReusing(a, &reader);
+    defer refreshed.deinit();
+    try t.expect(refreshed.store.read_only and refreshed.store.protected_scratch);
+    try t.expect(refreshed.store.directoryScope() != null);
+    try t.expectEqual(reader.store.readerOwner(), refreshed.store.readerOwner());
+    try t.expectEqual(@as(u64, 7), refreshed.store.covered_source_sequence);
+
+    // An unmounted reader cannot provision a replacement directory or WAL.
+    try native.storage().deleteTree(reader.store.root_dir);
+    try t.expectError(error.MissingVectorBlockManifest, Store.openWithBlocksReusing(a, &refreshed));
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, "blocks", .{}));
+}
+
 test "vector block scratch-only builds preserve disposable protection through reader reuse and repair" {
     const t = std.testing;
     const a = t.allocator;
@@ -10900,7 +10930,7 @@ test "vector block scratch-only builds preserve disposable protection through re
     try writer.publishEmptyBase(1, 0, .{ .shard_count = 2 });
     var reader = try Store.openReaders(a, storage, root, policy, false, null);
     defer reader.deinit();
-    var refreshed = try Store.openWithBlocksReusing(a, storage, root, &reader);
+    var refreshed = try Store.openWithBlocksReusing(a, &reader);
     defer refreshed.deinit();
     for ([_]*Store{ &writer, &refreshed.store }, 0..) |store, i| {
         try t.expect(store.directoryScope() == null);
@@ -11547,11 +11577,11 @@ test "retained split matrix native lookup benchmark checks filtered catalog succ
         defer cp.deinit();
         try std.testing.expect(try cp.checkpointWalToDelta(true));
     }
-    var second = try Store.openWithBlocksReusing(a, disk.storage(), root, &first);
+    var second = try Store.openWithBlocksReusing(a, &first);
     defer second.deinit();
     try second.prepareSourceSegmentCatalog(&first);
     try std.testing.expect(second.shared_catalog.?.membership != null);
-    var next = try Store.openWithBlocksReusing(a, disk.storage(), root, &filtered);
+    var next = try Store.openWithBlocksReusing(a, &filtered);
     defer next.deinit();
     try next.prepareSourceCatalogWithBase(&filtered, true);
     const old_index = next.readerIndexForGenerationShard(1, 0).?;
@@ -11576,7 +11606,7 @@ test "retained split matrix native lookup benchmark checks filtered catalog succ
         defer cp.deinit();
         try std.testing.expect(try cp.checkpointWalToDelta(true));
     }
-    var third = try Store.openWithBlocksReusing(a, disk.storage(), root, &second);
+    var third = try Store.openWithBlocksReusing(a, &second);
     defer third.deinit();
     try third.prepareSourceSegmentCatalog(&second);
     try std.testing.expect(third.shared_catalog != second.shared_catalog);

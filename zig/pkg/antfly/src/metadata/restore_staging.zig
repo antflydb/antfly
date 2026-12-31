@@ -798,6 +798,49 @@ pub const Plan = struct {
         }
     }
 
+    fn hasReleasedPublicationSource(self: *const Plan) bool {
+        return self.expected_incarnation == null and self.source_location.len != 0 and
+            self.source_connection.len != 0;
+    }
+
+    // The historical cohort has no mutable source or replacement and no
+    // destination timeline. Admission still belongs to the ordered catalog.
+    fn releasedCohort(original: *const Plan) !bool {
+        if (!original.hasReleasedPublicationSource() or original.catalog_binding != null or
+            original.preparing_sources or original.audience_bindings.len != 0 or
+            original.external_fk_parents.len != 0 or original.constraint_name_guard != null or
+            original.type_retirement != null or original.truncate_preparation != null) return false;
+        for (original.targets) |target| {
+            if (target.table.statement_timeline != null or target.table.requires_statement_timeline or
+                target.replace != null or target.rewrite != null or target.empty_generation or
+                target.native_reset != null or target.population != null or target.materialized_view != null or
+                target.source_artifacts.len == 0 or target.source_artifacts.len != target.ranges.len) return false;
+            for (target.source_artifacts) |artifact| {
+                const seal = artifact.cohort_seal orelse return false;
+                if (std.mem.allEqual(u8, &seal.digest, 0) or seal.fence.owner_group_id != seal.fence.peer_group_id)
+                    return error.InvalidRestoreStaging;
+                _ = seal.fence.encode() catch return error.InvalidRestoreStaging;
+            }
+        }
+        return true;
+    }
+
+    // Called only after validation at command decode or retained job read.
+    fn releasedPublicationTargets(original: *const Plan, arena: std.mem.Allocator) !?[]Target {
+        // Check the backup snapshot role, source namespace and single cohort
+        // across every selected shard. Bindings are validation scratch only.
+        var cohort = original.*;
+        try cohort.bindCohortAudiences(arena, true);
+        const targets = try arena.dupe(Target, original.targets);
+        var any_document = false;
+        for (targets) |*target| {
+            target.table.requires_statement_timeline = try tables.freshDocumentTimeline(arena, target.table);
+            any_document = any_document or target.table.requires_statement_timeline;
+        }
+        if (!any_document) return null;
+        return targets;
+    }
+
     /// Each phase reuses the same durable owner counter. The writer, owner
     /// projections, and logical OID verification must agree on its meaning.
     pub const OwnerCounts = struct {
@@ -1887,8 +1930,7 @@ pub const Job = struct {
     /// Both released coordinators recorded the named connection and location
     /// on a provider reservation. Local staging plans cannot opt into it.
     pub fn hasReleasedPublicationSource(self: *const Job) bool {
-        return self.plan.expected_incarnation == null and self.plan.source_location.len != 0 and
-            self.plan.source_connection.len != 0;
+        return self.plan.hasReleasedPublicationSource();
     }
 
     /// Released backup workers reserved a sealed cohort before the catalog
@@ -1897,35 +1939,10 @@ pub const Job = struct {
     /// roster, recomputed here from that exact immutable plan at both ends.
     pub fn releasedPublicationPlan(self: *const Job, arena: std.mem.Allocator, incarnation: [32]u8) !?Plan {
         const original = &self.plan;
-        if (!self.hasReleasedPublicationSource() or original.catalog_binding != null or
-            original.preparing_sources or original.audience_bindings.len != 0 or
-            original.external_fk_parents.len != 0 or original.constraint_name_guard != null or
-            original.type_retirement != null or original.truncate_preparation != null) return null;
-        for (original.targets) |target| {
-            if (target.table.statement_timeline != null or target.table.requires_statement_timeline or
-                target.replace != null or target.rewrite != null or target.empty_generation or
-                target.native_reset != null or target.population != null or target.materialized_view != null or
-                target.source_artifacts.len == 0 or target.source_artifacts.len != target.ranges.len) return null;
-            for (target.source_artifacts) |artifact| {
-                const seal = artifact.cohort_seal orelse return null;
-                if (std.mem.allEqual(u8, &seal.digest, 0) or seal.fence.owner_group_id != seal.fence.peer_group_id)
-                    return error.InvalidRestoreStaging;
-                _ = seal.fence.encode() catch return error.InvalidRestoreStaging;
-            }
-        }
+        if (!try original.releasedCohort()) return null;
         if (std.mem.allEqual(u8, &incarnation, 0)) return error.InvalidRestoreStaging;
         try self.validateRetained(arena);
-        // Check the backup snapshot role, source namespace and single cohort
-        // across every selected shard. Bindings are validation scratch only.
-        var cohort = original.*;
-        try cohort.bindCohortAudiences(arena, true);
-        const targets = try arena.dupe(Target, original.targets);
-        var any_document = false;
-        for (targets) |*target| {
-            target.table.requires_statement_timeline = try tables.freshDocumentTimeline(arena, target.table);
-            any_document = any_document or target.table.requires_statement_timeline;
-        }
-        if (!any_document) return null;
+        const targets = (try original.releasedPublicationTargets(arena)) orelse return null;
         var publication = original.*;
         publication.expected_incarnation = incarnation;
         publication.targets = targets;
@@ -2839,7 +2856,6 @@ pub const PopulationProgress = struct {
     }
 };
 
-const max_legacy_native_receipt_bytes: usize = 8192;
 const max_native_receipt_bytes: usize = 16 * 1024;
 
 pub const OwnerReceipt = struct {
@@ -2878,18 +2894,18 @@ pub const OwnerReceipt = struct {
         } else if (self.population != null) return error.InvalidRestoreStaging;
     }
     pub fn encodeDurable(self: @This(), a: std.mem.Allocator) ![]u8 {
-        if (self.native_empty_acceptance) |accepted| {
+        if (self.native_empty_acceptance != null) {
             try self.validateNative();
             const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
             errdefer a.free(bytes);
-            const max_bytes = if (accepted.native_restore_mldsa87 != null) max_native_receipt_bytes else max_legacy_native_receipt_bytes;
-            if (bytes.len > max_bytes) return error.InvalidRestoreStaging;
+            if (bytes.len > max_native_receipt_bytes) return error.InvalidRestoreStaging;
             return bytes;
         }
         return a.dupe(u8, &self.completion_digest);
     }
     pub fn validateNative(self: @This()) !void {
         const accepted = self.native_empty_acceptance orelse return error.InvalidRestoreStaging;
+        if (accepted.native_restore_mldsa87 == null) return error.InvalidRestoreStaging;
         if (self.population != null or self.frozen_population != null or accepted.group_id != self.group_id or accepted.range_id != self.range_id or
             !std.mem.eql(u8, &accepted.plan_digest, &self.plan_digest) or
             !std.mem.eql(u8, &try accepted.completionDigest(), &self.completion_digest)) return error.InvalidRestoreStaging;
@@ -2901,8 +2917,6 @@ pub const OwnerReceipt = struct {
         defer parsed.deinit();
         const value = parsed.value;
         try value.validateNative();
-        if (value.native_empty_acceptance.?.native_restore_mldsa87 == null and bytes.len > max_legacy_native_receipt_bytes)
-            return error.InvalidRestoreStaging;
         const canonical = try std.json.Stringify.valueAlloc(a, value, .{});
         defer a.free(canonical);
         if (!std.mem.eql(u8, bytes, canonical)) return error.InvalidRestoreStaging;
@@ -2936,6 +2950,16 @@ pub const Command = struct {
     } = null,
 
     pub const Action = enum { reserve, cancel_reservation, imported, validated, source_handoff_checked, begin_cutover, old_fenced, begin_activation, parent_activated, target_admissions_activated, publish, begin_cancel, canceled, finish_cancel, freeze_rewrite, rewrite_source_ready, parent_fenced, catalog_owner_published };
+
+    /// A decoded reserve has already passed plan validation. Replay can
+    /// check the same sealed cohort as publication without fabricating a
+    /// retained job or serializing the plan twice to compare it to itself.
+    pub fn isReleasedReservation(self: *const Command, arena: std.mem.Allocator) !bool {
+        if (self.action != .reserve or self.record_reservation_outcome or self.record_receipt_identity) return false;
+        const plan = &(self.plan orelse return false);
+        if (!try plan.releasedCohort()) return false;
+        return try plan.releasedPublicationTargets(arena) != null;
+    }
 
     pub fn receiptPhase(action: Action) ?State {
         return switch (action) {
@@ -3054,9 +3078,8 @@ pub fn isProgressCommand(alloc: std.mem.Allocator, bytes: []const u8) !bool {
     return Command.isProgressOnly(envelope.value.action);
 }
 
-/// Fresh native receipts need both signatures before proposal. Apply
-/// verifies the enrolled key and activation in the metadata transaction.
-/// Ordered replay uses parseCommand for pre-activation receipts.
+/// Submission, ordered replay and durable reads share OwnerReceipt.validateNative.
+/// Apply verifies the enrolled key and activation in the metadata transaction.
 pub fn parseSubmission(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Command) {
     var parsed = try parseCommand(alloc, bytes);
     errdefer parsed.deinit();
@@ -3069,11 +3092,6 @@ pub fn parseSubmission(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Pa
             const descriptor = target.table.sql_persistence orelse return error.InvalidRestoreStaging;
             const expected = try schemaOnlyDestinationGeneration(if (target.replace) |old| old.table else null);
             if (descriptor.data_generation != expected) return error.InvalidRestoreStaging;
-        }
-    }
-    if (parsed.value.receipt) |*receipt| {
-        if (receipt.native_empty_acceptance) |*accepted| {
-            if (accepted.native_restore_mldsa87 == null) return error.InvalidRestoreStaging;
         }
     }
     return parsed;
@@ -3184,7 +3202,7 @@ pub const ReceiptRecord = struct {
     }
 };
 
-test "restore receipt record keeps exact retry identity with the completion payload" {
+test "relational integrity restore staging preserves digest-only retries without accepting missing native proofs" {
     const a = std.testing.allocator;
     const payload: Digest = @splat(8);
     const identity: Digest = @splat(9);
@@ -3194,7 +3212,14 @@ test "restore receipt record keeps exact retry identity with the completion payl
     try std.testing.expectEqual(identity, decoded.identity.?);
     try std.testing.expectEqualSlices(u8, &payload, decoded.payload);
     try std.testing.expectError(error.InvalidRestoreStaging, ReceiptRecord.decode(bytes[0 .. bytes.len - 1]));
-    try std.testing.expect((try ReceiptRecord.decode(&payload)).identity == null);
+    // Released owners wrote a bare completion digest. Keep these bytes
+    // stable, while preventing a digest from standing in for native proof.
+    const released: OwnerReceipt = .{ .group_id = 1, .range_id = 1, .plan_digest = identity, .completion_digest = payload };
+    const durable = try released.encodeDurable(a);
+    defer a.free(durable);
+    try std.testing.expectEqualSlices(u8, &payload, durable);
+    try std.testing.expect((try ReceiptRecord.decode(durable)).identity == null);
+    try std.testing.expectError(error.InvalidRestoreStaging, OwnerReceipt.decodeNative(a, durable));
 }
 
 pub fn receiptKey(buf: []u8, metadata_group_id: u64, id: Id, state: State, owner: u64) ![]const u8 {

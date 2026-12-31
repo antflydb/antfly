@@ -275,6 +275,12 @@ pub fn validateReference(alloc: std.mem.Allocator, next: []const u8, previous: ?
         return error.CorruptRestoreJobStore;
 }
 
+/// Check immutable input ownership without materializing a second copy of
+/// the full manifest during ordered recovery.
+pub fn matchesBinding(expected: []const u8, bytes: []const u8) bool {
+    return bytes.len <= max_bytes and std.mem.eql(u8, expected, &digest(bytes));
+}
+
 pub fn hydrate(alloc: std.mem.Allocator, encoded: []const u8, inputs: ?[]const u8) ![]u8 {
     var header = record_reader.parseFromSlice(Header, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -284,7 +290,7 @@ pub fn hydrate(alloc: std.mem.Allocator, encoded: []const u8, inputs: ?[]const u
     const expected = header.value.cluster_binding_sha256 orelse return alloc.dupe(u8, encoded);
     if (header.value.format_version != version) return error.CorruptRestoreJobStore;
     const bytes = inputs orelse return error.CorruptRestoreJobStore;
-    if (bytes.len > max_bytes or !std.mem.eql(u8, expected, &digest(bytes))) return error.CorruptRestoreJobStore;
+    if (!matchesBinding(expected, bytes)) return error.CorruptRestoreJobStore;
     var tree = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
     defer tree.deinit();
     var binding = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});

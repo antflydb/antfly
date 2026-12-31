@@ -5420,20 +5420,13 @@ pub const IndexManager = struct {
         defer self.vector_block_build_mu.unlock();
 
         if (self.vector_block_projection_dirty.load(.acquire)) return false;
-        const root = try self.vectorBlockRootAlloc();
-        defer self.alloc.free(root);
         const scope_hashes = try self.vectorBlockArtifactScopeHashesAlloc();
         defer self.alloc.free(scope_hashes);
 
         if (self.acquireLiveVectorBlockGeneration()) |current| {
             defer current.release();
             if (!vectorBlockGenerationExactAtSequence(current, snapshot_sequence)) return false;
-            var opened = try vector_block_store_mod.Store.openWithBlocksReusing(
-                self.alloc,
-                storage,
-                root,
-                &current.opened,
-            );
+            var opened = try vector_block_store_mod.Store.openWithBlocksReusing(self.alloc, &current.opened);
             var opened_owned = true;
             defer if (opened_owned) opened.deinit();
             if (!openedVectorBlockGenerationExactAtSequence(&opened, snapshot_sequence)) return false;
@@ -5462,6 +5455,8 @@ pub const IndexManager = struct {
             if (dense_entry == entry or !denseIndexUsesVectorBlocks(dense_entry)) continue;
             if (dense_entry.index.stats().active_count != 0) return false;
         }
+        const root = try self.vectorBlockRootAlloc();
+        defer self.alloc.free(root);
         var writer = try vector_block_store_mod.Store.openWriter(self.alloc, storage, root, self.protection.vectors());
         defer writer.deinit();
         if (writer.manifest == null) {
@@ -5477,7 +5472,7 @@ pub const IndexManager = struct {
         }
         var opened = try vector_block_store_mod.Store.openReaders(self.alloc, storage, root, self.protection.vectors(), false, null);
         var opened_owned = true;
-        errdefer if (opened_owned) opened.deinit();
+        defer if (opened_owned) opened.deinit();
         if (!openedVectorBlockGenerationExactAtSequence(&opened, snapshot_sequence)) return false;
         const generation = try self.createVectorBlockGeneration(opened);
         opened_owned = false;
@@ -6085,14 +6080,12 @@ pub const IndexManager = struct {
         const started_ns = platform_time.monotonicNs();
         if (mutations.len == 0 or !denseIndexUsesVectorBlocks(entry)) return false;
         if (self.vector_block_projection_dirty.load(.acquire)) return false;
-        const storage = self.vector_block_storage orelse return false;
+        if (self.vector_block_storage == null) return false;
         const current = self.acquireLiveVectorBlockGeneration() orelse return false;
         defer current.release();
         const current_coverage = current.opened.store.covered_source_sequence;
         if (current_coverage > covered_source_sequence) return error.VectorBlockPublicationBoundaryRegressed;
 
-        const root = try self.vectorBlockRootAlloc();
-        defer self.alloc.free(root);
         var store = try current.opened.store.clone(self.alloc);
         defer store.deinit();
         if (store.manifest == null or store.covered_source_sequence != current_coverage) return false;
@@ -6167,7 +6160,7 @@ pub const IndexManager = struct {
             // Publication rotated WAL and CURRENT. Reopen so the installed
             // query lease owns exactly the new sparse generation rather than
             // the pre-checkpoint mmap/WAL view retained by the builder.
-            const checkpointed = try vector_block_store_mod.Store.openWithBlocksReusing(self.alloc, storage, root, &opened);
+            const checkpointed = try vector_block_store_mod.Store.openWithBlocksReusing(self.alloc, &opened);
             opened.deinit();
             opened = checkpointed;
         }
@@ -47092,6 +47085,75 @@ test "restored native projection certifies the same cut before and after pointer
         try write(manager.generationContext(), alloc, target, generation_id + 1, name, config, sequence, .dense_native_v2);
         try std.testing.expectError(error.IndexGenerationManifestMismatch, publish(alloc, root, name, config, sequence, generation, protection));
     }
+}
+
+test "IndexManager encrypted dense capture releases rejected fresh and refreshed generations" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const zpath = try a.dupeSentinel(u8, path, 0);
+    defer a.free(zpath);
+    var store = try docstore_mod.DocStore.open(a, zpath, .{});
+    defer store.close();
+    var native = try lsm_backend_mod.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var parent = lsm_backend_mod.WalProtection.initForDirectory(io, &@splat(42), @splat(17));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(a, path, .{
+        .vector_block_storage = native.storage(),
+        .protection = .{ .directory = &parent },
+    });
+    defer manager.deinit();
+    manager.setIo(io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" }});
+    const entry = manager.denseIndex("v").?;
+    const root = try manager.vectorBlockRootAlloc();
+    defer a.free(root);
+    const binding = manager.protection.vectors();
+    try t.expect(binding.directory != null);
+
+    // A matching sequence alone cannot admit a non-preferred encoding. The
+    // rejected reader owns an independent root, manifest and key copy.
+    const incompatible: vector_block_store_mod.Encoding = if (IndexManager.denseVectorBlockPreferredEncoding() == .float32) .float16 else .float32;
+    const scopes = [_]u64{IndexManager.denseVectorArtifactScopeHashAt(entry, 0)};
+    {
+        var writer = try vector_block_store_mod.Store.openWriter(a, native.storage(), root, binding);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 7, .{ .encoding = incompatible });
+        try t.expect(!writer.hasArtifactScopes(&scopes));
+    }
+    try t.expect(!try manager.tryPrepareFreshDenseVectorCaptureBase(entry, 7));
+    try t.expect(manager.vector_block_generation == null);
+    {
+        // Scope publication proves capture reached the fresh-reader branch.
+        var rejected = try vector_block_store_mod.Store.openReaders(a, native.storage(), root, binding, true, null);
+        defer rejected.deinit();
+        try t.expect(rejected.store.hasArtifactScopes(&scopes));
+        try t.expectEqual(@as(u64, 7), rejected.store.covered_source_sequence);
+        try t.expect(rejected.usesBaseEncoding(incompatible));
+        try t.expect(!IndexManager.openedVectorBlockGenerationExactAtSequence(&rejected, 7));
+    }
+    try native.storage().deleteTree(root);
+    try t.expect(try manager.tryPrepareFreshDenseVectorCaptureBase(entry, 7));
+    const held = manager.acquireLiveVectorBlockGeneration() orelse return error.TestUnexpectedResult;
+    defer held.release();
+
+    // A concurrent writer advanced the physical WAL beyond this statement.
+    // Reject the refresh and leave both the held and installed cut intact.
+    {
+        var writer = try vector_block_store_mod.Store.openWriter(a, native.storage(), root, binding);
+        defer writer.deinit();
+        try writer.appendCoverage(1, 8, .{});
+    }
+    try t.expect(!try manager.tryPrepareFreshDenseVectorCaptureBase(entry, 7));
+    try t.expect(manager.vector_block_generation == held);
+    try t.expectEqual(@as(u64, 7), held.opened.store.covered_source_sequence);
 }
 
 test "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers" {

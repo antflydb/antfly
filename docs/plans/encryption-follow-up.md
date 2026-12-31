@@ -22,17 +22,30 @@ identify the builds tested. Earlier results stay attached to those builds.
 ### Current qualification requirements
 
 The [release runner](../../scripts/recovery/encryption_release.py) requires
-56 engine regressions. They include separate 4,096-range proof recovery
+130 engine regressions. They include separate 4,096-range proof recovery
 tests for Raft and QuePaxa, atomic SQL lock replay after encrypted restart,
 bounded rollback admission, storage ownership, revocation, expiry and
 managed SQL checks. The checks cover released plan
 publication, owner rediscovery, voter fallback, cancellation evidence,
 common public filters across aggregates, interrupted QuePaxa learner
 transfers, graph filters with row grants and active table replacement
-fences.
+fences. The scale fixture bounds preparation validation to 256 KiB of
+scratch at 4,096 ranges. This limit applies to checking for duplicate
+groups and storage domains. The encoded commands, proof pages and retained
+signatures have separate budgets.
+
+The release checks also require recovery of an open read lock after a
+lost cancellation reply, snapshot identity checks through publication,
+shared encrypted embedding reads after a cold open, managed checkpoint
+cancellation and a cold reopen with the selected Lite recipient. Mandatory
+row predicates and private reranker inputs must be included when admitting
+the final search plan.
+
 The release runner and CI both use `sql-protected-plan-test`. The SQL
 checks cover per-alias admission, mixed joins, ordering and grouping,
 public filters before decryption, and memory costs for encrypted spill.
+A late scalar projection must keep the selected row order when it joins
+on private values, including after LIMIT and OFFSET.
 The managed execution check requires an allowance for private comparison
 keys even when a set operation or subquery hides the compared columns.
 A successful compile or a skipped case cannot supply a passing receipt.
@@ -66,6 +79,207 @@ must all appear in the cold inventory. Both voter profiles must account
 for restored stores on all voters. These checks cover local fixture
 inventories. Hosted inventory and recovery permissions require separate
 evidence.
+
+### December 31 UTC managed SQL and retirement verification
+
+The merged branch includes `origin/main` through `93b513adb6` in
+`20bb69a995`. This merge changed only the Go sources module. Its
+`go test -p=1 -count=1 ./...` run passed with offline dependencies.
+
+The stripped Debug package from `f51c3d852c` used CLI `330ff341ff1e`
+and library `247cbe1867f7`, with local inference disabled. The six-process
+[managed range test](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed in 916.68 seconds on encrypted APFS. It admitted a 384 KiB plain
+filter, rejected an escaped filter exceeding the wire budget, and
+refused the plain request after revocation. It also checked 256 sparse
+keys, mixed and composite mappings, protected projections and joins,
+leader replacement, public reads after revocation and spill cleanup.
+
+All 2,457 [retirement evidence tests](../../scripts/test_verify_key_retirement_evidence.py)
+passed with that package after `ea7a7f84cc`. The controller now rechecks
+exact directory listings through publication and charges retained paths
+against the memory budget. Coarse timestamps cannot conceal a new
+transfer or a pending archive from this check. The provider fixtures
+use offline inputs.
+
+These results precede the stricter [SQL boot and restore policy](../../zig/ENCRYPTION.md#sql-boot-and-restore-receipts)
+and the grouped standby delivery checks. They do not qualify a hosted
+deployment.
+
+### December 31 UTC encrypted statement and controller checks
+
+The release checks now cover enrolled schema and index receipts, read
+ownership during publication, the managed range request limit and
+cancellation during storage operations. Keep the [statement CI ladder](../../scripts/ci/zig-statement-ladder.sh)
+and release checks aligned when adding a new engine requirement.
+
+- The live QuePaxa page boundary case passed in 66.16 seconds with
+  stripped Debug CLI `acbd24010bdf` from `cdcdc26907`. It exercised
+  65 ranges on three voters, including all 195 enrollments. Placement
+  admission now drains up to eight committed placements per request.
+- With a separate encrypted controller volume, the QuePaxa document
+  migration passed in 287.12 seconds using CLI `b9cf009667b6`. The test
+  kept its controller identity through the data volume remount.
+- Stripped Debug CLI `91950e1d59aa` and library `247cbe1867f7` passed
+  16 PostgreSQL 18.7 checks, 140 Python embedded tests, 18 TypeScript
+  lifecycle tests and 56 packaged recovery and inventory tests. The
+  cloud cases used offline fixtures.
+- The same CLI failed the 384 KiB public SQL predicate case at the
+  compiled storage owner. The [updated limit](../../zig/ENCRYPTION.md#how-managed-queries-select-and-decrypt-values)
+  accounts for all conditions together and bounds the complete request.
+  The earlier package results do not qualify that change.
+
+### December 31 UTC reporter recovery and retained authority
+
+- A restart cursor, snapshot, and final retry now require the same
+  enrollment as a new native reporter. The tagged v0.3.12 physical owner
+  binding remains readable. It predates signed restart cursors. See
+  [the upgrade boundary](../../zig/ENCRYPTION.md#standalone-reporter-recovery) for unfinished
+  development builds.
+- A snapshot cannot roll back the preparation of a surviving table.
+  The new regression requires a refusal, then installs a snapshot with
+  the exact preparation and requires a cache miss on the first new read.
+- The earlier stripped macOS CLI `ebdee542127b` passed both v0.3.12
+  indexed Raft upgrades with two verified APFS remounts. It and library
+  `9882cbb4d701` passed 56 local packaged recovery and inventory tests
+  after adding the Raft transport checks. Those runs use offline cloud
+  fixtures. They do not qualify a hosted deployment or the new Zig code.
+- The 3,441 offline architecture tests passed before these changes.
+  The expanded release contract includes tests for admission across
+  interruption, loss of a native close reply, protected result delivery
+  and changing the redaction policy during scoring.
+
+### December 31 UTC admission, paging and query coverage
+
+The branch contains main through `ab85cadee4`. The stripped Debug package
+from `6a1bdec04d` used CLI `ebdee542127b` and embedded library
+`9882cbb4d701`, with local inference disabled. The native log contained
+4,541 passing tests and three failures. Two transaction assertions and
+one protected projection failed. This package cannot issue a release
+receipt.
+
+Both metadata profiles authenticated 4,096 ranges from three issuers,
+resumed at checkpoint 66 and reopened at 75. Each used 64 proof pages.
+These are wire sizes in bytes.
+
+| Backend | Preparation | Largest page | Final activation |
+| --- | ---: | ---: | ---: |
+| Raft | 1,041,867 | 462,083 | 1,278,074 |
+| QuePaxa | 1,792,801 | 462,083 | 1,278,074 |
+
+In the live 65-range fixture, Raft served the read in 188 seconds.
+QuePaxa reached durable preparation but exceeded the observation deadline
+during installation. Verify the indexed placement check and bounded
+busy retries in `a39dbc37e5`, and the revalidated catalog projection in
+`a4e484a8c6`. A confirmed busy voter may retry within the original
+deadline. A term change discards the batch of in-memory receipts.
+
+A separate QuePaxa document migration reached replacement and rollback.
+The first fresh read on the same connection reported an unknown outcome
+during session cleanup. Recheck the full path with `8987c76eb6`. Require
+the completed command and fresh result before treating a replacement as
+qualified. Opening a new connection cannot satisfy that assertion.
+
+The library matched the 288 projection comparisons and 574 mixed-storage
+comparisons. It denied all 288 revoked grants and all 288 missing decrypt
+roles. Separate OFFSET and percentile probes reproduced missing projected
+values and incorrect correlated results. Recheck those with `1c9adac5da`
+and `55249b0102`. The 3,431 offline architecture and recovery checks passed
+before the additional release gates. They do not certify the native package.
+
+On the prior package `796d07a7f1ba`, both hot standby migrations, both
+Raft migrations and QuePaxa relational migration passed individually.
+The four encrypted statement recovery cases, 22 key retirement cases,
+116 embedded tests and 16 PostgreSQL 18 compatibility tests also passed.
+The released v0.3.10 and v0.3.12 Raft fixtures each passed four rolling
+cases. Re-run the complete same-build matrix before promoting any package.
+
+### December 31 UTC statement ownership and upgrades
+
+The stripped Debug build of `8bf7f506de` used CLI `796d07a7f1ba` and
+embedded library `6277e1b368d0`. Both 4,096-range metadata tests
+passed with 64 pages per backend. Each largest page used 462,083 wire
+bytes. The final activation used 1,278,074 bytes. The Raft and QuePaxa
+fixtures both resumed from checkpoint index 66 and reopened at 75.
+Three other component tests failed on that build, so it cannot issue a
+release receipt.
+
+The [live first-read check](../../zig/ENCRYPTION.md#verify-statement-proof-paging)
+covers 65 ranges. On CLI `cad6fa613c04` Raft passed in 145 seconds.
+QuePaxa returned a committed creation and then timed out before readiness
+on both of these CLIs. The metadata worker reported
+`InvalidTimelineOwner` during capture. Recheck the full fixture against
+the bounded discovery and publication retries in `eb95357b27`.
+Neither the 4,096-range storage test nor the successful Raft read
+establishes live QuePaxa readiness.
+
+The [released Raft fixture](../../zig/e2e/antfly/test_backup_restore.py)
+now waits for all six target ranges on all three voters before stopping
+the released metadata process. Placements can grow while the worker
+provisions the targets. Once observed, no assignment may disappear and
+the plan must remain identical. With the revised fixture and CLI
+`796d07a7f1ba`, both portable and native recovery passed from v0.3.10
+and v0.3.12. The separate Raft document migration passed its 20 checks
+including replacement, rejoin, cold remount, retained reads and key
+retirement in 394 seconds.
+
+The same library matched 574 mixed-storage SQL comparisons with explicit
+null ordering. The earlier managed projection behavior remains a release
+blocker for this library. Of 288 authorized queries, 260 matched, 18
+rejected a correlated subquery and 10 returned a different order.
+The 288 stale grants and 288 requests without a decrypt role were
+denied. Recheck all three modes with the
+[projection and revocation matrix](../../py/packages/embedded/tests/test_protected_tables.py).
+
+### December 31 UTC release checks after #2336
+
+The branch includes main through `ab85cadee4`. The candidate must
+pass these additional checks before its package can issue a release
+receipt.
+
+- A learner request must preserve the unacknowledged suffix and
+  avoid a second encrypted image at the same applied position, including
+  during publication or a change in leader.
+- A lagging released Raft voter must recover the same committed,
+  sealed restore reservation as the other voters.
+- A read-only vector refresh keeps its original storage owner. A rejected
+  delta or base must release the new generation.
+- The storage owner must keep its borrow through final reply encoding.
+  Evaluated pages and provider calls must respect cancellation during
+  revalidation. Nested DISTINCT keys, set membership and EXISTS after
+  grouping or pagination need their original relation's grants.
+
+The earlier package from `533380703c` passed both remote revocation cases
+together in 167.86 s, five encrypted peer recovery cases in 431.86 s,
+seven loopback peer TLS cases in 401.60 s and six volume cases in 883.65 s.
+The two document migration cases and both v0.3.12 Raft restore jobs
+failed in other runs. A QuePaxa retry completed checkpoint verification,
+replacement and rejoin comparisons, then returned SQLSTATE 57014 after
+rollback. Its original connection must still complete the fresh read.
+Separate checks on those builds cannot clear the combined release gate.
+
+### December 31 UTC managed reads and interrupted restores
+
+The stripped Debug CLI from `a716bcf6b8` has SHA-256
+`cad6fa613c04b758c91cc57885a8e6688437e8197009f3dcd6c5cbf90ad67c08`.
+Its embedded library has SHA-256
+`2fc332d02f2cfee6e03e6a4a2e43432918972a99c2c22157c1e8912432619dd2`.
+The [clustered managed range test](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed in 1,156.92 s. It recorded all nine checks, including the
+256-key sparse plan, leader failover, joint grants, revocation with a
+surviving public read and spill cleanup.
+
+Six packaged restore tests passed in 10.05 s. They exercised recovery
+after lost publication and grant renewal, archive restore and cold
+reads of projected documents and columns. Four two-directory rotation
+and rewrap cases passed in 265.57 s. Two packaged kind control tests
+passed separately. These checks do not start Kubernetes.
+
+A separate embedded query ordered by public ID returned `b` before `a`
+on this build. Its correlated count used a protected comparison key.
+The runtime chose the selected input for the hash build. The
+[ordering regression](../../py/packages/embedded/tests/test_protected_tables.py)
+checks the fix on a new build, including page boundaries and revocation.
 
 ### December 31 UTC ordered proof recovery and standby upgrades
 

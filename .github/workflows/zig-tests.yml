@@ -356,6 +356,9 @@ jobs:
             scripts/ci/test_zig_scratch_policy.py scripts/ci/test_retained_receipts.py \
             scripts/ci/test_storage_io_adapters.py \
             scripts/ci/proof_domains.json scripts/ci/zig_storage_io.json \
+            scripts/recovery/encryption_qualification.py \
+            scripts/recovery/encryption_release.py \
+            scripts/recovery/zig_evidence.py \
             scripts/ci/toolchain-policy.json \
             .github/actions/load-toolchain-policy/action.yml \
             scripts/test-backup-s3-integration.sh \
@@ -417,6 +420,7 @@ jobs:
             scripts/test_kind_receipts.py \
             scripts/kind_encrypted_volumes.py \
             scripts/test_kind_volumes.py \
+            scripts/test_kind_wal.py \
             scripts/revoke_cluster_access.py \
             scripts/test_revoke_cluster_access.py \
             scripts/managed_fleet.py \
@@ -2677,6 +2681,7 @@ jobs:
           zig/bench/consensus/test_native_raft_return_fleet.py
           zig/bench/consensus/test_native_raft_return_repair.py
           scripts/test_kind_volumes.py
+          scripts/test_kind_wal.py
           scripts/test_revoke_cluster_access.py
           scripts/test_raft_placement.py
           scripts/test_rolling_recovery.py

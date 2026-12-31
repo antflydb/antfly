@@ -544,6 +544,14 @@ pub const ProtectedCheckpointTarget = struct {
     }
 };
 
+/// The first owner read may not know the incarnation yet. The name and
+/// accepted digest still have to belong to the very same catalog snapshot.
+pub const StatementPreparationSelection = struct {
+    table: u64,
+    name: []const u8,
+    digest: [32]u8,
+};
+
 pub const StatementPreparationCheck = struct {
     table: u64,
     name: []const u8,
@@ -843,6 +851,7 @@ pub const CatalogProjectionRequest = union(enum) {
         }
     },
     statement_preparation: u64,
+    statement_preparation_for_install: StatementPreparationSelection,
     statement_preparation_matches: StatementPreparationCheck,
     policy_create_has_capacity: void,
     native_restore_manifest_required: void,

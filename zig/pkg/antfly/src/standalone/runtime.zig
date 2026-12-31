@@ -15621,7 +15621,9 @@ test "standalone native startup activates actual root and fresh reporter after i
             const group = group_ids.main_metadata_group_id;
             const candidate = try metadata.nativeReporterCandidate();
             const signing = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, std.testing.io, root);
-            const legacy = try candidate.sign(signing);
+            // The released registration stored these header fields, never a
+            // classical process signature. Use the pinned preimage verbatim.
+            const legacy = candidate;
             try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = legacy }));
             try store.applyStandaloneCommand(group, .{ .register_store = .{
                 .store_id = legacy.identity.store_id,
@@ -15679,10 +15681,13 @@ test "standalone native root ownership excludes independent catalogs until shutd
     try std.testing.expectError(error.StoreRootEnrollmentChanged, first.prepareNativeReporterRestart());
     try first.ensureNativeReporterVerifier(.{}, cancellation.token());
     const prepared_revision = try first.lifecycle_store.?.standaloneRevision();
-    const legacy_signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, std.testing.io, root);
-    try std.testing.expectError(error.InvalidStandaloneNativeOwner, first.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, prepared_revision, .{ .native_registration = try unpinned.sign(legacy_signer) }));
+    // Enrollment cannot turn the cached unsigned preimage into admission.
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, first.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, prepared_revision, .{ .native_registration = unpinned }));
     const prepared = try first.prepareNativeReporterRestart();
     try std.testing.expect(prepared.request.reporter_mldsa87 != null);
+    var stripped = prepared.request;
+    stripped.reporter_mldsa87 = null;
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, first.lifecycle_store.?.updateStandaloneCatalog(group_ids.main_metadata_group_id, prepared_revision, .{ .native_registration = stripped }));
     try std.testing.expect(!first_server.native_reporter_admitted);
     try prepared.request.validate();
     try std.testing.expectEqual(binding.root_incarnation, prepared.request.identity.root_incarnation);
@@ -15761,7 +15766,7 @@ test "standalone native root ownership excludes independent catalogs until shutd
         try std.testing.expectEqual(successor_revision, try first.lifecycle_store.?.standaloneRevision());
         var foreign = restart.request;
         foreign.identity.metadata_incarnation[0] = if (foreign.identity.metadata_incarnation[0] == '1') '2' else '1';
-        foreign = try foreign.sign(physical_key);
+        foreign = try foreign.signHybrid(physical_key, &pq);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, first.lifecycle_store.?.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, foreign));
     }
     var second = try LocalStandaloneMetadata.init(a, 1, 1, "http://localhost", root, second_catalog, runtime.ptr(), null, .local);

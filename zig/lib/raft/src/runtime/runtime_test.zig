@@ -3947,6 +3947,93 @@ test "multi raft election waits for its own durable term and vote without restar
     try std.testing.expectEqual(core.types.StateRole.leader, host.group(23).?.status().soft.role);
 }
 
+test "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail" {
+    const t = std.testing;
+    const id = 26;
+    var store = core.MemoryStorage.init(t.allocator);
+    defer store.deinit();
+    var storage = StorageRecorder{ .alloc = t.allocator, .async_begin = true };
+    defer storage.deinit();
+    try storage.registerStore(id, &store);
+    var apply = ApplyRecorder{ .alloc = t.allocator };
+    var host = runtime.MultiRaft.init(t.allocator, .{
+        .applied_log_retained_entries = 1,
+        .applied_log_compaction_min_interval_entries = 1,
+    }, .{ .group_storage = storage.iface(), .state_machine = apply.iface() });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, id, &store, true);
+    try host.campaignGroup(id);
+    _ = try drainGroup(&host, id);
+    try host.propose(id, "before-learner");
+    _ = try drainGroup(&host, id);
+    // A zero-step maintenance pass can submit a build, but publishing
+    // the async completion consumes a Ready step for this group.
+    const initial_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (apply.published_compactions == 0 and clock.monotonicNs() < initial_deadline) {
+        _ = try host.drainReady(1);
+        sleepOneMillisecond();
+    }
+    try t.expectEqual(1, apply.published_compactions);
+    try t.expectEqual(2, apply.last_snapshot_index);
+    try t.expectEqual(2, try store.storage().firstIndex());
+    try t.expectEqual(0, store.snapshot_state.metadata.conf_state.learners.len);
+
+    const grp = host.group(id).?;
+    try grp.proposeConfChange(.{ .change_type = .add_learner_node, .node_id = 2 });
+    _ = try drainGroup(&host, id);
+    const current = grp.status();
+    try t.expectEqual(3, current.applied_index);
+    try t.expectEqualSlices(core.types.NodeId, &.{2}, current.conf_state.learners);
+    try grp.admitSnapshotTransfer(current.hard.current_term, current.conf_state);
+
+    // Stop between materialization and durable publication. A second
+    // learner request during this interval cannot see the new image yet.
+    storage.release_compaction = false;
+    try host.requestLearnerCheckpoint(id);
+    const pending_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (storage.retained_compact_index == null and clock.monotonicNs() < pending_deadline) {
+        _ = try host.drainReady(0);
+        sleepOneMillisecond();
+    }
+    try t.expectEqual(@as(?u64, 1), storage.retained_compact_index);
+    try host.requestLearnerCheckpoint(id);
+    try t.expect(host.snapshot_candidates.contains(id));
+    storage.release_compaction = true;
+    _ = try drainGroup(&host, id);
+    _ = try host.drainReady(0);
+    try t.expect(!host.snapshot_candidates.contains(id));
+    try t.expectEqual(2, host.metricsSnapshot().snapshot_compaction_requests);
+    try t.expectEqual(2, apply.published_compactions);
+    try t.expectEqual(3, store.snapshot_state.metadata.index);
+    try t.expectEqual(try grp.termAt(3), store.snapshot_state.metadata.term);
+    try t.expect(store.snapshot_state.metadata.conf_state.eql(current.conf_state));
+    try t.expectEqual(2, try store.storage().firstIndex());
+
+    // Repeated requests on the idle group must consult the published cut,
+    // even after the completed build has left the worker and queue.
+    for (0..3) |_| {
+        try host.requestLearnerCheckpoint(id);
+        _ = try host.drainReady(0);
+        try t.expect(!host.snapshot_candidates.contains(id));
+        try t.expectEqual(2, host.metricsSnapshot().snapshot_compaction_requests);
+    }
+    try t.expectEqual(2, apply.snapshot_materializations.load(.acquire));
+
+    try host.propose(id, "later-entry");
+    _ = try drainGroup(&host, id);
+    try host.requestLearnerCheckpoint(id);
+    const newer_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (apply.published_compactions < 3 and clock.monotonicNs() < newer_deadline) {
+        _ = try host.drainReady(1);
+        sleepOneMillisecond();
+    }
+    try t.expectEqual(3, apply.snapshot_materializations.load(.acquire));
+    try t.expectEqual(3, apply.published_compactions);
+    try t.expectEqual(4, store.snapshot_state.metadata.index);
+    try t.expectEqual(2, try store.storage().firstIndex());
+    try t.expectEqual(0, host.metricsSnapshot().snapshot_compaction_failures);
+}
+
 test "multi raft asynchronous snapshot publication retries startup, fences compaction and keeps durable reads live" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();

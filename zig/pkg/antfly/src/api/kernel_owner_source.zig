@@ -174,7 +174,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
     const Source = ProvisionedKernelOwnerSource;
     const Native = @import("antfly_local_sources").storage_statement_read_fence;
     const Proof = read_gate.ReadSafetyBarrier.FrozenProof;
-    const Mode = enum { completed, behind, remount, busy, busy_remount, catalog_moved };
+    const Mode = enum { completed, behind, remount, busy, busy_remount, catalog_moved, cancel_before_dispatch, cancel_at_handoff };
     const Probe = struct {
         const initial = Proof{ .incarnation = 3, .term = 4, .local_mount = 2, .applied_index = 81 };
         route: metadata_api.CatalogRouteFence,
@@ -185,6 +185,8 @@ test "retained read client search cohort keeps one pin when its completed prefix
         releases: usize = 0,
         fences_closed: usize = 0,
         route_checks: usize = 0,
+        stop: std.atomic.Value(bool) = .init(false),
+        dispatched: usize = 0,
 
         fn get(raw: *anyopaque) *@This() {
             return @ptrCast(@alignCast(raw));
@@ -223,7 +225,14 @@ test "retained read client search cohort keeps one pin when its completed prefix
             self.checks += 1;
             if (self.checks == 2 and (self.mode == .busy or self.mode == .busy_remount)) return error.PublishedPrefixBusy;
             if (self.checks == 3 and self.mode == .busy_remount) return error.SqlRelationOwnerChanged;
+            if ((self.checks == 2 and self.mode == .cancel_before_dispatch) or
+                (self.checks == 3 and self.mode == .cancel_at_handoff))
+                self.stop.store(true, .release);
             return self.latest;
+        }
+        fn background(raw: *anyopaque, a: std.mem.Allocator, _: ?[]const u8) ![]u8 {
+            get(raw).dispatched += 1;
+            return a.dupe(u8, "counts");
         }
         fn capture(raw: *anyopaque, _: std.mem.Allocator, input: Native.RankedInput) !Native.RankedRead {
             try std.testing.expect(input.insufficient_prefix == null);
@@ -234,7 +243,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             const T = Native.timeline.Time;
             return .{
                 .ptr = raw,
-                .vtable = &.{ .validate = validate, .field = undefined, .stats = undefined, .search = undefined, .temporal = undefined, .release = release },
+                .vtable = &.{ .validate = validate, .field = undefined, .stats = undefined, .background = background, .search = undefined, .temporal = undefined, .release = release },
                 .read_revision = 6,
                 .target_revision = 6,
                 .schema_version = null,
@@ -264,7 +273,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
         .statement_timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3),
         .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
     };
-    for ([_]Mode{ .completed, .behind, .remount, .busy, .busy_remount, .catalog_moved }) |mode| {
+    for ([_]Mode{ .completed, .behind, .remount, .busy, .busy_remount, .catalog_moved, .cancel_before_dispatch, .cancel_at_handoff }) |mode| {
         var probe = Probe{ .route = route, .mode = mode };
         var missed: u64 = 0;
         var source = Source.init(a, "unused", .{
@@ -289,7 +298,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             defer arena.deinit();
             const held = try arena.allocator().create(Source.RetainedStatementFence);
             var lease = Source.Lease{ .source = &source, .entry = &entry };
-            const name = try lease.shareStatement(try arena.allocator().dupe(u8, "docs"));
+            const name = try lease.shareStatement(try arena.allocator().dupe(u8, "docs"), null);
             held.* = .{
                 .alloc = arena.allocator(),
                 .source = &source,
@@ -303,7 +312,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             };
             defer Source.RetainedStatementFence.release(held);
             try held.validateCapture();
-            const input: Native.RankedInput = .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{}, .insufficient_prefix = &missed };
+            const input: Native.RankedInput = .{ .table = "docs", .table_id = 7, .schema_version = null, .request = .{ .cancellation = .fromAtomic(&probe.stop) }, .insufficient_prefix = &missed };
             if (mode == .completed) {
                 // Two pins, one registry user. The sibling releases before
                 // the gate and the surviving reader outlives its arena.
@@ -323,15 +332,24 @@ test "retained read client search cohort keeps one pin when its completed prefix
             defer reader.deinit();
             try std.testing.expectEqual(1, entry.active_users);
             try std.testing.expectEqual(82, reader.visibility_window.?.applied_position);
-            const validated = reader.validateAdmission(platform_time.monotonicNs() +| std.time.ns_per_s, false);
-            switch (mode) {
-                .catalog_moved => try std.testing.expectError(error.CatalogGenerationChanged, validated),
-                .busy_remount => try std.testing.expectError(error.SqlRelationOwnerChanged, validated),
-                else => try validated,
+            if (mode == .cancel_before_dispatch or mode == .cancel_at_handoff) {
+                // The final prefix observation succeeds and cancels the
+                // participant. No counts may cross that boundary.
+                try std.testing.expectError(error.Canceled, reader.backgroundCounts(a, null));
+                try std.testing.expectEqual(@as(usize, @intFromBool(mode == .cancel_at_handoff)), probe.dispatched);
+                try std.testing.expectEqual(1 + probe.dispatched, probe.route_checks);
+                try std.testing.expectEqual(2 + probe.dispatched, probe.checks);
+            } else {
+                const validated = reader.validateAdmission(platform_time.monotonicNs() +| std.time.ns_per_s, false);
+                switch (mode) {
+                    .catalog_moved => try std.testing.expectError(error.CatalogGenerationChanged, validated),
+                    .busy_remount => try std.testing.expectError(error.SqlRelationOwnerChanged, validated),
+                    else => try validated,
+                }
+                const busy = mode == .busy or mode == .busy_remount;
+                try std.testing.expectEqual(@as(usize, if (busy) 2 else 1), probe.route_checks);
+                try std.testing.expectEqual(@as(usize, if (busy or mode == .completed) 3 else if (mode == .catalog_moved) 1 else 2), probe.checks);
             }
-            const busy = mode == .busy or mode == .busy_remount;
-            try std.testing.expectEqual(@as(usize, if (busy) 2 else 1), probe.route_checks);
-            try std.testing.expectEqual(@as(usize, if (busy or mode == .completed) 3 else if (mode == .catalog_moved) 1 else 2), probe.checks);
         } else {
             try std.testing.expectError(if (mode == .behind) error.ReadUnavailable else error.NotLeader, result);
             try std.testing.expectEqual(1, probe.checks);
@@ -416,7 +434,7 @@ test "retained read client search cohort drains a statement owner after the last
         .schema_json = "{\"version\":0}",
     });
     defer lease.deinit();
-    const name = try lease.shareStatement("docs");
+    const name = try lease.shareStatement("docs", null);
     try std.testing.expect(name.ptr == lease.entry.table_name.ptr);
     var left = lease.cloneRead();
     defer left.deinit();
@@ -552,7 +570,7 @@ test "retained read client search cohort drains a statement owner after the last
             defer arena.deinit();
             const held = try arena.allocator().create(Source.RetainedStatementFence);
             var lease = Source.Lease{ .source = &source, .entry = &entry };
-            const name = try lease.shareStatement("docs");
+            const name = try lease.shareStatement("docs", null);
             held.* = .{
                 .alloc = arena.allocator(),
                 .source = &source,
@@ -599,6 +617,202 @@ test "retained read client search cohort drains a statement owner after the last
     try std.testing.expectEqual(2, probe.captures);
     try std.testing.expectEqual(probe.captures, probe.releases);
     try std.testing.expectEqual(0, entry.active_users);
+}
+
+test "retained read client search cohort drains a statement owner after standby graph ranked and cursor handoffs" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Native = @import("antfly_local_sources").storage_statement_read_fence;
+    const View = table_read_source.RelationalReadView;
+    const Primary = @import("../replication/hot_standby/primary.zig").Primary;
+    const Mode = enum { promote_during_graph, replace_during_page, cancel_during_page, replace_during_field, replace_during_validate };
+    const Probe = struct {
+        mode: Mode,
+        state: @import("../storage/hot_standby/public_gate_state.zig").State = .{},
+        primary: *Primary,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        pages: View.Controlled = undefined,
+        page_releases: usize = 0,
+        closes: usize = 0,
+        entry: *Source.Entry,
+
+        const route: metadata_api.CatalogRouteFence = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = @splat('a'),
+            .catalog_revision = 10,
+            .table_id = 7,
+            .topology_epoch = 7,
+            .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+        };
+        fn get(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn resolve(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
+            const groups = try a.alloc(table_catalog.CatalogGroupRoute, 1);
+            groups[0] = route.route;
+            return .{ .found = .{
+                .metadata_group_id = route.metadata_group_id,
+                .metadata_incarnation = route.metadata_incarnation,
+                .catalog_revision = route.catalog_revision,
+                .table_id = route.table_id,
+                .topology_epoch = route.topology_epoch,
+                .groups = groups,
+            } };
+        }
+        fn validate(_: *anyopaque) !void {}
+        fn capture(raw: *anyopaque, _: std.mem.Allocator, _: Native.GraphInput) !Native.GraphRead {
+            return .{ .ptr = raw, .vtable = &.{ .invoke = invoke, .open_sql = open, .release = close } };
+        }
+        fn replace(raw: *anyopaque) !void {
+            const self = get(raw);
+            self.state.beginPromotion();
+            self.state.publishPrimary(self.primary, false);
+        }
+        fn field(raw: *anyopaque, _: usize) !?[]const u8 {
+            try replace(raw);
+            return "body";
+        }
+        fn invoke(raw: *anyopaque, a: std.mem.Allocator, _: []const u8) ![]u8 {
+            try replace(raw);
+            return a.dupe(u8, "{}");
+        }
+        fn open(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_types.ScanOptions) !View {
+            return get(raw).pages.bind(raw, &.{ .next = next, .close = close }, null, null);
+        }
+        fn next(raw: *anyopaque, a: std.mem.Allocator, _: u32, request: *const View.RequestContext) !View.Page {
+            const self = get(raw);
+            switch (self.mode) {
+                .promote_during_graph, .replace_during_field, .replace_during_validate => return error.UnexpectedDelivery,
+                .replace_during_page => try replace(raw),
+                .cancel_during_page => {
+                    self.cancelled.store(true, .release);
+                    try std.testing.expectError(error.Canceled, request.ensureActive());
+                },
+            }
+            return .{ .arena = .init(a), .rows = &.{}, .after = null, .owner_release = .{ .context = raw, .release = releasePage } };
+        }
+        fn releasePage(raw: *anyopaque) callconv(.c) void {
+            get(raw).page_releases += 1;
+        }
+        fn close(raw: *anyopaque) void {
+            const self = get(raw);
+            std.debug.assert(self.entry.active_users == 1);
+            self.closes += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    for (std.enums.values(Mode)) |mode| {
+        var entry: Source.Entry = .{
+            .group_id = 21,
+            .table_name = @constCast("docs"),
+            .generation = 7,
+            .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 },
+            .schema_json = &.{},
+            .indexes_json = &.{},
+            .restore_bootstrap_json = &.{},
+            .initial_child_bootstrap_json = &.{},
+            .owner = undefined,
+            .resident = true,
+            .active_users = 1,
+        };
+        var primary: Primary = undefined; // The gate reads only published role state.
+        var probe: Probe = .{ .mode = mode, .entry = &entry, .primary = &primary };
+        var source = Source.init(a, "unused", .{
+            .ptr = &probe,
+            .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .validate_route = Probe.resolve },
+        }, read_gate.alreadyReadSafeBarrier());
+        const gate = HotStandbyReadGate{ .shared = &probe.state };
+        source.standalone_snapshot_owner = true;
+        source.statement_read_gate = gate;
+        if (mode == .promote_during_graph)
+            probe.state.configureStandby(.{ .received_lsn = 7, .applied_lsn = 7, .safe_read_lsn = 7 })
+        else
+            probe.state.publishPrimary(&primary, false);
+        var lease = Source.Lease{ .source = &source, .entry = &entry };
+        const name = try lease.shareStatement("docs", try gate.admitDelivery(.stale));
+        if (mode == .replace_during_field or mode == .replace_during_validate) {
+            const reader = try a.create(Source.RoutedRankedRead);
+            reader.* = .{
+                .alloc = a,
+                .source = &source,
+                .owner = lease.cloneRead(),
+                .native = .{
+                    .ptr = &probe,
+                    .vtable = &.{ .validate = Probe.replace, .field = Probe.field, .stats = undefined, .search = undefined, .temporal = undefined, .release = Probe.close },
+                    .read_revision = 6,
+                    .target_revision = 6,
+                    .schema_version = null,
+                    .identity_generation = 9,
+                    .range_digest = Native.RankedRead.rangeDigest("", ""),
+                },
+                .route = Probe.route,
+                .group = 21,
+                .table = name,
+                .authority = .standalone,
+                .cancellation = null,
+                .deadline_ns = null,
+            };
+            lease.deinit();
+            {
+                defer Source.RoutedRankedRead.close(reader);
+                if (mode == .replace_during_field)
+                    try std.testing.expectError(error.HAReadRequiresPrimary, Source.RoutedRankedRead.field(reader, 0))
+                else
+                    try std.testing.expectError(error.HAReadRequiresPrimary, Source.RoutedRankedRead.validate(reader));
+            }
+            try std.testing.expectEqual(1, probe.closes);
+            try std.testing.expectEqual(0, entry.active_users);
+            continue;
+        }
+        const cursor = open: {
+            const graph = capture: {
+                const fence = try a.create(Source.RetainedStatementFence);
+                fence.* = .{
+                    .alloc = a,
+                    .source = &source,
+                    .owner = lease,
+                    .native = .{ .ptr = &probe, .vtable = &.{ .validate = Probe.validate, .open = undefined, .release = Probe.close, .capture_graph = Probe.capture } },
+                    .route = Probe.route,
+                    .group = 21,
+                    .table = name,
+                };
+                defer Source.RetainedStatementFence.release(fence);
+                if (mode == .promote_during_graph) try std.testing.expectError(error.SqlStatementSnapshotRequired, fence.snapshotAuthority());
+                break :capture try Source.RetainedStatementFence.captureGraph(fence, a, .{
+                    .table = name,
+                    .table_id = 7,
+                    .catalog_json = "{}",
+                    .cut_id = @splat('a'),
+                    .expires_ms = 1,
+                    .ttl_now_ns = 0,
+                });
+            };
+            defer graph.deinit();
+            if (mode == .promote_during_graph) probe.state.publishStandbyProgress(.{ .received_lsn = 9, .applied_lsn = 8, .safe_read_lsn = 8 });
+            try std.testing.expectError(error.DeadlineExceeded, graph.openSql(a, "docs", "", "", .{ .execution_deadline_ns = 1 }));
+            const sql = try graph.openSql(a, "docs", "", "", .{});
+            errdefer sql.deinit();
+            if (mode == .promote_during_graph) {
+                try std.testing.expectError(error.HAReadRequiresPrimary, graph.invoke(a, "{}"));
+                try std.testing.expectError(error.HAReadRequiresPrimary, graph.openSql(a, "docs", "", "", .{}));
+            }
+            break :open sql;
+        };
+        {
+            defer cursor.deinit();
+            try std.testing.expectEqual(2, probe.closes);
+            try std.testing.expectEqual(1, entry.active_users);
+            const request: View.RequestContext = .{ .cancellation = db_types.CancellationToken.fromAtomic(&probe.cancelled) };
+            const expected = if (mode == .cancel_during_page) error.Canceled else error.HAReadRequiresPrimary;
+            try std.testing.expectError(expected, cursor.nextControlled(a, 1, &request));
+            try std.testing.expectEqual(@intFromBool(mode != .promote_during_graph), probe.page_releases);
+            if (mode == .promote_during_graph)
+                try std.testing.expectError(error.HAReadRequiresPrimary, cursor.countRows())
+            else
+                try std.testing.expectError(error.InvalidSqlCursor, cursor.next(a, 1));
+        }
+        try std.testing.expectEqual(3, probe.closes);
+        try std.testing.expectEqual(0, entry.active_users);
+    }
 }
 
 test "owner publication retries after temporary exclusion without another notification" {
@@ -2997,21 +3211,33 @@ pub const ProvisionedKernelOwnerSource = struct {
         const StatementReaders = struct {
             refs: std.atomic.Value(usize) = .init(1),
             table: []const u8,
+            // Promotion can replace the physical owner without a catalog
+            // change. Every child keeps the original role proof, including
+            // stale reads that may follow replay within one generation.
+            delivery: ?HotStandbyReadGate.Delivery,
             // Only snapshots of this exact fence share these counters.
             snapshots_issued: std.atomic.Value(u64) = .init(0),
             snapshots_validated: std.atomic.Value(u64) = .init(0),
         };
 
-        fn shareStatement(self: *Lease, table: []const u8) ![]const u8 {
+        fn shareStatement(self: *Lease, table: []const u8, delivery: ?HotStandbyReadGate.Delivery) ![]const u8 {
             std.debug.assert(self.active and !self.exclusive and !self.apply_only and self.readers == null);
             const a = self.source.alloc;
             const readers = try a.create(StatementReaders);
             errdefer a.destroy(readers);
             // Entries keep their name until all active users release. Keep
             // aliases, if any, separate from the physical name.
-            readers.* = .{ .table = if (std.mem.eql(u8, self.entry.table_name, table)) self.entry.table_name else try a.dupe(u8, table) };
+            readers.* = .{
+                .table = if (std.mem.eql(u8, self.entry.table_name, table)) self.entry.table_name else try a.dupe(u8, table),
+                .delivery = delivery,
+            };
             self.readers = readers;
             return readers.table;
+        }
+
+        fn validateDelivery(self: *const Lease) !void {
+            const readers = self.readers orelse return;
+            if (readers.delivery) |proof| try proof.validate();
         }
 
         fn owner(self: *Lease) *client.Owner {
@@ -15149,25 +15375,72 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     const RetainedRelationalRead = struct {
+        const View = table_read_source.RelationalReadView;
+
         alloc: std.mem.Allocator,
         lease: Lease,
-        view: table_read_source.RelationalReadView,
+        view: View,
+        pages: View.Controlled = undefined,
+
+        fn retain(alloc: std.mem.Allocator, lease: Lease, view: View, comptime kind: enum { scan, graph, frozen }) !View {
+            try lease.validateDelivery();
+            const self = try alloc.create(@This());
+            self.* = .{ .alloc = alloc, .lease = lease, .view = view };
+            return self.pages.bind(self, &.{
+                .count_rows = countRows,
+                .next = next,
+                .close = close,
+                .normalize = if (kind == .scan) normalize else null,
+                .range_proofs = if (kind == .frozen) null else rangeProofs,
+            }, if (kind == .scan) view.text_filter_digest else null, if (kind == .scan) view.required_indexes_digest else null);
+        }
 
         fn countRows(ptr: *anyopaque) !?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.view.countRows();
+            try self.lease.validateDelivery();
+            const count = try self.view.countRows();
+            try self.lease.validateDelivery();
+            return count;
         }
-        fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !table_read_source.RelationalReadView.Page {
+        fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32, request: *const View.RequestContext) !View.Page {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.view.next(alloc, limit);
+            try self.lease.validateDelivery();
+            var page = self.view.nextControlled(alloc, limit, request) catch |err| {
+                // A synchronous foreign owner can advance before noticing
+                // cancellation. Never resume past a discarded page.
+                if (err == error.Canceled or err == error.Cancelled or err == error.DeadlineExceeded) self.pages.discarded = true;
+                return err;
+            };
+            errdefer {
+                self.pages.discarded = true;
+                page.deinit();
+            }
+            try self.lease.validateDelivery();
+            return page;
         }
         fn normalize(ptr: *anyopaque, alloc: std.mem.Allocator, writes: []const db_types.BatchWrite) ![]db_types.BatchWrite {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.view.normalize(alloc, writes);
+            try self.lease.validateDelivery();
+            const result = try self.view.normalize(alloc, writes);
+            errdefer {
+                for (result) |row| {
+                    alloc.free(row.key);
+                    alloc.free(row.value);
+                    for (row.json_null_fields) |field| alloc.free(field);
+                    if (row.json_null_fields.len != 0) alloc.free(row.json_null_fields);
+                }
+                alloc.free(result);
+            }
+            try self.lease.validateDelivery();
+            return result;
         }
         fn rangeProofs(ptr: *anyopaque, alloc: std.mem.Allocator) ![]@import("antfly_local_sources").storage_range_protection.Proof {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.view.rangeProofs(alloc);
+            try self.lease.validateDelivery();
+            const proofs = try self.view.rangeProofs(alloc);
+            errdefer alloc.free(proofs);
+            try self.lease.validateDelivery();
+            return proofs;
         }
         fn close(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -15211,7 +15484,6 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         trace: if (FenceTrace.enabled) ?FenceTrace else void = if (FenceTrace.enabled) null else {},
         frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof = null,
-        primary_statement: ?HotStandbyReadGate.PrimaryStatement = null,
         published: bool = false,
         graph_capture: ?*GraphCaptureState = null,
         graph_capture_mutex: std.atomic.Mutex = .unlocked,
@@ -15271,11 +15543,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (!self.published) return self.validateLocal();
             try self.route.admission_cancellation.check();
             try self.native.validate();
+            try self.owner.validateDelivery();
         }
         fn validateLocal(self: *@This()) !void {
             try self.native.validate();
             try self.source.validateAdmittedRoutedRead(self.alloc, self.route, self.group, self.table);
-            if (self.primary_statement) |proof| try proof.validate();
+            try self.owner.validateDelivery();
         }
         fn release(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -15298,9 +15571,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const view = try self.native.open(alloc, from, to, opts);
             errdefer view.deinit();
             try validateLocal(self);
-            const retained = try alloc.create(RetainedRelationalRead);
-            retained.* = .{ .alloc = alloc, .lease = owner, .view = view };
-            return .{ .text_filter_digest = view.text_filter_digest, .required_indexes_digest = view.required_indexes_digest, .ptr = retained, .vtable = &.{ .count_rows = RetainedRelationalRead.countRows, .next = RetainedRelationalRead.next, .close = RetainedRelationalRead.close, .normalize = RetainedRelationalRead.normalize, .range_proofs = RetainedRelationalRead.rangeProofs } };
+            return RetainedRelationalRead.retain(alloc, owner, view, .scan);
         }
 
         fn captureGraph(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphInput) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
@@ -15332,7 +15603,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .pending_validation = .init(input.defer_validation), .frozen_proof = self.frozen_proof, .capture_state = state };
             if (!input.defer_validation) try validate(self);
-            return .{ .ptr = retained, .vtable = &.{ .invoke = RoutedGraphRead.invoke, .invoke_typed = RoutedGraphRead.invokeTyped, .release = RoutedGraphRead.close, .open_sql = RoutedGraphRead.openSql } };
+            return .{ .ptr = retained, .vtable = &.{
+                .invoke = RoutedGraphRead.invoke,
+                .invoke_typed = RoutedGraphRead.invokeTyped,
+                .invoke_with_cancellation = RoutedGraphRead.invokeWithCancellation,
+                .invoke_typed_with_cancellation = RoutedGraphRead.invokeTypedWithCancellation,
+                .release = RoutedGraphRead.close,
+                .open_sql = RoutedGraphRead.openSql,
+            } };
         }
 
         fn captureRanked(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.RankedInput) !RoutedRankedRead.Read {
@@ -15376,9 +15654,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.published) return error.SqlStatementSnapshotRequired;
             if (self.frozen_proof) |proof| return .{ .certified = proof };
             if (self.source.standalone_snapshot_owner and self.route.route.execution != .native_local) {
-                if (self.source.statement_read_gate != null and self.primary_statement == null)
-                    return error.SqlStatementSnapshotRequired;
-                return .{ .standalone = self.primary_statement };
+                if (self.source.statement_read_gate != null) {
+                    const readers = self.owner.readers orelse return error.SqlStatementSnapshotRequired;
+                    const delivery = readers.delivery orelse return error.SqlStatementSnapshotRequired;
+                    if (delivery != .primary) return error.SqlStatementSnapshotRequired;
+                }
+                return .standalone;
             }
             return error.SqlStatementSnapshotRequired;
         }
@@ -15432,14 +15713,32 @@ pub const ProvisionedKernelOwnerSource = struct {
         capture_state: ?*GraphCaptureState = null,
         frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof = null,
         fn invoke(ptr: *anyopaque, alloc: std.mem.Allocator, body: []const u8) ![]u8 {
-            return invokeChecked(false, ptr, alloc, alloc, body);
+            return invokeWithCancellation(ptr, alloc, body, .none);
+        }
+        fn invokeWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, body: []const u8, cancellation: db_types.CancellationToken) ![]u8 {
+            return invokeChecked(false, ptr, alloc, alloc, body, cancellation);
         }
         fn invokeTyped(ptr: *anyopaque, alloc: std.mem.Allocator, scratch: std.mem.Allocator, request: @import("cypher").rpc.Request) !@import("cypher").rpc.Reply {
-            return invokeChecked(true, ptr, alloc, scratch, request);
+            return invokeTypedWithCancellation(ptr, alloc, scratch, request, .none);
+        }
+        fn invokeTypedWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, scratch: std.mem.Allocator, request: @import("cypher").rpc.Request, cancellation: db_types.CancellationToken) !@import("cypher").rpc.Reply {
+            return invokeChecked(true, ptr, alloc, scratch, request, cancellation);
+        }
+        fn validateRoute(self: *@This(), alloc: std.mem.Allocator, request: request_operation.RequestContext) !void {
+            try request.ensureActive();
+            try self.owner.validateDelivery();
+            var route = self.route;
+            route.admission_cancellation = request.cancellation;
+            route.admission_deadline_ns = request.deadline_ns;
+            route.admission_deadline_io = request.deadline_io;
+            try self.source.validateRoutedRead(alloc, route, self.group, self.table);
+            try self.owner.validateDelivery();
+            try request.ensureActive();
         }
         /// Both transports share the cohort finalization and route checks.
-        fn invokeChecked(comptime typed: bool, ptr: *anyopaque, alloc: std.mem.Allocator, scratch: std.mem.Allocator, input: if (typed) @import("cypher").rpc.Request else []const u8) anyerror!(if (typed) @import("cypher").rpc.Reply else []u8) {
+        fn invokeChecked(comptime typed: bool, ptr: *anyopaque, alloc: std.mem.Allocator, scratch: std.mem.Allocator, input: if (typed) @import("cypher").rpc.Request else []const u8, cancellation: db_types.CancellationToken) anyerror!(if (typed) @import("cypher").rpc.Reply else []u8) {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try cancellation.check();
             const state = if (self.pending_validation.load(.acquire)) self.capture_state orelse return error.CypherSnapshotNotReady else null;
             if (state) |capture| {
                 if (!capture.mutex.tryLock()) return error.ReadUnavailable;
@@ -15469,13 +15768,17 @@ pub const ProvisionedKernelOwnerSource = struct {
                     finalizing = true;
                 }
             }
-            if (!finalizing) try self.source.validateRoutedRead(alloc, self.route, self.group, self.table);
-            const result = if (typed) try self.native.invokeTypedWithScratch(alloc, scratch, input) else try self.native.invoke(alloc, input);
+            if (!finalizing) try self.validateRoute(alloc, .{ .cancellation = cancellation });
+            const result = if (typed)
+                try self.native.invokeTypedWithCancellation(alloc, scratch, input, cancellation)
+            else
+                try self.native.invokeWithCancellation(alloc, input, cancellation);
             errdefer if (!typed) alloc.free(result);
             if (finalizing) {
                 try RetainedStatementFence.validateLocal(state.?.fence.?);
                 try state.?.cancellation.check();
-            } else try self.source.validateRoutedRead(alloc, self.route, self.group, self.table);
+            } else try self.validateRoute(alloc, .{ .cancellation = cancellation });
+            try cancellation.check();
             self.pending_validation.store(false, .release);
             return result;
         }
@@ -15483,15 +15786,14 @@ pub const ProvisionedKernelOwnerSource = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.pending_validation.load(.acquire)) return error.CypherSnapshotNotReady;
             if (!std.mem.eql(u8, table, self.table)) return error.Forbidden;
-            try self.source.validateRoutedRead(alloc, self.route, self.group, self.table);
+            const request: request_operation.RequestContext = .{ .cancellation = opts.cancellation orelse .none, .deadline_ns = opts.execution_deadline_ns };
+            try self.validateRoute(alloc, request);
             var owner = self.owner.cloneRead();
             errdefer owner.deinit();
             const view = try self.native.openSql(alloc, table, from, to, opts);
             errdefer view.deinit();
-            try self.source.validateRoutedRead(alloc, self.route, self.group, self.table);
-            const retained = try alloc.create(RetainedRelationalRead);
-            retained.* = .{ .alloc = alloc, .lease = owner, .view = view };
-            return .{ .ptr = retained, .vtable = &.{ .count_rows = RetainedRelationalRead.countRows, .next = RetainedRelationalRead.next, .close = RetainedRelationalRead.close, .range_proofs = RetainedRelationalRead.rangeProofs } };
+            try self.validateRoute(alloc, request);
+            return RetainedRelationalRead.retain(alloc, owner, view, .graph);
         }
         fn close(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -15518,6 +15820,12 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         fn check(self: *@This()) !void {
             try RoutedStatementSnapshot.checkAuthority(self, .{ .execution_deadline_ns = self.deadline_ns, .cancellation = self.cancellation });
+        }
+        // Field lookup and validation return borrowed evidence. Check local
+        // controls again after dispatch without another quorum observation.
+        fn checkDelivery(self: *@This(), admission_deadline: ?u64) !void {
+            const until = if (admission_deadline) |limit| @min(limit, self.deadline_ns orelse limit) else self.deadline_ns;
+            try RoutedStatementSnapshot.finishAuthority(self, self.cancellation orelse .none, until);
         }
         fn retainedPlacement(raw: *anyopaque) !?Read.Placement {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -15552,11 +15860,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer timer.end(.reader_validation_ns);
             try self.native.validate();
             if (unchanged) try self.native.checkPrimaryInterval();
+            try self.checkDelivery(deadline);
         }
         fn validate(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try self.check();
             try self.native.validate();
+            try self.checkDelivery(null);
         }
         fn authorize(raw: *anyopaque, a: std.mem.Allocator, keys: []const []const u8) ![]bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -15575,7 +15885,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn field(raw: *anyopaque, i: usize) !?[]const u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try self.check();
-            return self.native.componentField(i);
+            const name = try self.native.componentField(i);
+            try self.checkDelivery(null);
+            return name;
         }
         fn stats(raw: *anyopaque, a: std.mem.Allocator, i: usize) !Read.Stats {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -15643,7 +15955,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         validation_ticket: u64 = 0,
 
         const Authority = union(enum) {
-            standalone: ?HotStandbyReadGate.PrimaryStatement,
+            standalone,
             published: read_gate.ReadSafetyBarrier.FrozenProof,
             certified: read_gate.ReadSafetyBarrier.FrozenProof,
         };
@@ -15658,36 +15970,45 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn checkAuthority(self: anytype, request: db_types.ScanOptions) !void {
             return checkPosition(self, self.alloc, request, .prefix);
         }
+        // Recheck the local controls after the last authority callback. Its
+        // success only establishes the route and prefix at that observation.
+        fn finishAuthority(self: anytype, token: db_types.CancellationToken, until: ?u64) !void {
+            try token.check();
+            if (until) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+            try self.owner.validateDelivery();
+        }
+
         fn checkPosition(self: anytype, scratch: std.mem.Allocator, request: db_types.ScanOptions, comptime position: read_gate.ReadSafetyBarrier.Position) !void {
             if (position == .unchanged and self.route.route.execution != .replicated) return error.SqlStatementSnapshotRequired;
-            if (self.cancellation) |token| try token.check();
+            const pair: table_catalog.AdmissionCancellation = .{ .request = request.cancellation orelse .none, .admission = self.cancellation orelse .none };
+            const token = pair.token();
+            try token.check();
+            const until = @min(self.deadline_ns orelse std.math.maxInt(u64), request.execution_deadline_ns orelse std.math.maxInt(u64));
             const now = platform_time.monotonicNs();
-            if (self.deadline_ns) |deadline| if (now >= deadline) return error.DeadlineExceeded;
-            if (request.cancellation) |token| try token.check();
-            const deadline = @min(request.execution_deadline_ns orelse std.math.maxInt(u64), now +| 5 * std.time.ns_per_s);
+            if (now >= until) return error.DeadlineExceeded;
+            const deadline = @min(until, now +| 5 * std.time.ns_per_s);
+            // The combined token borrows this stack frame. Only the local
+            // route and synchronous barrier calls may refer to it.
             var route = self.route;
             route.admission_deadline_ns = deadline;
-            route.admission_cancellation = request.cancellation orelse .none;
+            route.admission_deadline_io = null;
+            route.admission_cancellation = token;
             // The owner lease pins the immutable local root. Recheck the
             // catalog fence before each use so replacement invalidates it.
             const proof = switch (self.authority) {
-                .standalone => |primary| {
+                .standalone => {
                     try self.source.validateRoutedRead(scratch, route, self.group, self.table);
-                    if (primary) |live| try live.validate();
-                    return;
+                    return finishAuthority(self, token, until);
                 },
                 .published => |prior| {
                     if (position != .prefix) return error.SqlStatementSnapshotRequired;
                     const barrier = self.source.read_safety_barrier;
                     const observe = barrier.vtable.published_prefix orelse return error.ReadUnavailable;
-                    const until = @min(deadline, self.deadline_ns orelse deadline);
-                    route.admission_deadline_ns = until;
-                    var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = until }));
+                    var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
                     // The immutable reader has already been acquired. A busy
                     // local progress lock is not evidence of an owner change.
                     while (true) {
-                        if (self.cancellation) |token| try token.check();
-                        if (request.cancellation) |token| try token.check();
+                        try token.check();
                         try budget.checkpoint();
                         const Timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer;
                         var phase = Timer.begin();
@@ -15701,7 +16022,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                             try budget.sleepNs(std.time.ns_per_ms);
                             continue;
                         };
-                        return;
+                        return finishAuthority(self, token, until);
                     }
                 },
                 .certified => |proof| proof,
@@ -15710,13 +16031,13 @@ pub const ProvisionedKernelOwnerSource = struct {
                 try self.source.validateRoutedRead(scratch, route, self.group, self.table);
                 try self.source.validateNativeRoute(route);
                 try proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
-                return;
+                return finishAuthority(self, token, until);
             }
             var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
             while (true) {
-                if (request.cancellation) |token| try token.check();
+                try token.check();
                 budget.checkpoint() catch {
-                    if (request.execution_deadline_ns) |requested| if (platform_time.monotonicNs() >= requested) return error.DeadlineExceeded;
+                    if (platform_time.monotonicNs() >= until) return error.DeadlineExceeded;
                     return error.ReadUnavailable;
                 };
                 // Reject invalidated intervals before spending a quorum turn.
@@ -15739,15 +16060,15 @@ pub const ProvisionedKernelOwnerSource = struct {
                 else
                     null;
                 const checked = if (retained_statement) |validate|
-                    validate(barrier.ptr, self.group, proof, deadline, request.cancellation orelse .none)
+                    validate(barrier.ptr, self.group, proof, deadline, token)
                 else
-                    barrier.validateRetainedPosition(self.group, proof, deadline, request.cancellation orelse .none, position);
+                    barrier.validateRetainedPosition(self.group, proof, deadline, token, position);
                 checked catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                return;
+                return finishAuthority(self, token, until);
             }
         }
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, input: table_read_source.RelationalStatementScan) !table_read_source.RelationalReadView {
@@ -15762,9 +16083,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const view = try self.native.open(alloc, input.from, input.to, opts);
             errdefer view.deinit();
             try self.check(input.opts);
-            const retained = try alloc.create(RetainedRelationalRead);
-            retained.* = .{ .alloc = alloc, .lease = lease, .view = view };
-            return .{ .text_filter_digest = view.text_filter_digest, .required_indexes_digest = view.required_indexes_digest, .ptr = retained, .vtable = &.{ .count_rows = RetainedRelationalRead.countRows, .next = RetainedRelationalRead.next, .close = RetainedRelationalRead.close, .normalize = RetainedRelationalRead.normalize, .range_proofs = RetainedRelationalRead.rangeProofs } };
+            return RetainedRelationalRead.retain(alloc, lease, view, .scan);
         }
         fn graphPage(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Request) !@import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Page {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -15804,9 +16123,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn openStatementSnapshotRouted(ptr: *anyopaque, alloc: std.mem.Allocator, route: metadata_api.CatalogRouteFence, group: u64, table: []const u8, consistency: read_gate.ReadConsistency, cancellation: ?@import("antfly_cancellation").CancellationToken, deadline_ns: ?u64) !table_read_source.RelationalStatementSnapshot {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         var scoped = route;
-        if (cancellation) |token| scoped.admission_cancellation = token;
-        if (deadline_ns) |deadline| scoped.admission_deadline_ns = if (scoped.admission_deadline_ns) |prior| @min(prior, deadline) else deadline;
-        const opts: db_types.ScanOptions = .{ .cancellation = cancellation, .execution_deadline_ns = scoped.admission_deadline_ns };
+        const pair: table_catalog.AdmissionCancellation = .{ .request = cancellation orelse .none, .admission = route.admission_cancellation };
+        scoped.admission_cancellation = pair.token();
+        scoped.admission_deadline_ns = table_catalog.RoutingBudget.init(null).deadlineFrom(.{ .deadline_ns = route.admission_deadline_ns, .io = route.admission_deadline_io });
+        scoped.admission_deadline_io = null;
+        if (deadline_ns) |deadline| scoped.admission_deadline_ns = @min(scoped.admission_deadline_ns orelse deadline, deadline);
+        const opts: db_types.ScanOptions = .{ .cancellation = scoped.admission_cancellation, .execution_deadline_ns = scoped.admission_deadline_ns };
         const fence = (try tryStatementReadFenceRouted(ptr, alloc, scoped, group, table, opts, consistency)) orelse return error.Backpressured;
         defer fence.deinit();
         const held: *RetainedStatementFence = @ptrCast(@alignCast(fence.ptr));
@@ -15818,6 +16140,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         errdefer owner.deinit();
         const name = try alloc.dupe(u8, table);
         errdefer alloc.free(name);
+        // The route admission belongs to the short capture. Keep the
+        // participant's own controls for the lifetime of its snapshot.
+        try scoped.admission_cancellation.check();
+        scoped.admission_cancellation = .none;
         const snapshot = try alloc.create(RoutedStatementSnapshot);
         snapshot.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = scoped, .group = group, .table = name, .cancellation = cancellation, .deadline_ns = scoped.admission_deadline_ns, .authority = authority };
         return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.open, .open_guarded = RoutedStatementSnapshot.openGuarded, .close = RoutedStatementSnapshot.close } };
@@ -15961,7 +16287,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
         // Bind the generation before acquiring the owner. Promotion can
         // replace an active root without changing its catalog route.
-        const primary = if (self.statement_read_gate) |gate| try gate.admitStatement(consistency) else null;
+        const delivery = if (self.statement_read_gate) |gate| try gate.admitDelivery(consistency) else null;
         try self.validateRoutedRead(alloc, route, group, table);
         if (trace) |*t| t.enter(.prepare);
         if (route.route.execution == .native_local) try self.validateNativeRoute(route) else try self.prepareRetainedScanRead(group, "", "", opts, consistency);
@@ -16052,7 +16378,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (trace) |*t| t.enter(.retain);
         const retained = try alloc.create(RetainedStatementFence);
         errdefer alloc.destroy(retained);
-        const name = try owner.shareStatement(table);
+        const name = try owner.shareStatement(table, delivery);
         retained.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = route, .group = group, .table = name };
         if (trace) |*t| t.enter(.proof);
         if (route.route.execution == .native_local) {
@@ -16060,7 +16386,6 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (!descriptor.eql(route.route.execution.native_local)) return error.SqlRelationOwnerChanged;
             retained.frozen_proof = try read_gate.ReadSafetyBarrier.FrozenProof.fromNative(descriptor, try self.nativeExecutionInstance(), try native.nativeSequence());
         } else retained.frozen_proof = proof;
-        retained.primary_statement = primary;
         retained.published = opts.published_statement;
         if (trace) |*t| t.enter(.validate);
         try retained.validateCapture();
@@ -16106,10 +16431,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn openRelationalOwnerView(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, table: []const u8, from: []const u8, to: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency, frozen: ?FrozenBinding) !table_read_source.RelationalReadView {
+        const delivery = if (self.statement_read_gate) |gate| try gate.admitDelivery(consistency) else null;
         try self.validateRoutedRead(alloc, fence, group, table);
         if (fence.route.execution == .replicated) try self.prepareRetainedScanRead(group, from, to, opts, consistency);
         var lease = try self.acquireWithControls(group, table, ReadControls.from(opts).withRoute(fence));
         errdefer lease.deinit();
+        if (delivery != null) _ = try lease.shareStatement(table, delivery);
         if (fence.route.execution == .native_local) {
             const descriptor = lease.entry.sql_persistence orelse return error.SqlRelationOwnerChanged;
             if (!descriptor.eql(fence.route.execution.native_local)) return error.SqlRelationOwnerChanged;
@@ -16121,11 +16448,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Close the admission race before publishing the retained snapshot.
         // The physical owner lease then fences retirement for its lifetime.
         try self.validateRoutedRead(alloc, fence, group, table);
-        const retained = try alloc.create(RetainedRelationalRead);
-        retained.* = .{ .alloc = alloc, .lease = lease, .view = view };
         if (frozen != null)
-            return .{ .ptr = retained, .vtable = &.{ .count_rows = RetainedRelationalRead.countRows, .next = RetainedRelationalRead.next, .close = RetainedRelationalRead.close } };
-        return .{ .text_filter_digest = view.text_filter_digest, .required_indexes_digest = view.required_indexes_digest, .ptr = retained, .vtable = &.{ .count_rows = RetainedRelationalRead.countRows, .next = RetainedRelationalRead.next, .close = RetainedRelationalRead.close, .normalize = RetainedRelationalRead.normalize, .range_proofs = RetainedRelationalRead.rangeProofs } };
+            return RetainedRelationalRead.retain(alloc, lease, view, .frozen);
+        return RetainedRelationalRead.retain(alloc, lease, view, .scan);
     }
 
     fn scanGroupLocalRoutedStream(
@@ -22687,6 +23012,130 @@ test "publication cancellation and timeout release admission without invalidatin
     }
 }
 
+test "owner descriptor admission blocks same-root publication until encrypted cursors close" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Source = ProvisionedKernelOwnerSource;
+    const native = @import("../storage/relational_read_provider.zig");
+    const lifecycle = @import("antfly_local_sources").storage_db_generation_lifecycle;
+    const Route = struct {
+        const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{\"version\":0}", .indexes_json = "{}" }};
+        const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 1, .range_id = 1, .doc_identity_shard_id = 1, .start_key = "" }};
+        fn capture(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return .{ .metadata_group_id = 11, .catalog_revision = 42, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+        }
+        fn routing(ptr: *anyopaque, deadline: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return capture(ptr, "docs", deadline);
+        }
+        fn free(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+        fn replicatedLeann(_: *anyopaque, group: u64) !bool {
+            try t.expectEqual(1, group);
+            return true;
+        }
+    };
+    for ([_]@import("../storage/replica_protection.zig").Backend{ .raft, .quepaxa }) |backend| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(t.io, "replica/group-1");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "local.json", .data =
+            \\{"active":"local","keys":[{"id":"local","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+        });
+        const keyring = try tmp.dir.realPathFileAlloc(t.io, "local.json", a);
+        defer a.free(keyring);
+        const root = try tmp.dir.realPathFileAlloc(t.io, "replica", a);
+        defer a.free(root);
+        const path = try metadata_domain.groupDbPathFromReplicaRoot(a, root, 1);
+        defer a.free(path);
+        var vtable = table_catalog.emptyCatalogSource().vtable.*;
+        vtable.routing_snapshot = Route.routing;
+        vtable.linearizable_routing_snapshot = Route.routing;
+        vtable.table_routing_snapshot = Route.capture;
+        vtable.linearizable_table_routing_snapshot = Route.capture;
+        vtable.free_routing_snapshot = Route.free;
+        const catalog = table_catalog.CatalogSource{ .ptr = &tmp, .vtable = &vtable };
+        var source = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
+        defer source.deinit();
+        const context = try source.storageContextHandle();
+        switch (backend) {
+            .raft => {
+                source.raft_directory_keys = true;
+                try client.Context.configureRaftTableDirectoryKeys(context, root, keyring);
+            },
+            .quepaxa => {
+                source.replicated_leann_group = .{ .ptr = &tmp, .enabled = Route.replicatedLeann };
+                try client.Context.configureTableDirectoryKeys(context, root, keyring);
+            },
+        }
+        var descriptor = try source.loadDescriptor(a, 1, "docs");
+        defer descriptor.deinit(a);
+        try t.expectEqualStrings(path, descriptor.path);
+        var writer = try source.acquireDescriptor(1, "docs", path, descriptor.view());
+        defer writer.deinit();
+        var first = try writer.owner().batchJson("docs", "{\"inserts\":{\"a\":{\"body\":\"before\"}},\"sync_level\":\"write\"}");
+        first.deinit();
+        const provider = try native.acquire(writer.owner().handle);
+        const initial = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(0, initial.retained_snapshots);
+        const routed = try table_catalog.routedGroupIdSnapshotUntil(a, catalog, "docs", 1, null);
+        const cursor = (try Source.openRelationalReadRouted(&source, a, routed.fence().?, 1, "docs", "", "", .{
+            .relational_query = .{ .fields = &.{"_id"}, .schema_version = 0 },
+            .sql_document_preimage = true,
+            .limit = 1,
+        }, .read_index)) orelse return error.MissingRetainedCursor;
+        var held = true;
+        defer if (held) cursor.deinit();
+        var second = try writer.owner().batchJson("docs", "{\"inserts\":{\"a\":{\"body\":\"after\"}},\"sync_level\":\"write\"}");
+        second.deinit();
+        // The routed cursor alone must keep the owner and physical cut alive.
+        writer.deinit();
+        for ([_]bool{ false, true }) |cancel| {
+            var signal = std.atomic.Value(bool).init(false);
+            var wait = PublicationWaitTest{ .cancel = if (cancel) &signal else null };
+            var clock: std.Io.VTable = undefined;
+            try t.expectError(if (cancel) error.Canceled else error.StorageBusy, source.snapshotSource().beginPublication(.{
+                .io = wait.io(&clock),
+                .group_id = 1,
+                .table_name = "docs",
+                .cancellation = .fromAtomic(&signal),
+                .drain_timeout_ns = std.time.ns_per_ms,
+            }));
+            try t.expectEqual(1, wait.sleeps);
+            try t.expectEqual(0, source.publications.items.len);
+            try t.expectEqual(1, source.ownerCountForTest());
+            try t.expectEqual(1, source.entries.items[0].active_users);
+            const pinned = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+            try t.expectEqual(initial.store_id, pinned.store_id);
+            try t.expectEqual(1, pinned.retained_snapshots);
+            try t.expectError(error.GenerationTransitionActive, lifecycle.beginProcessExclusiveWithIo(path, t.io));
+        }
+        {
+            var page = try cursor.next(a, 1);
+            defer page.deinit();
+            try t.expectEqual(1, page.rows.len);
+            try t.expectEqualStrings("before", page.rows[0].document.?.object.get("body").?.string);
+        }
+        cursor.deinit();
+        held = false;
+        {
+            var publication = try source.snapshotSource().beginPublication(.{ .io = t.io, .group_id = 1, .table_name = "docs", .drain_timeout_ns = 0 });
+            defer publication.deinit();
+            try t.expectEqual(0, source.ownerCountForTest());
+            var exclusive = try lifecycle.beginProcessExclusiveWithIo(path, t.io);
+            defer exclusive.deinit();
+            try exclusive.validate(path);
+        }
+        var reopened = try source.acquireDescriptor(1, "docs", path, descriptor.view());
+        defer reopened.deinit();
+        const current = try native.acquire(reopened.owner().handle);
+        const latest = (try current.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(initial.store_id, latest.store_id);
+        try t.expectEqual(0, latest.retained_snapshots);
+        var found = try reopened.owner().lookupJson("docs", "{\"key\":\"a\",\"include_all_fields\":true}");
+        defer found.deinit();
+        try t.expect(std.mem.indexOf(u8, found.bytes(), "after") != null);
+    }
+}
+
 test "owner timeline queue preserves retirement and refuses cancelled or malformed notifications" {
     const Recorder = struct {
         count: usize = 0,
@@ -25595,6 +26044,11 @@ test "source owner deferred graph cut rejects paging and failed quorum finalizat
     defer state.release();
     var read: ProvisionedKernelOwnerSource.RoutedGraphRead = .{ .alloc = std.testing.allocator, .source = &source, .owner = undefined, .native = undefined, .route = undefined, .group = 7, .table = undefined, .pending_validation = .init(true), .capture_state = state, .frozen_proof = .{ .incarnation = 1, .term = 1, .applied_index = 1 } };
     const Read = ProvisionedKernelOwnerSource.RoutedGraphRead;
+    const canceled = std.atomic.Value(bool).init(true);
+    const signal = db_types.CancellationToken.fromAtomic(&canceled);
+    try std.testing.expectError(error.Canceled, Read.invokeWithCancellation(&read, std.testing.allocator, "{\"operation\":\"validate\",\"graph_incarnation\":1,\"graph_revision\":1}", signal));
+    try std.testing.expectError(error.Canceled, Read.invokeTypedWithCancellation(&read, std.testing.allocator, std.testing.allocator, .{ .operation = .validate, .graph_incarnation = 1, .graph_revision = 1 }, signal));
+    try std.testing.expect(read.pending_validation.load(.acquire));
     try std.testing.expectError(error.CypherSnapshotNotReady, Read.invoke(&read, std.testing.allocator, "{\"operation\":\"scan\",\"graph_incarnation\":1,\"graph_revision\":1}"));
     try std.testing.expectError(error.CypherSnapshotNotReady, Read.openSql(&read, std.testing.allocator, "docs", "", "", .{}));
     try std.testing.expectEqual(@as(usize, 0), fixture.checks);

@@ -731,6 +731,11 @@ fn bindImpl(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *c
             adapter = .{ .backend = backend, .table = try backend.vtable.resolve(backend.ptr, allocator, name, .read) };
             break :blk adapter.?.iface();
         } else backend;
+        // The executable projection below drops the declarations. Bind
+        // managed aliases once in the relation scope so the retained grant
+        // also covers unused definitions, including on a bare SELECT *.
+        if (adapter) |owner| if (owner.table.managed_read_pending)
+            return bindRelationSelect(allocator, pinned, compiled, explicit_parameter_types);
         var validation = compiled.*;
         const query = &validation.statement.select;
         var projections: std.ArrayList(ast.Projection) = .empty;

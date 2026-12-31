@@ -245,6 +245,30 @@ pub fn deferredMatchFields(a: Allocator, request: db.SearchRequest, entry: db.Na
 const projectedProducer = local.storage_db_query_projection.projectedProducer;
 pub const requireProjectionAudience = local.storage_db_query_projection.requireProjectionAudience;
 
+pub const GroupedParentProjection = struct {
+    fields: []const []const u8 = &.{},
+    include_all_fields: bool = false,
+};
+
+/// A shard can project the parent before returning a group. Include the
+/// reranker input in that projection without changing the public output.
+/// Null leaves the original mask in place, including on a retained carrier
+/// which plans its own scoring inputs over the entire cover.
+pub fn groupedParentProjection(a: Allocator, request: *const db.SearchRequest) !?GroupedParentProjection {
+    const cfg = request.reranker orelse return null;
+    if (!request.hierarchy_grouped_matches or request.include_all_fields or request.usesRetainedQueryCarrier()) return null;
+    // Templates can use any field. An exclusion mask starts from the full
+    // document and adding a positive selector would change its meaning.
+    if (cfg.template.len != 0) return .{ .include_all_fields = true };
+    var present = false;
+    for (request.fields) |field| {
+        if (std.mem.startsWith(u8, field, "-")) return .{ .include_all_fields = true };
+        if (same(field, cfg.field)) present = true;
+    }
+    if (present) return null;
+    return .{ .fields = try std.mem.concat(a, []const u8, &.{ request.fields, &.{cfg.field} }) };
+}
+
 const GeneratedProjections = struct {
     roots: *std.StringArrayHashMapUnmanaged(void),
     requested: bool = false,
@@ -261,19 +285,35 @@ const GeneratedProjections = struct {
             if (name.len == 0) self.wildcard = true else try self.roots.put(a, name, {});
         }
     }
+
+    fn collectStored(self: *@This(), a: Allocator, request: *const db.SearchRequest, fields: []const []const u8, include_all: bool) !void {
+        try self.collect(a, fields);
+        if (!self.requested or include_all or !request.include_stored or !request.defer_stored_projection) return;
+        if (request.hierarchy_children == null and !request.hierarchy_omit_implicit_source_ancestor_document and
+            !request.hierarchy_grouped_matches and request.hierarchy_group_level != .unit) return;
+        // Group and member workers preserve array positions for the final
+        // projection. A wildcard like "*.old.1" can become "*" in transit.
+        var deferred = try local.storage_hierarchy_navigation.DeferredFields.init(a, fields, false, true);
+        defer deferred.deinit(a);
+        if (deferred.fields.ptr != fields.ptr) try self.collect(a, deferred.fields);
+    }
 };
 
 fn collectGeneratedDocuments(a: Allocator, roots: *std.StringArrayHashMapUnmanaged(void), request: db.SearchRequest) !GeneratedProjections {
     var projections: GeneratedProjections = .{ .roots = roots };
-    try projections.collect(a, request.fields);
+    try projections.collectStored(a, &request, request.fields, request.include_all_fields);
     // Highlights can read unprojected documents independently of hit fields.
     if (request.highlight) |highlight| try projections.collect(a, highlight.fields);
-    // A grouped reranker can fall back from the best chunk to the parent.
-    // Include its input before groupedRerankerReadRequest widens the shard
-    // projection. Custom templates replace the field selector and only see
-    // generated values selected through the other explicit projections.
     if (request.reranker) |cfg| {
         if (cfg.template.len == 0) try projections.collect(a, &.{cfg.field});
+        // A wildcard can select siblings only once the hidden field causes
+        // the worker to load a synthetic collection. Authorize that combined
+        // mask, including historical producers no longer in the catalog.
+        if (projections.requested) {
+            if (try groupedParentProjection(a, &request)) |parent| {
+                try projections.collectStored(a, &request, parent.fields, parent.include_all_fields);
+            }
+        }
     }
     try projections.collect(a, request.hierarchy_source_fields);
     try projections.collect(a, request.hierarchy_match_fields);
@@ -1118,6 +1158,61 @@ test "auth row filter search scopes include hidden reranker inputs and grouped p
     grouped.hierarchy_match_fields = &.{"_chunks.excerpt"};
     const explicit = try selectAlloc(a, "", grouped);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"excerpt"}), explicit.roots);
+}
+
+test "auth row filter search scopes bind the combined grouped reranker projection" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ranked = try local.api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_search":{"match":"example","field":"body"},"fields":["body"],"reranker":{"provider":"antfly","field":"_artifacts.brief.statement"}}
+    );
+    defer ranked.deinit(a);
+    const named: db.RecordedContextAudience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{} };
+    const id: [64]u8 = @splat('a');
+    for ([_][]const u8{ "_artifacts.brief.statement", "_embeddings.brief", "_chunks.brief.text" }) |field| {
+        var request = ranked.req;
+        request.reranker.?.field = field;
+        request.fields = &.{"*"};
+        const ordinary = try selectAlloc(a, "{}", request);
+        try t.expect(!ordinary.all_artifacts);
+        try t.expectEqualDeep(named.artifacts, ordinary.roots);
+
+        request.hierarchy_grouped_matches = true;
+        const parent = (try groupedParentProjection(a, &request)).?;
+        try t.expectEqualDeep(@as([]const []const u8, &.{ "*", field }), parent.fields);
+        try t.expectError(error.Forbidden, requireProjectionAudience(parent.fields, named));
+        try t.expect((try selectAlloc(a, "{}", request)).all_artifacts);
+
+        // With no current declarations the wildcard's named sibling still
+        // requires historical evidence. Keep unrelated siblings out of scope.
+        request.fields = &.{"*.historical.text"};
+        const siblings = try selectAlloc(a, "{}", request);
+        try t.expect(!siblings.all_artifacts);
+        try t.expectEqualDeep(@as([]const []const u8, &.{ "brief", "historical" }), siblings.roots);
+        try requireProjectionAudience((try groupedParentProjection(a, &request)).?.fields, .{ .artifacts = siblings.roots, .allowed_source_ids = &.{} });
+
+        request.hierarchy_omit_implicit_source_ancestor_document = true;
+        request.fields = &.{"*.historical.1"};
+        try t.expect((try selectAlloc(a, "{}", request)).all_artifacts);
+        request.fields = &.{"chapters.1.title"};
+        const positional = try selectAlloc(a, "{}", request);
+        try t.expect(!positional.all_artifacts);
+        try t.expectEqualDeep(named.artifacts, positional.roots);
+
+        request.fields = &.{"*"};
+        request.native_query_cut = .{
+            .id = &id,
+            .table_id = 7,
+            .expires_ms = 1000,
+            .cover = &.{.{ .group_id = 10, .namespace = .{ .table_id = 7, .shard_id = 10, .range_id = 11 }, .start_key = "" }},
+        };
+        try t.expect(try groupedParentProjection(a, &request) == null);
+        const retained = try selectAlloc(a, "{}", request);
+        try t.expect(!retained.all_artifacts);
+        try t.expectEqualDeep(named.artifacts, retained.roots);
+    }
 }
 
 test "auth row filter search scopes pin member hint indexes and keep historical producers" {

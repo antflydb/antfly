@@ -734,6 +734,48 @@ def test_mounted_voter_tracks_sibling_transfer_after_scan(tmp_path, name):
         verify_mounted_files(*args)
 
 
+@pytest.mark.parametrize("location", ["voter", "generation", "group", "archive"])
+def test_interrupted_mounted_transfer_rechecked_on_coarse_filesystem(
+    compacted, tmp_path, monkeypatch, location
+):
+    from recovery import snapshots
+
+    item, audit, selector, image = compacted
+    disk = tmp_path.resolve()
+    voter = selector.parent
+    archive = disk / "quepaxa-history-archives" / ("ce" * 32) / ".pending-42-6"
+    incoming = {
+        "voter": voter / "quepaxa-voter-snapshot.partial",
+        "generation": image.parent / (SNAPSHOT_NAME + ".partial"),
+        "group": voter.parent / "node-2-learner.partial",
+        "archive": archive / "quepaxa-handoff-archive.v1.partial",
+    }[location]
+    incoming.parent.mkdir(parents=True, exist_ok=True)
+    inventory = SnapshotPaths()
+    inventory.register(disk, item, audit)
+    root = voter if location in ("voter", "generation") else disk
+    args = ({root: "restored"}, {"restored"}, inventory.envelopes)
+    pins = snapshots.MountedGenerations()
+    verify_mounted_files(*args, inventory=inventory, generations=pins)
+    pins.check()
+
+    # Model creation in the same clock tick without a directory size change.
+    original = snapshots.file_generation
+    parent = pins.observed[incoming.parent]
+
+    def coarse(info):
+        observed = original(info)
+        return parent if parent[:2] == observed[:2] else observed
+
+    monkeypatch.setattr(snapshots, "file_generation", coarse)
+    monkeypatch.setattr("recovery.generations.file_generation", coarse)
+    incoming.write_bytes(b"interrupted image")
+    with pytest.raises(ValueError, match="mounted snapshot changed"):
+        pins.check()
+    with pytest.raises(ValueError, match="unlisted mounted QuePaxa"):
+        verify_mounted_files(*args, inventory=inventory)
+
+
 @pytest.mark.parametrize("magic", [b"QWG1", b"QWG2", b"QWG3"])
 def test_restart_data_checkpoints_follow_selected_generation(
     compacted, tmp_path, magic, monkeypatch

@@ -367,7 +367,9 @@ optional. A timeout is a positive 32-bit unsigned count of milliseconds.
 The owner checks it between work units, up to the start of atomic publication.
 The batch allowance is 1–2,097,152 bytes and must fit one encoded row.
 If the first row exceeds the allowance, retry the same cursor with a larger
-budget. Omit `copy_limits` when cancelling a rekey.
+budget. When cancelling a rekey, `copy_limits` accepts only `timeout_ms`.
+If cleanup returns `deferred`, retry cancellation with the same operation ID,
+source and wrapping keys.
 
 Use `KeyDependenciesJSON` for the active generation. For each retained
 file listed by `FileInventoryJSON`, call `RetiredKeyDependenciesJSON` with

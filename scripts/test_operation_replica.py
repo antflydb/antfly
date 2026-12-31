@@ -27,7 +27,7 @@ import pytest
 
 import encryption_operation
 import test_operation_restore as restored
-from recovery import operation_control, operation_replica as replica, operations
+from recovery import native, operation_control, operation_replica as replica, operations
 from recovery.evidence import canonical_json_sha256 as digest
 from test_operation_managed import LostReply, advance_to
 from test_operations import after_receipt_sync
@@ -138,11 +138,17 @@ def staged_case(tmp_path, monkeypatch, harness, backend, destination=None):
         inventory=dict(shards=1),
     )
 
-    def native(argv, timeout, *, scratch, memory_bytes, deadline, read_check):
+    def native(
+        argv, timeout, *, scratch, memory_bytes, deadline, read_check, before_spawn
+    ):
         assert memory_bytes == plan["limits"]["memory_bytes"]
         assert timeout > 0 and scratch == repository
         assert deadline == operation_control.current().deadline
         args = argv[4:]
+        if args[0] == "restore" and "--stage-only" not in args:
+            before_spawn()
+        else:
+            assert before_spawn is None
         if args[0] == "backup":
             read_check()
         else:
@@ -632,6 +638,66 @@ def test_callback_cannot_submit_with_an_oversized_observation(case):
     assert failure.value.report["error"] == "observation_unavailable"
     assert not case.jobs
     case.observe = observe
+    assert case.turn()["progress"]["job_id"] == "38"
+
+
+def check_expired_admission(case, monkeypatch, operation):
+    case.plan["operation"] = operation
+    advance_to(case.turn, "publish")
+    with monkeypatch.context() as patch:
+
+        def expire():
+            cutoff = case.requests[-1]["deadline"]
+            assert cutoff < operation_control.current().deadline * 1e9
+            patch.setattr(time, "monotonic_ns", lambda: cutoff)
+
+        after_receipt_sync(patch, "publish", expire, dispatch=True)
+        with pytest.raises(operations.OperationFailed) as failure:
+            case.turn()
+    assert failure.value.report["error"] == "observation_unavailable"
+    assert failure.value.report["phase"] == "publish" and not case.jobs
+    assert (
+        operations._DISPATCH
+        not in json.loads(case.checkpoint.read_bytes())["state"]["data"]
+    )
+    expired = case.requests[-1]["nonce"]
+    assert case.turn()["progress"]["job_id"] == "38"
+    assert case.requests[-1]["nonce"] != expired
+    assert case.jobs == [replica._key(case.plan)]
+
+
+@pytest.mark.parametrize("operation", ["migrate", "restore"])
+def test_restore_rechecks_observer_after_dispatch_sync(case, monkeypatch, operation):
+    check_expired_admission(case, monkeypatch, operation)
+
+
+def test_restore_expired_during_native_scratch_probe_never_starts_writer(
+    case, monkeypatch
+):
+    advance_to(case.turn, "publish")
+    with monkeypatch.context() as patch:
+
+        def probe(path):
+            assert path == case.stage.parent
+            cutoff = case.requests[-1]["deadline"]
+            patch.setattr(time, "monotonic_ns", lambda: cutoff)
+            return {}
+
+        patch.setattr(replica, "native_report", native.native_report)
+        patch.setattr(native, "scratch_environment", probe)
+        patch.setattr(
+            native.subprocess,
+            "Popen",
+            lambda *a, **kw: pytest.fail("expired observer started a writer"),
+        )
+        with pytest.raises(operations.OperationFailed) as failure:
+            case.turn()
+    assert failure.value.report["error"] == "observation_unavailable"
+    assert not case.jobs
+    assert (
+        operations._DISPATCH
+        not in json.loads(case.checkpoint.read_bytes())["state"]["data"]
+    )
     assert case.turn()["progress"]["job_id"] == "38"
 
 

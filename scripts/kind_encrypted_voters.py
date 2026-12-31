@@ -46,6 +46,7 @@ from recovery.kind import (
 )
 from recovery.kind_receipts import AUTH_ROOT, auth_receipt, verify_reopened
 from recovery.kind_rotation import ResumedVoter, Rotation
+from recovery.kind_wal import initial_wal_digest
 from recovery.quepaxa import CATALOG_GROUP, CATALOG_STORES, catalog_targets
 
 ZIG = Path(__file__).resolve().parents[1] / "zig"
@@ -533,7 +534,7 @@ class Drill:
         self.evidence.extend(resumed.receipts)
         self.checkpoints.append(dict(voter=node, **verified))
 
-    def restart_rotation(self, node, targets):
+    def restart_rotation(self, node, targets, *, wal_pins=None):
         name = f"voter-{node}"
         self.launch(node, 2, rotation_step="prepare-rotation")
         run(
@@ -587,6 +588,8 @@ class Drill:
             wal_controls_sha256=control_digest(receipts, node),
             auth=self.auth[node],
         )
+        if wal_pins is not None:
+            restart["initial_wals_sha256"] = initial_wal_digest(wal_pins.encoded())
         restart["rotation_receipts_sha256"] = rotation_receipt_digest(
             receipts, restart, self.binary
         )

@@ -160,11 +160,11 @@ pub const Mount = struct {
             .backend = .{ .read_only = true, .create_if_missing = false },
             .read_runtime = lsm_backend_mod.storage_io.ReadRuntime.init(io),
         };
-        if (@import("../lsm_backend/wal_checkpoint.zig").isManagedVersion(artifact_version)) {
-            opts.directory_key = self.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
-        } else if (artifact_version >= 2) {
-            const owner = self.primary orelse return error.LsmWalKeyRequired;
-            opts.wal_protection = owner.options.wal_protection orelse return error.LsmWalKeyRequired;
+        const format = @import("../lsm_backend/wal_checkpoint.zig");
+        switch (try format.credentialForVersion(artifact_version)) {
+            .plaintext => {},
+            .directory_key => opts.directory_key = self.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired,
+            .wal_protection => opts.wal_protection = self.journal() orelse return error.LsmWalKeyRequired,
         }
         return opts;
     }

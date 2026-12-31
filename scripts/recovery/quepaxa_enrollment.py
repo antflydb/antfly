@@ -274,6 +274,27 @@ def validate(case, record):
     return record
 
 
+def validate_enrollments(records, *, selection=None):
+    """Each private cluster must recover its own fresh successor stores."""
+    expected = CASES.keys() if selection is None else set(selection)
+    if (
+        not expected
+        or not expected <= CASES.keys()
+        or not isinstance(records, dict)
+        or records.keys() != expected
+    ):
+        raise ValueError("incomplete QuePaxa enrollment evidence")
+    # The voter IDs, epoch and roles deliberately repeat. The inventory binds
+    # random store IDs and envelope bytes under freshly generated voter keys.
+    seen = set()
+    for case, record in records.items():
+        pin = validate(case, record)["active_store_inventory_sha256"]
+        if pin in seen:
+            raise ValueError(f"reused QuePaxa enrollment inventory for {case}")
+        seen.add(pin)
+    return records
+
+
 def qualify(binary, sha256, selected=None):
     cases = list(CASES) if selected is None else list(selected)
     if not cases or len(set(cases)) != len(cases) or set(cases) - CASES.keys():
@@ -299,7 +320,8 @@ def qualify(binary, sha256, selected=None):
             except ValueError as exc:
                 raise ValueError(f"{case} {exc}") from None
             pin = _active_stores(binary, root)
-            records[case] = validate(case, _observations(mode, history, pin))
+            records[case] = _observations(mode, history, pin)
+    validate_enrollments(records, selection=cases)
     return local.report_run(
         FOCUS,
         tools,

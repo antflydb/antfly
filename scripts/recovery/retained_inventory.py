@@ -1431,6 +1431,53 @@ def verify_reopened_envelopes(root, authenticated, rotated):
     return len(rotated)
 
 
+RAFT_TRANSPORT_SUFFIXES = (".v2", ".v2.part")
+_RAFT_PROTECTED_BIT = 1 << 31
+_RAFT_MANIFEST_LIMIT = 256 << 10
+
+
+def reserved_raft_transport(path):
+    """Recognize the default store, donor pins, and live HTTP upload IDs."""
+    name = path.name
+    return name.endswith(RAFT_TRANSPORT_SUFFIXES) and (
+        path.parent.name == "snapshots"
+        or name.startswith(("managed-79-", "cohort-v1-"))
+        or re.fullmatch(r"[0-9]+(?:-[0-9]+){4}\.v2(?:\.part)?", name) is not None
+    )
+
+
+def require_settled_raft_transport(path, generation):
+    """A transport spool is independent of the voter's state snapshot receipts."""
+    # FileSnapshotStore creates the part before writing its length word and
+    # retains the committed image until release. Neither name proves that the
+    # nested key dependencies were verified. Don't trust the flag, size, or
+    # apparent completeness of a file in the transport namespace.
+    name = path.name
+    if not name.endswith(RAFT_TRANSPORT_SUFFIXES):
+        return
+    if reserved_raft_transport(path):
+        raise ValueError("unresolved Raft snapshot transfer")
+    if generation is None:  # An unrelated directory, e.g. a versioned archive.
+        return
+
+    # A custom snapshot root and locator can override both names. Inspect
+    # only the framing under the same file generation, never the sparse
+    # payload. A .v2 suffix alone also matches QuePaxa result journals.
+    with open_pinned([(path, generation)]) as (stream, size):
+        header = stream.read1(12)
+        if len(header) != min(size, 12):
+            raise ValueError("short Raft snapshot transfer header read")
+    # The four-byte word precedes even the manifest magic. Creation can
+    # stop after writing just this protected length (snapshot_transfer.zig).
+    protected_len = int.from_bytes(header[:4], "little") - _RAFT_PROTECTED_BIT
+    if (
+        header[4:] == b"AFSNAP2\x00"
+        or 0 <= protected_len <= _RAFT_MANIFEST_LIMIT
+        or (name.endswith(".v2.part") and len(header) < 4)
+    ):
+        raise ValueError("unresolved Raft snapshot transfer")
+
+
 def directory_envelope_members(
     root, *, track_payloads=False, table_group=False, siblings_only=False
 ):
@@ -1447,6 +1494,7 @@ def directory_envelope_members(
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError("expected a physical directory")
+        require_settled_raft_transport(directory, None)
         generations[directory] = file_generation(info)
         with os.scandir(directory) as members:
             for item in members:
@@ -1498,6 +1546,7 @@ def directory_envelope_members(
                     raise ValueError("unexpected directory envelope root member")
                 elif (
                     snapshot_entry
+                    or item.name.endswith(RAFT_TRANSPORT_SUFFIXES)
                     or track_payloads
                     or track_managed_member(member)
                     # Auth migrations can publish to an operator-selected name.
@@ -1535,6 +1584,7 @@ def directory_envelope_members(
                     generations[member] = file_generation(
                         item.stat(follow_symlinks=False)
                     )
+                    require_settled_raft_transport(member, generations[member])
     if not siblings_only:
         required.update(restore_source_envelopes(None, generations))
     required.update(key for _, _, key in restore_primary_envelopes(generations))

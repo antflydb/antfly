@@ -94,12 +94,28 @@ def test_reject_mismatched_physical_copy(tmp_path, change):
 
 
 def capture_sources(drill):
+    import zlib
+
+    from recovery.kind_wal import InitialWals
     from test_kind_recovery import fleet_report
 
     report = fleet_report("kind-data-rotation")
     drill.incarnation = "ab" * 16
     drill.binary = report["binary_sha256"]
     drill.claims = {r["voter"]: r["pvc_uid"] for r in report["rotation_restarts"]}
+    drill.groups = (report["group"],)
+    drill.applications = {report["group"]: 17}
+    for node in volumes.DATA:
+        root = f"{node:032x}"
+        drill.data_roots[node] = root
+        raw = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(root)
+        cursor = report["post_recovery_checkpoints"][str(node)][str(report["group"])]
+        drill.wal_pins[node] = InitialWals(
+            node,
+            drill.incarnation.encode().hex(),
+            raw + zlib.crc32(raw).to_bytes(4, "little"),
+            ((report["group"], bytes.fromhex(cursor)),),
+        )
     bindings = {n: (uid, f"pv-{n}") for n, uid in drill.claims.items()}
     for n, (uid, volume) in bindings.items():
         drill.volume_history[volume] = volumes.VolumeIdentity(
@@ -255,7 +271,17 @@ def test_decryption_rechecks_retained_digest(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "changed_at", ["cold", "post-write", "applied", "missing-row", None]
+    "changed_at",
+    [
+        "cold",
+        "post-write",
+        "applied",
+        "missing-row",
+        "incomplete",
+        "restored_volume_uid",
+        "restored_path_sha256",
+        None,
+    ],
 )
 @pytest.mark.parametrize("groups", [(7,), (7, 9, 11)])
 def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups):
@@ -264,10 +290,25 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
     drill.shards = len(groups)
     drill.docs = {}
     drill.auth = {n: {"sha256": f"{100 + n:064x}"} for n in drill.diagnostic_nodes}
-    evidence = [
-        dict(voter=n, restored_uid=f"uid-{n}", restored_volume=f"pv-{n}")
+    drill.evidence = [
+        dict(voter=n, store="wal", envelope_sha256=f"{200 + n:064x}")
         for n in drill.diagnostic_nodes
     ]
+    evidence = [
+        dict(
+            voter=n,
+            capture_sha256=f"{300 + n:064x}",
+            restored_uid=f"uid-{n}",
+            restored_volume=f"pv-{n}",
+        )
+        for n in drill.diagnostic_nodes
+    ]
+    for item in evidence:
+        n = item["voter"]
+        drill.volume_history[item["restored_volume"]] = volumes.VolumeIdentity(
+            n, item["restored_uid"], f"pv-uid-{n}", f"/pv/{n}"
+        )
+        drill.record_backing_volume(item, "restored")
     events = []
 
     def bindings():
@@ -279,6 +320,11 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
         result = {n: (f"uid-{n}", f"pv-{n}") for n in drill.diagnostic_nodes}
         if phase == changed_at or (phase == "final" and changed_at == "applied"):
             result[1], result[2] = result[2], result[1]
+        elif phase == "final" and changed_at in (
+            "restored_volume_uid",
+            "restored_path_sha256",
+        ):
+            evidence[0][changed_at] = evidence[1][changed_at]
         return result
 
     monkeypatch.setattr(volumes.DataDrill, "exercise", lambda self: {})
@@ -313,7 +359,11 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
         drill.docs.update({prefix + "row8": "restored" for prefix in prefixes})
 
     monkeypatch.setattr(drill, "write", write)
-    monkeypatch.setattr(drill, "verify_envelopes", lambda node, targets: 1)
+    monkeypatch.setattr(
+        drill,
+        "verify_envelopes",
+        lambda node, targets: 1 if changed_at == "incomplete" and node == 6 else 2,
+    )
     for method in (
         "launch",
         "connect",
@@ -323,6 +373,11 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
         "check_rows",
     ):
         monkeypatch.setattr(drill, method, lambda *args, **kwargs: None)
+    if changed_at == "incomplete":
+        with pytest.raises(RuntimeError, match="incomplete or duplicate volume reopen"):
+            drill.exercise()
+        assert not events
+        return
     if changed_at == "missing-row":
         with pytest.raises(RuntimeError, match="incomplete post-restore write"):
             drill.exercise()
@@ -334,8 +389,13 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
     else:
         result = drill.exercise()
         assert result["post_restore_writes"] == len(groups)
+        assert result["restored_envelopes"] == 12
         for row in result["volumes"]:
             assert row["restored_auth_sha256"] == drill.auth[row["voter"]]["sha256"]
+            assert row["reopened"] == volumes.volume_reopen(
+                row["voter"], drill.evidence, row["restored_auth_sha256"]
+            )
+            assert row["restore_sha256"] == volumes.volume_restore_digest(result, row)
         assert result["post_restore_placement"] == placement
         assert result["post_restore_checkpoints"] == checkpoints()
         assert result["restored_checkpoints"] != result["post_restore_checkpoints"]

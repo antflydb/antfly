@@ -18,7 +18,6 @@
 const std = @import("std");
 const detached = @import("hybrid_proof.zig").detached;
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
-const protocol = @import("topology_protocol.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const enrollment = @import("store_root_enrollment.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
@@ -53,7 +52,7 @@ pub const Registration = struct {
     pub fn message(self: Registration) ![32]u8 {
         if (self.reporter_incarnation == 0) return error.InvalidStandaloneNativeOwner;
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update(if (self.reporter_mldsa87 != null) "antfly/standalone-native-reporter/v3" else "antfly/standalone-native-reporter/v2");
+        hash.update("antfly/standalone-native-reporter/v3");
         hash.update(&try self.identity.digest());
         var profile: [16]u8 = undefined;
         std.mem.writeInt(u32, profile[0..4], self.schema_reader.semantic_ceiling, .little);
@@ -74,11 +73,6 @@ pub const Registration = struct {
         var result: [32]u8 = undefined;
         hash.final(&result);
         return result;
-    }
-
-    pub fn sign(self: Registration, root: signing.State) !Registration {
-        if (!@import("builtin").is_test) @compileError("Classical reporter requests are historical fixtures only");
-        return self.signRoot(root);
     }
 
     fn signRoot(self: Registration, root: signing.State) !Registration {
@@ -109,17 +103,17 @@ pub const Registration = struct {
         evidence.verify(&try self.pqMessage(evidence.keyId())) catch return error.InvalidStandaloneNativeOwner;
     }
 
-    /// Only a released, pre-activation reporter may carry the classical proof
-    /// alone. The catalog selects the version and, when active, the verifier.
+    /// The released physical binding is independent of process admission.
+    /// An unsigned preimage may be pinned in memory before enrollment, but
+    /// every persisted registration and restart requires the active verifier.
     pub fn verifyReporterAtActivation(self: *const Registration, version: u16, public: ?*const signing.PqPublicKey) !void {
-        if (ProofPolicy.native_reporter.active(version)) return self.verifyPq(public);
-        if (version < protocol.store_root_enrollment_version or
-            public != null or self.reporter_mldsa87 != null) return error.InvalidStandaloneNativeOwner;
+        if (!ProofPolicy.native_reporter.active(version)) return error.InvalidStandaloneNativeOwner;
         try self.validate();
+        try self.verifyPq(public);
     }
 
     pub fn validate(self: Registration) !void {
-        if (!self.schema_reader.validForReporter(self.reporter_incarnation)) return error.InvalidStandaloneNativeOwner;
+        if (self.reporter_mldsa87 == null or !self.schema_reader.validForReporter(self.reporter_incarnation)) return error.InvalidStandaloneNativeOwner;
         signing.verify(self.identity.public_key, &try self.message(), self.signature) catch return error.InvalidStandaloneNativeOwner;
     }
 };
@@ -247,8 +241,8 @@ test "relational index publication native reporter registration binds identity a
     const seed: [32]u8 = @splat(9);
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const root: signing.State = .{ .seed = seed, .public_key = pair.public_key.toBytes(), .root_incarnation = 7 };
-    const request = try (Registration{ .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key }, .reporter_incarnation = 4, .expected_reporter_incarnation = null, .signature = undefined }).sign(root);
-    try request.validate();
+    const request = Registration{ .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key }, .reporter_incarnation = 4, .expected_reporter_incarnation = null, .signature = @splat(0) };
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.validate());
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(88))).public_key.toBytes();
     const pq: signing.PqIdentity = .{ .seed = @splat(88), .root_incarnation = 7, .key_id = signing.pqKeyId(&public) };
     const hybrid = try request.signHybrid(root, &pq);
@@ -263,7 +257,7 @@ test "relational index publication native reporter registration binds identity a
     stripped.reporter_mldsa87 = null;
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, stripped.validate());
     const activation = ProofPolicy.native_reporter.version();
-    try request.verifyReporterAtActivation(activation - 1, null);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyReporterAtActivation(activation - 1, null));
     try hybrid.verifyReporterAtActivation(activation, &public);
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyReporterAtActivation(0, null));
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, request.verifyReporterAtActivation(activation - 1, &public));
@@ -276,7 +270,7 @@ test "relational index publication native reporter registration binds identity a
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, hybrid.verifyReporterAtActivation(activation, &other));
     var replay = hybrid;
     replay.expected_reporter_incarnation = 1;
-    replay = try replay.sign(root);
+    replay = try replay.signRoot(root);
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, replay.verifyPq(&public));
     const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, hybrid, .{});
     defer std.testing.allocator.free(bytes);
@@ -285,20 +279,20 @@ test "relational index publication native reporter registration binds identity a
     try parsed.value.validate();
     try parsed.value.verifyPq(&public);
     inline for (.{ "node_id", "store_id", "root_incarnation" }) |field| {
-        var changed = request;
+        var changed = hybrid;
         @field(changed.identity, field) += 1;
         try std.testing.expectError(error.InvalidStandaloneNativeOwner, changed.validate());
     }
-    var changed = request;
+    var changed = hybrid;
     changed.identity.metadata_incarnation[0] = '2';
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, changed.validate());
-    changed = request;
+    changed = hybrid;
     changed.reporter_incarnation += 1;
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, changed.validate());
-    changed = request;
+    changed = hybrid;
     changed.expected_reporter_incarnation = 0;
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, changed.validate());
-    const present_zero = try changed.sign(root);
+    const present_zero = try changed.signHybrid(root, &pq);
     try present_zero.validate();
     changed = present_zero;
     changed.expected_reporter_incarnation = null;
@@ -306,7 +300,7 @@ test "relational index publication native reporter registration binds identity a
     changed = present_zero;
     changed.expected_reporter_incarnation = 5;
     try std.testing.expectError(error.InvalidStandaloneNativeOwner, changed.validate());
-    changed = request;
+    changed = hybrid;
     changed.reporter_incarnation = 0;
-    try std.testing.expectError(error.InvalidStandaloneNativeOwner, changed.sign(root));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, changed.signHybrid(root, &pq));
 }

@@ -20,6 +20,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const runtime_options = @import("standalone_runtime_options");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 const use_direct_implementation = builtin.is_test or !runtime_options.linked_runtime_boundaries;
 const direct_impl = if (use_direct_implementation)
@@ -56,6 +57,8 @@ pub const Status = struct {
     pub const key_unavailable: c_int = 23;
     pub const corrupt_input: c_int = 24;
     pub const backup_integrity_mismatch: c_int = 25;
+    pub const canceled: c_int = 26;
+    pub const deadline_exceeded: c_int = 27;
 };
 
 pub const Result = extern struct {
@@ -89,7 +92,34 @@ pub const CreateContext = extern struct {
 
 extern fn antfly_restore_staging_create(context: *const CreateContext) callconv(.c) c_int;
 extern fn antfly_restore_staging_create_archive(context: *const CreateContext, key: [*]const u8, len: usize) callconv(.c) c_int;
+extern fn antfly_restore_staging_create_controlled(context: *const CreateContext, key: ?[*]const u8, len: usize, checkpoint: *const StageCheckpoint) callconv(.c) c_int;
 extern fn antfly_restore_staging_destroy(handle: *anyopaque) callconv(.c) void;
+
+/// Borrowed for the synchronous create call only. Each compilation unit
+/// dispatches its own Zig token and exchanges stable status codes over C.
+pub const StageCheckpoint = extern struct {
+    context: *const anyopaque,
+    check_fn: *const fn (*const anyopaque) callconv(.c) c_int,
+
+    pub fn fromToken(cancellation: *const CancellationToken) StageCheckpoint {
+        return .{ .context = cancellation, .check_fn = poll };
+    }
+
+    fn poll(raw: *const anyopaque) callconv(.c) c_int {
+        const cancellation: *const CancellationToken = @ptrCast(@alignCast(raw));
+        cancellation.check() catch |err| return syncErrorStatus(err);
+        return Status.ok;
+    }
+
+    pub fn token(self: *const StageCheckpoint) CancellationToken {
+        return .{ .ptr = self, .check_fn = check };
+    }
+
+    fn check(raw: *const anyopaque) !void {
+        const self: *const StageCheckpoint = @ptrCast(@alignCast(raw));
+        try checkSyncStatus(self.check_fn(self.context));
+    }
+};
 
 pub const StagedRestore = struct {
     table_manifest_sha256: [32]u8,
@@ -151,16 +181,24 @@ pub const StageOptions = struct {
     archive_keyring: ?[]const u8 = null,
     source_sha256: ?[32]u8 = null,
     replay_manifest: bool = false,
+    cancellation: CancellationToken = .none,
 };
 
 pub fn stageInputRestoreBackupWithOptions(allocator: std.mem.Allocator, input_path: []const u8, table_name: []const u8, backup_id: []const u8, location: []const u8, options: StageOptions) !StagedRestore {
+    try options.cancellation.check();
     const staging_dir = options.staging_dir;
     const archive_keyring = options.archive_keyring;
     const source_sha256 = options.source_sha256;
     if (comptime use_direct_implementation) {
         const state = try allocator.create(DirectState);
         errdefer allocator.destroy(state);
-        state.* = .{ .staged = try direct_impl.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{ .staging_dir = staging_dir, .archive_keyring = archive_keyring, .source_sha256 = source_sha256, .replay_manifest = options.replay_manifest }) };
+        state.* = .{ .staged = try direct_impl.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{
+            .staging_dir = staging_dir,
+            .archive_keyring = archive_keyring,
+            .source_sha256 = source_sha256,
+            .replay_manifest = options.replay_manifest,
+            .cancellation = options.cancellation,
+        }) };
         return .{
             .handle = state,
             .table_manifest_sha256 = state.staged.table_manifest_sha256,
@@ -187,7 +225,17 @@ pub fn stageInputRestoreBackupWithOptions(allocator: std.mem.Allocator, input_pa
         .replay_manifest = options.replay_manifest,
         .result = &result,
     };
-    const status = if (archive_keyring) |key| antfly_restore_staging_create_archive(&context, key.ptr, key.len) else antfly_restore_staging_create(&context);
+    const status = if (options.cancellation.ptr != null)
+        antfly_restore_staging_create_controlled(
+            &context,
+            if (archive_keyring) |key| key.ptr else null,
+            if (archive_keyring) |key| key.len else 0,
+            &StageCheckpoint.fromToken(&options.cancellation),
+        )
+    else if (archive_keyring) |key|
+        antfly_restore_staging_create_archive(&context, key.ptr, key.len)
+    else
+        antfly_restore_staging_create(&context);
     switch (status) {
         Status.ok => {},
         Status.out_of_memory => return error.OutOfMemory,
@@ -341,6 +389,8 @@ pub fn syncDataJsonAlloc(allocator: std.mem.Allocator, input: []const u8, output
 /// Keep publication outcomes distinct across the storage/CLI codegen boundary.
 pub fn syncErrorStatus(err: anyerror) c_int {
     return switch (err) {
+        error.Canceled, error.Cancelled => Status.canceled,
+        error.DeadlineExceeded => Status.deadline_exceeded,
         error.OutOfMemory => Status.out_of_memory,
         error.DurabilityOutcomeUnknown => Status.durability_outcome_unknown,
         error.PathAlreadyExists => Status.path_already_exists,
@@ -368,6 +418,8 @@ pub fn syncErrorStatus(err: anyerror) c_int {
 pub fn checkSyncStatus(status: c_int) !void {
     return switch (status) {
         Status.ok => {},
+        Status.canceled => error.Canceled,
+        Status.deadline_exceeded => error.DeadlineExceeded,
         Status.out_of_memory => error.OutOfMemory,
         Status.durability_outcome_unknown => error.DurabilityOutcomeUnknown,
         Status.path_already_exists => error.PathAlreadyExists,

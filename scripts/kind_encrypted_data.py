@@ -32,6 +32,7 @@ from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run, vote
 from recovery.batch_admission import precommit_retry_delay
 from recovery.evidence import data_root_id, unique_fields
 from recovery.kind import main, rotation_scripts
+from recovery.kind_wal import sample_initial_wals
 from recovery.kind_receipts import (
     DataProgress,
     checked_groups,
@@ -127,6 +128,7 @@ class DataDrill(Drill):
     def __init__(self, kubeconfig, cluster, image):
         super().__init__(kubeconfig, cluster, image)
         self.data_roots = {}
+        self.wal_pins = {}
         self.applied_indexes = {}
         self.rotation_progress = None
         self.checkpoint_prefixes = CheckpointPrefixes()
@@ -703,15 +705,10 @@ class DataDrill(Drill):
                     self.check_rows(current, local=True)
 
     def stores(self, node, *, capture=None):
-        root = "/disk/replicas"
-
-        def read(path):
-            out = run(
-                self.kube + ["exec", f"voter-{node}", "--", "base64", root + "/" + path]
-            )
-            return base64.b64decode(out)
-
-        identity = data_root_id(read("root_identity.checkpoint")).hex()
+        pins = sample_initial_wals(
+            run, self.kube, node, self.groups, self.incarnation.encode().hex()
+        )
+        identity = data_root_id(pins.root).hex()
         if self.data_roots.get(node, identity) != identity or any(
             other != node and root_id == identity
             for other, root_id in self.data_roots.items()
@@ -719,26 +716,22 @@ class DataDrill(Drill):
             raise RuntimeError("changed or duplicate voter root")
         applications = {}
         indexes = {}
-        cursors = {}
-        for group in self.groups:
-            cursor = read(f"group-{group}/node-{node}/quepaxa-applied.v1")
-            app, index = applied_checkpoint(cursor, group)
+        for group, cursor in pins.cursors:
+            app, index = applied_checkpoint(cursor, group, allow_restored=False)
             if index < self.applied_indexes.get((node, group), 0):
                 raise RuntimeError("voter checkpoint regressed")
             self.checkpoint_prefixes.observe(Shard(group, app), index, cursor[28:60])
-            cursors[str(group)] = cursor.hex()
             applications[group] = app
             indexes[node, group] = index
         if applications != getattr(self, "applications", applications):
             raise RuntimeError("inconsistent WAL application")
-        targets = data_targets(
-            node, self.incarnation.encode().hex(), applications, identity
-        )
+        targets = data_targets(node, pins.incarnation, applications, identity)
         self.applications = applications
         self.data_roots[node] = identity
+        self.wal_pins[node] = pins
         self.applied_indexes.update(indexes)
         if capture is not None:
-            capture[str(node)] = cursors
+            capture[str(node)] = pins.encoded()
         return targets
 
     def capture_data_checkpoints(self, *, offline=None):
@@ -766,7 +759,7 @@ class DataDrill(Drill):
     def rotation(self, node):
         if node in NODES:
             return super().rotation(node)
-        return rotation_scripts(CLI, self.targets)
+        return rotation_scripts(CLI, self.targets, wal_pins=self.wal_pins[node])
 
     def verify_fleet(self):
         verified = super().verify_fleet()
@@ -776,6 +769,7 @@ class DataDrill(Drill):
             if voter not in self.forwards:
                 raise RuntimeError(f"data voter {voter} unavailable")
             self.check_rows(voter, local=True)
+            self.stores(voter)
         return dict(
             verified,
             **self.group_fields(),
@@ -803,7 +797,9 @@ class DataDrill(Drill):
                 self.check_rows(voter, local=True)
         captures["during"] = self.wait_for_checkpoints(capture.during, offline=node)
         placements["during"] = self.observe_placement(offline=node)
-        resumed = self.restart_rotation(node, self.targets)
+        resumed = self.restart_rotation(
+            node, self.targets, wal_pins=self.wal_pins[node]
+        )
         self.check_rows(node, local=True)
         placements["after"] = self.observe_placement()
         captures["after"] = self.wait_for_checkpoints(capture.after)

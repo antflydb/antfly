@@ -225,6 +225,8 @@ class ArchiveAdapter:
                     ),
                     "archive inputs changed during operation",
                 )
+                # A mount or keyring lookup can outlive the controller turn.
+                ctx.check()
 
             check()
             yield (
@@ -437,7 +439,6 @@ class ArchiveAdapter:
                     *options,
                     lock=fd,
                 )
-                names, _, _ = self._inventory(ctx, dict(data, residual=residual))
             elif alias:
                 # Complete a lost native link/cleanup reply only after fully
                 # authenticating both the staged stream and its old source.
@@ -451,10 +452,14 @@ class ArchiveAdapter:
                     == _file(self.parent / alias, private=True, links=2),
                     "native staging link changed",
                 )
+                # Revalidate the lease after probing both directory entries.
+                # Once cleanup starts, sync it before the next stop check.
+                check()
                 os.unlink(alias, dir_fd=fd)
+            os.fsync(fd)
+            if not names or alias:
                 names, _, _ = self._inventory(ctx, dict(data, residual=residual))
             require(stage in names, "native archive output missing")
-            os.fsync(fd)
             token = names[stage]
             return Step(
                 dict(
@@ -543,6 +548,9 @@ class ArchiveAdapter:
                 require(
                     self._inventory(ctx, data)[0] == names, "archive staging changed"
                 )
+                # The final walk can block after the durable intent. Honor
+                # withdrawal or input changes before the exclusive rename.
+                check()
                 _publish_new_checkpoint(fd, stage, self.target.name)
             os.fsync(fd)
             published, _, _ = self._inventory(ctx, data)

@@ -17,12 +17,25 @@ const std = @import("std");
 const abi = @import("kernel_owner_abi");
 const client = @import("kernel_owner_client.zig");
 const data_apply_client = @import("data_raft_apply_client.zig");
+const Transfer = @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring;
 
-pub fn install(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring, destination: []const u8, target_path: []const u8, disk_keyring: []const u8) !void {
-    return installWithKeyring(scratch, donor, donor_context, source_projection, transfer, destination, target_path, disk_keyring, null, .{});
+pub fn install(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: Transfer, destination: []const u8, target_path: []const u8, disk_keyring: []const u8) !void {
+    const image = try checkpoint(scratch, donor, donor_context, source_projection, transfer, null);
+    try installCheckpoint(scratch, image, transfer, destination, target_path, disk_keyring, .{});
 }
 
-pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring, destination: []const u8, target_path: []const u8, disk_keyring: []const u8, source_keyring: ?[]const u8, schema_json: abi.BorrowedBytes) !void {
+// Return only the wire image and witness in the caller's arena. The learner
+// must finish installation after the capture and donor provider are gone.
+pub const Image = struct { bytes: []const u8, witness: []const u8, encrypted: bool };
+
+pub fn checkpoint(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: Transfer, source_keyring: ?[]const u8) !Image {
+    var released = false;
+    const image = try materialize(scratch, donor, donor_context, source_projection, transfer, source_keyring, &released);
+    try std.testing.expectEqual(image.encrypted, released);
+    return image;
+}
+
+fn materialize(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: Transfer, source_keyring: ?[]const u8, released: *bool) !Image {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_projection, .context = donor_context }, source_keyring, transfer);
@@ -34,7 +47,6 @@ pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, dono
     const log = try @import("../replication/application.zig").encodeCommittedEntries(a, &.{.{ .term = 2, .index = 7, .entry_type = .normal, .data = barrier }});
     defer a.free(log);
     try source.applyBatch(8181, 7, log);
-    var released = false;
     var pinned = (try source.prepareSnapshotWithHistory(8181, 7, if (source_keyring != null) .quepaxa else .prune)) orelse return error.TestExpectedEqual;
     defer pinned.deinit();
     var capture = try donor.captureNativeRaftSnapshot(8181, 7);
@@ -46,15 +58,22 @@ pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, dono
                 flag.* = true;
             }
         };
-        try capture.bindLease(&released, Release.call);
+        try capture.bindLease(released, Release.call);
     }
     try pinned.attachNative(capture.handle.?);
     capture.handle = null;
+    try std.testing.expect(!released.*);
     var artifact = try pinned.materializeFile(a);
     defer artifact.deinit(a);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, artifact.path, a, .limited(artifact.size + 1));
-    defer a.free(bytes);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, artifact.path, scratch, .limited(artifact.size + 1));
+    try std.testing.expectEqual(artifact.size, bytes.len);
+    return .{ .bytes = bytes, .witness = try scratch.dupe(u8, artifact.application_manifest), .encrypted = source_keyring != null };
+}
 
+pub fn installCheckpoint(scratch: std.mem.Allocator, image: Image, transfer: Transfer, destination: []const u8, target_path: []const u8, disk_keyring: []const u8, schema_json: abi.BorrowedBytes) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const bytes = image.bytes;
     var target_context: client.Context = .{};
     try target_context.ensure();
     defer target_context.deinit();
@@ -64,7 +83,7 @@ pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, dono
     var request: abi.QuePaxaEnrollmentPrepareRequest = .{
         .snapshot = .{ .path = .fromSlice(target_path), .table_name = .fromSlice("docs"), .group_id = 8181, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181, .schema_json = schema_json, .encoded_snapshot = .fromSlice(bytes), .projection_store = target.handle, .expected_applied_index = 7 },
         .context = target_context.handle,
-        .witness = .fromSlice(artifact.application_manifest),
+        .witness = .fromSlice(image.witness),
         .committed_term = 1,
     };
     var rejected: ?*anyopaque = null;
@@ -84,7 +103,7 @@ pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, dono
     // The enrollment operation itself selects the QuePaxa recipient even
     // when the caller leaves the ordinary snapshot flag at its default.
     request.snapshot.replicated_leann = 0;
-    if (source_keyring != null) {
+    if (image.encrypted) {
         // Drop the last byte of the authenticated terminator. Even a valid
         // inner footer must not publish either generation on a short read.
         request.snapshot.encoded_snapshot = .fromSlice(bytes[0 .. bytes.len - 1]);

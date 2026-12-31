@@ -306,8 +306,17 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         fence.catalog_revision += 1;
         const barrier = try batch.encodeProtocolBarrier(a, "docs", floor);
         defer a.free(barrier);
-        const install = try statement_route.encodeInstall(a, intent, try intent.digest(a), projected.target(), 0);
+        const approval = try intent.digest(a);
+        const prepared = try statement_route.PreparedInstall.init(a, 91, projected.installed, intent, approval, projected.target(), 0);
+        defer prepared.deinit(a);
+        const install = try statement_route.encodeInstall(a, intent, approval, projected.target(), 0);
         defer a.free(install);
+        try t.expectEqualSlices(u8, install, try prepared.require(91, projected.installed, approval));
+        try t.expectError(error.InvalidTableTransitionFence, prepared.require(92, projected.installed, approval));
+        try t.expectError(error.InvalidTableTransitionFence, prepared.require(91, .{ .term = 2, .index = 2 }, approval));
+        try t.expectError(error.InvalidTableTransitionFence, prepared.require(91, .{ .term = 1, .index = 3 }, approval));
+        try t.expectError(error.InvalidTableTransitionFence, prepared.require(91, projected.installed, @splat(0)));
+        try t.expectError(error.InvalidTimelineRecord, statement_route.PreparedInstall.init(a, 91, projected.installed, intent, approval, projected.target(), 2));
         // The elected survivor can prove the predecessor's exact install
         // after a restart, but cannot infer it from a snapshot or a floor.
         var entries = [_]raft.Entry{
@@ -333,6 +342,43 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         const scope = history.scope().?;
         const checked = try BackupControl.verify(a, scope, 1, floor, install, &projected, "docs", &fence);
         try t.expect(checked.matches(history));
+        {
+            // Use the real encoder for both sizes. JSON whitespace in the
+            // descriptor adds one byte without changing the schema.
+            try t.expectEqual(128 * 1024, max_intent_bytes);
+            try t.expect(install.len + 2 <= max_intent_bytes);
+            const schema = try a.alloc(u8, max_intent_bytes + 1 - install.len);
+            defer a.free(schema);
+            @memcpy(schema[0..2], "{}");
+            @memset(schema[2..], ' ');
+            var record = projected;
+            record.descriptor.schema_json = schema[0 .. schema.len - 1];
+            const exact = try statement_route.encodeInstall(a, intent, approval, record.target(), 0);
+            defer a.free(exact);
+            try t.expectEqual(max_intent_bytes, exact.len);
+            const admitted = try BackupControl.verify(a, scope, 1, floor, exact, &record, "docs", &fence);
+            var log = entries;
+            var current = history;
+            current.entries = &log;
+            log[1].data = exact;
+            try t.expect(admitted.matches(current));
+
+            record.descriptor.schema_json = schema;
+            const oversized = try statement_route.encodeInstall(a, intent, approval, record.target(), 0);
+            defer a.free(oversized);
+            try t.expectEqual(max_intent_bytes + 1, oversized.len);
+            log[1].data = oversized;
+            const before = digest(oversized);
+            try t.expectError(error.ReadUnavailable, BackupControl.verify(t.failing_allocator, scope, 1, floor, oversized, &record, "docs", &fence));
+            // Check the locked gate independently. Even an exact digest
+            // cannot authorize an oversized entry or change the log.
+            var over_limit = admitted;
+            over_limit.install.digest = before;
+            try t.expect(!over_limit.matches(current));
+            try t.expectEqualDeep(before, digest(log[1].data));
+            log[1].data = exact;
+            try t.expect(admitted.matches(current));
+        }
         try t.expectError(error.ReadUnavailable, BackupControl.verify(a, scope, 0, floor, install, &projected, "docs", &fence));
         try t.expectError(error.ReadUnavailable, BackupControl.verify(a, scope, 1, protocol.raft_portable_native_snapshot_protocol_version, install, &projected, "docs", &fence));
         try t.expectError(error.ReadUnavailable, BackupControl.verify(a, scope, 1, floor, barrier, &projected, "docs", &fence));

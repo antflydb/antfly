@@ -289,6 +289,97 @@ def execute_ready(op):
     assert not op.voter.writes
 
 
+@pytest.mark.parametrize("voter", ["quepaxa"], indirect=True)
+class TestQuePaxaLiveCheckpoints:
+    @pytest.mark.parametrize("magic", [None, b"QWG1", b"QWG2", b"QWG3"])
+    def test_capture_follows_published_cursor(self, operation, magic):
+        from test_collect_quepaxa_data_inventory import write_results
+        from test_quepaxa_journals import select, selector_bytes
+
+        root = operation.cluster.cursors[5, "51"].parent
+        directory = root
+        if magic is not None:
+            selected = select(
+                root, selector_bytes(magic, cut_hash=b"c" * 32, snapshot_hash=b"c" * 32)
+            )
+            if magic != b"QWG1":
+                directory = selected
+            else:
+                (selected / "quepaxa-applied.v1").write_bytes(b"staged")
+        else:
+            (root / "wal").mkdir()
+        # The released plaintext layout has no selector. A copied or installed
+        # generation can coexist with a stale, otherwise valid root cursor.
+        write_results(
+            directory,
+            b"QPC2" if magic is None else b"QPC7",
+            shard=controller.Shard(51, 19),
+        )
+        sample = controller.capture_voters(
+            operation.cluster, GROUPS, offline=4, quepaxa_samples=LocalCluster.catalog
+        )
+        assert (
+            sample["checkpoints"]["5"]["51"]
+            == (directory / "quepaxa-applied.v1").read_bytes().hex()
+        )
+        assert operation.run()["phase"] == "prepare"
+
+    @pytest.mark.parametrize("change", ["publish", "replace", "snapshot", "append"])
+    def test_catalog_read_is_fenced_to_selected_generation(self, operation, change):
+        from test_quepaxa_journals import select, selector_bytes
+
+        root = operation.cluster.cursors[5, "51"].parent
+        if change != "publish":
+            selected = select(root, selector_bytes(b"QWG3"))
+            (selected / "quepaxa-applied.v1").write_bytes(cursor(51, 21))
+
+        def during_read(cluster, incarnation):
+            if change == "append":
+                (selected / "wal" / "next").touch()
+                (selected / "quepaxa-applied.v1").write_bytes(cursor(51, 22))
+            elif change == "snapshot":
+                (selected / "quepaxa-compaction-snapshot.v1").write_bytes(b"changed")
+            else:
+                replacement = select(
+                    root, selector_bytes(b"QWG3", generation_id=b"z" * 16)
+                )
+                (replacement / "quepaxa-applied.v1").write_bytes(cursor(51, 22))
+            return cluster.catalog(incarnation)
+
+        def observe():
+            return controller.capture_voters(
+                operation.cluster, GROUPS, offline=4, quepaxa_samples=during_read
+            )
+
+        if change == "append":
+            assert observe()["checkpoints"]["5"]["51"] == cursor(51, 21).hex()
+        else:
+            with pytest.raises(
+                ValueError, match="changed QuePaxa checkpoint generation"
+            ):
+                observe()
+
+    def test_withdrawal_before_catalog_skips_observer(self, operation):
+        from recovery import operation_control
+
+        cluster = operation.cluster
+        calls = cluster.calls
+        with (
+            pytest.raises(InterruptedError),
+            operation_control.admitted(
+                time.monotonic() + 5,
+                operation.plan["limits"],
+                cancelled=lambda: cluster.calls != calls,
+            ),
+        ):
+            controller.capture_voters(
+                cluster,
+                GROUPS,
+                offline=4,
+                quepaxa_samples=lambda *_: pytest.fail("withdrawn observation"),
+            )
+
+
 def test_cli_live_observer_and_bounded_publication(operation):
     op = operation
     preview = encryption_operation.run(["plan", *op.args])
@@ -850,6 +941,45 @@ def test_account_dependencies_survive_resume(operation, monkeypatch, independent
     ) in voter.reports
     assert voter.writes == voter.paths + ([] if independent else [auth])
     assert (auth / "directory.key").read_bytes()[-1] == (2 if independent else 1)
+
+
+@pytest.mark.parametrize("committed", [0, 1])
+def test_voter_sample_must_cover_last_inventory_walk(operation, monkeypatch, committed):
+    op = operation
+    execute_ready(op)
+    dispatched = False
+    deadline = None
+    check_inputs = rotate.check_rotation_inputs
+
+    def arm():
+        nonlocal dispatched
+        dispatched = True
+
+    def observe(challenge):
+        nonlocal deadline
+        deadline = challenge["deadline"]
+        return op.observe(challenge)
+
+    def slow_inputs(*args):
+        check_inputs(*args)
+        if dispatched and len(op.voter.writes) == committed:
+            patch.setattr(time, "monotonic_ns", lambda: deadline)
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "execute", arm, dispatch=True)
+        patch.setattr(rotate, "check_rotation_inputs", slow_inputs)
+        with pytest.raises(operations.OperationFailed) as failed:
+            op.run(callback=observe)
+    report = failed.value.report
+    assert report["phase"] == "execute" and report["error"] == "deadline"
+    assert "expired voter observation" in str(failed.value.__cause__)
+    assert op.voter.writes == op.voter.paths[:committed]
+    # Only the next turn may obtain a fresh lease. Reconcile a committed
+    # prefix before admitting any further envelopes.
+    resumed = op.run(expected=report["checkpoint_sha256"])
+    size = committed or op.plan["limits"]["max_rows"]
+    assert resumed["progress"]["files"] == size
+    assert op.voter.writes == op.voter.paths[:size]
 
 
 def test_admission_withdrawn_during_inventory_prevents_replace(operation, monkeypatch):

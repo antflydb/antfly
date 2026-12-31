@@ -958,7 +958,7 @@ fn readRawEpoch(txn: anytype, lookup: Lookup, ordinal: u16, epoch: u64) !roots.E
     return result;
 }
 
-fn readRetainedPreparation(txn: anytype, lookup: Lookup, owner: barriers.Owner) !evidence.SignedPreparation {
+pub fn readRetainedPreparation(txn: anytype, lookup: Lookup, owner: barriers.Owner) !evidence.SignedPreparation {
     var buf: [192]u8 = undefined;
     const preparation = try PreparationRecord.decode(try txn.get(try storageKey(lookup, .preparation, owner.ordinal, .ready).encode(&buf)));
     try preparation.verifyFor(owner.binding, owner.initialRoot());
@@ -2020,8 +2020,48 @@ const TestContext = struct {
 };
 
 pub const testPreparation = if (@import("builtin").is_test) TestProofs.preparation else {};
+pub const testEnrollPreparation = if (@import("builtin").is_test) TestProofs.enrollPreparation else {};
 
 const TestProofs = struct {
+    const signing = local.storage_db_root_signing_identity;
+    const pq_seed: [32]u8 = @splat(27);
+
+    fn publicKey() !signing.PqPublicKey {
+        return (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    }
+
+    fn signer() !signing.PqIdentity {
+        return .{ .seed = pq_seed, .root_incarnation = (try root()).root_incarnation, .key_id = signing.pqKeyId(&try publicKey()) };
+    }
+
+    fn enrollPreparation(store: anytype, head: barriers.Head) !void {
+        _ = try enrollRoot(store, head, try identity(head), &try publicKey());
+    }
+
+    fn enrollRoot(store: anytype, head: barriers.Head, claim: @import("../store_root_enrollment.zig").Identity, public: *const signing.PqPublicKey) ![32]u8 {
+        const enrollment = @import("../store_root_enrollment.zig");
+        const pin = signing.pqKeyId(public);
+        var enrolled = claim;
+        enrolled.pq_key_id = pin;
+        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, enrolled, .{});
+        defer std.testing.allocator.free(encoded);
+        var address: [192]u8 = undefined;
+        try store.put(try enrollment.key(&address, head.metadata_group_id, enrolled.store_id, enrolled.root_incarnation), encoded);
+        try store.put(try enrollment.pqKey(&address, head.metadata_group_id, enrolled.store_id, enrolled.root_incarnation), public);
+        return pin;
+    }
+
+    fn provision(store: *local.storage_docstore.DocStore, head: barriers.Head, schema: []const u8) !void {
+        try enrollPreparation(store, head);
+        try store.put(TestContext.table_key, schema);
+    }
+
+    fn resign(receipt: anytype, key: signing.State, pq: *const signing.PqIdentity) !void {
+        receipt.schema_validation_mldsa87 = null;
+        receipt.proof = try receipt.proof.sign(key, try receipt.evidenceDigest());
+        try receipt.countersign(key, pq);
+    }
+
     fn parentRequest(head: barriers.Head, owner: barriers.Owner, header: ?contract.Header) !parent.Request {
         var source_header: ?[32]u8 = null;
         const through_index = if (header) |value| @max(@as(u64, 3), value.updated.raft.index) else 3;
@@ -2030,7 +2070,7 @@ const TestProofs = struct {
             var fixed = std.heap.FixedBufferAllocator.init(&buffer);
             source_header = contract.hash(try value.encode(fixed.allocator()));
         }
-        return .{
+        var result: parent.Request = .{
             .lookup = Lookup.fromHead(head),
             .ordinal = owner.ordinal,
             .revision = head.revision,
@@ -2045,6 +2085,8 @@ const TestProofs = struct {
                 .completed = .{ .incarnation = 77, .term = 2, .applied_index = through_index },
             }, try identity(head), 4, 42, 6, try root()),
         };
+        try result.signed.countersign(try root(), &try signer());
+        return result;
     }
     fn ackRequest(lookup: Lookup, ordinal: u16, signed_value: evidence.SignedObservation) !@import("receipt.zig").Request {
         return acknowledgementReceipt(lookup, ordinal, signed_value);
@@ -2085,7 +2127,7 @@ const TestProofs = struct {
             },
             .signature = undefined,
         };
-        image.signature = try (try root()).sign(&try image.signatureDigest());
+        try image.signQualified(try root(), &try signer());
         var destination_owner = owner;
         destination_owner.physical_root_incarnation = destination_root;
         return .{ .lookup = .fromHead(head), .ordinal = owner.ordinal, .revision = head.revision, .owner_digest = try parent.ownerDigest(owner, head), .expected_epoch = owner.root_epoch, .lineage = .{ .retained_parent = try retained.id() }, .proposal = .{ .audited = .{ .destination = image, .observation = (try signed(head, destination_owner, header)).raft } } };
@@ -2121,7 +2163,7 @@ const TestProofs = struct {
             },
             .signature = undefined,
         };
-        image.signature = try (try root()).sign(&try image.signatureDigest());
+        try image.signQualified(try root(), &try signer());
         var receiver = owner;
         receiver.physical_root_incarnation = destination_root;
         return .{ .lookup = .fromHead(head), .ordinal = owner.ordinal, .revision = head.revision, .owner_digest = try parent.ownerDigest(owner, head), .expected_epoch = owner.root_epoch, .lineage = .native_recovery, .proposal = .{ .audited_native = .{ .destination = image, .observation = (try signed(head, receiver, header)).native } } };
@@ -2130,7 +2172,8 @@ const TestProofs = struct {
     fn bootstrapRequest(head: barriers.Head, owner: barriers.Owner, destination_root: u128) !roots.Request {
         const key = try root();
         if (owner.binding.authority == .native) {
-            const prepared = try evidence.SignedPreparation.sign(.{ .binding = owner.binding, .physical_root_incarnation = destination_root, .position = position(owner, 2) }, try identity(head), 4, try authority(head, owner), 6, null, key);
+            var prepared = try evidence.SignedPreparation.sign(.{ .binding = owner.binding, .physical_root_incarnation = destination_root, .position = position(owner, 2) }, try identity(head), 4, try authority(head, owner), 6, null, key);
+            try prepared.countersign(key, &try signer());
             return .{ .lookup = .fromHead(head), .ordinal = owner.ordinal, .revision = head.revision, .owner_digest = try parent.ownerDigest(owner, head), .expected_epoch = owner.root_epoch, .lineage = .native_recovery, .proposal = .{ .native_bootstrap = prepared } };
         }
         const scope: evidence.RaftScope = .{
@@ -2146,7 +2189,8 @@ const TestProofs = struct {
             .reported_applied_index = 3,
         };
         const prepared = try evidence.SignedPreparation.sign(.{ .binding = owner.binding, .physical_root_incarnation = destination_root, .position = position(owner, 2) }, scope.identity, 4, .{ .raft = 42 }, 6, null, key);
-        const proof = try @import("bootstrap.zig").CertifiedPreparation.sign(prepared, .{ .incarnation = 77, .term = 2, .applied_index = 3 }, scope, key);
+        var proof = try @import("bootstrap.zig").CertifiedPreparation.sign(prepared, .{ .incarnation = 77, .term = 2, .applied_index = 3 }, scope, key);
+        try proof.countersign(key, &try signer());
         return .{ .lookup = .fromHead(head), .ordinal = owner.ordinal, .revision = head.revision, .owner_digest = try parent.ownerDigest(owner, head), .expected_epoch = owner.root_epoch, .lineage = .raft_replay, .proposal = .{ .bootstrap = proof } };
     }
 
@@ -2172,7 +2216,9 @@ const TestProofs = struct {
             .{ .raft = .{ .term = 2, .index = sequence } };
     }
     fn preparation(head: barriers.Head, owner: barriers.Owner) !evidence.SignedPreparation {
-        return evidence.SignedPreparation.sign(.{ .binding = owner.binding, .physical_root_incarnation = owner.physical_root_incarnation, .position = position(owner, 1) }, try identity(head), 4, try authority(head, owner), 6, null, try root());
+        var result = try evidence.SignedPreparation.sign(.{ .binding = owner.binding, .physical_root_incarnation = owner.physical_root_incarnation, .position = position(owner, 1) }, try identity(head), 4, try authority(head, owner), 6, null, try root());
+        try result.countersign(try root(), &try signer());
+        return result;
     }
     fn ready(owner: barriers.Owner) contract.Header {
         return .{ .binding = owner.binding, .phase = .ready, .admitted = position(owner, 1), .frozen = position(owner, 2), .updated = position(owner, 3), .revision = 3, .records = if (owner.binding.purpose.schemaOnly()) 0 else 2, .rows_scanned = if (owner.binding.purpose.schemaOnly()) 0 else 2, .cursor_digest = contract.hash(""), .chain = @splat(14), .last_effect = @splat(15) };
@@ -2198,15 +2244,15 @@ const TestProofs = struct {
         return header;
     }
     fn signed(head: barriers.Head, owner: barriers.Owner, header: contract.Header) !evidence.SignedObservation {
-        const signer = try identity(head);
+        const signatory = try identity(head);
         const domain = try authority(head, owner);
-        return if (owner.binding.authority == .native) .{ .native = try evidence.SignedNativeObservation.sign(.{
+        var result: evidence.SignedObservation = if (owner.binding.authority == .native) .{ .native = try evidence.SignedNativeObservation.sign(.{
             .root_generation = 6,
             .observation = .{ .binding = owner.binding, .physical_root_incarnation = owner.physical_root_incarnation, .sequence = header.updated.native.sequence, .header = header, .replication_pending = false },
         }, .{
             .metadata_incarnation = head.metadata_incarnation,
             .binding_digest = try evidence.bindingDigest(owner.binding),
-            .signing = .{ .identity = signer, .reporter_incarnation = 4, .binding_digest = domain.native },
+            .signing = .{ .identity = signatory, .reporter_incarnation = 4, .binding_digest = domain.native },
             .root_generation = 6,
             .physical_root_incarnation = owner.physical_root_incarnation,
         }, try root()) } else .{ .raft = try evidence.SignedRaftObservation.sign(.{
@@ -2215,7 +2261,7 @@ const TestProofs = struct {
         }, .{
             .metadata_incarnation = head.metadata_incarnation,
             .binding_digest = try evidence.bindingDigest(owner.binding),
-            .identity = signer,
+            .identity = signatory,
             .reporter_incarnation = 4,
             .replica_id = 42,
             .group_id = owner.binding.fence.owner_group_id,
@@ -2224,6 +2270,10 @@ const TestProofs = struct {
             .reported_term = 2,
             .reported_applied_index = 1,
         }, try root()) };
+        switch (result) {
+            inline else => |*observation| try observation.countersign(try root(), &try signer()),
+        }
+        return result;
     }
 };
 
@@ -2293,7 +2343,7 @@ test "schema validation publication root adoption preserves acknowledgements ato
     const retained_proofs = @import("retained.zig");
     const seed: [32]u8 = @splat(8);
     const predecessor: signing.State = .{ .seed = seed, .root_incarnation = 6, .public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes() };
-    const pq_seed: [32]u8 = @splat(27);
+    const pq_seed: [32]u8 = @splat(26);
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
     const pq: signing.PqIdentity = .{ .seed = pq_seed, .root_incarnation = predecessor.root_incarnation, .key_id = signing.pqKeyId(&public) };
     const successor = try TestProofs.identity(prepared.head);
@@ -2302,27 +2352,23 @@ test "schema validation publication root adoption preserves acknowledgements ato
     prior.public_key = predecessor.public_key;
     prior.pq_key_id = pq.key_id;
     preps[0].proof.identity = prior;
-    preps[0].proof = try preps[0].proof.sign(predecessor, try preps[0].evidenceDigest());
-    try preps[0].countersign(predecessor, &pq);
+    try TestProofs.resign(&preps[0], predecessor, &pq);
     var original_ack = try TestProofs.signed(prepared.head, prepared.owners[1], TestProofs.ready(prepared.owners[1]));
     original_ack.raft.proof.identity = prior;
-    original_ack.raft.proof = try original_ack.raft.proof.sign(predecessor, try original_ack.raft.evidenceDigest());
-    try original_ack.raft.countersign(predecessor, &pq);
+    try TestProofs.resign(&original_ack.raft, predecessor, &pq);
     var address: [192]u8 = undefined;
     const verifier = try enrollment.pqKey(&address, lookup.group, prior.store_id, prior.root_incarnation);
     {
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
-        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
         {
             var write = try store.beginWriteTxn();
             errdefer write.abort();
             var buf: [192]u8 = undefined;
-            for ([_]enrollment.Identity{ prior, successor }) |id| {
-                const bytes = try std.json.Stringify.valueAlloc(a, id, .{});
-                defer a.free(bytes);
-                try write.put(try enrollment.key(&buf, lookup.group, id.store_id, id.root_incarnation), bytes);
-            }
+            const bytes = try std.json.Stringify.valueAlloc(a, prior, .{});
+            defer a.free(bytes);
+            try write.put(try enrollment.key(&buf, lookup.group, prior.store_id, prior.root_incarnation), bytes);
             try write.put(verifier, &public);
             try begin(a, &write, &prepared, &preps, &.{input}, &context);
             _ = try acknowledge(&write, lookup, 1, prepared.head.revision, original_ack, &context);
@@ -2423,8 +2469,7 @@ test "schema validation publication root adoption preserves acknowledgements ato
             try std.testing.expectEqual(head.ready, next.ready);
             var source = try TestProofs.parentRequest(next, refreshed, TestProofs.ready(refreshed));
             source.signed.proof.identity = prior;
-            source.signed.proof = try source.signed.proof.sign(predecessor, try source.signed.evidenceDigest());
-            try source.signed.countersign(predecessor, &pq);
+            try TestProofs.resign(&source.signed, predecessor, &pq);
             _ = try authorizeParent(&write, source, &context);
             second = try TestProofs.adoptionRequest(next, refreshed, source, 100);
             _ = try adoptRoot(&write, second, &context);
@@ -2434,7 +2479,7 @@ test "schema validation publication root adoption preserves acknowledgements ato
             try std.testing.expectError(error.InvalidControlReceiptPosition, old_image.prepareAdoptionOrReplay(first.proposal.audited.destination, first.proposal.audited.observation));
             var replay_observation = first.proposal.audited.observation;
             replay_observation.rooted.completed = .{ .incarnation = 77, .term = 2, .applied_index = 3 };
-            replay_observation.proof = try replay_observation.proof.sign(try TestProofs.root(), try replay_observation.evidenceDigest());
+            try TestProofs.resign(&replay_observation, try TestProofs.root(), &try TestProofs.signer());
             const replay = (try old_image.prepareAdoptionOrReplay(first.proposal.audited.destination, replay_observation)).?;
             try std.testing.expect(replay.lineage == .raft_replay);
             try std.testing.expectEqual(old_image.owner.root_epoch, replay.expected_epoch);
@@ -2454,8 +2499,9 @@ test "schema validation publication root adoption preserves acknowledgements ato
         const calls = context.verifies;
         var counted: FaultTxn = .{ .base = &read };
         try std.testing.expect((try prepareRootAdoption(&counted, first, &context)).epoch == null);
-        // Eight ledger rows and the original ACK's two enrollment rows.
-        try std.testing.expectEqual(@as(usize, 10), counted.reads);
+        // Eight ledger rows and one enrollment/key pair for each of the
+        // epoch, its parent, the preparation and the archived ACK.
+        try std.testing.expectEqual(@as(usize, 16), counted.reads);
         try std.testing.expectEqual(@as(usize, 0), counted.plan_reads);
         try std.testing.expectEqual(@as(usize, 0), counted.writes);
         try std.testing.expect((try prepareRootAdoption(&read, second, &context)).epoch == null);
@@ -2474,7 +2520,7 @@ test "schema validation publication root adoption preserves acknowledgements ato
         try verifyGroup(a, &read, lookup.group, &context);
     }
     // Replay the checkpoint decoder on the cold ledger, including the
-    // historical hybrid receipt and the successor's classical observations.
+    // predecessor and successor receipts under their own enrolled keys.
     {
         var write = try store.beginWriteTxn();
         defer write.abort();
@@ -2482,9 +2528,19 @@ test "schema validation publication root adoption preserves acknowledgements ato
         const key = try historyKey(lookup, 1, .ready, accepted.proofs[@backingInt(barriers.Stage.ready)]).encode(&buf);
         const archived = try a.dupe(u8, try write.get(key));
         defer a.free(archived);
-        const classical_epoch = try a.dupe(u8, try write.get(try (try rootKey(lookup, 1, 1)).encode(&buf)));
-        defer a.free(classical_epoch);
-        try std.testing.expectEqual(@import("../topology_protocol.zig").schema_validation_publication_version, try retained_proofs.verifyRecord(a, &write, lookup.group, .root_epoch, classical_epoch));
+        const first_epoch = try a.dupe(u8, try write.get(try (try rootKey(lookup, 1, 1)).encode(&buf)));
+        defer a.free(first_epoch);
+        try std.testing.expectEqual(@import("../hybrid_proof.zig").Policy.schema_validation.version(), try retained_proofs.verifyRecord(a, &write, lookup.group, .root_epoch, first_epoch));
+        // Even a correctly signed classical component has no independent
+        // durable form. Check both the point reader and checkpoint decoder.
+        var unsigned = try roots.HistoricalProofRecord.decode(archived);
+        const component = &unsigned.signed.raft;
+        component.schema_validation_mldsa87 = null;
+        component.proof = try component.proof.sign(predecessor, try component.evidenceDigest());
+        try component.proof.verify(try component.evidenceDigest());
+        try std.testing.expectError(error.InvalidCatalogRecord, retained_proofs.verifyPointCountersignature(&write, lookup.group, component.*));
+        const incomplete = try roots.HistoricalProofRecord.init(unsigned);
+        try std.testing.expectError(error.InvalidCatalogRecord, retained_proofs.verifyRecord(a, &write, lookup.group, .proof_history, incomplete.slice()));
         const version = try retained_proofs.verifyRecord(a, &write, lookup.group, .proof_history, archived);
         try std.testing.expectEqual(@import("../hybrid_proof.zig").Policy.schema_validation.version(), version);
         var damaged = try roots.HistoricalProofRecord.decode(archived);
@@ -2500,7 +2556,7 @@ test "schema validation publication root adoption preserves acknowledgements ato
         try std.testing.expectError(error.InvalidCatalogRecord, readParentAuthorization(&write, lookup, 1, second.lineage.retained_parent));
         try std.testing.expect((try readParentAuthorization(&write, lookup, 1, first.lineage.retained_parent)) != null);
         const current = try write.get(try storageKey(lookup, .proof, 1, .ready).encode(&buf));
-        try std.testing.expectEqual(@import("../topology_protocol.zig").schema_validation_publication_version, try retained_proofs.verifyRecord(a, &write, lookup.group, .proof, current));
+        try std.testing.expectEqual(@import("../hybrid_proof.zig").Policy.schema_validation.version(), try retained_proofs.verifyRecord(a, &write, lookup.group, .proof, current));
     }
     // An archive is mandatory recovery evidence, not an optional cache.
     {
@@ -2522,36 +2578,11 @@ test "schema validation publication root adoption preserves acknowledgements ato
 }
 
 test "schema validation publication pre-begin root recovery preserves zero progress through faults restart and later installation" {
-    const signing = local.storage_db_root_signing_identity;
-    const Signer = struct {
-        pq: signing.PqIdentity,
-        public: signing.PqPublicKey,
-
-        fn enroll(self: *const @This(), txn: *local.storage_docstore.DocStore.Txn, head: barriers.Head, address: []u8) ![]const u8 {
-            const enrollment = @import("../store_root_enrollment.zig");
-            const a = std.testing.allocator;
-            var enrolled = try TestProofs.identity(head);
-            enrolled.pq_key_id = self.pq.key_id;
-            const encoded = try std.json.Stringify.valueAlloc(a, enrolled, .{});
-            defer a.free(encoded);
-            var buf: [192]u8 = undefined;
-            try txn.put(try enrollment.key(&buf, head.metadata_group_id, enrolled.store_id, enrolled.root_incarnation), encoded);
-            const verifier = try enrollment.pqKey(address, head.metadata_group_id, enrolled.store_id, enrolled.root_incarnation);
-            try txn.put(verifier, &self.public);
-            return verifier;
-        }
-    };
-    const seed: [32]u8 = @splat(27);
-    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
-    const signer: Signer = .{
-        .pq = .{ .seed = seed, .root_incarnation = (try TestProofs.root()).root_incarnation, .key_id = signing.pqKeyId(&public) },
-        .public = public,
-    };
-    try testBootstrapRootRecovery(.raft, &signer);
-    try testBootstrapRootRecovery(.native, &signer);
+    try testBootstrapRootRecovery(.raft);
+    try testBootstrapRootRecovery(.native);
 }
 
-fn testBootstrapRootRecovery(kind: local.storage_source_authority.Kind, signer: anytype) !void {
+fn testBootstrapRootRecovery(kind: local.storage_source_authority.Kind) !void {
     // Real durable ledger/cryptographic faults. The compiled-owner gate
     // independently issues this proof from an actual native preparation.
     const a = std.testing.allocator;
@@ -2575,24 +2606,20 @@ fn testBootstrapRootRecovery(kind: local.storage_source_authority.Kind, signer: 
     var context: TestContext = .{};
     var request: roots.Request = undefined;
     var address: [192]u8 = undefined;
-    var verifier: []const u8 = undefined;
+    const identity = try TestProofs.identity(prepared.head);
+    const verifier = try @import("../store_root_enrollment.zig").pqKey(&address, lookup.group, identity.store_id, identity.root_incarnation);
     {
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
-        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
         {
             var write = try store.beginWriteTxn();
             errdefer write.abort();
-            verifier = try signer.enroll(&write, prepared.head, &address);
             try begin(a, &write, &prepared, &preparations, &.{input}, &context);
             try write.commit();
         }
         const owner = prepared.owners[0];
         request = try TestProofs.bootstrapRequest(prepared.head, owner, 87);
-        switch (request.proposal) {
-            inline .bootstrap, .native_bootstrap => |*certificate| try certificate.countersign(try TestProofs.root(), &signer.pq),
-            else => unreachable,
-        }
         {
             var read = try store.beginReadTxn();
             defer read.abort();
@@ -2740,6 +2767,7 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
             .physical_root_incarnation = source.physical_root_incarnation,
             .position = TestProofs.position(source, 1),
         }, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
+        try result.countersign(root, &try TestProofs.signer());
     }
     var context: TestContext = .{};
     var first: roots.Request = undefined;
@@ -2748,7 +2776,7 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
     {
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
-        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
         var write = try store.beginWriteTxn();
         errdefer write.abort();
         try begin(a, &write, &prepared, &preparations, &.{input}, &context);
@@ -2762,19 +2790,7 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
             .generation = 4,
             .decision = 79,
         };
-        const signing = local.storage_db_root_signing_identity;
-        const enrollment = @import("../store_root_enrollment.zig");
-        const seed: [32]u8 = @splat(27);
-        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
-        const pq: signing.PqIdentity = .{ .seed = seed, .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
-        var enrolled = signer;
-        enrolled.pq_key_id = pq.key_id;
-        var address: [192]u8 = undefined;
-        const group = reads.Lookup.fromHead(prepared.head).group;
-        const encoded = try std.json.Stringify.valueAlloc(a, enrolled, .{});
-        defer a.free(encoded);
-        try write.put(try enrollment.key(&address, group, enrolled.store_id, enrolled.root_incarnation), encoded);
-        try write.put(try enrollment.pqKey(&address, group, enrolled.store_id, enrolled.root_incarnation), &public);
+        const pq = try TestProofs.signer();
         const original: reads.ReplayControl = .{ .head = prepared.head, .owner = owner };
         var destination = preparations[0].value;
         destination.physical_root_incarnation = 87;
@@ -2854,7 +2870,7 @@ test "schema validation publication sparse recovery discovery bounds live locks 
     var context: TestContext = .{};
     var store = try local.storage_docstore.DocStore.open(a, path, .{});
     defer store.close();
-    try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+    try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
     {
         var write = try store.beginWriteTxn();
         errdefer write.abort();
@@ -3038,7 +3054,7 @@ test "schema validation publication native root recovery keeps real namespace cl
     {
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
-        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
         {
             var write = try store.beginWriteTxn();
             errdefer write.abort();
@@ -3126,7 +3142,7 @@ test "schema validation publication replay discovery separates split owners shar
     {
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
-        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
         var write = try store.beginWriteTxn();
         errdefer write.abort();
         try begin(a, &write, &prepared, &preparations, &.{input}, &context);
@@ -3204,7 +3220,7 @@ test "schema validation publication Raft replay adopts promoted and pre-job snap
     {
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
-        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
         {
             var write = try store.beginWriteTxn();
             errdefer write.abort();
@@ -3219,9 +3235,9 @@ test "schema validation publication Raft replay adopts promoted and pre-job snap
         first = try TestProofs.adoptionRequest(before, accepted, absent_parent, 99);
         first.lineage = .raft_replay;
         first.proposal.audited.destination.value.qualification.installation = null;
-        first.proposal.audited.destination.signature = try (try TestProofs.root()).sign(&try first.proposal.audited.destination.signatureDigest());
+        try first.proposal.audited.destination.signQualified(try TestProofs.root(), &try TestProofs.signer());
         first.proposal.audited.observation.rooted.completed = .{ .incarnation = 77, .term = 2, .applied_index = 3 };
-        first.proposal.audited.observation.proof = try first.proposal.audited.observation.proof.sign(try TestProofs.root(), try first.proposal.audited.observation.evidenceDigest());
+        try TestProofs.resign(&first.proposal.audited.observation, try TestProofs.root(), &try TestProofs.signer());
         {
             var read = try store.beginReadTxn();
             defer read.abort();
@@ -3263,7 +3279,7 @@ test "schema validation publication Raft replay adopts promoted and pre-job snap
             defer write.abort();
             var future = preparations[1];
             future.value.position.?.raft.index = 4;
-            future.proof = try future.proof.sign(try TestProofs.root(), try future.evidenceDigest());
+            try TestProofs.resign(&future, try TestProofs.root(), &try TestProofs.signer());
             const encoded = try PreparationRecord.init(future);
             var buf: [192]u8 = undefined;
             try write.put(try storageKey(lookup, .preparation, 1, .ready).encode(&buf), encoded.slice());
@@ -3327,9 +3343,9 @@ test "schema validation publication Raft replay adopts promoted and pre-job snap
         installation.source.schema_header = null;
         installation.source.applied = .{ .term = 2, .index = 1 };
         installation.through_index = 1;
-        second.proposal.audited.destination.signature = try (try TestProofs.root()).sign(&try second.proposal.audited.destination.signatureDigest());
+        try second.proposal.audited.destination.signQualified(try TestProofs.root(), &try TestProofs.signer());
         second.proposal.audited.observation.rooted.completed = .{ .incarnation = 78, .term = 2, .applied_index = 3 };
-        second.proposal.audited.observation.proof = try second.proposal.audited.observation.proof.sign(try TestProofs.root(), try second.proposal.audited.observation.evidenceDigest());
+        try TestProofs.resign(&second.proposal.audited.observation, try TestProofs.root(), &try TestProofs.signer());
         const adopted = try adoptRoot(&write, second, &context);
         const destination = try readOwner(&write, adopted, 1);
         try std.testing.expectEqual(@as(u64, 2), destination.root_epoch);
@@ -3378,12 +3394,24 @@ pub const ManagedSourceWorkerLedger = if (@import("builtin").is_test) struct {
         var context: TestContext = .{};
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
-        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
         var write = try store.beginWriteTxn();
         errdefer write.abort();
         try begin(a, &write, &prepared, &preps, &.{input}, &context);
         try write.commit();
         return .{ .a = a, .path = path, .control = .{ .head = prepared.head, .owner = prepared.owners[1] } };
+    }
+
+    /// The source worker owns a different physical root from the preparation
+    /// fixture. Retain both verifiers for historical reads after removal.
+    pub fn enrollSource(self: @This(), claim: @import("../store_root_enrollment.zig").Identity, public: *const local.storage_db_root_signing_identity.PqPublicKey) ![32]u8 {
+        var store = try local.storage_docstore.DocStore.open(self.a, self.path, .{});
+        defer store.close();
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        const pin = try TestProofs.enrollRoot(&write, self.control.head, claim, public);
+        try write.commit();
+        return pin;
     }
 
     pub fn submit(self: @This(), bytes: []const u8) !void {
@@ -3449,7 +3477,7 @@ test "schema validation publication parent authorization survives lost replies s
     const request = try TestProofs.parentRequest(prepared.head, prepared.owners[1], null);
     var unscoped = request;
     unscoped.signed.value.origin.namespace = null;
-    unscoped.signed.proof = try unscoped.signed.proof.sign(try TestProofs.root(), try unscoped.signed.evidenceDigest());
+    try TestProofs.resign(&unscoped.signed, try TestProofs.root(), &try TestProofs.signer());
     try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, unscoped.validate());
     const grant_id = try request.id();
     var peer_progress = prepared.head;
@@ -3466,7 +3494,7 @@ test "schema validation publication parent authorization survives lost replies s
     {
         var store = try local.storage_docstore.DocStore.open(a, path, .{});
         defer store.close();
-        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
         {
             var write = try store.beginWriteTxn();
             errdefer write.abort();
@@ -3622,7 +3650,7 @@ test "schema validation publication parent authorization survives lost replies s
         defer write.abort();
         var foreign = preps[1];
         foreign.proof.identity.metadata_incarnation[0] ^= 1;
-        foreign.proof = try foreign.proof.sign(try TestProofs.root(), try foreign.evidenceDigest());
+        try TestProofs.resign(&foreign, try TestProofs.root(), &try TestProofs.signer());
         const record = try PreparationRecord.init(foreign);
         var buf: [192]u8 = undefined;
         try write.put(try storageKey(lookup, .preparation, 1, .ready).encode(&buf), record.slice());
@@ -3656,7 +3684,7 @@ test "schema validation publication coordinator completes durable barriers acros
     var store = try Store.open(a, path, .{});
     var open = true;
     defer if (open) store.close();
-    try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+    try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
     {
         var write = try store.beginWriteTxn();
         errdefer write.abort();
@@ -3822,7 +3850,7 @@ test "schema validation publication durable ledger atomic ACKs decisions evidenc
     var store = try Store.open(a, path, .{});
     var open = true;
     defer if (open) store.close();
-    try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+    try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
 
     {
         var read = try store.beginReadTxn();
@@ -3960,7 +3988,8 @@ test "schema validation publication durable ledger atomic ACKs decisions evidenc
         defer committed.abort();
         var observed: FaultTxn = .{ .base = &committed };
         try std.testing.expect(try (try observeReceipt(&observed, status_request)).isAcknowledged(status_request));
-        try std.testing.expectEqual(@as(usize, 3), observed.reads);
+        // Three ledger reads and the original signer's enrollment/key pair.
+        try std.testing.expectEqual(@as(usize, 5), observed.reads);
         try std.testing.expectEqual(@as(usize, 0), observed.plan_reads);
         try std.testing.expectEqual(@as(usize, 0), observed.writes);
     }
@@ -4173,7 +4202,7 @@ test "schema validation publication admission frame retains raw deduplicated inp
     const request: Begin = .{ .plan = plan.value, .preparations = &preps, .inputs = &.{input} };
     const frame = try encodeBegin(a, request);
     defer a.free(frame);
-    try std.testing.expectEqual(@import("../topology_protocol.zig").schema_validation_publication_version, requiredDecoderVersion(frame));
+    try std.testing.expectEqual(@import("../hybrid_proof.zig").Policy.schema_validation.version(), requiredDecoderVersion(frame));
     try std.testing.expectEqual(@import("../topology_protocol.zig").current_version, requiredDecoderVersion(frame[0..15]));
     var parsed = try parseCommand(a, frame);
     defer parsed.deinit();
@@ -4233,7 +4262,7 @@ test "schema validation publication cancellation is durable before owner admissi
     var context: TestContext = .{};
     var store = try local.storage_docstore.DocStore.open(a, path, .{});
     defer store.close();
-    try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+    try TestProofs.provision(&store, prepared.head, fixture.plan().before.schema_json);
     var head = prepared.head;
     {
         var write = try store.beginWriteTxn();
@@ -4341,7 +4370,7 @@ test "schema validation publication FK dependency admission and final cancellati
     var store = try Store.open(a, path, .{});
     var live = true;
     defer if (live) store.close();
-    try store.put(TestContext.table_key, plan.before.schema_json);
+    try TestProofs.provision(&store, prepared.head, plan.before.schema_json);
     for (1..14) |fail_write| for ([_]bool{ false, true }) |after_write| {
         var write = try store.beginWriteTxn();
         var failing: FaultTxn = .{ .base = &write, .fail_write = fail_write, .after = after_write };
@@ -4489,7 +4518,7 @@ test "schema validation publication FK released root adoption retains history an
     var store = try Store.open(a, path, .{});
     var live = true;
     defer if (live) store.close();
-    try store.put(TestContext.table_key, plan.before.schema_json);
+    try TestProofs.provision(&store, prepared.head, plan.before.schema_json);
     var installed: [2]contract.Header = undefined;
     var released: [2]contract.Header = undefined;
     var request: roots.Request = undefined;
@@ -4636,7 +4665,7 @@ fn typeCohortFaults(is_domain: bool) !void {
         for (prepared.owners, signed) |owner, *proof| proof.* = try TestProofs.preparation(prepared.head, owner);
         const frame = try encodeBegin(a, .{ .plan = decoded.value, .preparations = signed, .inputs = fixture.inputs });
         defer a.free(frame);
-        try std.testing.expectEqual(if (is_domain) @import("../topology_protocol.zig").sql_domain_epoch_version else @import("../topology_protocol.zig").sql_type_epoch_version, requiredDecoderVersion(frame));
+        try std.testing.expectEqual(@import("../hybrid_proof.zig").Policy.schema_validation.version(), requiredDecoderVersion(frame));
     }
     const lookup = Lookup.fromHead(prepared.head);
     const preps = [_]evidence.SignedPreparation{ try TestProofs.preparation(prepared.head, prepared.owners[0]), try TestProofs.preparation(prepared.head, prepared.owners[1]) };
@@ -4654,7 +4683,7 @@ fn typeCohortFaults(is_domain: bool) !void {
     defer if (live) store.close();
     var context: TestContext = .{};
     var buffer: [192]u8 = undefined;
-    try store.put(TestContext.table_key, plan.before.schema_json);
+    try TestProofs.provision(&store, prepared.head, plan.before.schema_json);
     try store.put(try TestContext.participantKey(&buffer, 8), plan.additional_tables[0].before.schema_json);
     try store.put(TestContext.type_key, before_type);
     const admission_writes = block: {
@@ -4813,7 +4842,7 @@ test "schema validation publication sequence retirement journals complete cohort
     defer decoded.deinit();
     const frame = try encodeBegin(a, .{ .plan = decoded.value, .preparations = &proofs, .inputs = fixture.inputs });
     defer a.free(frame);
-    try std.testing.expectEqual(@import("../topology_protocol.zig").sql_sequence_retirement_version, requiredDecoderVersion(frame));
+    try std.testing.expectEqual(@import("../hybrid_proof.zig").Policy.schema_validation.version(), requiredDecoderVersion(frame));
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/sequence-cohort", .{tmp.sub_path}, 0);
@@ -4829,7 +4858,7 @@ test "schema validation publication sequence retirement journals complete cohort
     const meta = try std.json.Stringify.valueAlloc(a, local.system_catalog_domain.Meta{ .revision = 1, .next_id = 100 }, .{});
     defer a.free(meta);
     try store.put(TestContext.sequence_meta_key, meta);
-    try store.put(TestContext.table_key, plan.before.schema_json);
+    try TestProofs.provision(&store, prepared.head, plan.before.schema_json);
     try store.put(try TestContext.participantKey(&buffer, 8), plan.additional_tables[0].before.schema_json);
     try store.put(TestContext.sequence_key, descriptor);
     const admission_writes = block: {
@@ -5034,7 +5063,7 @@ test "schema validation publication sequence cancellation retains exact outcome 
     const meta = try std.json.Stringify.valueAlloc(a, local.system_catalog_domain.Meta{ .revision = 1, .next_id = 100 }, .{});
     defer a.free(meta);
     try store.put(TestContext.sequence_meta_key, meta);
-    try store.put(TestContext.table_key, plan.before.schema_json);
+    try TestProofs.provision(&store, prepared.head, plan.before.schema_json);
     try store.put(try TestContext.participantKey(&buffer, 8), plan.additional_tables[0].before.schema_json);
     try store.put(TestContext.sequence_key, descriptor);
     {

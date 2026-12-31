@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -28,7 +29,7 @@ from pathlib import Path
 import pytest
 
 from recovery import local_transport as local
-from recovery import loopback_storage
+from recovery import loopback_storage, quepaxa_qualification
 from recovery.evidence import canonical_json_sha256
 
 
@@ -73,6 +74,7 @@ MANAGED_SQL_GRANTS = {
         for role in ("shared-role", "separate-roles")
     },
     "test_managed_enrollment.py::test_clustered_managed_relational_range_reads": [
+        "bounded-filtered-point",
         "wide-sparse-256",
         "leader-failover",
         "mixed-mapping-grants",
@@ -195,6 +197,31 @@ def supersession_evidence(catalog):
         "published_revision": 127,
         "cold_revision": 127,
         "cold_applied": 43,
+    }
+
+
+def compaction_evidence(name):
+    mode = quepaxa_qualification.CASES[name]
+    scope = canonical_json_sha256(["inventory", mode])
+    return {
+        "mode": mode,
+        "scope_sha256": scope,
+        "voters": [
+            {
+                "voter": voter,
+                "installed": mode == "installed" and voter == 6,
+                "generation_sha256": canonical_json_sha256([mode, voter]),
+                "snapshot_index": 19,
+                "recovered_index": 21,
+                "dependency_scope_sha256": scope,
+                "roles": ["payload", "primary", "witness"],
+                "store_count": 6,
+                "cold_reopen": True,
+                "local_read": True,
+                "quorum_healthy": True,
+            }
+            for voter in (4, 5, 6)
+        ],
     }
 
 
@@ -437,8 +464,32 @@ def migration_evidence(name):
                 retained_seeds=2,
                 omitted_seeds_rejected=True,
             ),
+            post_recovery=dict(
+                scope="standby_metadata",
+                key_reference="metadata-primary-live",
+                status="verified_clear",
+                key_retirement_authorized=False,
+                primary_scope_id=pin("primary")[:32],
+                standby_scope_id=pin("standby")[:32],
+                verified_copies=8,
+                inventory_sha256=pin("standby-inventory"),
+                archive_sha256=pin("seed"),
+                fence_sha256="b" * 64,
+                durable_lsn=6,
+            ),
         )
     else:
+        groups = [42, 43, 44]
+        inventories = {
+            role: dict(
+                stores=13 if backend == "quepaxa" and role != "7" else 7,
+                verified_copies=28,
+                store_ids_sha256=pin("stores-" + role.removeprefix("retained-")),
+                envelopes_sha256=pin("envelopes-" + role),
+                inventory_sha256=pin("post-" + role),
+            )
+            for role in ("4", "5", "6", "7", "retained-4")
+        }
         steps.update(
             plaintext=dict(rows=3, raw_marker=True, stores=9),
             restore=dict(
@@ -461,11 +512,15 @@ def migration_evidence(name):
                 scope="session_table_journal",
                 store_ids_sha256=pin("enrolled"),
                 voters=3,
+                groups=groups,
                 stores=21,
             ),
             rewrap=dict(
                 scope="session_table_journal",
                 store_ids_sha256=pin("enrolled"),
+                voter_envelopes_sha256=canonical_json_sha256(
+                    {n: inventories[n]["envelopes_sha256"] for n in ("4", "5", "6")}
+                ),
                 stores=21,
                 cancelled_stores=18 if backend == "quepaxa" else 0,
                 predecessor="migration",
@@ -475,13 +530,30 @@ def migration_evidence(name):
             retained=dict(
                 dependencies=7, key_reference="migration", sha256=pin("retained")
             ),
-            retirement=dict(blocked_before_rewrap=28, verified_copies=28),
+            retirement=dict(
+                blocked_before_rewrap=28,
+                verified_copies=28,
+                rewrapped_sha256=pin("envelopes-retained-4"),
+            ),
+            post_recovery=dict(
+                scope="session_table_journal",
+                key_reference="migration",
+                successor="successor",
+                status="verified_clear",
+                key_retirement_authorized=False,
+                placement=[[group, node] for group in groups for node in (4, 5, 7)],
+                retained_sha256=pin("retained"),
+                cold_reopen_sha256=pin("replacement"),
+                released_sha256=pin("rejoined"),
+                inventories=inventories,
+            ),
             replacement=dict(
                 departing=6,
                 incoming=7,
                 groups=3,
                 stores=14,
                 sha256=pin("replacement"),
+                primary_sha256=pin("envelopes-7"),
                 index_name=index,
                 indexed_rows=5,
                 local_index_groups=3 if mode == "document" else 0,
@@ -491,6 +563,7 @@ def migration_evidence(name):
                 rows=13 if backend == "raft" else 10,
                 missed=3,
                 sha256=pin("replacement"),
+                primary_sha256=pin("envelopes-7"),
                 index_name=index,
                 indexed_rows=8,
                 local_index_groups=3 if mode == "document" else 0,
@@ -525,6 +598,22 @@ def migration_evidence(name):
                 plan_blake3=pin("cancelled"), revision=3, groups=3, assignments=9
             )
             steps["retained"]["dependencies"] = 13
+        else:
+            departure = dict(
+                node=6,
+                primary_sha256=inventories["6"]["envelopes_sha256"],
+                root_sha256=pin("root-6"),
+                data_sha256=pin("data-6"),
+                wal_sha256=pin("wal-6"),
+                session_sha256=pin("session-6"),
+            )
+            steps["rewrap"]["raft_departure_sha256"] = canonical_json_sha256(departure)
+            steps["post_recovery"]["raft_departure"] = dict(
+                **departure,
+                removed_groups=groups.copy(),
+                session_copies=3,
+                session_inventory_sha256=pin("post-session-6"),
+            )
 
     def reader(step, **observed):
         steps[step] = dict(
@@ -577,7 +666,7 @@ def migration_evidence(name):
             released_sha256=pin("rejoined"),
             baseline_sha256=pin("rewrapped"),
         )
-    return dict(version=4, backend=backend, mode=mode, observations=steps)
+    return dict(version=5, backend=backend, mode=mode, observations=steps)
 
 
 def takeover_evidence(name):
@@ -631,6 +720,26 @@ def results(path, names, *, volume=False):
                 name="replica_takeover",
                 value=json.dumps(takeover_evidence(name)),
             )
+        if name in local.PAGE_CASES:
+            groups = list(range(local.PAGE_WIDTH + 1, 0, -1))
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="statement_pages",
+                value=json.dumps(
+                    dict(
+                        backend=local.PAGE_CASES[name],
+                        table=100,
+                        instant=1 << 64,
+                        groups=groups,
+                        boundary=[
+                            [node, group, f"{node * 100 + group:032x}"]
+                            for node in (4, 5, 6)
+                            for group in groups[-2:]
+                        ],
+                    )
+                ),
+            )
         if name in local.STATEMENT_CASES:
             ET.SubElement(
                 ET.SubElement(case, "properties"),
@@ -645,6 +754,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name="secondary_index_recovery",
                 value=f"{backend}:{voters}:{profile}",
+            )
+        if name in quepaxa_qualification.CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name=quepaxa_qualification.FIELD,
+                value=json.dumps(compaction_evidence(name)),
             )
         if name in local.MAINTENANCE_JOB_CASES:
             ET.SubElement(
@@ -1235,7 +1351,7 @@ def test_replica_inventory_matches_pytest_collection():
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 80
+    assert len(cases) == 82
     assert cases == sorted(local.expected_cases(matrix))
     backup = "test_backup_restore.py::"
     assert {
@@ -1245,6 +1361,8 @@ def test_replica_inventory_matches_pytest_collection():
         backup + "test_raft_encrypted_frozen_checkpoint_installs_on_replacement",
         backup + "test_quepaxa_encrypted_frozen_replacement[full-history]",
         backup + "test_quepaxa_encrypted_frozen_replacement[checkpoint]",
+        backup + "test_quepaxa_compacted_consensus_key_retirement[local]",
+        backup + "test_quepaxa_compacted_consensus_key_retirement[installed]",
     } <= set(cases)
     assert {
         backup + f"test_encrypted_replica_handoff[{kind}-{backend}]"
@@ -1683,6 +1801,75 @@ def test_managed_sql_inventory_matches_pytest_collection():
     assert cases == sorted(local.expected_cases(matrix)) == sorted(MANAGED_SQL_GRANTS)
 
 
+def test_statement_page_inventory_matches_both_consensus_owners():
+    module = f"{local.PAGE_TEST}.py"
+    cases = set(collected_ids(f"{module}::{local.PAGE_TEST}"))
+    matrix = local.FOCUSED[local.PAGE_FOCUS]
+    assert cases == local.expected_cases(matrix) == local.PAGE_CASES.keys()
+    assert set(local.PAGE_CASES.values()) == {"raft", "quepaxa"}
+    evidence = (
+        local.E2E.parents[1] / "pkg/antfly/src/metadata/storage/statement_evidence.zig"
+    )
+    assert f"pub const per_page = {local.PAGE_WIDTH};" in evidence.read_text()
+    assert f"PAGE_SIZE = {local.PAGE_WIDTH}\n" in (local.E2E / module).read_text()
+
+
+@pytest.mark.parametrize("case", local.PAGE_CASES)
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "backend",
+        "table",
+        "instant",
+        "roster",
+        "ordinal",
+        "store",
+        "voter",
+        "extra",
+        "short",
+        "inline",
+    ],
+)
+def test_statement_page_evidence_binds_published_roster(tmp_path, case, change):
+    matrix = local.FOCUSED[local.PAGE_FOCUS]
+    path = tmp_path / "pages.xml"
+    results(path, [case])
+    tree = ET.parse(path)
+    props = tree.find(".//testcase/properties")
+    fact = props.find("property[@name='statement_pages']")
+    row = json.loads(fact.get("value"))
+    if change == "missing":
+        props.remove(fact)
+    elif change == "duplicate":
+        props.append(fact)
+    elif change == "backend":
+        row["backend"] = "raft" if row["backend"] == "quepaxa" else "quepaxa"
+    elif change == "table":
+        row["table"] = True
+    elif change == "instant":
+        row["instant"] = 1 << 128
+    elif change == "roster":
+        row["groups"][0] = row["groups"][1]
+    elif change == "ordinal":
+        row["boundary"][0][1] = row["groups"][0]
+    elif change == "store":
+        row["boundary"][0][2] = row["boundary"][2][2]
+    elif change == "voter":
+        row["boundary"][0][0] = 6
+    elif change == "extra":
+        row["unknown"] = 0
+    elif change == "short":
+        row["boundary"].pop()
+    else:
+        row["groups"].pop(0)
+    fact.set("value", json.dumps(row))
+    tree.write(path)
+    with pytest.raises(ValueError, match="statement page"):
+        local.verify_results(path, matrix, selection=[case])
+
+
 def test_statement_inventory_matches_pytest_collection():
     expected = local.expected_cases(local.FOCUSED[local.STATEMENT_FOCUS])
     observed = collected_cases("test_replication_conformance.py")
@@ -1990,14 +2177,21 @@ def test_missing_required_case(tmp_path, replacement):
 
 @pytest.fixture
 def tools(tmp_path, monkeypatch):
-    for name in ("candidate", "released", "proxy", "utility"):
+    for name in ("candidate", "proxy", "utility"):
         (tmp_path / name).write_bytes(name.encode())
+    released = tmp_path / "released"
+    released.write_bytes(
+        b"#!/bin/sh\n"
+        b'[ "$#" = 1 ] && [ "$1" = --version ] || exit 1\n'
+        b"echo 'antfly 0.3.12 (zig runtime)' >&2\n"
+    )
+    released.chmod(0o700)
     monkeypatch.setattr(local.shutil, "which", lambda name: str(tmp_path / "utility"))
     return (
         tmp_path / "candidate",
-        tmp_path / "released",
+        released,
         tmp_path / "proxy",
-        hashlib.sha256(b"released").hexdigest(),
+        hashlib.sha256(released.read_bytes()).hexdigest(),
     )
 
 
@@ -2030,6 +2224,13 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
     elif focus == local.REPLICA_FOCUS:
         selection = sorted(local.MIXED_INDEX_CASES, reverse=True)[:2]
         selection.extend(local.MAINTENANCE_JOB_CASES)
+        selection.extend(quepaxa_qualification.CASES)
+        selection.extend(
+            (
+                "test_backup_restore.py::test_encrypted_replica_handoff[document-raft]",
+                "test_backup_restore.py::test_encrypted_lost_volume_recovery[quepaxa-restore-relational]",
+            )
+        )
     commands = []
 
     def run(command, *, cwd, env, **kwargs):
@@ -2070,6 +2271,10 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
         assert set(report["managed_checkpoint_replacement"]) == {"raft", "quepaxa"}
         assert set(report["managed_checkpoint_supersession"]) == {"raft", "quepaxa"}
     elif focus == local.REPLICA_FOCUS:
+        assert report["volume_recovery"]["verified_remounts"] == 2
+        assert report["quepaxa_compaction_recovery"] == {
+            name: compaction_evidence(name) for name in quepaxa_qualification.CASES
+        }
         assert set(report["mixed_index_recovery"]) == set(selection).intersection(
             local.MIXED_INDEX_CASES
         )
@@ -2156,6 +2361,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
     for key in ambient:
         monkeypatch.setenv(key, "ambient")
     monkeypatch.setenv("ANTFLY_PQ_OPENSSL_LIBRARY", "ambient")
+    monkeypatch.setenv("ANTFLY_RELEASED_LAKE_SHA256", "ambient")
     calls = []
 
     def run(directory, matrix, env):
@@ -2164,6 +2370,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
         assert env["ANTFLY_PQ_OPENSSL_LIBRARY"] == str(libcrypto.resolve())
         assert env["ANTFLY_BIN"] == env["ANTFLY_BINARY"] == str(tools[0])
         assert env["ANTFLY_RELEASED_LAKE_BIN"] == str(tools[1])
+        assert env["ANTFLY_RELEASED_LAKE_SHA256"] == tools[3]
         assert (
             env["ANTFLY_ISSUER_PROXY"]
             == env["ANTFLY_KMS_TEST_TLS_PROXY"]
@@ -2185,6 +2392,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch, libcrypto):
     )
     assert report["signed_recovery"] == TIMINGS
     assert report["sha256"]["released"] == tools[3]
+    assert report["released_cli_version"] == "0.3.12"
 
 
 @pytest.mark.parametrize("module", sorted(local.SIGNED_NATIVE))
@@ -2322,9 +2530,59 @@ def test_reject_unqualified_writer_before_start(tools, monkeypatch, change, libc
         released = binary
     else:
         digest = "0" * 64
+    monkeypatch.setattr(
+        local.subprocess, "run", lambda *a, **kw: pytest.fail("probed unpinned writer")
+    )
     monkeypatch.setattr(local, "run_suite", lambda *args: pytest.fail("started"))
     with pytest.raises(ValueError, match="released"):
         local.qualify(binary, released, proxy, digest, openssl_library=libcrypto)
+
+
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize(
+    "version",
+    ["0.3.10", "0.3.13", "0.3.12-dev", "0.3.120", "0.3.12 (zig runtime)\nother"],
+)
+def test_pinned_writer_must_be_exact_release(
+    tools, monkeypatch, libcrypto, focused, version
+):
+    binary, released, proxy, _ = tools
+    released.write_text(released.read_text().replace("0.3.12", version))
+    digest = hashlib.sha256(released.read_bytes()).hexdigest()
+    monkeypatch.setattr(local, "run_suite", lambda *a, **kw: pytest.fail("started"))
+    with pytest.raises(ValueError, match=r"Antfly v0\.3\.12"):
+        if focused:
+            local.qualify_focused(
+                binary,
+                local.RAFT_UPGRADE_FOCUS,
+                released=released,
+                released_sha256=digest,
+            )
+        else:
+            local.qualify(binary, released, proxy, digest, openssl_library=libcrypto)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit", "replaced"])
+def test_release_probe_must_succeed_on_same_build(tools, monkeypatch, failure):
+    binary, released, _, digest = tools
+    builds = {
+        "antfly": local.fingerprint(binary),
+        "released": local.fingerprint(released),
+    }
+
+    def probe(command, *, timeout, check, **kwargs):
+        assert command == [str(released), "--version"]
+        assert timeout > 0 and check
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, timeout)
+        if failure == "exit":
+            raise subprocess.CalledProcessError(1, command)
+        released.write_bytes(b"different")
+        return subprocess.CompletedProcess(command, 0, b"antfly 0.3.12 (zig runtime)\n")
+
+    monkeypatch.setattr(local.subprocess, "run", probe)
+    with pytest.raises(ValueError, match="version"):
+        local.check_released_writer(released, builds, digest)
 
 
 def test_build_replaced_during_run(tools, monkeypatch, libcrypto):
@@ -2656,8 +2914,9 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 29, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 80, {"antfly"}),
+        ("encrypted-replica-recovery", 82, {"antfly"}),
         ("encrypted-statement-recovery", 4, {"antfly"}),
+        ("encrypted-statement-pages", 2, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-controller-takeover", 4, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
@@ -2782,6 +3041,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.REPLICA_FOCUS,
                 local.migration.TAKEOVER_FOCUS,
                 local.STATEMENT_FOCUS,
+                local.PAGE_FOCUS,
                 local.PEER_FOCUS,
                 local.PEER_DISK_FOCUS,
                 local.TENANT_FOCUS,
@@ -2826,6 +3086,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.TENANT_VOLUME_FOCUS,
             local.OWNER_FOCUS,
         )
+        assert env.get("ANTFLY_QUALIFY_STATEMENT_PAGES") == (
+            "1" if focus == local.PAGE_FOCUS else None
+        )
         assert env.get("ANTFLY_E2E_QUEPAXA") == (
             "1"
             if focus
@@ -2835,6 +3098,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.REPLICA_FOCUS,
                 local.migration.TAKEOVER_FOCUS,
                 local.STATEMENT_FOCUS,
+                local.PAGE_FOCUS,
                 local.RESTORE_FOCUS,
                 local.SECONDARY_FOCUS,
                 local.SESSION_FOCUS,
@@ -3088,6 +3352,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert report["quepaxa_session_continuity"] == continuity_metrics("quepaxa")
         assert "signed_recovery" not in report
     if focus == local.REPLICA_FOCUS:
+        assert report["quepaxa_compaction_recovery"] == {
+            name: compaction_evidence(name) for name in quepaxa_qualification.CASES
+        }
         assert report["maintenance_job_recovery"] == {
             name: maintenance_job_evidence(name) for name in local.MAINTENANCE_JOB_CASES
         }
@@ -3101,6 +3368,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             )
         }
     else:
+        assert "quepaxa_compaction_recovery" not in report
         assert "maintenance_job_recovery" not in report
         assert "mixed_index_recovery" not in report
     if focus in (local.REPLICA_FOCUS, local.SESSION_FOCUS):
@@ -3120,6 +3388,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     verified_archive_remounts=2 * count,
                 )
                 if focus == local.TENANT_VOLUME_FOCUS
+                else {"verified_remounts": 8}
+                if focus == local.REPLICA_FOCUS
                 else {"verified_remounts": count}
                 if focus
                 in (
@@ -3694,6 +3964,7 @@ def test_selected_migration_requires_a_cold_remount(tmp_path, name):
     [
         local.NATIVE_FOCUS,
         local.TRANSFER_UPGRADE_FOCUS,
+        local.INDEX_UPGRADE_FOCUS,
         local.STANDBY_FOCUS,
         local.STANDBY_UPGRADE_FOCUS,
         local.migration.FOCUS,
@@ -3710,7 +3981,7 @@ def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
         marker.set(
             "name",
             "encrypted_archive_destination_remount"
-            if focus not in (local.NATIVE_FOCUS, local.TRANSFER_UPGRADE_FOCUS)
+            if marker.get("name") != "encrypted_archive_destination_remount"
             else "encrypted_standby_verifier_remount",
         )
     elif change == "unverified":
@@ -3960,6 +4231,192 @@ def test_index_rejoin_is_required_for_replica_recovery(
     results(path, expected - {case}, volume=True)
     with pytest.raises(ValueError, match=f"missing required tests.*{case_name}"):
         local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("name", sorted(quepaxa_qualification.CASES))
+def test_compaction_recovery_observes_the_verified_cut(name):
+    from blake3 import blake3
+
+    expected = compaction_evidence(name)
+    mode = expected["mode"]
+    scope = {"id": "private-id", "inventory_sha256": "a" * 64}
+    transfer = "bc" * 16
+    group = 17
+    digest = canonical_json_sha256(
+        [scope["id"], scope["inventory_sha256"], group, transfer]
+    )
+    expected["scope_sha256"] = digest
+    copies, uses, receipts, checkpoints = [], [], [], {}
+    for position, voter in enumerate(expected["voters"]):
+        voter["dependency_scope_sha256"] = digest
+        node = str(voter["voter"])
+        ref = f"private-ref-{node}"
+        generation = {
+            "id": node * 32,
+            "selector_sha256": voter["generation_sha256"],
+            "group": group,
+            "snapshot_index": voter["snapshot_index"],
+            "transfer_scope": transfer,
+        }
+        package = "c" * 64
+        copies.append(
+            dict(
+                ref=ref,
+                owner=f"private-owner/{node}",
+                path=f"/private/{node}/wal",
+                quepaxa_generation=generation,
+                quepaxa_package_sha256=package,
+            )
+        )
+        receipts.append(
+            dict(
+                voter=node,
+                cluster="private-cluster",
+                scope_id=scope["id"],
+                inventory_sha256=scope["inventory_sha256"],
+                stores=dict.fromkeys([ref, "a", "b", "c", "d", "e"]),
+                cold_reopen=True,
+                quorum_healthy=True,
+                local_read=True,
+            )
+        )
+        uses.extend(
+            dict(
+                backend="quepaxa",
+                cluster="private-cluster",
+                voter=node,
+                restart_index=position,
+                scope_id=scope["id"],
+                ref=ref,
+                group=group,
+                transfer_scope=transfer,
+                transfer_role=role,
+                generation_id=generation["id"],
+                selector_sha256=generation["selector_sha256"],
+                snapshot_index=generation["snapshot_index"],
+                package_sha256=package,
+            )
+            for role in voter["roles"]
+        )
+        cursor = b"QPC7" if voter["installed"] else b"QPC6"
+        cursor += struct.pack("<QQQ", group, 23, voter["recovered_index"]) + b"x" * 32
+        if voter["installed"]:
+            tag = b"t" * 32
+            generation["install_tag"] = tag.hex()
+            cursor += struct.pack(">Q", generation["snapshot_index"]) + tag
+        checkpoints[node] = {str(group): (cursor + blake3(cursor).digest()).hex()}
+
+    def observe():
+        return quepaxa_qualification.observe(
+            mode,
+            scope=scope,
+            group=group,
+            transfer_scope=transfer,
+            copies=copies,
+            dependencies={
+                "scopes": [scope.copy()],
+                "voter_key_index": {"private-key": uses},
+            },
+            recovery={
+                "voters": receipts,
+                "final": {
+                    "private-cluster": {
+                        "local_reads": list(checkpoints),
+                        "data_checkpoints": checkpoints,
+                    }
+                },
+            },
+        )
+
+    assert observe() == expected
+    for field, wrong in (
+        ("scope_id", "other"),
+        ("transfer_scope", "d" * 32),
+        ("selector_sha256", "e" * 64),
+        ("ref", "other"),
+    ):
+        old = uses[-1][field]
+        uses[-1][field] = wrong
+        with pytest.raises(ValueError, match="QuePaxa compaction recovery"):
+            observe()
+        uses[-1][field] = old
+    if mode == "installed":
+        copies[-1]["quepaxa_generation"]["install_tag"] = "f" * 64
+        with pytest.raises(ValueError, match="installed snapshot claim"):
+            observe()
+
+
+@pytest.mark.parametrize("selected", [False, True], ids=["full", "selected"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "duplicate",
+        "misplaced",
+        "swapped",
+        "duplicate-field",
+        "wrong-scope",
+        "reused",
+        "same-voter",
+        "same-generation",
+        "missing-role",
+        "wrong-receiver",
+        "missing-cold-read",
+        "stale",
+        "raw-data",
+    ],
+)
+def test_compaction_recovery_requires_distinct_cold_voters(tmp_path, selected, fault):
+    matrix = local.FOCUSED[local.REPLICA_FOCUS]
+    cases = sorted(quepaxa_qualification.CASES)
+    selection = cases if selected else None
+    path = tmp_path / "report.xml"
+    suite = results(
+        path, selection or sorted(local.expected_cases(matrix)), volume=True
+    )
+    installed, local_wal = [
+        suite.find(f"./testcase[@name='{name.split('::')[1]}']/properties")
+        for name in cases
+    ]
+    prop = installed.find("property[@name='quepaxa_compaction_recovery']")
+    other = local_wal.find("property[@name='quepaxa_compaction_recovery']")
+    if fault == "missing":
+        installed.remove(prop)
+    elif fault == "duplicate":
+        ET.SubElement(installed, "property", prop.attrib)
+    elif fault == "misplaced":
+        ET.SubElement(ET.SubElement(suite, "properties"), "property", prop.attrib)
+    elif fault == "swapped":
+        prop.set("value", other.get("value"))
+    elif fault == "duplicate-field":
+        prop.set("value", '{"mode":"installed",' + prop.get("value")[1:])
+    else:
+        row = json.loads(prop.get("value"))
+        first, _, receiver = row["voters"]
+        if fault == "wrong-scope":
+            receiver["dependency_scope_sha256"] = "f" * 64
+        elif fault == "reused":
+            first["generation_sha256"] = json.loads(other.get("value"))["voters"][0][
+                "generation_sha256"
+            ]
+        elif fault == "same-voter":
+            receiver["voter"] = first["voter"]
+        elif fault == "same-generation":
+            receiver["generation_sha256"] = first["generation_sha256"]
+        elif fault == "missing-role":
+            receiver["roles"].remove("witness")
+        elif fault == "wrong-receiver":
+            first["installed"], receiver["installed"] = True, False
+        elif fault == "missing-cold-read":
+            receiver["local_read"] = 1
+        elif fault == "stale":
+            receiver["recovered_index"] = receiver["snapshot_index"]
+        else:
+            receiver["path"] = "/private/data/wal"
+        prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="QuePaxa compaction recovery"):
+        local.verify_results(path, matrix, selection=selection)
 
 
 @pytest.mark.parametrize("name", sorted(local.MAINTENANCE_JOB_CASES))
@@ -4379,11 +4836,18 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     binary, old, _, pin = tools
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
+    monkeypatch.setenv("ANTFLY_RELEASED_LAKE_SHA256", "ambient")
     monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
     monkeypatch.setenv("ANTFLY_E2E_QUEPAXA", "1")
 
-    def run(command, *, cwd, env, **kwargs):
+    invoke = local.subprocess.run
+
+    def run(command, *, cwd=None, env, **kwargs):
         assert change in ("none", "replaced")
+        assert "ANTFLY_RELEASED_LAKE_SHA256" not in env
+        if command == [str(old), "--version"]:
+            assert "ANTFLY_RELEASED_RAFT_SHA256" not in env
+            return invoke(command, env=env, **kwargs)
         assert cwd == local.E2E
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
@@ -4417,6 +4881,7 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         return
     report = local.qualify_focused(binary, focus, released=old, released_sha256=pin)
     assert report["sha256"]["released"] == pin
+    assert report["released_cli_version"] == "0.3.12"
     if focus in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS):
         assert "volume_recovery" not in report
         assert len(report["passed"]) == (
@@ -4444,7 +4909,7 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         }[focus]
     )
     assert report["volume_recovery"].get("verified_remounts", 0) == (
-        2 if focus == local.STANDBY_UPGRADE_FOCUS else 0
+        2 if focus in (local.STANDBY_UPGRADE_FOCUS, local.INDEX_UPGRADE_FOCUS) else 0
     )
 
 
@@ -4919,6 +5384,18 @@ def test_recovery_qualification_keeps_the_original_consensus_backend():
         f"test_backup_restore.py::test_released_plaintext_raft_indexed_recovery[raft-{kind}]"
         for kind in ("document", "relational")
     }
+    assert indexed <= local.ARCHIVE_REMOUNT_CASES
+    replica = local.expected_cases(local.FOCUSED[local.REPLICA_FOCUS])
+    assert replica & local.ARCHIVE_REMOUNT_CASES == {
+        f"test_backup_restore.py::test_encrypted_{case}"
+        for kind in ("document", "relational")
+        for case in (
+            f"replica_handoff[{kind}-raft]",
+            f"replica_handoff[{kind}-quepaxa]",
+            f"lost_volume_recovery[raft-{kind}]",
+            f"lost_volume_recovery[quepaxa-restore-{kind}]",
+        )
+    }
     for focus, stale in [
         (
             local.TRANSFER_UPGRADE_FOCUS,
@@ -4939,6 +5416,31 @@ def test_recovery_qualification_keeps_the_original_consensus_backend():
     ]:
         with pytest.raises(ValueError):
             local.selected_cases(local.FOCUSED[focus], [stale])
+
+
+@pytest.mark.parametrize("focus", (local.INDEX_UPGRADE_FOCUS, local.REPLICA_FOCUS))
+def test_selected_same_backend_restore_requires_destination_remount(tmp_path, focus):
+    matrix = local.FOCUSED[focus]
+    path = tmp_path / "results.xml"
+    for name in sorted(local.expected_cases(matrix) & local.ARCHIVE_REMOUNT_CASES):
+        suite = results(path, [name], volume=True)
+        local.verify_results(path, matrix, selection=[name])
+        properties, marker = volume_evidence(suite[0])
+        assert marker.get("name") == "encrypted_archive_destination_remount"
+        # A generic encrypted volume, or a receipt from another fixture,
+        # cannot qualify a cold destination on a one-case rerun.
+        for replacement in (
+            "encrypted_checkpoint_volume",
+            "encrypted_migration_remount",
+        ):
+            marker.set("name", replacement)
+            ET.ElementTree(suite).write(path)
+            with pytest.raises(ValueError, match="encrypted volume evidence"):
+                local.verify_results(path, matrix, selection=[name])
+        properties.remove(marker)
+        ET.ElementTree(suite).write(path)
+        with pytest.raises(ValueError, match="encrypted volume evidence"):
+            local.verify_results(path, matrix, selection=[name])
 
 
 def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
@@ -5854,12 +6356,18 @@ def _scale_line(backend):
 def _engine_results():
     from recovery import encryption_qualification as gate
 
-    scales = {test: _scale_line(backend) for backend, test in gate.PROOF_TESTS.items()}
+    scales = {}
+    for index, (backend, test) in enumerate(gate.PROOF_TESTS.items(), 1):
+        name = "metadata.storage.apply_store.test." + test
+        scales[test] = (
+            f"{index}/2 {name}...{_scale_line(backend)}\n"
+            f"\nTIMING\t100\t200\t300\t400\t{name}\nOK\n"
+        )
+        if index == 2:
+            scales[test] += "2 passed; 0 skipped; 0 failed; 0 leaked.\n"
     return {
-        name: (
-            f"1/1 fixture.test.{name}..."
-            + scales.get(name, "")
-            + "\nwarning: owner shutting down\nOK\n"
+        name: scales.get(
+            name, f"1/1 fixture.test.{name}...\nwarning: owner shutting down\nOK\n"
         )
         for name in (
             *gate.READER_TESTS.values(),
@@ -6101,6 +6609,7 @@ def test_encryption_release_requires_executed_readers_and_scale():
         "absent-reader",
         "replayed-evidence",
         "partial-enrollment",
+        "reused-enrollment",
         "skipped-volume",
         "wrong-profile",
         "missing-platform",
@@ -6231,7 +6740,9 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
             "hosted_catalog_recovery": hashlib.sha256(driver.read_bytes()).hexdigest(),
         },
         quepaxa_enrollment={
-            case: gate.rolling._observations(*gate.rolling.CASES[case], "b" * 64)
+            case: gate.rolling._observations(
+                *gate.rolling.CASES[case], hashlib.sha256(case.encode()).hexdigest()
+            )
             for case in auxiliary
         },
     )
@@ -6245,6 +6756,11 @@ def _release_drills(tmp_path, monkeypatch, fault=None):
         migration["encryption_migrations"][cases[0]] = migration_evidence(cases[1])
     elif fault == "partial-enrollment":
         enrollment["complete"] = False
+    elif fault == "reused-enrollment":
+        stores = enrollment["quepaxa_enrollment"]
+        field = "active_store_inventory_sha256"
+        copied = stores["quepaxa-document-full"][field]
+        stores["quepaxa-document-compacted"][field] = copied
     elif fault == "skipped-volume":
         migration["volume_recovery"]["verified_cases"] -= 1
     elif fault == "wrong-profile":

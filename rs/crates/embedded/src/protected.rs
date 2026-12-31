@@ -398,8 +398,9 @@ impl ProtectedTable<'_> {
     /// and `after_rows`. Once `staged_file_id` appears, omit `after_rows` and
     /// pass that ID and `rows_copied` in `verified_successor`.
     /// Keep `stage_only` for verification or omit it to publish.
-    /// Except on cancellation, `copy_limits` accepts the same per-call
-    /// budgets as [`Self::stage_plaintext_page_json`].
+    /// `copy_limits` accepts the per-call budgets of [`Self::stage_plaintext_page_json`].
+    /// Cancellation accepts only `timeout_ms`. Retry deferred cleanup with the
+    /// same operation ID.
     pub fn rekey_field_json(&self, secret: &[u8], request: &[u8]) -> Result<Vec<u8>> {
         self.db.read_buffer(|h, out| unsafe {
             sys::antfly_db_protected_rekey_field(h, self.name(), slice(secret), slice(request), out)

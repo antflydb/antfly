@@ -25,7 +25,9 @@ pub const Sink = local.api_table_read_source.ScanStreamSink;
 
 pub const path = @import("../internal/routes.zig").managed_range_read;
 pub const content_type = "application/vnd.antfly.managed-range-v1";
-pub const max_request_bytes = 2 * 1024 * 1024;
+pub const max_request_bytes = ColumnTable.RangeOptions.max_request_bytes;
+pub const max_conditions = ColumnTable.RangeOptions.max_conditions;
+pub const public_request_hint_bytes = max_request_bytes / 12;
 pub const timeout_ms = 25 * 1000;
 const magic = "AFRNGE05";
 pub const PageWork = ColumnTable.RangeCursor.Work;
@@ -83,7 +85,7 @@ pub const Request = struct {
         self.expected.validate() catch return error.InvalidCatalogMutation;
         if (!local.common_group_ids.isDataGroupId(self.expected.group_id) or self.publication.table_id != self.expected.namespace.table_id or
             self.publication.grant_revision == 0 or std.mem.allEqual(u8, &self.cohort_digest, 0) or
-            self.private_columns.len > local.storage_lite_protected_documents.definition.max_protected_fields or self.conditions.len > 256)
+            self.private_columns.len > local.storage_lite_protected_documents.definition.max_protected_fields or self.conditions.len > max_conditions)
             return error.InvalidCatalogMutation;
         var key: [key_limit]u8 = undefined;
         _ = try self.lookup.key(&key);
@@ -122,9 +124,35 @@ pub const Request = struct {
         var bytes = ColumnTable.RangeOptions.selectionBytes(self.public_primary_keys, self.public_candidates);
         for (self.conditions) |condition| {
             bytes +|= @sizeOf(ColumnTable.RangeOptions.Condition) +| condition.column.len;
+            if (condition.collation) |name| bytes +|= name.len;
             if (condition.value == .string) bytes +|= condition.value.string.len;
         }
         return bytes;
+    }
+
+    // Predicates may fit by themselves but overflow once the owner grant,
+    // projection and route are present. Measure large opens before reserving
+    // their exact wire storage. Pages and small lookups stay single-pass.
+    fn encodeAlloc(self: Request, a: std.mem.Allocator) ![]u8 {
+        if (self.retainedInputBytes() > public_request_hint_bytes) {
+            var count = std.Io.Writer.Discarding.init(&.{});
+            try std.json.Stringify.value(self, .{}, &count.writer);
+            if (count.fullCount() > max_request_bytes) return error.SqlProgramLimitExceeded;
+            const bytes = try a.alloc(u8, @intCast(count.fullCount()));
+            errdefer {
+                std.crypto.secureZero(u8, bytes);
+                a.free(bytes);
+            }
+            var writer = std.Io.Writer.fixed(bytes);
+            try std.json.Stringify.value(self, .{}, &writer);
+            if (writer.end != bytes.len) return error.InvalidManagedReadResult;
+            return bytes;
+        }
+        const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
+        if (bytes.len <= max_request_bytes) return bytes;
+        std.crypto.secureZero(u8, bytes);
+        a.free(bytes);
+        return error.SqlProgramLimitExceeded;
     }
 
     pub fn matches(self: Request, route: birth.PointRoute) bool {
@@ -492,12 +520,11 @@ pub const Client = struct {
         }
         var lower: [key_limit]u8 = undefined;
         var upper: [key_limit]u8 = undefined;
-        const body = try std.json.Stringify.valueAlloc(a, request, .{});
+        const body = try request.encodeAlloc(a);
         defer {
             std.crypto.secureZero(u8, body);
             a.free(body);
         }
-        if (body.len > max_request_bytes) return error.InvalidCatalogMutation;
         // Hints only order fresh probes. A retained token belongs to one
         // physical owner, including while a new leader takes over.
         var probes = Probes.init(shard, self.voters, captured);
@@ -686,6 +713,58 @@ test "managed relational range stream reserves time only for addressable alterna
     try t.expectEqual(750, try probes.attemptTimeoutMs(&endpoints, 750));
 }
 
+fn rangeTestRequest(group: u64) Request {
+    return .{
+        .lookup = .{ .target = .{ .table = "managed" }, .key_hex = "01", .require_serving = true },
+        .expected = .{ .metadata_incarnation = "01010101010101010101010101010101".*, .metadata_group_id = 1, .group_id = group, .namespace = .{ .table_id = 9, .shard_id = group, .range_id = group } },
+        .publication = .{ .table_id = 9, .policy_id = @splat(1), .catalog_epoch = 2, .ranges = 1, .copies = 2, .installation = @splat(2) },
+        .cohort_digest = @splat(7),
+        .grant = @constCast("grant"),
+        .retained = .open,
+    };
+}
+
+test "managed relational range stream budgets predicate bytes and the complete encoded open" {
+    const t = std.testing;
+    const a = t.allocator;
+    const raw = try a.alloc(u8, max_request_bytes);
+    defer a.free(raw);
+    @memset(raw, 'x');
+
+    // The compiled owner must accept a value wider than 256 KiB without
+    // granting an independent 2 MiB allocation to each public predicate.
+    var budget: ColumnTable.RangeOptions.PredicateBudget = .{};
+    const width = 384 * 1024;
+    try t.expect(budget.charge(10, 1, width));
+    const remainder = budget.remaining;
+    try t.expect(!budget.charge(1, 0, remainder));
+    try t.expect(!budget.charge(std.math.maxInt(u64), 1, 0));
+    try t.expect(budget.charge(1, 0, remainder - 1));
+    try t.expectEqual(0, budget.remaining);
+
+    var request = rangeTestRequest(33);
+    var conditions = [_]Request.Condition{.{ .column = "public_ref", .op = .eq, .value = .{ .string = raw[0..width] } }};
+    request.conditions = &conditions;
+    const base = request.retainedInputBytes();
+    conditions[0].collation = "C";
+    try t.expectEqual(base + 1, request.retainedInputBytes());
+    const wide = try request.encodeAlloc(a);
+    defer a.free(wide);
+    const framing = wide.len - width;
+    try t.expect(framing > 0 and framing < public_request_hint_bytes);
+    conditions[0].value = .{ .string = raw[0 .. max_request_bytes - framing] };
+    const exact = try request.encodeAlloc(a);
+    defer a.free(exact);
+    try t.expectEqual(max_request_bytes, exact.len);
+
+    // Even one extra byte of the grant must fail before allocation.
+    request.grant = @constCast("grant!");
+    try t.expectError(error.SqlProgramLimitExceeded, request.encodeAlloc(t.failing_allocator));
+    @memset(raw[0..width], 1);
+    conditions[0].value = .{ .string = raw[0..width] };
+    try t.expectError(error.SqlProgramLimitExceeded, request.encodeAlloc(t.failing_allocator));
+}
+
 test "managed relational range stream retries only fresh unstarted probes under caller control" {
     const t = std.testing;
     const a = t.allocator;
@@ -755,14 +834,7 @@ test "managed relational range stream retries only fresh unstarted probes under 
             return error.TestUnexpectedResult;
         }
     };
-    const request: Request = .{
-        .lookup = .{ .target = .{ .table = "managed" }, .key_hex = "01", .require_serving = true },
-        .expected = .{ .metadata_incarnation = "01010101010101010101010101010101".*, .metadata_group_id = 1, .group_id = group, .namespace = .{ .table_id = 9, .shard_id = group, .range_id = group } },
-        .publication = .{ .table_id = 9, .policy_id = @splat(1), .catalog_epoch = 2, .ranges = 1, .copies = 2, .installation = @splat(2) },
-        .cohort_digest = @splat(7),
-        .grant = @constCast("grant"),
-        .retained = .open,
-    };
+    const request = rangeTestRequest(group);
     var plan: birth.RangePlan = undefined;
     plan.publication = request.publication;
     plan.shards = &.{.{ .ordinal = 0, .range = request.expected, .cohort_digest = request.cohort_digest, .start = "", .end = null, .replicas = &.{ 0, 1 } }};
@@ -800,6 +872,7 @@ test "managed relational range stream retries only fresh unstarted probes under 
         .{ .initial = .{ .cancel = true }, .expected = error.Canceled },
         .{ .initial = .{ .status = 403, .cancel = true }, .expected = error.Forbidden },
         .{ .initial = .{ .status = 401 }, .expected = error.Forbidden },
+        .{ .initial = .{ .status = 413 }, .expected = error.SqlProgramLimitExceeded },
         .{ .initial = .{ .failure = error.Unauthorized, .cancel = true }, .expected = error.Unauthorized },
         .{ .initial = .{ .failure = error.QueryCanceled }, .expected = error.QueryCanceled },
         .{ .initial = .{ .failure = error.Cancelled }, .expected = error.Cancelled },
@@ -870,6 +943,7 @@ const Receiver = struct {
                     return self.fail(error.InvalidManagedReadResult);
             },
             401, 403 => return self.fail(error.Forbidden),
+            413 => return self.fail(error.SqlProgramLimitExceeded),
             409 => return self.fail(if (self.decoder.expected_snapshot != null) error.RetainedReadRestartRequired else error.CatalogGenerationChanged),
             503 => return self.fail(error.ReadUnavailable),
             504 => return self.fail(error.Timeout),

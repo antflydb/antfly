@@ -1832,29 +1832,13 @@ test "relational index system nullability job row audit checkpoints survive reop
             defer std.crypto.secureZero(u8, &other.seed);
             try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decode(fail.allocator(), proof_bytes, signing_identity.public_key, &try other.verifier()));
 
-            // Only the historical reader accepts a released ASRP v1 frame.
+            // Removing the countersignature cannot yield a second valid frame.
             const json_len = std.mem.readInt(u32, proof_bytes[8..12], .little);
-            const legacy = try alloc.alloc(u8, json_len + 76 + 1);
-            defer alloc.free(legacy);
-            @memcpy(legacy[0 .. 12 + json_len], proof_bytes[0 .. 12 + json_len]);
-            legacy[4] = 1;
-            for (0..2) |extra| {
-                const frame = legacy[0 .. json_len + 76 + extra];
-                if (extra == 1) frame[12 + json_len] = ' ';
-                std.mem.writeInt(u32, frame[8..12], @intCast(json_len + extra), .little);
-                var state = std.crypto.hash.Blake3.init(.{});
-                state.update("antfly/schema-validation-qualified-root-image/v1");
-                state.update(frame[12 .. frame.len - 64]);
-                var signed_digest: [32]u8 = undefined;
-                state.final(&signed_digest);
-                @memcpy(frame[frame.len - 64 ..], &try signing_identity.sign(&signed_digest));
-                try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decode(alloc, frame, signing_identity.public_key, &pq_public));
-                if (extra == 0) {
-                    const historical = try RootEvidence.Evidence.decodeHistorical(alloc, frame, signing_identity.public_key);
-                    try std.testing.expectEqualDeep(result.complete.value, historical.value);
-                    try std.testing.expectError(error.InvalidSchemaValidationJob, historical.verifyCountersignature(&pq_public));
-                } else try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decodeHistorical(alloc, frame, signing_identity.public_key));
-            }
+            const truncated = proof_bytes[0 .. json_len + 12 + 64];
+            try std.testing.expectError(error.InvalidSchemaValidationJob, RootEvidence.Evidence.decode(fail.allocator(), truncated, signing_identity.public_key, &pq_public));
+            var stripped_image = result.complete;
+            stripped_image.image_mldsa87 = null;
+            try std.testing.expectError(error.InvalidSchemaValidationJob, stripped_image.verify(signing_identity.public_key));
         }
         {
             var lease = try database.schema_audit_cache.acquire(io, alloc, database.core.index_manager.resource_manager, database.backend_runtime, false, database.core, physical_root, try F.current(&database), candidate.inputs, .{});

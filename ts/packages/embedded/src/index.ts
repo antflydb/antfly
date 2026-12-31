@@ -91,9 +91,11 @@ export type { JsonInput, Uint64Like } from "./marshal.js";
 export { NATIVE_STACK_SIZE as MIN_THREAD_STACK_SIZE } from "./native.js";
 export type {
   PendingProtectedMigration,
+  ProtectedCopyLimits,
   ProtectedEnrollment,
   ProtectedFileInventory,
   ProtectedKeyDependencies,
+  ProtectedMigrationFinishOptions,
   ProtectedMigrationPageReceipt,
   ProtectedMigrationReceipt,
   ProtectedMigrationWindow,
@@ -102,6 +104,7 @@ export type {
   ProtectedRekeyRequest,
   ProtectedSelectResult,
   ProtectedTable,
+  ProtectedTimeoutOptions,
 } from "./protected.js";
 export { Connection } from "./sql.js";
 export type { SqlColumn, SqlResult } from "./sql-types.js";

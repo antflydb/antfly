@@ -68,9 +68,68 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=compiled timeline owner"
         "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply"
+        "-Dstorage-owner-source-test-filter=native index owner adapter executes fresh permission stages"
         "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
-    targets+=(antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
+    targets+=(antfly-api-table-read-test antfly-sql-command-producer-test
+        antfly-backup-stream-test backup-preflight-test lite-cmd-test)
+    targets+=(functions-test antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
+    targets+=(antfly-metadata-scope-retirement-test antfly-row-filter-test antfly-managed-raft-proof-test antfly-storage-db-enrichment-test)
+    targets+=(antfly-index-proof-recovery-test antfly-metadata-proof-policy-test antfly-schema-validation-publication-test antfly-catalog-contract-test)
+    targets+=(antfly-native-reporter-recovery-test antfly-standalone-native-activation-test antfly-sql-transaction-lifecycle-test)
     release_checks+=(
+        "managed relational range stream budgets predicate bytes and the complete encoded open"
+        "owner descriptor admission blocks same-root publication until encrypted cursors close"
+        "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen"
+        "relational index publication authenticated owner ACKs persist both positions and reject stale authority without namespace churn"
+        "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt"
+        "relational index publication hybrid proof policy follows the accepted delivery through completion"
+        "schema validation publication durable ledger atomic ACKs decisions evidence and cold recovery"
+        "schema validation publication fences new admission but preserves exact replay after SQL command expiry"
+        "native index owner adapter executes fresh permission stages and recovers reserved LSM receipts after restart"
+        "catalog maintenance bounds reconciliation to committed initial placements under one assignment and deadline"
+        "db dense index can reference existing whole-doc embedding enrichment"
+        "provisioned routed searches check cancellation and lookup timeout even without a standby gate"
+        "provisioned routed searches and document reads preserve standby authority through handoff"
+        "provisioned routed searches stop streaming document scans at standby revocation"
+        "distributed txn private COMMIT interrupted rejection retains the sealed purpose for cold recovery"
+        "metadata raft apply store statement frontier caches only an exact pinned preparation"
+        "native reporter enrollment requires an independent physical binding and survives a crash before registration"
+        "relational index publication native reporter CAS is durable atomic and cannot enroll its key"
+        "relational index publication native reporter registration binds identity and CAS preimage"
+        "relational index publication native reporter retirement bounds every commit and resumes partial inventories through snapshot and cold reopen"
+        "relational index publication native restart observation is read only and isolates report namespaces"
+        "standalone native startup activates actual root and fresh reporter after interrupted predecessor without adopting it"
+        "storage.db snapshot admission rechecks privacy before delivering a cold dense result"
+        "storage.db snapshot admission rechecks privacy before delivering ranked text and highlights"
+        "storage.db snapshot admission rechecks privacy before delivering profiled fallback pages"
+        "storage.db snapshot admission replays an ordered cursor from a retained timeline"
+        "file snapshot admission preserves unowned staging files and their quota on failed opens"
+        "file snapshot store rejects replaced protected artifacts through chunk commit and retry"
+        "active chunked fetch lease fences committed artifact expiry"
+        "QuePaxa slot admission rejects replaced successor snapshots through replay and cleanup"
+        "QuePaxa voter snapshot keeps only confirmed bytes when the last reply is canceled"
+        "lite rotations reopen the selected recipient before publication and preserve uncertain commits"
+        "managed checkpoint activation operator budgets input and rejects cancellation before journal mutation"
+        "managed checkpoint activation owner refuses expired requests without sending or retrying"
+        "db shared embedding enrichment serves both protected indexes after a cold open"
+        "db async replay truncation retains durable enrichment debt"
+        "SQL prepared native retirement resumes a lost rollback only for the sealed command"
+        "SQL prepared transaction named lock participant survives bounded cold handoff and resolution without its source"
+        "api http mandatory row filters admit vector query text producers before dispatch"
+        "auth row filter search scopes bind the combined grouped reranker projection"
+        "backup export deadline is restricted to local archive output"
+        "restore input staging checkpoint preserves cancellation and deadline status across the private bridge"
+        "encrypted backup stream transforms stop between frames and retry from immutable input"
+        "AFB2 native and portable exports stop between blob chunks and retry the same source"
+        "lite portable import cancellation and encrypted restore deadlines discard staging and allow retry"
+        "lite promote helper stages backup then submits normal restore request"
+        "lite restore staging stops before manifest publication and keeps committed receipts"
+        "SQL prepared native retirement bounds release work to one confirmed unadmitted command"
+        "SQL managed hash join costs live grouped ordering slots through shared CTE replay"
+        "SQL managed ordered aggregates retain protected lateral fractions across pages"
+        "retained read client search cohort drains a statement owner after standby graph ranked and cursor handoffs"
+        "decision provider cancellation during post-quota revalidation prevents dispatch and retry"
+        "decision functions candidate filtering sorting and aggregates reuse a named binding"
         "db ordered timeline SQL range activation is a durable control without row time"
         "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart"
         "statement lock denials preserve the exact outcome through receipt replay"
@@ -79,6 +138,14 @@ if [[ "$stage" == release ]]; then
         "SQL pgwire native HTTP commit retry preserves an unknown earlier execution on routing rejection"
         "SQL pgwire native full rollback has bounded capacity independent of query preparation and execution"
         "statement recovery never rebinds a rejected installation batch to another voter"
+        "statement recovery checks complete voter coverage before probing a multi-range CREATE"
+        "statement recovery retries only the explicitly busy range in the original admission"
+        "remote metadata source statement discovery confirms the full pending table and reloads the local root"
+        "retained read client SQL owner rediscovery requires an acknowledged unpublished admission rejection"
+        "retained read client SQL admission visits each voter once without replaying transport errors"
+        "retained read client SQL snapshot admission limits acquisition without shortening the retained lease"
+        "SQL managed hash join pagination forwards bound outputs without widening user wildcards"
+        "SQL managed hash join preserves explicit private JSON record fields through materialization"
         "SQL owner minter selection binds activation and capture to each relation in an authenticated transaction"
         "db context sources evaluate antfly filter trees with storage row filters"
         "metadata raft apply store atomically fences table replacement during a range transition"
@@ -106,12 +173,18 @@ if [[ "$stage" == release ]]; then
         "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls"
         "httpx SQL read release fences encoded pages and materialized results after regrant"
         "SQL relation access authorizes each alias before projecting live managed fields"
+        "SQL derived demand keeps DISTINCT keys bound across grouped and ranked stages"
+        "SQL derived demand keeps set output separate from correlated lexical inputs"
+        "SQL derived demand preserves existence after set comparisons grouping and paging"
+        "protected owner-local statement pins reject retained read owner disconnect during page encoding"
+        "retained read owner checks lease through graph and cursor reply encoding"
         "SQL relation access keeps only live ordered projections and every private sort input"
         "SQL relation access resolves protected grouping keys before authorizing aggregate consumers"
         "SQL relation access retains managed input provenance across expression and operator boundaries"
         "managed read resource requirements follow nested producers and reset at every bind"
         "SQL relation access narrows a nullable managed leaf from a preserved mixed join"
         "SQL managed hash join skips decryption on public misses without exporting build keys"
+        "SQL managed hash join preserves selected row order across private scalar projections"
         "SQL managed hash join weighs physical bounds, private frames and authenticated spill"
         "SQL managed hash join explains structural cost without private field names or policy material"
         "SQL managed direct candidates require a common public filter on every global aggregate"
@@ -139,6 +212,8 @@ if [[ "$stage" == release ]]; then
         "IndexManager encrypted vector WAL rollover preserves retained readers across canceled checkpoint and retry"
         "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls"
         "vector block reuse binds retained readers staged blocks and WAL to the storage owner"
+        "vector block same-owner refresh preserves encrypted read-only authority and scratch"
+        "IndexManager encrypted dense capture releases rejected fresh and refreshed generations"
         "retained read client search cohort retains protected storage only with a captured ranked snapshot"
         "selected owner readiness compiled catalog reads hand off before polling cancellation"
         "health server metrics waits are interruptible and restart with a fresh deadline"
@@ -254,6 +329,7 @@ if [[ "$stage" == release ]]; then
         "api http graph operator limits propagate and enforce through public queries"
         "QuePaxa learner resumes interrupted copy only for the same plan and cut"
         "relational integrity restore staging enrolls only a complete released cohort under the current catalog"
+        "relational integrity restore staging replays the sealed reservation on a lagging released Raft voter"
         "restore staging driver shares stable identities and existing destination modes"
         "restore staging driver retains migration pair without source coverage"
         "graph edges wire requires a pinned clock and physical scan budget"
@@ -441,6 +517,7 @@ if [[ "$stage" == release ]]; then
         -Dstrip=true -j1 --summary all 2>&1 | tee "$reports/recovery.log"
     require_tests_passed "$reports/recovery.log" \
         "admitted learner keeps its acknowledged suffix through checkpoint refresh and promotion" \
+        "multi raft learner retries do not rematerialize an immutable checkpoint above the retained tail" \
         "multi raft pending snapshot keeps its payload through a leader change" \
         "leader defers a busy snapshot read without consuming a transfer attempt" \
         "wal replica state async incoming snapshot owns payload and gates installation proof" \
@@ -491,6 +568,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
     -Dtest-filter="remote metadata source pins read affinity for a whole pass" \
     -Dtest-filter="remote metadata source statement preparation" \
+    -Dtest-filter="remote metadata source statement discovery" \
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="statement proof decoder cannot be inferred" \
@@ -526,7 +604,7 @@ if [[ "$stage" == release ]]; then
     # Run the same separately filtered planner and pgwire suites as CI.
     # The engine receipt below requires individual outcomes from this run.
     "${build[@]}" sql-protected-plan-test "${flags[@]}" 2>&1 | tee -a "$reports/component.log"
-    cat "$reports/maintenance.log" >> "$reports/component.log"
+    cat "$reports/cli.log" "$reports/maintenance.log" "$reports/recovery.log" >> "$reports/component.log"
 fi
 # Some test owners permit empty filters. A renamed or moved regression
 # must not silently remove a release gate.

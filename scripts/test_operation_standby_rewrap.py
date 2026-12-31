@@ -738,6 +738,38 @@ def test_promotion_during_scratch_setup_blocks_stopped_writer(operation, monkeyp
     assert op.run("status")["phase"] == "execute"
 
 
+def test_standby_sample_must_cover_final_mount_check(operation, monkeypatch):
+    op = operation
+    execute(op)
+    deadline = None
+    current = standby.current_generations
+
+    def observe(challenge):
+        nonlocal deadline
+        result = op.observe(challenge)
+        state = json.loads(op.checkpoint.read_bytes())["state"]
+        if operations._DISPATCH in state["data"]:
+            deadline = challenge["deadline"]
+        return result
+
+    def slow_controls(pins):
+        result = current(pins)
+        if deadline is not None:
+            patch.setattr(time, "monotonic_ns", lambda: deadline)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(standby, "current_generations", slow_controls)
+        with pytest.raises(operations.OperationFailed) as failed:
+            op.run(callback=observe)
+    report = failed.value.report
+    assert report["phase"] == "execute" and report["error"] == "deadline"
+    assert "expired standby observation" in str(failed.value.__cause__)
+    assert not op.written
+    assert op.run(expected=report["checkpoint_sha256"])["phase"] == "verify"
+    assert op.written == [op.node.store]
+
+
 def test_live_admission_is_reacquired_immediately_before_replace(operation):
     op = operation
     execute(op)

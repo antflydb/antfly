@@ -1703,7 +1703,7 @@ pub const ManagedFileOwnerRef = struct {
         if (!linked) return .{ .native = try self.native.openRange(token, options) };
         const abi = @import("kernel_owner_abi");
         if (options.private_columns.len > local.storage_lite_protected_documents.definition.max_protected_fields or
-            options.conditions.len > 256 or !RangeOptions.validPublicKeys(options.public_primary_keys)) return error.InvalidArgument;
+            options.conditions.len > RangeOptions.max_conditions or !RangeOptions.validPublicKeys(options.public_primary_keys)) return error.InvalidArgument;
         if (options.lower) |bound| if (bound.key.len == 0) return error.InvalidArgument;
         if (options.upper) |bound| if (bound.key.len == 0) return error.InvalidArgument;
         const names = try a.alloc(abi.BorrowedBytes, options.private_columns.len);

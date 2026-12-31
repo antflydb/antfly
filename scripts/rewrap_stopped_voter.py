@@ -719,6 +719,10 @@ def rotate_locked(args, root, fd, pins, auth=None):
         path = paths[name]
         owner = auth.owner if name == "auth" else selected[path]
         check()
+        # The roster or keyring walk may have exhausted the observation
+        # taken at the start of check(). Never renew it inside this batch.
+        if before_rewrap := getattr(args, "before_rewrap", None):
+            before_rewrap()
         rewrap(
             args.antfly, path, owner, args.current, args.successor, deadline=deadline
         )
@@ -804,6 +808,7 @@ def run(
     *,
     check_current=None,
     admit_batch=None,
+    before_rewrap=None,
     deadline=None,
     memory_bytes=None,
     plan_limit=None,
@@ -862,6 +867,7 @@ def run(
     ) as budget:
         args.check_current = check_current
         args.admit_batch = admit_batch
+        args.before_rewrap = before_rewrap
         args.deadline = deadline
         args.memory_bytes = budget.memory_bytes
         args.plan_limit = plan_limit

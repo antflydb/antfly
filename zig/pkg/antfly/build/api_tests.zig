@@ -1197,6 +1197,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-fk-validation-transactions-test", "Verify selected FK validation uses guarded ordinary attachments and durable native transactions")
         .dependOn(&fk_validation_run.step);
     const sql_transaction_lifecycle_tests = b.addTest(.{
+        .name = "sql-transaction-lifecycle-tests",
         .root_module = api_transactions_docid_test_mod,
         .filters = &.{ "SQL prepared transaction", "SQL command scope database", "distributed txn private COMMIT", "distributed txn external coordinator", "distributed txn external session purpose", "distributed txn document revision" },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 28 else 7) * 1024 * 1024 * 1024,
@@ -1337,7 +1338,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "retained read client search cohort distinguishes initial prefix loss from an ambiguous pin",
             "retained read client search cohort bounds completed prefix refresh to one Raft mount",
             "retained read client search cohort keeps one pin when its completed prefix advances",
-            "retained read client search cohort drains a statement owner after the last shared pin",
+            "retained read client search cohort drains a statement owner",
         },
     });
     statement_admission.dependOn(&owner_admission.run(b).step);
@@ -3183,6 +3184,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_join_read_run.step.dependOn(&sql_join_audit.step);
     b.step("antfly-api-sql-join-read-test", "Qualify original joins through native catalog cuts, policy filters and cold owners").dependOn(&sql_join_read_run.step);
     const sql_locking_tests = b.addTest(.{
+        .name = "api-sql-locking-tests",
         .root_module = sql_owner_lifecycle_test_mod,
         .filters = &.{ "mounted SQL original advisory locks", "mounted SQL original table and row locks", "mounted SQL native sync controls", "mounted SQL original prepared transactions", "pgwire transaction preparation", "SQL statement read admission distinguishes availability from corruption and unknown outcomes", "SQL implicit lock cleanup" },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) (if (optimize == .debug) 21 else 12) else 7) * 1024 * 1024 * 1024,

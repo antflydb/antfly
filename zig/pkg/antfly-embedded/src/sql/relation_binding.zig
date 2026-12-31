@@ -169,6 +169,10 @@ pub const Node = struct {
     /// Predicates, joins and ordering can reveal protected values through
     /// membership or sequence even when every projected field is public.
     private_rows: u64 = 0,
+    /// A compiler-owned selection has already established the final row
+    /// sequence. Producers attached for its projection must stream it in
+    /// order. An ordinary derived table starts a new ordering domain.
+    selection_order: bool = false,
     replay_policy: ReplayPolicy = .captured,
     security_barrier: bool = false,
     row_filter: ?catalog.ViewRowFilter = null,
@@ -588,7 +592,7 @@ const Builder = struct {
     const RecursiveFrame = struct { id: usize, query: *const ast.Select, columns: []const Column, parent: ?*const RecursiveFrame };
     const Constraint = struct { expression: *const ast.Scalar, expected: ?ast.ColumnType = null, expected_type: ?scalar.Type = null, type_mismatch: ?anyerror = null };
 
-    const Prepared = struct { source: *const Node, lowered: ast.Select, expressions: []const *const ast.Scalar, types: []scalar.Type };
+    const Prepared = struct { source: *const Node, lowered: ast.Select, distinct_query: ?*const ast.Select = null, expressions: []const *const ast.Scalar, types: []scalar.Type };
 
     fn inferenceExpression(self: *Builder, expression_: *const ast.Scalar, columns: []const Column) anyerror!*const ast.Scalar {
         if (expression_.* == .column) for (columns) |column| {
@@ -904,7 +908,12 @@ const Builder = struct {
         }
         const types = try self.alloc.alloc(scalar.Type, expressions.len);
         @memset(types, .{});
-        try self.prepared.put(self.alloc, query, .{ .source = source, .lowered = lowered, .expressions = expressions, .types = types });
+        const distinct_query = if (normalized.distinct != null) blk: {
+            const saved = try self.alloc.create(ast.Select);
+            saved.* = normalized;
+            break :blk saved;
+        } else null;
+        try self.prepared.put(self.alloc, query, .{ .source = source, .lowered = lowered, .distinct_query = distinct_query, .expressions = expressions, .types = types });
         try leaves.append(self.alloc, query);
     }
 
@@ -1059,22 +1068,38 @@ const Builder = struct {
         self.nodes += 1;
         if (self.nodes > self.node_limit) return error.SqlProgramLimitExceeded;
         const result = try self.alloc.create(Node);
-        const inherited: u64 = switch (operation) {
-            .scan, .singleton, .statement_cte, .recursive_ref, .outer_ref, .literal_rows, .prepared_rows => 0,
-            .materialized_ref => |producer| producer.private_rows,
-            .query => |query| query.source.private_rows,
-            .join => |join| join.left.private_rows | if (join.membership == null) join.right.private_rows else 0,
-            .apply => |apply| apply.left.private_rows | apply.right.private_rows,
-            .recursive => |part| part.seed.private_rows | part.step.private_rows | if (part.all) 0 else privateColumns(columns),
-            .unnest => |part| part.source.private_rows | privateColumns(columns),
-            .set => |part| part.left.private_rows | part.right.private_rows | if (part.comparesRows()) privateColumns(columns) else 0,
+        const Inherited = struct { private_rows: u64, selection_order: bool = false };
+        const inherited: Inherited = switch (operation) {
+            .scan, .singleton, .statement_cte, .recursive_ref, .outer_ref, .literal_rows, .prepared_rows => .{ .private_rows = 0 },
+            .materialized_ref => |producer| .{ .private_rows = producer.private_rows },
+            .query => |query| .{
+                .private_rows = query.source.private_rows,
+                .selection_order = query.preserve_scope and query.statement.order_by.len != 0,
+            },
+            .join => |join| .{
+                .private_rows = join.left.private_rows | if (join.membership == null) join.right.private_rows else 0,
+                .selection_order = join.left.selection_order,
+            },
+            .apply => |apply| .{
+                .private_rows = apply.left.private_rows | apply.right.private_rows,
+                .selection_order = apply.left.selection_order,
+            },
+            .recursive => |part| .{ .private_rows = part.seed.private_rows | part.step.private_rows | if (part.all) 0 else privateColumns(columns) },
+            .unnest => |part| .{ .private_rows = part.source.private_rows | privateColumns(columns) },
+            .set => |part| .{ .private_rows = part.left.private_rows | part.right.private_rows | if (part.comparesRows()) privateColumns(columns) else 0 },
             .values => |arms| blk: {
                 var mask: u64 = 0;
                 for (arms) |arm| mask |= arm.private_rows;
-                break :blk mask;
+                break :blk .{ .private_rows = mask };
             },
         };
-        result.* = .{ .columns = columns, .private_rows = inherited | row_inputs, .operation = operation, .replay_policy = replayPolicy(operation) };
+        result.* = .{
+            .columns = columns,
+            .private_rows = inherited.private_rows | row_inputs,
+            .selection_order = inherited.selection_order,
+            .operation = operation,
+            .replay_policy = replayPolicy(operation),
+        };
         // Nested query executors receive a virtual table. Keep the already
         // resolved input contract on that frame instead of rediscovering
         // private fields by looking at its generated column names.
@@ -1328,22 +1353,25 @@ const Builder = struct {
     }
     fn lower(self: *Builder, source: *const Node, statement: ast.Select) !ast.Select {
         const requested = if (statement.columns.len == 0 and !statement.count_all) &[_]ast.Projection{.{ .wildcard = true }} else statement.columns;
-        // Set and VALUES envelopes forward the explicit arm results. This
-        // implicit projection is not an author-written star on a new scope.
-        const expanded = if (statement.columns.len == 0 and (statement.set_operation != null or statement.values_arms.len != 0)) forward: {
-            // Correlated execution adds lexical inputs to the source.
-            // Keep their ordinals available for binding, but only local
-            // arm columns belong to the row returned by the envelope.
-            const fields = try self.alloc.alloc(ast.Projection, source.columns.len);
+        // Set, VALUES and compiler wrappers forward already bound results.
+        // Applying wildcard policy again would silently drop explicitly
+        // selected private values. Keep ordinal references (including duplicate
+        // labels) on the normal referenceColumn authorization path below.
+        const expanded = if (statement.columns.len == 0 and (statement.forward_bound_outputs or statement.set_operation != null or statement.values_arms.len != 0)) forward: {
+            const all = try self.alloc.alloc(ast.Projection, source.columns.len);
             var count: usize = 0;
             for (source.columns, 0..) |column, index| {
-                if (column.outer_level != 0) continue;
-                fields[count] = .{ .bound_column = index, .alias = column.name };
+                // Lateral captures and hidden ORDER BY producers are inputs,
+                // never outputs of the wrapped query.
+                if (column.outer_level != 0 or (statement.forward_bound_outputs and !column.visible)) continue;
+                all[count] = .{ .bound_column = index, .alias = column.name };
                 count += 1;
             }
-            break :forward fields[0..count];
+            if (statement.forward_bound_outputs and count == 0) return error.UndefinedColumn;
+            break :forward all[0..count];
         } else try expandWildcards(self.alloc, source.columns, requested, null);
         var result = statement;
+        result.forward_bound_outputs = false;
         result.source = null;
         result.ctes = &.{};
         result.set_operation = null;
@@ -1430,7 +1458,8 @@ const Builder = struct {
         for (statement.windows, windows) |definition, *out| {
             const wrapped = try self.scalarNode(.{ .call = .{ .name = "row_number", .args = &.{}, .window = definition.window } });
             const rewritten = try self.expression(source.columns, wrapped, &.{});
-            out.* = .{ .name = definition.name, .window = rewritten.call.window.? };
+            out.* = definition;
+            out.window = rewritten.call.window.?;
         }
         result.windows = windows;
         if (result.predicate) |predicate_| {
@@ -1768,7 +1797,7 @@ const Builder = struct {
             rewritten.* = try self.lowerSubqueries(query.*, scope, depth);
             return self.derivedContext(rewritten, alias, names, scope, depth + 1, resolve_unknown);
         }
-        var child = if (prepared) |entry| entry.source else try self.querySource(query.*, scope, depth + 1);
+        const child = if (prepared) |entry| entry.source else try self.querySource(query.*, scope, depth + 1);
         var lowered = if (prepared) |entry| entry.lowered else try self.lower(child, query.*);
         if (self.shape_only) {
             const expressions = try self.constrainSelect(child, lowered);
@@ -1805,6 +1834,43 @@ const Builder = struct {
             };
             lowered.columns = projections;
         };
+        if (lowered.distinct != null) {
+            const lexical = if (prepared) |entry| entry.distinct_query orelse query else query;
+            return self.derivedDistinct(child, lexical, lowered, alias, names, resolve_unknown);
+        }
+        return self.bindDerived(child, lowered, alias, names, resolve_unknown, query.required_output_columns);
+    }
+
+    // A derived iterator consumes the physical child directly. Asking the
+    // flat row binder to lower DISTINCT would create a second relation whose
+    // slots do not belong to that child. Keep both phases in this builder.
+    fn derivedDistinct(self: *Builder, source: *const Node, lexical: *const ast.Select, lowered: ast.Select, alias: []const u8, names: []const []const u8, resolve_unknown: bool) anyerror!*const Node {
+        const distinct = @import("distinct_lowering.zig");
+        const normalized = try @import("order_aliases.zig").normalize(self.alloc, lexical.*);
+        var projection = distinct.projectionInput(lowered);
+        var adapter: ResolveAdapter = .{ .backend = self.backend, .table = try self.virtualTable(source.columns) };
+        const compiled: compiler.Compiled = .{ .arena = undefined, .statement = .{ .select = projection }, .parameter_count = @intCast(self.parameters.len) };
+        const shape = try describe.bindProjectionInput(self.alloc, adapter.iface(), &compiled, self.parameters);
+        const outer = try distinct.lowerResolved(self.alloc, normalized, shape.columns, source.columns, null);
+        const stage = outer.source.?.derived;
+        if (stage.phase_scope != null) {
+            // DISTINCT ON filters on a generated row number. Rebind the
+            // forwarded values and rank against the same input slots. Text
+            // search and residual predicates were already lowered once.
+            var rank = stage.query.*;
+            rank.predicate = null;
+            projection = try self.lower(source, rank);
+            projection.predicate = lowered.predicate;
+        }
+        const inner = try self.bindDerived(source, projection, stage.alias, stage.columns, true, null);
+        try self.applyDerivedScope(inner, stage, &.{}, 0);
+        const result = try self.lower(inner, outer);
+        return self.bindDerived(inner, result, alias, names, resolve_unknown, lexical.required_output_columns);
+    }
+
+    fn bindDerived(self: *Builder, source: *const Node, statement: ast.Select, alias: []const u8, names: []const []const u8, resolve_unknown: bool, required_width: ?usize) anyerror!*const Node {
+        var child = source;
+        var lowered = statement;
         if (child.operation == .join and child.operation.join.correlation and lowered.predicate != null) {
             const join = child.operation.join;
             const expression_ = lowered.predicate.?.scalar;
@@ -1819,7 +1885,7 @@ const Builder = struct {
         for (bound.parameter_types, self.parameters) |hint, *parameter| if (hint != null) {
             parameter.* = hint;
         };
-        if (query.required_output_columns) |width| if (bound.columns.len != width) return error.InvalidSqlSyntax;
+        if (required_width) |width| if (bound.columns.len != width) return error.InvalidSqlSyntax;
         if (names.len != 0 and names.len != bound.columns.len) return error.InvalidSqlParameters;
         const columns = try self.alloc.alloc(Column, bound.columns.len);
         for (bound.columns, columns, 0..) |column, *out, index| {
@@ -1921,6 +1987,29 @@ const Builder = struct {
         const result = try self.nodeWithRows(columns, if (self.shape_only) .singleton else .{ .recursive = .{ .id = id, .seed = seed, .step = step, .all = set.all } }, seed.private_rows | step.private_rows | if (set.all) 0 else loop);
         try self.recursive_nodes.put(self.alloc, cte.query, result);
         return self.recursiveAlias(result, alias);
+    }
+
+    fn applyDerivedScope(self: *Builder, result: *const Node, query: @FieldType(ast.Relation, "derived"), scope: []const ast.Cte, depth: usize) anyerror!void {
+        if (query.phase_scope) |phase| {
+            if (phase.columns.len != result.columns.len) return error.InvalidSqlBackendResponse;
+            const original = if (self.shape_only) try self.querySource(query.query.*, scope, depth + 1) else if (result.operation == .query) result.operation.query.source else return error.InvalidSqlBackendResponse;
+            const grouped_scope = if (phase.grouped) try self.alloc.create([]const Column) else null;
+            if (grouped_scope) |domain| domain.* = original.columns;
+            for (@constCast(result.columns), phase.columns) |*column, reference| {
+                if (reference) |name| {
+                    const source_column = try field(original.columns, name);
+                    column.name = source_column.name;
+                    column.qualifier = source_column.qualifier;
+                    column.scope = source_column.scope;
+                    column.visible = source_column.visible;
+                    column.unqualified_visible = source_column.unqualified_visible;
+                } else column.visible = false;
+            }
+            if (result.columns.len != 0) @constCast(result.columns)[0].grouped_scope = grouped_scope;
+        }
+        if (query.hidden) for (@constCast(result.columns)) |*column| {
+            column.visible = false;
+        };
     }
 
     fn relation(self: *Builder, input: *const ast.Relation, scope: []const ast.Cte, depth: usize) anyerror!*const Node {
@@ -2294,26 +2383,7 @@ const Builder = struct {
             },
             .derived => |query| blk: {
                 const result = if (query.preserve_scope) try self.selectionStage(query.query.*, scope, depth + 1) else try self.derived(query.query, query.alias, query.columns, scope, depth + 1);
-                if (query.phase_scope) |phase| {
-                    if (phase.columns.len != result.columns.len) return error.InvalidSqlBackendResponse;
-                    const original = if (self.shape_only) try self.querySource(query.query.*, scope, depth + 1) else if (result.operation == .query) result.operation.query.source else return error.InvalidSqlBackendResponse;
-                    const grouped_scope = if (phase.grouped) try self.alloc.create([]const Column) else null;
-                    if (grouped_scope) |domain| domain.* = original.columns;
-                    for (@constCast(result.columns), phase.columns) |*column, reference| {
-                        if (reference) |name| {
-                            const source_column = try field(original.columns, name);
-                            column.name = source_column.name;
-                            column.qualifier = source_column.qualifier;
-                            column.scope = source_column.scope;
-                            column.visible = source_column.visible;
-                            column.unqualified_visible = source_column.unqualified_visible;
-                        } else column.visible = false;
-                    }
-                    if (result.columns.len != 0) @constCast(result.columns)[0].grouped_scope = grouped_scope;
-                }
-                if (query.hidden) for (@constCast(result.columns)) |*column| {
-                    column.visible = false;
-                };
+                try self.applyDerivedScope(result, query, scope, depth);
                 break :blk result;
             },
             .join => |join| blk: {
@@ -2794,7 +2864,7 @@ const Inputs = struct {
                 }
                 for (part.args) |arg| try self.expression(arg);
                 if (part.filter) |filter| try self.expression(filter);
-                if (part.window) |spec| try self.window(spec);
+                if (part.window) |spec| try self.window(spec, null);
             },
             .case_when => |part| {
                 for (part.branches) |branch| {
@@ -2827,12 +2897,17 @@ const Inputs = struct {
         if (key.expression) |expr| try self.expression(expr) else if (key.position == null) try self.field(key.field);
     }
 
-    fn window(self: *Inputs, spec: ast.Window) !void {
+    fn window(self: *Inputs, spec: ast.Window, staged: ?[]const bool) !void {
+        if (staged) |mask| if (mask.len != spec.partition.len + spec.order.len) return error.InvalidSqlBackendResponse;
         if (spec.reference) |name| {
             if (self.named_windows) |named| self.private_sources |= named.get(name) orelse 0;
         }
-        for (spec.partition) |part| try self.expression(part);
-        for (spec.order) |key| try self.order(key);
+        for (spec.partition, 0..) |part, i| {
+            if (staged == null or staged.?[i]) try self.expression(part);
+        }
+        for (spec.order, spec.partition.len..) |key, i| {
+            if (staged == null or staged.?[i]) try self.order(key);
+        }
     }
 
     fn selection(self: *Inputs, statement: ast.Select, table: ?*const catalog.Table) !void {
@@ -2866,9 +2941,10 @@ fn markSelect(alloc: Allocator, needed: *std.StringHashMapUnmanaged(void), state
     var inputs: Inputs = .{ .names = .{ .alloc = alloc, .needed = needed } };
     for (statement.columns) |item| try inputs.projection(item);
     try inputs.selection(statement, null);
-    // Lowering preserves named-window input demand even for an unused
-    // definition. Its staged scalar subqueries retain cardinality errors.
-    for (statement.windows) |definition| try inputs.window(definition.window);
+    // Active uses already contain the expanded window. Binding checked
+    // every declaration's grants. Only staged scalar subqueries still
+    // require evaluation of an otherwise unused definition.
+    for (statement.windows) |definition| if (definition.staged_inputs) |mask| try inputs.window(definition.window, mask);
     for (statement.order_by) |key| try inputs.order(key);
 }
 
@@ -2935,7 +3011,7 @@ pub const ProjectionProtection = struct {
             // Named windows can inherit earlier definitions. An unrelated
             // declaration must not taint the public ranking in this one.
             var named: Inputs = .{ .names = names, .sources = provenance, .named_windows = &windows };
-            try named.window(definition.window);
+            try named.window(definition.window, null);
             if (named.private_sources != 0) try windows.put(a, definition.name, named.private_sources);
         }
         var selection: Inputs = .{ .names = names, .sources = provenance, .private_sources = rows, .named_windows = &windows };
@@ -3295,15 +3371,15 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             if (grouped_prunable) {
                 const outputs = try builder.alloc.alloc(bool, node.columns.len);
                 for (outputs, node.columns) |*output, column| output.* = needed.contains(column.internal);
-                @constCast(node).operation.query.output_needed = outputs;
                 const original = query.binding.aggregate.?;
                 const active = if (std.mem.allEqual(bool, outputs, true)) original else active: {
                     const projected = try builder.alloc.create(@import("aggregate_binding.zig").Bound);
-                    projected.* = try @import("aggregate_binding.zig").project(builder.alloc, original, outputs);
+                    projected.* = try @import("aggregate_binding.zig").projectDemand(builder.alloc, original, outputs);
                     @constCast(node).operation.query.binding.aggregate = projected;
                     @constCast(node).operation.query.binding.scalars = projected.input;
                     break :active projected;
                 };
+                @constCast(node).operation.query.output_needed = outputs;
                 for (active.input.required) |ordinal| try needed.put(builder.alloc, active.input.columns[ordinal].name, {});
                 const Constants = struct {
                     fn mark(alloc: Allocator, map: *std.StringHashMapUnmanaged(void), program: *const scalar.Program, offset: usize, names: []const []const u8) !void {
@@ -3321,6 +3397,11 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
                 for (active.outputs) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 for (active.orders) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 if (active.having) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
+                // WITHIN GROUP evaluates a percentile's fraction against the
+                // grouped frame. Its row input and output slot contain no
+                // reference to the fraction's captured outer columns.
+                for (active.ordered) |plan| if (plan.direct) |*program|
+                    try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 // The active typed inputs already include grouping, HAVING,
                 // ordering and live reducer dependencies. Visiting the old
                 // projection AST would resurrect discarded argument programs.
@@ -3819,7 +3900,7 @@ pub const JoinPlanning = struct {
         if (source.operation != .join or source.restrictsPushdown()) return source;
         const join = source.operation.join;
         if (join.kind != .left and join.kind != .right and join.kind != .full) return source;
-        if (join.correlation or join.membership != null or join.output_order != null or
+        if (source.selection_order or join.correlation or join.membership != null or join.output_order != null or
             source.columns.len != join.left.columns.len + join.right.columns.len) return source;
         const program = predicate orelse return source;
         if (!purePredicate(program)) return source;
@@ -3875,7 +3956,7 @@ pub const JoinPlanning = struct {
     fn collect(self: *JoinPlanning, node: *const Node) bool {
         if (node.operation == .join) {
             const join = node.operation.join;
-            if (join.kind != .inner or join.correlation or join.membership != null or join.output_order != null or join.left_keys.len == 0 or join.left_keys.len != join.right_keys.len) return false;
+            if (join.kind != .inner or join.left.selection_order or join.correlation or join.membership != null or join.output_order != null or join.left_keys.len == 0 or join.left_keys.len != join.right_keys.len) return false;
             const condition = join.condition orelse return false;
             if ((equalities(condition) orelse return false) != join.left_keys.len) return false;
             if (!self.collect(join.left) or !self.collect(join.right)) return false;

@@ -277,16 +277,17 @@ def report(gen):
     )
 
 
-def auth_report(node):
+def auth_report(node, offset=0):
     row = report(1)
     row.pop("wal_controls")
     row.update(
-        store_id=f"{100 + node:032x}",
-        sha256=f"{100 + node:064x}",
+        store_id=f"{offset + 100 + node:032x}",
+        sha256=f"{offset + 100 + node:064x}",
         wrapping_key_id=f"{node}-auth",
     )
     row["key_dependency"].update(
-        member=f"antfly/auth-store/v1/{200 + node:032x}", key_reference=f"{node}-auth"
+        member=f"antfly/auth-store/v1/{offset + 200 + node:032x}",
+        key_reference=f"{node}-auth",
     )
     return row
 
@@ -883,28 +884,23 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
     corrupt = False
 
     def read(command):
-        if command[-1].endswith("root_identity.checkpoint"):
-            incarnation = (
-                bytes([int(command[command.index("exec") + 1].split("-")[-1])]) * 16
-            )
-            import zlib
+        import zlib
 
-            raw = (
-                b"AFROOTI1"
-                + (1).to_bytes(4, "little")
-                + (bytes([4]) * 16 if clone else incarnation)
-            )
-            raw += (zlib.crc32(raw) ^ int(corrupt)).to_bytes(4, "little")
-        else:
-            raw = (
-                b"QPC2"
-                + (12).to_bytes(8, "little")
-                + (7).to_bytes(8, "little")
-                + index.to_bytes(8, "little")
-                + prefix
-            )
-            raw += blake3(raw).digest()
-        return base64.b64encode(raw)
+        node = int(command[command.index("exec") + 1].split("-")[-1])
+        assert f"group-12/node-{node}/quepaxa-applied.v1" in command[-1]
+        root = (
+            b"AFROOTI1" + (1).to_bytes(4, "little") + bytes([4 if clone else node]) * 16
+        )
+        root += (zlib.crc32(root) ^ int(corrupt)).to_bytes(4, "little")
+        raw = (
+            b"QPC2"
+            + (12).to_bytes(8, "little")
+            + (7).to_bytes(8, "little")
+            + index.to_bytes(8, "little")
+            + prefix
+        )
+        raw += blake3(raw).digest()
+        return b"\n".join(map(base64.b64encode, (root, raw)))
 
     monkeypatch.setattr(data, "run", read)
     for node in data.DATA:
@@ -1540,6 +1536,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
     if fault == "missing":
         del drill.forwards[5]
     reads = []
+    stores = []
 
     def read(node, *, local):
         assert local
@@ -1548,6 +1545,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
             raise RuntimeError("local replica behind")
 
     monkeypatch.setattr(drill, "check_rows", read)
+    monkeypatch.setattr(drill, "stores", stores.append)
     monkeypatch.setattr(drill, "pvc_uid", observed.__getitem__)
     monkeypatch.setattr(
         drill, "placement", lambda: (10,) if fault == "placement" else (9,)
@@ -1558,6 +1556,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
 
     def confirm_prior():
         assert reads == list(data.DATA)
+        assert stores == list(data.DATA)
         if fault == "lost-earlier-restart":
             raise RuntimeError("previous voter changed")
 
@@ -2255,7 +2254,7 @@ def data_cursor(group, app, index, prefix=b"h"):
     return (payload + blake3(payload).digest()).hex()
 
 
-def add_checkpoints(report):
+def add_checkpoints(report, *, incarnation="ab" * 16):
     groups = report["groups"] if "groups" in report else [report["group"]]
 
     from recovery.kind_receipts import data_roster
@@ -2267,7 +2266,7 @@ def add_checkpoints(report):
         generations={g: {n: 1 for n in r["voters"]} for g, r in roster.items()},
     )
     report["placement_sha256"] = placement_digest(
-        "ab" * 16, roster, report["data_placement"]
+        incarnation, roster, report["data_placement"]
     )
 
     def placements(offline=None):
@@ -2324,10 +2323,20 @@ def add_checkpoints(report):
         row["data_checkpoints"] = sample([row["voter"]], 16)
 
 
-def fleet_report(audit="kind-volume-recovery"):
+def fleet_report(
+    audit="kind-volume-recovery", *, instance=0, incarnation="ab" * 16, shards=1
+):
     catalog = audit == "kind-catalog-rotation"
+    assert shards in (1, 3) and (not catalog or shards == 1)
+
+    def ranges():
+        return dict(group=17) if shards == 1 else dict(groups=[13, 9, 25])
+
     voters = [1, 2, 3] if catalog else [4, 5, 6, 1, 2, 3]
-    claims = {node: f"pvc-{node}" for node in voters}
+    prefix = f"{instance}-" if instance else ""
+    offset = instance * 1000
+    claims = {node: f"{prefix}pvc-{node}" for node in voters}
+    auth = {node: auth_report(node, offset) for node in voters}
     report = dict(
         status="verified",
         audit=audit,
@@ -2337,9 +2346,9 @@ def fleet_report(audit="kind-volume-recovery"):
             dict(
                 voter=node,
                 pvc_uid=claims[node],
-                auth=auth_report(node),
-                inventory_pod_uid=f"prepare-{node}",
-                interrupted_pod_uid=f"old-{node}",
+                auth=auth[node],
+                inventory_pod_uid=f"{prefix}prepare-{node}",
+                interrupted_pod_uid=f"{prefix}old-{node}",
                 worker_stops=[
                     "checkpointed",
                     "pinned",
@@ -2348,52 +2357,54 @@ def fleet_report(audit="kind-volume-recovery"):
                     "interruption_removed",
                     "created",
                 ],
-                resumed_pod_uid=f"new-{node}",
-                checkpoint_sha256=str(node) * 64,
+                resumed_pod_uid=f"{prefix}new-{node}",
+                checkpoint_sha256=f"{offset + node:064x}"
+                if instance
+                else str(node) * 64,
             )
             for node in voters
         ],
     )
-    report["offline_writes"] = 3
+    report["offline_writes"] = 3 * shards
     report["cold_catalog"] = dict(
         pvc_uids=[claims[n] for n in (1, 2, 3)],
         tables=7 if catalog else 1,
-        auth_sha256=[auth_report(n)["sha256"] for n in (1, 2, 3)],
+        auth_sha256=[auth[n]["sha256"] for n in (1, 2, 3)],
     )
     for index, check in enumerate(report["rolling_checks"]):
         rows = [3, 5, 7, 7, 7, 7][index]
         check["tables"] = rows if catalog else 1
         if not catalog:
-            check.update(group=17, local_rows_per_voter=rows)
+            check.update(**ranges(), local_rows_per_voter=rows * shards)
     if catalog:
         report.update(backend="quepaxa-catalog", catalog_writes=8)
     else:
         report.update(
-            group=17,
-            writes=8,
-            post_recovery_writes=1,
+            **ranges(),
+            writes=8 * shards,
+            post_recovery_writes=shards,
             isolated_reopens=[
                 dict(
                     voter=n,
                     pvc_uid=claims[n],
-                    local_rows=7,
-                    auth_sha256=auth_report(n)["sha256"],
+                    local_rows=7 * shards,
+                    auth_sha256=auth[n]["sha256"],
                 )
                 for n in (4, 5, 6)
             ],
         )
     if audit == "kind-volume-recovery":
         report.update(
-            writes=9,
-            post_restore_writes=1,
-            restored_envelopes=30,
+            writes=9 * shards,
+            post_restore_writes=shards,
+            restored_envelopes=30 if shards == 1 else 54,
             volumes=[
                 dict(
                     voter=n,
                     source_uid=claims[n],
-                    restored_auth_sha256=auth_report(n)["sha256"],
+                    restored_auth_sha256=auth[n]["sha256"],
                     source_volume=f"source-{n}",
-                    restored_uid=f"new-{n}",
+                    restored_uid=f"{prefix}new-{n}",
                     restored_volume=f"restored-{n}",
                     source_volume_uid=f"old-volume-{n}",
                     restored_volume_uid=f"new-volume-{n}",
@@ -2406,8 +2417,8 @@ def fleet_report(audit="kind-volume-recovery"):
             ],
         )
     if "isolated_reopens" in report:
-        add_checkpoints(report)
-    return add_receipts(report)
+        add_checkpoints(report, incarnation=incarnation)
+    return add_receipts(report, incarnation=incarnation, offset=offset)
 
 
 @pytest.mark.parametrize(
@@ -2509,7 +2520,7 @@ def test_restart_report_covers_rolling_inventory(audit):
 
 
 @pytest.fixture
-def kind_suite(tmp_path, monkeypatch):
+def kind_suite(tmp_path, monkeypatch, request):
     from datetime import UTC, datetime
     from recovery import kind
 
@@ -2520,11 +2531,16 @@ def kind_suite(tmp_path, monkeypatch):
             return datetime(2026, 12, 18, 10, 25, tzinfo=UTC)
 
     monkeypatch.setattr(kind, "datetime", Clock)
+    shards = getattr(request, "param", 1)
     reports = [
         lite_report(),
         fleet_report("kind-catalog-rotation"),
-        fleet_report("kind-data-rotation"),
-        fleet_report("kind-volume-recovery"),
+        fleet_report(
+            "kind-data-rotation", instance=1, incarnation="bc" * 16, shards=shards
+        ),
+        fleet_report(
+            "kind-volume-recovery", instance=2, incarnation="cd" * 16, shards=shards
+        ),
     ]
     inputs = []
     for i, report in enumerate(reports):
@@ -2538,6 +2554,17 @@ def kind_suite(tmp_path, monkeypatch):
         path.write_text(json.dumps(report))
         inputs.append((path, hashlib.sha256(path.read_bytes()).hexdigest()))
     return inputs
+
+
+@pytest.mark.parametrize("kind_suite", [3], indirect=True)
+def test_kind_suite_allows_repeated_group_numbers_in_independent_catalogs(kind_suite):
+    from recovery import kind
+
+    summary = kind.qualify_suite(
+        kind_suite, "ab" * 32, cluster="restore-fixture", shards=3, max_age=300
+    )
+    assert summary["status"] == "consistent" and summary["shards"] == 3
+    assert len(summary["drills"]) == 4
 
 
 def test_kind_suite_requires_complete_pinned_local_evidence(kind_suite, capsys):
@@ -2602,6 +2629,76 @@ def test_kind_suite_reconciles_each_drill_before_publication(kind_suite, field, 
     path.write_text(json.dumps(report))
     kind_suite[-1] = (path, hashlib.sha256(path.read_bytes()).hexdigest())
     with pytest.raises(ValueError):
+        kind.qualify_suite(
+            kind_suite, "ab" * 32, cluster="restore-fixture", shards=1, max_age=300
+        )
+
+
+@pytest.mark.parametrize(
+    "reuse",
+    [
+        "whole drill",
+        "incarnation",
+        "pod",
+        "PVC",
+        "checkpoint",
+        "auth root",
+        "store",
+        "envelope",
+        "data root",
+    ],
+)
+def test_kind_suite_rejects_reused_rotation_evidence(kind_suite, reuse):
+    from recovery import kind
+
+    path = kind_suite[2][0]
+    data = json.loads(path.read_bytes())
+    volume = json.loads(kind_suite[3][0].read_bytes())
+    restart = data["rotation_restarts"][0]
+    prior = volume["rotation_restarts"][0]
+    if reuse == "whole drill":
+        # All data steps occur in the volume drill. Stripping its extra
+        # stages and changing the final write count must not earn two passes.
+        data = {k: volume[k] for k in data}
+        data.update(audit="kind-data-rotation", writes=8)
+    elif reuse == "incarnation":
+        data.update(
+            fleet_report("kind-data-rotation", instance=1, incarnation="cd" * 16)
+        )
+    elif reuse == "pod":
+        restart["inventory_pod_uid"] = prior["resumed_pod_uid"]
+    elif reuse == "PVC":
+        claim = volume["volumes"][0]["restored_uid"]
+        restart["pvc_uid"] = data["isolated_reopens"][0]["pvc_uid"] = claim
+        for check in data["rolling_checks"]:
+            check["pvc_uids"][str(restart["voter"])] = claim
+    elif reuse == "checkpoint":
+        restart["checkpoint_sha256"] = prior["checkpoint_sha256"]
+    elif reuse == "auth root":
+        restart["auth"]["key_dependency"]["member"] = prior["auth"]["key_dependency"][
+            "member"
+        ]
+    elif reuse == "data root":
+        for row, original in zip(data["rotations"], volume["rotations"], strict=True):
+            if row["voter"] == restart["voter"] and not row["key_dependency"][
+                "member"
+            ].startswith("quepaxa-"):
+                row["key_dependency"]["member"] = original["key_dependency"]["member"]
+    else:
+        field = "store_id" if reuse == "store" else "envelope_sha256"
+        data["rotations"][0][field] = volume["rotations"][0][field]
+
+    rows = data["rotations"] + data["catalog_rotations"]
+    for entry in data["rotation_restarts"]:
+        entry["rotation_receipts_sha256"] = kind.rotation_receipt_digest(
+            rows, entry, data["binary_sha256"]
+        )
+    # Both receipts are internally consistent and independently pinned.
+    qualify_report(data, "ab" * 32, shards=1)
+    path.write_text(json.dumps(data))
+    kind_suite[2] = (path, hashlib.sha256(path.read_bytes()).hexdigest())
+    role = "incarnation" if reuse == "whole drill" else reuse
+    with pytest.raises(ValueError, match=f"reused {role} across kind drills"):
         kind.qualify_suite(
             kind_suite, "ab" * 32, cluster="restore-fixture", shards=1, max_age=300
         )
@@ -2870,25 +2967,7 @@ def test_kind_fleet_rejects_matching_empty_digest(source):
 
 
 def multi_volume_report():
-    report = fleet_report()
-    for check in [report, *report["rolling_checks"]]:
-        del check["group"]
-        check["groups"] = [13, 9, 25]
-    for check in report["rolling_checks"]:
-        check["local_rows_per_voter"] *= 3
-    for item in report["isolated_reopens"]:
-        item["local_rows"] *= 3
-    for key in (
-        "writes",
-        "offline_writes",
-        "post_recovery_writes",
-        "post_restore_writes",
-    ):
-        report[key] *= 3
-    report["restored_envelopes"] = 54
-    if "isolated_reopens" in report:
-        add_checkpoints(report)
-    return add_receipts(report)
+    return fleet_report(shards=3)
 
 
 @pytest.mark.parametrize("fixture", [fleet_report, multi_volume_report])
@@ -2921,6 +3000,75 @@ def test_volume_capture_matches_the_rotated_voter(fixture, fault):
         volumes[0].pop("capture_sha256", None)
     with pytest.raises(ValueError, match="volume capture"):
         qualify_report(report, None)
+
+
+@pytest.mark.parametrize("shards", [1, 3])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "catalog",
+        "data",
+        "restored_uid",
+        "restored_volume",
+        "restored_volume_uid",
+        "restored_path_sha256",
+        "missing",
+        "duplicate",
+        "version",
+        "count",
+        "unbound",
+        "extra",
+        "cold_cut",
+        "write_cut",
+    ],
+)
+def test_volume_restore_joins_cold_receipts_to_the_replacement(shards, fault):
+    from recovery.kind import volume_restore_digest
+
+    report = fleet_report(shards=shards)
+    copies = report["volumes"]
+    index = 0 if fault == "catalog" else 3
+    left, right = copies[index : index + 2]
+    fields = (
+        "restored_uid",
+        "restored_volume",
+        "restored_volume_uid",
+        "restored_path_sha256",
+    )
+    if fault in ("catalog", "data"):
+        # The six replacements still have unique, non-source identities.
+        for field in fields:
+            left[field], right[field] = right[field], left[field]
+    elif fault in fields:
+        left[fault] = "ab" * 32 if fault == "restored_path_sha256" else "another"
+    elif fault == "missing":
+        del left["reopened"]
+    elif fault in ("duplicate", "version", "count"):
+        if fault == "duplicate":
+            left["reopened"] = right["reopened"]
+        elif fault == "version":
+            left["reopened"]["version"] = True
+        else:
+            left["reopened"]["envelopes"] = float(left["reopened"]["envelopes"])
+        # A self-consistent digest cannot replace a voter-specific cold reopen.
+        left["restore_sha256"] = volume_restore_digest(report, left)
+    elif fault == "unbound":
+        del left["restore_sha256"]
+    elif fault == "extra":
+        left["other_voter"] = right["voter"]
+    else:
+        # Both checkpoint histories still satisfy monotonic progress.
+        group = str(report.get("group", 13))
+        for row in report["post_restore_checkpoints"].values():
+            row[group] = data_cursor(int(group), 17, 19)
+        if fault == "cold_cut":
+            # Confirm an independent later write before varying only the
+            # cold sample. Both observations must be part of the receipt.
+            add_receipts(report)
+            qualify_report(report, None, shards=shards)
+            report["restored_checkpoints"]["4"][group] = data_cursor(int(group), 17, 18)
+    with pytest.raises(ValueError, match="volume restore"):
+        qualify_report(report, None, shards=shards)
 
 
 def test_multi_shard_kind_recovery_requires_owners_and_exact_range_order():

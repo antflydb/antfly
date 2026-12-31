@@ -128,6 +128,56 @@ fn expectKey(owner: *db.DB, key: []const u8, readers: usize) !void {
     try t.expectEqual(readers, generation.readers.load(.acquire));
 }
 
+const Promotion = struct {
+    receipt: fencing.Receipt,
+    handoff: ha.PromotionHandoff,
+    table_store: [16]u8,
+};
+
+fn reopenPromotion(arena: std.mem.Allocator, directory: []const u8, key_path: []const u8, expected: Promotion) !void {
+    // Require existing encrypted WALs. An empty log created during the
+    // verification pass must not count as recovered promotion authority.
+    var fence = try fencing.Store.open(a, (try path(arena, directory, "fence")).ptr, .{
+        .wal_options = .{ .directory_keyring = .{ .keyring_path = key_path, .owner = "fence", .create_if_missing = false } },
+    });
+    defer fence.close();
+    const receipt = fence.currentBorrowed() orelse return error.MissingPromotionFence;
+    try fencing.validateReceiptBinding(receipt, .{ .old_primary_id = "source", .parent_identity = identity });
+    try t.expectEqualDeep(expected.receipt, receipt);
+    try t.expectEqualStrings("standby-a", receipt.promoted_node_id);
+    try t.expectEqual(2, receipt.required_lsn);
+    try t.expectEqual(receipt.required_lsn, receipt.observed_lsn);
+    try t.expectEqual(receipt.observed_lsn + 1, expected.handoff.switch_lsn);
+    try t.expect(!receipt.forced);
+
+    const log = try path(arena, directory, "receive");
+    const progress = try path(arena, directory, "progress");
+    var receiver = receiverOptions(key_path);
+    receiver.receive_log_options.wal_options.directory_keyring.?.create_if_missing = false;
+    receiver.progress_wal_options.directory_keyring.?.create_if_missing = false;
+    const persisted = (try ha.readPersistedIdentity(a, progress.ptr, receiver)) orelse return error.MissingProgress;
+    try t.expectEqualDeep(receipt.identity, persisted);
+    const handoff = recovered: {
+        var standby = try ha.Standby.open(a, log.ptr, progress.ptr, identity, receiver);
+        defer standby.close();
+        try t.expectEqualDeep(persisted, standby.identitySnapshot());
+        const cut = expected.handoff.switch_lsn;
+        try t.expectEqualDeep(ha.Progress{ .received_lsn = cut, .applied_lsn = cut, .safe_read_lsn = cut }, standby.currentProgress());
+        break :recovered try standby.promotedPrimaryHandoff();
+    };
+    try t.expectEqualDeep(expected.handoff, handoff);
+    try t.expect(handoff.receive_store_id != null);
+    // Use the recovered handoff rather than the original in-memory receipt.
+    var primary = try Primary.openPromotedFromStandby(a, log.ptr, (try path(arena, directory, "slots")).ptr, handoff, .{
+        .replication_log_options = receiver.receive_log_options,
+        .slot_store_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = key_path, .owner = "promoted-slots", .create_if_missing = false } } },
+    });
+    defer primary.close();
+    try t.expectEqualDeep(receipt.identity, primary.identity);
+    try t.expectEqual(handoff.switch_lsn, primary.lastLsn());
+    try t.expectEqual(handoff.next_lsn, primary.nextLsn());
+}
+
 fn collect(root: []const u8, expected: usize) !void {
     var result = try gc.prune(a, .{
         .root = root,
@@ -180,7 +230,7 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
     }
     const b_pin = try pin.retain(a, io, root, "gen-b");
     defer b_pin.close(io);
-    {
+    const active: Promotion = mounted: {
         const a_pin = try pin.retain(a, io, root, "gen-a");
         defer a_pin.close(io);
         var publisher = try Primary.open(a, (try path(arena, root, "log")).ptr, (try path(arena, root, "slots")).ptr, identity, .{
@@ -241,12 +291,15 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         // the same log. The older reader still owns its original physical cut.
         var replacement = try db.DB.open(a, next_db, options(&next, &published));
         defer replacement.close();
-        const handoff = blk: {
+        const promotion: Promotion = blk: {
             var candidate = try ha.Standby.open(a, next_log.ptr, (try path(arena, second, "progress")).ptr, identity, next_options);
             defer candidate.close();
             try replay(&publisher, &candidate, &replacement, 1);
             try replay(&publisher, &candidate, &replacement, 2);
             try expectKey(&replacement, "b", 0);
+            const table_store = replacement.core.primary_store_owner.lsmBackend().?.statementReadStats().?.store_id;
+            const prior_store = prior.core.primary_store_owner.lsmBackend().?.statementReadStats().?.store_id;
+            try t.expect(!std.mem.eql(u8, &prior_store, &table_store));
             {
                 const current = try cursor(route, &replacement);
                 defer current.deinit();
@@ -284,9 +337,13 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
             published.beginPromotion();
             try t.expectError(error.HAReadRequiresPrimary, stale.next(a, 1));
             _ = try candidate.promote(receipt.promotionRequest());
-            break :blk try candidate.promotedPrimaryHandoff();
+            break :blk .{
+                .receipt = (try fence.current(arena)) orelse return error.MissingPromotionFence,
+                .handoff = try candidate.promotedPrimaryHandoff(),
+                .table_store = table_store,
+            };
         };
-        var promoted = try Primary.openPromotedFromStandby(a, next_log.ptr, (try path(arena, second, "slots")).ptr, handoff, .{
+        var promoted = try Primary.openPromotedFromStandby(a, next_log.ptr, (try path(arena, second, "slots")).ptr, promotion.handoff, .{
             .replication_log_options = next_options.receive_log_options,
             .slot_store_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = next.path, .owner = "promoted-slots" } } },
         });
@@ -305,14 +362,20 @@ fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode
         expired.deinit();
         try t.expectError(error.RetainedReadNotFound, registry.borrow(short, scope, .cursor, retained_fixture.expires_ns));
         try expectKey(&prior, "a", 0);
-    }
+        // A live owner still holds the activation receipt after readers
+        // drain. The collector must wait for closure of the runtime as well.
+        try collect(root, 0);
+        break :mounted promotion;
+    };
     try collect(root, 1);
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, first, .{}));
     try t.expectError(error.FileNotFound, tmp.dir.access(io, "generations/gen-a", .{}));
     try tmp.dir.deleteFile(io, "a.json");
+    try reopenPromotion(arena, second, next.path, active);
     var reopened = try db.DB.open(a, next_db, options(&next, null));
     defer reopened.close();
     try expectKey(&reopened, "b", 0);
+    try t.expectEqual(active.table_store, reopened.core.primary_store_owner.lsmBackend().?.statementReadStats().?.store_id);
     try t.expectEqual(2, try reopened.replicationAppliedSequence());
     var value = (try reopened.lookup(a, "doc:a", .{})) orelse return error.NotFound;
     defer value.deinit(a);

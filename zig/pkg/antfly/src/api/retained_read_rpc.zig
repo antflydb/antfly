@@ -452,7 +452,7 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
         },
         .graph_page => {
             const graph = input.graph_page_request orelse return error.InvalidRetainedReadQuery;
-            var page = try owner.graphPage(alloc, scope, input.token orelse return error.InvalidRetainedReadToken, .{
+            return owner.graphPage(alloc, scope, input.token orelse return error.InvalidRetainedReadToken, .{
                 .index = graph.index,
                 .key = graph.key,
                 .edge_types = graph.edge_types,
@@ -461,8 +461,6 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
                 .limits = graph.limits,
                 .execution_deadline_ns = deadline,
             });
-            defer page.deinit(alloc);
-            return encode(alloc, .{ .graph_page = page });
         },
         .renew_snapshot => {
             // Build the acknowledgement before mutation: allocation failure
@@ -490,12 +488,7 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             errdefer owner.registry.close(token, scope) catch {};
             return encode(alloc, .{ .token = token, .ranked_v1 = mode });
         },
-        .ranked_graph_keys => {
-            const token = input.token orelse return error.InvalidRetainedReadToken;
-            const allowed = try owner.authorizeRankedGraphKeys(scope, token, input.connection, alloc, input.ranked_graph_keys.?);
-            defer alloc.free(allowed);
-            return std.json.Stringify.valueAlloc(alloc, GraphDecisions{ .token = token, .allowed = allowed }, .{});
-        },
+        .ranked_graph_keys => return owner.authorizeRankedGraphKeys(scope, input.token orelse return error.InvalidRetainedReadToken, input.connection, alloc, input.ranked_graph_keys.?),
         .ranked_bind_scope => {
             try owner.bindRankedScope(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_scope.?);
             return encode(alloc, .{ .ranked_v1 = .scoped });
@@ -604,26 +597,9 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             errdefer owner.registry.close(token, scope) catch {};
             return encode(alloc, .{ .token = token });
         },
-        .next => {
-            const token = input.token orelse return error.InvalidRetainedReadToken;
-            var page = try owner.next(alloc, scope, token, input.sequence, input.limit);
-            defer page.deinit();
-            // Cursor has advanced. Encoding failure poisons it instead of
-            // allowing a retry to omit a page without an explicit failure.
-            errdefer owner.registry.close(token, scope) catch {};
-            return native_page.encode(alloc, input.sequence, page.rows, page.after);
-        },
-        .range_proofs => {
-            const proofs = try owner.rangeProofs(alloc, scope, input.token orelse return error.InvalidRetainedReadToken);
-            defer alloc.free(proofs);
-            return encode(alloc, .{ .range_proofs = proofs });
-        },
-        .normalize => {
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            const writes = try owner.normalize(arena.allocator(), scope, input.token orelse return error.InvalidRetainedReadToken, input.writes);
-            return encode(alloc, .{ .writes = writes });
-        },
+        .next => return owner.next(alloc, scope, input.token orelse return error.InvalidRetainedReadToken, input.sequence, input.limit),
+        .range_proofs => return owner.rangeProofs(alloc, scope, input.token orelse return error.InvalidRetainedReadToken),
+        .normalize => return owner.normalize(alloc, scope, input.token orelse return error.InvalidRetainedReadToken, input.writes),
         .close => {
             try owner.registry.close(input.token orelse return error.InvalidRetainedReadToken, scope);
             return encode(alloc, .{});

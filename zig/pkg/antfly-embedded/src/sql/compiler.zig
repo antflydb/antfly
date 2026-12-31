@@ -2396,6 +2396,9 @@ const Parser = struct {
             const materialized = try self.alloc.create(ast.Select);
             materialized.* = .{
                 .source = try self.relationNode(.{ .table = .{ .name = .{ .table = "$record_output\x00" } } }),
+                // The required (name type, ...) declaration above fixes the
+                // output list. A caller's wildcard still binds outside it.
+                .forward_bound_outputs = true,
                 .ctes = try self.alloc.dupe(ast.Cte, &.{.{
                     .name = "$record_output\x00",
                     .query = query,
@@ -5774,7 +5777,7 @@ const Parser = struct {
             query.* = nested.select;
             const source = try self.alloc.create(ast.Relation);
             source.* = .{ .derived = .{ .query = query, .alias = "$parenthesized" } };
-            return .{ .select = try self.selectFinish(.{ .source = source }) };
+            return .{ .select = try self.selectFinish(.{ .source = source, .forward_bound_outputs = true }) };
         }
         if (self.keyword(.match)) return .{ .select = try self.graphMatch() };
         if (self.keyword(.select)) {

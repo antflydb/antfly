@@ -13293,11 +13293,19 @@ fn consumerTests() type {
             var committed: Recorder = .{ .first_code = 409, .first_body = "topology changed", .last = .committed, .moving = true };
             try std.testing.expectError(error.AbortDecisionNotDurable, committed.run());
             try std.testing.expectEqual(@as(usize, 3), committed.calls);
+            // Once the route rejects this principal, even the original
+            // coordinator's status requires a new authorized operation.
+            for ([_]u16{ 401, 403 }) |code| {
+                for ([_]bool{ false, true }) |scoped| {
+                    var denied = Recorder{ .first_code = code, .scoped = scoped };
+                    try std.testing.expectError(error.AbortDecisionNotDurable, denied.run());
+                    try std.testing.expectEqual(@as(usize, 1), denied.calls);
+                }
+            }
             var failures = [_]Recorder{
                 .{ .first = .committed },
                 .{ .unavailable = true },
                 .{ .first_code = 409, .first_body = "decision conflict" },
-                .{ .first_code = 403 },
                 .{ .first_body = "gateway timeout" },
             };
             for (&failures) |*failed| {
@@ -15386,6 +15394,7 @@ fn consumerTests() type {
                 acknowledgement_failure: bool = false,
                 acknowledgement_calls: usize = 0,
                 coordinator_resolve_calls: usize = 0,
+                status_calls: usize = 0,
                 coordinator_retry_sync_level: ?db_mod.types.SyncLevel = null,
                 follower_sync_level: ?db_mod.types.SyncLevel = null,
 
@@ -15437,6 +15446,7 @@ fn consumerTests() type {
                 }
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.status_calls += 1;
                     if (group_id == 7001 and self.retry_ambiguous_coordinator) return .pending;
                     if (group_id == 7001 and self.first_committed) return .committed;
                     return .pending;
@@ -15459,9 +15469,12 @@ fn consumerTests() type {
 
             var recorder = Recorder{};
             const txn_id = try parseTxnIdHex("1234567890abcdef1234567890abcdef");
-            for ([_]anyerror{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired }) |failure| {
+            // The worker committed, but its caller received only a denial.
+            // It cannot assert durability, probe status or contact followers
+            // until a new authorized recovery observes that decision.
+            for ([_]anyerror{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.Forbidden, error.Unauthorized }) |failure| {
                 recorder = .{ .post_commit_policy_failure = failure };
-                try std.testing.expectError(error.CommitVisibilityNotSatisfied, executeMultiTableCommit(
+                try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommit(
                     std.testing.allocator,
                     FakeCatalog.iface(),
                     recorder.worker(),
@@ -15473,6 +15486,10 @@ fn consumerTests() type {
                     null,
                 ));
                 try std.testing.expect(recorder.first_committed);
+                try std.testing.expectEqual(@as(usize, 1), recorder.coordinator_resolve_calls);
+                try std.testing.expectEqual(@as(usize, 0), recorder.status_calls);
+                try std.testing.expectEqual(@as(usize, 0), recorder.acknowledgement_calls);
+                try std.testing.expect(recorder.follower_sync_level == null);
                 try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
             }
             recorder = .{};

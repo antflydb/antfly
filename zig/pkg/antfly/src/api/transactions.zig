@@ -5304,6 +5304,22 @@ pub const SessionRegistry = struct {
         txn_id: db_mod.types.TxnId,
         context: RoutingContext,
     ) !SessionInfo {
+        return (try self.beginAdmittedControlled(alloc, req, owner_node_id, principal, overlay, connection_id, txn_id, context)).info;
+    }
+
+    /// Retain the incarnation issued by BEGIN. Reading the lease after the
+    /// connection bind could adopt a replacement lease on the same node.
+    pub fn beginAdmittedControlled(
+        self: *SessionRegistry,
+        alloc: std.mem.Allocator,
+        req: BeginRequest,
+        owner_node_id: u64,
+        principal: ?[]const u8,
+        overlay: []const setting_catalog.OverlayEntry,
+        connection_id: ?[32]u8,
+        txn_id: db_mod.types.TxnId,
+        context: RoutingContext,
+    ) !struct { info: SessionInfo, guard: Mutation } {
         try context.ensureActive();
         const now = nextTxnTimestamp();
         var session: Session = .{
@@ -5324,8 +5340,8 @@ pub const SessionRegistry = struct {
             session.setting_active = try cloneSettingEntries(alloc, overlay);
             session.setting_committed = try cloneSettingEntries(alloc, overlay);
         }
-        _ = try self.insertNewSession(alloc, &session, context);
-        return session.info();
+        const guard = try self.insertNewSession(alloc, &session, context);
+        return .{ .info = session.info(), .guard = guard };
     }
 
     /// Publish the receipt, immutable replay input, recovery index and lease
@@ -5369,7 +5385,7 @@ pub const SessionRegistry = struct {
     fn hasSessionControlled(self: *SessionRegistry, alloc: std.mem.Allocator, id: db_mod.types.TxnId, context: ?RoutingContext) !bool {
         if (context) |control| try control.ensureActive();
         if (!self.durableMissIsAuthoritative()) {
-            self.mutex.lock();
+            if (context) |control| try self.mutex.lockControlled(control) else self.mutex.lock();
             const cached = self.sessions.contains(id);
             self.mutex.unlock();
             if (cached) return true;
@@ -5403,13 +5419,13 @@ pub const SessionRegistry = struct {
         const txn_id = session.txn_id;
         const owner_node_id = session.owner_node_id;
         const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
         if (session.connection_id != null and self.durable == null) return error.SqlConnectionUnavailable;
         if (try self.hasSessionControlled(alloc, txn_id, if (session.sql != null) context else null)) return error.CypherWriteRequestAlreadyUsed;
         if (session.graph_receipt and self.durable != null and self.lease_store != null and
             (!self.hasColocatedLease() or self.owner_lease_ttl_ns == null)) return error.SessionLeaseLost;
-        self.mutex.lock();
+        try self.mutex.lockControlled(context);
         self.ensureSessionCapacityLocked() catch |err| {
             self.mutex.unlock();
             return err;
@@ -5427,14 +5443,17 @@ pub const SessionRegistry = struct {
             self.mutex.unlock();
         };
         var guard: Mutation = .{ .id = txn_id, .owner = owner_node_id, .tenure = null };
+        try context.ensureActive();
         if (self.durable != null and self.lease_store != null and self.owner_lease_ttl_ns != null) {
             const ttl_ms = @max(@as(u64, 1), self.owner_lease_ttl_ns.? / std.time.ns_per_ms);
-            if (!(try self.durable.?.saveWithLeaseControlled(session.*, null, session.begin_timestamp / std.time.ns_per_ms, ttl_ms, true, self.max_record_bytes, self.max_sessions, if (session.graph_receipt) &guard.tenure else null, context))) return error.SessionLeaseLost;
+            if (!(try self.durable.?.saveWithLeaseControlled(session.*, null, session.begin_timestamp / std.time.ns_per_ms, ttl_ms, true, self.max_record_bytes, self.max_sessions, if (session.graph_receipt or session.sql != null) &guard.tenure else null, context))) return error.SessionLeaseLost;
         } else {
-            if (self.durable) |durable| try durable.saveRecord(session.*, self.max_record_bytes, .{ .creating = true, .capacity = self.max_sessions });
+            if (self.durable) |durable| try durable.saveRecord(session.*, self.max_record_bytes, .{ .creating = true, .capacity = self.max_sessions, .context = context });
             try self.renewLeaseLocked(txn_id, owner_node_id);
-            if (session.graph_receipt and self.lease_store != null) guard = try self.mutation(alloc, txn_id, owner_node_id);
+            if ((session.graph_receipt or session.sql != null) and self.lease_store != null) guard = try self.mutation(alloc, txn_id, owner_node_id);
         }
+        // Once the durable write succeeds, publish it even if the caller's
+        // budget expires while reacquiring the registry lock.
         self.mutex.lock();
         // A shared-store peer may have expired an older cached incarnation.
         var old = self.sessions.fetchPutAssumeCapacity(txn_id, session.*);
@@ -5507,7 +5526,7 @@ pub const SessionRegistry = struct {
         return self.readInfoControlled(txn_id, .{});
     }
 
-    fn readInfoControlled(self: *SessionRegistry, txn_id: db_mod.types.TxnId, context: RoutingContext) !?SessionInfo {
+    pub fn readInfoControlled(self: *SessionRegistry, txn_id: db_mod.types.TxnId, context: RoutingContext) !?SessionInfo {
         const stripe = self.sessionLock(txn_id);
         try stripe.lockControlled(context);
         defer stripe.unlock();
@@ -6659,11 +6678,15 @@ pub const SessionRegistry = struct {
         extra_req: ?*const OwnedTransactionCommitRequest,
         sql_sync_level: ?db_mod.types.SyncLevel,
     ) !?OwnedTransactionCommitRequest {
-        return self.cloneSqlCommitRequestInternal(alloc, txn_id, extra_req, sql_sync_level, null);
+        const info = (try self.readInfo(txn_id)) orelse return null;
+        return self.cloneSqlCommitRequestWithOwner(alloc, try self.mutation(alloc, txn_id, info.version.owner), extra_req, sql_sync_level, null, null, .{});
     }
 
-    pub fn cloneScopedSqlCommitRequest(self: *SessionRegistry, a: std.mem.Allocator, txn_id: db_mod.types.TxnId, sync_level: ?db_mod.types.SyncLevel, fence: *const @import("antfly_local_sources").storage_pessimistic_lock_authority.CommandFence) !?OwnedTransactionCommitRequest {
-        return self.cloneSqlCommitRequestInternal(a, txn_id, null, sync_level, fence);
+    /// The same command owns session inspection, publication and the final
+    /// seal. Do not reacquire a newer tenure after a connection handoff.
+    pub fn cloneScopedSqlCommitRequest(self: *SessionRegistry, a: std.mem.Allocator, guard: Mutation, sync_level: ?db_mod.types.SyncLevel, context: RoutingContext) !?OwnedTransactionCommitRequest {
+        const fence = context.sql_command_fence orelse return error.InvalidLockScope;
+        return self.cloneSqlCommitRequestWithOwner(a, guard, null, sync_level, fence, null, context);
     }
 
     pub fn cloneOwnedCommitRequest(
@@ -6671,13 +6694,9 @@ pub const SessionRegistry = struct {
         alloc: std.mem.Allocator,
         guard: Mutation,
         extra_req: ?*const OwnedTransactionCommitRequest,
+        context: RoutingContext,
     ) !?OwnedTransactionCommitRequest {
-        return self.cloneSqlCommitRequestWithOwner(alloc, guard, extra_req, null, null, null, .{});
-    }
-
-    fn cloneSqlCommitRequestInternal(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, extra_req: ?*const OwnedTransactionCommitRequest, sql_sync_level: ?db_mod.types.SyncLevel, catalog_scope: ?*const @import("antfly_local_sources").storage_pessimistic_lock_authority.CommandFence) !?OwnedTransactionCommitRequest {
-        const info = (try self.readInfo(txn_id)) orelse return null;
-        return self.cloneSqlCommitRequestWithOwner(alloc, try self.mutation(alloc, txn_id, info.version.owner), extra_req, sql_sync_level, catalog_scope, null, .{});
+        return self.cloneSqlCommitRequestWithOwner(alloc, guard, extra_req, null, null, null, context);
     }
 
     pub fn inspectTerminalHttpCommit(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, extra_req: ?*const OwnedTransactionCommitRequest, terminal: *?TerminalCommit, context: RoutingContext, admission: *@import("antfly_local_sources").common_request_admission.RequestAdmission) !?OwnedTransactionCommitRequest {
@@ -7072,9 +7091,9 @@ pub const SessionRegistry = struct {
         return try parseExecutionPlan(alloc, bytes);
     }
 
-    pub fn externalPreparationSeal(self: *SessionRegistry, a: std.mem.Allocator, txn_id: db_mod.types.TxnId) !?[]u8 {
+    pub fn externalPreparationSeal(self: *SessionRegistry, a: std.mem.Allocator, txn_id: db_mod.types.TxnId, context: RoutingContext) !?[]u8 {
         const lock = self.sessionLock(txn_id);
-        lock.lock();
+        try lock.lockControlled(context);
         defer lock.unlock();
         self.mutex.lock();
         if (self.sessions.getPtr(txn_id)) |cached| {
@@ -7085,7 +7104,7 @@ pub const SessionRegistry = struct {
             return if (cached.external_preparation) |bytes| try a.dupe(u8, bytes) else null;
         }
         self.mutex.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(a, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(a, txn_id, context)) orelse return null;
         defer candidate.deinit(a);
         if (candidate.external_preparation_prepared or candidate.terminal_abort or candidate.terminal_commit != null or candidate.external_receipt_acknowledged) return error.TransactionCommitSealed;
         return if (candidate.external_preparation) |bytes| try a.dupe(u8, bytes) else null;
@@ -7101,16 +7120,16 @@ pub const SessionRegistry = struct {
     }
 
     pub fn sealExternalEncodedExecutionPlan(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, seal: ExternalPreparationSeal, encoded_plan: []const u8) !?ExecutionPlan {
-        return self.sealExternalPlanWithGuard(alloc, txn_id, seal, encoded_plan, null);
+        return self.sealExternalPlanWithGuard(alloc, txn_id, seal, encoded_plan, null, .{});
     }
 
     /// A foreground COMMIT or ROLLBACK must publish its initial seal
     /// under the same transaction tenure admitted by the SQL adapter.
-    pub fn sealExternalPlanWithGuard(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, seal: ExternalPreparationSeal, encoded_plan: []const u8, guard: ?Mutation) !?ExecutionPlan {
+    pub fn sealExternalPlanWithGuard(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, seal: ExternalPreparationSeal, encoded_plan: []const u8, guard: ?Mutation, context: RoutingContext) !?ExecutionPlan {
         const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = if (guard) |owner| try owner.version(candidate) else DurableSessionStore.Version.of(candidate);
         if (!candidate.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
@@ -7145,11 +7164,12 @@ pub const SessionRegistry = struct {
         plan_owned = false;
         seal_owned = false;
         // Candidate now owns both allocations, including failed persistence.
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, guard, .{});
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, guard, context);
         return result;
     }
 
-    fn persistExternalCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version, guard: ?Mutation, context: RoutingContext) !void {
+    fn persistExternalCandidateControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version, guard: ?Mutation, context: RoutingContext) !void {
+        try context.ensureActive();
         touchSession(candidate);
         if (self.durable) |durable| try durable.saveRecord(candidate.*, self.max_record_bytes, .{
             .expected = expected,
@@ -7196,11 +7216,15 @@ pub const SessionRegistry = struct {
     }
 
     pub fn recordExternalPreparationReceipt(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt) !?void {
+        return self.recordExternalPreparationReceiptControlled(alloc, txn_id, receipt, .{});
+    }
+
+    pub fn recordExternalPreparationReceiptControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt, context: RoutingContext) !?void {
         defer self.snapshot_retirement.drain();
         const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = DurableSessionStore.Version.of(candidate);
         var region = std.heap.ArenaAllocator.init(alloc);
@@ -7222,7 +7246,7 @@ pub const SessionRegistry = struct {
         candidate.external_preparation_prepared = receipt.status == .prepared;
         candidate.terminal_abort = receipt.status == .aborted;
         releaseExternalExecutionInputs(&candidate, alloc);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null, .{});
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, null, context);
         return {};
     }
 
@@ -7233,11 +7257,15 @@ pub const SessionRegistry = struct {
     }
 
     pub fn recordExternalCommitReceiptWithReason(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt, reason: ?CommitConflictReason) !?void {
+        return self.recordExternalCommitReceiptControlled(alloc, txn_id, receipt, reason, .{});
+    }
+
+    pub fn recordExternalCommitReceiptControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt, reason: ?CommitConflictReason, context: RoutingContext) !?void {
         defer self.snapshot_retirement.drain();
         const lock = self.sessionLock(txn_id);
-        lock.lock();
+        try lock.lockControlled(context);
         defer lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = DurableSessionStore.Version.of(candidate);
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -7294,7 +7322,7 @@ pub const SessionRegistry = struct {
         }
         releaseExternalExecutionInputs(&candidate, alloc);
         try seal.validate(a, candidate, null);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null, .{});
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, null, context);
         return {};
     }
 
@@ -7302,11 +7330,15 @@ pub const SessionRegistry = struct {
     /// admission and observed no job/receipt in one metadata read cut. No
     /// native BEGIN was authorized, so there is no native recovery handoff.
     pub fn recordExternalAdmissionRejection(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, owner: @import("../system_catalog/prepared_transactions.zig").Owner) !?void {
+        return self.recordExternalAdmissionRejectionControlled(alloc, txn_id, owner, .{});
+    }
+
+    pub fn recordExternalAdmissionRejectionControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, owner: @import("../system_catalog/prepared_transactions.zig").Owner, context: RoutingContext) !?void {
         defer self.snapshot_retirement.drain();
         const lock = self.sessionLock(txn_id);
-        lock.lock();
+        try lock.lockControlled(context);
         defer lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         const expected = DurableSessionStore.Version.of(candidate);
         var region = std.heap.ArenaAllocator.init(alloc);
@@ -7316,7 +7348,7 @@ pub const SessionRegistry = struct {
         candidate.terminal_abort = true;
         candidate.external_receipt_acknowledged = true;
         releaseExternalExecutionInputs(&candidate, alloc);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null, .{});
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, null, context);
         return {};
     }
 
@@ -7348,7 +7380,7 @@ pub const SessionRegistry = struct {
         }
         candidate.external_receipt_acknowledged = true;
         const observation = Observation.fromSession(candidate, expected_seal);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null, context);
+        try self.persistExternalCandidateControlled(alloc, txn_id, &candidate, expected, null, context);
         return if (self.durable != null) observation else .{};
     }
 
@@ -9038,7 +9070,7 @@ pub const SessionRegistry = struct {
         }
         self.mutex.unlock();
         const durable = self.durable orelse return null;
-        var loaded = (try durable.loadInto(alloc, txn_id)) orelse return null;
+        var loaded = (try durable.loadIntoControlled(alloc, txn_id, context)) orelse return null;
         var loaded_owned = true;
         errdefer if (loaded_owned) loaded.deinit(alloc);
         self.mutex.lock();
@@ -11782,6 +11814,10 @@ fn leaseStamp(alloc: std.mem.Allocator, read: anytype, id: db_mod.types.TxnId, e
 fn certifiedLeaseStamp(generation: u64, epoch: u64) !u128 {
     if (epoch < certified_lease_epoch) return error.LegacyReaderLease;
     if (generation == 0) return error.InvalidTransactionSessionRecord;
+    return readerTenure(generation, epoch);
+}
+
+fn readerTenure(generation: u64, epoch: u64) u128 {
     return (@as(u128, generation) << 64) | epoch;
 }
 
@@ -13914,13 +13950,13 @@ test "distributed txn renewed same owner rejects stale seals and retirement" {
     try std.testing.expect(original != null and original == guard.tenure);
     var request = try parseCommitRequest(a, "{\"read_set\":[],\"tables\":{\"docs\":{\"inserts\":{\"a\":{}}}}}");
     defer request.deinit(a);
-    var staged = (try registry.cloneOwnedCommitRequest(a, guard, &request)).?;
+    var staged = (try registry.cloneOwnedCommitRequest(a, guard, &request, .{})).?;
     defer staged.deinit(a);
     const version = staged.session_version.?;
     _ = try registry.renewOwnedLeases(std.testing.allocator, 9, nextTxnTimestamp() + 2 * std.time.ns_per_s);
     const current = try registry.mutation(a, info.txn_id, 9);
     try std.testing.expect(current.tenure != guard.tenure);
-    try std.testing.expectError(error.SessionLeaseLost, registry.cloneOwnedCommitRequest(a, guard, &request));
+    try std.testing.expectError(error.SessionLeaseLost, registry.cloneOwnedCommitRequest(a, guard, &request, .{}));
     try std.testing.expectError(error.SessionLeaseLost, registry.sealExecutionPlan(a, guard, &.{.{ .table_name = "docs" }}));
     for ([_]bool{ true, false }) |commit_settings| {
         try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(a, guard, version, commit_settings));
@@ -14536,8 +14572,11 @@ test "SQL session metadata mutation requires the admitted owner and exact tenure
     var next = SessionRegistry.initWithLeaseTtl(&durable, leases, 60 * std.time.ns_per_s);
     defer next.deinit(a);
     next.durable_scope = .cluster_shared;
-    const begun = try former.beginForPrincipal(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 1, "alice");
-    const guard = try former.mutation(a, begun.txn_id, 1);
+    const opened = try former.beginAdmittedControlled(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 1, "alice", &.{}, null, newSessionTxnId(1), .{});
+    const begun = opened.info;
+    const guard = opened.guard;
+    try std.testing.expect(guard.tenure != null);
+    try std.testing.expectEqualDeep(guard, try former.mutation(a, begun.txn_id, 1));
     var cold = try next.admitSql(a, begun.txn_id, "alice", 1, null, null);
     defer cold.state.deinit(a);
     try std.testing.expectEqualDeep(guard, cold.guard);
@@ -15954,6 +15993,20 @@ test "SQL domain session handoffs survive clone recovery and raw overwrite witho
     try std.testing.expect(contract.eql(restored.tables[0].batch.writes[0].prepared_domain.?.*));
 }
 
+// An isolated test store has a single writer. Let the candidate load and
+// validate, then cancel at saveRecord's checkpoint under the mutation gate.
+// This exercises propagation through persistence without a timing race.
+fn interruptExternalSaveForTest(durable: *DurableSessionStore) RoutingContext {
+    const Stop = struct {
+        fn check(raw: *const anyopaque) anyerror!void {
+            const gate: *std.atomic.Mutex = @ptrCast(@alignCast(@constCast(raw)));
+            if (!gate.tryLock()) return error.Canceled;
+            gate.unlock();
+        }
+    };
+    return .{ .cancellation = .{ .ptr = durable.mutationMutex(), .check_fn = Stop.check } };
+}
+
 test "distributed txn external session purpose and delivery receipts survive cold recovery without ordinary commit" {
     const a = std.testing.allocator;
     var backend = mem_backend.Backend.init(a, .{});
@@ -15970,19 +16023,28 @@ test "distributed txn external session purpose and delivery receipts survive col
     {
         var writer = SessionRegistry.init(&durable);
         defer writer.deinit(a);
-        const session = try writer.begin(a, .{ .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7);
-        txn_id = session.txn_id;
+        const request: BeginRequest = .{ .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } };
+        txn_id = newSessionTxnId(7);
+        // The no-lease BEGIN path must carry the same command budget to
+        // publication. A canceled reservation can retry with the exact ID.
+        try std.testing.expectError(error.Canceled, writer.beginAdmittedControlled(a, request, 7, null, &.{}, null, txn_id, interruptExternalSaveForTest(&durable)));
+        try std.testing.expect(!try writer.hasSession(a, txn_id));
+        const session = try writer.beginControlled(a, request, 7, null, &.{}, null, txn_id, .{});
         const identity: types.Identity = .{ .session = .{ .owner_node_id = 7 }, .gid = "session-cut", .database_id = 1, .principal = .bootstrap, .txn_id = txn_id, .operation_id = @splat(3), .metadata_incarnation = @splat('1'), .begin_timestamp = session.begin_timestamp, .expires_at_unix_ns = 100, .plan_digest = try types.planDigest(encoded), .manifest_digest = try types.manifestDigest(a, &.{}, @splat('1')) };
         const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = 1, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = &.{} };
         durable.fail_writes_for_test = true;
         try std.testing.expectError(error.InjectedSessionStoreFailure, writer.sealExternalExecutionPlan(a, txn_id, seal, &tables));
-        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id)) == null);
+        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id, .{})) == null);
         try std.testing.expect((try writer.getExecutionPlan(a, try writer.mutation(a, txn_id, 7))) == null);
         durable.fail_writes_for_test = false;
         var stale = try writer.mutation(a, txn_id, 7);
         stale.tenure = 42;
-        try std.testing.expectError(error.SessionLeaseLost, writer.sealExternalPlanWithGuard(a, txn_id, seal, encoded, stale));
-        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id)) == null);
+        try std.testing.expectError(error.SessionLeaseLost, writer.sealExternalPlanWithGuard(a, txn_id, seal, encoded, stale, .{}));
+        const current = try writer.mutation(a, txn_id, 7);
+        const expired: RoutingContext = .{ .deadline_ns = 1 };
+        try std.testing.expectError(error.DeadlineExceeded, writer.externalPreparationSeal(a, txn_id, expired));
+        try std.testing.expectError(error.DeadlineExceeded, writer.sealExternalPlanWithGuard(a, txn_id, seal, encoded, current, expired));
+        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id, .{})) == null);
         var plan = (try writer.sealExternalExecutionPlan(a, txn_id, seal, &tables)).?;
         defer plan.deinit();
         try std.testing.expectEqualStrings("exact-policy", plan.value[0].row_policy_principal_proof);
@@ -16014,6 +16076,7 @@ test "distributed txn external session purpose and delivery receipts survive col
         var wrong = receipt;
         wrong.owner.operation_id = @splat(9);
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, recovered.recordExternalPreparationReceipt(a, txn_id, wrong));
+        try std.testing.expectError(error.Canceled, recovered.recordExternalPreparationReceiptControlled(a, txn_id, receipt, interruptExternalSaveForTest(&durable)));
         _ = (try recovered.recordExternalPreparationReceipt(a, txn_id, receipt)).?;
         var state = (try recovered.getSqlState(a, txn_id)).?;
         defer state.deinit(a);
@@ -16035,6 +16098,7 @@ test "distributed txn external session purpose and delivery receipts survive col
         var wrong = receipt;
         wrong.status = .aborted;
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, recovered.recordExternalPreparationReceipt(a, txn_id, wrong));
+        try std.testing.expectError(error.Canceled, recovered.markExternalPreparationReceiptAcknowledged(a, txn_id, work.external_preparation.seal, interruptExternalSaveForTest(&durable)));
         const prepared_ack = (try recovered.markExternalPreparationReceiptAcknowledged(a, txn_id, work.external_preparation.seal, .{})).?;
         try std.testing.expect(!prepared_ack.acknowledged and prepared_ack.outcome == .unknown);
         try std.testing.expect((try recovered.claimPendingRecovery(a, txn_id, 7, nextTxnTimestamp())) == null);
@@ -16294,6 +16358,65 @@ fn beginPrivateCommitFixture(registry: *SessionRegistry, alloc: std.mem.Allocato
     return session;
 }
 
+test "distributed txn private COMMIT interrupted rejection retains the sealed purpose for cold recovery" {
+    const t = std.testing;
+    const a = t.allocator;
+    const P = @import("../system_catalog/prepared_transactions.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/private-rejection", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var id: db_mod.types.TxnId = undefined;
+    var owner: P.Owner = undefined;
+    for (0..3) |phase| {
+        var store = try docstore_mod.DocStore.open(a, path, .{});
+        defer store.close();
+        var durable = DurableSessionStore.init(a, &store);
+        var sessions = SessionRegistry.init(&durable);
+        defer sessions.deinit(a);
+        if (phase == 0) {
+            const session = try beginPrivateCommitFixture(&sessions, a, .write);
+            id = session.txn_id;
+            const encoded = try encodeExecutionPlan(a, &.{});
+            defer a.free(encoded);
+            const identity: P.Identity = .{
+                .kind = .session_commit,
+                .session = .{ .owner_node_id = 7, .connection_id = @splat('a') },
+                .lock_scope = .{ .backend = .{ .incarnation = @splat(0x11), .id = @splat(8), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(7), .executor = @splat(6) } },
+                .gid = "",
+                .database_id = 1,
+                .principal = .bootstrap,
+                .txn_id = id,
+                .operation_id = @splat(3),
+                .metadata_incarnation = @splat('1'),
+                .begin_timestamp = session.begin_timestamp,
+                .expires_at_unix_ns = session.begin_timestamp + 60 * std.time.ns_per_s,
+                .plan_digest = try P.planDigest(encoded),
+                .manifest_digest = try P.manifestDigest(a, &.{}, @splat('1')),
+            };
+            owner = try identity.owner(a);
+            const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = &.{} };
+            var plan = (try sessions.sealExternalExecutionPlan(a, id, seal, &.{})).?;
+            defer plan.deinit();
+            try t.expectError(error.DeadlineExceeded, sessions.recordExternalAdmissionRejectionControlled(a, id, owner, .{ .deadline_ns = 0 }));
+            try t.expectError(error.Canceled, sessions.recordExternalAdmissionRejectionControlled(a, id, owner, interruptExternalSaveForTest(&durable)));
+        } else {
+            var state = (try durable.loadInto(a, id)).?;
+            defer state.deinit(a);
+            try t.expect(state.external_preparation != null and state.external_decision == null and state.terminal_commit == null);
+            try t.expectEqual(phase == 2, state.terminal_abort);
+            try t.expectEqual(phase == 2, state.external_receipt_acknowledged);
+            try t.expectEqual(phase == 1, state.execution_plan != null);
+            if (phase == 1) {
+                var stale = owner;
+                stale.operation_id[0] ^= 1;
+                try t.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalAdmissionRejectionControlled(a, id, stale, .{}));
+                _ = (try sessions.recordExternalAdmissionRejectionControlled(a, id, owner, .{})).?;
+            }
+        }
+    }
+}
+
 test "distributed txn private COMMIT delivery retains exact cold decisions through failed adoption and ACK replay" {
     try exercisePrivateDelivery(false);
     try exercisePrivateDelivery(true);
@@ -16337,7 +16460,7 @@ fn exercisePrivateDelivery(mixed: bool) !void {
                 const seal: ExternalPreparationSeal = .{ .admission_head = 0, .admitted_at_ns = session.begin_timestamp, .standalone = false, .identity = identity, .actor = .{ .session_user = .bootstrap, .credential = "" }, .participants = manifest };
                 var plan = (try sessions.sealExternalExecutionPlan(a, txn_id, seal, tables)).?;
                 defer plan.deinit();
-                expected_seal = (try sessions.externalPreparationSeal(a, txn_id)).?;
+                expected_seal = (try sessions.externalPreparationSeal(a, txn_id, .{})).?;
                 var pending = (try durable.loadInto(a, txn_id)).?;
                 defer pending.deinit(a);
                 try std.testing.expectEqual(@import("../sql/session_completion.zig").SealedOutcome.unknown, @import("../sql/session_completion.zig").sealedTerminalOutcome(pending, expected_seal.?));
@@ -16386,6 +16509,7 @@ fn exercisePrivateDelivery(mixed: bool) !void {
                 durable.fail_writes_for_test = true;
                 const reason: ?CommitConflictReason = if (aborted) .foreign_key_referenced else null;
                 if (!aborted) try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalCommitReceiptWithReason(a, txn_id, receipt, .foreign_key_referenced));
+                try std.testing.expectError(error.Canceled, sessions.recordExternalCommitReceiptControlled(a, txn_id, receipt, reason, interruptExternalSaveForTest(&durable)));
                 try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.recordExternalCommitReceiptWithReason(a, txn_id, receipt, reason));
                 durable.fail_writes_for_test = false;
                 var before = (try durable.load(txn_id)).?;
@@ -16402,7 +16526,7 @@ fn exercisePrivateDelivery(mixed: bool) !void {
                 // journal and exact seal survive cold reopen and ACK replay.
                 // The admission-only getter must remain sealed, while the
                 // recovery observer accepts the same real terminal Session.
-                try std.testing.expectError(error.TransactionCommitSealed, sessions.externalPreparationSeal(a, txn_id));
+                try std.testing.expectError(error.TransactionCommitSealed, sessions.externalPreparationSeal(a, txn_id, .{}));
                 var terminal_cut = (try durable.loadInto(a, txn_id)).?;
                 defer terminal_cut.deinit(a);
                 const completion = @import("../sql/session_completion.zig");
@@ -18153,8 +18277,13 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         _ = (try registry.stageSql(a, guard, &ordinary)).?;
         var wrong_scope = entry.birth;
         wrong_scope.backend.fence += 1;
-        try std.testing.expectError(error.CatalogGenerationChanged, registry.cloneScopedSqlCommitRequest(a, transaction, .write, &wrong_scope));
-        var public = (try registry.cloneScopedSqlCommitRequest(a, transaction, .write, &entry.birth)).?;
+        try std.testing.expectError(error.CatalogGenerationChanged, registry.cloneScopedSqlCommitRequest(a, guard, .write, .{ .sql_command_fence = &wrong_scope }));
+        var canceled: std.atomic.Value(bool) = .init(true);
+        const commit_context: RoutingContext = .{ .sql_command_fence = &entry.birth, .cancellation = .fromAtomic(&canceled) };
+        try std.testing.expectError(error.Canceled, registry.cloneScopedSqlCommitRequest(a, guard, .write, commit_context));
+        try std.testing.expectError(error.DeadlineExceeded, registry.cloneScopedSqlCommitRequest(a, guard, .write, .{ .sql_command_fence = &entry.birth, .deadline_ns = 1 }));
+        canceled.store(false, .release);
+        var public = (try registry.cloneScopedSqlCommitRequest(a, guard, .write, commit_context)).?;
         defer public.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), public.tables.len);
         try std.testing.expectEqualStrings("ordinary", public.tables[0].table_name);

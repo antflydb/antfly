@@ -34,7 +34,6 @@ work buffers and inventory entries, not the native process's total RSS.
 """
 
 import fcntl
-import json
 import os
 import re
 import stat
@@ -232,6 +231,7 @@ def _release_markers(ctx, directory, signed):
                 list(file_generation(current)) == generation, "staging marker changed"
             )
             remove = os.rmdir if name == _CLEANUP else os.unlink
+            ctx.check()
             remove(name, dir_fd=directory)
         os.fsync(directory)
 
@@ -500,25 +500,29 @@ class RestoreAdapter:
         )
         tables, ordinary = managed_table_inventory(config)
         _require("default" not in tables + ordinary, "restore requires named tables")
-        request = json.dumps(
-            [
-                options,
-                tables,
-                ordinary,
-                {
-                    "mount": {
-                        "directory_keyring": str(directory_keys),
-                        "directory_owner": spec["directory_owner"],
-                    },
-                    "probes": config["probes"],
+        # Resolved grant paths and escaped JSON can be larger than the
+        # pinned input files. Charge the worker's exact stdin allowance
+        # before allocating a large token or handing anything to the SDK.
+        payload = [
+            options,
+            tables,
+            ordinary,
+            {
+                "mount": {
+                    "directory_keyring": str(directory_keys),
+                    "directory_owner": spec["directory_owner"],
                 },
-            ],
-            allow_nan=False,
-        ).encode()
-        _require(
-            len(request) <= ctx.memory_bytes // 8,
-            "restore request exceeds memory budget",
-        )
+                "probes": config["probes"],
+            },
+        ]
+        request = bytearray()
+        try:
+            for chunk in operation_control.report_chunks(
+                payload, ctx.memory_bytes // 8
+            ):
+                request.extend(chunk.encode("ascii"))
+        except operation_control.ReportTooLarge:
+            raise ValueError("restore request exceeds memory budget") from None
         for file in (sys.executable, _WORKER, __file__):
             observed.extend(pin_file(file))
         if library := os.getenv("ANTFLY_LIBRARY"):
@@ -664,6 +668,7 @@ class RestoreAdapter:
             self._stage(ctx, progress)
             return Step(progress)
         with _directory(self.parent, progress["parent"]) as parent_fd:
+            ctx.check()
             stage = Path(
                 tempfile.mkdtemp(
                     prefix=f".antfly-restore-{ctx.operation_id}-", dir=self.parent
@@ -719,6 +724,7 @@ class RestoreAdapter:
         stage = self._stage(ctx, progress)
         # Never infer import completion from an existing directory. A crash
         # can leave a partial generation, or a still-running isolated child.
+        ctx.check()
         attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=stage))
         data = dict(
             progress, attempt=attempt.name, attempt_id=_identity(attempt, private=True)
@@ -854,6 +860,9 @@ class RestoreAdapter:
                 self._attempt(ctx, progress)
                 self._check(ctx, progress, inputs)
                 self._absent()
+                # The exclusive generation and destination checks can block.
+                # Stop before the rename, then complete both syncs together.
+                ctx.check()
                 _publish_new_checkpoint(
                     parent_fd, database.relative_to(self.parent), self.target.name
                 )

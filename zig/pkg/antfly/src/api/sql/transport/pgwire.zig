@@ -4650,6 +4650,9 @@ const Job = struct {
             if (try command_scope.start(server, context, identity, &connection_lease.?, .{ .statement = self.request.statement, .parameters = self.request.parameters, .database = self.request.database }))
                 context = command_scope.attach(context);
         }
+        // Capture the tenant cutoff and live command-owner token only after
+        // admission. Later catalog probes may obtain fresh wire contexts.
+        if (context.sql_completion != null) authority.completion_control = Authority.CompletionControl.from(context);
         self.managed_stage = .binding;
         var native_adapter = execution.Adapter{
             .tenant_policies = if (grant != null) &tenant_policies else null,
@@ -5379,6 +5382,17 @@ const Authority = struct {
     credential: *Credential,
     identity: *?http.AuthenticatedIdentity,
     request: wire.Request,
+    completion_control: ?CompletionControl = null,
+
+    const CompletionControl = struct {
+        deadline_ns: ?u64,
+        cancellation: operation.CancellationToken,
+
+        fn from(admitted: operation.RequestContext) CompletionControl {
+            std.debug.assert(admitted.deadline_io == null);
+            return .{ .deadline_ns = admitted.deadline_ns, .cancellation = admitted.cancellation };
+        }
+    };
 
     fn checkpoint(self: *Authority) !void {
         try self.request.check();
@@ -5401,7 +5415,21 @@ const Authority = struct {
 
     fn prepareTransaction(raw: *anyopaque, id: [16]u8) !void {
         const self: *Authority = @ptrCast(@alignCast(raw));
-        try @import("../session/completion.zig").prepareTransaction(self.credential.trusted_server orelse return error.DurabilityUnavailable, self.request.completion_allocator orelse return error.InvalidArgument, self.request.completion.?, id);
+        try self.checkpoint();
+        const control = self.completion_control orelse blk: {
+            const wire_context = requestContext(self.credential, &self.request).platformDeadline() catch |err| return requestError(self.request, err);
+            break :blk CompletionControl.from(wire_context);
+        };
+        @import("../session/completion.zig").prepareTransactionControlled(
+            self.credential.trusted_server orelse return error.DurabilityUnavailable,
+            self.request.completion_allocator orelse return error.InvalidArgument,
+            self.request.completion.?,
+            id,
+            .{ .deadline_ns = control.deadline_ns, .cancellation = control.cancellation },
+        ) catch |err| return switch (err) {
+            error.Canceled, error.DeadlineExceeded => requestError(self.request, err),
+            else => err,
+        };
     }
     fn prepareMetadata(raw: *anyopaque, owner: operation.SQLCompletionOwner) !void {
         const self: *Authority = @ptrCast(@alignCast(raw));
@@ -7191,6 +7219,56 @@ test "SQL pgwire warm catalog probes share preparation admission and constants b
     try std.testing.expect(!try Adapter.descriptionCurrent(&adapter, std.testing.allocator, identity, req, .{ .stamp = .{ .authority = 7, .catalog = catalog_stamp, .reusable = false } }));
     manager.authorization_revision.store(8, .release);
     try std.testing.expect(!try Adapter.descriptionCurrent(&adapter, std.testing.allocator, identity, req, .{ .stamp = .{ .authority = 7, .catalog = catalog_stamp } }));
+}
+
+test "SQL pgwire enrollment checks client cancellation, owner loss and the admitted deadline before transaction PREPARE" {
+    const a = std.testing.allocator;
+    var server = http.ApiHttpServer.init(a, .{ .trusted_principal_secret = "completion-key", .trusted_principal_issuer = "cloudaf" }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    var adapter: Adapter = .{ .server = &server };
+    const token = try testTrustedToken(a, "completion-key", "{\"iss\":\"cloudaf\",\"sub\":\"key-1\",\"tables\":[\"docs\"],\"operations\":[\"read\"],\"exp\":4102444800}");
+    defer a.free(token);
+    const authenticated = try Adapter.authenticate(&adapter, a, trusted_principal_username, token);
+    defer authenticated.release(authenticated.context, a);
+    const credential: *Credential = @ptrCast(@alignCast(authenticated.context));
+    var identity: ?http.AuthenticatedIdentity = try credential.identity(a);
+    defer identity.?.deinit(a);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var completion: @import("../../../pgwire/completion.zig").Completion = .{};
+    defer completion.deinit(a);
+    var authority: Authority = .{ .credential = credential, .identity = &identity, .request = .{
+        .statement = "COMMIT",
+        .limit = 1,
+        .io = std.testing.io,
+        .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } },
+        .cancel_requested = &cancel,
+        .completion = &completion,
+        .completion_allocator = a,
+    } };
+    var context = try authority.context();
+    const hook = context.sql_completion.?;
+    const id: [16]u8 = @splat(1);
+    // The first storage call would encounter a missing durable session store.
+    // Every stopped case must return before reaching that boundary.
+    try std.testing.expectError(error.DurabilityUnavailable, hook.prepare_transaction(hook.ptr, id));
+    cancel.store(true, .release);
+    try std.testing.expectError(error.QueryCanceled, hook.prepare_transaction(hook.ptr, id));
+    cancel.store(false, .release);
+    authority.request.deadline.raw.nanoseconds = 0;
+    try std.testing.expectError(error.QueryCanceled, hook.prepare_transaction(hook.ptr, id));
+    authority.request.deadline.raw.nanoseconds = std.math.maxInt(i96);
+
+    var owner_lost: std.atomic.Value(bool) = .init(false);
+    context.cancellation = operation.CancellationToken.fromAtomic(&owner_lost);
+    authority.completion_control = Authority.CompletionControl.from(context);
+    owner_lost.store(true, .release);
+    _ = try authority.context();
+    try std.testing.expectError(error.Canceled, hook.prepare_transaction(hook.ptr, id));
+    owner_lost.store(false, .release);
+    context.deadline_ns = 0;
+    authority.completion_control = Authority.CompletionControl.from(context);
+    try std.testing.expectError(error.QueryCanceled, hook.prepare_transaction(hook.ptr, id));
+    try std.testing.expect(!completion.execution_owned and completion.outcomes.items.len == 0);
 }
 
 test "SQL pgwire enrollment requires a confirmed FINISH before rekeying a colliding PID" {

@@ -99,6 +99,7 @@ comptime {
     exportInternal(&restore_staging_exports.freeInspection, "antfly_backup_preflight_free");
     exportInternal(&restore_staging_exports.create, "antfly_restore_staging_create");
     exportInternal(&restore_staging_exports.createArchive, "antfly_restore_staging_create_archive");
+    exportInternal(&restore_staging_exports.createControlled, "antfly_restore_staging_create_controlled");
     exportInternal(&restore_staging_exports.destroy, "antfly_restore_staging_destroy");
     exportInternal(&@import("antfly_local_sources").storage_db_enrichment_enrichment_types.interactiveActivity, "antfly_storage_interactive_activity");
     exportInternal(&storage_kernel_exports.storageOwnerContextCreate, "antfly_storage_context_create");

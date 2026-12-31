@@ -39,6 +39,9 @@ export fn antfly_restore_staging_create(_: *const anyopaque) callconv(.c) c_int 
 export fn antfly_restore_staging_create_archive(_: *const anyopaque, _: [*]const u8, _: usize) callconv(.c) c_int {
     return 3;
 }
+export fn antfly_restore_staging_create_controlled(_: *const anyopaque, _: ?[*]const u8, _: usize, _: *const anyopaque) callconv(.c) c_int {
+    return 3;
+}
 export fn antfly_restore_staging_destroy(_: *anyopaque) callconv(.c) void {}
 export fn antfly_backup_preflight(_: *const anyopaque) callconv(.c) c_int {
     return 3;

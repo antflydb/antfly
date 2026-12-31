@@ -825,15 +825,22 @@ pub fn bindWithInvocation(alloc: Allocator, table: ?catalog.Table, statement: as
 /// and unused sorted streams disappear. GROUP BY/HAVING/order still own rows.
 pub fn project(alloc: Allocator, source: *const Bound, needed: []const bool) !Bound {
     if (needed.len != source.outputs.len) return error.InvalidSqlBackendResponse;
-    if (for (needed) |value| {
-        if (!value) break false;
-    } else true) return source.*;
-    var result = source.*;
+    if (std.mem.allEqual(bool, needed, true)) return source.*;
     const visible = try alloc.dupe(bool, needed);
+    defer alloc.free(visible);
+    return projectDemand(alloc, source, visible);
+}
+
+/// Complete the planner's mask in place so replay, costing and execution
+/// agree on which values the producer materializes for ORDER BY.
+pub fn projectDemand(alloc: Allocator, source: *const Bound, visible: []bool) !Bound {
+    if (visible.len != source.outputs.len) return error.InvalidSqlBackendResponse;
     for (source.order_outputs) |slot| if (slot) |index| {
         if (index >= visible.len) return error.InvalidSqlBackendResponse;
         visible[index] = true;
     };
+    if (std.mem.allEqual(bool, visible, true)) return source.*;
+    var result = source.*;
     const used = try alloc.alloc(bool, source.specs.len);
     @memset(used, false);
     const Mark = struct {

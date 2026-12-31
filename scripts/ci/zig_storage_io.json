@@ -83,6 +83,7 @@
     ["writeResponse", "writeStreamingAll"]
   ],
   "antfly-embedded/src/cmd/lite.zig": [
+    ["rotateFileKey", "renamePreserve"],
     ["publishRestoreFromSourceFileLocked", "openFileAbsolute", "openFile"],
     ["writeFileAtomically", "createFilePortable", "writer"],
     ["renameFilePath", "renameAbsolute", "rename"]
@@ -245,7 +246,7 @@
     ["writePublicationMarker", "createFilePortable", "writer", "rename"],
     ["writeCleanupIntent", "createFilePortable", "writer", "rename"],
     ["deleteRetiredGenerationPaths", "createFile"],
-    ["syncTreePortable", "openFileAbsolute", "openFile"],
+    ["syncTreePortableWithCancellation", "openFileAbsolute", "openFile"],
     ["publishPreparedWithIo", "renamePreserve", "rename"],
     ["rollbackPublicationWithIo", "rename"],
     ["rollbackPreparedPublishedGeneration", "rename"],
@@ -1024,18 +1025,19 @@
   ],
   "antfly/src/data/quepaxa_replica.zig": [
     ["compactOfflineWithImage", "writeStreamingAll", "snapshot_files.create"],
-    ["prepareLearnerCheckpoint", "writeFile", "snapshot_files.create", "rename"],
-    ["copyLearnerCheckpoint", "openFile", "setLength", "setLength", "snapshot_files.create", "rename"],
+    ["prepareLearnerCheckpoint", "writeFile", "snapshot_files.create"],
+    ["copyLearnerCheckpoint", "openFile", "setLength", "setLength", "snapshot_files.create"],
     ["stageMountedCompaction", "writeStreamingAll", "snapshot_files.create"],
     ["stageCompactionSnapshot", "openFile"],
     ["prepareSnapshotCatchUp", "openFile"],
-    ["openReplica", "openFile", "openFile", "snapshot_files.create", "renamePreserve", "renamePreserve"],
+    ["openReplica", "openFile", "openFile", "snapshot_files.create"],
     ["verifyVoterSnapshot", "openFile"],
     ["checkedVoterSnapshot", "openFile"],
+    ["openStaging", "openFile"],
     ["openSuccessorSnapshot", "openFile"],
-    ["selectCompactedSuccessor", "copyFile", "openFile", "openFile", "openFile", "openFile", "writeStreamingAll", "snapshot_files.create", "rename"],
-    ["adoptLearnerCheckpoint", "openFile", "openFile", "rename"],
-    ["restoreSuccessorApplication", "openFile", "snapshot_files.create", "renamePreserve"]
+    ["selectCompactedSuccessor", "copyFile", "openFile", "openFile", "writeStreamingAll", "snapshot_files.create"],
+    ["adoptLearnerCheckpoint", "openFile"],
+    ["restoreSuccessorApplication", "snapshot_files.create"]
   ],
   "antfly/src/data/quepaxa_shards.zig": [
     ["reclaimSupersededHistory", "renamePreserve"]
@@ -1208,7 +1210,7 @@
     ["downloadChunks", "setLength", "setLength", "setLength", "setLength", "writePositionalAll"]
   ],
   "antfly/src/quepaxa/peer.zig": [
-    ["handoffArchive", "writeFile", "snapshot_files.create", "renamePreserve"]
+    ["handoffArchive", "writeFile", "snapshot_files.create"]
   ],
   "antfly/src/quepaxa/results.zig": [
     ["installSnapshotArchive", "createFileAtomic", "setLength"],
@@ -1240,10 +1242,16 @@
   "antfly/src/raft/storage/file_snapshot_store.zig": [
     ["putSnapshotLocked", "writer", "snapshot_files.create", "rename"],
     ["committedSnapshotMatches", "openFile"],
-    ["beginChunkedSnapshotLocked", "openFile", "writePositionalAll", "writePositionalAll", "setLength", "snapshot_files.create"],
+    ["getSnapshot", "openFile"],
+    ["releaseSnapshot", "openFile"],
+    ["beginChunkedSnapshotLocked", "writePositionalAll", "writePositionalAll", "setLength", "snapshot_files.create"],
+    ["resumableUpload", "openFile"],
     ["putSnapshotChunk", "openFile", "openFile", "writePositionalAll"],
-    ["commitChunkedSnapshot", "openFile", "openFile", "mmap", "openFile", "rename"],
+    ["commitChunkedSnapshot", "openFile", "openFile"],
+    ["commitSelected", "mmap"],
     ["getSnapshotChunk", "openFile"],
+    ["removeChunkedSnapshot", "openFile"],
+    ["cleanupExpiredArtifacts", "openFile"],
     ["readEncodedManifestForPolicy", "openFile"]
   ],
   "antfly/src/raft/storage/native_snapshot.zig": [
@@ -1564,6 +1572,7 @@
   ],
   "antfly/src/storage/snapshot_files.zig": [
     [null, "createFile", "snapshot_files.retain", "snapshot_files.createFile"],
+    ["moveStaging", "rename", "renamePreserve"],
     ["replaceControl", "createFileAtomic", "writeStreamingAll"]
   ],
   "antfly/src/storage/vector_migration_offline.zig": [

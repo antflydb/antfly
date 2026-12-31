@@ -1341,6 +1341,10 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: ?placement.Backend, request: RequestContext) !?u64 {
+            return (try self.reconcileInitialPlacementStep(previous, backend, request)).cursor();
+        }
+
+        pub fn reconcileInitialPlacementStep(self: *Self, previous: ?u64, backend: ?placement.Backend, request: RequestContext) !@import("quepaxa_initial_placement.zig").Progress {
             const Driver = struct {
                 group: *Self,
                 peer: *Peer,

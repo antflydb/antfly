@@ -297,8 +297,6 @@ pub const sql_sequence_catalog_version: u16 = 144;
 /// Version 64 binds validation-only publication to signed physical owner cuts,
 /// durable all-owner installation/publication/release barriers and recovery.
 pub const schema_validation_publication_version: u16 = 145;
-/// The same unreleased cohort decodes bounded native reporter retirement jobs.
-pub const native_reporter_restart_version: u16 = 145;
 /// AFNOWN1 is also used by standalone schema validation and reporter recovery.
 /// Its format does not imply the stronger complete index-delivery workflow.
 pub const native_owner_binding_version: u16 = 145;

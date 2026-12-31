@@ -309,6 +309,10 @@ fn runUntilIdle(self: *DB) engine.Outcome(void) {
     return .{ .value = self.runUntilIdle() catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn runUntilIdleWithCancellation(self: *DB, cancellation: types.CancellationToken) engine.Outcome(void) {
+    return .{ .value = self.runUntilIdleWithCancellation(cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn runUntilIdleWithoutWaitingForEnrichmentRetriesWithCancellation(
     self: *DB,
     cancellation: types.CancellationToken,
@@ -787,6 +791,10 @@ fn enrichmentWaitForAppliedWithVisibilityDeadline(self: *@import("db/enrichment/
 
 fn enrichmentCatchUpUntil(self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64) engine.Outcome(void) {
     return .{ .value = self.catchUpUntil(sequence) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn enrichmentCatchUpUntilForDrainWithCancellation(self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64, cancellation: types.CancellationToken) engine.Outcome(void) {
+    return .{ .value = self.catchUpUntilForDrainWithCancellation(sequence, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn enrichmentCatchUpUntilWithVisibilityDeadline(self: *@import("db/enrichment/enrichment_runtime.zig").EnrichmentRuntime, sequence: u64, cancellation: types.CancellationToken, deadline_ns: ?u64) engine.Outcome(void) {
@@ -2136,9 +2144,9 @@ fn importPortableRestoreFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Alloc
     return .{ .value = self.importPortableRestoreFileIntoUnpublishedEmpty(alloc, receiver.io(), file, file_size, options) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: @import("db/doc_identity.zig").Namespace, source_sha256: ?[32]u8) engine.Outcome(void) {
+fn importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: @import("db/doc_identity.zig").Namespace, source_sha256: ?[32]u8, cancellation: types.CancellationToken) engine.Outcome(void) {
     var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
-    return .{ .value = self.importEncryptedPortableFileIntoUnpublishedEmpty(alloc, receiver.io(), file, keyring_path, max_wire, max_plain, target_identity, source_sha256) catch |err| return .{ .failure = .init(@errorName(err)) } };
+    return .{ .value = self.importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation(alloc, receiver.io(), file, keyring_path, max_wire, max_plain, target_identity, source_sha256, cancellation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn importPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace, cancellation: types.CancellationToken) engine.Outcome(void) {

@@ -2443,6 +2443,7 @@ pub const SemanticStatusResolver = struct {
     catalog_resolver: ?*ApiHttpServer.CatalogQueryResolver = null,
     pinned_indexes_json: ?[]const u8 = null,
     statement_indexes_json: ?[]const u8 = null,
+    statement_release: ?db_mod.types.SearchRequest.DerivedRelease = null,
     source: StatusSource,
     antfly_provider: ?managed_embedder.AntflyProvider = null,
     io: ?std.Io = null,
@@ -2579,7 +2580,19 @@ pub const SemanticStatusResolver = struct {
         const identity: ?AuthenticatedIdentity = if (self.source_access) |access| access.identity else null;
         var foreign = qa.ForeignReads.init(alloc, null);
         defer foreign.deinit();
-        var release = qa.Release(ApiHttpServer.DerivedRead){ .grant = null };
+        // A statement can depend on more than the immediate table, such as
+        // a named graph and earlier SEARCH operators in the same statement.
+        const PlanningRead = struct {
+            query: ?ApiHttpServer.DerivedRead = null,
+            statement: ?db_mod.types.SearchRequest.DerivedRelease,
+
+            pub fn revalidate(read: *const @This()) !void {
+                if (read.query) |*query| try query.revalidate();
+                if (read.statement) |statement| try statement.revalidate();
+            }
+        };
+        var planning: PlanningRead = .{ .statement = self.statement_release };
+        var indexes_json = self.pinned_indexes_json;
         if (self.source_access) |access| {
             const server = self.server orelse return error.UnsupportedQueryRequest;
             const resolver = self.catalog_resolver orelse return error.UnsupportedQueryRequest;
@@ -2595,18 +2608,25 @@ pub const SemanticStatusResolver = struct {
                 .deadline_ns = selector.execution_deadline_ns,
                 .cancellation = selector.cancellation orelse .none,
             });
-            if (root != null or source != null) release.grant = .{
+            if (root != null or source != null) planning.query = .{
                 .alloc = alloc,
                 .root = root,
                 .source = source,
                 .foreign = &foreign,
                 .catalog = null,
             };
+            // A named index without aliases still needs the definition
+            // admitted for this statement, not a second admin snapshot.
+            if (self.statement_release != null and indexes_json == null) {
+                const definition = resolver.definitions.get(table_name) orelse return error.CatalogGenerationChanged;
+                indexes_json = definition.indexes_json;
+            }
         }
+        var release = qa.Release(PlanningRead){ .grant = if (planning.statement != null or planning.query != null) planning else null };
         const planned = internal_query_operations.planSemanticQueryKind(allow_sparse, .{
             .derived_release = release.checkpoint(),
             .distinguish_missing_index = self.server != null,
-            .indexes_json = self.pinned_indexes_json,
+            .indexes_json = indexes_json,
             .ptr = self.source.ptr,
             .admin_snapshot = self.source.vtable.admin_snapshot orelse return error.UnsupportedQueryRequest,
             .free_admin_snapshot = self.source.vtable.free_admin_snapshot orelse return error.UnsupportedQueryRequest,
@@ -12809,14 +12829,8 @@ pub const ApiHttpServer = struct {
         return (actual_version orelse 0) == expected_version;
     }
 
-    pub fn validateCommitReadSet(
-        self: *ApiHttpServer,
-        req: transactions_api.OwnedTransactionCommitRequest,
-    ) !?transactions_api.CommitConflict {
-        return self.validateCommitReadSetControlled(req, .{});
-    }
-
     pub fn validateCommitReadSetControlled(self: *ApiHttpServer, req: transactions_api.OwnedTransactionCommitRequest, context: api_operation.RequestContext) !?transactions_api.CommitConflict {
+        try context.ensureActive();
         const source = self.table_reads orelse return null;
         for (req.read_set) |item| {
             try context.ensureActive();
@@ -20332,6 +20346,63 @@ pub const ApiHttpServer = struct {
         }
     };
 
+    /// Cypher and SQL GRAPH_TABLE can release SEARCH planning scratch long
+    /// before emitting rows. Retain only the distinct grants for this cut.
+    pub const StatementSearchReads = struct {
+        buffered: BufferedQueryReads,
+
+        pub fn init(arena: std.mem.Allocator) @This() {
+            return .{ .buffered = .init(arena) };
+        }
+
+        pub fn prepare(
+            self: *@This(),
+            server: *ApiHttpServer,
+            arena: std.mem.Allocator,
+            table: *const @import("antfly_local_sources").sql_catalog.Table,
+            identity: ?AuthenticatedIdentity,
+            request: api_operation.RequestContext,
+            statement: db_mod.types.SearchRequest.DerivedRelease,
+            body: []const u8,
+        ) !query_api.OwnedQueryRequest {
+            const scope = queryEmbeddingSecurityScope(identity);
+            var catalog = CatalogQueryResolver{ .arena = arena };
+            var resolver = server.semanticStatusResolver(scope.domain, scope.value);
+            resolver.statement_indexes_json = table.index_catalog_json;
+            resolver.statement_release = statement;
+            resolver.catalog_resolver = &catalog;
+            resolver.attribution_principal = scope.attribution_principal;
+            resolver.attribution_metadata_json = scope.attribution_metadata_json;
+            resolver.query_embedding_deadline_ns = request.deadline_ns;
+            resolver.query_cancellation = request.cancellation;
+            if (identity) |caller| {
+                const definition = (try server.queryTableDefinition(arena, &catalog, table.physical_name, request)) orelse return error.CatalogGenerationChanged;
+                if (definition.table_id != table.id) return error.CatalogGenerationChanged;
+                resolver.source_access = .{ .reads = server.table_reads orelse return error.CypherSnapshotRequired, .identity = caller };
+            }
+            var parsed = try query_api.parsePublicQueryRequestWithDeadline(arena, resolver.iface(), table.physical_name, body, request.deadline_ns);
+            errdefer parsed.deinit(arena);
+            parsed.req.cancellation = request.cancellation;
+            parsed.req.execution_deadline_ns = request.deadline_ns;
+            if (resolver.source_access) |access| {
+                // Recompute from every selected lane, including lexical and
+                // explicit vector requests which never needed an embedder.
+                catalog.buffered_reads = &self.buffered;
+                try self.buffered.record(access.identity, table.physical_name, null);
+                _ = try server.requireContextIndexQueryRead(&catalog, access.reads, table.physical_name, &parsed.req, access.identity);
+            }
+            return parsed;
+        }
+
+        pub fn revalidate(self: *const @This(), scratch: std.mem.Allocator, server: *ApiHttpServer, identity: ?AuthenticatedIdentity, request: api_operation.RequestContext) !void {
+            // Catalog lookups can repeat on each page or provider retry.
+            // Never grow the statement arena for these transient lookups.
+            var reads = self.buffered;
+            reads.arena = scratch;
+            try reads.revalidate(server, identity, request, null);
+        }
+    };
+
     const DerivedRead = struct {
         alloc: std.mem.Allocator,
         root: ?LiveRootRead,
@@ -20499,6 +20570,14 @@ pub const ApiHttpServer = struct {
             error.InvalidSchemaUpdateRequest, error.InvalidTableIndexMetadata => return error.InvalidQueryRequest,
             else => return err,
         };
+        if (row_filter_json) |value| {
+            // Even a vector-only query can consult a text index to resolve
+            // a mandatory predicate. Admit producers and fence incarnations
+            // against the complete filter, as in query-builder preflight.
+            // A previous primary-only cursor cannot admit a new predicate.
+            if (query_req.req.native_query_cut) |cut| if (cut.indexes != null) return error.RetainedQuerySnapshotUnavailable;
+            injectRowFilterIntoSearchRequest(alloc, &query_req.req, value) catch return error.InvalidQueryRequest;
+        }
         const source_grant = if (authenticated_identity) |identity|
             try self.requireContextIndexQueryRead(resolver, source, table_name, &query_req.req, identity)
         else
@@ -20508,12 +20587,6 @@ pub const ApiHttpServer = struct {
             error.InvalidSchemaUpdateRequest => return error.InvalidQueryRequest,
             else => return err,
         };
-        if (row_filter_json) |value| {
-            // Row authorization is attached after schema binding. A previous
-            // primary-only cursor cannot admit a new predicate plan.
-            if (query_req.req.native_query_cut) |cut| if (cut.indexes != null) return error.RetainedQuerySnapshotUnavailable;
-            injectRowFilterIntoSearchRequest(alloc, &query_req.req, value) catch return error.InvalidQueryRequest;
-        }
         var graph_binding = CatalogGraphReadContext{
             .reads = source,
             .server = self,
@@ -44316,6 +44389,63 @@ test "api http plain public query preserves outer absolute request deadline" {
     try std.testing.expectEqualStrings("{\"hits\":[],\"total\":0}", response.json);
 }
 
+test "api http mandatory row filters admit vector query text producers before dispatch" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture = StatementReadFixture{};
+    var declaration = try @import("antfly_local_sources").storage_db_enrichment_context_sources.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"orgs","key_from":"/peer"},"fields":["body"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:9";
+    const stored = try declaration.canonicalJsonAlloc(a);
+    fixture.tables[0].indexes_json = try std.fmt.allocPrint(a,
+        \\{{"vectors":{{"type":"embeddings","dimension":2}},
+        \\"terms":{{"type":"full_text","artifact_name":"summary","_index_incarnation":17}},
+        \\"enrichments":[{{"name":"summary","kind":"asset","field":"body","context_sources_json":{f}}}]}}
+    , .{std.json.fmt(stored, .{})});
+    const Probe = struct {
+        calls: usize = 0,
+        fn query(ptr: *anyopaque, inner: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) anyerror!?query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expect(req.recorded_context_audience == null);
+            try std.testing.expectEqualStrings("", req.filter_query_json);
+            return .{ .json = try inner.dupe(u8, "{\"hits\":[],\"total\":0}") };
+        }
+    };
+    var probe = Probe{};
+    const reads = table_reads.TableReadSource{ .ptr = &probe, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = Probe.query } };
+    var server = ApiHttpServer.init(t.allocator, .{ .auth_enabled = true }, .{
+        .ptr = &fixture,
+        .vtable = &.{ .status = StatementReadFixture.status, .admin_snapshot = StatementReadFixture.snapshot, .free_admin_snapshot = StatementReadFixture.release },
+    }, reads, null);
+    defer server.deinit();
+    var permissions = [_]usermgr.Permission{try usermgr.Permission.initOwned(a, .table, "people", .read)};
+    var identity = AuthenticatedIdentity{ .username = @constCast("reader"), .permissions = &permissions };
+    const scope = ApiHttpServer.queryEmbeddingSecurityScope(identity);
+    const body =
+        \\{"embeddings":{"vectors":[1.0,0.0]},"indexes":["vectors"],"fields":["body"],"limit":2}
+    ;
+    // An ordinary vector read has no dependency on the generated text index.
+    var response = try server.executePlainPublicTableQuery(t.allocator, reads, "people", body, null, identity, null, scope, null, null, null);
+    defer response.deinit(t.allocator);
+    try t.expectEqual(1, probe.calls);
+
+    // Only the credential adds a predicate. Its fallback text index reads
+    // summary, whose orgs producer the caller cannot read.
+    const policy =
+        \\{"term":{"tenant":"acme"}}
+    ;
+    try validateAuthRowFilterJson(t.allocator, policy);
+    var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(a, "people", policy)};
+    identity.row_filter = &filters;
+    try t.expectError(error.Forbidden, server.executePlainPublicTableQuery(t.allocator, reads, "people", body, policy, identity, null, scope, null, null, null));
+    try t.expectEqual(1, probe.calls);
+}
+
 test "api http plain public timeline counts and first ID pages use the cached primary definition" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -63492,6 +63622,19 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     semantic.catalog_resolver = &resolver;
     semantic.source_access = .{ .reads = binding.reads.?, .identity = binding.identity.? };
     try std.testing.expectError(error.Forbidden, SemanticStatusResolver.resolveQueryKind(true, &semantic, a_ctx, "entities", "vectors", "query", null, 10));
+    const graph_table = @import("antfly_local_sources").sql_catalog.Table{ .id = 7, .physical_name = "entities", .schema_version = 1, .columns = &.{} };
+    const statement = db_mod.types.SearchRequest.DerivedRelease.init(&fixture, struct {
+        fn check(_: *anyopaque) !void {}
+    }.check);
+    var graph_reads = ApiHttpServer.StatementSearchReads.init(a_ctx);
+    {
+        const original = server.table_reads;
+        defer server.table_reads = original;
+        server.table_reads = binding.reads;
+        try std.testing.expectError(error.Forbidden, graph_reads.prepare(&server, a_ctx, &graph_table, binding.identity, .{}, statement,
+            \\{"indexes":["vectors"],"semantic_search":"query"}
+        ));
+    }
     try std.testing.expect(normalizePublicQueryParseError(error.Forbidden) == error.Forbidden);
     var builder = QueryBuilderRuntimeQueryRequestValidatorContext{
         .server = &server,
@@ -63787,6 +63930,25 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     try read.revalidate();
     try std.testing.expect(buffered.producers.contains("private"));
     try buffered.revalidate(&server, binding.identity, .{}, resolver.revision);
+    // A Cypher search must bind the same audience on the owner wire and
+    // retain the producer grant after dropping this operator's scratch.
+    {
+        var planning = std.heap.ArenaAllocator.init(a);
+        defer planning.deinit();
+        const scratch = planning.allocator();
+        const original = server.table_reads;
+        defer server.table_reads = original;
+        server.table_reads = binding.reads;
+        var parsed = try graph_reads.prepare(&server, scratch, &graph_table, binding.identity, .{}, statement,
+            \\{"full_text_search":{"match_all":{}},"fields":["_artifacts.summary"]}
+        );
+        defer parsed.deinit(scratch);
+        const encoded = try @import("antfly_local_sources").api_local_query_contract.encodeQueryRequest(scratch, parsed.req);
+        var owner = try query_contract.parseQueryRequestWithDeadline(scratch, null, "entities", encoded, null);
+        defer owner.deinit(scratch);
+        try std.testing.expectEqualDeep(audience, owner.req.recorded_context_audience orelse return error.TestUnexpectedResult);
+    }
+    try graph_reads.revalidate(a_ctx, &server, binding.identity, .{});
     // A direct right-side lookup carries the historical audience even
     // after the last live producer has been removed from the catalog.
     var joined_reads = ApiHttpServer.BufferedQueryReads.init(a_ctx);
@@ -63806,6 +63968,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     try std.testing.expectError(error.Forbidden, read.revalidate());
     try std.testing.expectError(error.Forbidden, buffered.revalidate(&server, binding.identity, .{}, resolver.revision));
     try std.testing.expectError(error.Forbidden, joined_reads.revalidate(&server, join.identity, .{}, joined_catalog.revision));
+    try std.testing.expectError(error.Forbidden, graph_reads.revalidate(a_ctx, &server, binding.identity, .{}));
     permissions[1] = prior;
     try read.revalidate();
 

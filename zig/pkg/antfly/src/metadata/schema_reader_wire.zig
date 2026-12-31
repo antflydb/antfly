@@ -82,7 +82,9 @@ pub fn sqlRelationBootDecoderVersion(bytes: []const u8) u16 {
     // A signed settlement still needs its own higher apply and replay
     // floor. A malformed or oversized envelope never selects a lower one.
     if (requiresMarker(bytes, "settle_lost_native")) return protocol.lost_native_settlement_version;
-    return if (requiresMarker(bytes, "sql_binding_mldsa87") or requiresMarker(bytes, "boot_mldsa87")) @import("hybrid_proof.zig").Policy.sql_binding.version() else protocol.sql_relation_persistence_version;
+    // All SQL boot commands require enrollment. Missing signatures must
+    // never let the command select an older decoder.
+    return @import("hybrid_proof.zig").Policy.sql_binding.version();
 }
 
 pub fn requiresHybridIndexDelivery(bytes: []const u8) bool {

@@ -37,6 +37,7 @@ from test_managed_lifecycle import (
     publish_rewrap,
     rewrap_plan,
     rotation,
+    rotation_job,
 )
 from test_managed_lifecycle import rewrap_table as rewrap_fixture
 
@@ -259,6 +260,82 @@ def test_migration_uses_remaining_deadline_and_ephemeral_copy_budget(
         assert field not in slot.read_text() and field not in json.dumps(h.plan)
 
 
+@pytest.mark.parametrize("expired_read", ["tables", "reservations"])
+def test_migration_validation_stops_between_catalog_reads_and_source_pin(
+    staged_copy, monkeypatch, expired_read
+):
+    from recovery import operation_managed
+
+    h = staged_copy
+    clock = [100.0]
+    reads = []
+    original = operation_managed._migration_input
+
+    def observe(which):
+        reads.append(which)
+        if which == expired_read:
+            clock[0] = 101.0
+        return []
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        yield SimpleNamespace(
+            list_tables=lambda: observe("tables"),
+            pending_plaintext_migrations=lambda **kwargs: observe("reservations"),
+        )
+
+    def source(*args):
+        reads.append("source")
+        return original(*args)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "open_offline", opened)
+        patch.setattr(operation_managed, "_migration_input", source)
+        with pytest.raises(operations.OperationFailed, match="deadline"):
+            h.turn(deadline=101.0)
+    expected = ["tables"] if expired_read == "tables" else ["tables", "reservations"]
+    assert reads == expected
+    assert h.turn("status")["phase"] == "validate" and not h.calls
+    assert h.turn(deadline=102.0)["phase"] == "prepare"
+
+
+@pytest.mark.parametrize("expired_pin", [1, 2])
+def test_migration_verification_stops_after_a_slow_stage_pin(
+    staged_copy, monkeypatch, expired_pin
+):
+    h = staged_copy
+    advance_to(h.turn, "verify")
+    clock = [100.0]
+    observations = []
+    original_open = lifecycle.open_offline
+    original_pin = managed.StorePin.pin_stage
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        with original_open(*args, **kwargs) as db:
+            db.list_tables = lambda: observations.append("list") or []
+            yield db
+
+    def pin(*args, **kwargs):
+        original_pin(*args, **kwargs)
+        observations.append("pin")
+        if observations.count("pin") == expired_pin:
+            clock[0] = 101.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: clock[0])
+        patch.setattr(lifecycle, "open_offline", opened)
+        patch.setattr(managed.StorePin, "pin_stage", pin)
+        with pytest.raises(operations.OperationFailed, match="deadline"):
+            h.turn(deadline=101.0)
+    assert observations == (["pin"] if expired_pin == 1 else ["pin", "list", "pin"])
+    assert h.calls == [1, None][:expired_pin]
+    assert h.turn("status")["phase"] == "verify"
+    assert h.turn()["phase"] == "publish"
+    assert h.calls.count(1) == 1
+
+
 def test_migration_retries_expired_admission_with_fresh_window(
     staged_copy, monkeypatch
 ):
@@ -299,8 +376,181 @@ def test_managed_rotation_checks_batch_size_before_open(staged_copy):
     assert not h.calls
 
 
-def test_rotation_copy_verification_and_publication_share_one_deadline(
+def test_rotation_cancel_resumes_deferred_cleanup_under_a_fresh_deadline(
     staged_copy, monkeypatch
+):
+    h = staged_copy
+    inner = rotation()
+    spec = dict(h.plan["spec"], plan=inner)
+    plan = dict(
+        h.plan,
+        operation="rotate",
+        operation_id=inner["operation_id"],
+        spec=spec,
+        limits=dict(h.plan["limits"], max_rows=inner["max_rows"]),
+    )
+    checkpoint = h.source.parent / (plan["operation_id"] + ".json")
+    controller = os.urandom(32)
+    clock = [100.0]
+    windows = []
+    tables = Path(spec["directory"]) / "embedded/tables"
+    version = "ab" * 16
+    candidate = tables / managed._filename(4, version)
+    (tables / managed._filename(4, None)).write_bytes(b"source")
+    files = [dict(role="active", version=None, presence="file")]
+    policy = dict(policy=dict(table_id=4))
+    source = inner["expected_file_id"]
+
+    def inventory(**kwargs):
+        if candidate.exists():
+            clock[0] += 1  # Inspecting the staged generation spends turn time.
+        return dict(table_id=4, file_generations=deepcopy(files))
+
+    def rekey(**kw):
+        assert kw["operation_id"] == inner["operation_id"]
+        if not kw.get("cancel"):
+            assert kw["stage_only"] and not candidate.exists()
+            candidate.write_bytes(b"private")
+            policy["field_rekey"] = rotation_job(inner, version)
+            files.append(dict(role="pending", version=version, presence="file"))
+            return dict(file_id=source, complete=False, cancelled=False, rows_copied=1)
+        assert "max_batch_bytes" not in kw
+        windows.append(kw["timeout_ms"])
+        if len(windows) == 1:
+            job = policy.pop("field_rekey")
+            record = dict(
+                version=job["successor"]["file_id"],
+                keys=dict(
+                    file_id=job["successor"]["file_id"],
+                    file_wrapping_key_id=job["file_key_id"],
+                    field_wrapping_key_id=job["field_key_id"],
+                ),
+                cancelled_rekey=dict(
+                    operation_id=job["operation_id"],
+                    source_file_id=job["source_file_id"],
+                ),
+            )
+            policy["retired_generations"] = dict(files=[record])
+            files[1]["role"] = "cancelled"
+            clock[0] += kw["timeout_ms"] / 1000
+            cleanup = "deferred"
+        else:
+            assert files[1]["role"] == "cancelled"
+            candidate.unlink()
+            files[1]["presence"] = "missing"
+            cleanup = "removed"
+        return dict(
+            file_id=source,
+            cancelled=True,
+            complete=False,
+            rows_copied=0,
+            cleanup=cleanup,
+        )
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        table = SimpleNamespace(
+            key_dependencies=lambda **kw: dict(file_id=source),
+            policy=lambda: deepcopy(policy),
+            file_inventory=inventory,
+            rekey_field=rekey,
+        )
+        yield SimpleNamespace(protected_table=lambda name: table)
+
+    def turn(action="advance", *, seconds=5, expected=None):
+        return operations.run(
+            plan,
+            checkpoint,
+            operator_secret=controller,
+            adapter=Rotate(spec, checkpoint),
+            action=action,
+            deadline=clock[0] + seconds,
+            expected=expected,
+        )
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    advance_to(turn, "execute")
+    assert turn()["progress"]["rows"] == 1
+    with pytest.raises(operations.OperationFailed, match="deadline"):
+        turn("cancel", seconds=1)
+    assert not windows and files[1]["role"] == "pending"
+    with pytest.raises(operations.OperationFailed, match="deadline") as failed:
+        turn("cancel", seconds=2.125)
+    receipt = failed.value.report
+    assert receipt["phase"] == "cancel" and receipt["claimed"]
+    assert not receipt["evidence"] and candidate.exists()
+    done = turn("cancel", seconds=3, expected=receipt["checkpoint_sha256"])
+    assert done["evidence"]["cancel"]["cancelled_version"] == version
+    assert done["phase"] == "cancelled" and not candidate.exists()
+    assert turn("cancel") == done and windows == [1125, 2000]
+    assert "timeout_ms" not in checkpoint.read_text()
+
+
+@pytest.mark.parametrize("phase", ["execute", "publish", "cancel"])
+def test_rotation_preflight_stops_after_a_slow_generation_check(
+    staged_copy, rewrap_table, monkeypatch, phase
+):
+    plan = rotation()
+    spec = dict(staged_copy.plan["spec"], plan=plan)
+    adapter = Rotate(spec, staged_copy.source.with_suffix(".json"))
+    version = "cc" * 16
+    candidate = (
+        Path(spec["directory"]) / "embedded/tables" / managed._filename(2, version)
+    )
+    candidate.write_bytes(b"sealed")
+    table = rewrap_table
+    active = dict(file_id=plan["expected_file_id"])
+    table.key_dependencies.return_value = active
+    table.policy.return_value["field_rekey"] = rotation_job(plan, version)
+    progress = dict(source=digest(active))
+    clock = [100.0]
+    if phase != "execute":
+        progress.update(file_id=version, rows=1, phase="staged")
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        yield SimpleNamespace(protected_table=lambda name: table)
+
+    if phase == "cancel":
+
+        def inventory(**kwargs):
+            clock[0] = 101.0
+            return dict(
+                file_generations=[
+                    dict(version=version, role="pending", presence="file")
+                ]
+            )
+
+        table.file_inventory.side_effect = inventory
+    else:
+        method = "pin_rotation_reservation" if phase == "execute" else "pin_active"
+        original = getattr(managed.StorePin, method)
+
+        def pin(*args):
+            original(*args)
+            clock[0] = 101.0
+
+        monkeypatch.setattr(managed.StorePin, method, pin)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    ctx = operations.Context(
+        plan["operation_id"], phase, 101.0, 2, 64 << 20, 1 << 20, lambda: None, {}, True
+    )
+    with pytest.raises(RecoveryDeadlineExceeded):
+        getattr(adapter, phase)(ctx, progress)
+    if phase == "cancel":
+        table.policy.assert_not_called()
+    else:
+        table.key_dependencies.assert_not_called()
+    table.rekey_field.assert_not_called()
+    assert candidate.read_bytes() == b"sealed"
+
+
+@pytest.mark.parametrize("late_receipt", [False, True])
+def test_rotation_copy_verification_and_publication_share_one_deadline(
+    staged_copy, monkeypatch, late_receipt
 ):
     h = staged_copy
     spec = dict(h.plan["spec"], plan=rotation())
@@ -339,19 +589,20 @@ def test_rotation_copy_verification_and_publication_share_one_deadline(
             )
         return dict(file_id=next_file, complete=True, cancelled=False, rows_copied=1)
 
+    def policy():
+        if late_receipt:
+            clock[0] = ctx.deadline
+        return dict(policy=dict(table_id=2), field_rekey=rotation_job(plan, next_file))
+
     @contextmanager
     def opened(*args, **kwargs):
         table = SimpleNamespace(
-            key_dependencies=dependencies,
-            rekey_field=copy,
-            policy=lambda: dict(policy=dict(table_id=2)),
+            key_dependencies=dependencies, rekey_field=copy, policy=policy
         )
         yield SimpleNamespace(protected_table=lambda name: table)
 
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(lifecycle, "open_offline", opened)
-    monkeypatch.setattr(lifecycle, "_require_rotation_file", lambda *a, **kw: None)
-    monkeypatch.setattr(lifecycle, "_rotation_file", lambda *a: next_file)
     monkeypatch.setattr(
         lifecycle,
         "_complete_rotation",
@@ -369,6 +620,16 @@ def test_rotation_copy_verification_and_publication_share_one_deadline(
         False,
         save_dispatch=lambda member, rows: None,
     )
+    if late_receipt:
+        monkeypatch.setattr(
+            managed.StorePin,
+            "pin_cold_active",
+            lambda *args: pytest.fail("opened a candidate after the deadline"),
+        )
+        with pytest.raises(RecoveryDeadlineExceeded):
+            adapter.execute(ctx, dict(source=digest(active)))
+        assert windows == [(3001, 2 << 20, True, 0)]
+        return
     stage = adapter.execute(ctx, dict(source=digest(active)))
     verified = adapter.verify(replace(ctx, phase="verify"), stage.data)
     receipt = adapter.publish(
@@ -915,9 +1176,12 @@ def test_migration_rechecks_owner_after_verification(staged_copy, adopt):
     assert h.calls == before
 
 
-@pytest.mark.parametrize("dispatched", [False, True])
+@pytest.mark.parametrize(
+    ("dispatched", "expire_at"),
+    [(False, None), (True, None), (True, 2), (True, 3), (True, 4)],
+)
 def test_migration_only_reconciles_its_own_publication(
-    staged_copy, monkeypatch, dispatched
+    staged_copy, monkeypatch, dispatched, expire_at
 ):
     h = staged_copy
     advance_to(h.turn, "publish")
@@ -927,6 +1191,19 @@ def test_migration_only_reconciles_its_own_publication(
     active = tables / "2.aflite"
     original = lifecycle.open_offline
     calls = []
+    clock = [100.0]
+    observations = []
+
+    def observe(what):
+        observations.append(what)
+        if len(observations) == expire_at:
+            clock[0] = 101.0
+
+    def list_tables():
+        if not active.exists():
+            return []
+        observe("catalog")
+        return ["orders"]
 
     def install():
         (stage / "table.aflite").rename(active)
@@ -943,7 +1220,7 @@ def test_migration_only_reconciles_its_own_publication(
     def opened(*args, **kwargs):
         with original(*args, **kwargs) as db:
             db.finish_plaintext_migration = lost
-            db.list_tables = lambda: ["orders"] if active.exists() else []
+            db.list_tables = list_tables
             db.protected_table = lambda name: SimpleNamespace(
                 key_dependencies=lambda **kw: dict(file_id=job["file_id"]),
                 file_inventory=lambda **kw: dict(
@@ -960,6 +1237,23 @@ def test_migration_only_reconciles_its_own_publication(
     if dispatched:
         with pytest.raises(LostReply):
             h.turn()
+        if expire_at:
+            # Check the installed file by name and twice by inode. An expiry
+            # must stop the next read and leave the dispatch claim intact.
+            original_pin = managed.StorePin.pin_cold_active
+
+            def pin(*args):
+                original_pin(*args)
+                observe("pin")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(time, "monotonic", lambda: clock[0])
+                patch.setattr(managed.StorePin, "pin_cold_active", pin)
+                with pytest.raises(operations.OperationFailed, match="deadline"):
+                    h.turn(deadline=101.0)
+            assert observations == ["catalog", "pin", "pin", "catalog"][:expire_at]
+            status = h.turn("status")
+            assert status["phase"] == "publish" and status["claimed"]
         assert advance_to(h.turn, "complete")["finished"]
         assert calls == [job["file_id"]]
     else:

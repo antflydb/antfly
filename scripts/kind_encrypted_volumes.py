@@ -33,6 +33,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from kind_encrypted_data import DATA, DataDrill
 from kind_encrypted_voters import NODES, run, voter_scheduling
+from recovery.kind_receipts import data_targets
 from recovery.spool import BLOCK, encrypted_spool
 from recovery.kind import (
     VOLUME_LIMIT as LIMIT,
@@ -42,6 +43,8 @@ from recovery.kind import (
     qualify_report,
     volume_binding,
     volume_capture_digest,
+    volume_reopen,
+    volume_restore_digest,
 )
 
 
@@ -327,8 +330,15 @@ class VolumeDrill(DataDrill):
             item["voter"]: (item[phase + "_uid"], item[phase + "_volume"])
             for item in evidence
         }
-        if self.bound_volumes() != expected:
+        if len(expected) != len(evidence) or self.bound_volumes() != expected:
             raise RuntimeError(f"{phase} volume bindings changed")
+        # Reconcile the receipt itself with the physical PV and path just
+        # observed, even when the PVC and PV names still agree.
+        for item in evidence:
+            observed = dict(item)
+            self.record_backing_volume(observed, phase)
+            if observed != item:
+                raise RuntimeError(f"{phase} volume bindings changed")
 
     def record_backing_volume(self, item, phase):
         # Replay needs to distinguish a new PVC and PV name from a new
@@ -358,6 +368,23 @@ class VolumeDrill(DataDrill):
             ".",
         ]
         return capture_archive(command)
+
+    def verify_copy_wals(self, report):
+        # Both helper phases run with all voters stopped. A copy that has
+        # selected a snapshot, or lost the last checked cut, must fail before
+        # deleting the original claims or booting the replacement fleet.
+        for node in DATA:
+            pins = self.wal_pins[node]
+            if pins.encoded() != report["post_recovery_checkpoints"][str(node)]:
+                raise RuntimeError("physical copy differs from recovery checkpoints")
+            targets = data_targets(
+                node,
+                self.incarnation.encode().hex(),
+                self.applications,
+                self.data_roots[node],
+            )
+            script = pins.stopped_guard(targets) + "\nkind_check_pins"
+            run(self.kube + ["exec", f"copy-{node}", "--", "sh", "-ec", script])
 
     def replace_volumes(self, directory, report):
         # Verify every successor receipt before taking the fleet offline.
@@ -392,7 +419,6 @@ class VolumeDrill(DataDrill):
             verify_capture(key, path, identity, item, original)
             item["capture_sha256"] = volume_capture_digest(identity, item)
             evidence.append(item)
-        run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         # Only these six synthetic claims in the drill's own namespace.
         # Recheck the complete set after the last capture and before deleting
         # even one claim. The API also checks the UID on each deletion.
@@ -408,6 +434,8 @@ class VolumeDrill(DataDrill):
                     != item["sha256"]
                 ):
                     raise RuntimeError("physical archive changed")
+        self.verify_copy_wals(report)
+        run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         self.check_bindings(evidence, "source")
         for node in nodes:
             delete_resource(
@@ -468,6 +496,7 @@ class VolumeDrill(DataDrill):
                         ],
                         verified,
                     )
+        self.verify_copy_wals(report)
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         self.check_bindings(evidence, "restored")
         return evidence
@@ -476,12 +505,23 @@ class VolumeDrill(DataDrill):
         report = super().exercise()
         with tempfile.TemporaryDirectory() as directory:
             volumes = self.replace_volumes(Path(directory), report)
+        reopened = {}
+
+        def verify(node, targets):
+            # verify_envelopes compares the complete find/sha256sum output,
+            # including auth. Pin that exact checked set before the next pod.
+            count = self.verify_envelopes(node, targets)
+            auth = self.auth[node]["sha256"]
+            receipt = volume_reopen(node, self.evidence, auth)
+            if count != receipt["envelopes"] or node in reopened:
+                raise RuntimeError("incomplete or duplicate volume reopen")
+            reopened[node] = auth, receipt
+
         for node in NODES:
             self.launch(node, 2)
-        verified = 0
         for node in NODES:
             self.connect(node)
-            verified += self.verify_envelopes(node, self.catalog_stores(node))
+            verify(node, self.catalog_stores(node))
         self.check()
         if self.placement() != self.groups:
             raise RuntimeError("restored catalog placement mismatch")
@@ -489,11 +529,13 @@ class VolumeDrill(DataDrill):
             self.launch(node, 2)
         for node in DATA:
             self.connect(node)
-            verified += self.verify_envelopes(node, self.stores(node))
+            verify(node, self.stores(node))
             self.check_rows(node, local=True)
         self.check_bindings(volumes, "restored")
         for item in volumes:
-            item["restored_auth_sha256"] = self.auth[item["voter"]]["sha256"]
+            item["restored_auth_sha256"], item["reopened"] = reopened.pop(item["voter"])
+        if reopened:
+            raise RuntimeError("missing restored volume")
         restored = self.capture_data_checkpoints()
         before = len(self.docs)
         self.write(DATA[0])
@@ -508,7 +550,7 @@ class VolumeDrill(DataDrill):
         report.update(
             audit="kind-volume-recovery",
             volumes=volumes,
-            restored_envelopes=verified,
+            restored_envelopes=sum(row["reopened"]["envelopes"] for row in volumes),
             post_restore_placement=self.observe_placement(),
             restored_checkpoints=restored,
             post_restore_checkpoints=self.wait_for_write(restored),
@@ -516,6 +558,8 @@ class VolumeDrill(DataDrill):
             writes=len(self.docs),
         )
         self.check_bindings(volumes, "restored")
+        for item in volumes:
+            item["restore_sha256"] = volume_restore_digest(report, item)
         return report
 
 

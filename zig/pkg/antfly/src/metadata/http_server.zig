@@ -1083,12 +1083,14 @@ pub const AdminSource = struct {
                 .prepared_digest = input.digest,
             } };
         }
-        const bytes = try store.getStatementPreparationWithBudget(alloc, group, input.table, budget) orelse return error.MissingStatementPreparation;
+        const bytes = try store.getStatementPreparationForInstall(alloc, group, .{
+            .table = input.table,
+            .name = input.name,
+            .digest = input.digest,
+        }, budget) orelse return error.MissingStatementPreparation;
+        defer alloc.free(bytes);
         const plan = try activation.decode(alloc, activation.Intent, bytes);
         if (plan.metadata_group != group or plan.table != input.table or !std.meta.eql(try plan.digest(alloc), input.digest))
-            return error.InvalidTableTransitionFence;
-        const record = try store.getTable(alloc, group, input.table) orelse return error.MissingStatementPreparation;
-        if (record.table_id != input.table or record.statement_timeline != null or !std.mem.eql(u8, record.name, input.name))
             return error.InvalidTableTransitionFence;
         try request.ensureActive();
         return .{ .plan = plan };

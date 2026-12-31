@@ -10464,6 +10464,22 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def filtered_link(reference):
+            offsets = _managed_log_offsets(cluster)
+            try:
+                return reads.execute(
+                    "SELECT notes FROM range_links WHERE _id = %s AND public_ref = %s",
+                    (identity_link[0], reference),
+                    binary=True,
+                    prepare=True,
+                ).fetchall()
+            except psycopg.Error as exc:
+                exc.add_note(
+                    f"filtered link request failed with SQLSTATE {exc.sqlstate}, "
+                    f"diagnostics={_managed_error_classes(offsets)}"
+                )
+                raise
+
         def composite_link(key, marker):
             # m.public_ref can narrow m._id only because both equal r._id.
             # Keep the private predicate even when that lookup misses.
@@ -12075,7 +12091,20 @@ def test_clustered_managed_relational_range_reads(
         check_composite_denied()
         change_grant(5, grant=True)
         check_links(read_once)
+        # Both inputs exceed the sparse-key estimate. JSON escaping alone
+        # pushes the second one over the owner request limit. Falling back
+        # to a private point read would incorrectly return an empty result.
+        filter_bytes = 384 * 1024
+        large_reference = "x" * filter_bytes
+        assert filtered_link(identity_link[1]) == [(identity_link[2],)]
+        assert filtered_link(large_reference) == []
+        with pytest.raises(psycopg.errors.ProgramLimitExceeded):
+            filtered_link("\x01" * filter_bytes)
+        assert filtered_link(identity_link[1]) == [(identity_link[2],)]
         change_grant(6, grant=False)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            filtered_link(large_reference)
+        _managed_sql_check(record_property, "bounded-filtered-point")
         check_link_denied()
         check_composite_denied()
         assert public_links() == expected_links

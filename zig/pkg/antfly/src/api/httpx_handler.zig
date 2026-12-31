@@ -22772,7 +22772,7 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         defer persisted.deinit(alloc);
         try std.testing.expect(persisted.commit_body_digest == null);
         _ = (try server.txn_sessions.stage(alloc, generic_guard, &staged)).?;
-        var sealed = (try server.txn_sessions.cloneOwnedCommitRequest(alloc, generic_guard, null)).?;
+        var sealed = (try server.txn_sessions.cloneOwnedCommitRequest(alloc, generic_guard, null, .{})).?;
         defer sealed.deinit(alloc);
         const participants = try sealed.distributedTables(alloc);
         defer participants.deinit();
@@ -22791,7 +22791,7 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         defer replayed.deinit();
         try std.testing.expectEqual(@as(u16, 200), replayed.status.code);
     }
-    var sealed_request = (try server.txn_sessions.cloneOwnedCommitRequest(alloc, guard, null)).?;
+    var sealed_request = (try server.txn_sessions.cloneOwnedCommitRequest(alloc, guard, null, .{})).?;
     defer sealed_request.deinit(alloc);
     const tables = try sealed_request.distributedTables(alloc);
     defer tables.deinit();
