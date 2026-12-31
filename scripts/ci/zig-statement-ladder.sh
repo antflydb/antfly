@@ -53,6 +53,7 @@ if [[ "$stage" == release ]]; then
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         antfly-api-restore-owner-test antfly-native-fk-generation-test
+        antfly-storage-db-restore-managed-test
         antfly-storage-protection-test antfly-metadata-relational-topology-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
@@ -102,6 +103,7 @@ if [[ "$stage" == release ]]; then
         "retained read client search cohort keeps the authorized grouped reranker projection private"
         "retained read client search cohort keeps the row and artifact grants on remote MATCH anchors"
         "retained read client search cohort binds graph identity and reachability to the primary owner without incidental text"
+        "retained read client search cohort skips a reachable rebuilding worker only before fresh admission"
         "retained read client search cohort only certifies exhausted single vector windows"
         "retained read client search cohort reserves one unambiguous text source beside a sparse list"
         "storage.db snapshot admission binds dense members and aggregation inputs to source grants"
@@ -151,6 +153,9 @@ if [[ "$stage" == release ]]; then
         "storage.hot_standby lost switch receipt fences adoption until progress recovers"
         "raft model encrypted statement replacement requires the original applied cut through compacted replay and promotion"
         "raft model encrypted statement replacement probes every reader and limits loss to the confirmed drain"
+        "native backup origin releases the encoded protected manifest before restore"
+        "native backup origin releases a repair name if growing the repair list fails"
+        "restore materialization streams a pinned manifest and preserves the last verified copy on interruption"
         "storage.hot_standby unmarked writer suffix survives ambiguous recovery without progress repair"
         "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt"
         "relational index publication hybrid proof policy follows the accepted delivery through completion"
