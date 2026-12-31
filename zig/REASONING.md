@@ -605,7 +605,8 @@ What shipped:
   a request lists it in `enabled_tools` and supplies
   `tools.reason_config.graph`. A default tool policy never enables it, and
   listing one without the other is a `400`.
-- **Execution.** The model supplies Cypher text only. The statement runs
+- **Execution.** The model supplies Cypher text and a purpose, `explore` or
+  `answer`. The statement runs
   through the ordinary graph query path with the caller's graph, table and row
   authorization. Write clauses, `EXPLAIN` and `PROFILE` are refused before
   execution.
@@ -613,16 +614,25 @@ What shipped:
   feedback. Authorization, missing-graph and availability failures end the
   request instead.
 - **Proof.** `RetrievalAgentResult.proof` carries `status`, `graph`, the
-  `query` that bound rows, its `columns`, up to 64 `bindings` rows, and the
-  number of `attempts`. Streaming responses emit a `proof` event after each
+  `answer` query that bound rows, its `columns`, up to 64 `bindings` rows, and
+  the number of `attempts`. Only a statement the model ran with purpose
+  `answer` can make the status `proven`. Exploration rows are shown to the
+  model as evidence and never reach the proof. The proof records that the
+  model's supporting query bound rows; it does not check that the answer
+  follows from them. Streaming responses emit a `proof` event after each
   executed statement.
 - **Abstention.** A statement that binds nothing is `not_proven` and does not
   count as evidence, so the agent's existing "no grounded answer" check still
   applies. A budget stop without rows is `incomplete`.
 - **Grounding.** `reason_config.grounding` is `search` (default) or
-  `catalog`. Both give the model the graph's labels and relationships; `search`
-  also tells it to find exact keys and values with the table search tools
-  first.
+  `catalog`. Both give the model the graph's labels and relationships, and
+  each label lists the properties its table declares when the caller may read
+  that table (at most 64; schemaless tables list none). `search` also tells
+  the model to find exact keys and values with the table search tools first,
+  and to use `reason` instead of answering multi-hop, comparison or counting
+  questions from search results alone.
+- **Prompt.** A request with no table scope gets a base prompt that names no
+  table tools.
 - **Evaluation harness.** `scripts/eval_reason.py` runs the `retrieval`,
   `reason_catalog` and `reason_search` arms against a running server and
   reports the measures listed under "Evaluation Gate".
@@ -635,7 +645,7 @@ Where it differs from the design in this document:
 | `bindings` are plain column-keyed values | Rows of graph wire values (`{"type": ..., "value": ...}`), in column order |
 | `POST /graphs/{graphName}/facts/search` and `GET .../predicates` | Not built. Grounding uses the agent's existing table search tools |
 | Full-dump grounding mode for small corpora | Not built |
-| The graph definition includes properties and sample facts | Labels, their tables, and relationship endpoints only |
+| The graph definition includes properties and sample facts | Labels, their tables and declared properties, and relationship endpoints. No sample facts |
 | `reason` on the main MCP server and the TypeScript AI SDK | Not built. Only `POST /agents/retrieval` serves it; the research agent, MCP and A2A reject it |
 | `"proof": true` on `POST /graphs/{graphName}/query` | Not built |
 
@@ -717,7 +727,17 @@ What it showed:
   an answer.
 - **Under about 18 concurrent agent requests the server refused 12** with
   `503 reranker_temporarily_unavailable`, including requests that used no
-  reranker. Those sessions were rerun.
+  reranker. Those sessions were rerun. The cause was the stand-in generator
+  dropping connections, which the server misreports (see below).
+
+Changes made after the pilot, not yet measured by a rerun: statements carry an
+`explore` or `answer` purpose and only `answer` statements can establish a
+proof; labels list their declared properties; the `search` grounding prompt
+steers multi-hop questions to `reason`; requests without a table scope no
+longer get a prompt naming table tools; the harness default is 16 iterations.
+The misreported 503 is tracked in antflydb/antfly#2345: the server labels a
+failed generator connection as an embedding or reranker outage, and the
+pilot's stand-in generator dropped connections under load.
 
 Limits: 20 questions; a stand-in model reached through subagents instead of a
 pinned API model, with no control over sampling; gold paragraphs are 39% of the

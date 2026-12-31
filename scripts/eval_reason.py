@@ -250,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--generator", required=True, type=Path, help="JSON generator config")
     parser.add_argument("--arms", default=",".join(ARMS))
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--max-iterations", type=int, default=6)
+    parser.add_argument("--max-iterations", type=int, default=16)
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--out", type=Path, help="write per-question records as JSONL")
     args = parser.parse_args(argv)

@@ -39,6 +39,7 @@ pytestmark = pytest.mark.e2e_resource("antfly_process")
 
 WRITE = "CREATE (n:Node {id: 'intruder'})"
 UNKNOWN_LABEL = "MATCH (p:Missing) RETURN p.name LIMIT 5"
+PEOPLE = "MATCH (p:Node) RETURN p.name LIMIT 10"
 LEADER = "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'payments' RETURN p.name LIMIT 5"
 NO_MATCH = "MATCH (p:Node)-[:LEADS]->(t:Node) WHERE t.id = 'absent' RETURN p.name LIMIT 5"
 
@@ -70,9 +71,7 @@ def reason_runtime(tmp_path):
                             "type": "function",
                             "function": {
                                 "name": "reason",
-                                "arguments": json.dumps(
-                                    {"query": state["script"][done]}
-                                ),
+                                "arguments": json.dumps(_call(state["script"][done])),
                             },
                         }
                     ],
@@ -241,6 +240,12 @@ def reason_runtime(tmp_path):
             thread.join(timeout=5)
 
 
+def _call(entry):
+    """A script entry is an answer query, or a (query, purpose) pair."""
+    query, purpose = (entry, "answer") if isinstance(entry, str) else entry
+    return {"query": query, "purpose": purpose}
+
+
 def _events(text):
     events = []
     for frame in text.strip().split("\n\n"):
@@ -255,7 +260,7 @@ def _events(text):
 @pytest.mark.parametrize("stream", [False, True])
 def test_reason_repairs_rejected_queries_and_reports_a_proof(reason_runtime, stream):
     url, payload, state, sql = reason_runtime
-    state["script"] = [WRITE, UNKNOWN_LABEL, LEADER]
+    state["script"] = [WRITE, UNKNOWN_LABEL, (PEOPLE, "explore"), LEADER]
     payload["stream"] = stream
     response = requests.post(url + "/agents/retrieval", json=payload, timeout=60)
     assert response.status_code == 200, response.text
@@ -267,17 +272,25 @@ def test_reason_repairs_rejected_queries_and_reports_a_proof(reason_runtime, str
         m["content"] for m in first["messages"] if m["role"] == "system"
     )
     assert '"type":"LEADS"' in system and '"label":"Node"' in system
-    assert "graph definition alone" in system
+    # The label lists the columns its table declares, so the model does not
+    # need a query to discover them.
+    for column in ("id", "name", "leads"):
+        assert f'{{"name":"{column}","type":"keyword"}}' in system
+    # No table scope is authorized, so the prompt names no table tools.
+    assert "build_query" not in system
 
     # A write and a statement naming an unknown label both come back as
     # repair feedback, and the write changed nothing.
     history = state["generations"][-1]["messages"]
     feedback = [m["content"] for m in history if m["role"] == "tool"]
-    assert len(feedback) == 3
+    assert len(feedback) == 4
     assert "ReadOnlyQueryRequired" in feedback[0]
     assert json.loads(feedback[1])["status"] == "rejected"
-    assert json.loads(feedback[2])["status"] == "proven"
-    assert "Dana Li" in feedback[2]
+    # Exploration returns rows to the model without claiming a proof.
+    explored = json.loads(feedback[2])
+    assert explored["status"] == "explored" and explored["row_count"] == 2
+    assert json.loads(feedback[3])["status"] == "proven"
+    assert "Dana Li" in feedback[3]
     assert sql("SELECT id FROM nodes ORDER BY id")["rows"] == [["dana"], ["payments"]]
 
     if stream:
@@ -289,20 +302,39 @@ def test_reason_repairs_rejected_queries_and_reports_a_proof(reason_runtime, str
     result = response.json()
     assert result["status"] == "completed", result
     assert result["generation"] == "Dana Li leads payments."
-    assert result["tool_calls_made"] == 3
+    assert result["tool_calls_made"] == 4
     proof = result["proof"]
     assert proof["status"] == "proven"
     assert proof["graph"] == "org"
     assert proof["query"] == LEADER
     assert proof["columns"] == ["p.name"]
     assert proof["bindings"] == [[{"type": "string", "value": "Dana Li"}]]
-    assert proof["attempts"] == 3
+    assert proof["attempts"] == 4
     outcomes = [
         (s["status"], s.get("details", {}).get("outcome"))
         for s in result["steps"]
         if s["name"] == "reason"
     ]
-    assert outcomes == [("error", None), ("error", None), ("success", "proven")]
+    assert outcomes == [
+        ("error", None),
+        ("error", None),
+        ("success", "explored"),
+        ("success", "proven"),
+    ]
+
+
+def test_reason_exploration_alone_is_evidence_but_not_a_proof(reason_runtime):
+    url, payload, state, _sql = reason_runtime
+    state["script"] = [(PEOPLE, "explore"), (LEADER, "explore")]
+    response = requests.post(url + "/agents/retrieval", json=payload, timeout=60)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    # The rows are evidence, so the answer is returned, but no query was run
+    # in support of it and the result says so.
+    assert result["generation"] == "Dana Li leads payments."
+    assert result["proof"]["status"] == "not_proven"
+    assert result["proof"]["attempts"] == 2
+    assert "query" not in result["proof"]
 
 
 def test_reason_without_bound_rows_is_not_proven_and_not_an_answer(reason_runtime):

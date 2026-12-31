@@ -112,7 +112,9 @@ pub fn executeReadOnlyForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttp
 
 /// Labels and relationships of a named graph as JSON, for the agent `reason`
 /// tool's prompt. This is catalog metadata under graph read permission; it
-/// contains no row data.
+/// contains no row data. A label also lists the properties its table
+/// declares when the caller may read that table, so the model does not have
+/// to spend a query discovering them.
 pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8) ![]u8 {
     try context.ensureActive();
     if (!validGraphName(name)) return error.CatalogNotFound;
@@ -123,20 +125,79 @@ pub fn describeForAgent(a: std.mem.Allocator, server: *server_mod.ApiHttpServer,
     defer arena.deinit();
     const scratch = arena.allocator();
     const selection = try GraphSelection.read(scratch, server, context, name);
-    return describeGraphAlloc(a, scratch, try domain.graphForExecution(scratch, selection.record));
+    const graph = try domain.graphForExecution(scratch, selection.record);
+    const schemas = try scratch.alloc(?[]const u8, graph.labels.len);
+    @memset(schemas, null);
+    // Properties are a convenience. A catalog that cannot supply definitions
+    // leaves them out; the statement itself still runs under the full checks.
+    const snapshot: ?domain.ResolvedMany = selection.resolve(scratch, server, context, true) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => null,
+    };
+    if (snapshot) |resolved| for (schemas, selection.positions) |*schema, position| {
+        const table = resolved.tables[position] orelse continue;
+        table.requireRequestAccess(context.native_service, context.sql_relation_owner) catch continue;
+        const definition = table.query_definition orelse continue;
+        if (identity.*) |principal| {
+            if (!server_mod.permissionsAllow(principal.permissions, .table, try selection.targets[position].resourceNameAlloc(scratch), .read)) continue;
+        }
+        schema.* = definition.schema_json;
+    };
+    return describeGraphAlloc(a, scratch, graph, schemas);
 }
 
-fn describeGraphAlloc(a: std.mem.Allocator, scratch: std.mem.Allocator, graph: cypher.catalog.Graph) ![]u8 {
-    const Label = struct { label: []const u8, table: []const u8 };
+/// Properties listed per label. A wide table is cut off instead of crowding
+/// the prompt; the model can still read any property by name.
+const max_described_properties = 64;
+const DescribedProperty = struct { name: []const u8, type: ?[]const u8 = null };
+
+/// Declared top-level properties of a table schema, in declaration order.
+/// A schema that declares none, or that cannot be read, yields an empty list.
+fn describedProperties(scratch: std.mem.Allocator, schema_json: []const u8) ![]const DescribedProperty {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, schema_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
+    if (parsed != .object) return &.{};
+    const documents = parsed.object.get("document_schemas") orelse return &.{};
+    if (documents != .object) return &.{};
+    var out: std.ArrayList(DescribedProperty) = .empty;
+    var types = documents.object.iterator();
+    while (types.next()) |entry| {
+        if (entry.value_ptr.* != .object) continue;
+        const schema = entry.value_ptr.object.get("schema") orelse continue;
+        if (schema != .object) continue;
+        const properties = schema.object.get("properties") orelse continue;
+        if (properties != .object) continue;
+        var fields = properties.object.iterator();
+        next: while (fields.next()) |field| {
+            if (out.items.len == max_described_properties) return out.items;
+            for (out.items) |seen| if (std.mem.eql(u8, seen.name, field.key_ptr.*)) continue :next;
+            const kind: ?[]const u8 = if (field.value_ptr.* == .object) kind: {
+                const declared = field.value_ptr.object.get("type") orelse break :kind null;
+                break :kind if (declared == .string) declared.string else null;
+            } else null;
+            try out.append(scratch, .{ .name = field.key_ptr.*, .type = kind });
+        }
+    }
+    return out.items;
+}
+
+fn describeGraphAlloc(a: std.mem.Allocator, scratch: std.mem.Allocator, graph: cypher.catalog.Graph, schemas: []const ?[]const u8) ![]u8 {
+    const Label = struct { label: []const u8, table: []const u8, properties: ?[]const DescribedProperty = null };
     const Relationship = struct { type: []const u8, from: []const u8, to: []const u8 };
     const labels = try scratch.alloc(Label, graph.labels.len);
-    for (graph.labels, labels) |label, *out| out.* = .{ .label = label.name, .table = if (label.logical_table.len != 0) label.logical_table else label.table };
+    for (graph.labels, labels, schemas) |label, *out, schema| {
+        out.* = .{ .label = label.name, .table = if (label.logical_table.len != 0) label.logical_table else label.table };
+        const properties = try describedProperties(scratch, schema orelse continue);
+        if (properties.len != 0) out.properties = properties;
+    }
     const relationships = try scratch.alloc(Relationship, graph.relationships.len);
     for (graph.relationships, relationships) |relationship, *out| out.* = .{ .type = relationship.name, .from = relationship.source_label, .to = relationship.target_label };
-    return std.json.Stringify.valueAlloc(a, .{ .labels = labels, .relationships = relationships }, .{});
+    return std.json.Stringify.valueAlloc(a, .{ .labels = labels, .relationships = relationships }, .{ .emit_null_optional_fields = false });
 }
 
-test "agent graph description lists labels and relationships only" {
+test "agent graph description lists labels, declared properties and relationships" {
     const graph = cypher.catalog.Graph{
         .name = "org",
         .incarnation = 1,
@@ -146,11 +207,28 @@ test "agent graph description lists labels and relationships only" {
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const encoded = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph);
+    // The first table declares columns; the second is schemaless, so its
+    // label carries no property list instead of an empty one.
+    const encoded = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph, &.{
+        "{\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"keyword\",\"nullable\":true},\"joined\":{\"type\":[\"integer\",\"null\"]}}}}}}",
+        "{\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"additionalProperties\":true}}}}",
+    });
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualStrings(
-        \\{"labels":[{"label":"Person","table":"people"},{"label":"Team","table":"teams"}],"relationships":[{"type":"LEADS","from":"Person","to":"Team"}]}
+        \\{"labels":[{"label":"Person","table":"people","properties":[{"name":"name","type":"keyword"},{"name":"joined"}]},{"label":"Team","table":"teams"}],"relationships":[{"type":"LEADS","from":"Person","to":"Team"}]}
     , encoded);
+    // Without definitions, or with an unreadable one, the description still
+    // names every label.
+    const bare = try describeGraphAlloc(std.testing.allocator, arena.allocator(), graph, &.{ null, "not json" });
+    defer std.testing.allocator.free(bare);
+    try std.testing.expectEqualStrings(
+        \\{"labels":[{"label":"Person","table":"people"},{"label":"Team","table":"teams"}],"relationships":[{"type":"LEADS","from":"Person","to":"Team"}]}
+    , bare);
+    var wide: std.ArrayList(u8) = .empty;
+    try wide.appendSlice(arena.allocator(), "{\"document_schemas\":{\"row\":{\"schema\":{\"properties\":{");
+    for (0..max_described_properties + 3) |index| try wide.print(arena.allocator(), "{s}\"c{d}\":{{}}", .{ if (index == 0) "" else ",", index });
+    try wide.appendSlice(arena.allocator(), "}}}}}");
+    try std.testing.expectEqual(@as(usize, max_described_properties), (try describedProperties(arena.allocator(), wide.items)).len);
 }
 
 test "agent rejections cover statement defects and budgets, not authorization" {
