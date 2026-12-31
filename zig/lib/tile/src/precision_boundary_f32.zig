@@ -14,8 +14,8 @@
 // limitations under the License.
 
 //! Element-wise precision boundaries for CUDA (`precision_boundary_f32`):
-//! the optional F32 clamp, exact F16/BF16 widening, a shared non-finite F16
-//! flag, the split of F32 into non-overlapping BF16 terms toward zero or into
+//! the optional F32 clamp (alone or before F16/BF16 narrowing), exact
+//! F16/BF16 widening, a shared non-finite F16 flag, the split of F32 into non-overlapping BF16 terms toward zero or into
 //! nearest-even F16/BF16 planes, and the F32 completion of a split projection
 //! that repairs non-finite outputs from the original inputs (warp-shared F32
 //! dots, repeated in F64 only when the F32 partials overflow). These replace
@@ -70,6 +70,21 @@ pub const cuda_source =
     \\  if (bounds & 1u) value = fmaxf(value, lower);
     \\  if (bounds & 2u) value = fminf(value, upper);
     \\  output[i] = __half_as_ushort(__float2half_rn(value));
+    \\}
+    \\
+    \\// native-program:entry antfly_clamp_narrow_bf16
+    \\// `antfly_clamp_f32` then the BF16 narrowing of `antfly_f32_to_bf16` (the
+    \\// same round-to-nearest-even on the bits, NaN included) in one pass: a
+    \\// clipped projection's input published straight into the GEMM's BF16
+    \\// activation plane.
+    \\extern "C" __global__ void antfly_clamp_narrow_bf16(const float *input, unsigned short *output, unsigned count, float lower, float upper, unsigned bounds) {
+    \\  const unsigned i = precision_boundary::index();
+    \\  if (i >= count) return;
+    \\  float value = input[i];
+    \\  if (bounds & 1u) value = fmaxf(value, lower);
+    \\  if (bounds & 2u) value = fminf(value, upper);
+    \\  const unsigned bits = __float_as_uint(value);
+    \\  output[i] = (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
     \\}
     \\
     \\// native-program:entry antfly_widen_16bit_f32

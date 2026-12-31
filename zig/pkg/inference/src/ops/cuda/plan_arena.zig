@@ -88,17 +88,20 @@ const Escape = struct {
 const max_escapes = 1024;
 /// Escaped slots this large or larger stay ordinary allocations, and the
 /// escapes together stay under the total: they are kept for the backend's
-/// life. Both follow the planned arena, at least 4 and 64 MiB: a forward
-/// whose result is large beside its arena (a vision tower's projected rows,
-/// 6.7 MB for 1,098 E2B tokens beside a 455 MB arena; Whisper small's 4.6 MB
-/// encoder output) gets escape storage, where a flat 4 MiB left it an
-/// ordinary allocation, which a relaunched frame cannot repeat ("arena place
-/// missed"), so the forward never relaunched.
+/// life. A slot may take up to a quarter of the planned arena (at least
+/// 4 MiB), the escapes together a quarter too (at least 64 MiB), so one
+/// slot's two buffers can take the whole total. A forward whose result is
+/// large beside its arena gets escape storage: a vision tower's projected
+/// rows (6.7 MB for 1,098 E2B tokens beside a 455 MB arena) and Whisper's
+/// encoder output (1,500 rows: 4.6 MB on small, 7.7 MB on large-v3-turbo,
+/// beside arenas whose sixteenth is under 4 MiB). An ordinary allocation is
+/// one a relaunched frame cannot repeat ("arena place missed"), so the
+/// forward never relaunched.
 const min_escape_bytes: usize = 4 << 20;
 const min_escape_total: usize = 64 << 20;
 
 fn maxEscapeBytes(arena_bytes: usize) usize {
-    return @max(min_escape_bytes, arena_bytes / 16);
+    return @max(min_escape_bytes, arena_bytes / 4);
 }
 
 fn maxEscapeTotal(arena_bytes: usize) usize {
@@ -679,4 +682,10 @@ test "CUDA plan arena escape bounds follow the planned arena" {
     const tower_arena: usize = 455_362_560;
     try std.testing.expect(6_746_112 < maxEscapeBytes(tower_arena));
     try std.testing.expect(2 * 6_746_112 <= maxEscapeTotal(tower_arena));
+    // Whisper small's encoder output, just over the 4 MiB floor, beside a
+    // small arena (a sixteenth of it is under the floor): escape storage.
+    const encoder_arena: usize = 40 << 20;
+    try std.testing.expect(encoder_arena / 16 < min_escape_bytes);
+    try std.testing.expect(4_608_000 < maxEscapeBytes(encoder_arena));
+    try std.testing.expect(2 * 4_608_000 <= maxEscapeTotal(encoder_arena));
 }

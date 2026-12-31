@@ -96,7 +96,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--image PATH] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident), or one image's", .run = @import("embedding_gemma2.zig").embed },
         },
         .whisper => &.{
-            .{ .name = "transcribe", .summary = "<audio> [--backend native|metal|cuda] [--language CODE] [--repeat N]: transcription through the architecture session", .run = @import("whisper.zig").transcribe },
+            .{ .name = "transcribe", .summary = "<audio> [--backend native|metal|cuda] [--language CODE] [--repeat N] [--encoder default|planned|eager]: transcription through the architecture session", .run = @import("whisper.zig").transcribe },
         },
         .parakeet => &.{
             .{ .name = "transcribe", .summary = "<audio> [flags]: Parakeet transcription", .run = parakeetTranscribe },

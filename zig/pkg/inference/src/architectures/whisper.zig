@@ -147,7 +147,7 @@ pub fn encoderForward(
     batch: usize,
     time_steps: usize,
 ) ![]f32 {
-    return encoderForwardOutput(false, cb, allocator, config, mel_features, batch, time_steps);
+    return encoderForwardOutput(false, cb, allocator, config, mel_features, batch, time_steps, null);
 }
 
 pub fn encoderForwardTensor(
@@ -158,7 +158,38 @@ pub fn encoderForwardTensor(
     batch: usize,
     time_steps: usize,
 ) !CT {
-    return encoderForwardOutput(true, cb, allocator, config, mel_features, batch, time_steps);
+    return encoderForwardOutput(true, cb, allocator, config, mel_features, batch, time_steps, null);
+}
+
+/// `encoderForwardTensor` reading its position embeddings at `position_ids`,
+/// I32 `[batch * ceil(time_steps / 2)]` already on the device
+/// (`encoderPositionIds`). A planned encoder takes them made before its
+/// forward, so the forward holds no upload and can be replayed whole.
+pub fn encoderForwardTensorPositioned(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    mel_features: CT,
+    batch: usize,
+    time_steps: usize,
+    position_ids: CT,
+) !CT {
+    return encoderForwardOutput(true, cb, allocator, config, mel_features, batch, time_steps, position_ids);
+}
+
+/// The encoder's position ids for `batch` rows of `time_steps` mel frames,
+/// uploaded to `cb` as I32, where a plan's frames are device recordings
+/// (CUDA: `embeddingLookup` would otherwise upload them inside the forward).
+/// Null elsewhere: those backends keep the host ids.
+pub fn encoderPositionIds(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, batch: usize, time_steps: usize) !?CT {
+    if (!cb.traits().frames_are_recordings or cb.vtable.embeddingLookupTensor == null) return null;
+    const enc_time = time_steps / 2 + time_steps % 2;
+    const ids = try rowPositionIds(allocator, batch, enc_time, config.max_source_positions);
+    defer allocator.free(ids);
+    const narrow = try allocator.alloc(i32, ids.len);
+    defer allocator.free(narrow);
+    for (narrow, ids) |*out, id| out.* = @intCast(id);
+    return cb.fromInt32Shape(narrow, &.{std.math.cast(i32, narrow.len) orelse return error.ResourceLimitExceeded});
 }
 
 fn ForwardOutput(comptime resident: bool) type {
@@ -173,6 +204,7 @@ fn encoderForwardOutput(
     mel_features: CT,
     batch: usize,
     time_steps: usize,
+    position_ids: ?CT,
 ) !ForwardOutput(resident) {
     const d_model = config.d_model;
     const num_heads = config.encoder_attention_heads;
@@ -275,7 +307,8 @@ fn encoderForwardOutput(
     defer if (hidden_live) cb.free(hidden);
 
     const pos_w = try fetcher.fetch("model.encoder.embed_positions.weight");
-    const pos_emb = try cb.embeddingLookup(pos_w, pos_ids, total, d_model);
+    const pos_emb = (if (position_ids) |ids| try cb.embeddingLookupTensor(pos_w, ids, total, d_model) else null) orelse
+        try cb.embeddingLookup(pos_w, pos_ids, total, d_model);
     defer cb.free(pos_emb);
     var stream = ResidualStream{ .sum = try cb.add(hidden, pos_emb) };
     defer stream.deinit(cb);

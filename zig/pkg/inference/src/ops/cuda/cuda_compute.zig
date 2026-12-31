@@ -3542,6 +3542,10 @@ pub const CudaCompute = struct {
     /// forward of wide appends kept one per visit live.
     op_scratch: [@typeInfo(OpScratch).@"enum".field_names.len]buffer_mod.DeviceBuffer = @splat(.{}),
     resident_weights: std.StringHashMapUnmanaged(CudaTensor) = .{},
+    /// Bumped by every change to `resident_weights` (`putResidentWeight`,
+    /// evictions, replacing or freeing the map): replay programs that hold
+    /// a resident weight by address drop when it changes (`plan_pins`).
+    resident_weights_generation: u64 = 0,
     packed_dense_weight_storage: buffer_mod.DeviceBuffer = .{},
     immutable_scalar_cache: std.StringHashMapUnmanaged(ImmutableScalarCacheEntry) = .{},
     lazy_host_store: ?*native_compute_mod.WeightStore = null,
@@ -7009,6 +7013,13 @@ pub const CudaCompute = struct {
         return self.insertOwnedWeight(owned_key, tensor, insertBf16WeightFromF32TensorBorrowedKey);
     }
 
+    /// Every insert into `resident_weights` goes through here, so a replay
+    /// program that pinned an entry's address sees the map change.
+    fn putResidentWeight(self: *CudaCompute, key: []const u8, value: CudaTensor) !void {
+        self.resident_weights_generation +%= 1;
+        try self.resident_weights.put(self.allocator, key, value);
+    }
+
     pub fn insertWeightFromTensor(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
         self.invalidateLightOnNormCatalog();
         return self.insertOwnedWeight(owned_key, tensor, insertWeightFromTensorBorrowedKey);
@@ -7038,7 +7049,7 @@ pub const CudaCompute = struct {
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .bf16,
             .shape = shape,
@@ -7074,7 +7085,7 @@ pub const CudaCompute = struct {
                 errdefer discardUnpublishedDeviceBuffer(self, &device);
                 try copyFromHostTracked(self, device, std.mem.sliceAsBytes(data));
                 try synchronizeAndDrainDeferredDeviceFrees(self);
-                try self.resident_weights.put(self.allocator, owned_key, .{
+                try self.putResidentWeight(owned_key, .{
                     .buffer = device,
                     .dtype = .f32,
                     .shape = shape,
@@ -7135,7 +7146,7 @@ pub const CudaCompute = struct {
                 }
             }
             try synchronizeAndDrainDeferredDeviceFrees(self);
-            try self.resident_weights.put(self.allocator, owned_key, .{
+            try self.putResidentWeight(owned_key, .{
                 .buffer = device,
                 .dtype = .u8,
                 .shape = shape,
@@ -7229,7 +7240,7 @@ pub const CudaCompute = struct {
         try copyFromHostTracked(self, device, packed_quant.bytes);
         // H2D is asynchronous: the host staging is freed on return.
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = .{},
             .dtype = .u8,
             .shape = shape,
@@ -7262,6 +7273,7 @@ pub const CudaCompute = struct {
         // dropped once copied, so the load never holds the table twice
         // (pinned copy plus faulted checkpoint pages: 1.8 GB more for E2B).
         copyReleasingMappedPages(mapped.host.bytes(), storage.raw_bytes, storage.raw_mmap_backed and releaseUploadedPages());
+        self.resident_weights_generation +%= 1;
         self.resident_weights.putAssumeCapacityNoClobber(owned_key, .{
             .buffer = mapped.view(),
             .dtype = .u8,
@@ -7485,6 +7497,7 @@ pub const CudaCompute = struct {
         }
         try synchronizeAndDrainDeferredDeviceFrees(self);
         self.invalidateLightOnNormCatalog();
+        self.resident_weights_generation +%= 1;
         self.resident_weights.deinit(self.allocator);
         self.resident_weights = entries;
         self.packed_dense_weight_storage = backing;
@@ -7588,6 +7601,7 @@ pub const CudaCompute = struct {
         try synchronizeAndDrainDeferredDeviceFrees(self);
         if (invalid != 0) return error.NonFiniteWeight;
         self.invalidateLightOnNormCatalog();
+        self.resident_weights_generation +%= 1;
         self.resident_weights.deinit(self.allocator);
         self.resident_weights = entries;
         self.packed_dense_weight_storage = backing;
@@ -7624,7 +7638,7 @@ pub const CudaCompute = struct {
         try self.copyDeciderUpload(device, tensor, false);
         try synchronizeAndDrainDeferredDeviceFrees(self);
         upload_pending = false;
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = tensor.dtype,
             .shape = shape,
@@ -7645,7 +7659,7 @@ pub const CudaCompute = struct {
         errdefer releaseDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, tensor.data);
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .bf16,
             .shape = shape,
@@ -7671,7 +7685,7 @@ pub const CudaCompute = struct {
         try copyFromHostTracked(self, device, tensor.data);
         try synchronizeAndDrainDeferredDeviceFrees(self);
         upload_pending = false;
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .f16,
             .shape = shape,
@@ -7994,7 +8008,7 @@ pub const CudaCompute = struct {
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .bf16,
             .shape = shape,
@@ -8016,7 +8030,7 @@ pub const CudaCompute = struct {
         var bf16_mirror = buffer_mod.DeviceBuffer{};
         errdefer discardUnpublishedDeviceBuffer(self, &bf16_mirror);
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .f32,
             .shape = shape,
@@ -8042,7 +8056,7 @@ pub const CudaCompute = struct {
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, tensor.data);
         try synchronizeAndDrainDeferredDeviceFrees(self);
-        try self.resident_weights.put(self.allocator, owned_key, .{
+        try self.putResidentWeight(owned_key, .{
             .buffer = device,
             .dtype = .u8,
             .shape = shape,
@@ -8141,6 +8155,7 @@ pub fn deinitResidentWeights(self: *CudaCompute) void {
         freeCudaTensorStorageUncached(self, entry.value_ptr);
         self.allocator.free(entry.key_ptr.*);
     }
+    self.resident_weights_generation +%= 1;
     self.resident_weights.deinit(self.allocator);
     self.resident_weights = .empty;
     if (self.packed_dense_weight_storage.ptr != 0) {
@@ -12880,13 +12895,13 @@ fn tryCublasLtF16Linear(
     return true;
 }
 
-/// `clamp(linear(clamp(input)))` on the F16-weight cuBLASLt route that
-/// `linearNoBiasInto` takes for these shapes: the input clamp is folded into
-/// the F32 to F16 activation narrowing (the bits of clamping, then narrowing)
-/// and the output clamp runs once in place on the product, so the clipped
-/// projection costs one staging pass and the GEMM instead of three F32 passes
-/// around it. Every other route, and SiLU outputs, decline to the caller's
-/// clamp, linear, clamp.
+/// `clamp(linear(clamp(input)))` on the F16- or BF16-weight cuBLASLt route
+/// that `linearNoBiasInto` takes for these shapes: the input clamp is folded
+/// into the F32 to F16 or BF16 activation narrowing (the bits of clamping,
+/// then narrowing) and the output clamp runs once in place on the product, so
+/// the clipped projection costs one staging pass and the GEMM instead of
+/// three F32 passes around it. Every other route, and SiLU outputs, decline
+/// to the caller's clamp, linear, clamp.
 fn clippedLinearOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, p: ops.ClippedLinearParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     try p.validate();
@@ -12897,6 +12912,7 @@ fn clippedLinearOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, p: ops.ClippedL
     const in_dim: usize = p.in_dim;
     const out_dim: usize = p.out_dim;
     if (input.dtype != .f32 or input.quant_type != null or input.elem_count != rows * in_dim) return null;
+    if (isBf16Weight(weight) and weight.quant_type == null and weight.elem_count == out_dim * in_dim) return clippedBf16Linear(self, input, weight, p);
     if (!isF16Weight(weight) or weight.quant_type != null or weight.elem_count != out_dim * in_dim) return null;
     // Only where `linearNoBiasInto` itself reaches `tryCublasLtF16Linear`.
     if (rows <= 1 or rows == self.causal_decode_rows or boundaryMixedWeight(self, weight) != null or
@@ -12921,6 +12937,45 @@ fn clippedLinearOp(ctx: *anyopaque, input_ct: CT, weight_ct: CT, p: ops.ClippedL
     } else try convertF16ActivationForCublasLt(self, input, staged, rows, in_dim);
     try plan.submit(&self.ctx);
     self.stats.f16_cublaslt_linear_calls += 1;
+    self.stats.launch_linear += 1;
+    const output_lower: ?f32 = if (p.flags & 4 != 0) p.output_min else null;
+    const output_upper: ?f32 = if (p.flags & 8 != 0) p.output_max else null;
+    if (output_lower != null or output_upper != null) {
+        try self.scalar_clamp_kernel.launch(&self.ctx, output.buffer.ptr, output.buffer.ptr, rows * out_dim, output_lower, output_upper);
+        self.stats.launch_elementwise += 1;
+    }
+    return output.intoTensor();
+}
+
+/// The BF16-weight half of `clippedLinearOp`: exactly where
+/// `linearNoBiasInto` reaches `tryCublasLtBf16Linear` with one physical row
+/// per row (the compact vision tower's matrices), with the input clamp folded
+/// into the BF16 narrowing `convertBf16ActivationForCublasLt` would do after
+/// a separate clamp. An input that carries a BF16 mirror declines: the
+/// separate clamp's result has none, so its projection narrows again.
+fn clippedBf16Linear(self: *CudaCompute, input: *const CudaTensor, weight: *const CudaTensor, p: ops.ClippedLinearParams) !?CT {
+    const rows: usize = p.rows;
+    const in_dim: usize = p.in_dim;
+    const out_dim: usize = p.out_dim;
+    if (rows <= 1 or rows == self.causal_decode_rows or boundaryMixedWeight(self, weight) != null or
+        weightBf16MirrorForRows(self, weight, rows) != null or input.bf16_mirror.ptr != 0 or
+        lightOnGemmPhysicalRows(self, rows) != rows or
+        (self.gemma4.projector_precision != .standard and weight.gemma4_projector_weight)) return null;
+    const activation = try acquireBf16ActivationForCublasLt(self, input, rows, in_dim, rows) orelse return null;
+    if (!activation.cast or activation.tail.len != 0) return null;
+    var output = try OwnedF32Output.alloc2(self, rows, out_dim, rows * out_dim);
+    defer output.deinit();
+    var plan = try prepareBf16Projection(self, output.buffer, activation.buffer, weight.buffer, cublasLtWorkspace(self), rows, in_dim, out_dim, false) orelse return null;
+    defer plan.deinit();
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    const input_lower: ?f32 = if (p.flags & 1 != 0) p.input_min else null;
+    const input_upper: ?f32 = if (p.flags & 2 != 0) p.input_max else null;
+    if (input_lower != null or input_upper != null) {
+        try self.scalar_clamp_kernel.narrowBf16(&self.ctx, input.buffer.ptr, activation.buffer.ptr, rows * in_dim, input_lower, input_upper);
+        self.stats.bf16_cublaslt_activation_staging_calls += 1;
+    } else try convertBf16ActivationForCublasLt(self, input, activation, rows);
+    try plan.submit(self);
+    self.stats.bf16_cublaslt_linear_calls += 1;
     self.stats.launch_linear += 1;
     const output_lower: ?f32 = if (p.flags & 4 != 0) p.output_min else null;
     const output_upper: ?f32 = if (p.flags & 8 != 0) p.output_max else null;
@@ -15464,6 +15519,13 @@ fn evictTempBufferUnlockedUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
 }
 
 const projector_constant_max_entries = 512;
+/// Device bytes the Gemma 4 projector constants may hold. A4B's 27-layer
+/// vision tower alone is about 1.09 GB of compact matrices (each layer's
+/// attention and gated MLP in BF16, plus the F32 input projection); under a
+/// 1 GiB cap its last layer's MLP and the input projection stayed ordinary
+/// uploads every request, so the planned tower read them in place and kept
+/// no replay program.
+const projector_constant_max_bytes: usize = 2 * 1024 * 1024 * 1024;
 
 pub fn borrowModelConstant(self: *CudaCompute, parent: *CudaTensor) !CT {
     const shape = try self.allocator.dupe(i64, parent.shape);
@@ -15506,7 +15568,7 @@ pub fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?C
     if (!compact) try ensureF32(source);
     const bytes = try checkedMul(source.elem_count, if (compact) @sizeOf(u16) else @sizeOf(f32));
     const entry_limit = if (projector_key) projector_constant_max_entries else policy.prepared_max_entries;
-    const byte_limit = if (projector_key) 1024 * 1024 * 1024 else policy.prepared_max_bytes;
+    const byte_limit = if (projector_key) projector_constant_max_bytes else policy.prepared_max_bytes;
     if (bytes == 0 or bytes > byte_limit -| self.embedding_gemma2.constant_bytes.load(.acquire) or
         self.embedding_gemma2.constant_count.load(.acquire) >= entry_limit or try self.ctx.streamCaptureActive()) return null;
     var lease = @import("prepared_cache.zig").acquire(&self.ctx, try @import("prepared_cache.zig").Request.constantSpan(key, bytes), .{ .backend_scratch_bytes = bytes }) catch return null;
@@ -15718,6 +15780,7 @@ fn evictLazyDeviceWeightsToBudget(self: *CudaCompute, protected_name: []const u8
             synchronized = true;
         }
         if (self.resident_weights.fetchRemove(victim_name)) |removed| {
+            self.resident_weights_generation +%= 1;
             var tensor = removed.value;
             const bytes = cudaTensorDeviceBytes(&tensor);
             freeCudaTensorStorageUncached(self, &tensor);
@@ -31032,6 +31095,11 @@ fn runEmbeddingGemma2SourceVisionTowerOp(ctx: *anyopaque, input_ct: CT, sequence
 
 /// Shared reduced BSHD encoder schedule: optional cuDNN then the existing
 /// tiled F16 attention family. All refusals precede the first numerical launch.
+/// The flash kernel runs inside a recorded plan frame (one launch into an
+/// output the arena places), so a planned encoder relaunches whole. cuDNN
+/// (its plans and workspace) and the shared-score tiles (their mask upload)
+/// still refuse a capture; the route never changes with capture, so a
+/// recording and its guided runs take the same arithmetic.
 pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: usize, sequence: usize, heads: usize, dim: usize) !CT {
     if (batch == 0 or sequence == 0 or sequence > 1500 or heads == 0 or dim != 64) return error.InvalidShape;
     const count = try checkedMul(try checkedMul(batch, sequence), try checkedMul(heads, dim));
@@ -31044,10 +31112,10 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
     }
     if (!sameShape(qt.shape, kt.shape) or !sameShape(qt.shape, vt.shape)) return error.InvalidShape;
     if (self.kernels.attention_window_tiles_f16_d64 == null) return error.CudaKernelUnavailable;
-    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeMatmulPlan;
-    if (self.ctx.driver.fns.cuStreamIsCapturing == null) return error.CudaGraphCaptureUnsafeMatmulPlan;
-    if (try self.ctx.streamCaptureActive()) return error.CudaGraphCaptureUnsafeMatmulPlan;
+    const capturing = self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+        self.ctx.driver.fns.cuStreamIsCapturing == null or try self.ctx.streamCaptureActive();
     if (self.runtime_policy.seq2seq.vendor_attention) {
+        if (capturing) return error.CudaGraphCaptureUnsafeMatmulPlan;
         if (try tryReducedVisionCudnn(self, qt, kt, vt, batch, sequence, heads, dim)) |output| return output;
     }
     if (self.runtime_policy.seq2seq.flash_attention and self.ctx.info.compute_major >= 8 and
@@ -31061,6 +31129,7 @@ pub fn denseSeq2seqF16Attention(self: *CudaCompute, q: CT, k: CT, v: CT, batch: 
         self.stats.flash_attention_unmasked_calls += 1;
         return output.intoTensor();
     }
+    if (capturing) return error.CudaGraphCaptureUnsafeMatmulPlan;
     const mask = try uploadAllOnesAttentionMask(self, try checkedMul(batch, sequence));
     var output = try OwnedF32Output.alloc(self, qt.shape, count);
     defer output.deinit();
@@ -33583,7 +33652,11 @@ fn conv1dOutputWidth(time_steps: usize, kernel_size: usize, stride: usize, paddi
 fn conv1dIm2colReady(ctx: *anyopaque, request: *const ops.Conv1dUnfoldRequest) anyerror!bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .transformer_seq2seq or !self.runtime_policy.seq2seq.im2col) return false;
-    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
+    // Inside a recorded frame too: the unfold is one kernel into an output
+    // the arena places, and the projection after it is an ordinary linear.
+    // Declining while recording sent a planned Whisper encoder's framed run
+    // down the direct convolution, which parted from its guide
+    // (`PlanDiverged at conv1dIm2col`), so the encoder never relaunched.
     if (self.kernels.im2colFunction(request.kernel, request.stride, request.padding, request.time_major) == null) return false;
     _ = try kernels_mod.KernelModule.planIm2col(request.batch, request.channels, request.time, request.kernel, request.stride, request.padding);
     return true;
@@ -33595,7 +33668,6 @@ fn conv1dIm2colOp(ctx: *anyopaque, input: CT, batch: usize, channels: usize, tim
     const tensor = tensorFromCt(input);
     try ensureF32(tensor);
     try ensureCount(tensor, try checkedMul(try checkedMul(batch, channels), time));
-    try requireUncapturedDenseCross(self);
     const plan = try kernels_mod.KernelModule.planIm2col(batch, channels, time, kernel, stride, padding);
     var output = try OwnedF32Output.alloc2(self, try checkedMul(batch, plan.output_time), try checkedMul(channels, kernel), plan.output_elements);
     defer output.deinit();
@@ -53779,6 +53851,25 @@ test "CUDA typed residual norm sum preserves both outputs and all precommit meta
     };
 }
 
+test "CUDA im2col stays available while a plan frame records, so a framed run takes the recording's calls" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    compute.capability_profile = .transformer_seq2seq;
+    try compute.configureSeq2seqPolicy(.{ .im2col = true });
+    const cb = compute.computeBackend();
+    const req = ops.Conv1dUnfoldRequest{ .batch = 1, .channels = 2, .time = 4, .kernel = 3, .stride = 1, .padding = 1, .time_major = false };
+    const unframed = (try cb.conv1dIm2colAvailability(&req)).?;
+    if (!unframed) return error.SkipZigTest;
+    compute.debug_cuda_graph_capture_active = true;
+    defer compute.debug_cuda_graph_capture_active = false;
+    try std.testing.expect((try cb.conv1dIm2colAvailability(&req)).?);
+}
+
 test "CUDA typed im2col uses existing Tile layouts for both batches and stride policies" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -62635,6 +62726,136 @@ test "CUDA forward replay relaunches a verified forward's frames bit for bit and
     const wide = try T.request(&cb, &cache, wide_w, 5, 3, .{ .x = undefined, .w = undefined });
     defer a.free(wide.values);
     try std.testing.expectEqual(@as(u64, 0), wide.stats.replays);
+}
+
+test "CUDA dense seq2seq F16 encoder attention replays in a planned forward with the eager flash kernel's bits" {
+    // A planned Whisper encoder relaunches only when its attention runs
+    // inside the recorded frame: the flash route takes the capture, and
+    // every request (guided or replayed) gives the eager kernel's bits.
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    owned.capability_profile = .transformer_seq2seq;
+    owned.configureSeq2seqPolicy(.{ .encoder_attention = .f16, .vendor_attention = false }) catch |err| switch (err) {
+        error.CudaKernelUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    if (owned.kernels.attention_flash_rows_f16_d64_w4 == null or owned.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const cb = owned.computeBackend();
+    // The 1,500-row encoder at six heads (tiny, base): its 2.3 MB result
+    // fits this small arena's escape storage.
+    const sequence = 1500;
+    const heads = 6;
+    const width = heads * 64;
+    const Forward = struct {
+        x: CT,
+        pub fn run(f: @This(), b: *ops.ComputeBackend) !CT {
+            const k = try b.relu(f.x);
+            defer b.free(k);
+            return b.scaledDotProductAttentionQwen3VlVision(f.x, k, f.x, 1, sequence, heads, 64);
+        }
+    };
+    const values = try a.alloc(f32, sequence * width);
+    defer a.free(values);
+    var cache = T.plan_mod.Cache.init(a, .{});
+    defer cache.deinit();
+    var replays: u64 = 0;
+    for (0..14) |request| {
+        for (values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((index * 7 + request * 3) % 29)) - 14)) / 16;
+        const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ sequence, width }));
+        defer cb.free(x);
+        var eager_cb = cb;
+        const eager = try Forward.run(.{ .x = x }, &eager_cb);
+        defer cb.free(eager);
+        const want = try cb.toFloat32(eager, a);
+        defer a.free(want);
+        var options = T.plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        options.foreign_by_order = true;
+        const inputs = [_]CT{x};
+        const result = (try T.plan_mod.runDetachedReplayable(cb, &cache, T.plan_mod.key("seq2seq-attention-replay", &.{sequence}), options, Forward, Forward{ .x = x }, .{ .inputs = &inputs, .host = 0 })) orelse return error.PlanDeclinedForward;
+        defer cb.free(result);
+        const got = try cb.toFloat32(result, a);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got));
+        const stats = cache.idle.items[cache.idle.items.len - 1].plan.stats;
+        try std.testing.expectEqual(@as(u64, 0), stats.replay_misses);
+        replays += stats.replays;
+    }
+    if (replays < 3) {
+        std.debug.print("seq2seq attention replays: {d}\n", .{replays});
+        return error.TooFewReplays;
+    }
+    // The shared-score tiles upload their mask, so they still refuse a
+    // capture before any allocation.
+    const x = try cb.fromFloat32Shape(values[0 .. 7 * width], &.{ 7, width });
+    defer cb.free(x);
+    owned.runtime_policy.seq2seq.flash_attention = false;
+    defer owned.runtime_policy.seq2seq.flash_attention = true;
+    owned.debug_cuda_graph_capture_active = true;
+    defer owned.debug_cuda_graph_capture_active = false;
+    try std.testing.expectError(error.CudaGraphCaptureUnsafeMatmulPlan, cb.scaledDotProductAttentionQwen3VlVision(x, x, x, 1, 7, heads, 64));
+}
+
+test "CUDA forward replay pins the backend's resident weights, and a re-put or a grown weight map drops the program" {
+    // Whisper's checkpoint matrices are resident weights, not model
+    // constants: a forward that reads them still replays, bit for bit.
+    const a = std.testing.allocator;
+    const T = ForwardReplayTest;
+    const owned = (try T.open(a)) orelse return error.SkipZigTest;
+    defer T.close(a, owned);
+    const cb = owned.computeBackend();
+    const twos = [_]f32{ 2, 2, 2, 2, 2, 2, 2, 2 };
+    var source = try tensor_mod.Tensor.initFloat32(a, "replay.w", &.{ 2, 4 }, &twos);
+    defer source.deinit();
+    try owned.insertWeightFromTensor(try a.dupe(u8, "replay.w"), &source);
+    const w = try cb.getWeight("replay.w");
+    var cache = T.plan_mod.Cache.init(a, .{});
+    defer cache.deinit();
+    var replays: u64 = 0;
+    for (0..10) |_| {
+        const outcome = try T.request(&cb, &cache, w, 1, 2, .{ .x = undefined, .w = undefined });
+        a.free(outcome.values);
+        try std.testing.expectEqual(@as(u64, 0), outcome.stats.replay_misses);
+        replays += outcome.stats.replays;
+    }
+    try std.testing.expect(replays >= 3);
+    // A re-put of a live key keeps the entry's address and the map's size,
+    // and still changes the generation: the next request misses once.
+    const pins = @import("plan_pins.zig");
+    const reput = pins.constantGeneration(owned);
+    try owned.putResidentWeight("replay.w", owned.resident_weights.get("replay.w").?);
+    try std.testing.expect(reput != pins.constantGeneration(owned));
+    {
+        var misses: u64 = 0;
+        for (0..4) |_| {
+            const outcome = try T.request(&cb, &cache, w, 1, 2, .{ .x = undefined, .w = undefined });
+            a.free(outcome.values);
+            misses += outcome.stats.replay_misses;
+        }
+        try std.testing.expectEqual(@as(u64, 1), misses);
+    }
+    // A map that grows moves its entries: the generation changes, the
+    // program goes, and requests still give the right rows (`request`).
+    const before = pins.constantGeneration(owned);
+    for (0..64) |i| {
+        var key_buffer: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buffer, "replay.pad.{d}", .{i});
+        var pad = try tensor_mod.Tensor.initFloat32(a, key, &.{1}, &.{1});
+        defer pad.deinit();
+        try owned.insertWeightFromTensor(try a.dupe(u8, key), &pad);
+    }
+    try std.testing.expect(before != pins.constantGeneration(owned));
+    const moved = try cb.getWeight("replay.w");
+    var misses: u64 = 0;
+    for (0..4) |_| {
+        const outcome = try T.request(&cb, &cache, moved, 1, 2, .{ .x = undefined, .w = undefined });
+        a.free(outcome.values);
+        misses += outcome.stats.replay_misses;
+    }
+    // The one program that named the old address is dropped, once.
+    try std.testing.expectEqual(@as(u64, 1), misses);
 }
 
 test "CUDA forward replay keeps no program for a forward with an eager call, and a declined optional entry falls back to the same rows" {
