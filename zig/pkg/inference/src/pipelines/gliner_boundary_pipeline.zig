@@ -2080,8 +2080,9 @@ fn familyCheckpointParity(comptime expected: FamilyCheckpoint) !void {
                 }
             }
         } else try std.testing.expectEqual(.extract, request.kind);
-        var result = try runNative(&cb, a, &config, &prepared, &.{&schema}, core, .{ .offset_unit = .unicode_codepoints });
-        defer result.deinit();
+        var planned = try @import("../architectures/gliner/boundary_request_device.zig").run(&cb, a, &config, &prepared, &.{&schema}, .{ .pipeline = .{ .offset_unit = .unicode_codepoints } });
+        defer planned.deinit();
+        const result = planned.outputs;
         try std.testing.expectEqual(@as(usize, 1), result.samples.len);
         try expectFamilySample(expected, request.id, request.text, request.native_expected, result.samples[0], fp32_confidence_tolerance, .unicode_codepoints);
         // Endpoint texts are intentionally ASCII, so the pinned spans are
@@ -2101,7 +2102,6 @@ fn publishedCheckpointParity(comptime variant: []const u8, comptime environment:
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
     const safetensors = @import("../models/safetensors.zig");
     const native = @import("../ops/native_compute.zig");
-    const engine = @import("../architectures/gliner/boundary_engine.zig");
     const a = std.testing.allocator;
     const bytes = try fixtures.fixtureBytes(a, fixture_name);
     defer a.free(bytes);
@@ -2156,10 +2156,10 @@ fn publishedCheckpointParity(comptime variant: []const u8, comptime environment:
         defer schema.deinit();
         var prepared = try processor.prepare(a, tokenizer.tokenizer(), &.{.{ .text = case.text, .schema = &schema }}, .{});
         defer prepared.deinit();
-        var encoded = try engine.encodeNative(&cb, a, &config, &prepared, .{});
-        defer encoded.deinit();
-        var result = try runNative(&cb, a, &config, &prepared, &.{&schema}, .{ .text_states = encoded.text_states, .query_states = encoded.query_states, .classification_states = encoded.classification_states, .text_lengths = encoded.text_lengths }, .{ .offset_unit = .unicode_codepoints });
-        defer result.deinit();
+        // The serving route: the planned boundary forward on the native backend.
+        var planned = try @import("../architectures/gliner/boundary_request_device.zig").run(&cb, a, &config, &prepared, &.{&schema}, .{ .pipeline = .{ .offset_unit = .unicode_codepoints } });
+        defer planned.deinit();
+        const result = planned.outputs;
         try std.testing.expectEqual(@as(usize, 1), result.samples.len);
         try expectSample(case.expected, result.samples[0], fp32_confidence_tolerance);
     }
