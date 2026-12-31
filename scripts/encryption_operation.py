@@ -323,13 +323,12 @@ def run(
             separators=(",", ":"),
         ):
             pass
-        report = _dispatch(
-            args, plan, plan_pin, operator_pin, deadline, check_interrupted
+        return _dispatch(
+            args, plan, plan_pin, operator_pin, deadline, check_interrupted, encoded
         )
-        return operation_control.encode_report(report) if encoded else report
 
 
-def _dispatch(args, plan, plan_pin, operator_pin, deadline, check_interrupted):
+def _dispatch(args, plan, plan_pin, operator_pin, deadline, check_interrupted, encoded):
     operator = read_secret(args.controller_secret_file)
     path = args.state_dir / (plan["operation_id"] + ".json")
 
@@ -352,8 +351,27 @@ def _dispatch(args, plan, plan_pin, operator_pin, deadline, check_interrupted):
             adapter = capability.factory(plan, path)
         return adapter
 
+    def stop(observed):
+        gate = observed["wait_for"]
+        return observed["finished"] or (
+            gate is not None
+            and not (
+                gate == "retirement_approval"
+                and observed["required_approval"] == args.retirement_approval
+            )
+        )
+
+    output = None
+
+    def prepare(report):
+        nonlocal output
+        if turn < args.max_turns and not stop(report):
+            return False
+        output = operation_control.encode_report(report)
+        return True
+
     expected = args.if_match
-    for _ in range(args.max_turns):
+    for turn in range(1, args.max_turns + 1):
         observed = operations.run(
             plan,
             path,
@@ -365,19 +383,13 @@ def _dispatch(args, plan, plan_pin, operator_pin, deadline, check_interrupted):
             check_current=current,
             expected=expected,
             approval=args.retirement_approval,
+            prepare_report=prepare if encoded else None,
         )
         expected = observed["checkpoint_sha256"]
-        gate = observed["wait_for"]
-        if observed["finished"] or (
-            gate is not None
-            and not (
-                gate == "retirement_approval"
-                and observed["required_approval"] == args.retirement_approval
-            )
-        ):
+        if stop(observed):
             break
     current()
-    return observed
+    return output if encoded else observed
 
 
 def main(argv=None):

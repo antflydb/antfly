@@ -294,6 +294,10 @@ class _Cut:
             check()
         self.now()
 
+    def check_output(self):
+        if self.publication_checks:
+            self.check()
+
     def verify(self):
         self.check()
         spec = self.adapter.spec
@@ -448,8 +452,7 @@ class _EvidenceAdapter:
             # The operation journal may already have been renamed. Treat a
             # changed mount during the directory sync as a lost reply and
             # require a fresh reconciliation before reporting completion.
-            if self.cut.publication_checks:
-                self.cut.check()
+            self.cut.check_output()
         finally:
             self.cut = None
 
@@ -511,6 +514,7 @@ class _EvidenceAdapter:
             "stale retirement evidence",
         )
         cut.check()
+        return cut.check_output
 
     def cancel(self, ctx, data):
         ctx.check()

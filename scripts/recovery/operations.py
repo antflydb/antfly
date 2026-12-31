@@ -815,6 +815,9 @@ def _dispatch(cursor, adapter, deadline, check_current):
                 # Keep the live fence and any stopped-store lease through
                 # replacement of the claim by the authenticated receipt.
                 accept(step)
+                # Only guards that support a post-admission check opt in.
+                # The controller still holds the authenticated slot lock.
+                return getattr(guard, "check_output", None)
     except Exception as exc:
         # Retain the exact input even after a committed, unacknowledged turn.
         cursor.check()
@@ -840,6 +843,7 @@ def run(
     expected=None,
     check_current=lambda: None,
     approval=None,
+    prepare_report=None,
 ):
     """Inspect or advance at most one turn under a bounded invocation budget."""
     require(action in ACTIONS, "invalid operation action")
@@ -944,6 +948,20 @@ def run(
             expected is None or expected == digest(state),
             "operation changed since preview",
         )
+        check_output = None
+
+        def finish():
+            report = cursor.report()
+            # Prepare only the response the caller will actually issue.
+            # A blocked encoder cannot carry a stale approval outside this
+            # lock. A failure here is a lost reply, never a new attempt.
+            if prepare_report is not None and prepare_report(report):
+                if check_output is not None:
+                    check_output()
+                check_invocation()
+                cursor.check()
+            return report
+
         if phase == "complete" and action in ("status", "plan", "advance"):
             # A successful audit records a historical fact. It cannot extend
             # the lifetime of a retirement decision or its external inputs.
@@ -956,21 +974,21 @@ def run(
                     cursor.check()
 
                 current()
-                revalidate(cursor.report(), deadline, current)
+                check_output = revalidate(cursor.report(), deadline, current)
                 current()
         if action in ("status", "plan"):
-            return cursor.report()
+            return finish()
         if phase in TERMINAL:
             require(
                 action == "advance" or (action == "cancel" and phase == "cancelled"),
                 "operation already finished",
             )
-            return cursor.report()
+            return finish()
         if action in ("pause", "resume"):
             paused = action == "pause"
             if state["paused"] != paused:
                 cursor.save(paused=paused)
-            return cursor.report()
+            return finish()
         if action == "cancel":
             require(
                 not state["publication_started"]
@@ -1005,9 +1023,9 @@ def run(
                     approval == retirement_approval(state),
                     "retirement approval required",
                 )
-        _dispatch(cursor, adapter, deadline, check_current)
+        check_output = _dispatch(cursor, adapter, deadline, check_current)
         cursor.check()
-        return cursor.report()
+        return finish()
 
 
 def retirement_approval(state):
