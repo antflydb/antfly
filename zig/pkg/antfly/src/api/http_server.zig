@@ -5689,6 +5689,10 @@ pub const ApiHttpServer = struct {
         // Renewal must not queue behind catalog recovery and cleanup scans.
         // A deferred recovery step must not consume a live session's tenure.
         try self.maybeRenewOwnedSessionLeases(null);
+        // Discovery reads the durable journal and can require a metadata
+        // quorum. Run it on the full maintenance pass after lease renewal,
+        // never on the data heartbeat that only enqueues this work.
+        if (self.cfg.session_cleanup_generation == null) self.maybeStartSqlCommandUpkeep();
         if (self.cfg.catalog_worker_router != null) return self.runIssuerMaintenance(null);
         self.runTenantJobMaintenance();
         // Servers without the hosted scheduler retain their local
@@ -7543,9 +7547,6 @@ pub const ApiHttpServer = struct {
         const previous_ns = self.last_session_maintenance_schedule_ns.load(.acquire);
         if (previous_ns != 0 and now_ns -| previous_ns < min_schedule_interval_ns) return;
         if (self.last_session_maintenance_schedule_ns.cmpxchgStrong(previous_ns, now_ns, .acq_rel, .acquire) != null) return;
-        // Upkeep admission failures must not suppress independent transaction
-        // recovery. Scoped requests still require successful upkeep admission.
-        if (cleanup_generation == null) self.maybeStartSqlCommandUpkeep();
         if (self.session_maintenance_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null)
             return self.scheduleOverdueSessionRenewal(cleanup_generation);
         if (self.cfg.backend_runtime == null or self.cfg.backend_runtime.?.threaded_jobs == null or self.session_maintenance_owner_id == 0) {
@@ -57615,6 +57616,35 @@ test "api session maintenance schedules on the shared executor clock" {
     try clock.advance(100 * std.time.ns_per_ms);
     try server.scheduleSessionMaintenance();
     try std.testing.expectEqual(@as(u64, 1200 * std.time.ns_per_ms + 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
+
+    // A malformed hint records each discovery attempt without starting
+    // an upkeep thread. A busy pass may request renewal but must not read
+    // the command journal on the scheduling thread.
+    const a = std.testing.allocator;
+    var memory = @import("antfly_local_sources").storage_mem_backend.Backend.init(a, .{});
+    defer memory.close();
+    var native = try memory.runtimeStore(a, .{ .name = "session-discovery" });
+    defer native.deinit();
+    {
+        var txn = try native.beginWrite();
+        errdefer txn.abort();
+        const key = @import("sql/session/command_producer.zig").workKey(@splat(1));
+        try txn.put(&key, "malformed");
+        try txn.commit();
+    }
+    var shared = transactions_api.DurableSessionStore.initRuntime(a, &native);
+    defer shared.deinitVolatilePayloads();
+    server.txn_sessions.durable = &shared;
+    defer server.txn_sessions.durable = null;
+    server.sql_command_work_due_ns = std.math.maxInt(u64);
+    server.session_maintenance_in_flight.store(true, .release);
+    try clock.advance(std.time.ns_per_s);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(0, server.sql_command_upkeep_admission_failures.load(.acquire));
+    server.session_maintenance_in_flight.store(false, .release);
+    try clock.advance(std.time.ns_per_s);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(1, server.sql_command_upkeep_admission_failures.load(.acquire));
 }
 
 test "api http server keeps session maintenance off public request paths" {
