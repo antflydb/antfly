@@ -61,7 +61,7 @@ func googleRequestError(err error) error {
 	api := &GoogleHTTPError{Reason: "unknown_oauth_error", oauth: true}
 	if token.Response != nil {
 		api.Status = token.Response.StatusCode
-		api.RetryAt = providerRetryAt(token.Response.Header.Get("Retry-After"), time.Now())
+		api.RetryAt = httpRetryAt(token.Response.Header.Values("Retry-After"), time.Now())
 	}
 	code := token.ErrorCode
 	// The JWT service-account transport supplies Body but does not populate
@@ -98,7 +98,7 @@ func googleRateLimitReason(reason string) bool {
 const maxGoogleErrorBytes = 64 << 10
 
 func googleResponseError(resp *http.Response) *GoogleHTTPError {
-	api := &GoogleHTTPError{Status: resp.StatusCode, RetryAt: providerRetryAt(resp.Header.Get("Retry-After"), time.Now())}
+	api := &GoogleHTTPError{Status: resp.StatusCode, RetryAt: httpRetryAt(resp.Header.Values("Retry-After"), time.Now())}
 	if resp.Body == nil {
 		return api
 	}
