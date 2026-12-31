@@ -39947,6 +39947,58 @@ test "Native tiled paged prefill preserves grouped F16 rows and mask positions" 
     try std.testing.expectEqualSlices(f32, want[0..width], got[0..width]);
 }
 
+test "Native paged prefill gives a prompt row the same bits whichever chunk computes it" {
+    const a = std.testing.allocator;
+    const total = 300;
+    const heads = 4;
+    const kv_heads = 2;
+    const head_dim = 32;
+    const width = heads * head_dim;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = kv_heads, .head_dim = head_dim });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, total);
+    const k = try a.alloc(f32, total * kv_heads * head_dim);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    const query = try a.alloc(f32, total * width);
+    defer a.free(query);
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    for ([_][]f32{ k, v, query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 0, total, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const block_ids = manager.blockTable(sequence).?.blocks.items;
+    var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    const whole = try a.alloc(f32, total * width);
+    defer a.free(whole);
+    const chunked = try a.alloc(f32, total * width);
+    defer a.free(chunked);
+    // One chunk of every row, against chunks a prompt cache hit or a shared
+    // schedule would cut (2 rows included).
+    const one = [_]usize{total};
+    const splits = [_][]const usize{ &.{ 64, 64, 64, 64, 44 }, &.{ 24, 2, 128, 146 }, &.{ 37, 101, 162 }, &.{ 256, 44 } };
+    for ([_]usize{ 0, 48 }) |window| {
+        for ([_][]const usize{&one} ++ splits, 0..) |sizes, arm| {
+            const out = if (arm == 0) whole else chunked;
+            var start: usize = 0;
+            for (sizes) |rows| {
+                const end = start + rows;
+                const attention: AttentionContext = .{ .mode = .paged_prefill, .total_sequence_len = end, .query_sequence_len = rows, .kv_sequence_len = end, .sliding_window = window, .layer_index = 0 };
+                try std.testing.expect(try tryGqaTiledPagedPrefill(&compute, pool, block_ids, 0, query[start * width .. end * width], attention, heads, kv_heads, head_dim, out[start * width .. end * width]));
+                start = end;
+            }
+            try std.testing.expectEqual(@as(usize, total), start);
+            if (arm != 0) try std.testing.expectEqualSlices(f32, whole, chunked);
+        }
+    }
+}
+
 test "Native tiled paged prefill selects strict F32 or a smaller workspace when required" {
     if (!linalg.attention_bf16.supported()) return error.SkipZigTest;
     const a = std.testing.allocator;
