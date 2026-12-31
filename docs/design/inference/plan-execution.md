@@ -24290,3 +24290,195 @@ Filtered tests:
 - Native server decode is eager by default (above).
 - Tasks 3-4 (Whisper F16/BF16 encoder weights; Gemma 4 vision tower and
   Qwen3 reranker planned defaults) were not started.
+
+## Native CPU kernels, round 7, 2026-12-31
+
+wolfspider M4 Max CPU, ReleaseFast. Server arms are `bench-server`
+(`-Dmetal=false`) builds with Qwen3 0.6B Q4_K_M, interleaved in three
+rounds under wolf-fifo and the timing slot, 64 generated tokens
+(`ignore_eos`, greedy). Base is plan-2106 f1329d7b18. CLI arms are the
+pruned dev CLI (`-Ddev-architectures=gpt`), two interleaved rounds. Every
+number of ours is a planned route; the route is named per row.
+
+### Native server requests take planned steps
+
+**What round 6 said, and what was true.** A non-streaming native request
+without a prompt cache runs isolated (`canIsolateGeneration`) with the
+model's execution lock, a scheduler and a lease. `plainKvEnabled` counted
+only Metal as turn-taking, so `PlainKvDecode` was off for it
+(`plain kv: decode unplanned ... lock=true scheduler=true`). Round 6 read
+that as an eager decode. It was not: with `ANTFLY_INFERENCE_PLAN_STATS=1`
+the base server logs `plan: 64 forwards (63 guided)` from `PlannedBatch`
+for a lone 70-token request, so each step went through
+`runScheduledDecodeBatch` as a one-row planned forward. The eager decode
+(`physicalDecoder().eagerStep`) was reachable only by switch:
+`ANTFLY_GPT_PLAIN_KV=0` turned off both `PlainKvDecode` and
+`plannedBatch` on native.
+
+**Change.**
+- `plannedStepsFixed` (was `cudaGemmaStepsFixed`) is true for every model
+  on native: no process switch selects an eager decode there, and
+  `plannedStepsRequested` no longer reads `ANTFLY_GPT_PLAIN_KV` for native
+  (Gemma 4 included). The planned-step gate (`PlainKvDecode.enabled`) and
+  the scheduler's planned batch (`plannedBatch`) both take it.
+- `takesStepTurns`: a native request that shares the model claims the
+  scheduler's decode turn before each planned step, as Metal does. Lone
+  isolated requests now take `PlainKvDecode` steps in their turn.
+- With peers (`shouldCoordinateCurrentRequests`), a native greedy request
+  takes the scheduler's batched planned forward (`runScheduledDecodeBatch`,
+  `PlannedBatch`), as Metal does, after draining any planned step in
+  flight. The first version without this took turns one row at a time.
+- Test: "native shared requests take planned steps in the scheduler's turn
+  with the unshared request's tokens" (execution lock, scheduler and lease
+  against an unshared pipeline; same token ids).
+
+Routes after the change (`plain kv: decode planned ... lock=true
+scheduler=true lease=true`): non-streaming, streaming and prompt-cache
+requests all take `PlainKvDecode`; four concurrent requests log
+`PlannedBatch` stats (`64` and `128 forwards`).
+
+Server, Qwen3 0.6B Q4_K_M, three interleaved rounds (base / new):
+
+| Mode | Decode tok/s base | Decode tok/s new | TTFT ms base / new | Text |
+|---|---|---|---|---|
+| short (24), non-streaming | 256.0, 254.3, 254.3 | 255.9, 255.2, 251.8 | 25.0-25.3 / 25.2-28.1 | identical |
+| short, streaming | 255.0, 254.8, 253.8 | 254.3, 254.6, 254.2 | 29.8-30.3 / 30.0-30.3 | identical |
+| short, prompt cache warm (total ms) | 275, 277, 277 | 276, 281, 278 | | identical |
+| short, 4 concurrent (aggregate tok/s) | 204.6, 204.9, 203.6 | 203.5, 202.5, 204.8 | | identical to solo, 4/4 |
+| ~1k (1,080), non-streaming | 146.0, 143.6, 145.2 | 145.5, 143.7, 143.7 | 787-790 / 788-790 | identical |
+| ~1k, streaming | 146.7, 146.3, 145.9 | 146.7, 145.8, 145.9 | 782 / 782 | identical |
+| ~1k, prompt cache warm (total ms) | 522, 522, 523 | 522, 522, 524 | | identical |
+| ~1k, 4 concurrent (aggregate tok/s) | 103.5, 90.0, 89.7 | 90.0, 104.0, 92.7 | | as base |
+
+The new arm here is 512119e688, which also carried the load-time repack
+below (bit-identical, set aside); the branch head is the same change
+without it. Peak RSS of the server is not reported: `/usr/bin/time` sees
+the supervisor, not the worker process.
+
+Found, not fixed (same in both arms): at ~1k tokens a warm prompt-cache
+request's text differs from the cold request's (`ed821e4c` against
+`f92f01f4`), and the long prompt's text among four concurrent requests
+varies from run to run (three different hashes over six runs, base and new
+alike). Short prompts are stable.
+
+Still reaching the eager decode on native: prompt-lookup speculation
+(`lookup_stats`, opt-in), and a step whose paged view the planned step does
+not serve (`plainKvStepServes`: trimmed or selected KV). Qwen 3.5 has no
+planned step on native (`qwen35PlainStepServes` is Metal and CUDA only).
+
+### The authored native program's observations are deleted
+
+`runtime_observation.NativePrograms`, `NativeProgramBank`,
+`nativeProgram` and `nativeProgramBank` had no producer outside their own
+tests since round 6. They are gone with the telemetry and invocation-report
+fields that copied them (`authored_native_programs`,
+`authored_native_program_bank`), the report's bank-derived storage fields
+and their scope tags, and five tests. The coverage-publication test keeps
+its execution-precedence half.
+
+Unused `Authored*` helpers in `native_compute.zig` are deleted
+(`authoredResidentF32Shape`, `authoredQuantizedIdentity`,
+`validateAuthoredSourceQueries`, `validateResidentQuantizedTaskOwnership`,
+`authoredLinearPairSupported`, `validateAuthoredAttention`). Not dead, so
+kept: `authoredResidentSourceQuery` (Florence's dense decoder schedule and
+the packed-row gather recipe), `authoredQuantizedIdentityLocked`
+(packed-row gather), `authoredResidentF32Plane` (a held-weight test), and
+the native program call storage in `physical_buffers.zig`: the dense
+decoder schedule (Florence) seals program storage through
+`sealProgramStorage`, and frame execution runs the prepared calls
+(`nativeProgramCall`).
+
+### Load-time interleaved repack of Q4_K/Q5_K/Q6_K: set aside
+
+Profile of the short Qwen3 Q4_K_M prefill (`sample`, unstripped CLI):
+`buildPair` is 1,991 samples against 4,365 in the row-pair fold, about a
+third of the projection time, as round 6 estimated.
+
+Branch `plan-2106-native7-repack` (dfa35e195f) repacks ARM Q4_K, Q5_K
+and Q6_K matrices with an even column count at preparation into column
+pairs, quant bytes interleaved in eight-byte chunks (`kPairInterleave`;
+same bytes as the GGUF blocks), a prepared layout `k_pair_interleaved`,
+and releases the mapped GGUF pages (`adviseBytesDontNeed`). The row-pair
+form builds its SMMLA operands from it with loads and masks
+(`buildPairRep`); the one-row form computes four column pairs per
+activation block with the activation halves spread once (`kDupHalf`).
+Integer sums and float steps per element are the GGUF-block program's.
+Test: "K-quant pair-interleaved blocks give the GGUF-block program's bits
+at every row count" (1, 2, 3, 7, 24 and 66 rows; whole panels, a two-pair
+tail and one pair; bit-equal outputs). Token ids are identical to the
+GGUF-block route for every row below.
+
+| Arm (CLI, two rounds) | Qwen3 Q4_K_M short prefill ms | short decode tok/s | E2B ~1k decode | E2B ~3k decode |
+|---|---|---|---|---|
+| GGUF blocks (h1) | 25-27 | 263.4-265.6 | 77.7-78.3 | 68.5-69.4 |
+| repack, one pair per step (h2) | 25 | 262.3-263.4 | 76.9-77.2 | 67.4-67.7 |
+| repack, four pairs (h3) | 25-26 | 262.3-264.5 | 76.9-77.4 | 67.2-67.7 |
+
+Short prefill gains about 1 ms (llama.cpp: 13-16 ms for its 15-token
+form of the prompt). E2B decode at ~1k and ~3k loses 1-2.5% in every
+round (its K-quant tensors, not its Q4_0 projections, take the repack).
+That breaks the no-slower bar, so the branch head does not carry it. The
+cause of the E2B loss is not found.
+
+### Q8_0 short prefill: half of it is weight preparation per load
+
+The dev CLI reloads the model for every `--repeat` pass
+(`load_model=62` per pass). Q8_0 weights are lazy and build their
+prepared copies on first use (`getWeightForPreparedLazy` ->
+`ensurePreparedKBlock` -> `prepareNativeQuantizedStorage`,
+`prepareQ8_0PanelPackedStorage`), inside the first prefill. In the
+profile of the 150 ms Q8_0 short prefill, preparation is 2,364 samples
+against 2,376 in the Q8_0 projections
+(`linearQ8_0QuantizedInputPreparedPanelRange`, grouped range). The
+deleted authored program's bench measured warm iterations, so the round 6
+comparison (153 against a 267 ms authored total) mixed cold and warm. A
+resident server pays the preparation once. Not done: Q8_0 projections
+reading GGUF blocks or an interleaved one-copy layout (Q8_0 keeps prepared
+copies besides the mapped blocks), and a warm comparison.
+
+### E2B ~3k peak RSS: run-to-run, not round 6
+
+Same binary, same prompt: h2 measured 2.62 and 2.75 GiB, h1 2.61-2.63 and
+2.75, h3 2.64 and 2.76. Short Qwen3 runs show the same two levels
+(0.52-0.53 against 0.84-0.93 GiB) in every arm. The 2.62 against 2.76
+GiB of round 6 is this variation.
+
+### Timings (CLI, planned route)
+
+Qwen3 0.6B Q4_K_M, branch head route (h1 build: gate change only; the CLI
+path has no execution lock, so later commits do not change it), with
+llama.cpp (`llama-server -ngl 0 --device none -t 10`, same session; it
+tokenizes the raw short prompt to 15 tokens):
+
+| Prompt | Prefill ms ours / llama.cpp | Decode tok/s ours / llama.cpp | Peak RSS GiB ours |
+|---|---|---|---|
+| short (23) | 25-27 / 13.0-16.3 | 263.4-265.6 / 336.5-336.8 | 0.52-0.84 |
+| ~1k | 786-800 / 788-791 | 147.5-148.8 / 140.3-140.4 | 1.01 |
+| ~3k | 2,851-2,907 / 3,335-3,341 | 62.7-63.2 / 58.4-58.7 | 1.59-1.81 |
+
+Decode profile at ~2k tokens (Q4_K_M): paged decode attention
+(`PagedDecodeSplit`) 15,757 samples against 12,721 in the K-quant
+one-row projections; the short-prompt decode gap to llama.cpp (264 against
+337 tok/s) was not profiled further.
+
+### Filtered tests and checks
+
+- Head tree, Debug `-Dtest-architectures=gpt` (stinkbug): see the
+  hand-back for the final run; on 512119e688 the broad filter set
+  ("native shared requests", "K-quant", "Q4_K", "Q5_K", "Q6_K", "Native
+  full generation prefix reuse", "coverage publication", "Native Call",
+  "observation", "paged decode", "planned batch", "pool", "Qwen3",
+  "prompt lookup", "live", ...) selected 581: 483 passed, 95 skipped, 6
+  failed, all `ArchitectureNotBuilt` (modern_bert, bert) in the pruned
+  binary.
+- `zig build check -Dstrip=true`, with and without `-Dcuda=true`, passed.
+
+### Not done
+
+- Short Qwen3 prefill 25-27 ms against llama.cpp's 13-16 (the repack
+  above recovers about 1 ms and is set aside).
+- Short decode 264 against 337 tok/s, and E2B decode, not profiled
+  further.
+- Q8_0 one-copy layout and warm Q8_0/F32 comparison.
+- Whisper native F16/BF16 encoder weights; Gemma 4 vision tower and Qwen3
+  reranker planned defaults on native: not started.
