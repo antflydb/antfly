@@ -1216,6 +1216,9 @@ pub const Reader = struct {
     // Optional, immutable, generation-owned. Equal prefixes only narrow
     // the search. Key bytes and version history remain authoritative.
     hash_prefixes: []align(1) const u16 = &.{},
+    // Optional side column in the prefix lease. Key bytes and the referenced
+    // digest stay in the original immutable mapping.
+    reference_column: []const u8 = &.{},
 
     const DigestRow = extern struct {
         hash: u64,
@@ -1440,6 +1443,78 @@ pub const Reader = struct {
         };
     }
 
+    // A native reference block with fixed strides only needs a sequence
+    // delta, full revision and payload CRC per row. This in-memory image is
+    // never persisted. The ordinary validated directory remains authoritative.
+    const reference_header = 24;
+    const reference_stride = 14;
+
+    pub fn referenceColumnSize(self: Reader) usize {
+        if (self.encoding != .artifact_reference or self.compact.len != 0 or
+            self.count == 0 or self.index_offset > std.math.maxInt(u32)) return 0;
+        return reference_header + self.count * reference_stride;
+    }
+
+    pub fn withReferenceColumn(self: Reader, bytes: []u8) ?Reader {
+        if (bytes.len == 0 or bytes.len != self.referenceColumnSize() or
+            self.hash_prefixes.len != self.count) return null;
+        const first = self.entryAssumeValidated(0);
+        var base = first.source_sequence;
+        for (1..self.count) |i| base = @min(base, self.entryAssumeValidated(i).source_sequence);
+        writeU64(bytes[0..8], base);
+        writeU32(bytes[8..12], @intCast(first.key_offset));
+        writeU32(bytes[12..16], @intCast(first.key_len));
+        writeU32(bytes[16..20], @intCast(first.vector_offset));
+        writeU32(bytes[20..24], first.dims);
+        var key_offset = first.key_offset;
+        var vector_offset = first.vector_offset;
+        for (0..self.count) |i| {
+            const e = self.entryAssumeValidated(i);
+            if (e.flags != 0 or e.dims != first.dims or e.key_len != first.key_len or
+                e.key_offset != key_offset or e.vector_offset != vector_offset or
+                e.source_sequence - base > std.math.maxInt(u16) or e.vector_scale != 1 or
+                e.quantization_error_norm != 0 or e.decoded_norm_lower_bound != 0) return null;
+            const row = bytes[reference_header + i * reference_stride ..];
+            writeU16(row[0..2], @intCast(e.source_sequence - base));
+            writeU64(row[2..10], e.revision);
+            writeU32(row[10..14], e.vector_checksum);
+            key_offset += e.key_len;
+            vector_offset += 32;
+        }
+        var indexed = self;
+        indexed.reference_column = bytes;
+        return indexed;
+    }
+
+    fn locateReference(self: Reader, index: usize, key: []const u8, hash: u64, max_sequence: u64, revision: ?u64) !LocatedLookup {
+        const image = self.reference_column;
+        const width: usize = readU32(image[12..16]);
+        const offset = readU32(image[8..12]) + index * width;
+        if (key.len != width or keyHash(key) != hash or
+            !std.mem.eql(u8, self.metadata()[offset..][0..width], key)) return .missing;
+        const row = image[reference_header + index * reference_stride ..];
+        const seq = readU64(image[0..8]) + readU16(row[0..2]);
+        if (seq > max_sequence) return .missing;
+        const rev = readU64(row[2..10]);
+        if (revision) |expected| if (rev != expected) return error.VectorBlockRevisionMismatch;
+        return .{ .vector = .{
+            .index_row = index,
+            .source_sequence = seq,
+            .revision = rev,
+            .dims = readU32(image[20..24]),
+            .encoding = .artifact_reference,
+            .scale = 1,
+            .quantization_error_norm = 0,
+            .decoded_norm_lower_bound = 0,
+            .vector_offset = readU32(image[16..20]) + index * 32,
+            .vector_len = 32,
+            .vector_checksum = readU32(row[10..14]),
+            .residual_offset = 0,
+            .residual_len = 0,
+            .residual_checksum = 0,
+        } };
+    }
+
     pub fn withHashPrefixes(self: Reader, bytes: []u8) !Reader {
         if (bytes.len != self.count * @sizeOf(u16)) return error.InvalidMetadataSize;
         const prefixes = std.mem.bytesAsSlice(u16, bytes);
@@ -1483,6 +1558,10 @@ pub const Reader = struct {
             return self.locationAt(index);
         }
         const range = self.prefixRange(hash);
+        // A prefix collision includes all versions of a repeated key. Use
+        // normal history resolution whenever more than one row is possible.
+        if (self.reference_column.len != 0 and range.end - range.start == 1)
+            return self.locateReference(range.start, key, hash, max_source_sequence, expected_revision);
         var lo = range.start;
         var hi = range.end;
         while (lo < hi) {
@@ -1934,6 +2013,75 @@ fn readU32(bytes: []const u8) u32 {
 }
 fn readU64(bytes: []const u8) u64 {
     return std.mem.readInt(u64, bytes[0..8], .big);
+}
+
+test "reference column preserves full key, sequence, revision, offsets and lazy CRC" {
+    const a = std.testing.allocator;
+    var writer = try Writer.initWithEncoding(a, 1, 0, 1, 70000, .artifact_reference);
+    defer writer.deinit();
+    var keys = [_]u32{ 12, 23, 37 };
+    std.mem.sort(u32, &keys, {}, struct {
+        fn less(_: void, lhs: u32, rhs: u32) bool {
+            return keyHash(std.mem.asBytes(&lhs)) < keyHash(std.mem.asBytes(&rhs));
+        }
+    }.less);
+    const sequences = [_]u64{ 70000, 4465, 16020 };
+    const revision = std.math.maxInt(u64);
+    const digest: [32]u8 = @splat(41);
+    for (&keys, 0..) |*k, i| {
+        try writer.appendEncodedVector(std.mem.asBytes(k), sequences[i], revision - i, 768, &digest, 1);
+    }
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    const native = try Reader.init(bytes);
+    var prefixes: [keys.len * 2]u8 = undefined;
+    const narrowed = try native.withHashPrefixes(&prefixes);
+    var image: [Reader.reference_header + keys.len * Reader.reference_stride]u8 = undefined;
+    try std.testing.expect(native.withReferenceColumn(&image) == null);
+    try std.testing.expect(narrowed.withReferenceColumn(image[1..]) == null);
+    const indexed = narrowed.withReferenceColumn(&image).?;
+    for (&keys, 0..) |*k, i| {
+        const key = std.mem.asBytes(k);
+        const hash = keyHash(key);
+        const range = indexed.prefixRange(hash);
+        try std.testing.expectEqual(1, range.end - range.start);
+        try std.testing.expectEqualDeep(try native.locationAt(i), try indexed.locateHashed(key, hash, sequences[i], revision - i));
+        try std.testing.expect((try indexed.get(key, sequences[i] - 1, null)) == .missing);
+        try std.testing.expectError(error.VectorBlockRevisionMismatch, indexed.get(key, 70000, 7));
+        try std.testing.expect((try indexed.locateHashed(key, hash ^ 1, 70000, null)) == .missing);
+        try std.testing.expect((try indexed.locateHashed("fake", hash, 70000, null)) == .missing);
+        const row = (try indexed.get(key, 70000, null)).vector;
+        try std.testing.expectEqualSlices(u8, &digest, row.bytes);
+    }
+    bytes[(try native.locationAt(1)).vector.vector_offset] ^= 1;
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, indexed.get(std.mem.asBytes(&keys[1]), 70000, null));
+}
+
+test "reference column falls back for history, tombstones, heterogeneous rows and wide sequences" {
+    const a = std.testing.allocator;
+    const digest: [32]u8 = @splat(17);
+    for (0..4) |i| {
+        var writer = try Writer.initWithEncoding(a, 1, 0, 1, 70000, .artifact_reference);
+        defer writer.deinit();
+        try writer.appendEncodedVector("doc", 1, 12, 768, &digest, 1);
+        switch (i) {
+            0 => try writer.appendEncodedVector("doc", 2, 13, 768, &digest, 1),
+            1 => try writer.appendTombstone("doc", 2, 13),
+            2 => try writer.appendEncodedVector("doc", 2, 13, 384, &digest, 1),
+            else => try writer.appendEncodedVector("doc", 65537, 13, 768, &digest, 1),
+        }
+        const bytes = try writer.build();
+        defer a.free(bytes);
+        const native = try Reader.init(bytes);
+        var prefixes: [4]u8 = undefined;
+        const narrowed = try native.withHashPrefixes(&prefixes);
+        var image: [Reader.reference_header + 2 * Reader.reference_stride]u8 = undefined;
+        const candidate = narrowed.withReferenceColumn(&image);
+        try std.testing.expectEqual(i == 0, candidate != null);
+        const indexed = candidate orelse narrowed;
+        for ([_]u64{ 0, 1, 2, 70000 }) |seq|
+            try std.testing.expectEqualDeep(try native.locateHashed("doc", keyHash("doc"), seq, null), try indexed.locateHashed("doc", keyHash("doc"), seq, null));
+    }
 }
 
 test "vector block planned admission checks the full directory and bounded key runs" {

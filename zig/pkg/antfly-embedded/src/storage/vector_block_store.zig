@@ -7186,6 +7186,8 @@ fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used
 const PrefixPages = struct {
     owner: ?RetainedBlock = null,
     offset: usize = 0,
+    small: bool = false,
+    references: bool = false,
 
     fn release(self: *@This()) void {
         if (self.owner) |*owner| owner.deinit(std.heap.page_allocator);
@@ -7193,17 +7195,40 @@ const PrefixPages = struct {
     }
 
     fn attach(self: *@This(), block: RetainedBlock, reader: *vector_block.Reader, used: *std.atomic.Value(usize)) !void {
-        if (block.shared.directory != null or reader.compact.len != 0 or reader.count < 256) return;
+        if (block.shared.directory != null or reader.compact.len != 0 or
+            reader.count == 0 or (!self.small and reader.count < 256)) return;
         const size = reader.count * @sizeOf(u16);
-        if (self.owner == null or self.owner.?.shared.payload.heap.len - self.offset < size) {
-            self.release();
-            self.owner = try allocateLookupImage(used, @max(64 * 1024, size)) orelse return;
+        const extra = if (self.references) reader.referenceColumnSize() else 0;
+        if (self.owner == null or self.owner.?.shared.payload.heap.len - self.offset < size + extra) {
+            // Prefer keeping prefix coverage when the larger allocation
+            // cannot fit. All memory is charged to the same generation lease.
+            const larger = if (extra != 0)
+                allocateLookupImage(used, @max(256 * 1024, size + extra)) catch null
+            else
+                null;
+            if (larger) |owner| {
+                if (self.owner) |*old| old.deinit(std.heap.page_allocator);
+                self.owner = owner;
+                self.offset = 0;
+            } else if (self.owner == null or self.owner.?.shared.payload.heap.len - self.offset < size) {
+                if (self.owner) |*old| old.deinit(std.heap.page_allocator);
+                self.owner = null;
+                self.offset = 0;
+                self.owner = try allocateLookupImage(used, @max(64 * 1024, size)) orelse return;
+            }
         }
         const owner = self.owner.?;
         const bytes = owner.shared.payload.heap[self.offset..][0..size];
         reader.* = try reader.withHashPrefixes(bytes);
         block.shared.directory = owner.retain();
         self.offset += size;
+        const tail = owner.shared.payload.heap[self.offset..];
+        if (extra != 0 and tail.len >= extra) {
+            if (reader.withReferenceColumn(tail[0..extra])) |indexed| {
+                reader.* = indexed;
+                self.offset += extra;
+            }
+        }
     }
 };
 
@@ -7260,6 +7285,8 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     const Validation = struct {
         resident: bool,
         prefixes: bool,
+        small_prefixes: bool,
+        reference_columns: bool,
         plan_reads: bool,
         used: std.atomic.Value(usize) = .init(0),
         descriptors: []const vector_manifest.Segment,
@@ -7270,7 +7297,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         pub fn runLane(self: *@This(), lane: usize, lanes: usize) void {
             const from = self.blocks.len * lane / lanes;
             const to = self.blocks.len * (lane + 1) / lanes;
-            var pages: PrefixPages = .{};
+            var pages: PrefixPages = .{ .small = self.small_prefixes, .references = self.reference_columns };
             defer pages.release();
             for (from..to) |i| {
                 const shared = self.blocks[i].shared;
@@ -7296,6 +7323,8 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
         .readers = readers,
         .resident = resident,
         .prefixes = prefixes,
+        .small_prefixes = prefixes and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SMALL_VECTOR_PREFIXES"),
+        .reference_columns = prefixes and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_COMPACT_VECTOR_REFERENCES"),
         .plan_reads = builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_OPEN_PLAN"),
     };
     if ((resident or prefixes) and use_metadata) validation.used.store(retainedMetadata(blocks), .monotonic);
@@ -7492,6 +7521,58 @@ test "cold mapped vector blocks retain digest metadata through an old lease and 
         const offset = (try native.locationAt(0)).vector.vector_offset;
         bytes[offset] ^= 1;
         try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, native.get(&key, 42, 3));
+    }
+    try std.testing.expectEqual(before, metadata_used.load(.acquire));
+}
+
+test "storage.vector_block_store compact references share a bounded lease and fall back under pressure" {
+    const a = std.testing.allocator;
+    const before = metadata_used.load(.acquire);
+    {
+        var writer = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 42, .artifact_reference);
+        defer writer.deinit();
+        const digest: [32]u8 = @splat(29);
+        try writer.appendEncodedVector("key", 42, 3, 768, &digest, 1);
+        const bytes = try writer.build();
+        var block = try RetainedBlock.init(a, .{ .heap = bytes });
+        defer block.deinit(a);
+        var next = try RetainedBlock.init(a, .{ .heap = try a.dupe(u8, bytes) });
+        defer next.deinit(a);
+        var reader = try vector_block.Reader.init(bytes);
+        var successor = try vector_block.Reader.init(next.bytes());
+        var pages: PrefixPages = .{ .references = true };
+        defer pages.release();
+        var used = std.atomic.Value(usize).init(0);
+        try pages.attach(block, &reader, &used);
+        try std.testing.expectEqual(0, reader.hash_prefixes.len);
+        pages.small = true;
+        used.store(catalog_limit, .monotonic);
+        try pages.attach(block, &reader, &used);
+        try std.testing.expect(block.shared.directory == null);
+        used.store(0, .monotonic);
+        try pages.attach(block, &reader, &used);
+        const charge = used.load(.acquire);
+        try pages.attach(next, &successor, &used);
+        try std.testing.expectEqual(charge, used.load(.acquire));
+        try std.testing.expectEqual(before + charge, metadata_used.load(.acquire));
+        try std.testing.expectEqual(block.shared.directory.?.shared, next.shared.directory.?.shared);
+        try std.testing.expect(reader.reference_column.len != 0);
+        try std.testing.expect(reader.reference_column.ptr != successor.reference_column.ptr);
+        pages.release();
+        try std.testing.expectEqualSlices(u8, &digest, (try reader.get("key", 42, 3)).vector.bytes);
+        try std.testing.expectEqualSlices(u8, &digest, (try successor.get("key", 42, 3)).vector.bytes);
+        var fallback = try RetainedBlock.init(a, .{ .heap = try a.dupe(u8, bytes) });
+        defer fallback.deinit(a);
+        var limited = try vector_block.Reader.init(fallback.bytes());
+        pages = .{ .small = true, .references = true };
+        used.store(catalog_limit - 128 * 1024, .monotonic);
+        try pages.attach(fallback, &limited, &used);
+        try std.testing.expectEqual(1, limited.hash_prefixes.len);
+        // The preferred 256 KiB slab does not fit. A single tiny column
+        // can still use the unused tail of the ordinary 64 KiB slab.
+        try std.testing.expectEqual(reader.referenceColumnSize(), limited.reference_column.len);
+        try std.testing.expect(used.load(.acquire) <= catalog_limit);
+        try std.testing.expectEqualSlices(u8, &digest, (try limited.get("key", 42, 3)).vector.bytes);
     }
     try std.testing.expectEqual(before, metadata_used.load(.acquire));
 }

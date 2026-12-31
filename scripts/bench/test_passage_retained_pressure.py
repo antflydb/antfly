@@ -94,6 +94,12 @@ class RetainedPressureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different tree"):
             comparison([a | {"layout_digest": "one"}, a | {"layout_digest": "two"}])
 
+    def test_do_not_compare_position_profile_against_uninstrumented_receipts(self):
+        partial = fixture()
+        partial["passes"][0]["by_position"] = {}
+        with self.assertRaisesRegex(ValueError, "inconsistent position sampling"):
+            comparison([fixture(), partial])
+
     def test_layout_bound_to_the_actual_subsample(self):
         with tempfile.TemporaryDirectory() as root:
             plan = pathlib.Path(root) / "plan"
@@ -147,6 +153,23 @@ class RetainedPressureTest(unittest.TestCase):
         self.assertEqual(sample["layout"]["triple"]["hits"], 2560)
         self.assertEqual(sample["layout"]["triple"]["leaves"], 1050)
         self.assertEqual(sample["layout"]["pair"]["reranked"], 1020)
+        self.assertNotIn("by_position", pressure.location_profile(rows, [2, 3] * 10))
+        short_rows = [row | {"elapsed_ns": 1000} for row in rows * 2]
+        snapshot = pressure.location_profile(short_rows, [2, 3] * 20)
+        snapshot.update(requests=40, stage_io=pressure.stage_totals(rows * 2))
+        early = verified_layout(snapshot, by_position=True)
+        self.assertEqual(early["first_quarter"]["stage_io"]["mapping"]["reads"], 20)
+        self.assertEqual(early["remainder"]["requests"], 30)
+        self.assertNotIn("private-query", json.dumps(early))
+        counter = snapshot["by_position"]["remainder"]["stage_io"]["mapping"]
+        counter["reads"] += 1
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            verified_layout(snapshot, by_position=True)
+        counter["reads"] -= 1
+        snapshot["by_position"]["first_quarter"]["requests"] += 1
+        snapshot["by_position"]["remainder"]["requests"] -= 1
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            verified_layout(snapshot, by_position=True)
         self.assertEqual(sample["layout"]["pair"]["over_without_resolution_ns"], 10)
         row["ordinal"]["resolution_ns"] = 300_000_000
         self.assertEqual(

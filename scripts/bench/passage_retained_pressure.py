@@ -459,9 +459,17 @@ def layout_totals(rows, copies):
             or m["windows"] > m["positions"]
         ):
             raise ValueError("invalid ordinal measurements")
+    return summarize_groups(
+        {
+            name: [r for r, c in zip(rows, copies, strict=True) if c == n]
+            for name, n in (("pair", 2), ("triple", 3))
+        }
+    )
+
+
+def summarize_groups(groups):
     out = {}
-    for name, n in (("pair", 2), ("triple", 3)):
-        group = [r for r, c in zip(rows, copies, strict=True) if c == n]
+    for name, group in groups.items():
         if len(group) < 10:
             raise ValueError("insufficient layout samples")
         out[name] = {
@@ -488,13 +496,24 @@ def layout_totals(rows, copies):
     return out
 
 
+def location_profile(rows, copies):
+    """Separate early faults from sustained work without emitting request traces."""
+    result = {"layout": layout_totals(rows, copies)}
+    cut = len(rows) // 4
+    if cut >= 10:
+        result["by_position"] = summarize_groups(
+            {"first_quarter": rows[:cut], "remainder": rows[cut:]}
+        )
+    return result
+
+
 def summarize(rows, copies=None):
     samples = [r["elapsed_ns"] / 1e6 for r in rows]
     if any(not math.isfinite(v) or v <= 0 for v in samples):
         raise ValueError("invalid duration")
     return dict(
         requests=len(rows),
-        **({"layout": layout_totals(rows, copies)} if copies is not None else {}),
+        **(location_profile(rows, copies) if copies is not None else {}),
         stage_io=stage_totals(rows),
         lookup_stats=lookup_totals(rows),
         ordered_mismatches=sum(r["matched"] is not True for r in rows),
