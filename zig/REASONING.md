@@ -674,6 +674,56 @@ Proceed past phase 3 if the fallback arm beats retrieval alone on F1 or
 wrong-answer rate at both sizes. Phases 4 to 6 are then justified by
 explanation and maintenance needs, not by an expected accuracy gain.
 
+
+### Pilot run, 2026-12-31
+
+A 20-question pilot exercised the phase 1 tool end to end. It is too small to
+decide the gate and is recorded for what it showed about the tool.
+
+Setup: 20 questions sampled from the human-verified MoreHopQA split, over 100
+pooled paragraphs (39 gold, 61 distractors). Sonnet subagents extracted 1,680
+facts and 764 entities without seeing the questions; these were loaded as
+`Fact` and `Entity` nodes joined by `ABOUT` and `VALUE` edges. A fresh Sonnet
+subagent stood in for the generator in each question-and-arm session, behind a
+local chat-completions bridge, so no arm saw another's work. Every arm had a
+budget of 16 model calls. Correct means the answer matches gold after
+normalizing number and date formats; strict F1 is the harness score.
+
+| Arm | Correct | Strict F1 | Abstained | Wrong | Used `reason` | Mean model calls |
+| --- | --- | --- | --- | --- | --- | --- |
+| `retrieval` | 18/20 | 0.62 | 1 | 1 | n/a | 7.7 |
+| `reason_catalog` | 17/20 | 0.60 | 1 | 2 | 20/20 | 3.5 |
+| `reason_search` | 16/20 | 0.57 | 2 | 2 | 2/20 | 8.7 |
+
+What it showed:
+
+- **No accuracy difference at this size.** The arms differ by one or two
+  questions out of 20, and two of the misses are shared by all three.
+- **The graph-only arm needed fewer than half the model calls** of retrieval
+  for the same accuracy.
+- **With search available the model rarely used the tool.** In the
+  `reason_search` arm it called `reason` in 2 of 20 sessions and answered from
+  search results in the rest, so that arm mostly measured retrieval with a
+  larger tool list.
+- **`proven` is too weak a signal.** The graph-only arm reported `proven` for
+  all 20 questions, including one it answered `unknown` and two it got wrong:
+  an exploratory query that returns any row counts as proof.
+- **The graph definition must carry properties.** The model had to discover
+  `subject`, `predicate` and `object` with an exploratory query first.
+- **The base prompt names tools the graph-only arm does not offer**
+  (`build_query`, `search`).
+- **Each retrieval search costs three model calls** (plan, validate, execute),
+  so the harness default of six iterations ended two canary sessions without
+  an answer.
+- **Under about 18 concurrent agent requests the server refused 12** with
+  `503 reranker_temporarily_unavailable`, including requests that used no
+  reranker. Those sessions were rerun.
+
+Limits: 20 questions; a stand-in model reached through subagents instead of a
+pinned API model, with no control over sampling; gold paragraphs are 39% of the
+corpus, far denser than a real one; strict F1 penalizes date and number
+formats in every arm.
+
 ## Non-Goals
 
 - A Prolog implementation, or any Turing-complete rule language.
