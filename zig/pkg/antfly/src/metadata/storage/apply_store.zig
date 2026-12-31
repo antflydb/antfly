@@ -16353,6 +16353,20 @@ fn exerciseTableCutLifecycleLock(kind: @import("../table_lifecycle_lock.zig").Ki
     try std.testing.expectEqualStrings("unrelated DDL", tables[0].description);
 }
 
+fn nativeReporterTestKey(incarnation: u128) !StoreRootSigning.PqIdentity {
+    if (!builtin.is_test) @compileError("Deterministic reporter keys are test fixtures only");
+    const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(81))).public_key.toBytes();
+    return .{ .root_incarnation = incarnation, .seed = @splat(81), .key_id = StoreRootSigning.pqKeyId(&public) };
+}
+
+fn enrollTestReporter(store: *ApplyStore, group: u64, identity: store_root_enrollment.Identity, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity) !void {
+    if (!builtin.is_test) @compileError("Synthetic reporter enrollment is test only");
+    var proof: store_root_enrollment.HybridProof = undefined;
+    const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, try proof.sign(identity, root, pq), .{});
+    defer std.testing.allocator.free(bytes);
+    try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_root_enrollment = bytes });
+}
+
 test "relational index publication native reporter retirement bounds every commit and resumes partial inventories through snapshot and cold reopen" {
     const a = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
@@ -16365,6 +16379,7 @@ test "relational index publication native reporter retirement bounds every commi
     const root_path = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/native-root", .{directory.sub_path});
     const root = try @import("antfly_local_sources").storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root_path);
     const group = group_ids.main_metadata_group_id;
+    const pq = try nativeReporterTestKey(root.root_incarnation);
     const request = try (standalone_native_owner.Registration{
         .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
         .reporter_incarnation = 5,
@@ -16375,15 +16390,16 @@ test "relational index publication native reporter retirement bounds every commi
         .native_generation_restore_version = metadata_table_manager.native_generation_restore_protocol_version,
         .dense_native_storage_protocol_version = metadata_table_manager.dense_native_storage_protocol_version,
         .relational_topology_protocol_version = metadata_table_manager.relational_topology_protocol_version,
-    }).sign(root);
+    }).signHybrid(root, &pq);
     var store = try ApplyStore.init(a, .{ .root_dir = path });
     var store_open = true;
     defer if (store_open) store.deinit();
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = request.identity.metadata_incarnation });
     try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .auxiliary_json = "{}" });
-    const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = topology_protocol.native_reporter_restart_version, .incarnation = request.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
+    const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = ProofPolicy.native_reporter.version(), .incarnation = request.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
     try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
     try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_owner = request.binding() });
+    try enrollTestReporter(&store, group, request.identity, root, &pq);
     var old: metadata.StoreRecord = .{ .store_id = 3, .node_id = 2, .reporter_incarnation = 4, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key };
     try store.applyStandaloneCommand(group, .{ .register_store = old });
     const reports = try scratch.alloc(metadata.GroupStatusReport, 256);
@@ -16408,10 +16424,12 @@ test "relational index publication native reporter retirement bounds every commi
     }
     const observed = try store.observeStandaloneNativeReporter(group, request);
     const restart: standalone_native_owner.Restart = .{ .request = request, .expected = observed };
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.updateStandaloneCatalog(group, observed.revision, .{ .native_restart = restart }));
+    var stripped = request;
+    stripped.reporter_mldsa87 = null;
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, store.updateStandaloneCatalog(group, observed.revision, .{ .native_restart = .{ .request = stripped, .expected = observed } }));
     try std.testing.expectEqual(observed.revision, try store.standaloneRevision());
     try std.testing.expect((try store.nativeReporterRestartProgress(group, 3)) == null);
-    try store.seedReleasedReporterForTest(group, observed.revision, .{ .native_restart = restart });
+    try store.updateStandaloneCatalog(group, observed.revision, .{ .native_restart = restart });
     {
         const current = (try store.readStore(a, group, 3, true)).?;
         defer metadata_table_manager.freeStore(a, current);
@@ -16446,17 +16464,17 @@ test "relational index publication native reporter retirement bounds every commi
             // implementation profile under the predecessor's signature.
             const altered = try decodeMetadataSnapshotAlloc(a, bytes);
             defer freeMetadataSnapshotRows(a, altered);
-            // The same released cursor is invalid in a snapshot that claims
-            // the hybrid floor without the corresponding enrollment.
+            // A downgraded activation cannot turn a signed cursor into
+            // permission to resume under a different proof policy.
             var values: std.StringHashMapUnmanaged([]const u8) = .empty;
             for (altered) |row| try values.put(scratch, row.key, row.value);
-            const released = values.get(try standalone_native_owner.restartKey(&key_buf, group, 3)).?;
-            _ = try validateNativeRestartSnapshot(scratch, group, &values, released);
+            const retained = values.get(try standalone_native_owner.restartKey(&key_buf, group, 3)).?;
+            _ = try validateNativeRestartSnapshot(scratch, group, &values, retained);
             const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
             var activated = try std.json.parseFromSliceLeaky(topology_protocol.Activation, scratch, values.get(activation_key).?, .{});
-            activated.version = ProofPolicy.native_reporter.version();
+            activated.version = ProofPolicy.native_reporter.version() - 1;
             values.getPtr(activation_key).?.* = try std.json.Stringify.valueAlloc(scratch, activated, .{});
-            try std.testing.expectError(error.InvalidMetadataSnapshot, validateNativeRestartSnapshot(scratch, group, &values, released));
+            try std.testing.expectError(error.InvalidMetadataSnapshot, validateNativeRestartSnapshot(scratch, group, &values, retained));
             for (altered) |*row| if (std.mem.eql(u8, row.key, try standalone_native_owner.restartKey(&key_buf, group, 3))) {
                 var forged = try ApplyStore.decodeNativeRestart(scratch, row.value);
                 forged.request.schema_reader.semantic_ceiling -= 1;
@@ -16508,31 +16526,17 @@ test "relational index publication native reporter retirement bounds every commi
     {
         var signing_read = try store.store.beginReadTxn();
         defer signing_read.abort();
-        try std.testing.expect((try store.nativeIndexSigningViewTxn(&signing_read, group, request.identity.metadata_incarnation)) == null);
-    } // Enrollment remains separate.
+        const view = (try store.nativeIndexSigningViewTxn(&signing_read, group, request.identity.metadata_incarnation)).?;
+        try std.testing.expectEqual(request.reporter_incarnation, view.reporter_incarnation);
+    }
     try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_restart = .{ .request = request, .progress = last.?.digest } });
 
-    // A released cursor can finish at its original floor. After enrolling
-    // the same physical owner, the native reporter floor requires both signatures even
-    // for exact lost-reply retries of the previous registration.
-    var upgrade: topology_protocol.Activation = .{ .version = ProofPolicy.native_reporter.version() - 1, .incarnation = request.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) };
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, upgrade, .{}) });
-    const legacy = try store_root_enrollment.Request.sign(request.identity, root.seed);
-    try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, legacy, .{}) });
-    const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(81))).public_key.toBytes();
-    const pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = @splat(81), .key_id = StoreRootSigning.pqKeyId(&public) };
-    const http = @import("../../api/store_root_enrollment_http.zig");
-    const envelope = try std.json.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, request.identity, root, pq), .{});
-    try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try envelope.toDomain(), .{}) });
-    try std.testing.expect((try store.nativeReporterPqKeyId(group, request.identity)) == null);
-    try std.testing.expect((try store.observeStandaloneNativeReporter(group, request)).reporter_matches);
-    const hybrid = try request.signHybrid(root, &pq);
-    try std.testing.expectError(error.InvalidStandaloneNativeOwner, store.observeStandaloneNativeReporter(group, hybrid));
-    upgrade.version = ProofPolicy.native_reporter.version();
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, upgrade, .{}) });
+    // Reopening and an exact lost final reply must still use the original
+    // enrollment. A stripped retry cannot borrow the installed header.
     try std.testing.expectEqualDeep(pq.key_id, (try store.nativeReporterPqKeyId(group, request.identity)).?);
-    try std.testing.expectError(error.InvalidStandaloneNativeOwner, store.observeStandaloneNativeReporter(group, request));
-    try std.testing.expect((try store.observeStandaloneNativeReporter(group, hybrid)).reporter_matches);
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, store.observeStandaloneNativeReporter(group, stripped));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_restart = .{ .request = stripped, .progress = last.?.digest } }));
+    try std.testing.expect((try store.observeStandaloneNativeReporter(group, request)).reporter_matches);
     var next = request;
     next.expected_reporter_incarnation = request.reporter_incarnation;
     next.reporter_incarnation += 1;
@@ -16567,8 +16571,9 @@ test "native reporter enrollment requires an independent physical binding and su
     const pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = 7, .seed = @splat(81), .key_id = StoreRootSigning.pqKeyId(&public) };
     var proof: store_root_enrollment.HybridProof = undefined;
     const bytes = try std.json.Stringify.valueAlloc(scratch, try proof.sign(id, root, &pq), .{});
-    const legacy = try (standalone_native_owner.Registration{ .identity = id, .reporter_incarnation = 4, .expected_reporter_incarnation = null, .signature = undefined }).sign(root);
-    const reporter = try legacy.signHybrid(root, &pq);
+    const reporter = try (standalone_native_owner.Registration{ .identity = id, .reporter_incarnation = 4, .expected_reporter_incarnation = null, .signature = undefined }).signHybrid(root, &pq);
+    var stripped = reporter;
+    stripped.reporter_mldsa87 = null;
     {
         var store = try ApplyStore.init(a, .{ .root_dir = path });
         defer store.deinit();
@@ -16578,11 +16583,11 @@ test "native reporter enrollment requires an independent physical binding and su
         try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
         const revision = try store.standaloneRevision();
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, revision, .{ .native_root_enrollment = bytes }));
-        try std.testing.expectError(error.InvalidStandaloneCatalog, store.updateStandaloneCatalog(group, revision, .{ .native_owner = legacy.binding(), .native_root_enrollment = bytes }));
-        try store.updateStandaloneCatalog(group, revision, .{ .native_owner = legacy.binding() });
+        try std.testing.expectError(error.InvalidStandaloneCatalog, store.updateStandaloneCatalog(group, revision, .{ .native_owner = reporter.binding(), .native_root_enrollment = bytes }));
+        try store.updateStandaloneCatalog(group, revision, .{ .native_owner = reporter.binding() });
         const bound = try store.standaloneRevision();
         try std.testing.expectError(error.TableLifecycleConflict, store.updateStandaloneCatalog(group, revision, .{ .native_root_enrollment = bytes }));
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, bound, .{ .native_registration = legacy }));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, bound, .{ .native_registration = stripped }));
         try std.testing.expectError(error.InvalidStandaloneCatalog, store.updateStandaloneCatalog(group, bound, .{ .native_registration = reporter, .native_root_enrollment = bytes }));
         try std.testing.expect((try store.nativeReporterPqKeyId(group, id)) == null);
         try store.updateStandaloneCatalog(group, bound, .{ .native_root_enrollment = bytes });
@@ -16595,7 +16600,7 @@ test "native reporter enrollment requires an independent physical binding and su
     const other: StoreRootSigning.PqIdentity = .{ .root_incarnation = 7, .seed = @splat(82), .key_id = StoreRootSigning.pqKeyId(&other_public) };
     const changed = try std.json.Stringify.valueAlloc(scratch, try proof.sign(id, root, &other), .{});
     try std.testing.expectError(error.StoreRootEnrollmentChanged, reopened.updateStandaloneCatalog(group, revision, .{ .native_root_enrollment = changed }));
-    try std.testing.expectError(error.InvalidStandaloneNativeOwner, reopened.updateStandaloneCatalog(group, revision, .{ .native_registration = legacy }));
+    try std.testing.expectError(error.InvalidStandaloneNativeOwner, reopened.updateStandaloneCatalog(group, revision, .{ .native_registration = stripped }));
     try reopened.updateStandaloneCatalog(group, revision, .{ .native_registration = reporter });
     try std.testing.expect((try reopened.observeStandaloneNativeReporter(group, reporter)).reporter_matches);
 }
@@ -16610,11 +16615,12 @@ test "relational index publication native reporter CAS is durable atomic and can
     const seed: [32]u8 = @splat(9);
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .seed = seed, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
-    const first = try (standalone_native_owner.Registration{ .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key }, .reporter_incarnation = 4, .expected_reporter_incarnation = null, .signature = undefined }).sign(root);
+    const pq = try nativeReporterTestKey(root.root_incarnation);
+    const first = try (standalone_native_owner.Registration{ .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key }, .reporter_incarnation = 4, .expected_reporter_incarnation = null, .signature = undefined }).signHybrid(root, &pq);
     var next = first;
     next.reporter_incarnation = 5;
     next.expected_reporter_incarnation = 4;
-    next = try next.sign(root);
+    next = try next.signHybrid(root, &pq);
     var final_revision: ApplyStore.StandaloneRevisionState = undefined;
     {
         var store = try ApplyStore.init(alloc, .{ .root_dir = path });
@@ -16622,16 +16628,21 @@ test "relational index publication native reporter CAS is durable atomic and can
         try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = first.identity.metadata_incarnation });
         try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .auxiliary_json = "{}" });
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = first }));
-        const activation = try std.json.Stringify.valueAlloc(alloc, topology_protocol.Activation{ .version = topology_protocol.store_root_enrollment_version, .incarnation = first.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
+        const activation = try std.json.Stringify.valueAlloc(alloc, topology_protocol.Activation{ .version = ProofPolicy.native_reporter.version(), .incarnation = first.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
         defer alloc.free(activation);
         try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.seedReleasedReporterForTest(group, try store.standaloneRevision(), .{ .native_registration = first }));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = first }));
         try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_owner = first.binding() });
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = first }));
+        try std.testing.expect((try store.nativeReporterPqKeyId(group, first.identity)) == null);
+        try enrollTestReporter(&store, group, first.identity, root, &pq);
         const before = try store.standaloneRevisionState();
-        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.updateStandaloneCatalog(group, before.revision, .{ .native_registration = first }));
+        var stripped = first;
+        stripped.reporter_mldsa87 = null;
+        try std.testing.expectError(error.InvalidStandaloneNativeOwner, store.updateStandaloneCatalog(group, before.revision, .{ .native_registration = stripped }));
         try std.testing.expectEqualDeep(before, try store.standaloneRevisionState());
         try std.testing.expect((try store.readStore(alloc, group, 3, false)) == null);
-        try store.seedReleasedReporterForTest(group, before.revision, .{ .native_registration = first });
+        try store.updateStandaloneCatalog(group, before.revision, .{ .native_registration = first });
         const after = try store.standaloneRevisionState();
         try std.testing.expectEqual(before.revision + 1, after.revision);
         try std.testing.expectEqual(before.projection_revision, after.projection_revision);
@@ -16645,7 +16656,7 @@ test "relational index publication native reporter CAS is durable atomic and can
             registered.status_generation = 17;
             try store.applyStandaloneCommand(group, .{ .upsert_store = registered });
         }
-        try store.seedReleasedReporterForTest(group, try store.standaloneRevision(), .{ .native_registration = first });
+        try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = first });
         {
             const duplicate = (try store.readStore(alloc, group, 3, false)).?;
             defer metadata_table_manager.freeStore(alloc, duplicate);
@@ -16653,39 +16664,41 @@ test "relational index publication native reporter CAS is durable atomic and can
         }
         const stable = try store.standaloneRevisionState();
         const mixed: metadata.TableRecord = .{ .table_id = 99, .name = "must_not_appear" };
-        try std.testing.expectError(error.InvalidStandaloneCatalog, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = next, .tables = &.{mixed} }));
+        try std.testing.expectError(error.InvalidStandaloneCatalog, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = next, .tables = &.{mixed} }));
         try std.testing.expectEqualDeep(stable, try store.standaloneRevisionState());
         var unknown = next;
         unknown.expected_reporter_incarnation = null;
-        unknown = try unknown.sign(root);
-        try std.testing.expectError(error.GenerationPublicationChanged, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = unknown }));
+        unknown = try unknown.signHybrid(root, &pq);
+        try std.testing.expectError(error.GenerationPublicationChanged, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = unknown }));
         var changed_root = root;
         changed_root.root_incarnation += 1;
         var changed = next;
         changed.identity.root_incarnation += 1;
-        changed = try changed.sign(changed_root);
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = changed }));
+        const changed_pq = try nativeReporterTestKey(changed_root.root_incarnation);
+        changed = try changed.signHybrid(changed_root, &changed_pq);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = changed }));
         const other_seed: [32]u8 = @splat(8);
         const other_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(other_seed);
         const other_root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .seed = other_seed, .root_incarnation = 7, .public_key = other_pair.public_key.toBytes() };
         changed = next;
         changed.identity.public_key = other_root.public_key;
-        changed = try changed.sign(other_root);
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = changed }));
+        changed = try changed.signHybrid(other_root, &pq);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = changed }));
         changed = next;
         changed.identity.metadata_incarnation = @splat('2');
-        changed = try changed.sign(root);
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = changed }));
+        changed = try changed.signHybrid(root, &pq);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = changed }));
         try std.testing.expectEqualDeep(stable, try store.standaloneRevisionState());
-        try store.seedReleasedReporterForTest(group, stable.revision, .{ .native_registration = next });
+        try store.updateStandaloneCatalog(group, stable.revision, .{ .native_registration = next });
         // Lost reply: exact signed registration can be observed again without
         // resetting the reporter's status generation or report baselines.
-        try store.seedReleasedReporterForTest(group, try store.standaloneRevision(), .{ .native_registration = next });
+        try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_registration = next });
         final_revision = try store.standaloneRevisionState();
-        try std.testing.expectError(error.GenerationPublicationChanged, store.seedReleasedReporterForTest(group, final_revision.revision, .{ .native_registration = first }));
+        try std.testing.expectError(error.GenerationPublicationChanged, store.updateStandaloneCatalog(group, final_revision.revision, .{ .native_registration = first }));
         var read = try store.store.beginReadTxn();
         defer read.abort();
-        try std.testing.expect(try store.nativeIndexSigningViewTxn(&read, group, first.identity.metadata_incarnation) == null);
+        const view = (try store.nativeIndexSigningViewTxn(&read, group, first.identity.metadata_incarnation)).?;
+        try std.testing.expectEqual(next.reporter_incarnation, view.reporter_incarnation);
     }
     var reopened = try ApplyStore.init(alloc, .{ .root_dir = path });
     defer reopened.deinit();
@@ -16694,7 +16707,7 @@ test "relational index publication native reporter CAS is durable atomic and can
     defer metadata_table_manager.freeStore(alloc, registered);
     try std.testing.expectEqual(@as(u64, 5), registered.reporter_incarnation);
     try std.testing.expectEqualSlices(u8, &root.public_key, &registered.replica_root_public_key);
-    try std.testing.expectError(error.GenerationPublicationChanged, reopened.seedReleasedReporterForTest(group, final_revision.revision, .{ .native_registration = first }));
+    try std.testing.expectError(error.GenerationPublicationChanged, reopened.updateStandaloneCatalog(group, final_revision.revision, .{ .native_registration = first }));
     const tables = try reopened.listTables(alloc, group);
     defer reopened.freeTables(alloc, tables);
     try std.testing.expectEqual(@as(usize, 0), tables.len);
@@ -16711,7 +16724,8 @@ test "relational index publication native restart observation is read only and i
     const physical_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/physical-owner", .{tmp.sub_path});
     defer a.free(physical_path);
     const root = try signing.loadOrCreate(a, std.testing.io, physical_path);
-    const request = try (standalone_native_owner.Registration{ .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = 5, .expected_reporter_incarnation = 4, .signature = undefined }).sign(root);
+    const pq = try nativeReporterTestKey(root.root_incarnation);
+    const request = try (standalone_native_owner.Registration{ .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = 5, .expected_reporter_incarnation = 4, .signature = undefined }).signHybrid(root, &pq);
     const state: ApplyStore.BaselineState = .{
         .active = .{ .incarnation = 4, .sequence = 2 },
         .garbage = .{ .incarnation = 4, .sequence = 1 },
@@ -16748,15 +16762,17 @@ test "relational index publication native restart observation is read only and i
         try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = request.identity.metadata_incarnation });
         try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .auxiliary_json = "{}" });
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.observeStandaloneNativeReporter(group, request));
-        const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = topology_protocol.store_root_enrollment_version, .incarnation = request.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
+        const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = ProofPolicy.native_reporter.version(), .incarnation = request.identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
         try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.observeStandaloneNativeReporter(group, request));
         try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .native_owner = request.binding() });
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.observeStandaloneNativeReporter(group, request));
+        try enrollTestReporter(&store, group, request.identity, root, &pq);
         var first = request;
         first.expected_reporter_incarnation = null;
-        first = try first.sign(root);
+        first = try first.signHybrid(root, &pq);
         const empty = try store.observeStandaloneNativeReporter(group, first);
-        try std.testing.expect(empty.header_digest == null and !empty.root_enrolled and !empty.reporter_matches);
+        try std.testing.expect(empty.header_digest == null and empty.root_enrolled and !empty.reporter_matches);
         try std.testing.expect((try store.readStore(a, group, 3, false)) == null);
         try store.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = 3, .node_id = 2, .reporter_incarnation = 4, .replica_root_incarnation = root.root_incarnation, .replica_root_public_key = root.public_key } });
         {
@@ -16774,7 +16790,7 @@ test "relational index publication native restart observation is read only and i
         observed = try store.observeStandaloneNativeReporter(group, request);
         try std.testing.expectEqual(revision.revision, observed.revision);
         try std.testing.expect(!observed.reporter_matches);
-        try std.testing.expect(!observed.root_enrolled and !observed.replication_pending);
+        try std.testing.expect(observed.root_enrolled and !observed.replication_pending);
         try std.testing.expectEqualDeep(state.active, observed.active);
         try std.testing.expectEqualDeep(state.upload.?.cursor, observed.pending.?);
         try std.testing.expectEqualDeep(state.garbage, observed.retired);
@@ -16782,11 +16798,11 @@ test "relational index publication native restart observation is read only and i
         try std.testing.expectEqualSlices(u8, &try request.message(), &observed.request_digest);
         var wrong = request;
         wrong.expected_reporter_incarnation = 6;
-        wrong = try wrong.sign(root);
+        wrong = try wrong.signHybrid(root, &pq);
         try std.testing.expectError(error.GenerationPublicationChanged, store.observeStandaloneNativeReporter(group, wrong));
         wrong = request;
         wrong.identity.metadata_incarnation = @splat('2');
-        wrong = try wrong.sign(root);
+        wrong = try wrong.signHybrid(root, &pq);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.observeStandaloneNativeReporter(group, wrong));
         for (0..7) |fault| {
             var invalid = state;
@@ -19925,8 +19941,21 @@ test "metadata raft apply store statement frontier caches only an exact pinned p
     try t.expectEqual(1, store.preparation_confirmation.hits);
     try t.expect(try store.statementPreparationMatches(group, check, .{}));
     try t.expectEqual(2, store.preparation_confirmation.hits);
-    try t.expect(try store.snapshotBuilder().installSnapshot(a, group, 1, before));
-    try t.expect(!try store.statementPreparationMatches(group, check, .{}));
+    // A surviving table cannot lose its durable preparation. Check the
+    // rejected rollback separately from the successful replacement below.
+    try t.expectError(error.InvalidMetadataSnapshot, store.snapshotBuilder().installSnapshot(a, group, 1, before));
+    try t.expect(try store.statementPreparationMatches(group, check, .{}));
+
+    // Reinstall the identical logical preparation in a new physical view.
+    // The first read must verify the new view. Only its successor may hit.
+    const prepared = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(prepared);
+    const hits = store.preparation_confirmation.hits;
+    try t.expect(try store.snapshotBuilder().installSnapshot(a, group, 1, prepared));
+    try t.expect(try store.statementPreparationMatches(group, check, .{}));
+    try t.expectEqual(hits, store.preparation_confirmation.hits);
+    try t.expect(try store.statementPreparationMatches(group, check, .{}));
+    try t.expectEqual(hits + 1, store.preparation_confirmation.hits);
 }
 
 test "statement hybrid scale authenticates 4096 placements across a cold checkpoint" {
@@ -27884,16 +27913,13 @@ pub const ApplyStore = struct {
     }
 
     fn checkStandaloneNativeOwnerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, request: standalone_native_owner.Registration) !?metadata.StoreRecord {
-        try request.validate();
-        const activation = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.store_root_enrollment_version);
-        if (activation.version < topology_protocol.store_root_enrollment_version) return error.TableTopologyProtocolUpgradeRequired;
+        const activation = try self.requireTopologyActivationTxn(txn, group_id, ProofPolicy.native_reporter.version());
         var buf: [256]u8 = undefined;
         const raw_binding = (try stagingGet(txn, try standalone_native_owner.key(&buf, group_id))) orelse return error.StoreRootEnrollmentChanged;
         const binding = standalone_native_owner.decode(raw_binding) catch return error.InvalidCatalogRecord;
         if (!binding.eql(request.binding()) or !std.mem.eql(u8, &activation.incarnation, &request.identity.metadata_incarnation))
             return error.StoreRootEnrollmentChanged;
-        const verifier = try self.nativeReporterVerifierTxn(txn, group_id, activation.version, request.identity);
-        if (ProofPolicy.native_reporter.active(activation.version) and verifier == null) return error.StoreRootEnrollmentChanged;
+        const verifier = (try self.nativeReporterVerifierTxn(txn, group_id, activation.version, request.identity)) orelse return error.StoreRootEnrollmentChanged;
         try request.verifyReporterAtActivation(activation.version, verifier);
         const current = try self.loadStoreHeaderTxn(txn, group_id, request.identity.store_id);
         errdefer if (current) |record| metadata_table_manager.freeStore(self.alloc, record);
@@ -27990,7 +28016,7 @@ pub const ApplyStore = struct {
     }
 
     fn requireNativeRestartHeader(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, record: NativeRestartRecord) !void {
-        _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_reporter_restart_version);
+        _ = try self.requireTopologyActivationTxn(txn, group_id, ProofPolicy.native_reporter.version());
         const current = try self.checkStandaloneNativeOwnerTxn(txn, group_id, record.request);
         defer if (current) |header| metadata_table_manager.freeStore(self.alloc, header);
         if ((current != null) != (record.frozen_header != null)) return error.GenerationPublicationChanged;
@@ -28039,7 +28065,7 @@ pub const ApplyStore = struct {
 
     fn applyNativeReporterRestartTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, command: standalone_native_owner.Restart) !void {
         try command.request.validate();
-        _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_reporter_restart_version);
+        _ = try self.requireTopologyActivationTxn(txn, group_id, ProofPolicy.native_reporter.version());
         if (!command.request.schema_reader.known()) return error.SchemaReaderUpgradeRequired;
         if (!try admitSchemaAndTopologyStoreTxn(txn, group_id, .{ .store_id = command.request.identity.store_id, .node_id = command.request.identity.node_id, .reporter_incarnation = command.request.reporter_incarnation, .schema_reader = command.request.schema_reader, .relational_topology_protocol_version = command.request.relational_topology_protocol_version })) return error.SchemaReaderUpgradeRequired;
         if ((command.expected == null) == (command.progress == null)) return error.InvalidStandaloneCatalog;
@@ -28188,17 +28214,6 @@ pub const ApplyStore = struct {
     }
 
     pub fn updateStandaloneCatalog(self: *ApplyStore, group_id: u64, expected_revision: u64, update: @import("raft_apply_contract.zig").StandaloneCatalogUpdate) !void {
-        return self.updateStandaloneCatalogInternal(group_id, expected_revision, update, .current);
-    }
-
-    /// Reconstruct a pre-activation registration or pending cursor for replay tests.
-    fn seedReleasedReporterForTest(self: *ApplyStore, group_id: u64, expected_revision: u64, update: @import("raft_apply_contract.zig").StandaloneCatalogUpdate) !void {
-        if (!builtin.is_test) @compileError("Released reporter fixtures are test only");
-        if (update.native_registration == null and update.native_restart == null) return error.InvalidStandaloneCatalog;
-        return self.updateStandaloneCatalogInternal(group_id, expected_revision, update, .released_reporter_fixture);
-    }
-
-    fn updateStandaloneCatalogInternal(self: *ApplyStore, group_id: u64, expected_revision: u64, update: @import("raft_apply_contract.zig").StandaloneCatalogUpdate, source: enum { current, released_reporter_fixture }) !void {
         const tables = update.tables;
         const ranges = update.ranges;
         const io = self.io_impl.io();
@@ -28249,12 +28264,9 @@ pub const ApplyStore = struct {
                 update.logical != null or update.auxiliary_json != null or update.import_catalog != null or
                 update.setting_command != null or update.policy_command != null or
                 (update.native_registration != null and update.native_restart != null)) return error.InvalidStandaloneCatalog;
-            // Only progress on an existing released cursor can use the old
-            // floor. Its request and cursor digest are checked in this txn.
-            const begin = if (update.native_restart) |command| command.expected != null else false;
-            if ((!builtin.is_test or source == .current) and (update.native_registration != null or begin)) {
-                _ = try self.requireTopologyActivationTxn(&txn, group_id, ProofPolicy.native_reporter.version());
-            }
+            // Enrollment, new admissions, and every progress quantum use the
+            // same catalog-selected floor, including exact lost-reply retries.
+            _ = try self.requireTopologyActivationTxn(&txn, group_id, ProofPolicy.native_reporter.version());
             if (update.native_root_enrollment) |bytes| {
                 if (update.native_registration != null or update.native_restart != null) return error.InvalidStandaloneCatalog;
                 try self.enrollStandaloneNativeRootTxn(&txn, group_id, bytes);
@@ -87153,7 +87165,10 @@ fn verifyColumnIdentityCheckpointTxn(alloc: std.mem.Allocator, txn: *docstore.Do
 /// silently drop report bytes. Validate its exact frozen scope before allowing
 /// an inactive predecessor to lack serving-reader capabilities.
 fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values: *const std.StringHashMapUnmanaged([]const u8), bytes: []const u8) !standalone_native_owner.Registration {
-    const record = try ApplyStore.decodeNativeRestart(alloc, bytes);
+    const record = ApplyStore.decodeNativeRestart(alloc, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMetadataSnapshot,
+    };
     const request = record.request;
     var buf: [256]u8 = undefined;
     const owner = try standalone_native_owner.decode(values.get(try standalone_native_owner.key(&buf, group_id)) orelse return error.InvalidMetadataSnapshot);
@@ -87161,7 +87176,8 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
     const activation_raw = values.get(try ApplyStore.topologyActivationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
     var activation = try record_reader.parseFromSlice(topology_protocol.Activation, alloc, activation_raw, .{});
     defer activation.deinit();
-    const verifier = if (ProofPolicy.native_reporter.active(activation.value.version)) blk: {
+    if (!ProofPolicy.native_reporter.active(activation.value.version)) return error.InvalidMetadataSnapshot;
+    const verifier = blk: {
         const Reader = struct {
             rows: *const std.StringHashMapUnmanaged([]const u8),
             pub fn get(self: @This(), key: []const u8) anyerror![]const u8 {
@@ -87173,7 +87189,7 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
         const confirmed = hybrid.lookupEnrollment(alloc, reader, group_id, request.identity) catch return error.InvalidMetadataSnapshot;
         if (confirmed.pq_key_id == null) return error.InvalidMetadataSnapshot;
         break :blk hybrid.lookupVerifier(reader, group_id, confirmed) catch return error.InvalidMetadataSnapshot;
-    } else null;
+    };
     request.verifyReporterAtActivation(activation.value.version, verifier) catch return error.InvalidMetadataSnapshot;
     const incarnation = try decodeMetadataIncarnationRecord(values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot);
     if (!std.mem.eql(u8, &incarnation.incarnation, &request.identity.metadata_incarnation)) return error.InvalidMetadataSnapshot;
@@ -87654,7 +87670,7 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             const request = try validateNativeRestartSnapshot(alloc, group_id, values, row.value);
             var restart_key_buf: [256]u8 = undefined;
             if (!std.mem.eql(u8, row.key, try standalone_native_owner.restartKey(&restart_key_buf, group_id, request.identity.store_id))) return error.InvalidMetadataSnapshot;
-            required_version = @max(required_version, if (request.reporter_mldsa87 != null) ProofPolicy.native_reporter.version() else topology_protocol.native_reporter_restart_version);
+            required_version = @max(required_version, ProofPolicy.native_reporter.version());
         } else if (std.mem.eql(u8, row.key, native_key)) {
             _ = try standalone_native_owner.decode(row.value);
             required_version = @max(required_version, topology_protocol.native_owner_binding_version);

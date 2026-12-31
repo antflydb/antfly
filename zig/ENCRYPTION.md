@@ -18116,6 +18116,15 @@ owner and incorrect key bytes with the successor's key ID. Run it with
 
 #### Retained copies during key rotation
 
+Include the Raft HTTP transfer directory in each physical inventory.
+Its default location is `snapshots/` under the data root. A voter WAL
+walk alone can miss that sibling directory. An in-progress `.v2.part`
+file or a retained `.v2` transfer blocks retirement, even when the voter
+checkpoint has already been verified. Finish the transfer or let its
+owner reclaim it, then collect fresh evidence. A custom locator outside
+the default directory needs a mounted inventory to check the transfer
+header. The offline inventory can recognize reserved names only.
+
 The two-volume directory drill preserves a stopped physical copy on an
 independent encrypted disk. With that disk offline, the live directory
 rewraps to the successor and swaps two rows across batches, including
@@ -20238,8 +20247,11 @@ stops enrollment. A cluster that supports key enrollment at 302 can stage
 the verifier and renew it after upgrading. QuePaxa still checks its own
 catalog command allowlist.
 
-Decoder 384 requires an ML-DSA-87 countersignature on fresh standalone
-native reporter registrations. Under the exclusive physical lease, startup
+#### Standalone reporter recovery
+
+Decoder 384 requires an ML-DSA-87 countersignature on standalone native
+reporter registrations, restart progress, snapshot install and retry.
+Under the exclusive physical lease, startup
 enrolls the Ed25519 and ML-DSA-87 verifier together before the first
 registration. An existing classical enrollment can gain its first pin.
 The enrollment transaction checks the previously admitted owner binding,
@@ -20252,12 +20264,18 @@ A subsequent hybrid approval can add its first pin.
 
 The owner obtains the pinned key ID through a catalog projection. Metadata
 rechecks the enrollment when admitting the registration. A missing pinned
-signing seed stops startup without generating a replacement. If a restart left an
-unfinished registration under an older activation, startup first
-replays that cursor under the previous policy with the physical lease.
-It then upgrades before preparing a fresh reporter. Schema preparation
-and group reports wait for catalog confirmation. Standalone API startup
-and standby cleanup preserve the catalog's retirement authority, which
+signing seed stops startup without generating a replacement.
+
+The v0.3.12 physical owner binding (`AFNOWN1`) and store header remain
+readable. That release did not write signed reporter restart cursors.
+If a development build stopped during a classical reporter restart,
+finish the pending work on that build before upgrading. Startup leaves
+an unverified cursor and its frozen header untouched. For a signed
+restart under decoder 384 or later, startup checks the original verifier
+and finishes the cursor under the physical lease before preparing the new
+reporter. Schema preparation and group reports wait for catalog
+confirmation. Standalone API startup and standby cleanup preserve the
+catalog's retirement authority, which
 delegates HA-only owners to the terminal ledger.
 
 The stripped Debug `antfly-native-reporter-recovery-test` suite passed
