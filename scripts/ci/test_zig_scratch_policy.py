@@ -3312,7 +3312,7 @@ class HybridProofPolicy(unittest.TestCase):
         check = function_flow(store, "validateStatementPreparationTxn")
         for required in (
             "tryintent.digest(",
-            "check.incarnation,intent.incarnation",
+            "if(check.incarnation)|incarnation|if(!std.meta.eql(incarnation,intent.incarnation))returnfalse;",
             "check.digest,digest",
             "record.name,check.name",
             "tryself.statementRouteAtFenceTxn(",
@@ -3343,6 +3343,7 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("read.snapshotCacheKey(buf)orelsereturnnull;", view)
         self.assertIn("txn.payload_session!=null", view)
         confirmation = function_flow(store, "statementPreparationMatches")
+        self.assertIn(".incarnation=check.incarnation", confirmation)
         self.assertLess(
             confirmation.index("tryself.validateStatementPreparationTxn("),
             confirmation.index("self.preparation_confirmation.remember("),
@@ -3357,6 +3358,15 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertLess(
             load.index("trysvc.ensureLinearizableReadWithContext("),
             load.index("trystore.statementPreparationMatches("),
+        )
+        remote = (root / "metadata/http_server.zig").read_text()
+        for first_read in (load, function_flow(remote, "readStatementPreparation")):
+            self.assertIn("store.getStatementPreparationForInstall(", first_read)
+            self.assertNotIn("store.getTable(", first_read)
+        pending = function_flow(store, "readPendingPreparation")
+        self.assertIn(
+            "self.validateStatementPreparationTxn(&txn,group,table,bytes,expected,budget)",
+            pending,
         )
         install = function_flow(local, "installPreparedStatement")
         self.assertIn("deferpreparation.release();", install)
@@ -10293,6 +10303,30 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             self.assertIn("tryvalidateSearch(self)", flow[planning:dispatch])
             self.assertIn("tryvalidateSearch(self)", flow[dispatch:])
             self.assertIn("self.ownerFailure(", flow[dispatch:])
+
+    def test_retained_graph_calls_borrow_the_current_cancellation(self):
+        api = ROOT / "antfly/src/api"
+        client = (api / "retained_read_client.zig").read_text()
+        dispatch = function_flow(client, "invokeGraphWithCancellation")
+        self.assertIn("self.callAllocWithCancellation(", dispatch)
+        self.assertIn("tryself.checkDelivery(self.deadline_ns,cancellation);", dispatch)
+        self.assertIn("permissionFailure(err)", dispatch)
+        owner = (api / "retained_read_owner.zig").read_text()
+        invoke = function_flow(owner, "invokeGraph")
+        self.assertIn(
+            "graph.read.invokeWithCancellation(alloc,body,.fromAtomic(&graph.cancelled))",
+            invoke,
+        )
+        self.assertIn("returnadmitPayload(alloc,&borrow,payload,null);", invoke)
+        graph = (api / "graph_statement_source.zig").read_text()
+        self.assertIn(
+            "read.invokeWithCancellation(a,request,self.statement.input.cancellation)",
+            function_flow(graph, "validate"),
+        )
+        self.assertIn(
+            "request,self.statement.input.cancellation)",
+            function_flow(graph, "callTyped"),
+        )
 
     def test_local_archive_transforms_checkpoint_and_recover_replacement(self):
         root = ROOT / "antfly-embedded/src"

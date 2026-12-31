@@ -90,12 +90,20 @@ class RetainedReceipts(unittest.TestCase):
             "scanned.archive.verifiedFor(", function_flow(files, "verifyAuthSeed")
         )
         staged = function_flow(files, "writeArchive")
-        for operation in ("sealWithCipher", "rekeyWithCipher", "rewrap"):
-            self.assertIn(f"trycodec.{operation}(", staged)
-            self.assertIn(".register(alloc)", function_flow(codec, operation))
+        for operation in (
+            "sealWithCipherControlled",
+            "rekeyWithCipherControlled",
+            "rewrapControlled",
+        ):
+            self.assertRegex(staged, rf"trycodec\.{operation}\([^;]*,cancellation\)")
+            transform = function_flow(codec, operation)
+            self.assertLess(
+                transform.rindex("trycancellation.check();"),
+                transform.index(".register(alloc)"),
+            )
         self.assertLess(
             staged.index("deferdestination_key.deinit()"),
-            staged.index("staged.publish("),
+            staged.index("trystaged.publishChecked(io,cancellation,null);"),
         )
         runtime = (SERVER / "metadata/runtime.zig").read_text()
         self.assertIn(
@@ -121,6 +129,59 @@ class RetainedReceipts(unittest.TestCase):
         self.assertIn(
             "opened.dependency().dupe(", function_flow(staging, "inspectInput")
         )
+
+    def test_portable_restore_borrows_one_budget_until_verified_publication(self):
+        root = ROOT / "antfly-embedded/src"
+        publish = function_flow(
+            (root / "cmd/lite.zig").read_text(), "publishRestoreFromSourceFileLocked"
+        )
+        encrypted = "importEncryptedPortableFileIntoUnpublishedEmptyWithCancellation"
+        for operation in (
+            "validateLiteRestoreArchive",
+            encrypted,
+            "finalizeRestoredLiteDbControlled",
+            "populateUnpublishedLiteDbFromPortableFileControlled",
+        ):
+            self.assertRegex(publish, rf"\.{operation}\([^;]*,budget\.token\(\),?\)")
+        # The captured receipt outlives the staged writer. A retry or deadline
+        # releases it without bypassing verification of the closed generation.
+        order = [
+            publish.index("deferif(dependency)"),
+            publish.index("trystore.captureGenerationKey("),
+            publish.index("dependency=key.registration"),
+            publish.rindex("tryverifyClosedRestore("),
+            publish.rindex("trycheckRestoreSourceUnchanged("),
+            publish.rindex("trybudget.check();"),
+            publish.rindex("tryrenameFilePath("),
+        ]
+        self.assertEqual(order, sorted(order))
+        db = (root / "storage/db/db.zig").read_text()
+        opening = function_flow(db, encrypted)
+        self.assertIn(".cancellation=cancellation", opening)
+        self.assertLess(
+            opening.index("defersource.deinit();"),
+            opening.index(",cancellation,&reader,context_producers)"),
+        )
+        self.assertIn("trysource.checkUnchanged();", opening)
+        files = (root / "common/backup_files.zig").read_text()
+        self.assertIn(
+            "options.expected,options.cancellation)",
+            function_flow(files, "openIndexed"),
+        )
+        codec = (root / "storage/encrypted_backup.zig").read_text()
+        indexed = codec.split("pub const IndexedFile = struct {", 1)[1]
+        lock = function_flow(indexed, "initLocked")
+        self.assertLess(
+            lock.index("errdeferfile.unlock(io);"),
+            lock.index(
+                "tryscan(alloc,io,file,provider,max_wire,max_plain,cancellation,"
+            ),
+        )
+        self.assertIn("result.import_cancellation=cancellation;", lock)
+        for method in ("readAt", "checkUnchanged"):
+            self.assertIn(
+                "tryself.import_cancellation.check();", function_flow(indexed, method)
+            )
 
     def test_seed_dependencies_require_the_verified_terminator_and_digest(self):
         topology = (STANDBY / "seed_topology.zig").read_text()
