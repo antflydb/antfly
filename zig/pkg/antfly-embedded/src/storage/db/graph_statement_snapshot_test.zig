@@ -117,6 +117,9 @@ test "retained graph statement cut binds protected membership to graph aliases a
     ranked.index_alias_fences = &.{ .{ .name = "text", .incarnation = 43 }, .{ .name = "g", .incarnation = 42 } };
     ranked.index_name = "text";
     ranked.return_mode = .member;
+    // All three documents match "topaz". Only the graph root can be
+    // exposed as a scored seed under this row grant.
+    ranked.authorization_filter_query_json = "{\"doc_id\":[\"root\"]}";
     ranked.full_text = .{ .match = .{ .field = "phase", .text = "topaz" } };
     var seed_page = blk: {
         var fence = (try database.tryRankedStatementReadFence()) orelse return error.TestUnexpectedResult;
