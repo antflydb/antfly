@@ -20,7 +20,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const max_workers: usize = 8;
+/// Kernel batches run at most this many jobs. Apple hosts size their pool
+/// from the performance cores (`cachedCpuCount`), which can exceed eight.
+pub const max_workers: usize = if (builtin.os.tag.isDarwin()) 16 else 8;
 pub const supports_sync_parallelism = !builtin.single_threaded and builtin.os.tag == .linux;
 /// The spinning kernel pool (`dispatchKernelJobs`) runs on Linux and on
 /// macOS: it needs only threads, atomics and futexes. Without it a macOS
@@ -91,7 +93,17 @@ pub inline fn cachedCpuCount() usize {
     };
     const cached = Once.value.load(.acquire);
     if (cached != 0) return cached;
-    const detected = @import("cpu_budget.zig").effective(std.Thread.getCpuCount() catch 1);
+    var detected = @import("cpu_budget.zig").effective(std.Thread.getCpuCount() catch 1);
+    // Hybrid Apple hosts: kernel jobs split work evenly, so the efficiency
+    // cores would finish last; size the pool from the performance cores,
+    // as llama.cpp does (ten threads on a 10P+4E M4 Max, where the pool
+    // used to stop at eight).
+    if (comptime builtin.os.tag.isDarwin() and builtin.link_libc) {
+        var performance: c_int = 0;
+        var len: usize = @sizeOf(c_int);
+        if (std.c.sysctlbyname("hw.perflevel0.physicalcpu", &performance, &len, null, 0) == 0 and performance > 0)
+            detected = @min(detected, @as(usize, @intCast(performance)));
+    }
     Once.value.store(@max(detected, 1), .release);
     return @max(detected, 1);
 }
