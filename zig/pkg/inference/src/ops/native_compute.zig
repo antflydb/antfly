@@ -3840,6 +3840,15 @@ fn shouldUseQ8_0ActivationQuant(rows: usize, out_dim: usize, row_blocks: usize) 
     return true;
 }
 
+/// Q4_0 projections quantize their activation rows to int8 blocks at every
+/// shape, as llama.cpp's q4_0 x q8_0 does. Below the shared 512-column floor
+/// (Gemma 4's 256-wide key, value and per-layer gate projections) the F32
+/// typed dot took a fifth of E2B prefill.
+fn shouldUseLegacyActivationQuant(known: gguf_tensor_types.KnownTensorType, rows: usize, out_dim: usize, row_blocks: usize) bool {
+    if (known == .Q4_0) return q8_0ActivationQuantEnabled() and rows > 0 and out_dim > 0 and row_blocks > 0;
+    return shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks);
+}
+
 fn shouldUseQ8_0GroupedActivationPair(rows: usize, out_dim: usize, row_blocks: usize) bool {
     if (!shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks)) return false;
     if (rows >= 77 and out_dim >= 512) return false;
@@ -13659,7 +13668,7 @@ fn linearNoBiasQuantizedWithWorkspace(
             const values_per_block: usize = 32;
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
             const row_blocks = in_dim / values_per_block;
-            if ((policy == .automatic and shouldUseQ8_0ActivationQuant(rows, out_dim, row_blocks))) {
+            if ((policy == .automatic and shouldUseLegacyActivationQuant(known, rows, out_dim, row_blocks))) {
                 // One row reads the GGUF Q4_0 blocks (18 bytes per 32 values)
                 // instead of the prepared int8 copy (40 bytes): the
                 // projection is bandwidth bound, and the values are the same.
