@@ -10671,15 +10671,14 @@ every vendor GEMM. Host and launch time is not part of the gap.
   1 diverged` every request). The CUDA tower still runs unframed by design.
 - Tried and dropped: RMS norms emitting a BF16 mirror for the projections
   (`rms_norm_f32_bf16`, as Memorilla's research path does). It saved two
-  conversions a layer but its mirror is allocated outside the plan arena, so
-  no CUDA forward kept a replay program ("a segment that did not relaunch").
-  Making those mirrors arena-placed belongs to the plan-memory owner.
+  conversions a layer, but its mirror is allocated outside the plan arena.
+  Dropping it did not bring replay back, though (below).
 
 **Timing** (glowworm GB10, ReleaseFast pruned dev CLI `gpt rerank`, one
 process per model and tree, exclusive priority lane, quiet GPU and idle
 gate, warm median of six after one, ms). Base = plan-2106 4a3892a861
-(default arm: planned with replay); head = this branch, planned (the plan
-with replay) and direct (`--eager`, the same forward without a plan,
+(default arm: planned with replay); head = this branch, planned (the plan;
+its forwards keep no replay program, see Not done) and direct (`--eager`, the same forward without a plan,
 non-plan). vLLM 0.35 offline, the same session, BF16 checkpoints,
 `TRITON_ATTN`, prefix caching off, warm median of six; for images a
 different image every request (one pixel changed) and the processor cache
@@ -10757,6 +10756,14 @@ rounds, warm median of four, ms): 1 image 467.4 / 465.8 against 466.1 /
 footprint 3.07 GB on both.
 
 **Not done.**
+- **Replay is lost on head**: with `ANTFLY_INFERENCE_PLAN_STATS=1` both models
+  report `plan replay: 0 programs, 0 replays, 0 misses, 1 refused (last: a
+  segment that did not relaunch)` on every request (base replays every warm
+  request). Scores are unchanged. Not bisected between the batched causal
+  tiles and the BF16 vendor projections (likely the vendor GEMM's activation
+  staging or plan under capture, the plan-memory owner's area). The head
+  timings above are therefore without replay; at short sets the planned arm
+  is level with direct.
 - Still behind vLLM by 1.2-2.3x. What remains at 8 x 128 on the 0.6B model
   (sync profile, 62 ms of kernels): the vendor GEMMs 24.5 (vLLM 17.5; we pad
   1,728 rows against its 1,549 packed tokens), F32 SiLU x up 7.4, norms 9,
