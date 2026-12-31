@@ -19,7 +19,7 @@ const options = @import("build_options");
 pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;
 pub const statement_test_faults = @hasDecl(options, "statement_test_faults") and options.statement_test_faults;
 pub const antfly_tables = @import("antfly_runtime_tables").native;
-pub const antfly_shared_functions = antfly_tables != null;
+pub const antfly_shared_functions = @import("runtime_functions.zig").enabled;
 pub const antfly_sources = @import("source_owner_control.zig");
 
 /// Inline compatibility owner; native builds select the separate control root.

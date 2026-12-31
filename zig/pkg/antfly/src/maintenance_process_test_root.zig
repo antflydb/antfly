@@ -19,10 +19,7 @@ pub const main = @import("testing/maintenance_process.zig").main;
 
 // The linked API kernel and this physical fixture share one activity counter.
 comptime {
-    switch (@import("builtin").os.tag) {
-        .linux, .macos => @import("runtime_functions.zig").provide(),
-        else => {},
-    }
+    @import("runtime_functions.zig").provide();
     @export(&@import("antfly_local_sources").storage_db_enrichment_enrichment_types.interactiveActivity, .{ .name = "antfly_storage_interactive_activity" });
 }
 

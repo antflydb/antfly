@@ -57,7 +57,7 @@ comptime {
     _ = @import("antfly_local_sources").capi_db;
     // Every non-inference server role links this archive. Keep the shared
     // leaf functions here so they reuse its standard library and panic code.
-    if (antfly_tables != null) @import("runtime_functions.zig").provide();
+    @import("runtime_functions.zig").provide();
 }
 
 const lite_runtime = @import("cmd/lite.zig");

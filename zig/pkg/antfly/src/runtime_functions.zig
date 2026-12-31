@@ -15,7 +15,13 @@
 
 //! Providers for the internal calls used by API, distributed and serverless
 //! archives. A standalone fixture linking the API archive supplies these too.
+
+/// Keep providers and consumers on the same policy. Linux benefits from
+/// shared immutable tables, but measured slower calls across archive boundaries.
+pub const enabled = @import("builtin").os.tag == .macos;
+
 pub fn provide() void {
+    if (!enabled) return;
     @import("antfly_local_sources").common_stable_sort.provideNativeSorts();
     @import("antfly_local_sources").sql_scalar.provideNativeLookup();
     @import("httpx").tls.provideNativePrefix();

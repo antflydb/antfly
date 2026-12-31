@@ -580,8 +580,12 @@ five-unit comparison of runtime-length ID sorts, bytewise string ordering,
 SQL builtin lookup and public ClientHello framing. The first consumer also
 provides the shared functions. A separate archive added another copy of Debug
 support code. Keep fixed-size integer sorts local so LLVM can specialize them.
-The native storage kernel provides the hidden symbols in server links. The
-maintenance fixture supplies them when linking the API archive independently.
+On macOS the native storage kernel provides the hidden symbols. Linux keeps
+these functions local. Two native x86-64 Linux runs measured 1.5–2.7% more
+Debug time and 3.3–4.0% more ReleaseFast time for the shared variant. Both
+platforms share immutable tables. The probe measures both function variants
+independently of production policy so future toolchains can be evaluated.
+The macOS maintenance fixture supplies the hidden functions when linking the API archive independently.
 Only units built together with the same Zig toolchain and target may use these
 interfaces. This includes the borrowed array of Zig string slices. SQL ordinals
 are internal to the linked build. The caller retains TLS keys and session state.
@@ -1153,8 +1157,11 @@ up to 256 bytes. Confirm with repeated native measurements before changing
 scheduler limits because compiler summaries round down and sampling misses spikes.
 
 The reader supports little-endian 64-bit Mach-O and ELF objects. It counts
-named code ranges, including Mach-O padding. Data-only units still contribute
-archive bytes. Repeated bytes include every occurrence matching another unit
+Mach-O `__text` and file-backed executable ELF sections, including padding.
+Format version 2 counts bytes without a symbol in `unattributed_text_bytes`.
+These bytes contribute to the size budget but have no function identity for
+duplicate analysis. Regenerate version 1 baselines before comparing. Data-only
+units still contribute archive bytes. Repeated bytes include every named range matching another unit
 before relocation. Different references can have the same bytes. Family names
 and categories are hints for profiling and cannot attribute inlined safety
 checks or predict linked savings.

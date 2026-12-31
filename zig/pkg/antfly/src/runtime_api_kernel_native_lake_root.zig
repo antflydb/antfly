@@ -19,7 +19,7 @@ const options = @import("build_options");
 pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;
 
 pub const antfly_tables = @import("antfly_runtime_tables").native;
-pub const antfly_shared_functions = antfly_tables != null;
+pub const antfly_shared_functions = @import("runtime_functions.zig").enabled;
 pub const antfly_sources = @import("source_owner_common.zig");
 
 /// Native API consumers never import physical lake build sources.
