@@ -2951,10 +2951,6 @@ pub const NativeGenerationPipeline = struct {
     prepared_lighton_decode: bool = false,
     single_frame_lighton_decode: bool = false,
     gpu_token_burst_lighton_decode: bool = false,
-    verify_greedy_pair: bool = false,
-    lighton_cuda_execution_id: u64 = 0,
-    lighton_graph_attempts: u64 = 0,
-    lighton_graph_declines: @import("../execution/runtime_observation.zig").CudaDecoderDeclines.Counts = @splat(0),
     gpu_token_burst_width: u8 = 2,
     packed_prefill_items: u8 = 1,
     /// Zero retains whole-prefix prefill; captured by the owning reader epoch.
@@ -9352,7 +9348,6 @@ pub const NativeGenerationPipeline = struct {
         self.releasePlainKv();
         if (self.planned_batch) |batch| batch.destroy();
         self.planned_batch = null;
-        decoder_step_executor.endDecodeEpoch(&self.cb, self.lighton_cuda_execution_id, self.lighton_graph_attempts, self.lighton_graph_declines);
         // ComputeBackend and tokenizer are borrowed — caller manages their lifetime.
     }
 
@@ -9634,10 +9629,8 @@ pub const NativeGenerationPipeline = struct {
             .prepared_lighton_decode = self.prepared_lighton_decode,
             .single_frame_lighton_decode = self.single_frame_lighton_decode,
             .gpu_token_burst_lighton_decode = self.gpu_token_burst_lighton_decode,
-            .verify_greedy_pair = self.verify_greedy_pair,
             .gpu_token_burst_width = self.gpu_token_burst_width,
             .gpu_greedy_stream_lighton_decode = self.gpu_greedy_stream_lighton_decode,
-            .lighton_cuda_execution_id = self.lighton_cuda_execution_id,
             .packed_prefill_items = self.packed_prefill_items,
             .packed_shared_frame = self.packed_shared_frame,
             .prepared_qwen_prefill_chunk_rows = self.prepared_qwen_prefill_chunk_rows,
@@ -9914,8 +9907,6 @@ pub const NativeGenerationPipeline = struct {
     };
 
     fn mergeStepExecutor(self: *NativeGenerationPipeline, executor: *const decoder_step_executor.Executor) void {
-        self.lighton_graph_attempts += executor.lighton_graph_attempts;
-        for (&self.lighton_graph_declines, executor.lighton_graph_declines) |*sum, count| sum.* += count;
         decoder_runtime_debug_stats.replay_last_logits_fallbacks += executor.replay_last_logits_fallbacks;
         self.executor_tail_steps += executor.tail_steps;
     }

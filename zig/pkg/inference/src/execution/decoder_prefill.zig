@@ -3314,7 +3314,6 @@ test "positioned request cancellation preserves actual Native prefix and state b
             const retained = try cb.toFloat32(prefix.?, a);
             defer a.free(retained);
             try std.testing.expectEqualSlices(f32, values, retained);
-            try std.testing.expectEqual(@as(u64, 0), request.executor.lighton_graph_attempts);
             try std.testing.expectEqual(@as(usize, 0), request.executor.tail_steps);
         }
     };
