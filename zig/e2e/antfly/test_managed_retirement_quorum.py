@@ -29,22 +29,7 @@ three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_LIBRARY"), reason="requires configured embedded library"
 )
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [
-        pytest.param(
-            dict(
-                backend="raft",
-                protect_primary=True,
-                protect_raft_transfer=True,
-                protect_raft_wal=True,
-            ),
-            id="raft",
-        ),
-        backups._quepaxa_backend(protect_quepaxa_replica=True),
-    ],
-    indirect=True,
-)
+@backups._protected_replication_backends()
 def test_operator_reclaim_rechecks_catalog_quorum(
     three_by_three_backup_cluster, tmp_path, monkeypatch, record_property
 ):

@@ -232,12 +232,8 @@ def test_controller_migration_survives_metadata_takeover(
         )
         target = backup.ThreeByThreeBackupCluster(
             binary,
-            backend=backend,
             root_parent=work,
-            protect_primary=True,
-            protect_raft_transfer=backend == "raft",
-            protect_raft_wal=backend == "raft",
-            protect_quepaxa_replica=backend == "quepaxa",
+            **backup.VoterAdapter(backend).protected_options(),
             repair_placements=backend == "quepaxa",
         )
         try:

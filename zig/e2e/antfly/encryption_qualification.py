@@ -181,6 +181,18 @@ class Workload:
 class VoterAdapter:
     backend: str
 
+    def protected_options(self):
+        """Open a fully protected voter without changing its replication mode."""
+        if self.backend not in ("raft", "quepaxa"):
+            raise ValueError("unsupported encrypted voter backend")
+        return {
+            "backend": self.backend,
+            "protect_primary": True,
+            "protect_raft_wal": self.backend == "raft",
+            "protect_raft_transfer": self.backend == "raft",
+            "protect_quepaxa_replica": self.backend == "quepaxa",
+        }
+
     def run(self, work, offline, monkeypatch, workload, evidence, *, controller):
         import test_backup_restore as backup
         from voter_qualification import Migration

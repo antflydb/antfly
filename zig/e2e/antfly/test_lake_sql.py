@@ -7454,6 +7454,7 @@ def _check_lake_cache_keys(binary, caches, source, cache_kms):
 
 
 def _protected_lake_cluster(binary, backend, config, cache_configs):
+    from encryption_qualification import VoterAdapter
     from test_backup_restore import ThreeByThreeBackupCluster, wait_until
 
     class LakeCluster(ThreeByThreeBackupCluster):
@@ -7502,12 +7503,8 @@ def _protected_lake_cluster(binary, backend, config, cache_configs):
 
     return LakeCluster(
         binary,
-        backend=backend,
         data_health=bool(cache_configs),
-        protect_primary=True,
-        protect_raft_transfer=backend == "raft",
-        protect_raft_wal=backend == "raft",
-        protect_quepaxa_replica=backend == "quepaxa",
+        **VoterAdapter(backend).protected_options(),
     )
 
 

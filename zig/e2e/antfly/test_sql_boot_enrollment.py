@@ -42,7 +42,7 @@ from conftest import (
 )
 from helpers import ddl_publication_pending, ddl_topology_pending, wait_until
 from store_root_fixture import registered_local_incarnation
-from test_backup_restore import _quepaxa_backend
+from test_backup_restore import _protected_voter, _quepaxa_backend
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
 three_by_three_backup_cluster = _cluster_fixture
@@ -1270,23 +1270,18 @@ def test_raft_sql_boot_resumes_private_fk_with_replicated_parent(
             id="raft",
         ),
         _quepaxa_backend(auth_enabled=True, snapshot_enrollment_nodes=()),
-        pytest.param(
-            {
-                "backend": "raft",
-                "auth_enabled": True,
-                "owner_volume": True,
-                "snapshot_enrollment_nodes": (),
-                "protect_raft_wal": True,
-                "protect_primary": True,
-                "protect_raft_transfer": True,
-            },
-            id="protected-raft",
+        _protected_voter(
+            "raft",
+            test_id="protected-raft",
+            auth_enabled=True,
+            owner_volume=True,
+            snapshot_enrollment_nodes=(),
         ),
-        _quepaxa_backend(
+        _protected_voter(
+            "quepaxa",
             test_id="protected-quepaxa",
             auth_enabled=True,
             owner_volume=True,
-            protect_quepaxa_replica=True,
             snapshot_enrollment_nodes=(),
         ),
     ],
@@ -1513,20 +1508,8 @@ def test_sql_boot_pin_survives_metadata_failover_and_owner_restart(
 _encrypted_fk_clusters = pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        _quepaxa_backend(
-            auth_enabled=True, owner_volume=True, protect_quepaxa_replica=True
-        ),
-        pytest.param(
-            dict(
-                backend="raft",
-                auth_enabled=True,
-                owner_volume=True,
-                protect_raft_wal=True,
-                protect_primary=True,
-                protect_raft_transfer=True,
-            ),
-            id="raft",
-        ),
+        _protected_voter("quepaxa", auth_enabled=True, owner_volume=True),
+        _protected_voter("raft", auth_enabled=True, owner_volume=True),
     ],
     indirect=True,
 )
@@ -2454,23 +2437,12 @@ def _rewrap_replacement_primaries(cluster, node, groups):
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
-        pytest.param(
-            {
-                "backend": "raft",
-                "auth_enabled": True,
-                "data_voters": 4,
-                "protect_raft_wal": True,
-                "owner_volume": True,
-                "protect_primary": True,
-                "protect_raft_transfer": True,
-            },
-            id="raft",
-        ),
-        _quepaxa_backend(
+        _protected_voter("raft", auth_enabled=True, data_voters=4, owner_volume=True),
+        _protected_voter(
+            "quepaxa",
             auth_enabled=True,
             data_voters=4,
             owner_volume=True,
-            protect_quepaxa_replica=True,
             repair_placements=True,
         ),
     ],

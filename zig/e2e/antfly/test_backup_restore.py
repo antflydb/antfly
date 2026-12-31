@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -72,6 +73,7 @@ from conftest import (
 from e2e_scheduler import e2e_resource
 from encryption_qualification import (
     VOTER_TEXT_INDEX,
+    VoterAdapter,
     indexed_body_schema as _indexed_body_schema,
 )
 from store_root_fixture import (
@@ -6696,6 +6698,27 @@ def _quepaxa_backend(*values, test_id="quepaxa", marks=(), **options):
     )
 
 
+def _protected_voter(backend, *, owner_volume=False, test_id=None, **options):
+    """Validate the real voter arguments at collection, before mounting disks."""
+    settings = VoterAdapter(backend).protected_options()
+    if options.get("data_backend", backend) != backend:
+        raise ValueError("a protected voter must retain its backend")
+    inspect.signature(ThreeByThreeBackupCluster).bind("antfly", **settings, **options)
+    if owner_volume:
+        options["owner_volume"] = True
+    if backend == "quepaxa":
+        return _quepaxa_backend(test_id=test_id or backend, **settings, **options)
+    return pytest.param({**settings, **options}, id=test_id or backend)
+
+
+def _protected_replication_backends(**options):
+    return pytest.mark.parametrize(
+        "three_by_three_backup_cluster",
+        [_protected_voter(mode, **options) for mode in ("raft", "quepaxa")],
+        indirect=True,
+    )
+
+
 def _replication_backends(**options):
     return pytest.mark.parametrize(
         "three_by_three_backup_cluster",
@@ -8228,12 +8251,8 @@ def test_encrypted_vector_indexes_cold_restart(
             monkeypatch.setenv("OPENAI_API_KEY", "local-embedding-fixture")
         cluster = ThreeByThreeBackupCluster(
             binary,
-            backend=backend,
             root_parent=work,
-            protect_primary=True,
-            protect_raft_transfer=backend == "raft",
-            protect_raft_wal=backend == "raft",
-            protect_quepaxa_replica=backend == "quepaxa",
+            **VoterAdapter(backend).protected_options(),
         )
         try:
             with secondary_index_recovery(cluster, work), requests.Session() as session:
@@ -11058,13 +11077,9 @@ def _run_vector_replacement(
         monkeypatch.setenv("TMPDIR", str(work))
         cluster = ThreeByThreeBackupCluster(
             binary,
-            backend=backend,
             data_volumes=tuple(volumes),
             root_parent=work,
-            protect_primary=True,
-            protect_quepaxa_replica=backend == "quepaxa",
-            protect_raft_transfer=backend == "raft",
-            protect_raft_wal=backend == "raft",
+            **VoterAdapter(backend).protected_options(),
             data_voters=len(volumes),
             repair_placements=True,
             repair_failed_stores=outage,

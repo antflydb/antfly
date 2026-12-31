@@ -32,6 +32,36 @@ from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_protected_voter_fixture_binds_the_complete_backend_policy(backend):
+    import test_backup_restore as backup
+
+    options = backup._protected_voter(
+        backend, auth_enabled=True, owner_volume=True
+    ).values[0]
+    assert options == {
+        "backend": backend,
+        "protect_primary": True,
+        "protect_raft_transfer": backend == "raft",
+        "protect_raft_wal": backend == "raft",
+        "protect_quepaxa_replica": backend == "quepaxa",
+        "auth_enabled": True,
+        "owner_volume": True,
+    }
+    with pytest.raises(TypeError, match="enroll_store_roots"):
+        backup._protected_voter(backend, enroll_store_roots=True)
+    with pytest.raises(TypeError, match="protect_primary"):
+        backup._protected_voter(backend, protect_primary=False)
+    other = "quepaxa" if backend == "raft" else "raft"
+    with pytest.raises(ValueError, match="retain its backend"):
+        backup._protected_voter(backend, data_backend=other)
+
+
+def test_protected_voter_fixture_cannot_substitute_for_standby():
+    with pytest.raises(ValueError, match="voter backend"):
+        migration.VoterAdapter("hot_standby").protected_options()
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_post_rejoin_primary_inventory_keeps_identity_and_refreshes_controls(
     tmp_path, monkeypatch, backend
 ):
