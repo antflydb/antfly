@@ -237,7 +237,11 @@ var plan_cache: ?plan_mod.Cache = null;
 fn planCache() *plan_mod.Cache {
     platform.sync.lockYielding(&plan_cache_lock);
     defer plan_cache_lock.unlock();
-    if (plan_cache == null) plan_cache = plan_mod.Cache.init(std.heap.page_allocator, plan_mod.Cache.Limits.fromEnv());
+    // A general-purpose heap: a plan allocates a handle and a node record
+    // per entry, and the page allocator made each one a system call (about
+    // 1.3 ms of a 16-word native request).
+    const allocator = if (@import("builtin").single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+    if (plan_cache == null) plan_cache = plan_mod.Cache.init(allocator, plan_mod.Cache.Limits.fromEnv());
     return &plan_cache.?;
 }
 
