@@ -548,6 +548,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
             "SQL set operations preserve multiplicities",
             "SQL weighted relational operators",
             "SQL managed hash join",
+            "SQL managed ordered aggregates",
             "SQL managed residual joins",
             "SQL managed nested build",
             "SQL managed join bounds",

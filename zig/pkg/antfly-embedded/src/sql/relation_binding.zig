@@ -3370,15 +3370,15 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             if (grouped_prunable) {
                 const outputs = try builder.alloc.alloc(bool, node.columns.len);
                 for (outputs, node.columns) |*output, column| output.* = needed.contains(column.internal);
-                @constCast(node).operation.query.output_needed = outputs;
                 const original = query.binding.aggregate.?;
                 const active = if (std.mem.allEqual(bool, outputs, true)) original else active: {
                     const projected = try builder.alloc.create(@import("aggregate_binding.zig").Bound);
-                    projected.* = try @import("aggregate_binding.zig").project(builder.alloc, original, outputs);
+                    projected.* = try @import("aggregate_binding.zig").projectDemand(builder.alloc, original, outputs);
                     @constCast(node).operation.query.binding.aggregate = projected;
                     @constCast(node).operation.query.binding.scalars = projected.input;
                     break :active projected;
                 };
+                @constCast(node).operation.query.output_needed = outputs;
                 for (active.input.required) |ordinal| try needed.put(builder.alloc, active.input.columns[ordinal].name, {});
                 const Constants = struct {
                     fn mark(alloc: Allocator, map: *std.StringHashMapUnmanaged(void), program: *const scalar.Program, offset: usize, names: []const []const u8) !void {
@@ -3396,6 +3396,11 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
                 for (active.outputs) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 for (active.orders) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 if (active.having) |*program| try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
+                // WITHIN GROUP evaluates a percentile's fraction against the
+                // grouped frame. Its row input and output slot contain no
+                // reference to the fraction's captured outer columns.
+                for (active.ordered) |plan| if (plan.direct) |*program|
+                    try Constants.mark(builder.alloc, needed, program, constant_offset, query.statement.invocation_constants);
                 // The active typed inputs already include grouping, HAVING,
                 // ordering and live reducer dependencies. Visiting the old
                 // projection AST would resurrect discarded argument programs.

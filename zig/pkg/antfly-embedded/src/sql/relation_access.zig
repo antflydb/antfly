@@ -1044,6 +1044,7 @@ test "SQL relation access authorizes each alias before projecting live managed f
         sql: []const u8,
         grants: []const u64,
         pruned: bool = false,
+        first_scan_fields: ?[]const []const u8 = null,
         last_scan_fields: ?[]const []const u8 = null,
         set_reads_notes: ?bool = null,
         distinct_path: ?[]const u8 = null,
@@ -1118,6 +1119,20 @@ test "SQL relation access authorizes each alias before projecting live managed f
         // requirement once. Dropping the grant still rejects the whole plan.
         .{ .sql = "WITH cached AS MATERIALIZED (SELECT octet_length(notes) AS n FROM reports WHERE visits=3) SELECT sum(n),count(*) FROM (SELECT n FROM cached UNION ALL SELECT n FROM cached) d", .grants = &.{1} },
         .{ .sql = "SELECT r.visits,(SELECT max(balance) FROM reports) FROM reports r", .grants = &.{ 0, 2 } },
+        // A lateral percentile's fraction can be the only live use of the
+        // protected outer field. Removing the reducer removes decryption
+        // demand, but does not waive the grant for its lexical reference.
+        .{
+            .sql = "SELECT r.visits,(SELECT percentile_disc(CASE WHEN r.notes IS NULL THEN 0.0 ELSE 1.0 END) WITHIN GROUP (ORDER BY s.visits) FROM reports s) FROM reports r",
+            .grants = &.{ 1, 0 },
+            .first_scan_fields = &.{ "visits", "notes" },
+            .last_scan_fields = &.{"visits"},
+        },
+        .{
+            .sql = "SELECT r.visits FROM reports r JOIN LATERAL (SELECT count(*) AS n,percentile_disc(CASE WHEN r.notes IS NULL THEN 0.0 ELSE 1.0 END) WITHIN GROUP (ORDER BY s.visits) AS discarded FROM reports s) q ON r.visits=q.n",
+            .grants = &.{ 1, 0 },
+            .pruned = true,
+        },
         .{ .sql = "SELECT EXISTS(SELECT 1 FROM reports WHERE balance>0) FROM reports r", .grants = &.{ 0, 2 } },
         .{ .sql = "SELECT q.* FROM (SELECT a.visits,EXISTS(SELECT 1 FROM reports b WHERE b.visits=a.balance) AS present FROM reports a) q", .grants = &.{ 2, 0 }, .public_star = true },
         .{ .sql = "SELECT q.* FROM (SELECT a.visits,coalesce(b.visits,0) AS matched FROM reports a LEFT JOIN reports b ON a.balance=b.visits) q", .grants = &.{ 2, 0 }, .public_star = true },
@@ -1176,6 +1191,7 @@ test "SQL relation access authorizes each alias before projecting live managed f
             try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
             try std.testing.expectEqualDeep(@as([]const []const u8, &.{"visits"}), scan.request.fields);
         }
+        if (case.first_scan_fields) |expected| try std.testing.expectEqualDeep(expected, bound.relation.?.scans[0].request.fields);
         if (case.last_scan_fields) |expected| {
             const scans = bound.relation.?.scans;
             try std.testing.expectEqualDeep(expected, scans[scans.len - 1].request.fields);

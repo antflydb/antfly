@@ -1560,6 +1560,22 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
                 [],
             ),
         ]
+        percentile = (
+            "SELECT a._id,(SELECT percentile_disc(CASE WHEN {} THEN 0.0 ELSE 1.0 END) "
+            "WITHIN GROUP (ORDER BY b._id) FROM reports b) AS picked FROM reports a ORDER BY 1"
+        )
+        public_percentile = percentile.format("a.visits=2")
+        public_expected = [["a", "a"], ["b", "d"], ["c", "a"], ["d", "d"]]
+        assert table.select(read, public_percentile, decrypt=True)["rows"] == public_expected
+        cases.extend(
+            [
+                (percentile.format("a.notes IS NULL"), [[key, "d"] for key in "abcd"]),
+                (
+                    percentile.format("octet_length(a.notes)=2"),
+                    [["a", "a"], ["b", "a"], ["c", "d"], ["d", "a"]],
+                ),
+            ]
+        )
         cases.extend(_protected_projection_cases(rows))
         for sql, expected in cases:
             assert table.select(read, sql, decrypt=True)["rows"] == expected, sql
@@ -1568,6 +1584,7 @@ def test_protected_sql_projection_order_and_grants(require_native, tmp_path):
         db.set_protected_table_revisions(8, 4)
         public = _proof(secret, policy, [reader], "read", relational=True, auth_revision=8)
         assert table.select(public, "SELECT count(*) FROM reports")["rows"] == [["4"]]
+        assert table.select(public, public_percentile)["rows"] == public_expected
         for sql, _ in cases:
             with pytest.raises(af.errors.InvalidArgumentError):
                 table.select(read, sql, decrypt=True)

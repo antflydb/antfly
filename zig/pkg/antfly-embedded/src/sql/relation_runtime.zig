@@ -184,12 +184,24 @@ const Replay = @import("replay_rows.zig").Replay;
 
 const costs = @import("cost_model.zig");
 
+/// A materialized CTE replays its producer's positional layout. Its aliases
+/// share the union of their demand, including sorting inputs, while discarded
+/// expressions occupy NULL slots and consume no private payload bytes.
+fn retainedDemand(node: *const binding.Node) ?[]const bool {
+    const owner = if (node.operation == .materialized_ref) node.operation.materialized_ref else node;
+    return switch (owner.operation) {
+        .scan => |scan| scan.demanded,
+        .query => |query| query.output_needed,
+        else => null,
+    };
+}
+
 /// Compute demand per alias. Opening fewer columns never narrows the
 /// authorization revision or makes a derived dynamic filter public.
 pub fn scanProtection(node: *const binding.Node, scans: []const catalog.StatementScan) costs.Protection {
     const scan = node.operation.scan;
     var physical = costs.Protection.fromTable(scans[scan.index].table);
-    const demanded = scan.demanded orelse return physical;
+    const demanded = retainedDemand(node) orelse return physical;
     physical.private_cells = 0;
     for (node.columns, demanded) |column, required| {
         if (required and column.private_sources != 0) physical.private_cells += 1;
@@ -1542,12 +1554,9 @@ fn Engine(comptime Context: type) type {
         fn rowWidth(self: *Self, node: *const binding.Node, protection: costs.Protection) u64 {
             var width: u64 = 0;
             var private_bytes: u64 = 0;
+            const demand = retainedDemand(node);
             for (node.columns, 0..) |column, i| {
-                if (node.operation == .scan) {
-                    if (node.operation.scan.demanded) |required| if (!required[i]) continue;
-                } else if (node.operation == .query) {
-                    if (node.operation.query.output_needed) |required| if (!required[i]) continue;
-                }
+                if (demand) |required| if (!required[i]) continue;
                 const statistics = self.columnStatistics(node, i);
                 const bytes: u64 = if (statistics != null and statistics.?.average_bytes != null) statistics.?.average_bytes.? else switch (column.type) {
                     .boolean => @as(u64, 1),
@@ -1569,10 +1578,9 @@ fn Engine(comptime Context: type) type {
                 // A computed value retains private bytes but carries no
                 // additional authenticated frame after the physical scan.
                 var private_cells: u64 = 0;
+                const demand = retainedDemand(node);
                 for (node.columns, 0..) |column, i| {
-                    if (node.operation == .query) {
-                        if (node.operation.query.output_needed) |required| if (!required[i]) continue;
-                    }
+                    if (demand) |required| if (!required[i]) continue;
                     if (column.private_sources != 0) private_cells += 1;
                 }
                 return .{ .managed = private_cells != 0 or node.private_rows != 0, .private_cells = private_cells };
@@ -5171,6 +5179,70 @@ const MixedJoinFixture = struct {
         return .{ .ptr = self, .vtable = &.{ .resolve = resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = check, .open_statement = capture } };
     }
 };
+
+test "SQL managed hash join costs live grouped ordering slots through shared CTE replay" {
+    const a = std.testing.allocator;
+    const groups = "SELECT x.v, count(x.k) AS hits, max(length(x.k)) AS unused FROM reports x GROUP BY x.v ORDER BY ";
+    const mixed = " g JOIN codes y ON g.v=y.v";
+    const Case = struct { sql: []const u8, retained: bool, shared: bool = false };
+    for ([_]Case{
+        // A projected-away sort value is still retained by the grouped
+        // producer. A lexical reference alone never resurrects the input.
+        .{ .sql = "SELECT g.v FROM (" ++ groups ++ "hits DESC)" ++ mixed, .retained = true },
+        .{ .sql = "SELECT g.v FROM (" ++ groups ++ "1)" ++ mixed, .retained = false },
+        .{ .sql = "WITH t AS MATERIALIZED (" ++ groups ++ "2) SELECT g.v FROM t" ++ mixed, .retained = true },
+        .{ .sql = "WITH t AS MATERIALIZED (" ++ groups ++ "1) SELECT g.v FROM t" ++ mixed, .retained = false },
+        // Both aliases replay the producer's union of demand, even when
+        // only the second consumer needs the private count.
+        .{ .sql = "WITH t AS MATERIALIZED (" ++ groups ++ "1) SELECT y.hits FROM t g JOIN t y ON g.v=y.v", .retained = true, .shared = true },
+    }) |case| {
+        errdefer std.debug.print("grouped private demand case {s}\n", .{case.sql});
+        var fixture: MixedJoinFixture = .{};
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const bound = try describe.bind(arena.allocator(), fixture.backend(), &compiled, &.{});
+        const owner = try Source(@import("runtime.zig").Context).create(.{ .alloc = a, .arena = arena.allocator(), .backend = fixture.backend(), .binding = bound, .parameters = &.{}, .limits = .{} });
+        defer owner.close();
+        const relation = bound.relation.?;
+        const join = relation.root.operation.join;
+        const producer = if (join.left.operation == .materialized_ref) join.left.operation.materialized_ref else join.left;
+        const query = producer.operation.query;
+        try std.testing.expectEqualSlices(bool, &.{ true, case.retained, false }, query.output_needed.?);
+        try std.testing.expectEqual(case.retained, scanCarriesPrivateValues(query.source, relation.scans));
+        const estimate = owner.engine.buildInput(join.left);
+        try std.testing.expectEqual(@as(u64, @intFromBool(case.retained)), estimate.input.protection.private_cells);
+        try std.testing.expectEqual(0, estimate.input.protection.framing());
+        try std.testing.expectEqual(owner.engine.buildInput(producer).width, estimate.width);
+        if (case.shared) {
+            try std.testing.expect(join.right.operation.materialized_ref == producer);
+            try std.testing.expectEqual(estimate.width, owner.engine.buildInput(join.right).width);
+        }
+    }
+}
+
+test "SQL managed ordered aggregates retain protected lateral fractions across pages" {
+    const a = std.testing.allocator;
+    const sql =
+        \\SELECT x.v, (SELECT percentile_disc(CASE WHEN x.k IS NULL THEN 0.0 ELSE 1.0 END)
+        \\             WITHIN GROUP (ORDER BY y.v) FROM codes y) AS picked
+        \\FROM reports x ORDER BY x.v
+    ;
+    var compiled = try @import("compiler.zig").compile(a, sql, .{});
+    defer compiled.deinit();
+    for ([_]u32{ 1, 4 }) |page| {
+        var fixture: MixedJoinFixture = .{};
+        var result = try @import("runtime.zig").execute(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = page });
+        defer result.deinit();
+        const expected = [_][]const u8{ "3", "3", "0", "3" };
+        try std.testing.expectEqual(expected.len, result.output.rows.len);
+        for (result.output.rows, expected) |row, picked| {
+            try std.testing.expectEqual(2, row.len);
+            try std.testing.expectEqualStrings(picked, row[1].string);
+        }
+    }
+}
 
 test "SQL managed hash join skips decryption on public misses without exporting build keys" {
     const a = std.testing.allocator;
