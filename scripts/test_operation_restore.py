@@ -397,6 +397,36 @@ def harness(tmp_path, monkeypatch):
     return h
 
 
+def test_restore_request_bounds_escaped_metadata_before_encoding(harness, monkeypatch):
+    h = harness
+    h.ctx.memory_bytes = 4 << 20
+    options_path = Path(h.spec["options"])
+    options = json.loads(options_path.read_bytes())
+    # This compact UTF-8 input fits the metadata limit, but its ASCII JSON
+    # representation exceeds the worker's entire input budget.
+    options["description"] = "\U00010000" * 50_000
+    raw = json.dumps(options, ensure_ascii=False).encode()
+    assert len(raw) <= h.ctx.memory_bytes // 16
+    assert len(json.dumps(options)) > h.ctx.memory_bytes // 8
+    options_path.write_bytes(raw)
+    encode = json.JSONEncoder.iterencode
+
+    def guarded(encoder, value, *args, **kwargs):
+        if (
+            isinstance(value, list)
+            and value
+            and isinstance(value[0], dict)
+            and value[0].get("description") == options["description"]
+        ):
+            pytest.fail("encoding oversized restore request")
+        return encode(encoder, value, *args, **kwargs)
+
+    monkeypatch.setattr(json.JSONEncoder, "iterencode", guarded)
+    with pytest.raises(ValueError, match="restore request exceeds memory budget"):
+        h.run("validate")
+    assert not h.attempts
+
+
 def test_managed_archive_reader_stops_during_preflight(harness, monkeypatch):
     from recovery import native
 
@@ -433,8 +463,9 @@ def test_managed_archive_reader_stops_during_preflight(harness, monkeypatch):
 
 
 @pytest.mark.parametrize("boundary", ["open", "configure", "inventory"])
+@pytest.mark.parametrize("stage", ["cold", "import", "reopen"])
 def test_withdrawn_cold_read_closes_before_next_sdk_call(
-    harness, monkeypatch, boundary
+    harness, monkeypatch, boundary, stage
 ):
     from contextlib import contextmanager
     from unittest.mock import Mock
@@ -468,17 +499,94 @@ def test_withdrawn_cold_read_closes_before_next_sdk_call(
         restore, "_catalog_names", lambda *a: calls.append("inventory") or {"docs"}
     )
     monkeypatch.setattr(worker, "verify_restored_tables", Mock(return_value={}))
+    db.list_tables.side_effect = lambda: (
+        calls.append("inventory") or ([] if calls.count("open") == 1 else ["docs"])
+    )
+    db.import_encrypted_file.side_effect = lambda *a, **kw: calls.append("import")
+
+    def withdrawn():
+        return calls.count(boundary) == (2 if stage == "reopen" else 1)
+
     with (
         pytest.raises(InterruptedError, match="withdrawn"),
         operation_control.admitted(
             harness.ctx.deadline,
             dict(max_rows=8, max_bytes=1 << 20, memory_bytes=4 << 20, concurrency=1),
-            cancelled=lambda: boundary in calls,
+            cancelled=withdrawn,
         ),
     ):
-        restore._cold_read(harness.adapter.target, harness.spec["operator_secret"])
+        if stage == "cold":
+            restore._cold_read(harness.adapter.target, harness.spec["operator_secret"])
+        else:
+            spec = harness.spec
+            worker.managed_restore(
+                spec["archive"],
+                spec["archive_keyring"],
+                harness.adapter.parent,
+                spec["operator_secret"],
+                spec["archive_sha256"],
+            )
+    assert calls.count("import") == int(stage == "reopen")
     assert calls[-2:] == [boundary, "close"]
     worker.verify_restored_tables.assert_not_called()
+
+
+@pytest.mark.parametrize("columns", [False, True])
+@pytest.mark.parametrize("stop", range(1, 8))
+def test_withdrawal_stops_same_row_grant_probes(harness, monkeypatch, columns, stop):
+    import managed_restore_worker as worker
+
+    class Denied(Exception):
+        message = "Forbidden"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded.errors",
+        SimpleNamespace(InvalidArgumentError=Denied),
+    )
+    (probe,) = harness.adapter._authority(harness.ctx).config["probes"]
+    public = Path(probe["public_proof_file"]).read_bytes()
+    visible = {"body": "public"}
+    recovered = visible if columns else {"body": "decrypted"}
+    private = {"value": b"private"} if columns else None
+    probe.update(public_sha256=digest(visible), decrypted_json_sha256=digest(recovered))
+    if columns:
+        probe["private_columns_sha256"] = {
+            "value": hashlib.sha256(b"private").hexdigest()
+        }
+    calls = []
+
+    def read(proof, key, *, decrypt=False):
+        assert key == probe["key"]
+        calls.append((proof == public, decrypt))
+        if decrypt and proof == public:
+            raise Denied
+        return (recovered, private) if decrypt else (visible, None)
+
+    table = SimpleNamespace(get_columns=read) if columns else SimpleNamespace(get=read)
+    db = SimpleNamespace(protected_table=lambda _: table)
+    # The public denial needs another public control. The private read is
+    # followed by two projections on the same handle to check its cache.
+    expected = [
+        (True, False),
+        (True, True),
+        (True, False),
+        (False, False),
+        (False, True),
+        (False, False),
+        (True, False),
+    ]
+    with (
+        pytest.raises(InterruptedError, match="withdrawn"),
+        operation_control.admitted(
+            harness.ctx.deadline,
+            dict(max_rows=1, max_bytes=1 << 20, memory_bytes=4 << 20, concurrency=1),
+            cancelled=lambda: len(calls) >= stop,
+        ),
+    ):
+        worker.check_managed_recovery_rows(db, [probe])
+        pytest.fail("accepted a withdrawn grant read")
+    assert calls == expected[:stop]
 
 
 def test_worker_inherits_exact_deadline_and_rejects_unbounded_input(
@@ -742,6 +850,59 @@ def test_restore_only_adopts_its_own_rename(harness, monkeypatch, dispatched):
                 advance()
             assert "conflicting restore destination" in str(failed.value.__cause__)
     assert (h.adapter.target / "wal").read_bytes() == b"active"
+
+
+@pytest.mark.parametrize("phase", ["prepare", "execute", "publish"])
+def test_restore_expires_before_filesystem_dispatch(harness, monkeypatch, phase):
+    h = harness
+    before = {
+        "prepare": "validate",
+        "execute": "validate prepare",
+        "publish": "validate prepare execute verify",
+    }
+    checkpoint = h.run(before[phase]).data
+    baseline = set(h.adapter.parent.rglob("*"))
+
+    with monkeypatch.context() as patch:
+        if phase == "prepare":
+            identity = restore._identity
+
+            def expire_parent(path, *, private=False):
+                result = identity(path, private=private)
+                if path == h.adapter.parent:
+                    h.ctx.deadline = 0
+                return result
+
+            patch.setattr(restore, "_identity", expire_parent)
+        elif phase == "execute":
+            stage = h.adapter._stage
+
+            def expire_stage(ctx, progress):
+                result = stage(ctx, progress)
+                ctx.deadline = 0
+                return result
+
+            patch.setattr(h.adapter, "_stage", expire_stage)
+        else:
+            absent = h.adapter._absent
+
+            def expire_after_intent():
+                absent()
+                if h.ctx.dispatch_member:
+                    h.ctx.deadline = 0
+
+            patch.setattr(h.adapter, "_absent", expire_after_intent)
+        with pytest.raises(TimeoutError, match="restore deadline expired"):
+            h.run(phase, checkpoint)
+    assert not h.adapter.target.exists()
+    if phase == "publish":
+        assert h.ctx.dispatch_member == h.ctx.operation_id
+        assert (h.attempts[0] / "database/wal").read_bytes() == b"active"
+        h.ctx.retry = True
+    else:
+        assert set(h.adapter.parent.rglob("*")) == baseline
+    h.ctx.deadline = time.monotonic() + 30
+    assert h.run(phase, checkpoint).done
 
 
 def test_restore_rechecks_tree_after_dispatch_intent_sync(harness, monkeypatch):
