@@ -896,7 +896,7 @@ fn publishRestoreFromSourceFileLocked(
 
         try verifyClosedRestore(allocator, io, staged.path, protection.file_key, sequence, if (dependency) |held| held.value else null);
         try checkRestoreSourceUnchanged(io, source_path, source_file, source_stat, binding);
-        try io.checkCancel();
+        try budget.check();
         try renameFilePath(io, staged.path, out_path);
         try confirmRestorePublicationDurability(io, out_path);
         writeJsonLine(io, json);

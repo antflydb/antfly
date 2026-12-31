@@ -3369,6 +3369,20 @@ class HybridProofPolicy(unittest.TestCase):
             after.index("tryself.appendStatementInstallLocked("),
         )
 
+        self.assertIn("PreparedInstall.init(", before)
+        self.assertIn("current.digest,&proposal,", after)
+        append = function_flow(runtime, "appendStatementControlLocked")
+        self.assertNotIn("decodeInstall(", append)
+        self.assertIn("tryinstall.require(group,", append)
+        self.assertIn("tryself.statementBarrierLocked(", append)
+        self.assertIn("trypreflight.requireStatementInstall(", append)
+        self.assertIn("observeMergeMembership(", append)
+        route = (root / "data/statement_route.zig").read_text()
+        prepared = route[route.index("pub const PreparedInstall = struct") :]
+        self.assertIn(
+            "trydecodeInstall(a,group,position,bytes)", function_flow(prepared, "init")
+        )
+
     def test_statement_pages_never_stand_in_for_committed_proofs(self):
         root = ROOT / "antfly/src/metadata"
         service = (root / "service.zig").read_text()
@@ -6023,7 +6037,13 @@ class EncryptionQualificationPolicy(unittest.TestCase):
                 branch.index("PrivateRestoreFile.create("),
                 branch.index("tryverifyClosedRestore("),
             )
-            self.assertTrue(branch.endswith("tryio.checkCancel();"))
+            self.assertTrue(branch.endswith("trybudget.check();"))
+        budget = (ROOT / "antfly-embedded/src/common/backup_files.zig").read_text()
+        check = function_flow(
+            budget[budget.index("pub const LocalBudget = struct") :], "check"
+        )
+        self.assertIn("tryself.io.checkCancel();", check)
+        self.assertIn("returnerror.DeadlineExceeded;", check)
         verify = function_flow(source, "verifyClosedRestore")
         self.assertIn("NativeFile.openClosedCopyWithIo(", verify)
         self.assertIn("actual.eql(key)", verify)
@@ -10243,6 +10263,57 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "source_options.credential_filter_json=req.authorization_filter_query_json;",
             hydrate,
         )
+
+    def test_cypher_search_inherits_statement_and_producer_grants(self):
+        api = ROOT / "antfly/src/api"
+        source = (api / "http_server.zig").read_text()
+        start = source.index("pub const StatementSearchReads = struct")
+        prepare = function_flow(source[start:], "prepare")
+        parse = prepare.index("query_api.parsePublicQueryRequestWithDeadline(")
+        for setting in (
+            "resolver.statement_release=",
+            "resolver.source_access=",
+            "resolver.catalog_resolver=",
+        ):
+            self.assertIn(setting, prepare[:parse])
+        self.assertIn("tryserver.requireContextIndexQueryRead(", prepare[parse:])
+        graph = (api / "graph_execution.zig").read_text()
+        channel = graph[graph.index("pub const AuthorityChannel = struct") :]
+        self.assertIn(
+            "tryreads.revalidate(", function_flow(channel, "validateBoundary")
+        )
+        self.assertIn(
+            "DerivedRelease.init(self,validateSearch)",
+            function_flow(channel, "prepareSearch"),
+        )
+        for name in ("invoke", "invokeTyped"):
+            flow = function_flow(channel, name)
+            dispatch = flow.index(f").{name}(")
+            planning = flow.index("tryself.prepareSearch(")
+            self.assertIn("tryvalidateSearch(self)", flow[planning:dispatch])
+            self.assertIn("tryvalidateSearch(self)", flow[dispatch:])
+            self.assertIn("self.ownerFailure(", flow[dispatch:])
+
+    def test_local_archive_transforms_checkpoint_and_recover_replacement(self):
+        root = ROOT / "antfly-embedded/src"
+        storage = (root / "storage/encrypted_backup.zig").read_text()
+        files = (root / "common/backup_files.zig").read_text()
+        archive = function_flow(files, "writeArchive")
+        for path in (
+            "sealWithCipherControlled",
+            "rewrapControlled",
+            "rekeyWithCipherControlled",
+        ):
+            self.assertIn(f"codec.{path}(", archive)
+        self.assertIn("trystaged.publishChecked(io,cancellation,null);", archive)
+        frames = function_flow(storage, "transferFrames")
+        loop = frames.index("while(true)")
+        check = frames.index("trycancellation.check();", loop)
+        self.assertLess(check, frames.index("trycursor.next("))
+        for path in ("rewrapControlled", "initWithOptions"):
+            flow = function_flow(storage, path)
+            recovery = flow.index("tryenvelope.verifyIssued(")
+            self.assertLess(recovery, flow.index("trywriteKeyEnvelope("))
 
     def test_semantic_source_grants_precede_embedding_and_cover_final_plan(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
