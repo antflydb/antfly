@@ -1858,20 +1858,20 @@ pub fn projectorResidencyRequested(self: *const CudaCompute) bool {
 
 pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
-    const planned = sm121 and (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
+    // The kernels index the grid per row (`row % grid_x`, `row / grid_x %
+    // grid_y`), so any image size and any number of equal images fit; a
+    // largest-budget image (9,882 patches) takes the fused op too, where it
+    // used to fall back to a norm, four transposes and a rotary per q and k.
     const supported = switch (params.head_dim) {
-        64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.head_rms_rope_two_axis_d64_f32 != null,
+        64 => params.hidden == 768 and self.kernels.head_rms_rope_two_axis_d64_f32 != null,
         72 => params.hidden == 1152 and self.kernels.spatial_rms_rope_f32_hd72 != null,
         else => false,
     };
-    if (!supported or params.rows == 0 or params.rows > 4 * 3136 or
+    if (!supported or params.rows == 0 or
         params.stride != 0 or params.start != 0 or params.rotate != 1 or params.weighted != 1 or params.cached_rotary != 0 or
         params.grid_x == 0 or params.grid_y == 0 or
-        @as(u64, params.grid_x) * params.grid_y > 3136 or
         params.rows % (@as(u64, params.grid_x) * params.grid_y) != 0 or
-        params.rows / (@as(u64, params.grid_x) * params.grid_y) > 4 or
         !std.math.isFinite(params.eps) or params.eps <= 0 or
         !std.math.isFinite(params.theta) or params.theta <= 0 or !std.math.isFinite(params.scale)) return null;
     const source = tensorFromCt(input);
@@ -2530,7 +2530,9 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
     };
     const weight = try cb.fromFloat32Shape(&weights, &.{64});
     defer cb.free(weight);
-    for ([_][3]usize{ .{ 1, 1, 1 }, .{ 7, 5, 2 }, .{ 48, 48, 1 }, .{ 56, 56, 1 } }) |geometry| {
+    // Past the 3,136-patch grid: the largest image budget (9,882 patches) and
+    // a batch of equal grids beyond four.
+    for ([_][3]usize{ .{ 1, 1, 1 }, .{ 7, 5, 2 }, .{ 48, 48, 1 }, .{ 56, 56, 1 }, .{ 99, 100, 1 }, .{ 5, 3, 7 } }) |geometry| {
         const rows = geometry[0] * geometry[1] * geometry[2];
         const input = try a.alloc(f32, rows * 768);
         defer a.free(input);
@@ -2579,14 +2581,104 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
             compute.kernels.head_rms_rope_two_axis_d64_f32 = null;
             try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
             compute.kernels.head_rms_rope_two_axis_d64_f32 = original_kernel;
+            // F32 throughout: no plan or qualification flag is needed.
             const plan = compute.gemma4.native_plan;
             const legacy = compute.gemma4.e4b_sm89_qualified;
             compute.gemma4.native_plan = null;
             compute.gemma4.e4b_sm89_qualified = false;
-            try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
+            const unplanned = (try cb.visionNormRope(tensor, weight, params)) orelse return error.MissingFusedVisionRope;
+            cb.free(unplanned);
             compute.gemma4.native_plan = plan;
             compute.gemma4.e4b_sm89_qualified = legacy;
         }
+    }
+}
+
+test "CUDA clipped linear gives the bits of clamp, F16-weight linear, clamp" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // A vision projection shape and a small one; every bound combination.
+    for ([_][3]usize{ .{ 9_882, 768, 768 }, .{ 37, 64, 96 } }) |shape| {
+        const rows = shape[0];
+        const in_dim = shape[1];
+        const out_dim = shape[2];
+        const input = try a.alloc(f32, rows * in_dim);
+        defer a.free(input);
+        for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 211)) - 105)) / 19;
+        const weights = try a.alloc(f16, out_dim * in_dim);
+        defer a.free(weights);
+        for (weights, 0..) |*value, i| value.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) / 64);
+        const x = try cb.fromFloat32Shape(input, &.{ @intCast(rows), @intCast(in_dim) });
+        defer cb.free(x);
+        const w = (try cb.fromConstantBytes(std.mem.sliceAsBytes(weights), .f16, &.{ @intCast(out_dim), @intCast(in_dim) })) orelse return error.SkipZigTest;
+        defer cb.free(w);
+        for ([_]u32{ 0, 1, 2, 3, 4, 8, 12, 15 }) |flags| {
+            const params: ops.ClippedLinearParams = .{ .rows = @intCast(rows), .in_dim = @intCast(in_dim), .out_dim = @intCast(out_dim), .flags = flags, .input_min = -3.5, .input_max = 2.25, .output_min = -1.5, .output_max = 4 };
+            const fused = (try cb.clippedLinear(x, w, params)) orelse {
+                if (compute.cublaslt == null) return error.SkipZigTest;
+                return error.ClippedLinearDeclined;
+            };
+            defer cb.free(fused);
+            const lower_in: ?f32 = if (flags & 1 != 0) params.input_min else null;
+            const upper_in: ?f32 = if (flags & 2 != 0) params.input_max else null;
+            const clamped = if (lower_in != null or upper_in != null) (try cb.clampScalar(x, lower_in, upper_in)).? else x;
+            defer if (clamped != x) cb.free(clamped);
+            const product = try cb.linearNoBias(clamped, w, rows, in_dim, out_dim);
+            defer cb.free(product);
+            const lower_out: ?f32 = if (flags & 4 != 0) params.output_min else null;
+            const upper_out: ?f32 = if (flags & 8 != 0) params.output_max else null;
+            const reference = if (lower_out != null or upper_out != null) (try cb.clampScalar(product, lower_out, upper_out)).? else product;
+            defer if (reference != product) cb.free(reference);
+            const got = try cb.toFloat32(fused, a);
+            defer a.free(got);
+            const want = try cb.toFloat32(reference, a);
+            defer a.free(want);
+            for (want, got) |expected, actual| try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+        }
+    }
+}
+
+test "CUDA RMS norm rows up to 1024 wide match an F64 reference, one warp a row" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Head norms (64, 72), an odd width without four-wide loads (70), the
+    // encoder widths (768, 1024) and the vision v norm's row count.
+    for ([_][2]usize{ .{ 3, 64 }, .{ 118_584, 64 }, .{ 9, 72 }, .{ 5, 70 }, .{ 9_882, 768 }, .{ 2, 1024 } }) |shape| {
+        const rows = shape[0];
+        const dim = shape[1];
+        const input = try a.alloc(f32, rows * dim);
+        defer a.free(input);
+        for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 197)) - 98)) / 37;
+        const weights = try a.alloc(f32, dim);
+        defer a.free(weights);
+        for (weights, 0..) |*value, i| value.* = 0.25 + @as(f32, @floatFromInt(i % 29)) / 16;
+        const x = try cb.fromFloat32Shape(input, &.{ @intCast(rows), @intCast(dim) });
+        defer cb.free(x);
+        const w = try cb.fromFloat32Shape(weights, &.{@intCast(dim)});
+        defer cb.free(w);
+        const y = try cb.rmsNorm(x, w, dim, 1e-6);
+        defer cb.free(y);
+        const actual = try cb.toFloat32(y, a);
+        defer a.free(actual);
+        var worst: f64 = 0;
+        for (0..rows) |row| {
+            var squares: f64 = 0;
+            for (input[row * dim ..][0..dim]) |value| squares += @as(f64, value) * value;
+            const inverse = 1 / @sqrt(squares / @as(f64, @floatFromInt(dim)) + 1e-6);
+            for (0..dim) |i| {
+                const expected = @as(f64, input[row * dim + i]) * inverse * weights[i];
+                worst = @max(worst, @abs(actual[row * dim + i] - expected) / @max(@abs(expected), 1e-3));
+            }
+        }
+        std.debug.print("cuda_rms_norm rows={d} dim={d} worst_relative={e}\n", .{ rows, dim, worst });
+        // A few F32 roundings of the sum, the inverse and two products.
+        try std.testing.expect(worst < 4e-6);
     }
 }
 

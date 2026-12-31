@@ -1234,6 +1234,7 @@
     "producer": "precision_boundary_f32.cu",
     "exports": [
       "antfly_clamp_f32",
+      "antfly_clamp_narrow_f16",
       "antfly_widen_16bit_f32",
       "antfly_mark_nonfinite_f16",
       "antfly_split_bf16_terms_toward_zero",

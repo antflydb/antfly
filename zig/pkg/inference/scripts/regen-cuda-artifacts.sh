@@ -287,6 +287,10 @@ required_symbols=(
   antfly_attention_tiles_bf16_d64_head_major
   antfly_attention_tiles_bf16_d72_token_major
   antfly_attention_tiles_bf16_d72_head_major
+  antfly_attention_tiles_long_f16_d64_token_major
+  antfly_attention_tiles_long_bf16_d64_token_major
+  antfly_attention_tiles_long_f16_d72_token_major
+  antfly_attention_tiles_long_bf16_d72_token_major
   antfly_gliner_boundary_attention_f32
   antfly_gliner25_attention_softmax_f32_v2
   antfly_gliner25_attention_pointer_views_f32_v1

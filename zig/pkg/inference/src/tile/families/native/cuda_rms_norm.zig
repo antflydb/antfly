@@ -42,6 +42,47 @@ pub const source_0 = program.join(&.{
 });
 
 pub const source_1 =
+    \\// One warp per row for rows of at most 1,024 values (per-head norms over
+    \\// [rows * heads, head_dim] and encoder-width rows): four-wide loads, a
+    \\// shuffle tree, no shared memory or barriers. The one-block-per-row
+    \\// kernel left 192 of 256 threads idle on a 64-wide row.
+    \\extern "C" __global__ void antfly_rms_norm_f32_warp_rows(ANTFLY_CUDA_RMS_NORM_PARAMS) {
+    \\    const unsigned int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    \\    const unsigned int lane = threadIdx.x & 31u;
+    \\    if (row >= rows) return;
+    \\    const float* x = input + (unsigned long long)row * dim;
+    \\    float* y = dst + (unsigned long long)row * dim;
+    \\    float sum = 0.0f;
+    \\    const bool vector = (dim & 3u) == 0u;
+    \\    if (vector) {
+    \\        const float4* x4 = reinterpret_cast<const float4*>(x);
+    \\        for (unsigned int i = lane; i < dim / 4u; i += 32u) {
+    \\            const float4 v = x4[i];
+    \\            sum += v.x * v.x;
+    \\            sum += v.y * v.y;
+    \\            sum += v.z * v.z;
+    \\            sum += v.w * v.w;
+    \\        }
+    \\    } else {
+    \\        for (unsigned int i = lane; i < dim; i += 32u) sum += x[i] * x[i];
+    \\    }
+    \\    #pragma unroll
+    \\    for (unsigned int offset = 16u; offset > 0u; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    \\    const float scale = rsqrtf(sum / (float)dim + eps);
+    \\    if (vector) {
+    \\        const float4* x4 = reinterpret_cast<const float4*>(x);
+    \\        const float4* w4 = reinterpret_cast<const float4*>(weight);
+    \\        float4* y4 = reinterpret_cast<float4*>(y);
+    \\        for (unsigned int i = lane; i < dim / 4u; i += 32u) {
+    \\            const float4 v = x4[i];
+    \\            const float4 w = w4[i];
+    \\            y4[i] = make_float4(v.x * scale * w.x, v.y * scale * w.y, v.z * scale * w.z, v.w * scale * w.w);
+    \\        }
+    \\    } else {
+    \\        for (unsigned int i = lane; i < dim; i += 32u) y[i] = x[i] * scale * weight[i];
+    \\    }
+    \\}
+    \\
     \\extern "C" __global__ void antfly_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
     \\    const unsigned int row = blockIdx.x;
     \\    if (row >= rows) return;

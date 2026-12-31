@@ -87,6 +87,33 @@ pub fn tilesBf16(comptime head_dim: u32, comptime layout: attention.Layout) atte
 
 pub const tile_bf16_widths = [_]u32{ 64, 72 };
 
+/// Long sequences (`tile_long_min_keys` keys or more, token-major) at widths
+/// 64 and 72: eight warps of two 16-row tiles share each staged 64-key tile,
+/// the next one is loaded into registers while the current is multiplied,
+/// the query carries log2(e) with the scale and probabilities are `exp2f`
+/// (one fewer multiply per score), and a warp skips rescaling its output
+/// when no row's maximum moved. Over F32 buffers (`input = .f32`, F16
+/// operands as in `tiles`) or BF16 buffers (as in `tilesBf16`). Not bit-identical
+/// to the short schedules (the exponential differs); validated against F64
+/// within the same bounds (ops/cuda/attention_bit_identity.zig). On a GB10 at
+/// 9,882 rows: d64 x 12 heads 18.2 to 4.2 ms (F32), d72 x 16 heads 18.6 to
+/// 7.2 ms (F32) and 17.1 to 6.4 ms (BF16); BF16 d64 x 16 heads at 8,113 rows
+/// 4.1 to 3.4 ms.
+pub const LongInput = enum { f32, bf16 };
+
+pub fn tilesLong(comptime head_dim: u32, comptime input: LongInput) attention.Attention {
+    var d = if (input == .bf16) tilesBf16(head_dim, .token_major) else tiles(head_dim, .token_major);
+    d.name = @import("std").fmt.comptimePrint("antfly_attention_tiles_long_{s}_d{d}_token_major", .{ if (input == .bf16) "bf16" else "f16", head_dim });
+    d.schedule = .{ .matrix_tile = .{ .query_rows = 256, .key_cols = 64, .warps = 8, .skew = 8, .accumulate = .warp_rows, .vector = 4, .ldmatrix = true, .row_tiles = 2, .prefetch = true, .skip_rescale = true } };
+    d.softmax.exp = .exp2;
+    return d;
+}
+
+pub const tile_long_widths = [_]u32{ 64, 72 };
+/// Sequences of this many keys or more take `tilesLong` (shorter ones keep
+/// the `tiles`/`tilesBf16` schedules and their bits).
+pub const tile_long_min_keys: usize = 2048;
+
 pub const tiles_source = blk: {
     var s: []const u8 = "";
     for (tile_widths) |w| for (tile_layouts) |l| {
@@ -95,6 +122,10 @@ pub const tiles_source = blk: {
     };
     for (tile_bf16_widths) |w| for (tile_layouts) |l| {
         const desc = tilesBf16(w, l);
+        s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
+    };
+    for (tile_long_widths) |w| for ([_]LongInput{ .f32, .bf16 }) |input| {
+        const desc = tilesLong(w, input);
         s = s ++ "// native-program:entry " ++ desc.name ++ "\n" ++ tile.attention_gpu.renderKernel(desc, .cuda);
     };
     break :blk s;
