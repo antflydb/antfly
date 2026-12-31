@@ -10646,6 +10646,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureRuntimeContracts(sparse_test_mod);
     antfly_imports.storage_boundary.configureSources(sparse_test_mod, false, false);
     sparse_test_mod.addImport("bloom", bloom_mod);
+    sparse_test_mod.addImport("antfly-json", json_mod);
     sparse_test_mod.addImport("antfly_runtime_abi", antfly_imports.runtime_abi);
     sparse_test_mod.addImport("antfly_cache_budget", antfly_imports.cache_budget);
     sparse_test_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);

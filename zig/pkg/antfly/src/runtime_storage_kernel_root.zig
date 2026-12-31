@@ -15,6 +15,7 @@
 
 //! Compiled owner of the storage_kernel runtime entry points.
 
+pub const antfly_tables = @import("antfly_runtime_tables").native;
 pub const antfly_sources = @import("source_owner_storage.zig");
 
 // This archive owns durable projection. Trace it independently of the pause fixture.

@@ -16,6 +16,8 @@
 //! Ordered normalization profiles for WordPiece, BPE, and Unigram tokenizers.
 //! Unicode canonical decomposition/composition follows Unicode 15.0.0.
 const std = @import("std");
+const root = @import("root");
+const shared_tables = @hasDecl(root, "antfly_tables") and root.antfly_tables != null;
 const data = @import("unicode_nfc_data.zig");
 
 pub const Step = union(enum) {
@@ -271,13 +273,15 @@ fn collapseSpaces(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 }
 
 fn combiningClass(cp: u21) u8 {
+    if (cp < 0x300) return 0;
     var lo: usize = 0;
-    var hi = data.combining.len;
+    const combining_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.combining.get(data.Combining) else &data.combining;
+    var hi = combining_table.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (data.combining[mid].cp < cp) lo = mid + 1 else hi = mid;
+        if (combining_table[mid].cp < cp) lo = mid + 1 else hi = mid;
     }
-    return if (lo < data.combining.len and data.combining[lo].cp == cp) data.combining[lo].value else 0;
+    return if (lo < combining_table.len and combining_table[lo].cp == cp) combining_table[lo].value else 0;
 }
 
 const Unit = struct {
@@ -291,6 +295,7 @@ const Unit = struct {
 };
 
 fn decompose(allocator: std.mem.Allocator, cp: u21, units: *std.ArrayListUnmanaged(Unit)) std.mem.Allocator.Error!void {
+    if (cp < 128) return units.append(allocator, .{ .cp = cp, .class = 0, .order = units.items.len });
     if (cp >= 0xac00 and cp < 0xac00 + 11172) {
         const index = cp - 0xac00;
         try decompose(allocator, 0x1100 + index / 588, units);
@@ -299,13 +304,14 @@ fn decompose(allocator: std.mem.Allocator, cp: u21, units: *std.ArrayListUnmanag
         return;
     }
     var lo: usize = 0;
-    var hi = data.decompositions.len;
+    const decompositions_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.decompositions.get(data.Decomposition) else &data.decompositions;
+    var hi = decompositions_table.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (data.decompositions[mid].cp < cp) lo = mid + 1 else hi = mid;
+        if (decompositions_table[mid].cp < cp) lo = mid + 1 else hi = mid;
     }
-    if (lo < data.decompositions.len and data.decompositions[lo].cp == cp) {
-        const entry = data.decompositions[lo];
+    if (lo < decompositions_table.len and decompositions_table[lo].cp == cp) {
+        const entry = decompositions_table[lo];
         try decompose(allocator, entry.first, units);
         if (entry.second != 0) try decompose(allocator, entry.second, units);
     } else try units.append(allocator, .{ .cp = cp, .class = combiningClass(cp), .order = units.items.len });
@@ -335,12 +341,13 @@ fn compose(a: u21, b: u21) ?u21 {
         return a + b - 0x11a7;
     const pair = (@as(u64, a) << 21) | b;
     var lo: usize = 0;
-    var hi = data.compositions.len;
+    const compositions_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.compositions.get(data.Composition) else &data.compositions;
+    var hi = compositions_table.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (data.compositions[mid].pair < pair) lo = mid + 1 else hi = mid;
+        if (compositions_table[mid].pair < pair) lo = mid + 1 else hi = mid;
     }
-    return if (lo < data.compositions.len and data.compositions[lo].pair == pair) data.compositions[lo].cp else null;
+    return if (lo < compositions_table.len and compositions_table[lo].pair == pair) compositions_table[lo].cp else null;
 }
 
 fn decomposedUnits(allocator: std.mem.Allocator, text: []const u8, wordpiece: bool) !std.ArrayListUnmanaged(Unit) {
@@ -467,6 +474,13 @@ fn strip(allocator: std.mem.Allocator, text: []const u8, left: bool, right: bool
     const start = if (left) first orelse text.len else 0;
     const end = if (right) @max(start, last) else text.len;
     return allocator.dupe(u8, text[start..end]);
+}
+
+test "normalization fast paths stop before the first table entries" {
+    try std.testing.expect(data.decompositions[0].cp >= 128);
+    try std.testing.expectEqual(@as(u21, 0x300), data.combining[0].cp);
+    try std.testing.expectEqual(@as(u8, 0), combiningClass(0x2ff));
+    try std.testing.expectEqual(@as(u8, 230), combiningClass(0x300));
 }
 
 test "Unicode NFC composition ordering exclusions and Hangul" {
@@ -661,12 +675,13 @@ fn inRanges(cp: u21, ranges: []const data.Range) bool {
 
 fn lowercaseCodepoint(cp: u21) ?[]const u21 {
     var lo: usize = 0;
-    var hi = data.lowercase.len;
+    const lowercase_table = if (shared_tables and !@inComptime()) root.antfly_tables.?.Table.lowercase.get(data.Lowercase) else &data.lowercase;
+    var hi = lowercase_table.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (data.lowercase[mid].cp < cp) lo = mid + 1 else hi = mid;
+        if (lowercase_table[mid].cp < cp) lo = mid + 1 else hi = mid;
     }
-    return if (lo < data.lowercase.len and data.lowercase[lo].cp == cp) data.lowercase[lo].values else null;
+    return if (lo < lowercase_table.len and lowercase_table[lo].cp == cp) lowercase_table[lo].values else null;
 }
 
 fn exerciseBertNormalization(backing: std.mem.Allocator) !void {
