@@ -41,7 +41,7 @@
 //! row-count invariance. `antfly_q8_rows_restore_bf16` writes the BF16
 //! products of code and scale for wide GEMMs (`k / 8 * n` threads).
 //!
-//! Launch contract (`antfly_bf16_rows_projection_{f32,bf16}_split32[_rows16,_rows24]`):
+//! Launch contract (`antfly_bf16_rows_projection_{f32,bf16}_split{32,2}[_rows16,_rows24]`; two warps for inputs of 64 values or fewer, `Schedule.forInputs`):
 //!
 //! | buffers | grid | threads |
 //! |---------|------|---------|
@@ -76,6 +76,18 @@ pub const Schedule = struct {
     pub fn choose(call_width: usize) Schedule {
         _ = call_width;
         return .{ .split = 32, .tiles = 1 };
+    }
+
+    /// The schedule of a call over `k` inputs. Inputs of two 32-wide chunks
+    /// or fewer (the 64-wide controller rank) take two warps: the 32-warp
+    /// schedule leaves warps 2 to 31 without a chunk, and their zero
+    /// partials, added after the first two in warp order, change no sum
+    /// (beyond the sign of an exact zero), so the outputs are the same, at
+    /// a sixteenth of the threads. Every row count of a call takes the same
+    /// schedule.
+    pub fn forInputs(k: usize, call_width: usize) Schedule {
+        if (k <= 2 * width_multiple) return .{ .split = 2, .tiles = 1 };
+        return choose(call_width);
     }
 
     pub fn threads(self: Schedule) u32 {
@@ -338,6 +350,12 @@ pub const cuda_source =
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32, false, 32, 1, 1, __nv_bfloat16)
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows16, false, 32, 1, 2, __nv_bfloat16)
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows24, false, 32, 1, 3, __nv_bfloat16)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split2, true, 2, 1, 1, float)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split2_rows16, true, 2, 1, 2, float)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split2_rows24, true, 2, 1, 3, float)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split2, false, 2, 1, 1, __nv_bfloat16)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split2_rows16, false, 2, 1, 2, __nv_bfloat16)
+    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split2_rows24, false, 2, 1, 3, __nv_bfloat16)
     \\
     \\#define ANTFLY_Q8_ROWS_ENTRY(name, f32, split, tiles, groups, out_type) \
     \\extern "C" __global__ void __launch_bounds__(split * 32) name( \
@@ -378,7 +396,7 @@ pub const cuda_source =
     \\
 ;
 
-const base_entries = [_][]const u8{ "antfly_bf16_rows_projection_f32_split32", "antfly_bf16_rows_projection_bf16_split32" };
+const base_entries = [_][]const u8{ "antfly_bf16_rows_projection_f32_split32", "antfly_bf16_rows_projection_bf16_split32", "antfly_bf16_rows_projection_f32_split2", "antfly_bf16_rows_projection_bf16_split2" };
 
 pub const entries = withGroups(base_entries);
 
