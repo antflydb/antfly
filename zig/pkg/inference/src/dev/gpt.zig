@@ -42,6 +42,8 @@ const Options = struct {
     ignore_eos: bool = false,
     /// `--prefill-chunk-size N`: prompt chunks of at most N rows.
     prefill_chunk_size: ?[]const u8 = null,
+    /// `--prefill-logits-f32le PATH`: the first generated token's logits.
+    prefill_logits_path: ?[]const u8 = null,
     print_token_ids: bool = false,
     print_prompt_token_ids: bool = false,
     /// `--image`, `--audio` and `--video` flags with their paths, in order.
@@ -75,6 +77,10 @@ const Options = struct {
                 result.media[result.media_count] = arg;
                 result.media[result.media_count + 1] = args[i];
                 result.media_count += 2;
+            } else if (std.mem.eql(u8, arg, "--prefill-logits-f32le")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgument;
+                result.prefill_logits_path = args[i];
             } else if (std.mem.eql(u8, arg, "--prefill-chunk-size")) {
                 i += 1;
                 if (i >= args.len) return error.MissingArgument;
@@ -149,6 +155,7 @@ fn servedArguments(
     if (common.raw) try argv.append(allocator, "--no-chat-template");
     if (opts.ignore_eos) try argv.append(allocator, "--ignore-eos");
     if (opts.prefill_chunk_size) |rows| try argv.appendSlice(allocator, &.{ "--prefill-chunk-size", rows });
+    if (opts.prefill_logits_path) |path| try argv.appendSlice(allocator, &.{ "--prefill-logits-f32le", path });
     if (opts.print_token_ids) try argv.append(allocator, "--print-token-ids");
     if (opts.print_prompt_token_ids) try argv.append(allocator, "--print-prompt-token-ids");
     if (opts.draft_model) |draft| {

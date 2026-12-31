@@ -167,6 +167,7 @@ pub const Parameter = enum {
     panel8_optional_grouped,
     panel16_optional_grouped,
     q3_panels_grouped,
+    legacy_blocks,
     pub fn declaration(self: Parameter) []const u8 {
         return switch (self) {
             .prepared_blocks_grouped => "prepared_blocks: [projection_count][]const u8",
@@ -253,6 +254,7 @@ pub const Parameter = enum {
             .biases => "biases: [projection_count]?[]const f32",
             .outputs => "outputs: [projection_count][]f32",
             .panel8_blocks_grouped => "panel8_blocks: [projection_count][]const u8",
+            .legacy_blocks => "legacy_blocks: LegacyWeightBlocks",
         };
     }
 };
