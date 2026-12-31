@@ -5507,8 +5507,8 @@ root. Private signing checkpoints stay on the data owner and must be
 recoverable alongside the metadata enrollment.
 
 The [historical CLI fixture](e2e/antfly/test_cli.py) uses a public
-store-root proof signed by the released v0.3.10 binary. CLI
-`8e15385819ce` verified that proof for a status lookup. It rejected
+store-root proof signed by the released v0.3.12 binary `d9c0ce1e605d`.
+CLI `330ff341ff1e` verified that proof for a status lookup. It rejected
 fresh enrollment and changes to the signature, store ID or PQ key ID
 before contacting the loopback metadata service. This check covers
 the historical store-root proof only.
@@ -5784,7 +5784,7 @@ key establishment and signature policies.
 ### Migrate an existing plaintext Lite file
 
 Use `lite encrypt` when the current CLI can open the plaintext file.
-For the v7 layout shipped with v0.3.10, follow the
+For the v7 layout shipped with v0.3.12, follow the
 [portable export procedure](#migrate-a-released-lite-root-from-a-portable-export).
 
 Quiesce the writer for cutover and keep the source on protected storage.
@@ -5840,7 +5840,7 @@ Record the SHA-256 digest of the completed export in trusted recovery
 inventory before transferring it.
 
 ```sh
-/path/to/v0.3.10/antfly lite export /protected/old.aflite --out /protected/root.afb
+/path/to/v0.3.12/antfly lite export /protected/old.aflite --out /protected/root.afb
 shasum -a 256 /protected/root.afb
 ```
 
@@ -9009,7 +9009,7 @@ were `26a8828f978f` and `7be779b311ba`. The Linux x86-64 packaging job
 runs this check before sealing its snapshot. Registry installation and
 other host platforms need separate evidence.
 
-The same gate stages a v0.3.10 plaintext export, removes the source and
+The same gate stages a v0.3.12 plaintext export, removes the source and
 publishes the verified copy after restart. It adds two protected binary
 columns and backs up both tables. A CommonJS reader checks that missing
 or incorrect authority leaves the target catalog unchanged. After restore,
@@ -11358,7 +11358,7 @@ table = db.protected_table("reports")
 assert receipt["file_id"] == table.key_dependencies(operator_secret=issuer_secret)["file_id"]
 ```
 
-For a v0.3.10 Lite database, use the original release’s `antfly lite export`
+For a v0.3.12 Lite database, use the original release’s `antfly lite export`
 on the offline copy. Keep the plaintext export on an encrypted volume.
 Pass its `.afb` path and digest to the same call. The suffix selects the
 portable reader, which imports up to 16 GiB into an encrypted private
@@ -11584,15 +11584,15 @@ the attempted row was absent. Writes succeeded both before reservation
 and after retry or cancellation. These runs used a local KMS fixture.
 
 The [embedded archive tests](../py/packages/embedded/tests/test_protected_archives.py)
-use a digest-pinned plaintext export from the released v0.3.10 Lite CLI.
+use a digest-pinned plaintext export from the released v0.3.12 Lite CLI.
 The current SDK stages a protected field migration, closes the database,
 removes the plaintext export and publishes the verified migration on
 reopen. It writes a second row, seals both rows in an encrypted archive
 and removes the source database. After restore, the test removes the
 archive and transfer key, reopens the destination and checks redacted
 and decrypted reads for both rows. A separate interpreter also verifies
-nested field redaction. Stripped ReleaseFast SDK `8bed4df69d52` passed
-this sequence. Intermediate protected formats from PR builds are outside
+nested field redaction. Stripped Debug SDK `247cbe1867f7` passed
+this sequence with the v0.3.12 export. Intermediate protected formats from PR builds are outside
 the release migration contract.
 
 Retain both keys through an ambiguous publication and retry after reopening.
@@ -14787,7 +14787,7 @@ intermediate encrypted formats.
 The [standby drill](e2e/antfly/test_standby.py) runs separate document and
 relational cases. The released primary captures a plaintext seed, releases
 its slot and stops. A fresh candidate standby opens that seed offline and
-checks the original rows. The v0.3.10 and v0.3.12 HA listeners fence
+checks the original rows. The v0.3.12 HA listeners fence
 `POST /rows/query`, so the relational case probes the `by_body` index
 on cold standalone opens of the released and candidate binaries.
 
@@ -14844,7 +14844,7 @@ for intermediate encrypted builds or qualify every signed proof family.
 
 #### Released embedded plaintext upgrades
 
-The `released-embedded-upgrade` focus checks the frozen v0.3.10 directory
+The `released-embedded-upgrade` focus checks the frozen v0.3.12 directory
 and Lite v7 export with the candidate CLI and native library. Run from
 the repository root, setting `ANTFLY_BIN` and `ANTFLY_LIBRARY` to those
 two build outputs.
@@ -16614,7 +16614,7 @@ reclaimed. Deployments still need to fence membership and lease changes
 through the unlink.
 
 The [offline fleet tests](../scripts/test_managed_lifecycle.py) pair a
-current Lite member with a released v0.3.10 document or relational export.
+current Lite member with a released v0.3.12 document or relational export.
 They resume after a lost migration reply with the plaintext source removed,
 rotate in batches, verify recovery, reclaim the predecessor and reopen
 with only the replacement table keys. The relational case checks redacted
@@ -17737,14 +17737,14 @@ the writer keeps the original binding if the authenticated schema
 normalizes to the proposed schema. A changed schema cannot reuse it.
 
 **Upgrades from released plaintext stores.** Quiesce the source and
-retain a rollback copy before opening it with a new writer. For a v0.3.10
+retain a rollback copy before opening it with a new writer. For a v0.3.12
 directory, use the read-only export below before any new writes. Mixing
 old and current document revision records in one image prevents migration.
 The importer preserves the old revision counters without inventing content
 proofs. It checks the original schema digest before comparing the decoded
 schema with the current SQL plan.
 
-For a v0.3.10 Lite file (format 7), use that release’s embedded SDK and
+For a v0.3.12 Lite file (format 7), use that release’s embedded SDK and
 native library to open the file and call `db.backup_to_file(path)` with a
 fresh `.afb` path on an encrypted volume. This export contains plaintext.
 Use a separate process with the current CLI to seal the embedded image.
@@ -20238,7 +20238,7 @@ path waits for the reporting voter’s acknowledged Raft status to cover
 the receipt before returning a capacity or outbox vote. The catalog
 independently validates the current owner when accepting the vote.
 
-The v0.3.10 release stops at metadata decoder 100. It cannot produce a
+The v0.3.12 release stops at metadata decoder 100. It cannot produce a
 logical publication capture or a pending purge. The [released verifier
 upgrade test](e2e/antfly/test_backup_restore.py) uses a current leader
 with one released follower to check the admission boundary. Both the

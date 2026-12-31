@@ -1,4 +1,30 @@
-# Encryption qualification after [PR #2289](https://github.com/antflydb/antfly/pull/2289)
+# Encryption qualification after [PR #2300](https://github.com/antflydb/antfly/pull/2300)
+
+[PR #2341](https://github.com/antflydb/antfly/pull/2341) continues the
+work after the admin merge of `df4c6857a3` at `28c6cb863b`. The checkpoint
+includes the QuePaxa recovery work from #2333. Checks were still pending
+at merge time. Keep results from older binaries separate from the merged
+tree's qualification.
+
+### Released inputs for #2341
+
+Use [v0.3.12](https://github.com/antflydb/antfly/releases/tag/v0.3.12) for
+released upgrades. The [fixture generator](../../py/packages/embedded/tests/data/write_plaintext_v0312.py)
+requires the published Darwin arm64 CLI `d9c0ce1e605d` and library
+`f08d60b9c5b6`. The embedded directory and Lite archive share the ZIP
+`b3cb70d8cafa`. The SDKs use the same document export `60b03b18c4df`.
+The 1,025-row relational case pins the decompressed export `48cf0070ae3b`.
+Historical reports below identify the actual versions used at the time.
+
+With the stripped Debug CLI `330ff341ff1e` and library `247cbe1867f7`
+from `f51c3d852c`, all 106 Python migration, protected table and archive
+cases passed in 91.97 seconds. The separate released embedded runner
+verified its 28-case manifest in 17.70 seconds. Those cases overlap the
+Python suite. The CLI also verified a frozen v0.3.12 root signature for
+status only and rejected enrollment, altered signatures and changed
+identities before contacting the loopback metadata service.
+
+### Earlier checkpoint
 
 PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
 admin override while checks were outstanding. The merge and checkpoint
@@ -12,7 +38,7 @@ Historical archive interoperability experiments and native return
 benchmarks below are excluded from release qualification. Retained
 files from those experiments still count toward key retirement.
 
-## Current acceptance criteria for PR #2300
+## Current acceptance criteria for PR #2341
 
 The [storage and authorization checks](#december-30-utc-storage-and-authorization-checks),
 [lifecycle and query results](#december-30-utc-lifecycle-and-query-planning)
