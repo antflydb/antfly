@@ -873,6 +873,24 @@ test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {
         try std.testing.expect(try marker.load(io) == null);
         donor.calls = 0;
     }
+    // Pin the complete, synced marker used by the offline migration
+    // auditor in scripts/recovery/quepaxa_journals.py. A partial prefix
+    // must never be accepted as a fully confirmed image on that cut.
+    {
+        const file = try snapshot_files.create(io, tmp.dir, "confirmed", .preserve);
+        defer file.close(io);
+        try file.setLength(io, 4096);
+        const confirmation = SnapshotResume.learner(tmp.dir, "final-marker", Donor.plan, 11);
+        try confirmation.save(io, file, .{ .image_id = Donor.image, .total = 4096, .offset = 4096 });
+        const marker_file = try tmp.dir.openFile(io, "final-marker", .{ .follow_symlinks = false });
+        defer marker_file.close(io);
+        var encoded: [120]u8 = undefined;
+        try std.testing.expectEqual(encoded.len, try marker_file.length(io));
+        try std.testing.expectEqual(encoded.len, try marker_file.readPositionalAll(io, &encoded, 0));
+        var pin: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&encoded, &pin, .{});
+        try std.testing.expectEqualStrings("42a7e3ad0cfca828c060fe6055987e652fbb925f97423870fd4323a960743dc8", &std.fmt.bytesToHex(pin, .lower));
+    }
     const progress = SnapshotResume.learner(tmp.dir, "marker", Donor.plan, 11);
     {
         const file = try snapshot_files.create(io, tmp.dir, "partial", .preserve);

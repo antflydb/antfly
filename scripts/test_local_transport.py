@@ -492,6 +492,27 @@ def migration_evidence(name):
             ),
         )
         if backend == "quepaxa":
+            plan = hashlib.sha256(f"plan/{name}".encode()).digest()
+            image = hashlib.sha256(f"image/{name}".encode()).digest()
+            snapshot = hashlib.sha256(f"learner/{name}".encode()).hexdigest()
+            marker = local.migration.confirmed_learner_progress(plan, 41, image, 4096)
+            steps["learner_resume"] = dict(
+                receiver=7,
+                group=42,
+                backup_sha256=successor,
+                plan_blake3=plan.hex(),
+                interrupted_index=41,
+                installed_index=41,
+                activation_index=43,
+                confirmed_bytes=4096,
+                image_id=image.hex(),
+                progress_sha256=hashlib.sha256(marker).hexdigest(),
+                interrupted_sha256=snapshot,
+                resumed_sha256=snapshot,
+                installed_sha256=snapshot,
+                same_file=True,
+                progress_removed=True,
+            )
             steps["cancelled_owners"] = dict(
                 plan_blake3="d" * 64, revision=3, groups=3, assignments=9
             )
@@ -548,7 +569,7 @@ def migration_evidence(name):
             released_sha256="4" * 64,
             baseline_sha256="2" * 64,
         )
-    return dict(version=3, backend=backend, mode=mode, observations=steps)
+    return dict(version=4, backend=backend, mode=mode, observations=steps)
 
 
 def takeover_evidence(name):

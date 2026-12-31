@@ -53,6 +53,33 @@ TRANSFER_NAMES = frozenset(
 }
 
 
+def confirmed_learner_progress(plan_digest, index, image_id, size):
+    """Reproduce the synced QPSPOOL1 marker at a fully copied learner cut."""
+    if (
+        any(
+            type(pin) is not bytes or len(pin) != 32 or not any(pin)
+            for pin in (plan_digest, image_id)
+        )
+        or type(index) is not int
+        or not 0 < index < 1 << 64
+        or type(size) is not int
+        # Match wire.zig's inclusive max_handoff_snapshot_bytes limit.
+        or not 88 + 32 < size <= 16 << 30
+    ):
+        raise ValueError("invalid QuePaxa learner confirmation")
+    try:
+        from blake3 import blake3
+    except ImportError as exc:
+        raise ValueError("QuePaxa learner confirmation requires blake3") from exc
+    # handoff_client.SnapshotResume.learner scopes the transfer by the
+    # replacement plan and the offered index. The final durable offset
+    # must cover every encrypted byte, including the image authenticator.
+    scope = blake3(plan_digest + index.to_bytes(8, "little")).digest()
+    length = size.to_bytes(8, "little")
+    prefix = b"QPSPOOL1" + scope + image_id + length + length
+    return prefix + blake3(prefix).digest()
+
+
 def transfer_member(name):
     # Successor control spools beside the voter root before it has a WAL.
     return name in TRANSFER_NAMES or bool(

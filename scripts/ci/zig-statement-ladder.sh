@@ -68,7 +68,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply"
         "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
-    targets+=(antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test)
+    targets+=(antfly-api-sql-preparation-authority-test antfly-api-sql-native-cells-test antfly-sql-managed-relation-test)
     release_checks+=(
         "db ordered timeline SQL range activation is a durable control without row time"
         "db ordered timeline SQL locks retain atomic outcomes and unchanged row clocks after encrypted restart"
@@ -110,6 +110,9 @@ if [[ "$stage" == release ]]; then
         "SQL managed hash join skips decryption on public misses without exporting build keys"
         "SQL managed hash join weighs physical bounds, private frames and authenticated spill"
         "SQL managed hash join explains structural cost without private field names or policy material"
+        "SQL managed direct candidates require a common public filter on every global aggregate"
+        "managed relational range stream retries only fresh unstarted probes under caller control"
+        "SQL pgwire native stop observations preserve active, expired and signaled requests"
         "SQL derived demand prunes unused expressions and preserves shared positional domains"
         "SQL derived demand reaches physical scan planning before opening readers"
         "SQL relation access filters managed joins before decryption and preserves per-alias grants"
@@ -242,6 +245,8 @@ if [[ "$stage" == release ]]; then
         "graph hydrate and edges remote reject downgrade in one RPC"
         "graph expansion wire requires a pinned clock and physical scan budget"
         "api http graph operator limits propagate and enforce through public queries"
+        "QuePaxa learner resumes interrupted copy only for the same plan and cut"
+        "relational integrity restore staging enrolls only a complete released cohort under the current catalog"
         "restore staging driver shares stable identities and existing destination modes"
         "restore staging driver retains migration pair without source coverage"
         "graph edges wire requires a pinned clock and physical scan budget"
@@ -734,6 +739,7 @@ require_tests_passed "$reports/component.log" \
     "retained read client search cohort resumes the committed replay cut after a publication yield" \
     "graph admission reserves SQL cursor cleanup storage before opening an owner" \
     "relational statement retries unavailable capture and releases fences before pages or deadline" \
+    "relational statement retries unavailable capture with fresh remote ownership before evaluation" \
     "retained read client search cohort retires local snapshot forks before a shared remote cleanup" \
     "retained read client search cohort unwinds an unadmitted join exactly once" \
     "retained read client search cohort cancels only the unacknowledged snapshot fork" \

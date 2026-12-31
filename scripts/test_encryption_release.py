@@ -62,6 +62,76 @@ STANDBY = [
 ]
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "receiver",
+        "group",
+        "plan_blake3",
+        "interrupted_index",
+        "activation_index",
+        "confirmed_bytes",
+        "progress_sha256",
+        "backup_sha256",
+        "image_id",
+        "same_file",
+        "progress_removed",
+        "resumed_sha256",
+        "interrupted_sha256",
+        "installed_sha256",
+        "installed_index",
+    ],
+)
+def test_migration_receipt_requires_the_confirmed_learner_cut(fault):
+    node = next(
+        k for k, pair in migration.NODES.items() if pair == ("quepaxa", "document")
+    )
+    report = migration_evidence(node)
+    cut = report["observations"]["learner_resume"]
+    # A new donor can advance only after the interrupted cut was reused.
+    cut.update(installed_index=42, installed_sha256="e" * 64)
+    assert migration.validate(node, report) == report
+    cut[fault] = {
+        "receiver": 6,
+        "group": True,
+        "plan_blake3": "7" * 64,
+        "interrupted_index": 40,
+        "activation_index": 41,
+        "confirmed_bytes": 4095,
+        "installed_index": 41,
+        "same_file": 1,
+        "progress_removed": False,
+        "installed_sha256": cut["resumed_sha256"],
+    }.get(fault, "2" * 64)
+    with pytest.raises(ValueError, match="learner"):
+        migration.validate(node, report)
+
+
+@pytest.mark.parametrize("mode", migration.MODES)
+def test_migration_receipt_requires_a_learner_data_group(mode):
+    node = next(k for k, pair in migration.NODES.items() if pair == ("quepaxa", mode))
+    report = migration_evidence(node)
+    cut = report["observations"]["learner_resume"]
+    cut["group"] = (1 << 63) - 1
+    assert migration.validate(node, report) == report
+    cut["group"] = 1 << 63
+    with pytest.raises(ValueError, match=r"learner_resume\.group"):
+        migration.validate(node, report)
+
+
+def test_migration_receipt_rejects_learner_reuse_across_workloads():
+    records = {
+        name: migration_evidence(name)
+        for name, (backend, _) in migration.NODES.items()
+        if backend == "quepaxa"
+    }
+    assert migration.validate_migrations(records, selection=records) == records
+    left, right = (r["observations"]["learner_resume"] for r in records.values())
+    left.update(right, backup_sha256=left["backup_sha256"])
+    with pytest.raises(ValueError, match="reused learner confirmation"):
+        migration.validate_migrations(records, selection=records)
+
+
 @pytest.mark.parametrize("original", ["source_sha256", "destination_sha256"])
 @pytest.mark.parametrize("reused", ["source_sha256", "destination_sha256"])
 def test_migration_matrix_refuses_replayed_archives(original, reused):
