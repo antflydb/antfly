@@ -94,12 +94,28 @@ def test_reject_mismatched_physical_copy(tmp_path, change):
 
 
 def capture_sources(drill):
+    import zlib
+
+    from recovery.kind_wal import InitialWals
     from test_kind_recovery import fleet_report
 
     report = fleet_report("kind-data-rotation")
     drill.incarnation = "ab" * 16
     drill.binary = report["binary_sha256"]
     drill.claims = {r["voter"]: r["pvc_uid"] for r in report["rotation_restarts"]}
+    drill.groups = (report["group"],)
+    drill.applications = {report["group"]: 17}
+    for node in volumes.DATA:
+        root = f"{node:032x}"
+        drill.data_roots[node] = root
+        raw = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(root)
+        cursor = report["post_recovery_checkpoints"][str(node)][str(report["group"])]
+        drill.wal_pins[node] = InitialWals(
+            node,
+            drill.incarnation.encode().hex(),
+            raw + zlib.crc32(raw).to_bytes(4, "little"),
+            ((report["group"], bytes.fromhex(cursor)),),
+        )
     bindings = {n: (uid, f"pv-{n}") for n, uid in drill.claims.items()}
     for n, (uid, volume) in bindings.items():
         drill.volume_history[volume] = volumes.VolumeIdentity(

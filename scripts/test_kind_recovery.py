@@ -884,28 +884,23 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
     corrupt = False
 
     def read(command):
-        if command[-1].endswith("root_identity.checkpoint"):
-            incarnation = (
-                bytes([int(command[command.index("exec") + 1].split("-")[-1])]) * 16
-            )
-            import zlib
+        import zlib
 
-            raw = (
-                b"AFROOTI1"
-                + (1).to_bytes(4, "little")
-                + (bytes([4]) * 16 if clone else incarnation)
-            )
-            raw += (zlib.crc32(raw) ^ int(corrupt)).to_bytes(4, "little")
-        else:
-            raw = (
-                b"QPC2"
-                + (12).to_bytes(8, "little")
-                + (7).to_bytes(8, "little")
-                + index.to_bytes(8, "little")
-                + prefix
-            )
-            raw += blake3(raw).digest()
-        return base64.b64encode(raw)
+        node = int(command[command.index("exec") + 1].split("-")[-1])
+        assert f"group-12/node-{node}/quepaxa-applied.v1" in command[-1]
+        root = (
+            b"AFROOTI1" + (1).to_bytes(4, "little") + bytes([4 if clone else node]) * 16
+        )
+        root += (zlib.crc32(root) ^ int(corrupt)).to_bytes(4, "little")
+        raw = (
+            b"QPC2"
+            + (12).to_bytes(8, "little")
+            + (7).to_bytes(8, "little")
+            + index.to_bytes(8, "little")
+            + prefix
+        )
+        raw += blake3(raw).digest()
+        return b"\n".join(map(base64.b64encode, (root, raw)))
 
     monkeypatch.setattr(data, "run", read)
     for node in data.DATA:
@@ -1541,6 +1536,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
     if fault == "missing":
         del drill.forwards[5]
     reads = []
+    stores = []
 
     def read(node, *, local):
         assert local
@@ -1549,6 +1545,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
             raise RuntimeError("local replica behind")
 
     monkeypatch.setattr(drill, "check_rows", read)
+    monkeypatch.setattr(drill, "stores", stores.append)
     monkeypatch.setattr(drill, "pvc_uid", observed.__getitem__)
     monkeypatch.setattr(
         drill, "placement", lambda: (10,) if fault == "placement" else (9,)
@@ -1559,6 +1556,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
 
     def confirm_prior():
         assert reads == list(data.DATA)
+        assert stores == list(data.DATA)
         if fault == "lost-earlier-restart":
             raise RuntimeError("previous voter changed")
 

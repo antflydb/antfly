@@ -172,13 +172,14 @@ class CheckpointPrefixes:
 class DataProgress:
     """Replay settled checkpoints by shard, epoch and voter across one rotation."""
 
-    def __init__(self, shards, *, installations=None):
+    def __init__(self, shards, *, installations=None, allow_restored=True):
         self.shards = shards
         self.prefixes = CheckpointPrefixes()
         self.positions = {}
         self.floors = {}
         self.roster = {}
         self.installations = installations or {}
+        self.allow_restored = allow_restored
 
     def anchor(self, group, index, prefix):
         self.prefixes.observe(self.shards[group], index, prefix)
@@ -207,7 +208,9 @@ class DataProgress:
                     raise ValueError("malformed QuePaxa application checkpoint")
                 raw = bytes.fromhex(encoded)
                 shard = self.shards[group]
-                app, index = applied_checkpoint(raw, shard.group)
+                app, index = applied_checkpoint(
+                    raw, shard.group, allow_restored=self.allow_restored
+                )
                 if claim := self.installations.get((node, group)):
                     require_install_claim(raw, *claim)
                 if (

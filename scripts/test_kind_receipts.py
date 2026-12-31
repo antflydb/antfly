@@ -80,8 +80,16 @@ def add_receipts(report, *, incarnation="ab" * 16, offset=0):
         volume_binding,
         volume_capture_digest,
     )
+    from recovery.kind_wal import initial_wal_digest
 
-    for restart in report.get("rotation_restarts", []):
+    for restart, rolling in zip(
+        report.get("rotation_restarts", []),
+        report.get("rolling_checks", []),
+        strict=True,
+    ):
+        if "data_checkpoints" in rolling:
+            before = rolling["data_checkpoints"]["before"][str(restart["voter"])]
+            restart["initial_wals_sha256"] = initial_wal_digest(before)
         rows = report["rotations"] + report.get("catalog_rotations", [])
         restart["wal_controls_sha256"] = control_digest(rows, restart["voter"])
         restart["rotation_receipts_sha256"] = rotation_receipt_digest(

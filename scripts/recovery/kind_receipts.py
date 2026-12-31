@@ -269,7 +269,8 @@ class DataProgress:
 
     def __init__(self, applications):
         self.progress = CheckpointProgress(
-            {str(group): Shard(group, app) for group, app in applications.items()}
+            {str(group): Shard(group, app) for group, app in applications.items()},
+            allow_restored=False,
         )
 
     def members(self, nodes):

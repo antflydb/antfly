@@ -33,6 +33,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from kind_encrypted_data import DATA, DataDrill
 from kind_encrypted_voters import NODES, run, voter_scheduling
+from recovery.kind_receipts import data_targets
 from recovery.spool import BLOCK, encrypted_spool
 from recovery.kind import (
     VOLUME_LIMIT as LIMIT,
@@ -359,6 +360,23 @@ class VolumeDrill(DataDrill):
         ]
         return capture_archive(command)
 
+    def verify_copy_wals(self, report):
+        # Both helper phases run with all voters stopped. A copy that has
+        # selected a snapshot, or lost the last checked cut, must fail before
+        # deleting the original claims or booting the replacement fleet.
+        for node in DATA:
+            pins = self.wal_pins[node]
+            if pins.encoded() != report["post_recovery_checkpoints"][str(node)]:
+                raise RuntimeError("physical copy differs from recovery checkpoints")
+            targets = data_targets(
+                node,
+                self.incarnation.encode().hex(),
+                self.applications,
+                self.data_roots[node],
+            )
+            script = pins.stopped_guard(targets) + "\nkind_check_pins"
+            run(self.kube + ["exec", f"copy-{node}", "--", "sh", "-ec", script])
+
     def replace_volumes(self, directory, report):
         # Verify every successor receipt before taking the fleet offline.
         qualify_report(report, self.binary, shards=self.shards)
@@ -392,7 +410,6 @@ class VolumeDrill(DataDrill):
             verify_capture(key, path, identity, item, original)
             item["capture_sha256"] = volume_capture_digest(identity, item)
             evidence.append(item)
-        run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         # Only these six synthetic claims in the drill's own namespace.
         # Recheck the complete set after the last capture and before deleting
         # even one claim. The API also checks the UID on each deletion.
@@ -408,6 +425,8 @@ class VolumeDrill(DataDrill):
                     != item["sha256"]
                 ):
                     raise RuntimeError("physical archive changed")
+        self.verify_copy_wals(report)
+        run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         self.check_bindings(evidence, "source")
         for node in nodes:
             delete_resource(
@@ -468,6 +487,7 @@ class VolumeDrill(DataDrill):
                         ],
                         verified,
                     )
+        self.verify_copy_wals(report)
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         self.check_bindings(evidence, "restored")
         return evidence
