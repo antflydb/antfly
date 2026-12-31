@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
@@ -1260,6 +1261,12 @@ def _lookup_doc(stateful_api, table_name: str, key: str) -> dict | None:
         return None
 
 
+def _read_status(status: int | None) -> str:
+    if status is None:
+        return "transport"
+    return str(status) if type(status) is int and 100 <= status <= 599 else "invalid"
+
+
 def _lookup_doc_from_url(
     session: requests.Session,
     api_url: str,
@@ -1269,24 +1276,30 @@ def _lookup_doc_from_url(
     timeout_s=10.0,
     consistency: str | None = None,
     fields: str | None = None,
+    read_statuses: Counter[str] | None = None,
 ) -> dict | None:
     params = {}
     if consistency is not None:
         params["consistency"] = consistency
     if fields is not None:
         params["fields"] = fields
+    status = None
     try:
         response = session.get(
             f"{api_url}/tables/{table_name}/documents/{quote(key, safe='')}",
             params=params or None,
             timeout=timeout_s,
         )
-        if response.status_code >= 400:
+        status = response.status_code
+        if status >= 400:
             return None
         payload = response.json()
         return payload if isinstance(payload, dict) else None
     except (requests.RequestException, ValueError):
         return None
+    finally:
+        if read_statuses is not None:
+            read_statuses[_read_status(status)] += 1
 
 
 def _lookup_docs(
@@ -2340,6 +2353,7 @@ def _batch_cluster_docs_when_writable(
         mutation["deletes"] = list(deletes)
     deadline = time.monotonic() + timeout_s
     last_response: requests.Response | None = None
+    observing = False
     health_check: dict[str, int | tuple[int, ...]] = {}
     if offline_data:
         health_check["offline_data"] = offline_data
@@ -2451,6 +2465,12 @@ def _batch_cluster_docs_when_writable(
                 else time.monotonic() + observation_timeout_s
             )
             passes = matched = 0
+            # A missing inserted row and an unavailable read both fail
+            # verification. Count statuses separately because a 404 proves
+            # a deletion. Never retain read bodies, URLs or exception text.
+            observing = True
+            insert_reads: Counter[str] = Counter()
+            delete_reads: Counter[str] = Counter()
 
             def committed() -> bool:
                 nonlocal passes, matched
@@ -2469,6 +2489,7 @@ def _batch_cluster_docs_when_writable(
                         timeout_s=min(10.0, remaining),
                         consistency="read_index",
                         fields="*,_embeddings" if "_embeddings" in expected else None,
+                        read_statuses=insert_reads,
                     )
                     if not _matches_batch_document(actual, expected):
                         return False
@@ -2485,7 +2506,9 @@ def _batch_cluster_docs_when_writable(
                             timeout=min(10.0, remaining),
                         )
                     except requests.RequestException:
+                        delete_reads[_read_status(None)] += 1
                         return False
+                    delete_reads[_read_status(response.status_code)] += 1
                     # An unavailable read is not evidence of deletion.
                     if response.status_code != 404:
                         return False
@@ -2499,7 +2522,9 @@ def _batch_cluster_docs_when_writable(
             )
             assert confirmed, (
                 "uncertain transaction did not expose every expected document mutation; "
-                f"read passes={passes}, last pass matched={matched}/{len(docs) + len(deletes)}"
+                f"read passes={passes}, last pass matched={matched}/{len(docs) + len(deletes)}, "
+                f"insert_read_statuses={dict(sorted(insert_reads.items()))}, "
+                f"delete_read_statuses={dict(sorted(delete_reads.items()))}"
             )
             print("batch effects confirmed by document reads; batch was not replayed")
             return None
@@ -2508,6 +2533,12 @@ def _batch_cluster_docs_when_writable(
     except (AssertionError, requests.RequestException) as exc:
         # Preserve routing and proposal diagnostics for unresolved outcomes
         # before teardown removes this six-process cluster.
+        if observing:
+            status = last_response.status_code if last_response is not None else None
+            raise AssertionError(
+                f"write outcome unknown, batch readback failed: {exc}; "
+                f"last_status={status}\n{cluster.debug_logs()}"
+            ) from exc
         raise AssertionError(
             f"table {table_name} batch failed: {exc}; "
             f"last_status={last_response.status_code if last_response is not None else None}; "
@@ -5371,7 +5402,8 @@ def test_setup_batch_preserves_identity_after_split_conflict():
     )
     calls = []
 
-    def post(url, *, headers, json, timeout):
+    def post(url, *, headers, json, timeout, allow_redirects):
+        assert allow_redirects is False
         calls.append((url, headers, json))
         response = requests.Response()
         response.status_code, response._content = next(responses)
@@ -5740,6 +5772,70 @@ def test_setup_batch_observes_external_vectors_without_replaying(packed):
     }
 
 
+def test_setup_batch_reports_only_read_statuses_after_uncertain_write(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    def response(status, body):
+        result = requests.Response()
+        result.status_code = status
+        result.headers["X-Private"] = "private-header"
+        result._content = body
+        return result
+
+    # Bound the number of observations without relying on real-time sleeps.
+    def poll(probe, **options):
+        if "ready_when" in options:
+            return probe()
+        return any(probe() for _ in range(7))
+
+    monkeypatch.setitem(globals(), "wait_until", poll)
+    cluster = SimpleNamespace(
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://private-endpoint"],
+        debug_logs=lambda: "fixture logs",
+    )
+    session = Mock()
+    session.post.return_value = response(
+        409,
+        b'{"code":"transaction_outcome_unknown","retryable":false,"id":"private-id"}',
+    )
+    present = response(200, b'{"value":"private-value"}')
+    unavailable = response(503, b"private-body")
+    session.get.side_effect = [
+        response(404, b"private-missing"),
+        unavailable,
+        requests.ConnectionError("private-transport"),
+        response(200, b"private-invalid-json"),
+        present,
+        unavailable,
+        present,
+        requests.ReadTimeout("private-timeout"),
+        present,
+        response(200, b"private-not-deleted"),
+    ]
+    with pytest.raises(AssertionError, match="did not expose every expected") as caught:
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            "private-table",
+            inserts={"private-insert": {"value": "private-value"}},
+            deletes=("private-delete",),
+        )
+    detail = str(caught.value)
+    assert "read passes=7, last pass matched=1/2" in detail
+    assert (
+        "insert_read_statuses={'200': 4, '404': 1, '503': 1, 'transport': 1}" in detail
+    )
+    assert "delete_read_statuses={'200': 1, '503': 1, 'transport': 1}" in detail
+    assert "last_status=409" in detail and "fixture logs" in detail
+    assert "private-" not in detail
+    session.post.assert_called_once()
+    assert session.get.call_count == 10
+    for call in session.get.call_args_list:
+        assert call.kwargs["params"] == {"consistency": "read_index"}
+
+
 def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
     from types import SimpleNamespace
 
@@ -5757,9 +5853,12 @@ def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
         response._content = b"write outcome unknown"
         return response
 
-    def lookup(_session, _base, _table, key, *, timeout_s, consistency, fields):
+    def lookup(
+        _session, _base, _table, key, *, timeout_s, consistency, fields, read_statuses
+    ):
         assert consistency == "read_index"
         assert fields is None
+        read_statuses["200"] += 1
         calls.append(key)
         assert timeout_s == 10
         if key == "a" and calls.count(key) == 2:
