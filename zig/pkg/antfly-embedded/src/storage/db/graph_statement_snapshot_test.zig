@@ -133,6 +133,9 @@ test "retained graph statement cut binds protected membership to graph aliases a
     };
     defer seed_page.deinit();
     {
+        try std.testing.expectError(error.RetainedReadSequenceMismatch, seed_page.searchShard(a, &.{&.{}}));
+        // An empty rewrite still has to bind the original row grant.
+        try seed_page.bindScope(.{});
         var page = try seed_page.searchShard(a, &.{&.{}});
         defer page.result.deinit();
         try std.testing.expectEqual(1, page.result.hits.len);
