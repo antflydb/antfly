@@ -18,9 +18,11 @@
 // Model-family paths live in their own files; see each file's module doc.
 const deberta_family = @import("native/families/deberta.zig");
 const embedding_gemma2_family = @import("native/families/embedding_gemma2.zig");
+const gliner_family = @import("native/families/gliner.zig");
 test {
     _ = deberta_family;
     _ = embedding_gemma2_family;
+    _ = gliner_family;
 }
 // Family entry points reached from the model-independent code below.
 const debertaDisentangledAttentionBlasMaterialized = deberta_family.debertaDisentangledAttentionBlasMaterialized;
@@ -8304,6 +8306,17 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .logSoftmaxOp = &primLogSoftmaxOp,
     .maskedBceWithLogitsLoss = &maskedBceWithLogitsLossOp,
     .maskedBceWithLogitsBackward = &maskedBceWithLogitsBackwardOp,
+    .boundaryUpload = &gliner_family.boundaryUploadOp,
+    .boundaryWeight = &gliner_family.boundaryWeightOp,
+    .boundaryActivation = &gliner_family.boundaryActivationOp,
+    .boundaryDownload = &gliner_family.boundaryDownloadOp,
+    .boundaryLinear = &gliner_family.boundaryLinearOp,
+    .boundaryQkv = &gliner_family.boundaryQkvOp,
+    .boundaryFusedFfn = &gliner_family.boundaryFusedFfnOp,
+    .boundaryFusedFfnAvailable = &gliner_family.boundaryFusedFfnAvailableOp,
+    .boundaryEmbedding = &gliner_family.boundaryEmbeddingOp,
+    .boundaryKernel = &gliner_family.boundaryKernelOp,
+    .relativeBoundaryAttention = &gliner_family.relativeBoundaryAttentionOp,
 };
 
 fn enableRuntimeObservationOp(ctx: *anyopaque) void {
@@ -10842,7 +10855,7 @@ noinline fn shortLayerNormBackward(self: *NativeCompute, input: []const f32, gam
 }
 
 // Prepare fallible reads separately so dense slices keep their register ABI.
-inline fn prepareDataRead(ct: CT) !void {
+pub inline fn prepareDataRead(ct: CT) !void {
     const buf = toBuf(ct);
     if (buf.view_strides != null or buf.data.len == 0) try prepareDataReadCold(ct);
 }
