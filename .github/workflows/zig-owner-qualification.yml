@@ -39,7 +39,7 @@ on:
         default: ''
   push:
     branches: [main]
-    paths: ['zig/**', '.github/actions/setup-native-build-tools/**', 'scripts/test-lake-s3-integration.sh', '.github/workflows/zig-owner-qualification.yml', '.github/workflows/pr-ci.yml']
+    paths: ['zig/**', '.github/actions/setup-native-build-tools/**', 'scripts/test-lake-s3-integration.sh', 'scripts/*report_zig_archive*.py', 'scripts/zig_archive_sections.py', '.github/workflows/zig-owner-qualification.yml', '.github/workflows/pr-ci.yml']
   merge_group:
     types: [checks_requested]
   schedule:
@@ -90,7 +90,7 @@ jobs:
           else
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             git diff --name-only FETCH_HEAD HEAD > changed-paths.txt
-            if grep -Eq '^(zig/|.github/actions/setup-native-build-tools/|scripts/test-lake-s3-integration.sh|.github/workflows/(zig-owner-qualification|pr-ci).yml)' changed-paths.txt; then
+            if grep -Eq '^(zig/|.github/actions/setup-native-build-tools/|scripts/test-lake-s3-integration.sh|scripts/((test_)?report_zig_archive.*|zig_archive_sections).py|.github/workflows/(zig-owner-qualification|pr-ci).yml)' changed-paths.txt; then
               echo 'owners=true' >> "$GITHUB_OUTPUT"
             else
               echo 'owners=false' >> "$GITHUB_OUTPUT"
@@ -144,6 +144,7 @@ jobs:
         run: zig build storage-fd-admission-link-test -Dtarget=x86_64-linux-none -Dlink-libc=false -Doptimize=debug -Dstrip=true -j1
       - name: Negative guard and transport receipt tests
         run: |
+          python3 -m unittest discover -s scripts -p 'test_report_zig_archive*.py'
           python3 -m unittest discover -s zig/tools -p 'test_check_image_owner*.py'
           python3 -m unittest discover -s zig/tools -p 'test_check_owner_archive_symbols.py'
           python3 -m unittest discover -s zig/tools -p 'test_check_lake_execution_runtime.py'

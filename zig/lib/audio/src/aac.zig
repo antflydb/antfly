@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const root = @import("root");
+const shared_tables = @hasDecl(root, "antfly_tables") and root.antfly_tables != null;
 const builtin = @import("builtin");
 const fast_imdct = @import("imdct.zig");
 
@@ -1358,17 +1360,24 @@ fn buildAacSpectralLookup(comptime codes: anytype, comptime bits: anytype) [1 <<
     return table;
 }
 
-const aac_lookup1 = buildAacSpectralLookup(aac_codes1, aac_bits1);
-const aac_lookup2 = buildAacSpectralLookup(aac_codes2, aac_bits2);
-const aac_lookup3 = buildAacSpectralLookup(aac_codes3, aac_bits3);
-const aac_lookup4 = buildAacSpectralLookup(aac_codes4, aac_bits4);
-const aac_lookup5 = buildAacSpectralLookup(aac_codes5, aac_bits5);
-const aac_lookup6 = buildAacSpectralLookup(aac_codes6, aac_bits6);
-const aac_lookup7 = buildAacSpectralLookup(aac_codes7, aac_bits7);
-const aac_lookup8 = buildAacSpectralLookup(aac_codes8, aac_bits8);
-const aac_lookup9 = buildAacSpectralLookup(aac_codes9, aac_bits9);
-const aac_lookup10 = buildAacSpectralLookup(aac_codes10, aac_bits10);
-const aac_lookup11 = buildAacSpectralLookup(aac_codes11, aac_bits11);
+const SpectralTables = [11][1 << AAC_SPECTRAL_LOOKUP_BITS]AacSpectralLookup;
+pub const spectral_tables: SpectralTables = .{
+    buildAacSpectralLookup(aac_codes1, aac_bits1),
+    buildAacSpectralLookup(aac_codes2, aac_bits2),
+    buildAacSpectralLookup(aac_codes3, aac_bits3),
+    buildAacSpectralLookup(aac_codes4, aac_bits4),
+    buildAacSpectralLookup(aac_codes5, aac_bits5),
+    buildAacSpectralLookup(aac_codes6, aac_bits6),
+    buildAacSpectralLookup(aac_codes7, aac_bits7),
+    buildAacSpectralLookup(aac_codes8, aac_bits8),
+    buildAacSpectralLookup(aac_codes9, aac_bits9),
+    buildAacSpectralLookup(aac_codes10, aac_bits10),
+    buildAacSpectralLookup(aac_codes11, aac_bits11),
+};
+const spectral = if (shared_tables)
+    @extern(*const SpectralTables, .{ .name = "antfly_aac_spectral_v1", .visibility = .hidden })
+else
+    &spectral_tables;
 
 const AacSpectralCodebook = struct {
     dimensions: u8,
@@ -4264,7 +4273,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 0,
             .codes = &aac_codes1,
             .bits = &aac_bits1,
-            .lookup = &aac_lookup1,
+            .lookup = &spectral[0],
         },
         2 => .{
             .dimensions = 4,
@@ -4273,7 +4282,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 3,
             .codes = &aac_codes2,
             .bits = &aac_bits2,
-            .lookup = &aac_lookup2,
+            .lookup = &spectral[1],
         },
         3 => .{
             .dimensions = 4,
@@ -4282,7 +4291,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 3,
             .codes = &aac_codes3,
             .bits = &aac_bits3,
-            .lookup = &aac_lookup3,
+            .lookup = &spectral[2],
         },
         4 => .{
             .dimensions = 4,
@@ -4291,7 +4300,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 3,
             .codes = &aac_codes4,
             .bits = &aac_bits4,
-            .lookup = &aac_lookup4,
+            .lookup = &spectral[3],
         },
         5 => .{
             .dimensions = 2,
@@ -4300,7 +4309,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 9,
             .codes = &aac_codes5,
             .bits = &aac_bits5,
-            .lookup = &aac_lookup5,
+            .lookup = &spectral[4],
         },
         6 => .{
             .dimensions = 2,
@@ -4309,7 +4318,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 9,
             .codes = &aac_codes6,
             .bits = &aac_bits6,
-            .lookup = &aac_lookup6,
+            .lookup = &spectral[5],
         },
         7 => .{
             .dimensions = 2,
@@ -4318,7 +4327,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 8,
             .codes = &aac_codes7,
             .bits = &aac_bits7,
-            .lookup = &aac_lookup7,
+            .lookup = &spectral[6],
         },
         8 => .{
             .dimensions = 2,
@@ -4327,7 +4336,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 8,
             .codes = &aac_codes8,
             .bits = &aac_bits8,
-            .lookup = &aac_lookup8,
+            .lookup = &spectral[7],
         },
         9 => .{
             .dimensions = 2,
@@ -4336,7 +4345,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 13,
             .codes = &aac_codes9,
             .bits = &aac_bits9,
-            .lookup = &aac_lookup9,
+            .lookup = &spectral[8],
         },
         10 => .{
             .dimensions = 2,
@@ -4345,7 +4354,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 13,
             .codes = &aac_codes10,
             .bits = &aac_bits10,
-            .lookup = &aac_lookup10,
+            .lookup = &spectral[9],
         },
         11 => .{
             .dimensions = 2,
@@ -4354,7 +4363,7 @@ fn aacSpectralCodebook(band_type: u4) !AacSpectralCodebook {
             .radix = 17,
             .codes = &aac_codes11,
             .bits = &aac_bits11,
-            .lookup = &aac_lookup11,
+            .lookup = &spectral[10],
         },
         else => error.UnsupportedAudioFormat,
     };

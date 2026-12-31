@@ -635,7 +635,7 @@ fn writeCanonicalJsonValue(alloc: std.mem.Allocator, writer: *std.Io.Writer, val
                     } else {
                         const keys = try alloc.alloc([]const u8, object.count());
                         @memcpy(keys, object.keys());
-                        stable_sort.sort([]const u8, keys, {}, lessThanString);
+                        stable_sort.strings(keys);
                         frames.append(frame_alloc, .{ .object = .{ .map = object, .keys = keys } }) catch |err| {
                             alloc.free(keys);
                             return err;
@@ -1108,7 +1108,7 @@ fn hashValue(
                 keys[key_index] = entry.key_ptr.*;
                 key_index += 1;
             }
-            stable_sort.sort([]const u8, keys, {}, lessThanString);
+            stable_sort.strings(keys);
             hashInt(hasher, u64, @intCast(keys.len));
             for (keys) |key| {
                 hashBytes(hasher, key);
@@ -1140,10 +1140,6 @@ fn comparableObjectFieldCount(object: std.json.ObjectMap) usize {
 
 fn isIgnoredSystemField(field: []const u8) bool {
     return std.mem.eql(u8, field, "_timestamp") or std.mem.eql(u8, field, "_id");
-}
-
-fn lessThanString(_: void, lhs: []const u8, rhs: []const u8) bool {
-    return std.mem.lessThan(u8, lhs, rhs);
 }
 
 test "document content hash ignores field order and injected system fields" {

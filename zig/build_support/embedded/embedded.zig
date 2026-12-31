@@ -318,6 +318,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     else
         &.{native_enrichment};
     const native_storage = if (antfly_imports.storage_boundary.shared_core) blk: {
+        capi_mod.addImport("antfly_runtime_tables", b.modules.get("antfly_runtime_tables").?);
         const owner_options = b.addOptions();
         owner_options.addOption(bool, "shared_storage_core", true);
         owner_options.addOption(bool, "storage_engine_owner", true);

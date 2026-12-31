@@ -581,7 +581,7 @@ pub const SegmentWriter = struct {
         const pairs = try self.alloc.alloc(u64, ordinals.len);
         defer self.alloc.free(pairs);
         for (ordinals, 0..) |ordinal, doc| pairs[doc] = (@as(u64, ordinal) << 32) | doc;
-        stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
+        stable_sort.ids(u64, pairs);
         const bytes = try self.alloc.alloc(u8, inverse_header_size + pairs.len * inverse_pair_size);
         errdefer self.alloc.free(bytes);
         encodeInverseHeader(bytes[0..inverse_header_size], @intCast(pairs.len));
@@ -6936,7 +6936,7 @@ fn appendMergedDocVersions(alloc: Allocator, sink: *SegmentSink, built_fields: *
 
 fn appendMergedInverseOrdinals(alloc: Allocator, sink: *SegmentSink, field: *BuiltField, pairs: []u64) !void {
     for (pairs) |pair| if (pair >> 32 == 0) return;
-    stable_sort.sort(u64, pairs, {}, std.sort.asc(u64));
+    stable_sort.ids(u64, pairs);
     const start = sink.len();
     sink.beginSection();
     var header: [inverse_header_size]u8 = undefined;

@@ -883,7 +883,7 @@ const ProcessRwLock = struct {
 };
 
 var root_lock_registry_mutex: std.atomic.Mutex = .unlocked;
-var root_lock_registry: std.StringHashMapUnmanaged(*RootLockState) = .empty;
+var root_lock_registry: @import("../common/string_pointer_map.zig").StringPointerMap(RootLockState) = .empty;
 
 fn retainRootLockState(root_identity: []const u8) !*RootLockState {
     lockWorkerMutex(&root_lock_registry_mutex);

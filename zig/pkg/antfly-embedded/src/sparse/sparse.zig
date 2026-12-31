@@ -2260,7 +2260,7 @@ fn incarnationWorkingBytes(txn: anytype, data: []const u8, docmap: bool, id: ?u6
         txn: @TypeOf(txn),
         bytes: u64,
         streaming: bool,
-        seen: [4096]?u64 = @splat(null),
+        seen: [4096]?u64,
         fn documentNumber(self: *@This(), doc_num: u64) !void {
             const slot = doc_num % self.seen.len;
             if (self.seen[slot]) |previous| if (previous == doc_num) return;
@@ -2309,7 +2309,10 @@ fn incarnationWorkingBytes(txn: anytype, data: []const u8, docmap: bool, id: ?u6
         }
     };
     _ = try immutableVersion(data);
-    var context: Context = .{ .txn = txn, .streaming = streaming, .bytes = std.math.mul(u64, data.len, 4) catch return error.ResourceBudgetExceeded };
+    var context: Context = .{ .txn = txn, .seen = undefined, .streaming = streaming, .bytes = std.math.mul(u64, data.len, 4) catch return error.ResourceBudgetExceeded };
+    // Fill typed blocks to avoid a 64 KiB null literal per specialization.
+    const blocks: *[64][64]?u64 = @ptrCast(&context.seen);
+    @memset(blocks, @splat(null));
     if (docmap) {
         _ = try forEachStoredDocMapEntry(txn, id.?, data, &context, Context.document);
     } else if (posting_pages.paged(data)) {
@@ -6592,7 +6595,7 @@ pub const SparseIndex = struct {
 
         const sorted = try alloc.dupe(u32, ordinals);
         defer alloc.free(sorted);
-        stable_sort.sort(u32, sorted, {}, std.sort.asc(u32));
+        stable_sort.ids(u32, sorted);
 
         var previous: ?u32 = null;
         for (sorted) |ordinal| {

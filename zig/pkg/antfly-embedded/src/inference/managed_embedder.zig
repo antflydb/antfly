@@ -425,7 +425,7 @@ const BedrockCredentialPool = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
-    by_region: std.StringHashMapUnmanaged(*bedrock_provider.CredentialCache) = .empty,
+    by_region: @import("../common/string_pointer_map.zig").StringPointerMap(bedrock_provider.CredentialCache) = .empty,
 
     fn init(alloc: std.mem.Allocator, io: std.Io) BedrockCredentialPool {
         return .{ .alloc = alloc, .io = io };
@@ -449,9 +449,9 @@ const BedrockCredentialPool = struct {
     pub fn deinit(self: *BedrockCredentialPool) void {
         var iterator = self.by_region.iterator();
         while (iterator.next()) |entry| {
-            entry.value_ptr.*.deinit(self.alloc);
-            self.alloc.destroy(entry.value_ptr.*);
-            self.alloc.free(entry.key_ptr.*);
+            entry.value.deinit(self.alloc);
+            self.alloc.destroy(entry.value);
+            self.alloc.free(entry.key);
         }
         self.by_region.deinit(self.alloc);
         self.* = undefined;

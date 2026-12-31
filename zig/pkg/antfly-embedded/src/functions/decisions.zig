@@ -73,6 +73,21 @@ pub const EmbeddingOptions = struct {
     min_similarity: ?f64 = null,
     min_margin: ?f64 = null,
     calibration_id: ?[]const u8 = null,
+    // Build the intermediate object directly. The provider serializer
+    // consumes these borrowed strings before its request arena is released.
+    pub fn wireValue(self: @This(), arena: std.mem.Allocator) !Json {
+        var opts = std.json.ObjectMap{};
+        const field_count = @typeInfo(EmbeddingOptions).@"struct".field_names.len;
+        if (field_count != 5) @compileError("update the embedding options wire fields");
+        try opts.ensureTotalCapacity(arena, field_count);
+        opts.putAssumeCapacity("task_type", .{ .string = @tagName(self.task_type) });
+        opts.putAssumeCapacity("dimensions", .{ .integer = self.dimensions });
+        if (self.min_similarity) |value| opts.putAssumeCapacity("min_similarity", .{ .float = value });
+        if (self.min_margin) |value| opts.putAssumeCapacity("min_margin", .{ .float = value });
+        if (self.calibration_id) |value| opts.putAssumeCapacity("calibration_id", .{ .string = value });
+        return .{ .object = opts };
+    }
+
     pub fn validate(self: @This()) !void {
         if (self.dimensions == 0) return error.InvalidDeciderConfig;
         if (self.min_similarity) |v| if (!std.math.isFinite(v) or v < -1 or v > 1) return error.InvalidDeciderConfig;
@@ -348,7 +363,7 @@ pub fn wireRequest(a: std.mem.Allocator, cfg: DeciderConfig, input: []const u8, 
         const selector = if (cfg.provider == .cloudflare) model[(std.mem.lastIndexOfScalar(u8, model, '/') orelse return error.InvalidDeciderConfig) + 1 ..] else model;
         return std.json.Stringify.valueAlloc(a, .{ .model = selector, .state = input, .questions = upstream }, .{});
     }
-    const options: ?Json = if (cfg.embedding_options) |configured| try std.json.parseFromSliceLeaky(Json, temporary, try std.json.Stringify.valueAlloc(temporary, configured, .{ .emit_null_optional_fields = false }), .{}) else null;
+    const options: ?Json = if (cfg.embedding_options) |configured| try configured.wireValue(temporary) else null;
     return contract.requestJson(a, cfg.modelName(), input, questions, options, cfg.model_identity);
 }
 pub fn parseConfig(a: std.mem.Allocator, v: Json) !DeciderConfig {
@@ -361,7 +376,10 @@ pub fn parseConfig(a: std.mem.Allocator, v: Json) !DeciderConfig {
 }
 pub const Descriptor = struct { function: Function, result: enum { json, string, number }, argument_count: usize, external_io: bool = true, nullable: bool = true, execution_stable: bool = true, batchable: bool = true };
 pub fn descriptor(name: []const u8) ?Descriptor {
-    const f = std.meta.stringToEnum(Function, name) orelse return null;
+    return describeFunction(std.meta.stringToEnum(Function, name) orelse return null);
+}
+
+pub fn describeFunction(f: Function) Descriptor {
     return .{ .function = f, .result = switch (f) {
         .ai_decide => .json,
         .ai_choice => .string,

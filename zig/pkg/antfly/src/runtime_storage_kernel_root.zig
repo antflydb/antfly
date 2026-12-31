@@ -15,6 +15,7 @@
 
 //! Compiled owner of the storage_kernel runtime entry points.
 
+pub const antfly_tables = @import("antfly_runtime_tables").native;
 pub const antfly_sources = @import("source_owner_storage.zig");
 
 // This archive owns durable projection. Trace it independently of the pause fixture.
@@ -54,6 +55,9 @@ comptime {
 }
 comptime {
     _ = @import("antfly_local_sources").capi_db;
+    // Every non-inference server role links this archive. Keep the shared
+    // leaf functions here so they reuse its standard library and panic code.
+    @import("runtime_functions.zig").provide();
 }
 
 const lite_runtime = @import("cmd/lite.zig");
