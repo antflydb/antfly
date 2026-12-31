@@ -11655,6 +11655,47 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             graph,
         )
 
+    def test_retained_match_anchors_share_the_search_row_grant_encoding(self):
+        api = ROOT / "antfly/src/api"
+        auth = (api / "query_authorization.zig").read_text()
+        encoder = function_flow(auth, "filterWithRowGrantAlloc")
+        self.assertIn("returnalloc.dupe(u8,row_filter_json)", encoder)
+        self.assertIn(
+            r'"{{\"conjuncts\":[{s},{s}]}}",.{filter_json,row_filter_json}', encoder
+        )
+        server = (api / "http_server.zig").read_text()
+        for producer in (
+            "injectRowFilterIntoSearchRequest",
+            "injectRowFilterIntoScanRequest",
+        ):
+            flow = function_flow(server, producer)
+            self.assertIn(
+                ".filterWithRowGrantAlloc(alloc,req.filter_query_json,row_filter_json)",
+                flow,
+            )
+            self.assertIn("req.filter_query_json=effective;", flow)
+        reads = (api / "table_reads.zig").read_text()
+        anchor = function_flow(reads, "completeGraphMatchAnchorFilterAlloc")
+        self.assertIn("constfilter=anchor.filter.filter_query_json;", anchor)
+        self.assertIn("constauthorization=req.authorization_filter_query_json;", anchor)
+        self.assertIn(
+            'returntryquery_authorization.filterWithRowGrantAlloc(alloc,filterorelse"",authorization);',
+            anchor,
+        )
+        owner = function_flow(reads, "prepareInlineAuthority")
+        self.assertLess(
+            owner.index("trylocal_query_contract.validateInlineAuthority(a,req.*);"),
+            owner.index('req.authorization_filter_query_json="";'),
+        )
+        contract = (
+            ROOT / "antfly-embedded/src/api/query_execution_contract.zig"
+        ).read_text()
+        self.assertIn(
+            "stripInjectedPolicyAlloc(a,req.filter_query_json,req.authorization_filter_query_json)"
+            "orelsereturnerror.Forbidden;",
+            function_flow(contract, "validateInlineAuthority"),
+        )
+
     def test_graph_alias_inherits_source_cut_after_physical_resolution(self):
         graph = (ROOT / "antfly/src/api/distributed_graph.zig").read_text()
         flow = function_flow(graph, "ensureTable")
@@ -14034,9 +14075,23 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertNotIn("req.recorded_context_audience=null", capture)
         self.assertLess(
             capture.index(
-                "tryself.requirePublicationAudienceAt(tryinput.pins[0].documentReadTxn(),req.recorded_context_audience.?)"
+                "tryself.requireRankedAudience(req,&input.reader,input.pins,"
             ),
             capture.index("input.reader.request.defer_stored_projection=false"),
+        )
+        self.assertLess(
+            capture.index("tryself.requireRankedAudience(req,&reader,vectors,"),
+            capture.index("tryself.bindStatementFence(&reader,held_fence)"),
+        )
+        captured = function_flow(db, "requireRankedAudience")
+        self.assertIn("req.recorded_context_audienceorelsereturn", captured)
+        self.assertIn(
+            "tryself.requirePublicationAudienceAt(&reader.txn,audience)", captured
+        )
+        self.assertIn(
+            "for(vectors)|*pin|{trydb_query_search.checkSearchRequestDeadline(req);"
+            "tryself.requirePublicationAudienceAt(trypin.documentReadTxn(),audience);}",
+            captured,
         )
         delivery = function_flow(db, "validateDelivery")
         self.assertLess(
