@@ -5075,6 +5075,68 @@ def test_history_needs_replay_and_stable_journal(
 
 
 @pytest.mark.parametrize(
+    "relative,body",
+    [
+        ("snapshots/locator.v2.part", b""),
+        ("snapshots/locator.v2", b"interrupted"),
+        ("custom/17-1-4-27-2.v2.part", b""),
+        ("custom/managed-79-" + "ab" * 32 + ".v2", b""),
+        ("custom/cohort-v1-" + "cd" * 32 + ".v2.part", b""),
+        ("custom/locator.v2.part", b"\x80"),
+        ("custom/locator.v2.part", (0x80000000 + 4096).to_bytes(4, "little")),
+        ("custom/locator.v2", bytes(4) + b"AFSNAP2\x00"),
+    ],
+)
+def test_detached_raft_transport_requires_separate_verification(
+    tmp_path, relative, body
+):
+    root = tmp_path / "detached"
+    spool = root / relative
+    spool.parent.mkdir(parents=True)
+    # An interrupted upload can predate the first voter WAL or payload byte.
+    spool.write_bytes(body)
+    with pytest.raises(ValueError, match="unresolved Raft snapshot transfer"):
+        retention.directory_envelope_members(root)
+
+
+def test_raft_transport_probe_pins_unrelated_v2_generation(tmp_path):
+    journal = tmp_path / "quepaxa-results.v2"
+    journal.write_bytes(b"QRA4" + bytes(96))
+    _, _, pins, _ = retention.directory_envelope_members(tmp_path)
+    assert retention.current_generations(pins.items())
+    journal.write_bytes(bytes(4) + b"AFSNAP2\x00")
+    assert not retention.current_generations(pins.items())
+    with pytest.raises(ValueError, match="unresolved Raft snapshot transfer"):
+        retention.directory_envelope_members(tmp_path)
+
+
+def test_raft_transport_probe_limits_sparse_reads_and_rejects_short_io(
+    tmp_path, monkeypatch
+):
+    from contextlib import nullcontext
+
+    from recovery import retained_inventory
+
+    spool = tmp_path / "custom.v2"
+    spool.touch()
+    reads = []
+
+    def probe(pins):
+        assert pins[0][0] == spool
+
+        def read1(limit):
+            reads.append(limit)
+            return bytes(11)
+
+        return nullcontext((SimpleNamespace(read1=read1), 8 << 30))
+
+    monkeypatch.setattr(retained_inventory, "open_pinned", probe)
+    with pytest.raises(ValueError, match="short Raft snapshot transfer header"):
+        retention.directory_envelope_members(tmp_path)
+    assert reads == [12]
+
+
+@pytest.mark.parametrize(
     ("change", "exit_code"),
     [
         ("rewrapped", 0),
@@ -5095,6 +5157,7 @@ def test_history_needs_replay_and_stable_journal(
         ("invalid_digest", 2),
         ("replaced_during_scan", 2),
         ("staged", 2),
+        ("transport_spool", 2),
         ("unexpected_directory", 2),
         ("unexpected_retained_directory", 2),
         ("narrow_root", 2),
@@ -5167,6 +5230,12 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         copies = [dict(copies[0], owner="opaque")]
     if change == "staged":
         current.with_suffix(".snap.tmp-1").touch()
+    if change == "transport_spool":
+        # The HTTP store is rooted beside the group tree. Fully verified
+        # state and retained receipts cannot clear its separate transfer.
+        transport = tmp_path / "snapshots"
+        transport.mkdir()
+        (transport / "17-1-4-27-2.v2.part").touch()
     if change in ("unexpected_directory", "unexpected_retained_directory"):
         parent = (
             retained.parent
@@ -5214,6 +5283,7 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
     monkeypatch.setattr(retention, "native_report", verify)
     inventory = tmp_path / "inventory.json"
     inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+    root = {"narrow_root": wal, "transport_spool": tmp_path}.get(change, node)
     assert (
         retention.main(
             [
@@ -5223,7 +5293,7 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
                 "--directory-keyring",
                 str(keys),
                 "--directory-envelope-root",
-                str(wal if change == "narrow_root" else node),
+                str(root),
                 "--max-input-bytes",
                 "100",
             ]

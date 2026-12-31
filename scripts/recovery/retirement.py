@@ -147,7 +147,9 @@ from recovery.retained_inventory import (
     match_history_pin,
     native_primary_owner_groups,
     raft_snapshot_members,
+    RAFT_TRANSPORT_SUFFIXES,
     RaftSnapshotIndex,
+    reserved_raft_transport,
 )
 from recovery.retained_inventory import (
     inventory as local_inventory,
@@ -1105,6 +1107,21 @@ def conflicting_table_siblings(reports):
     return conflicts
 
 
+def _raft_transport_walks(path, bindings):
+    # A file, a directory, or anything inside one at a reserved transport
+    # name contradicts a settled disk walk. Scope this to the declared
+    # roots. A sibling mirror may independently use the same file name.
+    for depth, name in enumerate(reversed(path.parts)):
+        if not name.endswith(RAFT_TRANSPORT_SUFFIXES):
+            continue
+        member = path.parents[depth - 1] if depth else path
+        if reserved_raft_transport(member):
+            for parent in (member, *member.parents):
+                walk = ("directory_walk", parent)
+                if walk in bindings:
+                    yield walk
+
+
 def inventory_walk_conflicts(bindings, conflicts):
     """A complete walk must agree with individually pinned files in other scopes."""
     # Equal-root membership and exact file digests are already compared by
@@ -1156,6 +1173,10 @@ def inventory_walk_conflicts(bindings, conflicts):
             path = key[1]
             # Complete walks own their reserved names regardless of how
             # another scope classified a detached or archived copy.
+            if "directory_walk" in families:
+                for walk in _raft_transport_walks(path, bindings):
+                    yield walk
+                    yield key
             if journals:
                 for member in quepaxa_siblings.controls(path):
                     # The physical walk requires a regular file at this

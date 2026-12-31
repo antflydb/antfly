@@ -2375,6 +2375,9 @@ def _assert_wal_files_survive_reconciliation(base, entry, report, files):
     [
         ("raft", "node-4/snapshots/state-28-3.snap.tmp-123"),
         ("raft", "node-4/snapshots/retained/interrupted.afe"),
+        ("raft", "node-4/transport/17-1-4-27-2.v2.part"),
+        ("raft", "node-4/transport/managed-79-" + "ab" * 32 + ".v2"),
+        ("raft", "node-4/transport/cohort-v1-" + "cd" * 32 + ".v2.part/offline.afe"),
         ("raft", "node-4/retained/directory.key"),
         ("raft", "node-4/retained/directory.key/offline.afe"),
         ("quepaxa", "node-5/wal/directory.key"),
@@ -13307,6 +13310,70 @@ def test_mounted_snapshot_rechecks_generation_after_key_read(
     assert "dependency_manifest" not in result
 
 
+def test_raft_transport_reserves_only_transfer_names_in_covered_trees(tmp_path):
+    root = tmp_path / "disk"
+    walk = ("directory_walk", root)
+    bindings = {walk: frozenset()}
+    for name in (
+        "group-17/node-4/quepaxa-results.v2",
+        "snapshots/state-2-1.snap",
+        "archive/cohort-v11-image.v2",
+        "archive/managed-790-image.v2",
+        "archive/17-1-4-27.v2",
+        "archive/notes.v2",
+    ):
+        path = root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"QRA4" + bytes(96))
+        bindings[("retained_path", path)] = "ad" * 32
+    assert not list(evidence.inventory_walk_conflicts(bindings, set()))
+    evidence.verify_mounted_files({root: "restored"}, {"restored"}, {})
+
+    # The detached transport directory has no voter to supply a WAL root.
+    interrupted = root / "snapshots" / "custom.v2.part"
+    interrupted.mkdir()
+    archive = ("archive_walk", interrupted)
+    assert set(
+        evidence.inventory_walk_conflicts({**bindings, archive: frozenset()}, set())
+    ) == {walk, archive}
+    with pytest.raises(ValueError, match="unresolved Raft snapshot transfer"):
+        evidence.verify_mounted_files({root: "restored"}, {"restored"}, {})
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "replica/snapshots/17-1-4-27-2.v2",
+        "restored-compute-4/snapshots/locator.v2",
+        "restored-ebs/custom/cohort-v1-" + "ab" * 32 + ".v2",
+        "restored-compute-4/custom/locator.v2",
+    ],
+)
+def test_mounted_raft_transport_blocks_retirement_until_removed(
+    mounted_plan, tmp_path, relative
+):
+    _, reconcile = mounted_plan
+    committed = tmp_path / relative
+    committed.parent.mkdir(parents=True)
+    part = committed.with_suffix(".v2.part")
+    part.touch()
+
+    def blocked():
+        result = reconcile()
+        outcome = result["fleet"]["snapshot_recovery"]
+        assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+        assert "unresolved Raft snapshot transfer" in outcome["reason"]
+        assert "dependency_manifest" not in result
+
+    blocked()
+    part.write_bytes((0x80000000 + 4096).to_bytes(4, "little") + b"AFSNAP2\x00")
+    blocked()
+    part.rename(committed)
+    blocked()
+    committed.unlink()
+    assert reconcile()["status"] == evidence.CLEAR
+
+
 @pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
 def test_mounted_raft_snapshot_requires_audit_for_every_name(
     mounted_plan, mixed_snapshots, tmp_path, provider
@@ -13348,7 +13415,17 @@ def test_mounted_raft_snapshot_requires_audit_for_every_name(
         extra.unlink()
 
 
-@pytest.mark.parametrize("cut", ["absent", "no-links", "retained", "staging"])
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "absent",
+        "no-links",
+        "retained",
+        "staging",
+        "transport-absent",
+        "transport-empty",
+    ],
+)
 def test_mounted_raft_snapshot_keeps_listing_through_publication(
     tmp_path, monkeypatch, cut
 ):
@@ -13356,14 +13433,18 @@ def test_mounted_raft_snapshot_keeps_listing_through_publication(
     snapshots = root / "snapshots"
     retained = snapshots / "retained"
     pins = evidence.SnapshotPaths()
-    if cut != "absent":
+    transport = cut.startswith("transport-")
+    if cut == "transport-empty":
+        snapshots.mkdir()
+    elif not transport and cut != "absent":
         snapshots.mkdir()
         current = snapshots / "state-4-1.snap"
         current.write_bytes(b"snapshot")
         pins.payloads[current] = hashlib.sha256(current.read_bytes()).hexdigest()
         if cut != "no-links":
             retained.mkdir()
-    pins.register_raft_snapshots([snapshots], pins.payloads)
+    if not transport:
+        pins.register_raft_snapshots([snapshots], pins.payloads)
     scan = evidence.MountedGenerations()
     evidence.verify_mounted_files(
         {root: "voter"}, {"voter"}, {}, inventory=pins, generations=scan
@@ -13379,12 +13460,16 @@ def test_mounted_raft_snapshot_keeps_listing_through_publication(
 
     monkeypatch.setattr(snapshot_audit, "file_generation", coarse)
     monkeypatch.setattr("recovery.generations.file_generation", coarse)
-    retained.mkdir(parents=True, exist_ok=True)
-    extra = (
-        snapshots / "state-8-2.snap.tmp-31"
-        if cut == "staging"
-        else retained / ("ab" * 32 + ".snap")
-    )
+    if transport:
+        snapshots.mkdir(exist_ok=True)
+        extra = snapshots / "17-1-4-27-2.v2.part"
+    else:
+        retained.mkdir(parents=True, exist_ok=True)
+        extra = (
+            snapshots / "state-8-2.snap.tmp-31"
+            if cut == "staging"
+            else retained / ("ab" * 32 + ".snap")
+        )
     extra.write_bytes(b"arrived after the walk")
     with pytest.raises(ValueError, match="mounted snapshot changed"):
         scan.check()

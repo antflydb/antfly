@@ -25,7 +25,7 @@ from itertools import chain
 from pathlib import Path
 
 from recovery import managed_generations, quepaxa_siblings, raft_transfer
-from recovery.generations import current_generations
+from recovery.generations import DirectoryListing, current_generations
 from recovery.standby_inventory import (
     PLAINTEXT_METADATA,
     SEED_NAMES,
@@ -82,6 +82,7 @@ from recovery.retained_inventory import (
     RESTORE_SOURCE,
     match_history_pin,
     primary_spool_member,
+    require_settled_raft_transport,
     restore_primary_envelopes,
     restore_source_envelopes,
     restore_spool_inventory,
@@ -1178,6 +1179,7 @@ def verify_mounted_files(
             raise ValueError("invalid mounted repository directory")
         if not directory and not stat.S_ISREG(info.st_mode):
             raise ValueError("unexpected mounted snapshot member")
+        require_settled_raft_transport(path, None if directory else generation)
         if not isinstance(aggregate, MountedArtifact) and path.name in {
             "artifact.key",
             "artifact.key.lock",
@@ -1245,6 +1247,15 @@ def verify_mounted_files(
                 raise ValueError("repeated mounted file")
         identities[identity] = scope
         if directory:
+            # The HTTP store is independent of the voter snapshot listings
+            # above. Pin even an empty store or an absent default root until
+            # publication, including on filesystems with coarse timestamps.
+            transport_names = (
+                set()
+                if path.name == "snapshots" and path not in inventory.raft_snapshots
+                else None
+            )
+            missing_transport = path in scan.roots and path.name != "snapshots"
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 if file_generation(os.fstat(fd)) != generation:
@@ -1252,6 +1263,10 @@ def verify_mounted_files(
                 with os.scandir(fd) as entries:
                     for entry in entries:
                         child = path / entry.name
+                        if transport_names is not None:
+                            transport_names.add(entry.name)
+                        if entry.name == "snapshots":
+                            missing_transport = False
                         # A newly discovered sibling can contain a separately
                         # pinned root, e.g. one sealed generation. Its own
                         # pending entry preserves the approved mount and owner.
@@ -1262,6 +1277,12 @@ def verify_mounted_files(
                         pending.append((child, scope, aggregate))
             finally:
                 os.close(fd)
+            if transport_names is not None:
+                scan.directory_listings.append(
+                    (path, DirectoryListing(frozenset(transport_names)))
+                )
+            if missing_transport and path / "snapshots" not in inventory.raft_snapshots:
+                scan.directory_listings.append((path / "snapshots", None))
             continue
         # Raft may hard-link snapshots within one restore. All names of
         # each restored inode must be accounted for by that same restore.
