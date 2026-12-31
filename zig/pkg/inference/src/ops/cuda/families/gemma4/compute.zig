@@ -1858,20 +1858,20 @@ pub fn projectorResidencyRequested(self: *const CudaCompute) bool {
 
 pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
-    const planned = sm121 and (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
+    // The kernels index the grid per row (`row % grid_x`, `row / grid_x %
+    // grid_y`), so any image size and any number of equal images fit; a
+    // largest-budget image (9,882 patches) takes the fused op too, where it
+    // used to fall back to a norm, four transposes and a rotary per q and k.
     const supported = switch (params.head_dim) {
-        64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.head_rms_rope_two_axis_d64_f32 != null,
+        64 => params.hidden == 768 and self.kernels.head_rms_rope_two_axis_d64_f32 != null,
         72 => params.hidden == 1152 and self.kernels.spatial_rms_rope_f32_hd72 != null,
         else => false,
     };
-    if (!supported or params.rows == 0 or params.rows > 4 * 3136 or
+    if (!supported or params.rows == 0 or
         params.stride != 0 or params.start != 0 or params.rotate != 1 or params.weighted != 1 or params.cached_rotary != 0 or
         params.grid_x == 0 or params.grid_y == 0 or
-        @as(u64, params.grid_x) * params.grid_y > 3136 or
         params.rows % (@as(u64, params.grid_x) * params.grid_y) != 0 or
-        params.rows / (@as(u64, params.grid_x) * params.grid_y) > 4 or
         !std.math.isFinite(params.eps) or params.eps <= 0 or
         !std.math.isFinite(params.theta) or params.theta <= 0 or !std.math.isFinite(params.scale)) return null;
     const source = tensorFromCt(input);
@@ -2530,7 +2530,9 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
     };
     const weight = try cb.fromFloat32Shape(&weights, &.{64});
     defer cb.free(weight);
-    for ([_][3]usize{ .{ 1, 1, 1 }, .{ 7, 5, 2 }, .{ 48, 48, 1 }, .{ 56, 56, 1 } }) |geometry| {
+    // Past the 3,136-patch grid: the largest image budget (9,882 patches) and
+    // a batch of equal grids beyond four.
+    for ([_][3]usize{ .{ 1, 1, 1 }, .{ 7, 5, 2 }, .{ 48, 48, 1 }, .{ 56, 56, 1 }, .{ 99, 100, 1 }, .{ 5, 3, 7 } }) |geometry| {
         const rows = geometry[0] * geometry[1] * geometry[2];
         const input = try a.alloc(f32, rows * 768);
         defer a.free(input);
@@ -2579,11 +2581,13 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
             compute.kernels.head_rms_rope_two_axis_d64_f32 = null;
             try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
             compute.kernels.head_rms_rope_two_axis_d64_f32 = original_kernel;
+            // F32 throughout: no plan or qualification flag is needed.
             const plan = compute.gemma4.native_plan;
             const legacy = compute.gemma4.e4b_sm89_qualified;
             compute.gemma4.native_plan = null;
             compute.gemma4.e4b_sm89_qualified = false;
-            try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
+            const unplanned = (try cb.visionNormRope(tensor, weight, params)) orelse return error.MissingFusedVisionRope;
+            cb.free(unplanned);
             compute.gemma4.native_plan = plan;
             compute.gemma4.e4b_sm89_qualified = legacy;
         }
