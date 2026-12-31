@@ -193,6 +193,10 @@ const Options = struct {
     qwen3vl_parity_json_path: ?[]const u8 = null,
     qwen3vl_parity_patch_path: ?[]const u8 = null,
     qwen3vl_parity_logits_path: ?[]const u8 = null,
+    /// Measurement: write the prompt's last-row logits (the first generated
+    /// token's distribution) as little-endian F32 to this path, for
+    /// comparing kernels' numerics against a reference runtime.
+    prefill_logits_path: ?[]const u8 = null,
     kernel_jit: kernel_jit.Config = .{},
     kernel_jit_options_explicit: bool = false,
     kernel_jit_mode_explicit: bool = false,
@@ -1254,6 +1258,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .pjrt_admission = if (explicit_partition_backend == .pjrt) &pjrt_admission_policy else null,
         .pjrt_plugin_path = pjrt_plugin_path,
     };
+    const prefill_logits: ?[]f32 = if (opts.prefill_logits_path != null) try allocator.alloc(f32, gpt_config.vocab_size) else null;
+    defer if (prefill_logits) |row| allocator.free(row);
+    pipeline.prefill_logits_out = prefill_logits;
 
     if (opts.pipeline_stage) |range| {
         if (!@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(gpt_config)) return error.UnsupportedShape;
@@ -1413,6 +1420,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
         return err;
     };
+    if (opts.prefill_logits_path) |path| try c_file.writeF32LeFile(allocator, io, path, prefill_logits.?);
     const finished_generate_at = std.Io.Timestamp.now(io, .awake);
     // Drain buffered per-op profile events (single host sync, off the hot path)
     // so the prefill/decode profile counters below reflect the whole request.
@@ -7659,6 +7667,10 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingQwen3VlParityPatchPath;
             opts.qwen3vl_parity_patch_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--prefill-logits-f32le")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.prefill_logits_path = args[i];
         } else if (std.mem.eql(u8, arg, "--qwen3vl-parity-logits-f32le")) {
             i += 1;
             if (i >= args.len) return error.MissingQwen3VlParityLogitsPath;
@@ -8907,7 +8919,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--planned-rounds] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--planned-rounds] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--prefill-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.
