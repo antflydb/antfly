@@ -4120,6 +4120,9 @@ pub const ProvisionedTableReadSource = struct {
                 .route_ns = phases[0],
                 .route_lookup_ns = turn.route_lookup_ns,
                 .route_descriptors_ns = turn.route_descriptors_ns,
+                .route_join_catalog_ns = turn.route_join_catalog_ns,
+                .route_join_local_ns = turn.route_join_local_ns,
+                .route_join_remote_ns = turn.route_join_remote_ns,
                 .descriptor_policy_ns = turn.descriptor_policy_ns,
                 .descriptor_policy_checks = turn.descriptor_policy_checks,
                 .inline_capture_lanes = turn.inline_capture_lanes,
@@ -4453,7 +4456,11 @@ pub const ProvisionedTableReadSource = struct {
         if (self.join_statement) |binding| if (binding.view.join_targets.len != 0) {
             binding.reset();
             const clock = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = admission_deadline }));
-            var metadata = try self.catalog.adminSnapshotWithBudget(clock);
+            var metadata = blk: {
+                const timer = CaptureQueue.RouteTimer.begin(prepared.capture_turn, .join_catalog);
+                defer if (timer) |t| t.end();
+                break :blk try self.catalog.adminSnapshotWithBudget(clock);
+            };
             defer self.catalog.freeAdminSnapshot(&metadata);
             const targets = binding.view.join_targets;
             var self_index: ?usize = null;
@@ -5612,16 +5619,24 @@ pub const ProvisionedTableReadSource = struct {
                     break :blk (try table_router.resolveCapturedGroupRoute(temp, self.catalog, router.withBudget(.fromRequest(opts)), cut.prepared.fenceAt(group_index, deadline_ns, cancellation), .prefer_leader)) orelse return error.GroupLeaderUnavailable;
                 } else .local;
                 errdefer route.deinit(temp);
-                if (consistency != .stale) try self.admitStatementParticipant(
-                    alloc,
-                    route,
-                    cut.prepared.fenceAt(group_index, deadline_ns, cancellation),
-                    group,
-                    target.table,
-                    target.schema_version,
-                    .{ .scan = .{ .from_key = "", .to_key = "", .opts = target_opts } },
-                    deadline_ns,
-                );
+                if (consistency != .stale) {
+                    const turn = if (joined) |join| join.options.capture_turn else null;
+                    const timer = switch (route) {
+                        .local => CaptureQueue.RouteTimer.begin(turn, .join_local),
+                        .remote => CaptureQueue.RouteTimer.begin(turn, .join_remote),
+                    };
+                    defer if (timer) |t| t.end();
+                    try self.admitStatementParticipant(
+                        alloc,
+                        route,
+                        cut.prepared.fenceAt(group_index, deadline_ns, cancellation),
+                        group,
+                        target.table,
+                        target.schema_version,
+                        .{ .scan = .{ .from_key = "", .to_key = "", .opts = target_opts } },
+                        deadline_ns,
+                    );
+                }
                 try participants.append(temp, .{ .cut = cut_index, .group = group_index, .route = route });
             }
         }
