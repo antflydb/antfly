@@ -60,10 +60,11 @@ Run balanced, read-only, saturation and slow-reader controls separately.
 **Release remains blocked.** The optimized comparison of a716bcf6b8 with
 ab85cadee4 met the latency limits. Commit times still rose on both servers.
 The comparison predates the batch admission fix.
-[Two runs after the fix](published-search-reads-evidence.md#hourly-controls-after-the-admission-fix)
-passed the read and write checks but overlapped other builds. Exclude
-their timings. Run the [release checks](#required-on-one-candidate)
-together on the final binary before promoting it.
+[One clean run after the fix](published-search-reads-evidence.md#hourly-controls-after-the-admission-fix)
+passed all four latency limits with 7,686 correct reads, two missed
+slots and 1,200 confirmed writes. Exclude the two runs that overlapped
+other builds. Repeat the [release checks](#required-on-one-candidate)
+on the final binary before promoting it.
 
 | Check | Evidence | Remaining verification |
 | --- | --- | --- |

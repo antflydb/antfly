@@ -192,6 +192,30 @@ confirmed replacements each. In both cases a new compiler started during
 the workload. The fixture rejected both runs with `zig_overlap`.
 Exclude them from latency comparisons.
 
+A repeat with the same optimized binary ran without a competing server
+or compiler. Of 7,688 scheduled reads, the clients missed one materialized
+and one exact slot before dispatch. All 5,765 materialized queries and
+1,921 exact scans returned correct results. All 1,200 replacements
+committed and both routes saw the final sentinel. Each populated range
+advanced in every 200-batch window. There were no reported revision gaps.
+
+| Operation | Issued p99 in ms | p99 in ms counting missed slots as late |
+|---|---:|---:|
+| Statement acquisition | 48.29 | 48.34 |
+| Materialized histogram | 76.69 | 77.19 |
+| Exact scan | 97.64 | 99.50 |
+| Indexed commit | 311.82 | 311.82 |
+
+The rightmost column uses rank `ceil(0.99 * scheduled)`
+among the sorted issued times, placing missed slots last. Both sets
+met all four release latency limits. Of 584 admissions in the 20 ms
+and slower bins, 553 reacquired shard readers. The median indexed
+commit still rose between the first and last 200 batches, from 134.18
+to 157.30 ms for 24 rows and from 129.60 to 162.56 ms for 120 rows.
+One unpaired run does not qualify sustained latency or reclamation.
+The clean report had SHA-256
+`3933eeb1db42425deaf67c1a7fcf72fa5fd5e22ac418aecd71903f5d3fa3ff6a`.
+
 The follow-up used the same optimized server as the public replication
 checks and a fresh local Raft cluster. To repeat the individual diagnostic
 in a fresh shell from the repository root, export `ANTFLY_BIN` with the
