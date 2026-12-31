@@ -332,9 +332,9 @@ RELEASED_CLI_VERSION = "0.3.12"
 # The embedded upgrade consumes a frozen export, not a separate writer binary.
 EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
 EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
-EMBEDDED_FIXTURE = "plaintext-v0.3.10.zip"
+EMBEDDED_FIXTURE = "plaintext-v0.3.12.zip"
 EMBEDDED_FIXTURE_SHA256 = (
-    "31b544e1dfbf93a81e5cd27950d0c77a0ffb6a99ea5d0ad1adae80119fe318f6"
+    "b3cb70d8cafa1a1fb6fc6898864ca3bd69d6db668fa77930d8f6427f59527ce6"
 )
 EMBEDDED_SOURCES = ("directory", "lite-v7-export")
 PEER_FOCUS = "consensus-peer-tls"

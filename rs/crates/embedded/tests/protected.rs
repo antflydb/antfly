@@ -776,8 +776,8 @@ fn bounded_plaintext_staging_retries_the_acknowledged_window_after_reopen() {
 fn migrate_released_plaintext_and_restore_a_pinned_hosted_backup() {
     fixture(|root| {
         const RELEASED: &[u8] =
-            include_bytes!("../../../../go/pkg/embedded/testdata/field-v0.3.10.afb");
-        const PIN: &str = "1df0e4ef8af9a161d11ee757ee0cebd08b8ddf36068c1bf22fbba5384cf58954";
+            include_bytes!("../../../../go/pkg/embedded/testdata/field-v0.3.12.afb");
+        const PIN: &str = "60b03b18c4df37878f4fd0b4e22d08147c457eb5cadbb0878df980c741195718";
         let wrong = "0".repeat(64);
         let source = root.join("released.afb");
         fs::write(&source, RELEASED).unwrap();
