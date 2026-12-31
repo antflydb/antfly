@@ -39460,7 +39460,7 @@ const paged_decode_max_head_dim = 512;
 
 fn pagedDecodeSplitAdmits(pool: *runtime.kv.storage.KvStorage, attention: AttentionContext, bias: ?[]const f32, sink_scores: ?[]const f32, num_heads: usize, num_kv_heads: usize, head_dim: usize) bool {
     if (attention.query_sequence_len != 1 or attention.total_sequence_len == 0 or bias != null or sink_scores != null or attention.attn_or_mask != null) return false;
-    if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or num_heads / num_kv_heads > paged_decode_max_group or head_dim == 0 or head_dim > paged_decode_max_head_dim) return false;
+    if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or num_heads / num_kv_heads > paged_decode_max_group or head_dim == 0 or head_dim % 4 != 0 or head_dim > paged_decode_max_head_dim) return false;
     if (num_heads * (head_dim + 2) > paged_decode_record_floats) return false;
     return (pool.config.dtype == .f16 or pool.config.dtype == .f32) and pool.config.num_kv_heads == num_kv_heads and pool.config.head_dim == head_dim and
         pool.config.usesDefaultValueWidths() and pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership() and pool.hostPool() != null;
@@ -39507,11 +39507,11 @@ const PagedDecodeSplit = struct {
         return self.partials[(head * self.chunks + chunk) * (self.head_dim + 2) ..][0 .. self.head_dim + 2];
     }
 
-    /// Key rows `begin..stop` of KV head `kv_head`, widened to F32.
-    fn forRows(self: *const PagedDecodeSplit, comptime Element: type, comptime plane: enum { keys, values }, kv_head: usize, begin: usize, stop: usize, context: anytype) !void {
-        const dim = self.head_dim;
+    /// The cache rows of tokens `begin..stop` of one plane, a page segment
+    /// at a time: `segment(first_token, rows, count)`, where `rows` holds
+    /// `count` token rows of every KV head.
+    fn forSegments(self: *const PagedDecodeSplit, comptime Element: type, comptime plane: enum { keys, values }, begin: usize, stop: usize, context: anytype) !void {
         const page_size = self.pool.config.page_size_tokens;
-        var widened: [paged_decode_max_head_dim]f32 = undefined;
         var token = begin;
         while (token < stop) {
             const page = token / page_size;
@@ -39522,15 +39522,61 @@ const PagedDecodeSplit = struct {
             const bytes = if (plane == .keys) span.k_bytes else span.v_bytes;
             // The host pool allocates both byte planes with four-byte alignment.
             const rows = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(bytes)));
-            for (0..count) |row| {
-                const start = (row * self.kv_heads + kv_head) * dim;
-                const values: []const f32 = if (Element == f32) rows[start..][0..dim] else blk: {
-                    for (0..dim) |i| widened[i] = rows[start + i];
-                    break :blk widened[0..dim];
-                };
-                context.row(token + row - begin, values);
-            }
+            context.segment(token - begin, rows, count);
             token += count;
+        }
+    }
+
+    const lanes = 4;
+    const Lanes = @Vector(lanes, f32);
+
+    inline fn loadLanes(comptime Element: type, values: []const Element, at: usize) Lanes {
+        if (Element == f32) return values[at..][0..lanes].*;
+        const half: @Vector(lanes, f16) = values[at..][0..lanes].*;
+        return @floatCast(half);
+    }
+
+    /// Scores of `H` query heads against `K` key rows: each sum over the
+    /// head dimension runs in four lanes, then across them.
+    inline fn scoreTile(comptime Element: type, comptime H: usize, comptime K: usize, queries: [H][]const f32, rows: []const Element, first_row: usize, stride: usize, dim: usize) [H][K]f32 {
+        var sums: [H][K]Lanes = @splat(@splat(@splat(0)));
+        var d: usize = 0;
+        while (d < dim) : (d += lanes) {
+            var q: [H]Lanes = undefined;
+            inline for (0..H) |h| q[h] = queries[h][d..][0..lanes].*;
+            inline for (0..K) |k| {
+                const key = loadLanes(Element, rows, (first_row + k) * stride + d);
+                inline for (0..H) |h| sums[h][k] = @mulAdd(Lanes, q[h], key, sums[h][k]);
+            }
+        }
+        var out: [H][K]f32 = undefined;
+        inline for (0..H) |h| inline for (0..K) |k| {
+            out[h][k] = @reduce(.Add, sums[h][k]);
+        };
+        return out;
+    }
+
+    /// `H` heads' probability-weighted sums of `count` value rows, sixteen
+    /// dimensions at a time, added to their records.
+    inline fn valueTile(comptime Element: type, comptime H: usize, records: [H][]f32, weights: [H][]const f32, rows: []const Element, count: usize, stride: usize, dim: usize) void {
+        const width = 4;
+        var d: usize = 0;
+        while (d < dim) : (d += width * lanes) {
+            const parts = @min(width, (dim - d) / lanes);
+            var sums: [H][width]Lanes = @splat(@splat(@splat(0)));
+            for (0..count) |t| {
+                var value: [width]Lanes = undefined;
+                inline for (0..width) |w| value[w] = if (w < parts) loadLanes(Element, rows, t * stride + d + w * lanes) else @splat(0);
+                inline for (0..H) |h| {
+                    const weight: Lanes = @splat(weights[h][t]);
+                    inline for (0..width) |w| sums[h][w] = @mulAdd(Lanes, weight, value[w], sums[h][w]);
+                }
+            }
+            inline for (0..H) |h| inline for (0..width) |w| if (w < parts) {
+                const at = d + w * lanes;
+                const current: Lanes = records[h][at..][0..lanes].*;
+                records[h][at..][0..lanes].* = current + sums[h][w];
+            };
         }
     }
 
@@ -39556,21 +39602,42 @@ const PagedDecodeSplit = struct {
             const Scores = struct {
                 split: *const PagedDecodeSplit,
                 scores: *[paged_decode_max_group][paged_decode_block_tokens]f32,
-                first_head: usize,
-                fn row(context: @This(), t: usize, key: []const f32) void {
+                kv_head: usize,
+                fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
                     const split = context.split;
-                    for (0..split.group) |h| {
-                        const q = split.query[(context.first_head + h) * split.head_dim ..][0..split.head_dim];
-                        context.scores[h][t] = linalg.dot(q, key) * split.scale;
+                    const stride = split.kv_heads * split.head_dim;
+                    const base = context.kv_head * split.head_dim;
+                    const keys = rows[base..];
+                    var h: usize = 0;
+                    while (h < split.group) {
+                        const heads = @min(2, split.group - h);
+                        inline for (1..3) |H| if (heads == H) {
+                            var queries: [H][]const f32 = undefined;
+                            inline for (0..H) |i| queries[i] = split.query[(context.kv_head * split.group + h + i) * split.head_dim ..][0..split.head_dim];
+                            var t: usize = 0;
+                            while (t + 4 <= count) : (t += 4) {
+                                const tile = scoreTile(Element, H, 4, queries, keys, t, stride, split.head_dim);
+                                inline for (0..H) |i| inline for (0..4) |k| {
+                                    context.scores[h + i][first + t + k] = tile[i][k] * split.scale;
+                                };
+                            }
+                            while (t < count) : (t += 1) {
+                                const tile = scoreTile(Element, H, 1, queries, keys, t, stride, split.head_dim);
+                                inline for (0..H) |i| {
+                                    context.scores[h + i][first + t] = tile[i][0] * split.scale;
+                                }
+                            }
+                        };
+                        h += heads;
                     }
                 }
             };
-            try self.forRows(Element, .keys, kv_head, begin, stop, Scores{ .split = self, .scores = &scores, .first_head = kv_head * group });
-            const count = stop - begin;
+            try self.forSegments(Element, .keys, begin, stop, Scores{ .split = self, .scores = &scores, .kv_head = kv_head });
+            const block_keys = stop - begin;
             for (0..group) |h| {
                 const out = self.record(kv_head * group + h, chunk);
                 var block_max: f32 = -std.math.inf(f32);
-                for (scores[h][0..count]) |score| block_max = @max(block_max, score);
+                for (scores[h][0..block_keys]) |score| block_max = @max(block_max, score);
                 const maximum = @max(out[0], block_max);
                 if (out[0] != maximum and out[1] != 0) {
                     const rescale = @exp(out[0] - maximum);
@@ -39579,7 +39646,7 @@ const PagedDecodeSplit = struct {
                 }
                 out[0] = maximum;
                 var sum: f32 = 0;
-                for (scores[h][0..count]) |*score| {
+                for (scores[h][0..block_keys]) |*score| {
                     score.* = @exp(score.* - maximum);
                     sum += score.*;
                 }
@@ -39590,12 +39657,27 @@ const PagedDecodeSplit = struct {
                 scores: *const [paged_decode_max_group][paged_decode_block_tokens]f32,
                 kv_head: usize,
                 chunk: usize,
-                fn row(context: @This(), t: usize, value: []const f32) void {
+                fn segment(context: @This(), first: usize, rows: []const Element, count: usize) void {
                     const split = context.split;
-                    for (0..split.group) |h| linalg.axpy(context.scores[h][t], value, split.record(context.kv_head * split.group + h, context.chunk)[2..][0..split.head_dim]);
+                    const stride = split.kv_heads * split.head_dim;
+                    const values = rows[context.kv_head * split.head_dim ..];
+                    var h: usize = 0;
+                    while (h < split.group) {
+                        const heads = @min(2, split.group - h);
+                        inline for (1..3) |H| if (heads == H) {
+                            var records: [H][]f32 = undefined;
+                            var weights: [H][]const f32 = undefined;
+                            inline for (0..H) |i| {
+                                records[i] = split.record(context.kv_head * split.group + h + i, context.chunk)[2..][0..split.head_dim];
+                                weights[i] = context.scores[h + i][first..][0..count];
+                            }
+                            valueTile(Element, H, records, weights, values, count, stride, split.head_dim);
+                        };
+                        h += heads;
+                    }
                 }
             };
-            try self.forRows(Element, .values, kv_head, begin, stop, Values{ .split = self, .scores = &scores, .kv_head = kv_head, .chunk = chunk });
+            try self.forSegments(Element, .values, begin, stop, Values{ .split = self, .scores = &scores, .kv_head = kv_head, .chunk = chunk });
             begin = stop;
         }
     }
@@ -39718,6 +39800,8 @@ test "Native chunked paged decode matches the serial softmax and any worker coun
         try checkPagedDecodeSplit(dtype, 16, 8, 128, 700);
         // Records for three chunks only: 256-key chunks of two blocks.
         try checkPagedDecodeSplit(dtype, 16, 8, 512, 700);
+        // An odd head group and a head size off the sixteen-lane value tile.
+        try checkPagedDecodeSplit(dtype, 12, 4, 72, 333);
     }
 }
 
