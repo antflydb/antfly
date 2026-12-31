@@ -873,15 +873,18 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
 
 
 def _strict_peer_requests(trace, route):
-    """Only count successful peer calls with the required negotiated parameters."""
+    """Validate the whole observed cut before reporting any successful calls."""
+    # Callers can stop on the first hit or the first reused connection.
+    # Validate even later calls to the same route in this observation.
     routes = (route,) if isinstance(route, str) else route
+    accepted = []
     for line in trace.splitlines():
         if not any(candidate in line for candidate in routes):
             continue
         fields = line.split()
-        if len(fields) != 9 or not line.endswith('"'):
-            continue
-        source, listener, status, protocol, group, cipher = fields[:6]
+        if len(fields) < 3 or not line.endswith('"'):
+            continue  # A live log can end part way through the last record.
+        source, listener, status = fields[:3]
         if not (
             len(status) == 3
             and status.isascii()
@@ -889,13 +892,25 @@ def _strict_peer_requests(trace, route):
             and status.startswith("2")
         ):
             continue
+        assert len(fields) == 9, "incomplete TLS evidence for a successful peer call"
+        protocol, group, cipher = fields[3:6]
         assert protocol == "TLSv1.3", line
         assert group.upper() == "SECP384R1MLKEM1024", line
         assert cipher == "TLS_AES_256_GCM_SHA384", line
-        yield source, listener
+        accepted.append((source, listener))
+    return accepted
 
 
-def test_peer_tls_trace_requires_negotiated_parameters():
+def _observed_peer_route(logs, route):
+    # Each issuer window can contain a successful call. Validate all
+    # windows even when the route was already seen on the old issuer.
+    found = False
+    for log in logs:
+        found |= bool(_strict_peer_requests(log.read_text(), route))
+    return found
+
+
+def test_peer_tls_trace_requires_negotiated_parameters(tmp_path):
     route = '"POST /raft/v1/batch '
     trace = (
         "127.0.0.1:41007 peer2~ 202 TLSv1.3 SecP384r1MLKEM1024 "
@@ -909,8 +924,19 @@ def test_peer_tls_trace_requires_negotiated_parameters():
         ("SecP384r1MLKEM1024", "X25519MLKEM768"),
         ("TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256"),
     ):
+        invalid = trace.replace(old, new)
         with pytest.raises(AssertionError):
-            list(_strict_peer_requests(trace.replace(old, new), route))
+            _strict_peer_requests(invalid, route)
+        with pytest.raises(AssertionError):
+            any(_strict_peer_requests(f"{trace}\n{invalid}", route))
+
+    previous, current = tmp_path / "previous", tmp_path / "current"
+    previous.write_text(trace)
+    current.write_text(trace.replace("202", "503"))
+    assert _observed_peer_route((previous, current), route)
+    current.write_text(trace.replace("TLSv1.3", "TLSv1.2"))
+    with pytest.raises(AssertionError):
+        _observed_peer_route((previous, current), route)
 
 
 @contextmanager
@@ -1234,6 +1260,16 @@ def test_statement_tls_evidence_covers_each_physical_group(tmp_path):
             _assert_statement_peer_tls(cluster, topology)
     trace.write_text(first + second)
     _assert_statement_peer_tls(cluster, topology)
+
+    # A successful response on the expected group cannot clear a
+    # subsequent request with weaker or missing negotiation evidence.
+    for malformed in (
+        first.replace("SecP384r1MLKEM1024", "X25519MLKEM768"),
+        second.replace("TLS_AES_256_GCM_SHA384 ", ""),
+    ):
+        trace.write_text(first + second + malformed)
+        with pytest.raises(AssertionError):
+            _assert_statement_peer_tls(cluster, topology)
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -1919,17 +1955,11 @@ def _exercise_peer_certificate_rotation(tmp_path, engine, rolling, peer_disk, re
             for log in controls:
                 require_peer_traffic(log, capabilities, single=rolling)
                 require_peer_traffic(log, discovery, single=rolling)
-            assert any(
-                any(_strict_peer_requests(log.read_text(), catalog_read))
-                for log in controls
-            ), "no authenticated catalog version read"
-            assert any(
-                any(
-                    _strict_peer_requests(
-                        log.read_text(), '"GET /metadata/v1/runtime-topology '
-                    )
-                )
-                for log in controls
+            assert _observed_peer_route(controls, catalog_read), (
+                "no authenticated catalog version read"
+            )
+            assert _observed_peer_route(
+                controls, '"GET /metadata/v1/runtime-topology '
             ), "no authenticated topology discovery"
 
             def exercise_peers(name, offered_group, reason, phase, *, identity=pem):
