@@ -23455,9 +23455,11 @@ The tower alone (`gpt vision`, three passes, MiB not tracked), seconds:
 | 1,024 rows (4,096 patches) | 0.102 to 0.106 | 0.085 to 0.088 | 0.038 to 0.039 | 0.033 to 0.035 |
 | dense 4,096 (16,384) | 0.67 to 1.06 | 0.57 to 0.64 | 0.256 to 0.258 | 0.225 to 0.226 |
 | 8,160 (32,640) | 2.09 to 2.81 | 1.80 to 1.92 | 0.81 | 0.71 |
-| 16,384 (65,536) | 9.23 to 9.25 | 6.30 to 7.87 | 2.72 to 2.82 | V08X |
+| 16,384 (65,536) | 9.23 to 9.25 | 6.30 to 7.87 | 2.83 to 3.34, median 2.85 | 2.49 to 3.06, median 2.64 |
 
-The 4B's 16 Mpx tower drops by 2.9 s once warm, more than the attention
+The 0.8B 16 Mpx row is six passes in two interleaved rounds per arm; its
+passes split into two levels about 0.5 s apart in both builds. The 4B's 16
+Mpx tower drops by 2.9 s once warm, more than the attention
 (0.53 s) and the split (one pass instead of three over 805 MB planes)
 account for. The first pass is 7.87 s: the larger saving comes from the
 three F32 planes of 268 MB no longer being allocated and freed per layer
@@ -23533,6 +23535,10 @@ tiles and the tower when the fused split declines).
   change the online-softmax order, so they need F64 requalification rather
   than bit identity); `ex2.approx.ftz` was built into the harness but not
   timed (the GPU queue timed the run out).
+- "attention tiles match the F64 oracle" fails its d32 case (8 x 510 rows,
+  padded keys: max error 1.675 against the 4e-3 bound) on the base binary
+  too (a7bcfd16a7); the d32 tiles are not changed here. Not investigated
+  (lib/tile attention owner).
 - The 0.8B device peak is 15% above vLLM's fair figure (4,824 against
   4,180 MiB); the 4B's fair vLLM figure is unmeasured.
 - Metal: the GGUF (Q8_0) LightOnOCR-3 read path is declined by the server,
