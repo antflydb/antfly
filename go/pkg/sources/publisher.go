@@ -206,10 +206,44 @@ func httpRetryDeadline(values []string, now time.Time) time.Time {
 		const maxSeconds = uint64(math.MaxInt64 / time.Second)
 		return now.Add(time.Duration(min(seconds, maxSeconds)) * time.Second)
 	}
-	if at, err := http.ParseTime(value); err == nil && at.After(now) {
-		return at
+	return httpRetryDate(value, now)
+}
+
+// Parse only HTTP wire formats. http.ParseTime also accepts fractional
+// seconds and local time zones in obsolete dates.
+func httpRetryDate(value string, now time.Time) time.Time {
+	var buf [len("Wednesday, 02-Jan-06 15:04:05 GMT")]byte
+	if len(value) > len(buf) {
+		return time.Time{}
 	}
-	return time.Time{}
+	const rfc850 = "Monday, 02-Jan-06 15:04:05 GMT"
+	layout := rfc850
+	switch strings.IndexByte(value, ',') {
+	case 3:
+		layout = http.TimeFormat
+	case -1:
+		layout = time.ANSIC
+		if len(value) == len(time.ANSIC) && value[8] == '0' {
+			layout = "Mon Jan 02 15:04:05 2006"
+		}
+	}
+	at, err := time.Parse(layout, value)
+	if err != nil {
+		return time.Time{}
+	}
+	if layout == rfc850 {
+		// HTTP resolves two-digit years against a sliding 50-year window.
+		latest := now.UTC().AddDate(50, 0, 0)
+		year := latest.Year() - (latest.Year()-at.Year()%100)%100
+		at = at.AddDate(year-at.Year(), 0, 0)
+		if at.After(latest) {
+			return time.Time{}
+		}
+	}
+	if !at.After(now) || string(at.AppendFormat(buf[:0], layout)) != value {
+		return time.Time{}
+	}
+	return at
 }
 
 type permanentQueryError struct{ *PublishHTTPError }

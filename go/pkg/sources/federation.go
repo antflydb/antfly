@@ -402,17 +402,11 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 		}
 		return RankedPage{}, o
 	}
-	if len(p.Hits) > q.Limit || len(p.Method) > 64 || len(p.Consistency) > 64 || q.RequireSnapshot && p.Consistency != "retained_snapshot" {
-		return RankedPage{}, o
-	}
-	p.Hits = slices.Clone(p.Hits)
-	for i := range p.Hits {
-		h := &p.Hits[i]
-		if h.ItemId == "" || len(h.ItemId) > MaxRankedItemIDBytes || len(h.Uri) > MaxRankedURIBytes || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
-			return RankedPage{}, o
+	if !p.prepareForMerge(t.Source.Id, q) {
+		if t.Source.Mode == "indexed" {
+			indexedWarning(ctx, "ranked_response", nil, &SearchFailure{Code: "unavailable"})
 		}
-		h.SourceId = t.Source.Id
-		h.Probability = nil
+		return RankedPage{}, o
 	}
 	o.Method = p.Method
 	o.Consistency = p.Consistency
@@ -421,6 +415,24 @@ func runRanked(ctx context.Context, t SearchTarget, q RankedQuery) (RankedPage, 
 	o.Status = "ok"
 	o.Truncated = p.Truncated
 	return p, o
+}
+
+// Validate and bind the provider's hits in a single pass. Discard the
+// entire page on failure, including any hits already bound to this source.
+func (p *RankedPage) prepareForMerge(sourceID string, q RankedQuery) bool {
+	if len(p.Hits) > q.Limit || len(p.Method) > 64 || len(p.Consistency) > 64 || q.RequireSnapshot && p.Consistency != "retained_snapshot" {
+		return false
+	}
+	p.Hits = slices.Clone(p.Hits)
+	for i := range p.Hits {
+		h := &p.Hits[i]
+		if h.ItemId == "" || len(h.ItemId) > MaxRankedItemIDBytes || len(h.Uri) > MaxRankedURIBytes || len(h.Title) > 512 || len(h.Snippet) > 2048 || !utf8.ValidString(h.Snippet) {
+			return false
+		}
+		h.SourceId = sourceID
+		h.Probability = nil
+	}
+	return true
 }
 
 // Only IDs in the same source share an authority boundary. A duplicate within

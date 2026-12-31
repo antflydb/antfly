@@ -724,6 +724,7 @@ func TestRankedPublishedCooldown(t *testing.T) {
 	b := Binding{ID: testSourceID, Alias: "private-source", Table: "privatetable", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
 	var calls atomic.Int32
 	var accepted atomic.Bool
+	var invalidCitation atomic.Bool
 	var status atomic.Int32
 	status.Store(503)
 	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -733,11 +734,15 @@ func TestRankedPublishedCooldown(t *testing.T) {
 			return
 		}
 		if status.Load() == http.StatusOK {
+			hits := map[string]any{"private": "malformed"}
+			if invalidCitation.Load() {
+				hits = map[string]any{"hits": []any{map[string]any{"_source": map[string]any{"path": "private"}}}}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status":      200,
 				"consistency": map[string]any{"mode": "published", "index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "read_revision": 3},
 				"freshness":   map[string]any{"target_revision": 4, "caught_up": false},
-				"hits":        map[string]any{"private": "malformed"},
+				"hits":        hits,
 			})
 			return
 		}
@@ -779,9 +784,10 @@ func TestRankedPublishedCooldown(t *testing.T) {
 		}
 		require.Equal(t, want, w.Header().Get("Retry-After"))
 	}
-	// Failure to decode the hit page happens after proof validation.
+	// Invalid pages and missing citation IDs both fail after proof validation.
 	status.Store(http.StatusOK)
-	for _, ids := range [][]string{{serverID}, {"private"}, {"00000000-0000-0000-0000-000000000000"}, {serverID, "private"}} {
+	for i, ids := range [][]string{{serverID}, {"private"}, {"00000000-0000-0000-0000-000000000000"}, {serverID, "private"}} {
+		invalidCitation.Store(i%2 == 1)
 		logs.Reset()
 		w := httptest.NewRecorder()
 		for _, id := range ids {
@@ -870,12 +876,20 @@ func TestRankedRetryAfterRequiresEligibleOutcome(t *testing.T) {
 
 func TestRankedPublishedRetryAfterSyntax(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	for _, values := range [][]string{nil, {"1", "9"}, {"-1"}, {"+7"}, {"1_2"}, {"1e3"}, {"0.5"}, {"0"}, {"86401"}, {now.Add(25 * time.Hour).Format(http.TimeFormat)}} {
+	for _, values := range [][]string{
+		nil, {"1", "9"}, {"-1"}, {"+7"}, {"1_2"}, {"1e3"}, {"0.5"}, {"0"}, {"86401"}, {now.Add(25 * time.Hour).Format(http.TimeFormat)},
+		{"Thu, 01 Jan 2026 12:00:07.5 GMT"}, {"Thursday, 01-Jan-26 12:00:07 PST"}, {"Thu Jan  1 12:00:07,5 2026"},
+	} {
 		require.True(t, httpRetryAt(values, now).IsZero(), "%q", values)
 	}
-	for _, hint := range []string{" 7 ", now.Add(7 * time.Second).Format(http.TimeFormat)} {
-		require.Equal(t, now.Add(7*time.Second), httpRetryAt([]string{hint}, now))
+	for _, hint := range []string{" 7 ", now.Add(7 * time.Second).Format(http.TimeFormat), "Thursday, 01-Jan-26 12:00:07 GMT", "Thu Jan  1 12:00:07 2026", "Thu Jan 01 12:00:07 2026"} {
+		require.True(t, now.Add(7*time.Second).Equal(httpRetryAt([]string{hint}, now)), "%q", hint)
 	}
+	// A long embargo matters to admission even if it is not a public hint.
+	latest := now.AddDate(50, 0, 0)
+	const layout = "Monday, 02-Jan-06 15:04:05 GMT"
+	require.Equal(t, latest, httpRetryDeadline([]string{latest.Format(layout)}, now))
+	require.True(t, httpRetryDeadline([]string{latest.Add(time.Second).Format(layout)}, now).IsZero())
 }
 
 type hostedStatus struct {
