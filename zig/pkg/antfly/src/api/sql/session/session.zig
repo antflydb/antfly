@@ -435,14 +435,14 @@ pub const Coordinator = struct {
         const outcome = (source.commitTransactionAttempt(alloc, id, info.begin_timestamp, execution_tables, frozen.sync_level, plan.firstAttempt(), self.context.cancellation) catch |err| {
             const rejection = transactions.classifyCommitRejection(plan.firstAttempt(), err);
             if (rejection == .fresh or rejection == .confirmed) {
-                _ = (server.txn_sessions.recordSqlAttemptAbort(alloc, id, if (rejection == .fresh) plan.publication else null, transactions.SqlAbortAcknowledgement.fromCause(transactions.abortCause(err))) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
+                _ = (server.txn_sessions.recordSqlAttemptAbort(alloc, guard, if (rejection == .fresh) plan.publication else null, transactions.SqlAbortAcknowledgement.fromCause(transactions.abortCause(err)), null) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
                 return .{ .outcome = .aborted, .abort_cause = transactions.abortCause(err), .reconciliation_id = id };
             }
             if (err == error.EnrichmentWorkerFailed) {
                 // Persist terminal repair debt before exposing it. The legacy
                 // error lacks coordinator metadata; maintenance retains the
                 // sealed plan and recovers that acknowledgement under this id.
-                _ = (server.txn_sessions.recordTerminalCommitWithRepair(alloc, id, .committed, true, null, null) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
+                _ = (server.txn_sessions.recordTerminalCommitForMutation(alloc, guard, .committed, true, null, null) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                 return .{ .outcome = .committed_repair_required, .reconciliation_id = id };
             }
             return .{ .outcome = switch (err) {
@@ -457,18 +457,18 @@ pub const Coordinator = struct {
                 // Persist the abort before responding so a lost detach can be
                 // reconciled without treating a missing txn as an abort.
                 const unknown: sql.CommitResult = .{ .outcome = .unknown, .reconciliation_id = id };
-                const persisted = server.txn_sessions.recordAttemptAbortWithReason(alloc, id, plan.publication, conflict.reason);
+                const persisted = server.txn_sessions.recordSqlAttemptAbort(alloc, guard, plan.publication, .conflict, conflict.reason);
                 _ = (persisted catch return unknown) orelse return unknown;
                 return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = constraintFailure(conflict.reason) };
             },
             .committed => |committed| {
                 const status = transactions.terminalCommitStatusForOutcome(committed.propagation_pending, committed.visibility_pending, committed.visibility_retry_pending, committed.visibility_repair_required);
-                _ = (server.txn_sessions.recordTerminalCommitWithRepair(alloc, id, status, committed.visibility_repair_required, committed.coordinator_group_id, committed.coordinator_table_name) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
+                _ = (server.txn_sessions.recordTerminalCommitForMutation(alloc, guard, status, committed.visibility_repair_required, committed.coordinator_group_id, committed.coordinator_table_name) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                 if (status == .committed) {
                     if (committed.coordinator_group_id) |group| {
                         const table = committed.coordinator_table_name orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                         _ = (source.acknowledgeTransactionCommit(alloc, id, group, table) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
-                        _ = (server.txn_sessions.markTerminalCoordinatorAcknowledged(alloc, id) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
+                        _ = (server.txn_sessions.markTerminalCoordinatorAcknowledgedForMutation(alloc, guard) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                     }
                 }
                 return .{ .outcome = if (committed.visibility_repair_required) .committed_repair_required else if (status == .committed) .committed else .committed_pending, .reconciliation_id = id };

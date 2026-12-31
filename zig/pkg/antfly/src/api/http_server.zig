@@ -6970,16 +6970,16 @@ pub const ApiHttpServer = struct {
                 .acknowledge => |acknowledgement| {
                     const acknowledged = source.acknowledgeTransactionCommit(
                         self.alloc,
-                        acknowledgement.txn_id,
+                        acknowledgement.guard.id,
                         acknowledgement.coordinator_group_id,
                         acknowledgement.coordinator_table_name,
                     ) catch |err| {
-                        std.log.warn("stable transaction coordinator acknowledgement maintenance deferred txn_id={x} err={s}", .{ acknowledgement.txn_id, @errorName(err) });
+                        std.log.warn("stable transaction coordinator acknowledgement maintenance deferred txn_id={x} err={s}", .{ acknowledgement.guard.id, @errorName(err) });
                         continue;
                     };
                     if (acknowledged == null) continue;
-                    _ = (self.txn_sessions.markTerminalCoordinatorAcknowledged(self.alloc, acknowledgement.txn_id) catch |err| {
-                        std.log.warn("stable transaction acknowledgement receipt persistence deferred txn_id={x} err={s}", .{ acknowledgement.txn_id, @errorName(err) });
+                    _ = (self.txn_sessions.markTerminalCoordinatorAcknowledgedForMutation(self.alloc, acknowledgement.guard) catch |err| {
+                        std.log.warn("stable transaction acknowledgement receipt persistence deferred txn_id={x} err={s}", .{ acknowledgement.guard.id, @errorName(err) });
                         continue;
                     }) orelse continue;
                 },
@@ -7020,7 +7020,7 @@ pub const ApiHttpServer = struct {
                             commit.sync_level,
                     ) catch |err| switch (err) {
                         error.TransactionPrepareAbortedRowPolicyDenied, error.TransactionPrepareAbortedUnavailable => {
-                            self.txn_sessions.publishAbortAndRetire(self.alloc, txn_id, null) catch |persist_err| {
+                            self.txn_sessions.publishAbortAndRetireForMutation(self.alloc, commit.guard, null) catch |persist_err| {
                                 std.log.warn("stable transaction abort persistence deferred txn_id={x} err={s}", .{ txn_id, @errorName(persist_err) });
                             };
                             continue;
@@ -7031,9 +7031,9 @@ pub const ApiHttpServer = struct {
                             // that fact now; the next claim uses write durability
                             // to recover coordinator metadata without calling the
                             // failed provider again.
-                            _ = (self.txn_sessions.recordTerminalCommitWithRepair(
+                            _ = (self.txn_sessions.recordTerminalCommitForMutation(
                                 self.alloc,
-                                txn_id,
+                                commit.guard,
                                 .committed,
                                 true,
                                 null,
@@ -7059,7 +7059,7 @@ pub const ApiHttpServer = struct {
                         .conflict => {
                             // A replayed transaction ID can only conflict when
                             // the coordinator durably chose abort.
-                            self.txn_sessions.publishAbortAndRetire(self.alloc, txn_id, null) catch continue;
+                            self.txn_sessions.publishAbortAndRetireForMutation(self.alloc, commit.guard, null) catch continue;
                         },
                         .committed => |committed| {
                             const repair_required = commit.repair_required or committed.visibility_repair_required;
@@ -7069,9 +7069,9 @@ pub const ApiHttpServer = struct {
                                 committed.visibility_retry_pending,
                                 committed.visibility_repair_required,
                             );
-                            _ = (self.txn_sessions.recordTerminalCommitWithRepair(
+                            _ = (self.txn_sessions.recordTerminalCommitForMutation(
                                 self.alloc,
-                                txn_id,
+                                commit.guard,
                                 status,
                                 repair_required,
                                 committed.coordinator_group_id,
@@ -7092,7 +7092,7 @@ pub const ApiHttpServer = struct {
                                         continue;
                                     };
                                     if (acknowledged == null) continue;
-                                    _ = (self.txn_sessions.markTerminalCoordinatorAcknowledged(self.alloc, txn_id) catch |err| {
+                                    _ = (self.txn_sessions.markTerminalCoordinatorAcknowledgedForMutation(self.alloc, commit.guard) catch |err| {
                                         std.log.warn("stable transaction recovered acknowledgement receipt persistence deferred txn_id={x} err={s}", .{ txn_id, @errorName(err) });
                                         continue;
                                     }) orelse continue;
